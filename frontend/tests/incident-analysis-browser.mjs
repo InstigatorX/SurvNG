@@ -26,7 +26,7 @@ try {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/analysis")) {
       if (route.request().method() === "POST") { posts++; status = "queued"; }
-      return route.fulfill({ status: statusError ? 503 : 200, json: { mode: "on_demand", enabled: true, status, episodes: [{ episode_id: "ep-1", status }], remaining: 1 } });
+      return route.fulfill({ status: statusError ? 503 : 200, json: { mode: "on_demand", enabled: true, status, episodes: [{ episode_id: "ep-1", camera_id: "gate", status }], remaining: 1 } });
     }
     if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
     if (path.endsWith("/config")) return route.fulfill({ json: {} });
@@ -53,7 +53,9 @@ try {
 
   status = "queued";
   await page.goto(`${origin}/incidents/incident-scene-1`);
-  await page.getByText("Extra details queued", { exact: true }).waitFor();
+  // The incident page says each view's state on its chips, with no second status line.
+  await page.locator(".story-chip", { hasText: "Gate analysis queued" }).waitFor();
+  assert.equal(await page.getByText("Extra details queued", { exact: true }).count(), 0);
   const play = page.getByRole("button", { name: "Play incident", exact: true });
   assert.equal(await play.isEnabled(), true, "analysis never disables playback");
   await play.click();
@@ -64,10 +66,10 @@ try {
   assert.equal(await page.locator(".incident-recording-player").isVisible(), true, "analysis errors do not replace video");
   statusError = false; status = "partial";
   await page.getByRole("button", { name: "Retry extra details" }).click();
-  await page.getByText("Extra details partly available", { exact: true }).waitFor();
+  await page.locator(".story-chip", { hasText: "Gate analysis incomplete" }).waitFor();
   const terminalPosts = posts;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await page.getByText("Extra details partly available", { exact: true }).waitFor();
+  await page.locator(".story-chip", { hasText: "Gate analysis incomplete" }).waitFor();
   assert.equal(posts, terminalPosts, "partial work does not automatically restart");
 
   status = "deferred";

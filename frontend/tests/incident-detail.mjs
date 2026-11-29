@@ -689,7 +689,14 @@ async function reviewToolsChecks() {
   assert.ok(Math.abs(after - before) > 4, "the two panels differ in height in this fixture");
   assert.ok(Math.abs(from - before) < 1 && Math.abs(to - after) < 1, `the panel rolls from its old height to its new one (${from} to ${to}; ${before} to ${after})`);
   // The analysis watcher stays in place while a sighting is selected.
-  assert.equal(await page.locator(".story-aside[hidden] .story-context").count(), 1);
+  assert.equal(await page.locator(".story-aside .story-context[hidden]").count(), 1);
+  // Back to why this is an incident rolls the same panel, as opening the correction does.
+  const rolls = await page.evaluate(() => window.storyHeights.length);
+  await page.getByRole("button", { name: "Clear selection" }).click();
+  await page.getByRole("complementary", { name: "Incident details" }).getByRole("heading", { name: "Why this is an incident" }).waitFor();
+  await page.waitForFunction((count) => window.storyHeights.length > count, rolls);
+  const [whyFrom] = await page.evaluate(() => window.storyHeights.at(-1));
+  assert.ok(Math.abs(whyFrom - after) < 1, `the panel rolls from the correction's height (${whyFrom}, ${after})`);
   assert.deepEqual(errors, []);
   await page.close();
 }

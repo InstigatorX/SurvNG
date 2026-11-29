@@ -654,8 +654,10 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
               {!playback ? <button type="button" className="story-play" disabled={!canPlay} onClick={() => startFollowing()}>
                 <Play size={16} fill="currentColor" />{selected ? `Follow ${objectName(selected)}` : "Play incident"}</button> : null}
             </section>
-            {selected ? <SmoothAside className="story-aside" aria-label="Selected sighting">
-              {selected.kind === "uncertain" || correcting
+            {/* One panel beside the picture: a sighting, its correction, or why this is an incident.
+                Switching between them rolls the panel to its new height. */}
+            <SmoothAside className={`story-aside${selected ? "" : " why"}`} aria-label={selected ? "Selected sighting" : "Incident details"}>
+              {selected ? (selected.kind === "uncertain" || correcting
                   ? <CorrectPanel incident={incident} object={selected} objects={objects} cameraName={cameraName} canCorrect={canCorrectIncident}
                     timeZone={zone} onCorrected={(detail, keepId) => {
                       if (currentIdRef.current === currentId) {
@@ -673,8 +675,14 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                       if (currentIdRef.current !== from) return;
                       if (target?.incident_id || target?.id) navigate(target.incident_id || target.id, false);
                       else setNotice({ text: "Could not open that incident. Try again.", key: Date.now() });
-                    }} />}
-            </SmoothAside> : null}
+                    }} />) : null}
+              {/* Stays mounted while a sighting is selected: it watches the analysis it may have started. */}
+              <WhyPanel incident={incident} cameraName={cameraName} hasSightings={objects.length > 0} hidden={Boolean(selected)}
+                onAnalysisDetail={(detail) => {
+                  // A read that started before a correction must not put the old evidence back.
+                  if (detail && !(Number(detail.revision) < Number(incidentRevisionRef.current || 0))) updateIncident(detail, currentId);
+                }} />
+            </SmoothAside>
             <IncidentStoryline line={line} cameraName={cameraName} selectedId={focusId} cursor={Number.isFinite(shownEpoch) ? shownEpoch : null} timeZone={zone} onBar={jumpToBar} />
             {objects.length ? <section className="story-sightings" aria-label="Sightings">
               <div className="story-sightings-heading">
@@ -687,28 +695,20 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
               {incident.continuity_uncertain ? <p className="story-muted small">Some sightings may show the same subject.</p> : null}
               <ObjectCards objects={objects} selectedId={focusId} cameraName={cameraName} timeZone={zone} identities={cardNames} objectNames={faceObjects} onSelect={selectObject} />
             </section> : null}
-            {/* Stays mounted while a sighting is selected: it watches the analysis it may have started. */}
-            <aside className="story-aside" aria-label="Incident details" hidden={Boolean(selected)}>
-              <WhyPanel incident={incident} cameraName={cameraName} hasSightings={objects.length > 0}
-                onAnalysisDetail={(detail) => {
-                  // A read that started before a correction must not put the old evidence back.
-                  if (detail && !(Number(detail.revision) < Number(incidentRevisionRef.current || 0))) updateIncident(detail, currentId);
-                }} />
-            </aside>
           </div>
 
           <section className="story-more">
             <IncidentPeople incidentId={incident.incident_id || currentId} eventIds={incident.event_ids || (incident.events || []).map((event) => event.id)} revision={incident.revision} onNames={setFaceNames} onObjects={setFaceObjects} />
             <details>
-              <summary>Evidence images ({evidenceFrames.length})</summary>
+              <summary><ChevronRight size={14} aria-hidden="true" />Evidence images ({evidenceFrames.length})</summary>
               <div className="incident-detail-frames">
                 {evidenceFrames.map((frame, index) => <EvidenceImage key={frame.src} frame={frame} onClick={() => setSelectedFrame({ frames: evidenceFrames, index })} />)}
               </div>
               {!evidenceFrames.length ? <p>No evidence images are available.</p> : <p className="incident-detail-hint">Frames from expired recordings may be unavailable.</p>}
             </details>
-            {incident.speech ? <details><summary>Speech</summary><IncidentSpeechPanel incident={incident} timeZone={zone} /></details> : null}
+            {incident.speech ? <details><summary><ChevronRight size={14} aria-hidden="true" />Speech</summary><IncidentSpeechPanel incident={incident} timeZone={zone} /></details> : null}
             <details>
-              <summary>Activity, alert policy and corrections</summary>
+              <summary><ChevronRight size={14} aria-hidden="true" />Activity, alert policy and corrections</summary>
               <IncidentScenePanel compact key={incident.incident_id || incident.id} incident={incident} timeZone={zone} canCorrectIncident={canCorrectIncident}
                 cameraNameById={{ get: cameraName }} onChanged={(detail) => updateIncident(detail, currentId)}
                 onSelectEpisode={(episodeId) => { selectObject(null); startPlayback(segmentsFor(null).filter((item) => item.episodeId === episodeId)); }}

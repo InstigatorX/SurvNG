@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Incident page: tidier panel and disclosures.** A camera view waiting for
+  analysis is named on its button, which starts the analysis without also
+  saying **Analyze**, and the status line that repeated those buttons
+  ("Extra details waiting") is gone; an error and its **Retry** still show.
+  Going from a sighting back to **Why this is an incident** rolls the panel to
+  its new height, as opening a correction does. **Evidence images**,
+  **Speech** and **Activity, alert policy and corrections** open and close
+  with the same chevron, padding and closed height as the storyline.
 - **Incidents: the side-by-side viewer is removed.** The incident list is the
   gallery, and each incident has its own page. **Open viewer**, its paged rail,
   list and grid density, previous and next arrows and inspector are gone.
