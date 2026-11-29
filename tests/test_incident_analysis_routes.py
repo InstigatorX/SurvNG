@@ -134,7 +134,8 @@ def unanalyzed_manager(**options):
     manager.events.incident_analysis_status.return_value = {
         "camera_id": "gate", "status": "unavailable", "remaining": 0,
         "episodes": [{"camera_id": "gate", "admission": None, "status": "unavailable", "startable": True}]}
-    manager.events.incident_unanalyzed_views.return_value = [{"episode_id": "episode", "camera_id": "gate", "event_id": 7}]
+    manager.events.incident_unanalyzed_views.return_value = [
+        {"episode_id": "episode", "camera_id": "gate", "event_id": 7, "last_activity_epoch": 1767225700}]
     manager.events.get.return_value = {"id": 7, "created_at": "2026-01-01T00:00:00+00:00"}
     manager.workers["gate"].tracking_lifecycle.bookmark_scene_view = Mock(return_value=True)
     return manager
@@ -152,6 +153,7 @@ def test_starting_gives_an_unanalyzed_view_its_first_job_then_admits_it():
     manager.events.incident_unanalyzed_views.assert_called_once_with("incident", camera_ids={"gate"})
     bookmarked = manager.workers["gate"].tracking_lifecycle.bookmark_scene_view
     assert bookmarked.call_args.args[0] == 7 and bookmarked.call_args.args[1].timestamp() == 1767225600
+    assert bookmarked.call_args.args[2] == 1767225700
     manager.events.request_incident_analysis.assert_called_once_with("incident", camera_ids={"gate"})
     manager.workers["gate"].motion_incidents.notify_scene_analysis_requested.assert_called_once_with()
 

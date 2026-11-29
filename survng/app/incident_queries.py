@@ -582,7 +582,8 @@ class IncidentQueryService:
                 bookmark = getattr(manager.workers[view["camera_id"]].tracking_lifecycle, "bookmark_scene_view", None)
                 if event is None or not callable(bookmark):
                     continue
-                if bookmark(int(event["id"]), datetime.fromisoformat(str(event["created_at"]).replace("Z", "+00:00"))):
+                if bookmark(int(event["id"]), datetime.fromisoformat(str(event["created_at"]).replace("Z", "+00:00")),
+                            view.get("last_activity_epoch")):
                     enabled = True
         if request and enabled:
             try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import json
 import threading
 import uuid
@@ -12,6 +13,7 @@ from typing import Any, Callable, Protocol
 import numpy as np
 
 from .config import CameraConfig
+from .event_store.scenes import MAX_SCENE_EPISODE_SECONDS
 from .object_activity import ObjectActivityAttributor
 from .object_tracking import (
     CatchupFrameProvider,
@@ -113,12 +115,14 @@ class ObjectTrackingLifecycle:
                 return bool(self._session.config.enabled)
             return bool(self._trackable_objects(self._session, objects))
 
-    def bookmark_scene_view(self, event_id: int, event_at: datetime) -> bool:
+    def bookmark_scene_view(self, event_id: int, event_at: datetime, activity_through: float | None = None) -> bool:
         """Give a view that has no recorded-analysis job a deferred one.
 
-        Same window as an incident starting now would get. Deferred, so nothing
-        runs until someone asks for the incident's analysis; it never replaces
-        or restarts a job that exists.
+        The window starts where an incident starting at the view's first event
+        would, and runs through the view's last activity, as the later triggers
+        of a live incident would have extended it. Deferred, so nothing runs
+        until someone asks for the incident's analysis. A view that already has
+        a job is left exactly as it is.
         """
         with self.lifecycle_lock:
             session = self._session
@@ -130,7 +134,9 @@ class ObjectTrackingLifecycle:
                 else (event_at.timestamp(), event_at.timestamp() + session.config.max_session_seconds)
             )
             end = max(end, event_at.timestamp() + 45.0)
-            return self.scene_job_store.enqueue_scene_tracking(event_id, start, end, deferred=True) is not None
+            if activity_through is not None and math.isfinite(activity_through):
+                end = min(max(end, activity_through + 45.0), start + MAX_SCENE_EPISODE_SECONDS)
+            return self.scene_job_store.enqueue_scene_tracking(event_id, start, end, deferred=True, only_new=True) is not None
 
     def start_incident(
         self,
