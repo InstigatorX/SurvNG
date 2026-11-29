@@ -1,24 +1,40 @@
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from survng.app.events import EventStore
 from survng.app.faces import FaceStore
+from survng.app.manager import AppManager
+from survng.app.operations_routes import (
+    OperationsRouteDependencies,
+    StorageMaintenanceRequest,
+    create_operations_router,
+)
 from survng.app.recorder import Recorder
+from survng.app import storage_maintenance
 from survng.app.storage_maintenance import (
     DEFAULT_ORPHAN_MIN_AGE_SECONDS,
     StorageMaintenanceRunner,
     StorageReconciler,
 )
-from survng.app.config import MediaStorageConfig, MediaStorageLocationConfig
+from survng.app.config import (
+    AppConfig,
+    MediaStorageConfig,
+    MediaStorageLocationConfig,
+    primary_media_location,
+)
 from survng.app.media_storage import MediaStorageRegistry
+from survng.app.volume_identity import WITNESS_NAME
 
 
 class StorageReconcilerTest(unittest.TestCase):
@@ -604,6 +620,212 @@ class StorageReconcilerTest(unittest.TestCase):
             self.assertEqual(scan["repairs"]["orphan_media_deleted"], 0)
             self.assertTrue(orphan.is_file())
             self.assertIn("requires apply=true and full=true", scan["note"])
+
+
+class StorageRepairProductionWiringTest(unittest.TestCase):
+    """Repair through the admin route with a real manager's recorder and registry.
+
+    The manager owns one MediaStorageRegistry shared by the recorder's volume
+    gate and the reconciler. Each case puts the archive location into one
+    failure mode and requires that neither reference clearing nor orphan
+    reclaim acts on it; the healthy case must still repair.
+    """
+
+    def _repair_through_route(
+        self,
+        mode: str,
+    ) -> tuple[dict[str, object], Path, Path, str]:
+        root = Path(tempfile.mkdtemp(dir=self._tmp.name)).resolve()
+        media = root / "media"
+        external = root / "external"
+        media.mkdir()
+        external.mkdir()
+        archive_path = str(external)
+        if mode == "not_mounted_via_symlink":
+            (root / "archive-link").symlink_to(external, target_is_directory=True)
+            archive_path = str(root / "archive-link")
+        manager = AppManager(AppConfig(
+            storage_dir=str(media),
+            database_dir=str(root / "database"),
+            recording_index_dir=str(root / "recording-index"),
+            media_storage=MediaStorageConfig(locations=[
+                primary_media_location(str(media)),
+                MediaStorageLocationConfig(
+                    id="archive",
+                    path=archive_path,
+                    # A location that also records is the kind production
+                    # enrolls (Recorder.start -> note_mounted).
+                    roles=(
+                        ["recordings", "snapshots", "motion_audits"]
+                        if mode in {"identity_mismatch", "empty_filesystem"}
+                        else ["snapshots", "motion_audits"]
+                    ),
+                    enabled=mode != "disabled",
+                    require_mount=mode.startswith("not_mounted"),
+                ),
+            ]),
+        ))
+        self.addCleanup(manager.stop_all)
+        missing = external / "snapshots" / "gate" / "gone.jpg"
+        manager.events.add_event("gate", "object", snapshot_path=str(missing))
+        orphan = external / "snapshots" / "gate" / "orphan.jpg"
+        orphan.parent.mkdir(parents=True)
+        orphan.write_bytes(b"orphan")
+        old = time.time() - 3600
+        os.utime(orphan, (old, old))
+        if mode in {"identity_mismatch", "empty_filesystem"}:
+            # Enroll the archive as production does when a recorder starts on
+            # a mounted volume, then mount a different disk (other witness) or
+            # an empty one (no witness).
+            store = manager.recorder._volume_gate().store
+            with patch("survng.app.volume_identity._mounted", return_value=True):
+                store.note_mounted(external)
+            self.assertIsNotNone(store.get(external))
+            if mode == "identity_mismatch":
+                (external / WITNESS_NAME).write_text("another-disk")
+            else:
+                (external / WITNESS_NAME).unlink()
+
+        runner = StorageMaintenanceRunner()
+        router = create_operations_router(OperationsRouteDependencies(
+            get_manager=lambda: manager,
+            manager_lock=threading.RLock(),
+            log_rows=lambda: (),
+            storage_maintenance=runner,
+            request_server_restart=lambda: {},
+            product_update=None,  # type: ignore[arg-type]
+        ))
+        start = next(
+            route.endpoint for route in router.routes
+            if route.path == "/api/maintenance/storage" and "POST" in route.methods
+        )
+        request = StorageMaintenanceRequest(
+            apply=True,
+            full=True,
+            reclaim_orphans=True,
+            reclaim_dry_run=False,
+            orphan_min_age_seconds=600,
+        )
+        with ExitStack() as stack:
+            if mode.startswith("not_mounted"):
+                # Nothing below the archive is a mountpoint any more.
+                stack.enter_context(patch(
+                    "survng.app.media_storage.MediaStorageRegistry._has_mounted_ancestor",
+                    return_value=False,
+                ))
+                stack.enter_context(patch("survng.app.volume_identity._mounted", return_value=False))
+            if mode == "read_only":
+                real_access = os.access
+
+                def archive_not_writable(path, *args, **kwargs):
+                    if Path(path) == external:
+                        return False
+                    return real_access(path, *args, **kwargs)
+
+                stack.enter_context(patch("os.access", archive_not_writable))
+            if mode == "low_space":
+                stack.enter_context(patch(
+                    "survng.app.media_storage.shutil.disk_usage",
+                    return_value=SimpleNamespace(total=1000, used=900, free=100),
+                ))
+            if mode == "reappeared":
+                # The first stat saw the referenced file missing; it is back
+                # (or the stat was wrong) by the time the volume gate looks.
+                real_presence = storage_maintenance.path_presence
+                missing.parent.mkdir(parents=True, exist_ok=True)
+                missing.write_bytes(b"back")
+                stack.enter_context(patch.object(
+                    storage_maintenance, "path_presence",
+                    lambda path: "missing" if str(path) == str(missing) else real_presence(path),
+                ))
+            if mode == "transient_error":
+                # The referenced file errors throughout; the orphan errors
+                # only after a walk has nominated it, so the reclaim guard
+                # itself sees the EIO. (An EIO during the walk aborts the
+                # job before any deletion; that is covered by fail-closed
+                # job status, not by this case.)
+                real_stat = os.stat
+                walk = StorageReconciler._walk_incident_media_files
+
+                def stat_with_eio(path, *args, **kwargs):
+                    if str(path) == str(missing) or (str(path) == str(orphan) and walked.is_set()):
+                        raise OSError(errno.EIO, "Input/output error", str(path))
+                    return real_stat(path, *args, **kwargs)
+
+                def walk_then_fail(reconciler):
+                    walked.clear()
+                    files = walk(reconciler)
+                    walked.set()
+                    return files
+
+                walked = threading.Event()
+                stack.enter_context(patch("os.stat", stat_with_eio))
+                stack.enter_context(patch.object(
+                    StorageReconciler, "_walk_incident_media_files", walk_then_fail
+                ))
+            start(request)
+            deadline = time.monotonic() + 30
+            while runner.status()["status"] == "running":
+                self.assertLess(time.monotonic(), deadline, "storage repair did not finish")
+                time.sleep(0.02)
+        state = runner.status()
+        self.assertEqual(state["status"], "complete", state)
+        with sqlite3.connect(manager.events.db_path) as connection:
+            stored = connection.execute("SELECT snapshot_path FROM events").fetchone()[0]
+        return state["result"]["repairs"], missing, orphan, stored
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+
+    def _assert_preserved(self, mode: str) -> None:
+        repairs, missing, orphan, stored = self._repair_through_route(mode)
+        self.assertEqual(repairs["event_media_references_cleared"], 0)
+        self.assertGreaterEqual(repairs["media_references_skipped"], 1)
+        self.assertEqual(stored, str(missing))
+        self.assertEqual(repairs["orphan_media_deleted"], 0)
+        if mode != "transient_error":
+            # A stat error drops the file from the candidate list before the
+            # reclaim guard, so it is preserved without a skip count.
+            self.assertGreaterEqual(repairs["orphan_media_reclaim_skipped"], 1)
+        self.assertTrue(orphan.is_file())
+
+    def test_required_mount_absent_preserves_media(self) -> None:
+        self._assert_preserved("not_mounted")
+
+    def test_required_mount_absent_preserves_media_when_configured_through_symlink(self) -> None:
+        self._assert_preserved("not_mounted_via_symlink")
+
+    def test_disabled_location_preserves_media(self) -> None:
+        self._assert_preserved("disabled")
+
+    def test_wrong_disk_at_mountpoint_preserves_media(self) -> None:
+        self._assert_preserved("identity_mismatch")
+
+    def test_empty_filesystem_at_mountpoint_preserves_media(self) -> None:
+        self._assert_preserved("empty_filesystem")
+
+    def test_transient_os_error_preserves_media(self) -> None:
+        self._assert_preserved("transient_error")
+
+    def test_read_only_location_preserves_media(self) -> None:
+        self._assert_preserved("read_only")
+
+    def test_reference_is_kept_when_the_gate_finds_the_file_present(self) -> None:
+        repairs, missing, _orphan, stored = self._repair_through_route("reappeared")
+        self.assertEqual(repairs["event_media_references_cleared"], 0)
+        self.assertGreaterEqual(repairs["media_references_skipped"], 1)
+        self.assertEqual(stored, str(missing))
+        self.assertTrue(missing.is_file())
+
+    def test_healthy_location_still_repairs(self) -> None:
+        for mode in ("healthy", "low_space"):
+            with self.subTest(mode=mode):
+                repairs, _missing, orphan, stored = self._repair_through_route(mode)
+                self.assertEqual(repairs["event_media_references_cleared"], 1)
+                self.assertEqual(stored, "")
+                self.assertEqual(repairs["orphan_media_deleted"], 1)
+                self.assertFalse(orphan.exists())
 
 
 if __name__ == "__main__":

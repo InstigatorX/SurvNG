@@ -21,6 +21,13 @@ RECENT_MEDIA_SECONDS = 60.0
 # Age gate for opt-in orphan reclaim (crash debris between write and DB commit).
 DEFAULT_ORPHAN_MIN_AGE_SECONDS = 86400 * 7
 QUICK_MEDIA_REFERENCE_LIMIT = 500
+# Location states in which the configured directory exists, any required
+# mount is present, the location is enabled, and the service can write it.
+# "unavailable" (disabled, missing directory, stat failure) and "not_mounted"
+# block repair, and so does "read_only": the mountpoint an absent disk leaves
+# behind is typically a directory the service cannot write, and a filesystem
+# remounted read-only after errors is no basis for destructive repair.
+VOLUME_CONFIRMED_LOCATION_STATES = frozenset({"online", "low_space", "full"})
 # Owners of snapshot files that are not always copied onto events.snapshot_path.
 # This matches EventStore._delete_snapshot_if_unreferenced, plus the retention
 # registry (scene_snapshot_assets), which can be the only row for a supporting
@@ -250,9 +257,43 @@ class StorageReconciler:
         raw_path = str(path_value or "").strip()
         return bool(raw_path) and self._media_verdict(raw_path) == "confirmed_absent"
 
-    def _media_location_blocks_clear(self, path_value: object) -> bool:
-        """Refuse to clear references when the expected volume cannot be confirmed."""
-        return self._media_verdict(path_value) not in {"present", "confirmed_absent"}
+    def _media_location_blocks(self, path_value: object, *, expected: str) -> bool:
+        """Refuse a destructive step unless the expected volume confirms *expected*.
+
+        ``expected`` is "confirmed_absent" before clearing a reference and
+        "present" before deleting a file, so a file that reappears (or a
+        verdict that disagrees with the earlier stat) is never acted on.
+        Both checks must pass. The volume gate confirms the file against the
+        expected disk; the registry state covers what the gate does not judge
+        (a disabled location, a required mount that is absent) and keeps
+        repair from acting where every other media writer already refuses.
+        """
+        if self._media_verdict(path_value) != expected:
+            return True
+        return not self._media_location_confirmed(path_value)
+
+    def _media_location_confirmed(self, path_value: object) -> bool:
+        """Return whether every location containing the path reports its volume present.
+
+        Every containing location is checked, so a nested root on a disk that
+        is absent is not masked by an online parent location. A path outside
+        every location is left to the volume gate, which refuses it when the
+        recorder has the registry.
+        """
+        if self.media_storage is None:
+            return True
+        try:
+            resolved = self._media_path(path_value).resolve(strict=False)
+            for location_id, root in self.media_storage._roots.items():
+                try:
+                    resolved.relative_to(root)
+                except ValueError:
+                    continue
+                if self.media_storage.status(location_id).state not in VOLUME_CONFIRMED_LOCATION_STATES:
+                    return False
+        except OSError:
+            return False
+        return True
 
     def _display_path(self, path_value: object) -> str:
         path = self._media_path(path_value)
@@ -563,7 +604,7 @@ class StorageReconciler:
             if index % 100 == 0:
                 self._report("Reclaiming orphan incident media", index, len(candidates))
             presence = path_presence(path)
-            if presence != "present" or self._media_location_blocks_clear(path):
+            if presence != "present" or self._media_location_blocks(path, expected="present"):
                 skipped += 1
                 continue
             size = self._file_size(path)
@@ -594,7 +635,7 @@ class StorageReconciler:
             self._raise_if_cancelled()
             presence = path_presence(self._media_path(reference["path"]))
             if presence == "missing":
-                if self._media_location_blocks_clear(reference["path"]):
+                if self._media_location_blocks(reference["path"], expected="confirmed_absent"):
                     skipped += 1
                 else:
                     missing.append(reference)

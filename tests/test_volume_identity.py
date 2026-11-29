@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from survng.app.config import MediaStorageConfig, MediaStorageLocationConfig
+from survng.app.media_storage import MediaStorageRegistry
 from survng.app.recording_process.recorder import Recorder
 from survng.app.volume_identity import (
     VolumeGate,
@@ -188,6 +190,28 @@ class VolumeIdentityTests(unittest.TestCase):
                 remaining = connection.execute("SELECT COUNT(*) FROM recordings").fetchone()[0]
         self.assertEqual(removed, 0)
         self.assertEqual(remaining, 1)
+
+    def test_required_mount_applies_to_locations_configured_through_a_symlink_or_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            disk = root / "disk"
+            disk.mkdir()
+            (root / "link").symlink_to(disk, target_is_directory=True)
+            clip = disk / "recordings" / "gate" / "clip.mp4"
+            for configured in (str(root / "link"), "~/disk"):
+                with self.subTest(configured=configured), patch.dict(os.environ, {"HOME": str(root)}):
+                    registry = MediaStorageRegistry(root, MediaStorageConfig(locations=[
+                        MediaStorageLocationConfig(id="archive", path=configured, require_mount=True),
+                    ]))
+                    gate = VolumeGate(VolumeIdentityStore(root / "volume-identity.sqlite3"), media_storage=registry)
+                    with (
+                        patch("survng.app.volume_identity._mounted", return_value=False),
+                        patch.object(MediaStorageRegistry, "_has_mounted_ancestor", return_value=False),
+                    ):
+                        self.assertEqual(registry.status("archive").state, "not_mounted")
+                        self.assertEqual(gate.verdict(clip), "unavailable")
+                    with patch("survng.app.volume_identity._mounted", return_value=True):
+                        self.assertEqual(gate.verdict(clip), "confirmed_absent")
 
 
 if __name__ == "__main__":
