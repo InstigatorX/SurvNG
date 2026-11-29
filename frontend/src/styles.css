@@ -1583,18 +1583,7 @@ p {
   display: none;
 }
 
-.incident-technical-details {
-  border-bottom: 1px solid var(--line);
-  padding: 10px 0;
-}
 
-.incident-technical-details summary {
-  color: var(--muted);
-  cursor: pointer;
-  font-size: var(--text-xs);
-  font-weight: 850;
-  text-transform: uppercase;
-}
 
 .incident-technical-body {
   display: grid;
@@ -13891,21 +13880,6 @@ html.zone-vertex-dragging .zone-canvas-media circle {
 }
 
 
-.incident-ask-assistant {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-height: 36px;
-  width: fit-content;
-  border: 1px solid rgba(45, 212, 191, 0.4);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--active) 40%, transparent);
-  color: var(--active-ink);
-  font-size: var(--text-xs);
-  font-weight: 700;
-  padding: 0 10px;
-}
 
 .incident-current-summary h4 {
   margin: 10px 0 5px;

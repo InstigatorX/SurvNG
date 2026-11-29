@@ -766,9 +766,12 @@ async function viewerToolsChecks(width) {
   for (const withData of [false, true]) {
     const page = await browser.newPage({ viewport: { width, height: 900 } });
     page.setDefaultTimeout(10000);
-    const errors = [], posts = [], relatedRequests = [];
+    const errors = [], posts = [], relatedRequests = [], traceRequests = [], visualSearches = [], chats = [];
     page.on("pageerror", (error) => errors.push(error.message));
     const incident = storyIncident();
+    // With data: a saved snapshot and searchable sightings. Without: neither, and a viewer's session.
+    if (withData) incident.snapshot_path = "available";
+    else for (const object of incident.scene_objects) object.source_event_id = null;
     if (withData) incident.events[0].object_tracking = { state: "complete", frame_width: 1280, frame_height: 720, sample_fps: 2,
       window_start_epoch: BASE, window_end_epoch: BASE + 60, analyzed_through: new Date((BASE + 45) * 1000).toISOString(),
       tracks: [{ track_id: 1, label: "car", box: { x1: 154, y1: 288, x2: 486, y2: 533 } }] };
@@ -779,7 +782,23 @@ async function viewerToolsChecks(width) {
       const url = new URL(route.request().url());
       const path = url.pathname;
       if (route.request().method() === "POST") posts.push(path);
-      if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
+      if (path.endsWith("/auth/session")) return route.fulfill({ json: withData ? { enabled: false }
+        : { enabled: true, user: { id: "u2", username: "viewer", display_name: "Viewer", role: "viewer" } } });
+      if (path.endsWith("/cross-camera-trace")) {
+        traceRequests.push(path);
+        return withData
+          ? route.fulfill({ json: { summary: "One match on another camera.", matches: [{ event_id: 931, camera_id: "front-door", start_at: incident.start_at, match_strength: "appearance_similarity", appearance_similarity: .8 }], limitations: [] } })
+          : route.fulfill({ status: 503, json: { detail: "Cross-camera trace is busy" } });
+      }
+      if (path.endsWith("/semantic-search/visual")) {
+        visualSearches.push(JSON.parse(route.request().postData() || "{}"));
+        return route.fulfill({ json: { results: [] } });
+      }
+      if (path.endsWith("/assistant/status")) return route.fulfill({ json: { configured: true, fast_model: "test", reasoning_model: "test" } });
+      if (path.endsWith("/assistant/chat")) {
+        chats.push(JSON.parse(route.request().postData() || "{}"));
+        return route.fulfill({ json: { message: "The car arrived and stayed." } });
+      }
       if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
       if (path.endsWith("/api/config")) return route.fulfill({ json: config });
       if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision }, camera_name: "Front Driveway" } });
@@ -847,7 +866,8 @@ async function viewerToolsChecks(width) {
     await page.mouse.wheel(0, -240);
     await page.locator(".story-frame-image.zoomed").waitFor();
     assert.equal(await page.evaluate(() => scrollY), scrollBefore, "zooming does not scroll the page");
-    await picture.dblclick();
+    // Away from the boxes: a searchable sighting's box is a button.
+    await page.mouse.dblclick(box.x + box.width * .85, box.y + box.height * .3);
     await page.waitForFunction(() => !document.querySelector(".story-frame-image.zoomed"));
 
     // Related incidents: asked for only when opened; a match opens in the preview and closing it comes back.
@@ -865,14 +885,127 @@ async function viewerToolsChecks(width) {
     await preview.waitFor({ state: "detached" });
     assert.match(page.url(), new RegExp(`/incidents/${incident.incident_id}$`), "the incident page stays open");
 
+    // Snapshot download: the representative event's saved snapshot, or disabled with a reason.
+    const snapshot = page.locator(".story-frame-tools").getByRole(withData ? "link" : "button", { name: "Download snapshot" });
+    await snapshot.waitFor();
+    if (withData) {
+      assert.equal(await snapshot.getAttribute("href"), "/survng/api/events/930/snapshot.jpg?download=true");
+      assert.notEqual(await snapshot.getAttribute("download"), null);
+    } else {
+      assert.equal(await snapshot.isDisabled(), true);
+      assert.match(await snapshot.getAttribute("title"), /no saved snapshot/);
+    }
+
+    // Technical details: closed by default; counts, times, the shown boxes and the loaded picture's size.
+    const technical = page.locator(".story-more > details", { has: page.getByText("Technical details", { exact: true }) });
+    assert.equal(await technical.evaluate((details) => details.open), false, "technical details start closed");
+    await technical.locator("summary").click();
+    const technicalText = await technical.innerText();
+    assert.match(technicalText, /Events\s+2/);
+    assert.match(technicalText, /Car: 154, 288 → 486, 533/);
+    assert.match(technicalText, /Loaded image\s+1280 × 800 px/);
+    await technical.locator("summary").click();
+
+    // Clicking a box opens the sighting's own Find similar; without a searchable sighting no box is a button.
+    const boxButtons = picture.locator(".story-box-hit");
+    if (!withData) assert.equal(await boxButtons.count(), 0, "no searchable sighting, no box button");
+    else {
+      await picture.getByRole("button", { name: "Find similar to Car" }).click();
+      const aside = page.getByRole("complementary", { name: "Selected sighting" });
+      await aside.getByText("No similar incidents in the indexes yet.").waitFor();
+      assert.equal(await aside.getByRole("button", { name: "Find similar", exact: true }).getAttribute("aria-pressed"), "true", "the sighting's own Find similar is on");
+      assert.equal(visualSearches.length, 1);
+      assert.equal(visualSearches[0].event_id, 900);
+      await page.getByRole("button", { name: "Clear selection" }).click();
+      await asideSettled(page);
+    }
+
+    // Cross-camera trace: asked for only when opened; a match opens in the preview, an error is shown.
+    const trace = page.locator(".story-more > details", { has: page.getByText("Cross-camera trace", { exact: true }) });
+    assert.equal(traceRequests.length, 0, "the trace is not fetched until opened");
+    await trace.locator("summary").click();
+    if (withData) {
+      const match = trace.getByRole("button", { name: /Front Door/ });
+      await match.waitFor();
+      assert.match(await trace.innerText(), /Visually similar 80%/);
+      await match.click();
+      await page.getByRole("dialog", { name: "Incident preview" }).waitFor();
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog", { name: "Incident preview" }).waitFor({ state: "detached" });
+    } else {
+      await trace.getByRole("alert").filter({ hasText: "Cross-camera trace is busy" }).waitFor();
+    }
+    assert.equal(traceRequests.length, 1);
+
+    // Measured once nothing is moving.
+    await asideSettled(page);
+    await page.waitForFunction(() => !document.getAnimations().some((animation) => animation.playState === "running"));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `nothing overflows sideways at ${width} px`);
-    assert.deepEqual(posts, [], "nothing here asks for incident analysis");
+
+    // Ask assistant: not for viewers; otherwise the assistant opens with this incident as its context.
+    const ask = page.getByRole("button", { name: "Ask assistant" });
+    if (!withData) {
+      assert.equal(await ask.count(), 0, "viewers have no assistant");
+      assert.equal(await page.locator(".assistant-launcher").count(), 0);
+    } else {
+      assert.equal(await page.locator(".assistant-launcher").count(), 0, "no assistant until asked");
+      await ask.click();
+      await page.getByText("The car arrived and stayed.").waitFor();
+      assert.equal(chats.length, 1);
+      assert.equal(chats[0].message, "Analyze this incident");
+      assert.equal(chats[0].context.page, "incidents");
+      assert.equal(chats[0].context.incident_event_id, 930);
+      assert.equal(chats[0].context.camera_id, "front-driveway");
+      await page.getByRole("button", { name: "Close SurvNG Assistant" }).first().click();
+    }
+
+    assert.deepEqual(posts.filter((path) => /\/api\/incidents\/[^/]+\/analysis$/.test(path)), [], "nothing here asks for incident analysis");
+    assert.deepEqual(posts.filter((path) => !/\/semantic-search\/visual$|\/assistant\/chat$/.test(path)), [], "the only requests sent are the ones asked for");
     assert.deepEqual(errors, []);
     await page.close();
   }
 }
 
+// Signing out leaves the incident page before the logout request, so no picture
+// is asked for after it (the logout response empties the browser cache), and
+// then reloads: the login screen comes from a fresh session read.
+async function signOutChecks() {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(10000);
+  const incident = storyIncident();
+  let signedIn = true, loggedOut = false, sessionReads = 0;
+  const afterLogout = [];
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (loggedOut && !path.endsWith("/auth/session")) afterLogout.push(path);
+    if (path.endsWith("/auth/session")) {
+      sessionReads += 1;
+      return route.fulfill({ json: signedIn ? { enabled: true, user: { id: "u1", username: "admin", display_name: "Admin", role: "admin" } } : { enabled: true, user: null } });
+    }
+    if (path.endsWith("/auth/logout")) { signedIn = false; loggedOut = true; return route.fulfill({ json: { ok: true }, headers: { "Clear-Site-Data": '"cache"' } }); }
+    if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
+    if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision }, camera_name: "Front Driveway" } });
+    if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: queueFor(incident.incident_id) });
+    if (path.includes("/incidents/observations/") || path.endsWith(".jpg")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(`${origin}/survng/incidents/${incident.incident_id}`);
+  await page.locator(".story-frame-image img").waitFor();
+  await page.getByRole("button", { name: "Account: Admin" }).click();
+  // The sign-in screen shows at once; the reload follows the logout reply and reads the session afresh.
+  const reread = page.waitForRequest((request) => loggedOut && request.url().endsWith("/api/auth/session"));
+  await page.getByRole("menuitem", { name: "Sign out" }).click();
+  await reread;
+  await page.waitForLoadState("load");
+  await page.locator(".login-submit").waitFor();
+  assert.ok(sessionReads >= 2);
+  assert.match(page.url(), new RegExp(`/survng/incidents/${incident.incident_id}$`), "the reload stays on the same address under the base path");
+  assert.deepEqual(afterLogout, [], "nothing is requested after logout, so the cleared cache is not filled again");
+  await page.close();
+}
+
 try {
+  await signOutChecks();
   await reviewToolsChecks();
   await onDemandStartChecks();
   await viewerToolsChecks(1440);

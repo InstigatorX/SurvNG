@@ -427,3 +427,36 @@ export function cropBackgroundStyle(observation, aspect = 1, padding = 0.25) {
     backgroundPosition: `${fw < 1 ? (left / width) / (1 - fw) * 100 : 0}% ${fh < 1 ? (top / height) / (1 - fh) * 100 : 0}%`,
   };
 }
+
+// Find similar starts from the object's own detection: its source event and
+// its index there. A sighting card and a click on its box both need this.
+export function canFindSimilar(object) {
+  return Boolean(object?.source_event_id) && Number.isInteger(object?.object_index);
+}
+
+// A box on the picture opens Find similar for its sighting. Uncertain sightings
+// open their correction instead, which has no Find similar.
+export function boxFindsSimilar(object) {
+  return canFindSimilar(object) && objectKind(object) !== "uncertain";
+}
+
+// The event whose saved snapshot the picture's download button offers: the
+// incident's representative event, when the incident has a saved snapshot.
+// No version is sent, so the download is always the current file.
+export function snapshotDownloadEvent(incident) {
+  const id = Number(incident?.representative_event_id);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const event = (incident.events || []).find((item) => Number(item?.id) === id);
+  return incident.snapshot_path || incident.image_available || event?.snapshot_path ? { id } : null;
+}
+
+// What the assistant is told when asked about this incident from its page.
+export function incidentAssistantContext(incident) {
+  const eventId = Number(incident?.representative_event_id || incident?.events?.[0]?.id);
+  return {
+    page: "incidents",
+    camera_id: String(incident?.camera_id || ""),
+    incident_event_id: Number.isInteger(eventId) && eventId > 0 ? eventId : null,
+    filters: incident?.incident_id ? { incident_id: String(incident.incident_id) } : {},
+  };
+}

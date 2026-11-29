@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Incident page: cross-camera trace, technical details, snapshot download,
+  Ask assistant and click-a-box Find similar.** These were the remaining
+  incident viewer tools, which until now could not be reached anywhere. Each
+  moved to the incident page.
+  - **Cross-camera trace** and **Technical details** are closed disclosures
+    under the player. The trace is looked up only when you open it, and a match
+    opens in the incident preview.
+  - **Snapshot** in the lower right of the picture downloads the saved
+    snapshot. It is greyed out, with the reason, when there is none.
+  - Clicking a searchable object's box opens that sighting's own **Find
+    similar**.
+  - **Ask assistant**, which viewers do not see, opens the assistant with the
+    incident as its context. The assistant panel appears on the incident page
+    only after you ask.
+  - None of these starts incident analysis.
+  - The unmounted viewer code in `IncidentCard.jsx` no longer has these parts.
+    Its trace panel moved to `CrossCameraTrace.jsx`, and its technical details
+    moved to `IncidentTechnicalDetails.jsx`.
 - **Incident page: replay analysis, related incidents, zoom and zones.** What
   the side-by-side viewer offered here moves to the incident page.
   **Replay analysis** (closed by default, under the storyline) draws the
@@ -129,6 +147,17 @@
   the ±10 s skips, or `,` and `.`), with exact server-decoded frames and their
   time to the millisecond. New endpoints `recordings/frames.json` and
   `recordings/frame.jpg`; see `docs/recording-frame-api.md`.
+- Cached incident pictures: a thumbnail or snapshot whose URL names its file
+  version (`s=`) is now kept by the browser for 30 days instead of a year
+  (`Cache-Control: private, max-age=2592000, immutable`). Signing out,
+  terminating your own session or deleting your own account answers with
+  `Clear-Site-Data: "cache"`, so the browser empties its HTTP cache for the
+  SurvNG origin. A browser whose session was ended elsewhere is sent the same
+  header the next time it reads its session, which also removes its stale
+  cookie. Sign-out leaves the page and stops its loads before logging out, then
+  reloads. Browsers act on that header
+  over HTTPS or on localhost only; elsewhere, and after a session expires,
+  cached pictures last at most 30 days. See `docs/guide/access.md`.
 
 ## SurvNG v1.2
 

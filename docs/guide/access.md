@@ -28,6 +28,14 @@ To go back to an open LAN console, turn off **Require sign-in** and Save, then d
 
 Passwords are stored as scrypt hashes. SurvNG never writes the password itself into `config.json`. Changing a password signs out that user’s other browsers.
 
+## Sign-out and cached pictures
+
+To keep the incident gallery fast, the browser keeps incident thumbnails and observation snapshots whose address names the picture's file version, and shows them again **for up to 30 days** without asking SurvNG. Those copies are private to the browser profile; shared proxies are told not to keep them. Other incident pictures are checked with SurvNG on every use, and some recording and face images are kept for up to a day.
+
+**Sign out** removes the session cookie and tells the browser to empty its HTTP cache for the SurvNG address (`Clear-Site-Data: "cache"`), then reloads the page. The cache is also emptied when you terminate your own session under **Admin → Access → Sessions**, or delete your own account. A browser whose session was ended elsewhere also empties it: an administrator may have terminated it from another browser or removed the user, or a password change may have signed it out. This happens the next time that browser contacts SurvNG, when it is sent to the sign-in screen and its leftover session cookie is removed. Sign-out clears only the cache, not cookies or saved browser storage: those belong to the whole address, so clearing them would also sign you out of other applications served from the same host under another path and reset per-browser settings such as theme, text size and font. Emptying the cache does affect other applications on the same host and port: their cached files are fetched again.
+
+Browsers act on `Clear-Site-Data` only over **HTTPS** or on `localhost`. Over plain HTTP from another computer, sign-out still ends the session, but pictures already in the cache stay there until they expire. Pictures also stay cached, for at most 30 days, when a session simply expires (the cookie then expires with it, so SurvNG cannot tell that browser), or when a browser whose session was ended elsewhere never contacts SurvNG again. Support for `Clear-Site-Data` depends on the browser and its version; older browsers ignore it, and the 30-day limit still applies. On a shared computer, use HTTPS and sign out, or use a private window.
+
 ## Internet and nginx
 
 Sign-in must be on before the port is public. SurvNG trusts `X-Forwarded-Proto` and `X-Forwarded-For` only from the addresses in **Trusted reverse proxies** (default: this computer’s localhost). If nginx is on another server, list that server’s IP there, and do not bind SurvNG to loopback.

@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
 import { CircleAlert } from "lucide-react";
 
 import "./typeScale.css";
@@ -90,6 +91,10 @@ function App() {
   const page = workspace?.id || "not-found";
   const canonicalPath = canonicalWorkspaceUrl(pathname, window.location.search, window.location.hash);
   const [assistantContext, setAssistantContext] = useState({ page });
+  // The incident page has no assistant until someone asks from it; then the
+  // panel opens with that incident as its context.
+  const [incidentAssistant, setIncidentAssistant] = useState(false);
+  const [incidentAssistantContext, setIncidentAssistantContext] = useState(null);
   const viewer = session?.user?.role === "viewer";
   function askAssistant(prompt) {
     setAssistantAsk({ id: Date.now(), prompt: String(prompt || "").trim() || "Analyze this incident" });
@@ -105,8 +110,22 @@ function App() {
     }
   }
   async function signOut() {
-    await fetch("/api/auth/logout", { method: "POST" });
-    setSession((current) => ({ ...(current || {}), user: null, enabled: true, bootstrap_required: false }));
+    // Leave the signed-in page first (committed now, not on the next render)
+    // and stop what it is still loading, so no picture answered after logout
+    // can go back into the browser cache that the logout response empties.
+    flushSync(() => setSession((current) => ({ ...(current || {}), user: null, enabled: true, bootstrap_required: false })));
+    window.stop();
+    let answered = false;
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+      answered = true;
+    } catch {
+      // Unreachable server: the session could not be ended here. Stay on the
+      // sign-in screen, as before; a reload would show the browser's error page.
+    }
+    // A fresh page drops everything the old one held. If logout was refused,
+    // it shows that the session is still open.
+    if (answered) window.location.reload();
   }
   useEffect(() => {
     void loadSession();
@@ -152,9 +171,12 @@ function App() {
   const detailMatch = pathname.match(/^\/incidents\/(incident-[^/]+)\/?$/);
   if (detailMatch) {
     // The incident detail lives inside the workspace shell (top navigation,
-    // Incidents active) but without the assistant panel.
+    // Incidents active). The assistant panel appears only once "Ask assistant"
+    // is used there, and never for viewers, as on the other pages.
     return <RuntimeStateProvider><Shell page="incidents" theme={theme} textSize={textSize} interfaceFont={interfaceFont} recordingContext={recordingContext} session={session} onSignOut={() => void signOut()}>
-      <Suspense fallback={<WorkspaceFallback />}><IncidentDetailPage incidentId={(() => { try { return decodeURIComponent(detailMatch[1]); } catch { return detailMatch[1]; } })()} timeZone={timeZone} canCorrectIncident={!viewer} /></Suspense>
+      <Suspense fallback={<WorkspaceFallback />}><IncidentDetailPage incidentId={(() => { try { return decodeURIComponent(detailMatch[1]); } catch { return detailMatch[1]; } })()} timeZone={timeZone} canCorrectIncident={!viewer}
+        onAskAssistant={viewer ? null : (prompt) => { setIncidentAssistant(true); askAssistant(prompt); }} onAssistantContextChange={setIncidentAssistantContext} /></Suspense>
+      {!viewer && incidentAssistant ? <AssistantPanel pageContext={incidentAssistantContext || { page: "incidents" }} timeZone={timeZone} askRequest={assistantAsk} onAskRequestHandled={() => setAssistantAsk(null)} /> : null}
     </Shell></RuntimeStateProvider>;
   }
   const workspacePage = viewer && page === "admin" ? "live" : page;

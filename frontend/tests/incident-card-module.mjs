@@ -39,7 +39,21 @@ assert.match(replayAnalysis, /export function ReplayAnalysisControls\(/);
 assert.doesNotMatch(incidentCard, /export function RelatedAppearanceIncidents\(|<h3>Replay analysis<\/h3>\s*<div className="incident-analysis-modes"/);
 assert.match(incidentCard, /import \{ RelatedAppearanceIncidents \} from "\.\/RelatedIncidents\.jsx"/);
 assert.match(incidentPage, /<RelatedAppearanceIncidents[\s\S]*<ReplayAnalysisControls|<ReplayAnalysisControls[\s\S]*<RelatedAppearanceIncidents/);
-assert.match(incidentCard, /export function CrossCameraTracePanel\(/);
+// The cross-camera trace, technical details, snapshot download and Ask
+// assistant moved to the incident page; the unmounted inspector no longer has them.
+const crossCameraTrace = readFileSync(join(directory, "../src/incidents/CrossCameraTrace.jsx"), "utf8");
+const technicalDetails = readFileSync(join(directory, "../src/incidents/IncidentTechnicalDetails.jsx"), "utf8");
+assert.match(crossCameraTrace, /export function CrossCameraTracePanel\(/);
+assert.match(technicalDetails, /export function IncidentTechnicalDetails\(/);
+assert.doesNotMatch(incidentCard, /CrossCameraTracePanel|incident-technical-details|eventSnapshotDownloadUrl|onAskAssistant|incident-ask-assistant/);
+assert.match(incidentPage, /import \{ CrossCameraTracePanel \} from "\.\/CrossCameraTrace\.jsx"/);
+assert.match(incidentPage, /<CrossCameraTracePanel[\s\S]*headingHidden/);
+assert.match(incidentPage, /<IncidentTechnicalDetails /);
+assert.match(incidentPage, /eventSnapshotDownloadUrl\(snapshotEvent\)/);
+assert.match(incidentPage, /onAskAssistant\("Analyze this incident"\)/);
+// A box on the picture reaches the sighting's own Find similar, not a second search.
+assert.match(incidentPage, /similarRequest=\{similarRequest\}/);
+assert.equal((incidentPage.match(/<VisualSimilarIncidents/g) || []).length, 0);
 assert.doesNotMatch(incidentCard, /export function IncidentListItem\(/);
 assert.doesNotMatch(incidentCard, /export function IncidentClipLayer\(/);
 assert.doesNotMatch(incidentCard, /prefersNativeMobilePlayback\(\)/);

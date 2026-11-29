@@ -105,13 +105,19 @@ def test_a_different_thumbnail_size_is_a_different_image(tmp_path):
     assert routes["event_thumbnail"](7, v="1", width=240, request=asked).status_code == 200
 
 
-def test_a_request_that_pins_the_file_version_may_be_kept_for_good(tmp_path):
-    from survng.app.image_cache import image_version
+def test_a_request_that_pins_the_file_version_may_be_kept_for_thirty_days(tmp_path):
+    from survng.app.image_cache import IMMUTABLE_IMAGE, PINNED_IMAGE_MAX_AGE_SECONDS, image_version
     routes, event = _routes(tmp_path)
     source = tmp_path / "snapshots" / "frame.png"
     pinned = image_version(source)
-    keep = "private, max-age=31536000, immutable"
-    assert routes["event_thumbnail"](7, v="1", s=pinned, width=160).headers["cache-control"] == keep
+    # Thirty days, not a year: signing out clears the browser cache, and this
+    # bounds what is left where it cannot (expiry, plain HTTP).
+    assert PINNED_IMAGE_MAX_AGE_SECONDS == 30 * 24 * 60 * 60
+    keep = "private, max-age=2592000, immutable"
+    assert IMMUTABLE_IMAGE == keep
+    kept = routes["event_thumbnail"](7, v="1", s=pinned, width=160)
+    assert kept.headers["cache-control"] == keep
+    assert "clear-site-data" not in kept.headers
     # Without the version, or with one that is no longer current, it is revalidated as before.
     assert routes["event_thumbnail"](7, v="1", width=160).headers["cache-control"] == "private, no-cache"
     assert routes["event_thumbnail"](7, v="1", s="0123456789abcdef", width=160).headers["cache-control"] == "private, no-cache"

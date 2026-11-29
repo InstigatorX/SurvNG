@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   analysisChips, cardIdentities, cardOrder, coverageChips, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
-  layoutStoryLane, nearestObservation, objectKind, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
+  layoutStoryLane, nearestObservation, objectKind, boxFindsSimilar, canFindSimilar, incidentAssistantContext, snapshotDownloadEvent, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
 } from "../src/incidentStory.mjs";
 import { BASE, CAMERAS, queueFor, storyIncident } from "./fixtures/incident-story.mjs";
 
@@ -142,5 +142,27 @@ assert.deepEqual(analysisChips({ episodes: [{ camera_id: "side-yard", status: "u
   { camera_id: "front-driveway", status: "unavailable", can_start: true }] }, cameraName).map((chip) => [chip.text, chip.start]),
 [["Front Door analysis incomplete", false], ["Front Driveway not analyzed", true]]);
 assert.deepEqual(analysisChips(null, cameraName), []);
+
+// Find similar needs the object's own detection; a box click also skips uncertain sightings.
+assert.equal(canFindSimilar(byLabel.person), true);
+assert.equal(boxFindsSimilar(byLabel.person), true);
+assert.equal(canFindSimilar(byLabel.dog), true);
+assert.equal(boxFindsSimilar(byLabel.dog), false, "an uncertain sighting's box opens its correction, which has no Find similar");
+assert.equal(canFindSimilar({ ...byLabel.car, source_event_id: null }), false);
+assert.equal(canFindSimilar({ ...byLabel.car, object_index: undefined }), false);
+assert.equal(canFindSimilar(null), false);
+
+// The snapshot download is the representative event's saved snapshot, only when there is one.
+assert.equal(snapshotDownloadEvent(incident), null, "no saved snapshot, nothing to download");
+assert.deepEqual(snapshotDownloadEvent({ ...incident, snapshot_path: "available" }), { id: 930 });
+assert.deepEqual(snapshotDownloadEvent({ ...incident, events: [{ id: 930, snapshot_path: "available" }] }), { id: 930 });
+assert.equal(snapshotDownloadEvent({ ...incident, snapshot_path: "available", representative_event_id: null }), null);
+assert.equal(snapshotDownloadEvent(null), null);
+
+// The assistant is told which incident the page shows.
+assert.deepEqual(incidentAssistantContext(incident), { page: "incidents", camera_id: "front-driveway", incident_event_id: 930, filters: { incident_id: "incident-story-1" } });
+assert.equal(incidentAssistantContext({ ...incident, representative_event_id: null }).incident_event_id, 930, "falls back to the first event");
+assert.equal(incidentAssistantContext({ camera_id: "x" }).incident_event_id, null);
+assert.deepEqual(incidentAssistantContext({ camera_id: "x" }).filters, {});
 
 console.log("incident story helpers passed");

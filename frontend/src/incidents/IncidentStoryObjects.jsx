@@ -4,7 +4,7 @@ import { formatTimeOnly } from "../shared/format.js";
 import { recordingPreviewUrl } from "../shared/mediaUrls.js";
 import { sceneEstablishmentText } from "../incidentScene.mjs";
 import {
-  analysisChips, cardOrder, coverageChips, cropBackgroundStyle, epochOf, establishmentReasonText, objectBestObservation, objectName, objectPath,
+  analysisChips, canFindSimilar, cardOrder, coverageChips, cropBackgroundStyle, epochOf, establishmentReasonText, objectBestObservation, objectName, objectPath,
   objectSummary, observationSnapshotUrl,
 } from "../incidentStory.mjs";
 import { VisualSimilarIncidents } from "./IncidentCard.jsx";
@@ -135,12 +135,17 @@ export function WhyPanel({ incident, cameraName, hasSightings, hidden = false, o
   </section>;
 }
 
-export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCorrect, onCorrect, onOpenEvent }) {
+// ``similarRequest`` ({ objectId, key }) opens Find similar for that object:
+// a click on its box in the picture asks for it.
+export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCorrect, onCorrect, onOpenEvent, similarRequest = null }) {
   const [similar, setSimilar] = useState(false);
   useEffect(() => setSimilar(false), [object.id]);
+  const searchable = canFindSimilar(object);
+  useEffect(() => {
+    if (searchable && similarRequest && String(similarRequest.objectId) === String(object.id)) setSimilar(true);
+  }, [similarRequest?.key, object.id]);
   const steps = objectPath(object, cameraName);
   const activeIndex = Math.max(0, steps.findIndex((step) => step.cameraId === activeCameraId));
-  const searchable = object.source_event_id && Number.isInteger(object.object_index);
   const title = `${objectName(object)} ${steps.length > 1 ? "· path across cameras" : "sighting"}`;
   const stepTime = (step) => `${formatTimeOnly(step.start, timeZone)}${step.end > step.start ? ` – ${formatTimeOnly(step.end, timeZone)}` : ""}${step.zones.length ? ` · ${step.zones.join(", ")} zone` : ""}`;
   return <section className="story-context" aria-label={title}>
