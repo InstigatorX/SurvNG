@@ -66,6 +66,16 @@ KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS = 6
 # factor of 1.18); a car turning out of its bay, or another vehicle in front
 # of it, changes its box by more than that before its centre has moved the
 # allowance. The production car's boxes were within 5% of the reference.
+#
+# A side may instead differ by as much as the centre may sit from the
+# reference (_footprint_offset_bound), whichever is larger. One edge erring by
+# that bound, the other held, changes the side by exactly that much and moves
+# the centre half as far, so the size test accepts no edge error that the
+# position test would refuse; a larger multiple would accept both edges
+# erring apart, a differently sized vehicle. It matters only for a side
+# shorter than five times the bound, where 1.2 is tighter: the flat production
+# car's 5.4% height (bound 0.0117) was sampled 0.0094 and 0.0099 shorter, a
+# factor of 1.21 and 1.23, with its centre on the reference.
 KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO = 1.2
 # IoU only confirms that the box is the remembered subject, with the
 # tracker's own same-object test. It is below the plain memory match of 0.72
@@ -169,14 +179,17 @@ def _sides_within(
     reference: tuple[float, float, float, float],
     box: tuple[float, float, float, float],
     ratio: float,
+    absolute: float,
 ) -> bool:
-    """Whether each side of ``box`` is within ``ratio`` of the reference side."""
+    """Whether each side of ``box`` is within ``ratio`` of the reference side,
+    or within ``absolute`` of it where that is wider."""
     for low, high in ((0, 2), (1, 3)):
         expected = reference[high] - reference[low]
         observed = box[high] - box[low]
         if expected <= 0.0 or observed <= 0.0:
             return False
-        if max(expected, observed) > ratio * min(expected, observed):
+        shorter, longer = sorted((expected, observed))
+        if longer > max(ratio * shorter, shorter + absolute):
             return False
     return True
 
@@ -904,7 +917,10 @@ class ObjectActivityAttributor:
             subject
             for subject in candidates
             if _center_offset(subject.box, box) <= _footprint_offset_bound(subject.box, jitter_allowance)
-            and _sides_within(subject.box, box, KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO)
+            and _sides_within(
+                subject.box, box, KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO,
+                _footprint_offset_bound(subject.box, jitter_allowance),
+            )
         ]
         if not matched:
             return False, 0, min(_center_offset(subject.box, box) for subject in candidates), None

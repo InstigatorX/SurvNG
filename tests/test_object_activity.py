@@ -6,6 +6,7 @@ import pytest
 
 from survng.app.object_activity import (
     ObjectActivityAttributor,
+    KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO,
     ObjectActivityRole,
     known_subject_jitter_allowance,
 )
@@ -956,3 +957,155 @@ def test_jitter_on_a_refinement_track_missed_in_its_first_sample_is_absorbed(mea
 
     assert admission.attribution.evidence.scene_context_jitter_absorbed is True
     assert admission.admitted is False
+
+
+# Round 4: the footprint's size test for a thin box. Two production samples
+# of the parked car at the reference box were shorter than it, bottom edge
+# held and top lowered, by a factor of 1.213 and 1.227.
+PRODUCTION_SHORT_SAMPLE_RATIOS = (1.213, 1.227)
+
+
+def reference_box_with(
+    reference: tuple[float, float, float, float],
+    *,
+    height_ratio: float = 1.0,
+    width_ratio: float = 1.0,
+) -> dict[str, float]:
+    """The reference box resized about its bottom centre, in 1000-px frame units."""
+    x1, y1, x2, y2 = reference
+    cx, width, height = (x1 + x2) / 2, (x2 - x1) * width_ratio, (y2 - y1) * height_ratio
+    return {"x1": (cx - width / 2) * 1000, "y1": (y2 - height) * 1000,
+            "x2": (cx + width / 2) * 1000, "y2": y2 * 1000}
+
+
+def credible_jitter(box: dict[str, float], thresholds: float) -> float:
+    """A displacement of ``thresholds`` movement thresholds of this box.
+
+    Above 1 it is credible movement, so only the jitter rule can make the
+    sighting scene context; up to 1.5 it is within the jitter allowance.
+    """
+    from survng.app.object_motion import temporal_object_motion_evidence
+
+    return thresholds * temporal_object_motion_evidence(night_car_at(box, 0.0)).movement_threshold
+
+
+def parked_at(reference: tuple[float, float, float, float], sightings: int = 8) -> ObjectActivityAttributor:
+    x1, y1, x2, y2 = (value * 1000 for value in reference)
+    attributor = ObjectActivityAttributor("enforce", "high")
+    for index in range(sightings):
+        attributor.admit(
+            [night_car_at({"x1": x1, "y1": y1, "x2": x2, "y2": y2}, 0.001)], {},
+            event_key=f"parked-{index}", observed_at_epoch=1000.0 + index * 60.0,
+        )
+    return attributor
+
+
+@pytest.mark.parametrize("thresholds", [1.05, 1.45])
+@pytest.mark.parametrize("ratio", PRODUCTION_SHORT_SAMPLE_RATIOS)
+def test_a_thin_car_sampled_shorter_on_its_footprint_is_absorbed(ratio, thresholds) -> None:
+    attributor = parked_at_production_reference()
+    before = remembered(attributor)
+    box = reference_box_with(PRODUCTION_REFERENCE_BOX, height_ratio=1 / ratio)
+
+    admission = attributor.admit(
+        [night_car_at(box, credible_jitter(box, thresholds))], {}, event_key="night",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    evidence = admission.attribution.evidence
+    assert evidence.reasons == ("sparse_jitter_on_known_scene_context",)
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert admission.admitted is False
+    assert evidence.scene_context_footprint_match is True
+    assert remembered(attributor) == before
+
+
+def test_the_shorter_sample_overlapping_the_reference_at_0_714_is_absorbed() -> None:
+    from survng.app.scene_context_memory import box_iou, normalized_box
+
+    attributor = parked_at_production_reference()
+    # Its recorded IoU of 0.714 needs a slightly narrower box as well, still
+    # well within the side ratio: 1 / (1.227 * 1.141) = 0.714.
+    box = reference_box_with(PRODUCTION_REFERENCE_BOX, height_ratio=1 / 1.227, width_ratio=1 / 1.141)
+    normalized = normalized_box({"box": box, "detection_frame_width": 1000, "detection_frame_height": 1000})
+    assert box_iou(PRODUCTION_REFERENCE_BOX, normalized) == pytest.approx(0.714, abs=0.001)
+
+    admission = attributor.admit([night_car_at(box, credible_jitter(box, 1.45))], {},
+                                 event_key="night", observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.evidence.scene_context_footprint_match is True
+    assert admission.attribution.evidence.reasons == ("sparse_jitter_on_known_scene_context",)
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+
+
+# A roughly square remembered box, 12% x 12% of the frame.
+SQUARE_REFERENCE_BOX = (0.40, 0.40, 0.52, 0.52)
+
+
+@pytest.mark.parametrize(
+    ("reference", "height_ratio", "width_ratio"),
+    [
+        # Another vehicle in the thin car's spot: a van, or a narrower or a
+        # wider vehicle, on the same centre.
+        (PRODUCTION_REFERENCE_BOX, 1.4, 1.0),
+        (PRODUCTION_REFERENCE_BOX, 1.0, 1 / 1.3),
+        (PRODUCTION_REFERENCE_BOX, 1.0, 1.3),
+        # The thin car's long side keeps the plain ratio.
+        (PRODUCTION_REFERENCE_BOX, 1.0, 1.21),
+        (PRODUCTION_REFERENCE_BOX, 1.0, 1 / 1.21),
+        # The same for a square box, whose sides all keep the ratio.
+        (SQUARE_REFERENCE_BOX, 1.4, 1.0),
+        (SQUARE_REFERENCE_BOX, 1.0, 1 / 1.3),
+        (SQUARE_REFERENCE_BOX, 1.0, 1.3),
+        (SQUARE_REFERENCE_BOX, 1.21, 1.0),
+        (SQUARE_REFERENCE_BOX, 1 / 1.21, 1.0),
+    ],
+    ids=["thin_van", "thin_narrower", "thin_wider", "thin_long_side_over_ratio",
+         "thin_long_side_under_ratio", "square_van", "square_narrower", "square_wider",
+         "square_over_ratio", "square_under_ratio"],
+)
+def test_another_vehicle_in_the_spot_is_not_absorbed(reference, height_ratio, width_ratio) -> None:
+    attributor = parked_at(reference)
+    before = remembered(attributor)
+    # Held on the reference centre, so only the size differs.
+    box = reference_box_with(reference, height_ratio=height_ratio, width_ratio=width_ratio)
+    shift = ((reference[3] - reference[1]) * (height_ratio - 1.0) / 2) * 1000
+    box = {**box, "y1": box["y1"] + shift, "y2": box["y2"] + shift}
+
+    # Credible movement within the allowance: only the footprint could absorb it.
+    admission = attributor.admit(
+        [night_car_at(box, credible_jitter(box, 1.3))], {}, event_key="other",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    audit = admission.attribution.evidence.as_dict()
+    assert audit["scene_context_footprint_match"] is False
+    assert audit["scene_context_jitter_absorbed"] is False
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.admitted is True
+    assert remembered(attributor) == before
+
+
+def test_a_side_is_bounded_by_the_ratio_or_the_centre_offset_bound() -> None:
+    from survng.app.object_activity import _footprint_offset_bound, _sides_within
+
+    reference = PRODUCTION_REFERENCE_BOX
+    absolute = _footprint_offset_bound(reference, known_subject_jitter_allowance(0.00778))
+    assert absolute == pytest.approx(0.01167, abs=1e-5)
+    x1, y1, x2, y2 = reference
+    ratio = KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO
+
+    def sides(dy1: float, dx2: float = 0.0) -> bool:
+        return _sides_within(reference, (x1, y1 + dy1, x2 + dx2, y2), ratio, absolute)
+
+    # The thin side (5.37%) may differ by the absolute bound, either way,
+    # which is more than the ratio allows it.
+    assert (y2 - y1) * (ratio - 1.0) < absolute
+    for sign in (1.0, -1.0):
+        assert sides(sign * (absolute - 1e-5))
+        assert not sides(sign * (absolute + 1e-5))
+    # The long side (18.7%) keeps the ratio, which is wider than the bound.
+    width = x2 - x1
+    assert sides(0.0, width * (ratio - 1.0) - 1e-5)
+    assert not sides(0.0, width * (ratio - 1.0) + 1e-5)
+    assert not sides(0.0, -(width - width / ratio) - 1e-5)
