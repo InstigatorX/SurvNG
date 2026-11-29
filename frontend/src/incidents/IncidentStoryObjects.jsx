@@ -1,10 +1,10 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { appUrl, fetch } from "../shared/api.js";
 import { formatTimeOnly } from "../shared/format.js";
 import { recordingPreviewUrl } from "../shared/mediaUrls.js";
 import { sceneEstablishmentText } from "../incidentScene.mjs";
 import {
-  cardOrder, coverageChips, cropBackgroundStyle, epochOf, establishmentReasonText, objectBestObservation, objectName, objectPath,
+  analysisChips, cardOrder, coverageChips, cropBackgroundStyle, epochOf, establishmentReasonText, objectBestObservation, objectName, objectPath,
   objectSummary, observationSnapshotUrl,
 } from "../incidentStory.mjs";
 import { VisualSimilarIncidents } from "./IncidentCard.jsx";
@@ -65,25 +65,72 @@ function alertChip(decisions) {
   return { tone: "info", text: `Met alert criteria${label ? ` · ${label}` : ""}` };
 }
 
-export function WhyPanel({ incident, cameraName, hasSightings }) {
+export function WhyPanel({ incident, cameraName, hasSightings, onAnalysisDetail = null }) {
   const establishment = sceneEstablishmentText(incident?.establishment);
   const reason = establishmentReasonText(incident, cameraName) || establishment?.explanation;
   const status = establishment?.status;
   const motionOnly = !hasSightings && (incident.has_objects === false || !incident.labels?.length);
   const heading = status && status !== "established" ? establishment.title : motionOnly ? "Motion only" : "Why this is an incident";
   const alert = alertChip(incident?.alert_decisions);
-  const coverage = coverageChips(incident, cameraName);
+  // The analysis status says what each view is doing; the stored coverage is
+  // the fallback until it answers, or where it is not offered.
+  const [analysis, setAnalysis] = useState(null);
+  const [starting, setStarting] = useState(false);
+  const [startNote, setStartNote] = useState("");
+  const analysisControl = useRef(null);
+  const chipsRef = useRef(null);
+  const coverage = analysis?.episodes ? analysisChips(analysis, cameraName) : coverageChips(incident, cameraName);
+  const startable = coverage.filter((chip) => chip.start).length;
+  const startingRef = useRef(false);
+  // The note only stands while something is still waiting to be started.
+  const showStartNote = startNote && analysis?.episodes?.some((episode) => episode.can_start);
+  // One request covers every view of this incident that can be started.
+  const restoreFocusRef = useRef(false);
+  async function startAnalysis() {
+    if (startingRef.current) return;
+    startingRef.current = true;
+    // Disabling the pressed button drops keyboard focus to the page; remember to give it back.
+    restoreFocusRef.current = Boolean(chipsRef.current?.contains(document.activeElement));
+    setStarting(true);
+    setStartNote("");
+    try {
+      const answer = await analysisControl.current?.startUnanalyzed();
+      if (answer?.episodes?.some((episode) => episode.can_start)) setStartNote("Some views could not be started just now. Try again shortly.");
+    } finally {
+      startingRef.current = false;
+      setStarting(false);
+    }
+  }
+  // Once the row has been drawn again: back to a button that is still there,
+  // or to the row. The answer reaches the chips a moment after the request
+  // ends and can remove the button just focused, so this holds for a short
+  // while. Only if focus was in the row when pressed and has gone nowhere
+  // since, and without scrolling the page.
+  const restoreUntilRef = useRef(0);
+  useEffect(() => {
+    if (starting) return;
+    if (restoreFocusRef.current) { restoreFocusRef.current = false; restoreUntilRef.current = Date.now() + 1500; }
+    if (Date.now() > restoreUntilRef.current) return;
+    const row = chipsRef.current;
+    if (!row || (document.activeElement !== document.body && !row.contains(document.activeElement))) { restoreUntilRef.current = 0; return; }
+    (row.querySelector("button.story-chip.action:not(:disabled)") || row).focus({ preventScroll: true });
+  }, [starting, startable]);
   const hasGaps = incident?.coverage?.gaps?.length || incident?.episodes?.some((episode) => episode.coverage?.gaps?.length);
   return <section className="story-context" aria-label={heading}>
     <h2>{heading}</h2>
     {reason ? <p>{reason}</p> : null}
-    {alert || hasGaps || coverage.length ? <div className="story-chips">
+    {alert || hasGaps || coverage.length ? <div className="story-chips" ref={chipsRef} tabIndex={-1} role="group" aria-label="Alert and analysis status">
       {alert ? <span className={`story-chip ${alert.tone}`}>{alert.text}</span> : null}
-      {coverage.map((chip) => <span key={chip.text} className={`story-chip ${chip.tone}`}>{chip.text}</span>)}
+      {coverage.map((chip) => chip.start
+        ? <button key={chip.text} type="button" className={`story-chip action ${chip.tone}`} disabled={starting} onClick={() => void startAnalysis()}
+          title={startable > 1 ? "Analyze every view of this incident that has not been analyzed" : "Analyze this view's recording"}>{chip.text}<span className="story-chip-action">{starting ? "Starting…" : startable > 1 ? "Analyze all" : "Analyze"}</span></button>
+        : <span key={chip.text} className={`story-chip ${chip.tone}`}>{chip.text}</span>)}
       {hasGaps && !coverage.length ? <span className="story-chip warn">Recording analysis has gaps</span> : null}
     </div> : null}
+    {showStartNote ? <p role="status" className="story-muted small">{startNote}</p> : null}
     {status && status !== "established" ? <a className="story-link" href={appUrl("/observations")}>Review observations</a> : null}
-    <IncidentAnalysisStatus hideComplete key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} />
+    {/* Opening an incident starts nothing: the chip above is the way to ask for analysis. */}
+    <IncidentAnalysisStatus hideComplete autoStart={false} startButton={false} key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} onState={setAnalysis} controlRef={analysisControl} onDetail={onAnalysisDetail} />
   </section>;
 }
 

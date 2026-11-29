@@ -75,7 +75,7 @@ class EventStoreSceneTrackingMixin:
         conn.execute("update scene_analysis_jobs set state='deferred' "
                      "where admission='demand' and state='queued' and requested_until<=?", (now,))
 
-    def enqueue_scene_tracking(self, event_id, start_epoch, end_epoch, *, deferred=False):
+    def enqueue_scene_tracking(self, event_id, start_epoch, end_epoch, *, deferred=False, only_new=False):
         if not (math.isfinite(start_epoch) and math.isfinite(end_epoch) and start_epoch < end_epoch):
             raise ValueError("invalid scene analysis window")
         with self._lock, self._connect() as conn:
@@ -83,6 +83,9 @@ class EventStoreSceneTrackingMixin:
             event = conn.execute("select e.*,m.episode_id from events e join scene_event_membership m "
                                  "on m.event_id=e.id where e.id=?", (event_id,)).fetchone()
             if event is None:
+                return None
+            # A first job for a view that has none: an existing one is left exactly as it is.
+            if only_new and conn.execute("select 1 from scene_analysis_jobs where episode_id=?", (event["episode_id"],)).fetchone():
                 return None
             event_epoch = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00")).timestamp()
             conn.execute("""insert into scene_analysis_jobs
@@ -126,7 +129,11 @@ class EventStoreSceneTrackingMixin:
         if not conn.execute("select 1 from scene_incidents where id=?", (canonical,)).fetchone():
             raise KeyError(incident_id)
         return conn.execute(
-            "select p.id as scene_episode_id,p.camera_id as scene_camera_id,j.* from scene_episodes p "
+            "select p.id as scene_episode_id,p.camera_id as scene_camera_id,p.coverage_json as scene_coverage_json,"
+            "p.last_activity_epoch as scene_last_activity_epoch,"
+            "(select i.state from scene_incidents i where i.id=p.incident_id) as scene_incident_state,"
+            "(select min(m.event_id) from scene_event_membership m where m.episode_id=p.id) as scene_first_event_id,"
+            "j.* from scene_episodes p "
             "left join scene_analysis_jobs j on j.episode_id=p.id "
             "where p.incident_id=? order by p.start_epoch,p.id", (canonical,),
         ).fetchall()
@@ -145,11 +152,33 @@ class EventStoreSceneTrackingMixin:
             return "deferred"
         return "queued"
 
+    @staticmethod
+    def _incident_analysis_startable(job, now):
+        """Whether this view has never had recorded analysis and could be given it.
+
+        Only a view with no job at all: one that ran, however it ended, keeps
+        its result. The incident must have settled: while it is active the
+        live path still owns making this view's job, and an unconfirmed
+        incident is not handed to analysis at all. Historical evidence has no
+        recording to analyze, and a view with no event has nothing to anchor a
+        window on.
+        """
+        if job["episode_id"] is not None or job["scene_first_event_id"] is None:
+            return False
+        if job["scene_incident_state"] != "complete":
+            return False
+        # A settled incident can still be joined by a trigger inside the quiet
+        # boundary, which would hand this view to the live path after all.
+        if job["scene_last_activity_epoch"] > now - 45.0:
+            return False
+        return json.loads(job["scene_coverage_json"] or "{}").get("state") != "historical"
+
     def _incident_analysis_status(self, conn, incident_id):
         now = time.time()
         episodes = [{"episode_id": row["scene_episode_id"],
                      "camera_id": row["scene_camera_id"], "admission": row["admission"],
-                     "status": self._incident_analysis_job_status(row, now)}
+                     "status": self._incident_analysis_job_status(row, now),
+                     "startable": self._incident_analysis_startable(row, now)}
                     for row in self._incident_analysis_rows(conn, incident_id)]
         states = {item["status"] for item in episodes}
         status = next((state for state in ("running", "queued", "deferred", "partial") if state in states),
@@ -162,6 +191,16 @@ class EventStoreSceneTrackingMixin:
     def incident_analysis_status(self, incident_id):
         with self._connect() as conn:
             return self._incident_analysis_status(conn, incident_id)
+
+    def incident_unanalyzed_views(self, incident_id, *, camera_ids=None):
+        """The first event of each view that could be given its first analysis."""
+        with self._connect() as conn:
+            return [{"episode_id": row["scene_episode_id"], "camera_id": row["scene_camera_id"],
+                     "event_id": row["scene_first_event_id"],
+                     "last_activity_epoch": row["scene_last_activity_epoch"]}
+                    for row in self._incident_analysis_rows(conn, incident_id)
+                    if self._incident_analysis_startable(row, time.time())
+                    and (camera_ids is None or row["scene_camera_id"] in camera_ids)]
 
     def request_incident_analysis(self, incident_id, *, camera_ids=None):
         """Renew shared demand and admit at most eight finite episode windows."""

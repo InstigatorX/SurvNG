@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import json
 import threading
 import uuid
@@ -112,6 +113,32 @@ class ObjectTrackingLifecycle:
             if self.scene_job_store is not None:
                 return bool(self._session.config.enabled)
             return bool(self._trackable_objects(self._session, objects))
+
+    def bookmark_scene_view(self, event_id: int, event_at: datetime, activity_through: float | None = None) -> bool:
+        """Give a view that has no recorded-analysis job a deferred one.
+
+        The window starts where an incident starting at the view's first event
+        would, and runs through the view's last activity, as the later triggers
+        of a live incident would have extended it. Deferred, so nothing runs
+        until someone asks for the incident's analysis. A view that already has
+        a job is left exactly as it is.
+        """
+        with self.lifecycle_lock:
+            session = self._session
+            if self.scene_job_store is None or not session.config.enabled or self._scene_abort_in_progress:
+                return False
+            start, end = (
+                session.window_provider(event_id, event_at)
+                if session.window_provider is not None
+                else (event_at.timestamp(), event_at.timestamp() + session.config.max_session_seconds)
+            )
+            end = max(end, event_at.timestamp() + 45.0)
+            # Not capped here, like a live job's end. A request admits at most
+            # the episode limit of it, and a view longer than that is then
+            # reported as cut off by the limit, not as complete.
+            if activity_through is not None and math.isfinite(activity_through):
+                end = max(end, activity_through + 45.0)
+            return self.scene_job_store.enqueue_scene_tracking(event_id, start, end, deferred=True, only_new=True) is not None
 
     def start_incident(
         self,

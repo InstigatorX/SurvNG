@@ -96,7 +96,8 @@ titles instead; see [AI incident titles](assistant.md#ai-incident-titles-optiona
 
 - **Player.** The incident opens on its best frame with every object's box.
   **Play incident** plays each camera episode in order.
-- **Storyline.** One lane per camera episode on a shared time axis, with a bar for
+- **Storyline.** Closed until you open it, and it stays as you left it in this
+  browser. One lane per camera episode on a shared time axis, with a bar for
   each object's visible interval: people blue, vehicles amber, uncertain objects
   dashed violet. A stationary stretch continues the same bar in a muted color. A
   gap in a bar means the object was not observed then, not that it left. Click a
@@ -108,7 +109,12 @@ titles instead; see [AI incident titles](assistant.md#ai-incident-titles-optiona
   to return to the full incident.
 - **Why this is an incident.** With nothing selected, the panel explains which
   evidence established the incident, whether the alert policy's criteria were
-  met (a policy decision), and any known gaps in the recording analysis. Open
+  met (a policy decision), and any known gaps in the recording analysis. A
+  camera view whose recording has not been analyzed is named on a button:
+  select **Analyze** to start it. One press starts every such view of the
+  incident. Opening an incident starts nothing by itself, including in
+  on-demand mode: the button is how analysis is asked for. Views that are queued, running or ended incomplete say so; analysis
+  that has already run is not repeated. Open
   **Activity, alert policy and corrections** for per-camera coverage and the
   observation picker.
 - **Corrections.** Selecting an uncertain object offers corrections for that

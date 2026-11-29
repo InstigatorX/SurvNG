@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Incident page: start analysis, steadier layout.** A camera view whose
+  recording has never been analyzed, or is waiting in on-demand mode, is named
+  on a button in **Why this is an incident**; **Analyze** starts it
+  (`POST /api/incidents/{id}/analysis?start=true`). Analysis that has already
+  run is never repeated. **Changed:** in on-demand mode, opening the incident
+  page no longer starts analysis by itself; the button does, as in the
+  side-by-side viewer. The panel beside the picture rolls to its new height
+  when a correction opens instead of jumping, the main picture keeps its own
+  shape when the analysis stream has another one, and the storyline is closed
+  until opened.
 - **Upgrade note: still people count again by default.** A person proven to be
   stationary scene context (someone standing on a porch, people sitting
   indoors) was suppressed like a parked car when stationary subject presence

@@ -1,4 +1,6 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import { useStoredState } from "../shared/hooks.js";
 import { formatTimeOnly } from "../shared/format.js";
 import { fraction, layoutStoryLane, objectName, timelineTicks } from "../incidentStory.mjs";
 
@@ -22,7 +24,10 @@ export function IncidentStoryline({ line, cameraName, selectedId, cursor, timeZo
   const { start, end, lanes } = line;
   const axis = useRef(null);
   const [trackWidth, setTrackWidth] = useState(0);
-  const hasLanes = lanes.length > 0;
+  // Closed until asked for: the picture and the sightings carry most reviews.
+  const [stored, setStored] = useStoredState("survng.incidentStoryline", "closed");
+  const open = stored === "open";
+  const hasLanes = open && lanes.length > 0;
   useLayoutEffect(() => {
     const track = axis.current;
     if (!track) return undefined;
@@ -34,9 +39,12 @@ export function IncidentStoryline({ line, cameraName, selectedId, cursor, timeZo
   }, [hasLanes]);
   const playLeft = `${fraction(cursor, start, end) * 100}%`;
   const showCursor = Number.isFinite(cursor);
-  return <section className="story-storyline" aria-label="Storyline">
-    <h2>Storyline</h2>
-    {lanes.length ? <div className="story-storyline-grid">
+  const sightings = lanes.reduce((total, lane) => total + lane.bars.length, 0);
+  return <section className={`story-storyline${open ? "" : " closed"}`} aria-label="Storyline">
+    <h2><button type="button" className="story-storyline-toggle" aria-expanded={open} onClick={() => setStored(open ? "closed" : "open")}>
+      {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}Storyline
+      {!open ? <small>{lanes.length} camera {lanes.length === 1 ? "view" : "views"} · {sightings} {sightings === 1 ? "bar" : "bars"}</small> : null}</button></h2>
+    {!open ? null : lanes.length ? <div className="story-storyline-grid">
       <span aria-hidden="true" />
       <div ref={axis} className="story-axis" aria-hidden="true">
         {timelineTicks(start, end).map((tick, index, ticks) => <span key={index} className={index === ticks.length - 1 ? "end" : index % 2 ? "minor" : ""} style={index === ticks.length - 1 ? undefined : { left: `${tick.fraction * 100}%` }}>{formatTimeOnly(tick.epoch, timeZone)}</span>)}

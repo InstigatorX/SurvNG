@@ -548,7 +548,7 @@ class IncidentQueryService:
                 "camera_name": camera.name if camera else detail.get("camera_id"), "incident_id": detail["id"]}
 
     @staticmethod
-    def analysis(manager: AppManager, incident_id: str, *, request: bool = False) -> dict[str, Any]:
+    def analysis(manager: AppManager, incident_id: str, *, request: bool = False, start: bool = False) -> dict[str, Any]:
         """Read progress or explicitly admit bounded, optional recorded work.
 
         This is deliberately separate from detail/search: polling and prefetch
@@ -568,11 +568,30 @@ class IncidentQueryService:
                     and (worker.tracking_lifecycle.accepting()
                          or worker.tracking_lifecycle.recorded_available())):
                 available_ids.add(camera_id)
-        enabled = bool(available_ids) and (
-            tracking.analysis_mode == "on_demand"
-            or any(episode.get("admission") in {"deferred", "demand"}
-                   and episode["camera_id"] in available_ids for episode in status["episodes"])
-        )
+        def offered(current: dict[str, Any]) -> bool:
+            return bool(available_ids) and (
+                tracking.analysis_mode == "on_demand"
+                or any(episode.get("admission") in {"deferred", "demand"}
+                       and episode["camera_id"] in available_ids for episode in current["episodes"])
+            )
+        enabled = offered(status)
+        # A person asking outright may also give a view that never had recorded
+        # analysis its first job. It is made the way a new incident's would be,
+        # deferred, and then admitted below like any waiting view.
+        if request and start and available_ids:
+            views = manager.events.incident_unanalyzed_views(incident_id, camera_ids=available_ids)
+            made = False
+            for view in views:
+                event = manager.events.get(int(view["event_id"]))
+                bookmark = getattr(manager.workers[view["camera_id"]].tracking_lifecycle, "bookmark_scene_view", None)
+                if event is None or not callable(bookmark):
+                    continue
+                made = bool(bookmark(int(event["id"]), datetime.fromisoformat(str(event["created_at"]).replace("Z", "+00:00")),
+                                     view.get("last_activity_epoch"))) or made
+            # Read again: another request may have made a job since the first
+            # read, before this one listed the views or while it bookmarked them.
+            status = manager.events.incident_analysis_status(incident_id)
+            enabled = made or offered(status)
         if request and enabled:
             try:
                 status = manager.events.request_incident_analysis(incident_id, camera_ids=available_ids)
@@ -599,6 +618,11 @@ class IncidentQueryService:
                             "incident analysis wake failed for camera %s",
                             camera_id,
                         )
+        # can_start: asking now would begin work for this view.
+        status = {**status, "episodes": [
+            {**episode, "can_start": episode["camera_id"] in available_ids
+             and (bool(episode.get("startable")) or (enabled and episode["status"] == "deferred"))}
+            for episode in status["episodes"]]}
         result = {**status, "mode": tracking.analysis_mode, "enabled": enabled}
         if any(episode["camera_id"] not in available_ids
                and episode["status"] not in {"complete", "partial"}
@@ -1018,8 +1042,8 @@ def create_incident_query_router(
         return with_manager(lambda active: service.analysis(active, incident_id))
 
     @router.post("/api/incidents/{incident_id}/analysis")
-    def request_incident_analysis(incident_id: str):
-        return with_manager(lambda active: service.analysis(active, incident_id, request=True))
+    def request_incident_analysis(incident_id: str, start: bool = False):
+        return with_manager(lambda active: service.analysis(active, incident_id, request=True, start=start))
 
     return IncidentQueryRouteBundle(
         router=router,

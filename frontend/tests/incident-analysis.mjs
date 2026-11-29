@@ -93,3 +93,68 @@ assert.equal(analysisLabel("partial"), "Extra details partly available");
   assert.equal(h.posts, 2, "explicitly started viewer renews while visible");
 }
 console.log("Incident analysis admission, deduplication, visibility, renewal, terminal state, error and teardown tests passed");
+
+// Asking outright posts a start, shows the answer and keeps watching it.
+{
+  const calls = [], changes = [];
+  let status = "unavailable", enabled = false, failStart = false, holdGet = null;
+  const body = () => ({ mode: "eager", enabled, status, episodes: [{ camera_id: "gate", status, can_start: status === "unavailable" }] });
+  const fetch = async (url, options) => {
+    calls.push(`${options?.method || "GET"} ${url}`);
+    if (options?.method === "POST" && url.endsWith("?start=true")) {
+      if (failStart) return { ok: false, status: 500, json: async () => ({}) };
+      status = "queued"; enabled = true;
+      return { ok: true, json: async () => body() };
+    }
+    const snapshot = body();
+    if (holdGet) await holdGet;
+    return { ok: true, json: async () => snapshot };
+  };
+  let time = 5000;
+  const viewer = createIncidentAnalysisViewer({ incidentId: "scene/one", fetch, request: createAnalysisRequester(fetch, () => time), visible: () => true, now: () => time, onChange: (value) => changes.push(value) });
+  await viewer.poll();
+  assert.equal(changes.at(-1).status, "unavailable");
+  assert.deepEqual(calls, ["GET /api/incidents/scene%2Fone/analysis"], "reading never starts work");
+  // A failed start says so and keeps what was known, so the page can still offer the button.
+  failStart = true;
+  assert.equal(await viewer.startUnanalyzed(), null);
+  assert.match(changes.at(-1).error, /Could not start the analysis/);
+  assert.equal(changes.at(-1).episodes[0].can_start, true);
+  // The work may have started all the same, so the status is read again shortly.
+  time += 6000;
+  await viewer.poll();
+  assert.equal(calls.at(-1), "GET /api/incidents/scene%2Fone/analysis");
+  assert.equal(changes.at(-1).error, "");
+  failStart = false;
+  // A status read that began before the start must not put the old answer back.
+  let release;
+  holdGet = new Promise((resolve) => { release = resolve; });
+  const stale = viewer.poll({ force: true });
+  const answer = await viewer.startUnanalyzed();
+  assert.equal(calls.at(-1), "POST /api/incidents/scene%2Fone/analysis?start=true");
+  assert.equal(answer.status, "queued");
+  holdGet = null;
+  release();
+  await stale;
+  assert.equal(changes.at(-1).status, "queued", "the older read is dropped");
+  // No longer terminal: the next poll reads progress again.
+  time += 6000;
+  await viewer.poll();
+  assert.equal(calls.at(-1), "GET /api/incidents/scene%2Fone/analysis");
+  assert.equal(changes.at(-1).status, "queued");
+  viewer.dispose();
+  // Nor is a status read begun while a start is still in flight: none is made until it answers.
+  status = "unavailable"; enabled = false;
+  const second = createIncidentAnalysisViewer({ incidentId: "scene/one", fetch, request: createAnalysisRequester(fetch, () => time), visible: () => true, now: () => time, onChange: (value) => changes.push(value) });
+  await second.poll();
+  const before = calls.length;
+  const pending = second.startUnanalyzed();
+  await second.poll({ force: true });
+  assert.equal(calls.length, before + 1, "only the start itself was sent");
+  await pending;
+  assert.equal(changes.at(-1).status, "queued");
+  time += 6000;
+  await second.poll();
+  assert.equal(calls.at(-1), "GET /api/incidents/scene%2Fone/analysis", "and reading resumes afterwards");
+  second.dispose();
+}

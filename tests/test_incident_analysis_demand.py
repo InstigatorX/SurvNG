@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import json
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -357,3 +358,128 @@ def test_lapsed_unstarted_demand_returns_to_deferred(tmp_path, monkeypatch):
     now[0] += 61
     EventStore(tmp_path)  # a restart tidies the ones nobody reopened
     assert state(third_job) == "deferred"
+
+
+
+def jobless_view(store, epoch=1000, camera="gate"):
+    event = store.add_event(camera_id=camera, kind="motion",
+                            created_at=datetime.fromtimestamp(epoch, timezone.utc).isoformat(), objects_json="[]")
+    store.settle_scene_incidents()
+    return event, store.scene_incident(event_id=event["id"])["id"]
+
+
+def lifecycle_for(store, **window):
+    session = SimpleNamespace(config=SimpleNamespace(enabled=True, max_session_seconds=30, analysis_mode="eager"),
+                              window_provider=lambda event_id, event_at: (event_at.timestamp() - 5, event_at.timestamp() + 20))
+    factory = Mock()
+    factory.create.return_value = session
+    return ObjectTrackingLifecycle(
+        camera=CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main"),
+        factory=factory, frame_provider=Mock(), catchup_frame_provider=Mock(),
+        prewarm_frame_provider=Mock(), history=Mock(), accepting=lambda: True,
+        lifecycle_lock=threading.RLock(), scene_job_store=store,
+    )
+
+
+def test_a_view_that_never_had_a_job_can_be_given_its_first_one(tmp_path):
+    store = EventStore(tmp_path)
+    event, incident = jobless_view(store)
+    status = store.incident_analysis_status(incident)
+    assert status["status"] == "unavailable" and status["episodes"][0]["startable"] is True
+    assert store.incident_unanalyzed_views(incident) == [
+        {"episode_id": status["episodes"][0]["episode_id"], "camera_id": "gate", "event_id": event["id"], "last_activity_epoch": 1000}]
+    assert store.incident_unanalyzed_views(incident, camera_ids={"yard"}) == []
+    # Asking for analysis alone creates nothing: there is no job to admit.
+    assert store.request_incident_analysis(incident)["status"] == "unavailable"
+    assert store.claim_scene_tracking("gate", "worker") is None
+    # The lifecycle bookmarks it with the window a new incident would get, deferred.
+    lifecycle = lifecycle_for(store)
+    assert lifecycle.bookmark_scene_view(event["id"], datetime.fromtimestamp(1000, timezone.utc)) is True
+    waiting = store.incident_analysis_status(incident)
+    assert waiting["status"] == "deferred" and waiting["episodes"][0]["startable"] is False
+    assert store.incident_unanalyzed_views(incident) == []
+    assert store.claim_scene_tracking("gate", "worker") is None, "deferred until someone asks"
+    assert store.request_incident_analysis(incident)["status"] == "queued"
+    job = store.claim_scene_tracking("gate", "worker")
+    # A single event still gets a real window: five seconds before, at least 45 after.
+    assert (job["event_id"], job["admission"], job["start_epoch"], job["end_epoch"]) == (event["id"], "demand", 995, 1045)
+
+
+def test_work_that_ran_is_never_started_again(tmp_path):
+    store = EventStore(tmp_path)
+    _, _, incident = bookmark(store)
+    store.request_incident_analysis(incident)
+    job = store.claim_scene_tracking("gate", "worker")
+    checkpoint(store, job, cursor=1012, gaps=[{"start_epoch": 1005, "end_epoch": 1010, "reason": "missing_recording"}])
+    status = store.incident_analysis_status(incident)
+    assert status["status"] == "partial" and status["episodes"][0]["startable"] is False
+    assert store.incident_unanalyzed_views(incident) == []
+    # Nor is queued automatic work, or evidence with no recording behind it.
+    _, _, pending = bookmark(store, 5000, deferred=False)
+    assert store.incident_analysis_status(pending)["episodes"][0]["startable"] is False
+    # A bookmark against a view that has a job changes nothing about it.
+    with store._connect() as conn:
+        before = dict(conn.execute("select * from scene_analysis_jobs where episode_id=?", (job["episode_id"],)).fetchone())
+    assert lifecycle_for(store).bookmark_scene_view(job["event_id"], datetime.fromtimestamp(1000, timezone.utc), 1500) is False
+    with store._connect() as conn:
+        assert dict(conn.execute("select * from scene_analysis_jobs where episode_id=?", (job["episode_id"],)).fetchone()) == before
+    _, old = jobless_view(store, 9000, "yard")
+    with store._connect() as conn:
+        conn.execute("update scene_episodes set coverage_json=json_set(coverage_json,'$.state','historical') "
+                     "where incident_id=?", (old,))
+    assert store.incident_analysis_status(old)["episodes"][0]["startable"] is False
+
+
+def test_a_first_job_covers_the_whole_view_not_only_its_first_event(tmp_path):
+    store = EventStore(tmp_path)
+    first = None
+    for at in (1000, 1040, 1080, 1120):
+        event = store.add_event(camera_id="gate", kind="motion",
+                                created_at=datetime.fromtimestamp(at, timezone.utc).isoformat(), objects_json="[]")
+        first = first or event
+    store.settle_scene_incidents()
+    incident = store.scene_incident(event_id=first["id"])["id"]
+    (view,) = store.incident_unanalyzed_views(incident)
+    assert (view["event_id"], view["last_activity_epoch"]) == (first["id"], 1120)
+    assert lifecycle_for(store).bookmark_scene_view(view["event_id"], datetime.fromtimestamp(1000, timezone.utc), view["last_activity_epoch"])
+    store.request_incident_analysis(incident)
+    job = store.claim_scene_tracking("gate", "worker")
+    assert (job["start_epoch"], job["end_epoch"]) == (995, 1165), "through the last activity plus the quiet boundary"
+    checkpoint(store, job, cursor=1165)
+    assert store.incident_analysis_status(incident)["status"] == "complete"
+    # A view longer than an episode may be analyzed keeps its real end, so a
+    # request admits the limit and the rest is reported as cut off, not complete.
+    late = store.add_event(camera_id="yard", kind="motion",
+                           created_at=datetime.fromtimestamp(5000, timezone.utc).isoformat(), objects_json="[]")
+    store.settle_scene_incidents()
+    long_view = store.scene_incident(event_id=late["id"])["id"]
+    yard = lifecycle_for(store)
+    assert yard.bookmark_scene_view(late["id"], datetime.fromtimestamp(5000, timezone.utc), 5000 + 1200)
+    store.request_incident_analysis(long_view)
+    with store._connect() as conn:
+        row = dict(conn.execute("select * from scene_analysis_jobs where event_id=?", (late["id"],)).fetchone())
+    assert (row["start_epoch"], row["end_epoch"], row["request_end_epoch"]) == (4995, 6245, 4995 + 900)
+    claimed = store.claim_scene_tracking("yard", "worker")
+    checkpoint(store, {**claimed, "end_epoch": row["request_end_epoch"]}, cursor=row["request_end_epoch"])
+    assert store.incident_analysis_status(long_view)["status"] in {"partial", "unavailable"}
+    with store._connect() as conn:
+        assert conn.execute("select last_error from scene_analysis_jobs where event_id=?", (late["id"],)).fetchone()[0] == "analysis_window_limit"
+
+def test_an_incident_that_has_not_settled_offers_nothing_to_start(tmp_path):
+    store = EventStore(tmp_path)
+    event = store.add_event(camera_id="gate", kind="motion",
+                            created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(), objects_json="[]")
+    incident = store.scene_incident(event_id=event["id"])["id"]
+    # Still active: the live path owns making this view's job.
+    assert store.incident_analysis_status(incident)["episodes"][0]["startable"] is False
+    assert store.incident_unanalyzed_views(incident) == []
+    store.settle_scene_incidents()
+    assert store.incident_analysis_status(incident)["episodes"][0]["startable"] is True
+    # Settled, but a trigger could still join this view inside the quiet boundary.
+    with store._connect() as conn:
+        conn.execute("update scene_episodes set last_activity_epoch=?", (time.time() - 10,))
+    assert store.incident_unanalyzed_views(incident) == []
+    with store._connect() as conn:
+        conn.execute("update scene_episodes set last_activity_epoch=1000")
+        conn.execute("update scene_incidents set state='unconfirmed'")
+    assert store.incident_unanalyzed_views(incident) == []

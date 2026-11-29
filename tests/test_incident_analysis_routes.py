@@ -126,3 +126,57 @@ def test_completed_analysis_does_not_warn_about_current_camera_state():
     status = manager.events.incident_analysis_status.return_value
     status["status"] = status["episodes"][0]["status"] = "complete"
     assert "message" not in IncidentQueryService.analysis(manager, "incident")
+
+
+
+def unanalyzed_manager(**options):
+    manager = manager_for_analysis(mode="eager", **options)
+    manager.events.incident_analysis_status.return_value = {
+        "camera_id": "gate", "status": "unavailable", "remaining": 0,
+        "episodes": [{"camera_id": "gate", "admission": None, "status": "unavailable", "startable": True}]}
+    manager.events.incident_unanalyzed_views.return_value = [
+        {"episode_id": "episode", "camera_id": "gate", "event_id": 7, "last_activity_epoch": 1767225700}]
+    manager.events.get.return_value = {"id": 7, "created_at": "2026-01-01T00:00:00+00:00"}
+    manager.workers["gate"].tracking_lifecycle.bookmark_scene_view = Mock(return_value=True)
+    return manager
+
+
+def test_starting_gives_an_unanalyzed_view_its_first_job_then_admits_it():
+    manager = unanalyzed_manager()
+    status = IncidentQueryService.analysis(manager, "incident")
+    assert status["enabled"] is False and status["episodes"][0]["can_start"] is True
+    # Reopening, or an ordinary request, creates nothing.
+    assert IncidentQueryService.analysis(manager, "incident", request=True)["status"] == "unavailable"
+    manager.events.incident_unanalyzed_views.assert_not_called()
+    manager.events.request_incident_analysis.assert_not_called()
+    IncidentQueryService.analysis(manager, "incident", request=True, start=True)
+    manager.events.incident_unanalyzed_views.assert_called_once_with("incident", camera_ids={"gate"})
+    bookmarked = manager.workers["gate"].tracking_lifecycle.bookmark_scene_view
+    assert bookmarked.call_args.args[0] == 7 and bookmarked.call_args.args[1].timestamp() == 1767225600
+    assert bookmarked.call_args.args[2] == 1767225700
+    manager.events.request_incident_analysis.assert_called_once_with("incident", camera_ids={"gate"})
+    manager.workers["gate"].motion_incidents.notify_scene_analysis_requested.assert_called_once_with()
+
+
+def test_nothing_is_started_where_the_work_cannot_be_done():
+    manager = unanalyzed_manager(accepting=False)
+    assert IncidentQueryService.analysis(manager, "incident")["episodes"][0]["can_start"] is False
+    IncidentQueryService.analysis(manager, "incident", request=True, start=True)
+    manager.events.incident_unanalyzed_views.assert_not_called()
+    manager.events.request_incident_analysis.assert_not_called()
+    # A lifecycle that declines (tracking off, shutting down) leaves nothing to admit.
+    declined = unanalyzed_manager()
+    declined.workers["gate"].tracking_lifecycle.bookmark_scene_view.return_value = False
+    IncidentQueryService.analysis(declined, "incident", request=True, start=True)
+    declined.events.request_incident_analysis.assert_not_called()
+    # Declined because another request made the job first: the fresh status is admitted and reported.
+    raced = unanalyzed_manager()
+    raced.workers["gate"].tracking_lifecycle.bookmark_scene_view.return_value = False
+    made = {"camera_id": "gate", "status": "deferred", "remaining": 1,
+            "episodes": [{"camera_id": "gate", "admission": "deferred", "status": "deferred", "startable": False}]}
+    raced.events.incident_analysis_status.side_effect = [raced.events.incident_analysis_status.return_value, made]
+    assert IncidentQueryService.analysis(raced, "incident", request=True, start=True)["status"] == "queued"
+    raced.events.request_incident_analysis.assert_called_once_with("incident", camera_ids={"gate"})
+    # A waiting on-demand view can be started the usual way.
+    waiting = manager_for_analysis()
+    assert IncidentQueryService.analysis(waiting, "incident")["episodes"][0]["can_start"] is True
