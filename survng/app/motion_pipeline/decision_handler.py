@@ -173,6 +173,29 @@ def _admit_semantic_rescues(
     }
 
 
+# Zone outcomes that are final for the box they were evaluated on: the operator
+# excluded this class at this place. Scene establishment treats the same reasons
+# as ignored, so such a box can never support the incident it would open.
+_CATEGORICAL_ZONE_EXCLUSIONS = frozenset({"ignored_zone", "depth_ignore_zone"})
+
+
+def _categorically_excluded(detected: dict[str, Any]) -> bool:
+    """Whether a labelled box can never satisfy an eligible-object requirement.
+
+    Every other ineligible state (confidence, temporal confirmation, incident
+    zone, motion correlation, stationary context, rescue, auxiliary, unknown)
+    stays provisional: a refinement, tracking promotion or semantic rescue may
+    still admit it, and that path needs the event row this gate creates. A zone
+    result computed on untrusted substream geometry is provisional too.
+    """
+    return bool(
+        detected.get("incident_eligible") is False
+        and detected.get("zone_admission_reason") in _CATEGORICAL_ZONE_EXCLUSIONS
+        and detected.get("fast_geometry_untrusted") is not True
+        and detected.get("frame_geometry_trusted") is not False
+    )
+
+
 def _depth_attribution_summary(objects: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Return bounded, decision-scoped depth diagnostics for motion audits."""
     entries: list[dict[str, Any]] = []
@@ -721,6 +744,14 @@ class MotionDecisionHandler:
         scene_objects = [detected for detected in objects if detected.get("label")]
         has_scene_evidence = bool(observations or scene_objects)
         qualification["scene_evidence_present"] = has_scene_evidence
+        # A trigger that needs an eligible object may still open an event for a
+        # provisionally ineligible one, but not for boxes the zone policy has
+        # excluded outright (a parked car in its ignore zone).
+        requirement_evidence = any(
+            not _categorically_excluded(item)
+            for item in (*scene_objects, *observations)
+        )
+        qualification["object_requirement_evidence_present"] = requirement_evidence
         qualification["alert_eligible"] = bool(eligible_objects)
         for detected in scene_objects:
             detected["alert_eligible"] = detected in eligible_objects
@@ -745,7 +776,12 @@ class MotionDecisionHandler:
             )
             snapshot_path = self.snapshot_writer(frame, snapshot_at)
 
-        if cover_only or (require_eligible_object and not has_scene_evidence):
+        # The requirement decides whether a trigger becomes an event. An event
+        # that already exists keeps refining from any scene evidence.
+        requirement_met = (
+            requirement_evidence if existing_event_id is None else has_scene_evidence
+        )
+        if cover_only or (require_eligible_object and not requirement_met):
             rejection_reason = (
                 "object_not_motion_correlated"
                 if require_motion_correlation and uncorrelated_eligible_objects > 0

@@ -1143,3 +1143,118 @@ def test_doorbell_trigger_survives_durable_round_trip() -> None:
 
 def test_doorbell_takes_the_fast_path_without_burst_delay() -> None:
     assert _first_quiet_seconds("survng/doorbell", "") == 0.0
+
+
+def _garage_orchestrator(process):
+    events = MotionEventCoordinator(queue_size=4, retry_limit=2, camera_id="garage")
+    qualification = Mock()
+    qualification.settings.return_value = ("adaptive", "balanced", 320)
+    qualification.rescue_settings.return_value = (False, 0.0)
+    qualification.suppression_verification_rate.return_value = 0.0
+    incidents = Mock()
+    incidents.process.side_effect = process
+    audit = Mock()
+    state = Mock()
+    orchestrator = MotionDecisionOrchestrator(
+        camera_id="garage",
+        events=events,
+        audit_recorder=audit,
+        config=MotionQualificationConfig(burst_quiet_seconds=0.1),
+        qualification=qualification,
+        incidents=incidents,
+        media=Mock(),
+        analysis=Mock(),
+        state=state,
+        model_labels=lambda: ["person", "car"],
+    )
+    return orchestrator, qualification, incidents, audit, state
+
+
+def _garage_handler(store):
+    import json
+
+    import numpy as np
+
+    from survng.app.config import CameraConfig, DetectionZone
+    from survng.app.motion_pipeline import MotionDecisionHandler
+    from survng.app.zones import apply_detection_zones
+
+    camera = CameraConfig(
+        id="garage", name="Garage", stream_url="rtsp://example.invalid/main",
+        zones=[DetectionZone(
+            name="Parked car", behavior="ignore", object_classes=["car"],
+            points=[{"x": 0.0, "y": 0.5}, {"x": 1.0, "y": 0.5},
+                    {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 1.0}],
+        )],
+    )
+
+    def provider(_event_at, _qualification=None):
+        car = {"label": "car", "confidence": 0.9,
+               "box": {"x1": 20, "y1": 60, "x2": 80, "y2": 95}}
+        apply_detection_zones(camera, [car], 100, 100, 0.35)
+        return np.zeros((100, 100, 3), dtype=np.uint8), [car], "recording.mp4"
+
+    return MotionDecisionHandler(
+        camera_id="garage", events=store, detection_provider=provider,
+        snapshot_writer=lambda _frame, _at: "garage.webp",
+        object_serializer=json.dumps,
+    )
+
+
+def test_backup_visual_check_on_ignored_parked_car_creates_no_incident() -> None:
+    store = Mock()
+    store.add_event.return_value = {"id": 42, "created": True}
+    handler = _garage_handler(store)
+
+    def process(topic, message, event_at, qualification, **kwargs):
+        return handler.handle(
+            topic, message, event_at, qualification,
+            require_eligible_object=kwargs["require_eligible_object"],
+            require_motion_correlation=kwargs["require_motion_correlation"],
+        )
+
+    orchestrator, qualification, incidents, audit, state = _garage_orchestrator(process)
+    now = datetime.now(timezone.utc)
+    result = MotionQualificationResult(
+        True, 0.8, 0.5, "visual_backup", 1,
+        {"motion_regions": [[0.1, 0.1, 0.3, 0.3]]},
+    )
+    qualification.with_pipeline_telemetry.return_value = result
+    trigger = MotionTrigger(
+        topic="adaptive/visual_backup", message="backup visual check",
+        event_at=now, received_at=now.timestamp(), prequalified=result,
+    )
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    process_kwargs = incidents.process.call_args.kwargs
+    assert process_kwargs["require_eligible_object"] is True
+    assert process_kwargs["require_motion_correlation"] is True
+    store.add_event.assert_not_called()
+    assert audit.record_audit.call_args.kwargs["object_detected"] is False
+
+
+def test_camera_alarm_on_ignored_parked_car_does_not_require_an_object() -> None:
+    store = Mock()
+    store.add_event.return_value = {"id": 42, "created": True}
+    handler = _garage_handler(store)
+
+    def process(topic, message, event_at, qualification, **kwargs):
+        return handler.handle(
+            topic, message, event_at, qualification,
+            require_eligible_object=kwargs["require_eligible_object"],
+            require_motion_correlation=kwargs["require_motion_correlation"],
+        )
+
+    orchestrator, qualification, incidents, _audit, _state = _garage_orchestrator(process)
+    qualification.settings.return_value = ("camera_rescue", "balanced", 640)
+    now = datetime.now(timezone.utc)
+    trigger = MotionTrigger(
+        topic="RuleEngine/VehicleDetect", message="",
+        event_at=now, received_at=now.timestamp(),
+    )
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    assert incidents.process.call_args.kwargs["require_eligible_object"] is False
+    store.add_event.assert_called_once()
