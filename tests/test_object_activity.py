@@ -4,7 +4,13 @@ from copy import deepcopy
 
 import pytest
 
-from survng.app.object_activity import ObjectActivityAttributor, ObjectActivityRole
+from survng.app.object_activity import (
+    ObjectActivityAttributor,
+    KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO,
+    KNOWN_SUBJECT_FOOTPRINT_MAX_THIN_SIDE_RATIO,
+    ObjectActivityRole,
+    known_subject_jitter_allowance,
+)
 
 
 def observation(**values: object) -> dict[str, object]:
@@ -340,3 +346,799 @@ def test_repeated_scene_context_history_is_bounded() -> None:
     subjects = [subject for _, subject in attributor.memory._subjects]
     assert len(subjects) == 1
     assert len(subjects[0].stable_event_keys) == 16
+
+
+# A parked car at night on a "high" tolerance camera: its box is 17.9% x 5.1%
+# of the frame, so its movement threshold is 0.00745, and each event has only
+# three track samples. These are the displacements and excursions measured
+# for six of its events, all on the remembered spot.
+PRODUCTION_NIGHT_JITTER = (0.00696, 0.00775, 0.00802, 0.00805, 0.00827, 0.00994)
+
+
+def night_car(
+    displacement: float,
+    *,
+    samples: int = 3,
+    excursion: float | None = None,
+    shift: float = 0.0,
+    **values: object,
+) -> dict[str, object]:
+    excursion = displacement if excursion is None else excursion
+    return observation(
+        box={"x1": 400 + shift, "y1": 600, "x2": 579 + shift, "y2": 651},
+        temporal_track_observations=samples,
+        temporal_center_displacement_ratio=displacement,
+        temporal_center_path_ratio=excursion,
+        temporal_motion={
+            "version": 2,
+            "displacement_ratio": displacement,
+            "excursion_ratio": excursion,
+            "raw_displacement_ratio": displacement,
+            "samples": samples,
+            "isolated_points_rejected": 0,
+        },
+        **values,
+    )
+
+
+def parked_overnight(tolerance: str = "high", sightings: int = 8) -> ObjectActivityAttributor:
+    attributor = ObjectActivityAttributor("enforce", tolerance)
+    for index in range(sightings):
+        attributor.admit(
+            [night_car(0.001)], {}, event_key=f"parked-{index}",
+            observed_at_epoch=1000.0 + index * 60.0,
+        )
+    return attributor
+
+
+def remembered(attributor: ObjectActivityAttributor) -> list[list[str]]:
+    return [list(subject.stable_event_keys) for _, subject in attributor.memory._subjects]
+
+
+@pytest.mark.parametrize("measured", PRODUCTION_NIGHT_JITTER)
+def test_sparse_jitter_on_an_established_subject_is_scene_context(measured: float) -> None:
+    attributor = parked_overnight()
+    before = remembered(attributor)
+
+    admission = attributor.admit(
+        [night_car(measured)], {}, event_key="night", observed_at_epoch=2000.0
+    )[0]
+
+    evidence = admission.attribution.evidence
+    assert evidence.movement_threshold == pytest.approx(0.00745, abs=1e-5)
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert admission.admitted is False
+    assert evidence.reasons == ("sparse_jitter_on_known_scene_context",)
+    audit = evidence.as_dict()
+    assert audit["scene_context_jitter_absorbed"] is True
+    assert audit["scene_context_footprint_match"] is True
+    assert audit["scene_context_footprint_sightings"] == 8
+    assert audit["scene_context_jitter_allowance_ratio"] >= max(PRODUCTION_NIGHT_JITTER)
+    # Neither erased nor extended: only still sightings build the memory.
+    assert remembered(attributor) == before
+
+
+@pytest.mark.parametrize("tolerance", ["low", "balanced", "high"])
+def test_the_jitter_allowance_holds_at_every_tolerance(tolerance: str) -> None:
+    attributor = parked_overnight(tolerance)
+    admission = attributor.admit(
+        [night_car(max(PRODUCTION_NIGHT_JITTER))], {}, event_key="night",
+        observed_at_epoch=2000.0,
+    )[0]
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+
+
+def test_a_car_pulling_away_from_its_remembered_spot_is_active_and_forgets_it() -> None:
+    attributor = parked_overnight()
+
+    admission = attributor.admit(
+        [night_car(0.03, shift=15)], {}, event_key="leaving", observed_at_epoch=2000.0
+    )[0]
+
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.admitted is True
+    assert attributor.memory.count() == 0
+
+
+def test_creeping_off_the_remembered_footprint_is_active() -> None:
+    attributor = parked_overnight()
+
+    # Within the jitter allowance, but the box has slid a seventh of its
+    # width: it still matches the memory, not the remembered footprint.
+    admission = attributor.admit(
+        [night_car(0.009, shift=25)], {}, event_key="creeping", observed_at_epoch=2000.0
+    )[0]
+
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.attribution.evidence.scene_context_memory_match is True
+    assert admission.admitted is True
+
+
+def test_zone_entry_at_the_remembered_spot_is_active_and_forgets_it() -> None:
+    attributor = parked_overnight()
+
+    admission = attributor.admit(
+        [night_car(0.008, temporal_zone_entry=True)], {}, event_key="entry",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.admitted is True
+    assert attributor.memory.count() == 0
+
+
+@pytest.mark.parametrize(
+    "sighting",
+    [
+        night_car(0.009, samples=12),
+        night_car(0.0115),
+        night_car(0.009, excursion=0.015),
+        night_car(0.009, temporal_robust_new_appearance=True),
+    ],
+    ids=["many_samples", "beyond_allowance", "wide_excursion", "robust_appearance"],
+)
+def test_movement_the_jitter_allowance_does_not_cover_stays_active(sighting) -> None:
+    attributor = parked_overnight()
+    before = remembered(attributor)
+
+    admission = attributor.admit([sighting], {}, event_key="moving", observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.admitted is True
+    assert admission.attribution.evidence.as_dict()["scene_context_jitter_absorbed"] is False
+    assert remembered(attributor) == before
+
+
+def test_jitter_needs_more_prior_sightings_than_plain_scene_context() -> None:
+    attributor = parked_overnight(sightings=5)
+
+    jitter = attributor.admit(
+        [night_car(0.008)], {}, event_key="night", observed_at_epoch=2000.0
+    )[0]
+    still = attributor.admit(
+        [night_car(0.00696)], {}, event_key="night-2", observed_at_epoch=2060.0
+    )[0]
+
+    assert jitter.attribution.role is ObjectActivityRole.ACTIVE
+    assert still.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert still.admitted is True
+
+
+def test_jitter_without_a_remembered_subject_fails_open() -> None:
+    attributor = ObjectActivityAttributor("enforce", "high")
+
+    moving = attributor.admit([night_car(0.008)], {}, event_key="one", observed_at_epoch=1000.0)[0]
+    unclear = attributor.admit([night_car(0.00696)], {}, event_key="two", observed_at_epoch=1060.0)[0]
+
+    assert moving.attribution.role is ObjectActivityRole.ACTIVE
+    assert unclear.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert unclear.admitted is True
+    assert moving.attribution.evidence.as_dict()["scene_context_footprint_match"] is False
+
+
+@pytest.mark.parametrize(
+    ("label", "size", "trajectory"),
+    [
+        # Parked, then 0.06 down the frame by the third sample.
+        ("car", (179, 51), [(-1.0, 0.5, 0.5), (0.0, 0.506, 0.5), (1.5, 0.5, 0.56)]),
+        # Three samples parked, then 0.08 away by the fourth.
+        ("car", (179, 51), [(-1.0, 0.5, 0.5), (0.0, 0.509, 0.5), (0.5, 0.506, 0.5), (1.5, 0.5, 0.58)]),
+        # Standing, then walking 0.05 sideways.
+        ("person", (50, 200), [(-1.0, 0.5, 0.5), (0.0, 0.5, 0.506), (1.0, 0.55, 0.5)]),
+        # Beyond the jitter rule's four samples: five samples in the band
+        # between still and moving, then 0.06 away. The established-subject
+        # rule must not absorb it either.
+        ("car", (179, 51), [(-1.0, 0.5, 0.5), (0.0, 0.509, 0.5), (0.5, 0.5, 0.508),
+                            (1.0, 0.5085, 0.506), (1.5, 0.501, 0.5), (2.5, 0.5, 0.56)]),
+    ],
+    ids=["car_three_samples", "car_four_samples", "person_walks_off", "car_six_samples"],
+)
+def test_a_departure_hidden_by_a_rejected_endpoint_is_not_jitter(label, size, trajectory) -> None:
+    from survng.app.object_motion import (
+        estimate_object_motion,
+        temporal_object_motion_evidence,
+    )
+
+    def sighting(motion):
+        width, height = size
+        return observation(
+            label=label,
+            box={"x1": 400, "y1": 600, "x2": 400 + width, "y2": 600 + height},
+            temporal_track_observations=motion.samples,
+            temporal_center_displacement_ratio=motion.raw_displacement_ratio,
+            temporal_center_path_ratio=motion.raw_path_ratio,
+            temporal_motion=motion.as_dict(),
+        )
+
+    attributor = ObjectActivityAttributor("enforce", "high")
+    still = estimate_object_motion([(-1.0, 0.5, 0.5), (0.0, 0.5005, 0.5), (1.0, 0.5, 0.5003)])
+    for index in range(8):
+        attributor.admit(
+            [sighting(still)], {}, event_key=f"parked-{index}",
+            observed_at_epoch=1000.0 + index * 60.0,
+        )
+    departure = estimate_object_motion(trajectory)
+    # The filter drops the one sample that shows the departure.
+    assert departure.isolated_points_rejected == 1
+    threshold = temporal_object_motion_evidence(sighting(departure)).movement_threshold
+    assert departure.displacement_ratio <= known_subject_jitter_allowance(threshold)
+
+    admission = attributor.admit(
+        [sighting(departure)], {}, event_key="departure", observed_at_epoch=2000.0
+    )[0]
+
+    assert admission.attribution.role is not ObjectActivityRole.SCENE_CONTEXT
+    assert admission.admitted is True
+    audit = admission.attribution.evidence.as_dict()
+    assert audit["scene_context_jitter_absorbed"] is False
+    assert audit["scene_context_jitter_isolated_points_rejected"] == 1
+
+
+# The remembered production reference box, and the IoU of each per-sample
+# observation that established one of the six night incidents.
+PRODUCTION_REFERENCE_BOX = (0.4754, 0.5098, 0.6623, 0.5635)
+PRODUCTION_SAMPLE_FOOTPRINT_IOU = (0.718, 0.772, 0.807, 0.810, 0.822, 0.834)
+
+
+def night_car_at(box: dict[str, float], displacement: float, **values: object) -> dict[str, object]:
+    sighting = night_car(displacement, **values)
+    sighting["box"] = box
+    return sighting
+
+
+def parked_at_production_reference(sightings: int = 8) -> ObjectActivityAttributor:
+    x1, y1, x2, y2 = (value * 1000 for value in PRODUCTION_REFERENCE_BOX)
+    attributor = ObjectActivityAttributor("enforce", "high")
+    for index in range(sightings):
+        attributor.admit(
+            [night_car_at({"x1": x1, "y1": y1, "x2": x2, "y2": y2}, 0.001)], {},
+            event_key=f"parked-{index}", observed_at_epoch=1000.0 + index * 60.0,
+        )
+    return attributor
+
+
+def sample_box(*, dx: float = 0.0, dy: float = 0.0, width: float = 0.179, height: float = 0.051):
+    x1, y1, x2, y2 = PRODUCTION_REFERENCE_BOX
+    cx, cy = (x1 + x2) / 2 + dx, (y1 + y2) / 2 + dy
+    return {
+        "x1": (cx - width / 2) * 1000, "y1": (cy - height / 2) * 1000,
+        "x2": (cx + width / 2) * 1000, "y2": (cy + height / 2) * 1000,
+    }
+
+
+def vertical_offset_for(iou: float) -> float:
+    """The vertical shift of a 17.9% x 5.1% box that overlaps the reference at ``iou``."""
+    from survng.app.scene_context_memory import box_iou, normalized_box
+
+    def overlap(dy: float) -> float:
+        box = normalized_box({"box": sample_box(dy=dy), "detection_frame_width": 1000,
+                              "detection_frame_height": 1000})
+        return box_iou(PRODUCTION_REFERENCE_BOX, box)
+
+    low, high = 0.0, 0.05
+    for _ in range(60):
+        middle = (low + high) / 2
+        low, high = (middle, high) if overlap(middle) > iou else (low, middle)
+    return low
+
+
+@pytest.mark.parametrize("measured", PRODUCTION_NIGHT_JITTER)
+@pytest.mark.parametrize("iou", PRODUCTION_SAMPLE_FOOTPRINT_IOU)
+def test_every_production_sample_on_the_remembered_spot_is_absorbed(iou, measured) -> None:
+    attributor = parked_at_production_reference()
+    before = remembered(attributor)
+    box = sample_box(dy=vertical_offset_for(iou))
+
+    admission = attributor.admit(
+        [night_car_at(box, measured)], {}, event_key="night", observed_at_epoch=2000.0
+    )[0]
+
+    evidence = admission.attribution.evidence
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert admission.admitted is False
+    assert evidence.reasons == ("sparse_jitter_on_known_scene_context",)
+    audit = evidence.as_dict()
+    assert audit["scene_context_footprint_match"] is True
+    assert audit["scene_context_footprint_sightings"] == 8
+    assert audit["scene_context_footprint_center_offset_ratio"] <= (
+        audit["scene_context_jitter_allowance_ratio"]
+    )
+    assert remembered(attributor) == before
+
+
+def test_the_lowest_production_sample_is_below_the_plain_memory_match() -> None:
+    attributor = parked_at_production_reference()
+    admission = attributor.admit(
+        [night_car_at(sample_box(dy=vertical_offset_for(0.718)), 0.00994)], {},
+        event_key="night", observed_at_epoch=2000.0,
+    )[0]
+
+    evidence = admission.attribution.evidence
+    assert evidence.scene_context_memory_match is False
+    assert evidence.scene_context_footprint_match is True
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+
+
+@pytest.mark.parametrize(
+    "box",
+    [
+        # Rolled forward or back a little more than the allowance.
+        sample_box(dy=0.0125),
+        sample_box(dy=-0.0125),
+        # Moved sideways into the next bay, or a third of the way there.
+        sample_box(dx=0.19),
+        sample_box(dx=0.06),
+        # On the same centre, but a box of another shape: turning out, or a
+        # larger vehicle in front.
+        sample_box(width=0.13),
+        sample_box(height=0.066),
+    ],
+    ids=["forward", "back", "next_bay", "part_way", "turning", "taller"],
+)
+def test_a_car_that_has_moved_off_its_footprint_stays_active(box) -> None:
+    attributor = parked_at_production_reference()
+    before = remembered(attributor)
+
+    admission = attributor.admit(
+        [night_car_at(box, 0.009)], {}, event_key="moved", observed_at_epoch=2000.0
+    )[0]
+
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.admitted is True
+    audit = admission.attribution.evidence.as_dict()
+    assert audit["scene_context_footprint_match"] is False
+    assert audit["scene_context_jitter_absorbed"] is False
+    assert remembered(attributor) == before
+
+
+def test_the_footprint_does_not_depend_on_which_way_the_box_errs() -> None:
+    allowance = known_subject_jitter_allowance(0.00744)
+    for dx, dy in ((allowance * 0.9, 0.0), (0.0, allowance * 0.9),
+                   (allowance * 0.63, allowance * 0.63)):
+        attributor = parked_at_production_reference()
+        admission = attributor.admit(
+            [night_car_at(sample_box(dx=dx, dy=dy), 0.009)], {},
+            event_key="night", observed_at_epoch=2000.0,
+        )[0]
+        assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT, (dx, dy)
+
+
+ESTABLISHED_REASON = "established_scene_context_without_credible_movement"
+
+
+def banded_car(samples: int = 6, *, shift: float = 0.0, **values: object) -> dict[str, object]:
+    """Production evidence (B): neither still nor credibly moving.
+
+    Excursion 0.0142 is above the stillness limit of about 0.0112 for this
+    box at "high" and below its credible path threshold of about 0.0186.
+    """
+    return night_car(0.004, samples=samples, excursion=0.0142, shift=shift, **values)
+
+
+def remembered_boxes(attributor: ObjectActivityAttributor) -> list[tuple[float, ...]]:
+    return [subject.box for _, subject in attributor.memory._subjects]
+
+
+@pytest.mark.parametrize("samples", [6, 7])
+def test_a_known_subject_in_the_indeterminate_band_is_scene_context(samples) -> None:
+    attributor = parked_overnight(sightings=16)
+    before = (remembered(attributor), remembered_boxes(attributor))
+
+    admission = attributor.admit(
+        [banded_car(samples)], {}, event_key="night", observed_at_epoch=2000.0
+    )[0]
+
+    evidence = admission.attribution.evidence
+    assert evidence.credible_movement is False
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert evidence.reasons == (ESTABLISHED_REASON,)
+    assert admission.admitted is False
+    assert admission.reason == "stationary_scene_context"
+    # Neither blended into the reference nor added as a sighting.
+    assert (remembered(attributor), remembered_boxes(attributor)) == before
+
+
+@pytest.mark.parametrize("samples", [0, 1, 2, 3])
+def test_the_rule_holds_whatever_the_sample_count(samples) -> None:
+    attributor = parked_overnight(sightings=8)
+    sighting = banded_car(samples)
+    if samples < 2:
+        sighting["temporal_consensus"] = False
+    admission = attributor.admit([sighting], {}, event_key="night", observed_at_epoch=2000.0)[0]
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+
+
+@pytest.mark.parametrize(
+    ("sightings", "expected"),
+    [(0, ObjectActivityRole.INDETERMINATE), (5, ObjectActivityRole.INDETERMINATE),
+     (6, ObjectActivityRole.SCENE_CONTEXT)],
+)
+def test_the_band_stays_indeterminate_without_a_well_established_subject(sightings, expected) -> None:
+    attributor = (
+        parked_overnight(sightings=sightings) if sightings
+        else ObjectActivityAttributor("enforce", "high")
+    )
+    admission = attributor.admit([banded_car()], {}, event_key="night", observed_at_epoch=2000.0)[0]
+    assert admission.attribution.role is expected
+    assert admission.admitted is (expected is not ObjectActivityRole.SCENE_CONTEXT)
+
+
+def test_a_robust_new_appearance_on_a_known_spot_is_never_scene_context() -> None:
+    attributor = parked_overnight(sightings=16)
+    admission = attributor.admit(
+        [banded_car(temporal_robust_new_appearance=True)], {}, event_key="arrival",
+        observed_at_epoch=2000.0,
+    )[0]
+    assert admission.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert admission.attribution.evidence.reasons == ("robust_new_appearance_without_causal_motion",)
+    assert admission.admitted is True
+
+
+@pytest.mark.parametrize(
+    ("sighting", "forgotten"),
+    [
+        (night_car(0.004, samples=6, excursion=0.0142, temporal_zone_entry=True), True),
+        (night_car(0.009, samples=6, excursion=0.0142), False),
+        (night_car(0.004, samples=6, excursion=0.02), False),
+        (night_car(0.03, samples=6, excursion=0.05), True),
+    ],
+    ids=["zone_entry", "credible_displacement", "credible_path", "leaving"],
+)
+def test_movement_on_a_known_spot_is_active_and_revokes_as_before(sighting, forgotten) -> None:
+    attributor = parked_overnight(sightings=16)
+    admission = attributor.admit([sighting], {}, event_key="moving", observed_at_epoch=2000.0)[0]
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.admitted is True
+    assert (attributor.memory.count() == 0) is forgotten
+
+
+def test_a_late_event_counts_only_sightings_from_before_it() -> None:
+    attributor = ObjectActivityAttributor("enforce", "high")
+    for index in range(2):
+        attributor.admit([night_car(0.001)], {}, event_key=f"early-{index}",
+                         observed_at_epoch=1000.0 + index * 60.0)
+    for index in range(6):
+        attributor.admit([night_car(0.001)], {}, event_key=f"later-{index}",
+                         observed_at_epoch=3000.0 + index * 60.0)
+
+    # Analysed last, the event at 2000 s had two sightings before it.
+    late = attributor.admit([banded_car()], {}, event_key="late", observed_at_epoch=2000.0)[0]
+
+    assert late.attribution.evidence.scene_context_memory_sightings == 2
+    assert late.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert late.admitted is True
+
+
+def test_a_car_creeping_off_its_spot_is_admitted_once_it_leaves_the_match() -> None:
+    attributor = parked_overnight(sightings=16)
+    reference = remembered_boxes(attributor)
+    keys = remembered(attributor)
+    roles = []
+    # Each event, the car is 6 px further along, never credibly moving
+    # within the event.
+    for step in range(1, 12):
+        admission = attributor.admit(
+            [banded_car(shift=6.0 * step)], {}, event_key=f"creep-{step}",
+            observed_at_epoch=2000.0 + step * 600.0,
+        )[0]
+        roles.append((admission.attribution.evidence.scene_context_memory_match,
+                      admission.attribution.role, admission.admitted))
+        # The reference never follows it, and nothing is added.
+        assert remembered_boxes(attributor) == reference
+        assert remembered(attributor) == keys
+
+    assert any(role is ObjectActivityRole.SCENE_CONTEXT for _, role, _ in roles)
+    for matched, role, admitted in roles:
+        assert (role is ObjectActivityRole.SCENE_CONTEXT) is matched
+        assert admitted is not matched
+    first_admitted = next(index for index, (_, _, admitted) in enumerate(roles) if admitted)
+    assert all(admitted for _, _, admitted in roles[first_admitted:])
+
+
+@pytest.mark.parametrize("tolerance", ["low", "balanced", "high"])
+def test_a_still_looking_track_whose_dropped_endpoint_departs_is_not_learned(tolerance) -> None:
+    from survng.app.object_motion import estimate_object_motion
+
+    def sighting(motion):
+        return observation(
+            box={"x1": 400, "y1": 600, "x2": 579, "y2": 651},
+            temporal_track_observations=motion.samples,
+            temporal_center_displacement_ratio=motion.raw_displacement_ratio,
+            temporal_center_path_ratio=motion.raw_path_ratio,
+            temporal_motion=motion.as_dict(),
+        )
+
+    attributor = ObjectActivityAttributor("enforce", tolerance)
+    still = estimate_object_motion([(-1.0, 0.5, 0.5), (0.0, 0.5005, 0.5), (1.0, 0.5, 0.5003)])
+    for index in range(3):
+        attributor.admit([sighting(still)], {}, event_key=f"parked-{index}",
+                         observed_at_epoch=1000.0 + index * 60.0)
+    before = (remembered(attributor), remembered_boxes(attributor))
+    # Five parked samples, then 0.06 away. The estimate drops the last one,
+    # and what remains is still.
+    departure = estimate_object_motion([
+        (-1.0, 0.5, 0.5), (0.0, 0.503, 0.5), (0.5, 0.5, 0.502),
+        (1.0, 0.503, 0.502), (1.5, 0.5, 0.5), (2.5, 0.5, 0.56),
+    ])
+    assert departure.isolated_points_rejected == 1
+    assert departure.displacement_ratio == 0.0
+
+    admission = attributor.admit([sighting(departure)], {}, event_key="departure",
+                                 observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.role is not ObjectActivityRole.SCENE_CONTEXT
+    assert admission.admitted is True
+    assert (remembered(attributor), remembered_boxes(attributor)) == before
+
+
+def test_a_rejected_glitch_below_the_movement_threshold_is_still_still() -> None:
+    from survng.app.object_motion import estimate_object_motion
+
+    attributor = ObjectActivityAttributor("enforce", "high")
+    glitch = estimate_object_motion([
+        (-1.0, 0.5, 0.5), (0.0, 0.5005, 0.5), (0.5, 0.5, 0.5003),
+        (1.0, 0.5004, 0.5), (1.5, 0.5, 0.5), (2.5, 0.5, 0.5055),
+    ])
+    assert glitch.isolated_points_rejected == 1
+    sighting = observation(
+        box={"x1": 400, "y1": 600, "x2": 579, "y2": 651},
+        temporal_track_observations=glitch.samples,
+        temporal_center_displacement_ratio=glitch.raw_displacement_ratio,
+        temporal_center_path_ratio=glitch.raw_path_ratio,
+        temporal_motion=glitch.as_dict(),
+    )
+    roles = [
+        attributor.admit([dict(sighting)], {}, event_key=f"event-{index}",
+                         observed_at_epoch=1000.0 + index * 60.0)[0].attribution.role
+        for index in range(3)
+    ]
+    assert roles[-1] is ObjectActivityRole.SCENE_CONTEXT
+
+
+# Review of the round-3 commits.
+
+@pytest.mark.parametrize("tolerance", ["low", "balanced", "high"])
+def test_a_small_car_off_its_footprint_by_a_seventh_of_its_width_stays_active(tolerance) -> None:
+    # A distant car, 3% x 2% of the frame: its movement threshold sits on the
+    # 0.003 floor, so the frame-unit allowance is large for the box.
+    def small(displacement, dx=0.0):
+        sighting = night_car(displacement)
+        sighting["box"] = {"x1": 500 + dx, "y1": 500, "x2": 530 + dx, "y2": 520}
+        return sighting
+
+    attributor = ObjectActivityAttributor("enforce", tolerance)
+    for index in range(8):
+        attributor.admit([small(0.0005)], {}, event_key=f"parked-{index}",
+                         observed_at_epoch=1000.0 + index * 60.0)
+    admission = attributor.admit([small(0.0044, dx=4.4)], {}, event_key="moved",
+                                 observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.admitted is True
+    assert admission.attribution.evidence.scene_context_footprint_match is False
+
+
+@pytest.mark.parametrize("samples", [0, 1])
+def test_a_vehicle_that_appeared_without_motion_evidence_is_not_the_remembered_one(samples) -> None:
+    # A truck passing in front of a parked car, seen once: nothing but its
+    # appearance says whether it is the parked car.
+    attributor = parked_overnight(sightings=8)
+    subject = attributor.memory._subjects[0][1]
+    last_seen = subject.last_seen_epoch
+    sighting = banded_car(samples, label="truck", temporal_newly_appeared=True,
+                          temporal_consensus=False)
+
+    admission = attributor.admit([sighting], {}, event_key="passing", observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert admission.admitted is True
+    # Nor does it keep the parked subject alive.
+    assert subject.last_seen_epoch == last_seen
+
+
+@pytest.mark.parametrize("samples", [3, 4, 6])
+def test_a_parked_car_missed_in_its_first_sample_is_still_the_remembered_one(samples) -> None:
+    # Recorded refinement marks a track missing from its first sample as
+    # newly appeared; a sparse night track often is. With motion evidence,
+    # passing traffic shows credible movement instead.
+    attributor = parked_overnight(sightings=8)
+    sighting = banded_car(samples, temporal_newly_appeared=True)
+
+    admission = attributor.admit([sighting], {}, event_key="night", observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+
+
+@pytest.mark.parametrize("measured", [min(PRODUCTION_NIGHT_JITTER), max(PRODUCTION_NIGHT_JITTER)])
+def test_jitter_on_a_refinement_track_missed_in_its_first_sample_is_absorbed(measured) -> None:
+    attributor = parked_overnight()
+
+    admission = attributor.admit([night_car(measured, temporal_newly_appeared=True)], {},
+                                 event_key="night", observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.evidence.scene_context_jitter_absorbed is True
+    assert admission.admitted is False
+
+
+# Round 4: the footprint's size test for a thin box. Two production samples
+# of the parked car at the reference box were shorter than it, bottom edge
+# held and top lowered, by a factor of 1.213 and 1.227.
+PRODUCTION_SHORT_SAMPLE_RATIOS = (1.213, 1.227)
+
+
+def reference_box_with(
+    reference: tuple[float, float, float, float],
+    *,
+    height_ratio: float = 1.0,
+    width_ratio: float = 1.0,
+) -> dict[str, float]:
+    """The reference box resized about its bottom centre, in 1000-px frame units."""
+    x1, y1, x2, y2 = reference
+    cx, width, height = (x1 + x2) / 2, (x2 - x1) * width_ratio, (y2 - y1) * height_ratio
+    return {"x1": (cx - width / 2) * 1000, "y1": (y2 - height) * 1000,
+            "x2": (cx + width / 2) * 1000, "y2": y2 * 1000}
+
+
+def credible_jitter(box: dict[str, float], thresholds: float) -> float:
+    """A displacement of ``thresholds`` movement thresholds of this box.
+
+    Above 1 it is credible movement, so only the jitter rule can make the
+    sighting scene context; up to 1.5 it is within the jitter allowance.
+    """
+    from survng.app.object_motion import temporal_object_motion_evidence
+
+    return thresholds * temporal_object_motion_evidence(night_car_at(box, 0.0)).movement_threshold
+
+
+def parked_at(reference: tuple[float, float, float, float], sightings: int = 8) -> ObjectActivityAttributor:
+    x1, y1, x2, y2 = (value * 1000 for value in reference)
+    attributor = ObjectActivityAttributor("enforce", "high")
+    for index in range(sightings):
+        attributor.admit(
+            [night_car_at({"x1": x1, "y1": y1, "x2": x2, "y2": y2}, 0.001)], {},
+            event_key=f"parked-{index}", observed_at_epoch=1000.0 + index * 60.0,
+        )
+    return attributor
+
+
+@pytest.mark.parametrize("thresholds", [1.05, 1.45])
+@pytest.mark.parametrize("ratio", PRODUCTION_SHORT_SAMPLE_RATIOS)
+def test_a_thin_car_sampled_shorter_on_its_footprint_is_absorbed(ratio, thresholds) -> None:
+    attributor = parked_at_production_reference()
+    before = remembered(attributor)
+    box = reference_box_with(PRODUCTION_REFERENCE_BOX, height_ratio=1 / ratio)
+
+    admission = attributor.admit(
+        [night_car_at(box, credible_jitter(box, thresholds))], {}, event_key="night",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    evidence = admission.attribution.evidence
+    assert evidence.reasons == ("sparse_jitter_on_known_scene_context",)
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert admission.admitted is False
+    assert evidence.scene_context_footprint_match is True
+    assert remembered(attributor) == before
+
+
+def test_the_shorter_sample_overlapping_the_reference_at_0_714_is_absorbed() -> None:
+    from survng.app.scene_context_memory import box_iou, normalized_box
+
+    attributor = parked_at_production_reference()
+    # Its recorded IoU of 0.714 needs a slightly narrower box as well, still
+    # well within the side ratio: 1 / (1.227 * 1.141) = 0.714.
+    box = reference_box_with(PRODUCTION_REFERENCE_BOX, height_ratio=1 / 1.227, width_ratio=1 / 1.141)
+    normalized = normalized_box({"box": box, "detection_frame_width": 1000, "detection_frame_height": 1000})
+    assert box_iou(PRODUCTION_REFERENCE_BOX, normalized) == pytest.approx(0.714, abs=0.001)
+
+    admission = attributor.admit([night_car_at(box, credible_jitter(box, 1.45))], {},
+                                 event_key="night", observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.evidence.scene_context_footprint_match is True
+    assert admission.attribution.evidence.reasons == ("sparse_jitter_on_known_scene_context",)
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+
+
+# A roughly square remembered box, 12% x 12% of the frame.
+SQUARE_REFERENCE_BOX = (0.40, 0.40, 0.52, 0.52)
+
+
+@pytest.mark.parametrize(
+    ("reference", "height_ratio", "width_ratio"),
+    [
+        # Another vehicle in the thin car's spot: a van, or a narrower or a
+        # wider vehicle, on the same centre.
+        (PRODUCTION_REFERENCE_BOX, 1.4, 1.0),
+        (PRODUCTION_REFERENCE_BOX, 1.0, 1 / 1.3),
+        (PRODUCTION_REFERENCE_BOX, 1.0, 1.3),
+        # The thin car's long side keeps the plain ratio.
+        (PRODUCTION_REFERENCE_BOX, 1.0, 1.21),
+        (PRODUCTION_REFERENCE_BOX, 1.0, 1 / 1.21),
+        # The same for a square box, whose sides all keep the ratio.
+        (SQUARE_REFERENCE_BOX, 1.4, 1.0),
+        (SQUARE_REFERENCE_BOX, 1.0, 1 / 1.3),
+        (SQUARE_REFERENCE_BOX, 1.0, 1.3),
+        (SQUARE_REFERENCE_BOX, 1.21, 1.0),
+        (SQUARE_REFERENCE_BOX, 1 / 1.21, 1.0),
+    ],
+    ids=["thin_van", "thin_narrower", "thin_wider", "thin_long_side_over_ratio",
+         "thin_long_side_under_ratio", "square_van", "square_narrower", "square_wider",
+         "square_over_ratio", "square_under_ratio"],
+)
+def test_another_vehicle_in_the_spot_is_not_absorbed(reference, height_ratio, width_ratio) -> None:
+    attributor = parked_at(reference)
+    before = remembered(attributor)
+    # Held on the reference centre, so only the size differs.
+    box = reference_box_with(reference, height_ratio=height_ratio, width_ratio=width_ratio)
+    shift = ((reference[3] - reference[1]) * (height_ratio - 1.0) / 2) * 1000
+    box = {**box, "y1": box["y1"] + shift, "y2": box["y2"] + shift}
+
+    # Credible movement within the allowance: only the footprint could absorb it.
+    admission = attributor.admit(
+        [night_car_at(box, credible_jitter(box, 1.3))], {}, event_key="other",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    audit = admission.attribution.evidence.as_dict()
+    assert audit["scene_context_footprint_match"] is False
+    assert audit["scene_context_jitter_absorbed"] is False
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.admitted is True
+    assert remembered(attributor) == before
+
+
+def test_a_side_is_bounded_by_the_ratio_or_the_centre_offset_bound() -> None:
+    from survng.app.object_activity import _footprint_offset_bound, _sides_within
+
+    reference = PRODUCTION_REFERENCE_BOX
+    absolute = _footprint_offset_bound(reference, known_subject_jitter_allowance(0.00778))
+    assert absolute == pytest.approx(0.01167, abs=1e-5)
+    x1, y1, x2, y2 = reference
+    ratio = KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO
+
+    def sides(dy1: float, dx2: float = 0.0) -> bool:
+        return _sides_within(reference, (x1, y1 + dy1, x2 + dx2, y2), ratio, absolute)
+
+    # The thin side (5.37%) may grow by the absolute bound, which is more
+    # than the ratio allows it, and shrink by it up to the 1.25 cap.
+    height = y2 - y1
+    assert height * (ratio - 1.0) < absolute
+    # (A positive dy1 lowers the top edge: the box shrinks.)
+    assert sides(-(absolute - 1e-5))
+    assert not sides(-(absolute + 1e-5))
+    cap = height - height / KNOWN_SUBJECT_FOOTPRINT_MAX_THIN_SIDE_RATIO
+    assert height - height / ratio < cap < absolute
+    assert sides(cap - 1e-5)
+    assert not sides(cap + 1e-5)
+    # The long side (18.7%) keeps the ratio, which is wider than the bound.
+    width = x2 - x1
+    assert sides(0.0, width * (ratio - 1.0) - 1e-5)
+    assert not sides(0.0, width * (ratio - 1.0) + 1e-5)
+    assert not sides(0.0, -(width - width / ratio) - 1e-5)
+
+
+# A very flat footprint, 24% x 3% of the frame (8:1): its centre bound is
+# about 40% of its height, so the bound alone would admit another vehicle.
+FLAT_REFERENCE_BOX = (0.38, 0.50, 0.62, 0.53)
+
+
+@pytest.mark.parametrize(
+    ("height_ratio", "width_ratio"),
+    [(1.4, 1.0), (1 / 1.4, 1.0), (1.3, 1.0), (1 / 1.3, 1.0)],
+    ids=["taller", "shorter", "a_little_taller", "a_little_shorter"],
+)
+def test_another_vehicle_on_a_very_flat_footprint_is_not_absorbed(height_ratio, width_ratio) -> None:
+    attributor = parked_at(FLAT_REFERENCE_BOX)
+    before = remembered(attributor)
+    box = reference_box_with(FLAT_REFERENCE_BOX, height_ratio=height_ratio, width_ratio=width_ratio)
+    shift = ((FLAT_REFERENCE_BOX[3] - FLAT_REFERENCE_BOX[1]) * (height_ratio - 1.0) / 2) * 1000
+    box = {**box, "y1": box["y1"] + shift, "y2": box["y2"] + shift}
+
+    admission = attributor.admit(
+        [night_car_at(box, credible_jitter(box, 1.05))], {}, event_key="other",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    assert admission.attribution.evidence.scene_context_footprint_match is False
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert remembered(attributor) == before

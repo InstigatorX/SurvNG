@@ -192,7 +192,7 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
     : frameSize;
   const hasFocusableObjects = focusMode !== "off" && boxes.length > 0;
   const preferFocused = focusMode === "auto" || (focusMode === "button" && !objectFocusControls);
-  const useServerObjectCrop = Boolean(thumbnail && !event?.snapshot_observation_id && hasFocusableObjects && (objectFocused || preferFocused));
+  const useServerObjectCrop = Boolean(thumbnail && hasFocusableObjects && (objectFocused || preferFocused));
   const renderedImage = useMemo(() => {
     // The server has already framed focused snapshots. Keep the whole crop
     // visible (especially in tall Mosaic cells) and map overlays to it.
@@ -220,6 +220,13 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
       zoom: focusZoom,
       aspectWidth: focusAspect?.width,
       aspectHeight: focusAspect?.height,
+      // Saved scene images have no event-side crop; name the boxes' extent.
+      focusBox: boxes.length ? {
+        x1: Math.min(...boxes.map((box) => box.x1)),
+        y1: Math.min(...boxes.map((box) => box.y1)),
+        x2: Math.max(...boxes.map((box) => box.x2)),
+        y2: Math.max(...boxes.map((box) => box.y2)),
+      } : null,
     })
     : eventThumbnailUrl(event, thumbnailWidth || undefined);
   const focusImageKey = `${progressiveImageKey}:object-focus:${focusThumbnailWidth}:${focusZoom}:${focusAspect?.width || 0}x${focusAspect?.height || 0}`;

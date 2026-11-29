@@ -8,6 +8,12 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping
 
+from .stationary_policy import (
+    RECORDED_PERSON_SUPPRESSION,
+    UNPROVEN_STILLNESS_REASONS,
+    stationary_suppression_exempt,
+)
+
 
 MINIMUM_MOVEMENT_RATIO = 0.003
 MAXIMUM_MOVEMENT_RATIO = 0.02
@@ -15,6 +21,7 @@ MOVEMENT_BOX_SCALE = 0.04
 MINIMUM_PATH_RATIO = 0.01
 PATH_MOVEMENT_SCALE = 2.5
 MOTION_CORRELATION_REASON = "object_not_motion_correlated"
+STATIONARY_SCENE_CONTEXT_REASON = "stationary_scene_context"
 MINIMUM_TRACKING_OBSERVATIONS = 16
 MINIMUM_TRACKING_MATCH_IOU = 0.5
 ISOLATED_POINT_SEPARATION_FACTOR = 3.0
@@ -245,20 +252,25 @@ def temporal_object_motion_evidence(
 def tracking_motion_promotions(
     objects: Sequence[Any],
     tracking: Mapping[str, Any],
+    *,
+    person_suppression: str = RECORDED_PERSON_SUPPRESSION,
 ) -> dict[int, dict[str, Any]]:
     """Re-check motion-demoted objects against whole-session tracking evidence.
 
     Use the same bounded excursion estimator as initial admission. A longer
     observation window can establish travel that sparse refinement missed, but
     accumulating stationary box noise cannot. All other eligibility gates and
-    track identity matching remain authoritative.
+    track identity matching remain authoritative. A subject proven still in
+    its event is not promoted unless it is a person exempt from stationary
+    suppression; scene context inferred without a still sighting is.
     """
     width = _positive_float(tracking.get("frame_width"))
     height = _positive_float(tracking.get("frame_height"))
     if width is None or height is None:
         return {}
     candidates = [
-        (index, item) for index, item in enumerate(objects) if _promotable(item)
+        (index, item) for index, item in enumerate(objects)
+        if _promotable(item, person_suppression)
     ]
     if not candidates:
         return {}
@@ -329,7 +341,7 @@ def tracking_motion_promotions(
     return promotions
 
 
-def _promotable(item: Any) -> bool:
+def _promotable(item: Any, person_suppression: str = RECORDED_PERSON_SUPPRESSION) -> bool:
     if not isinstance(item, Mapping) or not item.get("label"):
         return False
     if item.get("incident_eligible") is not False:
@@ -339,15 +351,42 @@ def _promotable(item: Any) -> bool:
     reasons = item.get("incident_ineligible_reasons")
     if not isinstance(reasons, list):
         return False
-    if [str(value) for value in reasons] != [MOTION_CORRELATION_REASON]:
-        return False
+    normalized = [str(value) for value in reasons]
+    if normalized != [MOTION_CORRELATION_REASON]:
+        # In enforce mode, live admission suppresses scene context before
+        # motion correlation runs, so it never reaches that demotion. Scene
+        # context inferred without a still sighting is the only stationary
+        # suppression a travelling track may lift, and only for a subject
+        # the detector itself admitted.
+        if not (
+            normalized
+            and set(normalized) <= {MOTION_CORRELATION_REASON, STATIONARY_SCENE_CONTEXT_REASON}
+            and STATIONARY_SCENE_CONTEXT_REASON in normalized
+            and item.get("detector_incident_eligible") is not False
+            and str(item.get("activity_role") or "") == "scene_context"
+            and _stillness_unproven(item)
+        ):
+            return False
     return bool(
         item.get("confidence_eligible") is True
         and item.get("spatial_zone_eligible") is True
         and item.get("temporal_eligible") is True
         and item.get("temporal_consensus") is True
-        and str(item.get("activity_role") or "") != "scene_context"
+        and (
+            str(item.get("activity_role") or "") != "scene_context"
+            or stationary_suppression_exempt(item.get("label"), person_suppression)
+            or _stillness_unproven(item)
+        )
     )
+
+
+def _stillness_unproven(item: Mapping[str, Any]) -> bool:
+    """Scene context recorded without a still sighting in its event."""
+    evidence = item.get("activity_evidence")
+    reasons = evidence.get("reasons") if isinstance(evidence, Mapping) else None
+    if not isinstance(reasons, list) or not reasons:
+        return False
+    return all(str(reason) in UNPROVEN_STILLNESS_REASONS for reason in reasons)
 
 
 def _track_anchor_box(

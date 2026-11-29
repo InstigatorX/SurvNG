@@ -3,8 +3,35 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 from typing import Any
+
+
+def _sighting_epochs(raw: object, sightings: list[str]) -> dict[str, float]:
+    """Recorded sighting times; a row from before they were kept has none.
+
+    A corrupt column loads as no times rather than failing the camera's
+    memory: malformed JSON, an integer past the parser's digit limit
+    (ValueError), or nesting past the recursion limit.
+    """
+    try:
+        value = json.loads(raw) if isinstance(raw, str) and raw else {}
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    epochs: dict[str, float] = {}
+    for key in sightings:
+        if isinstance(value.get(key), bool):
+            continue
+        try:
+            when = float(value[key])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(when):
+            epochs[key] = when
+    return epochs
 
 
 class EventStoreSceneContextMixin:
@@ -24,9 +51,17 @@ class EventStoreSceneContextMixin:
                     first_seen_epoch real not null,
                     last_seen_epoch real not null,
                     sightings_json text not null,
-                    last_moved_epoch real
+                    last_moved_epoch real,
+                    sighting_epochs_json text
                 )"""
             )
+            columns = {
+                row[1] for row in conn.execute("pragma table_info(scene_context_subjects)")
+            }
+            if "sighting_epochs_json" not in columns:
+                conn.execute(
+                    "alter table scene_context_subjects add column sighting_epochs_json text"
+                )
             conn.execute(
                 "create index if not exists scene_context_subjects_camera_label "
                 "on scene_context_subjects(camera_id, label)"
@@ -45,11 +80,15 @@ class EventStoreSceneContextMixin:
 
     def scene_context_snapshot(self, conn, camera_id: str):
         """Subjects visible to the caller's open transaction, without taking the events lock."""
-        from ..scene_context_memory import SceneContextSnapshot, SceneContextSubject
+        from ..scene_context_memory import (
+            SceneContextSnapshot,
+            SceneContextSubject,
+            recover_sighting_epochs,
+        )
 
         rows = conn.execute(
             "select id, label, box_x1, box_y1, box_x2, box_y2, first_seen_epoch, "
-            "last_seen_epoch, sightings_json, last_moved_epoch "
+            "last_seen_epoch, sightings_json, last_moved_epoch, sighting_epochs_json "
             "from scene_context_subjects where camera_id=? order by id",
             (camera_id,),
         ).fetchall()
@@ -57,18 +96,27 @@ class EventStoreSceneContextMixin:
         for row in rows:
             try:
                 sightings = json.loads(row["sightings_json"] or "[]")
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 sightings = []
             if not isinstance(sightings, list):
                 sightings = []
+            # A repeated event is one sighting, however the row was written.
+            keys = list(dict.fromkeys(str(item) for item in sightings))
+            first_seen = float(row["first_seen_epoch"])
+            last_seen = float(row["last_seen_epoch"])
             subjects.append(SceneContextSubject(
                 label=str(row["label"]),
                 box=(float(row["box_x1"]), float(row["box_y1"]), float(row["box_x2"]), float(row["box_y2"])),
-                last_seen_epoch=float(row["last_seen_epoch"]),
-                first_seen_epoch=float(row["first_seen_epoch"]),
-                stable_event_keys=[str(item) for item in sightings],
+                last_seen_epoch=last_seen,
+                first_seen_epoch=first_seen,
+                stable_event_keys=keys,
                 row_id=int(row["id"]) if row["id"] is not None else None,
                 last_moved_epoch=row["last_moved_epoch"],
+                # As the durable memory loads the row.
+                sighting_epochs=recover_sighting_epochs(
+                    keys, _sighting_epochs(row["sighting_epochs_json"], keys),
+                    first_seen_epoch=first_seen, last_seen_epoch=last_seen,
+                ),
             ))
         return SceneContextSnapshot(subjects)
 
@@ -76,7 +124,7 @@ class EventStoreSceneContextMixin:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "select id, label, box_x1, box_y1, box_x2, box_y2, first_seen_epoch, "
-                "last_seen_epoch, sightings_json, last_moved_epoch "
+                "last_seen_epoch, sightings_json, last_moved_epoch, sighting_epochs_json "
                 "from scene_context_subjects where camera_id=? order by id",
                 (camera_id,),
             ).fetchall()
@@ -84,10 +132,12 @@ class EventStoreSceneContextMixin:
         for row in rows:
             try:
                 sightings = json.loads(row["sightings_json"] or "[]")
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 sightings = []
             if not isinstance(sightings, list):
                 sightings = []
+            # A repeated event is one sighting, however the row was written.
+            keys = list(dict.fromkeys(str(item) for item in sightings))
             loaded.append({
                 "id": int(row["id"]),
                 "label": row["label"],
@@ -97,7 +147,8 @@ class EventStoreSceneContextMixin:
                 "box_y2": row["box_y2"],
                 "first_seen_epoch": row["first_seen_epoch"],
                 "last_seen_epoch": row["last_seen_epoch"],
-                "sightings": [str(item) for item in sightings],
+                "sightings": keys,
+                "sighting_epochs": _sighting_epochs(row["sighting_epochs_json"], keys),
                 "last_moved_epoch": row["last_moved_epoch"],
             })
         return loaded
@@ -114,6 +165,7 @@ class EventStoreSceneContextMixin:
             float(subject["last_seen_epoch"]),
             json.dumps(list(subject.get("sightings") or []), separators=(",", ":")),
             subject.get("last_moved_epoch"),
+            json.dumps(dict(subject.get("sighting_epochs") or {}), separators=(",", ":")),
         )
         with self._lock, self._connect() as conn:
             row_id = subject.get("id")
@@ -121,14 +173,14 @@ class EventStoreSceneContextMixin:
                 conn.execute(
                     "update scene_context_subjects set label=?, box_x1=?, box_y1=?, box_x2=?, "
                     "box_y2=?, first_seen_epoch=?, last_seen_epoch=?, sightings_json=?, "
-                    "last_moved_epoch=? where id=? and camera_id=?",
+                    "last_moved_epoch=?, sighting_epochs_json=? where id=? and camera_id=?",
                     (*payload, int(row_id), camera_id),
                 )
                 return int(row_id)
             cursor = conn.execute(
                 "insert into scene_context_subjects(camera_id, label, box_x1, box_y1, box_x2, "
-                "box_y2, first_seen_epoch, last_seen_epoch, sightings_json, last_moved_epoch) "
-                "values(?,?,?,?,?,?,?,?,?,?)",
+                "box_y2, first_seen_epoch, last_seen_epoch, sightings_json, last_moved_epoch, "
+                "sighting_epochs_json) values(?,?,?,?,?,?,?,?,?,?,?)",
                 (camera_id, *payload),
             )
             return int(cursor.lastrowid)

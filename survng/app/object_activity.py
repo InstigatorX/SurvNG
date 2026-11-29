@@ -10,15 +10,198 @@ from enum import StrEnum
 from typing import Any, Iterable, Literal, Mapping
 
 from .object_motion import (
+    MINIMUM_TRACKING_MATCH_IOU,
+    MOVEMENT_BOX_SCALE,
     TemporalObjectMotionEvidence,
     estimate_object_motion,
     temporal_object_motion_evidence,
 )
 from .scene_context_memory import InMemorySceneContextMemory, SceneContextMemory, normalized_box
-from .stationary_policy import StationaryObjectPolicy, stationary_object_policy
+from .stationary_policy import (
+    ESTABLISHED_SCENE_CONTEXT_REASON,
+    SPARSE_JITTER_SCENE_CONTEXT_REASON,
+    PERSON_SUPPRESSION_VALUES,
+    RECORDED_PERSON_SUPPRESSION,
+    StationaryObjectPolicy,
+    stationary_object_policy,
+    stationary_suppression_exempt,
+)
 
 
 AttributionMode = Literal["off", "shadow", "enforce"]
+
+# Sparse box jitter on a well-established remembered subject.
+#
+# A parked car seen at night may have only a few track samples per event.
+# Its displacement is then the distance between one or two detections at each
+# end of the track, and a box error of a few percent of the box moves it past
+# the credible-movement threshold of 4% of the box diagonal. These constants
+# let such a sighting stay scene context when strong prior evidence says the
+# subject is parked exactly here, and nowhere else.
+#
+# Up to four samples. The production car had three. With five or more, an
+# offset repeated across samples is supported movement, and the plain
+# thresholds apply.
+KNOWN_SUBJECT_JITTER_MAX_TRACK_OBSERVATIONS = 4
+# Three times the plain scene_memory_min_prior_sightings of 2: the subject was
+# seen still at this place in six earlier events, none of which moved it away.
+# The production car carried 8 to 16.
+KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS = 6
+# Jitter is absorbed only on the remembered footprint. The footprint is
+# judged by where the box sits and how large it is, not by IoU, because IoU
+# depends on the box's shape: for a wide, flat parked car (17.9% x 5.1% of
+# the frame) a vertical error of 0.0083 already gives IoU 0.72, the same
+# error sideways gives 0.95, and the jitter allowance itself permits 0.011.
+#
+# The box centre must lie within the jitter allowance of the remembered
+# reference centre, the same bound the sighting's own movement must meet,
+# so the footprint can never be wider than the jitter it absorbs; and within
+# 6% of the reference diagonal, so it stays in proportion to a small box
+# whose allowance is set by the movement floor (see _footprint_offset_bound). The
+# reference box moves only with still sightings, so a car that creeps
+# across events cannot drag its footprint along.
+#
+# Each side must be within a factor of 1.2 of the reference side. The memory
+# match tolerates about a 15% scale error (IoU 0.72 on a shared centre is a
+# factor of 1.18); a car turning out of its bay, or another vehicle in front
+# of it, changes its box by more than that before its centre has moved the
+# allowance. The production car's boxes were within 5% of the reference.
+#
+# A side may instead differ by as much as the centre may sit from the
+# reference (_footprint_offset_bound), whichever is larger. One edge erring by
+# that bound, the other held, changes the side by exactly that much and moves
+# the centre half as far, so the size test accepts no edge error that the
+# position test would refuse; a larger multiple would accept both edges
+# erring apart by the full bound, a differently sized vehicle. It matters only
+# for a side shorter than five times the bound, where 1.2 is tighter: the flat
+# production car's 5.4% height (bound 0.0117) was sampled 0.0094 and 0.0099
+# shorter, a factor of 1.21 and 1.23, with its centre on the reference.
+#
+# The bound is close to 6% of the box's long side, so for a very flat box it
+# is a large part of the short one (40% of the height at 8:1 in frame units).
+# No side may therefore differ by more than a factor of 1.25, whatever the
+# bound: past that it is another vehicle, not box error.
+KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO = 1.2
+KNOWN_SUBJECT_FOOTPRINT_MAX_THIN_SIDE_RATIO = 1.25
+# IoU only confirms that the box is the remembered subject, with the
+# tracker's own same-object test. It is below the plain memory match of 0.72
+# on purpose: within the two bounds above, a flat box reaches IoU 0.63 at the
+# allowance and 0.54 with a 20% size error, and the production car's
+# per-sample boxes overlapped the reference at 0.718 to 0.834. The risk is a
+# car that has rolled up to the allowance (about a fifth of a flat box's
+# height) toward or away from the camera, with sparse jitter, being absorbed
+# once; it is never followed, so a further step leaves the footprint.
+KNOWN_SUBJECT_FOOTPRINT_MIN_IOU = MINIMUM_TRACKING_MATCH_IOU
+# Up to 1.5 movement thresholds, 6% of the box diagonal, for both displacement
+# and excursion. This covers the production car's largest jitter, 1.33
+# thresholds. The excursion allowance stays below the credible path threshold
+# of 2.5 movement thresholds (or its 0.01 floor), so only displacement-led
+# movement is ever absorbed. The allowance models detector box error, not a
+# stillness preference, so it is the same at every tolerance.
+KNOWN_SUBJECT_JITTER_MOVEMENT_FACTOR = 1.5
+# It never exceeds 60% of the displacement that forgets the location, so
+# movement that leaves the place is always well clear of it.
+KNOWN_SUBJECT_JITTER_INVALIDATION_FRACTION = 0.6
+# Jitter is judged on every sample. With three or four samples, the motion
+# estimate drops a lone endpoint that its neighbours disagree with, and that
+# endpoint is how a subject that starts to leave shows up. A track with a
+# rejected sample, or without a versioned estimate saying none was rejected,
+# keeps the plain thresholds.
+# A sighting that matches a remembered subject seen still at this place in at
+# least KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS earlier events, and shows no
+# credible movement, no zone entry and no robust new appearance, is scene
+# context whatever its sample count. It closes the band between "still" and
+# "credibly moving", which otherwise stays indeterminate and admitted, for
+# well-established subjects only: the bar is the same strong evidence the
+# jitter rule asks for, three times the plain two prior sightings. Neither
+# rule's sightings are still ones, so they do not blend the reference box or
+# add a sighting; they only keep the subject from expiring (see
+# refresh_subject). A subject seen in fewer than two samples that appeared
+# during the event (absent from its first sample), such as a truck passing in
+# front of a parked car, has nothing but that appearance to place it, so it is
+# never this rule's subject. With two or more samples the appearance alone is
+# not used: recorded refinement marks any track that missed its first sample
+# as newly appeared, as a sparse night track of a parked car often does, and
+# passing traffic shows credible movement instead.
+# Movement at or beyond these bounds leaves the remembered location: the
+# memory is forgotten there, not only this event's sighting.
+LOCATION_INVALIDATION_DISPLACEMENT_RATIO = 0.02
+LOCATION_INVALIDATION_DISPLACEMENT_FACTOR = 2.0
+LOCATION_INVALIDATION_EXTENT_RATIO = 0.04
+LOCATION_INVALIDATION_EXTENT_FACTOR = 4.0
+
+
+def location_invalidation_bounds(movement_threshold: float) -> tuple[float, float]:
+    """Displacement and extent at which a subject has left its remembered place."""
+    return (
+        max(LOCATION_INVALIDATION_DISPLACEMENT_RATIO,
+            movement_threshold * LOCATION_INVALIDATION_DISPLACEMENT_FACTOR),
+        max(LOCATION_INVALIDATION_EXTENT_RATIO,
+            movement_threshold * LOCATION_INVALIDATION_EXTENT_FACTOR),
+    )
+
+
+def known_subject_jitter_allowance(movement_threshold: float) -> float:
+    """Largest displacement and excursion absorbed as jitter for this box."""
+    displacement_bound, _extent_bound = location_invalidation_bounds(movement_threshold)
+    return min(
+        movement_threshold * KNOWN_SUBJECT_JITTER_MOVEMENT_FACTOR,
+        displacement_bound * KNOWN_SUBJECT_JITTER_INVALIDATION_FRACTION,
+    )
+
+
+def _center_offset(
+    reference: tuple[float, float, float, float],
+    box: tuple[float, float, float, float],
+) -> float:
+    """Distance between two box centres, in the frame units of displacement."""
+    return math.dist(
+        ((reference[0] + reference[2]) / 2.0, (reference[1] + reference[3]) / 2.0),
+        ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0),
+    )
+
+
+def _footprint_offset_bound(
+    reference: tuple[float, float, float, float],
+    jitter_allowance: float,
+) -> float:
+    """How far the box centre may sit from the remembered reference centre.
+
+    The jitter allowance, and never more than the same 1.5 movement
+    thresholds measured on the reference box itself without the 0.003 floor:
+    6% of its diagonal. For most boxes the two agree; for a small, distant
+    box the floor makes the allowance a large part of the box, and the
+    diagonal keeps the footprint in proportion. The diagonal does not depend
+    on which way the box errs.
+    """
+    diagonal = math.hypot(reference[2] - reference[0], reference[3] - reference[1])
+    return min(
+        jitter_allowance,
+        diagonal * MOVEMENT_BOX_SCALE * KNOWN_SUBJECT_JITTER_MOVEMENT_FACTOR,
+    )
+
+
+def _sides_within(
+    reference: tuple[float, float, float, float],
+    box: tuple[float, float, float, float],
+    ratio: float,
+    absolute: float,
+) -> bool:
+    """Whether each side of ``box`` is within ``ratio`` of the reference side,
+    or within ``absolute`` of it where that is wider."""
+    for low, high in ((0, 2), (1, 3)):
+        expected = reference[high] - reference[low]
+        observed = box[high] - box[low]
+        if expected <= 0.0 or observed <= 0.0:
+            return False
+        shorter, longer = sorted((expected, observed))
+        allowed = max(
+            ratio * shorter,
+            min(shorter + absolute, KNOWN_SUBJECT_FOOTPRINT_MAX_THIN_SIDE_RATIO * shorter),
+        )
+        if longer > allowed:
+            return False
+    return True
 
 
 class ObjectActivityRole(StrEnum):
@@ -46,6 +229,13 @@ class ObjectActivityEvidence:
     scene_context_memory_sightings: int
     scene_context_memory_age_seconds: float | None
     reasons: tuple[str, ...]
+    scene_context_jitter_allowance_ratio: float = 0.0
+    scene_context_footprint_match: bool = False
+    scene_context_footprint_sightings: int = 0
+    scene_context_jitter_absorbed: bool = False
+    scene_context_jitter_raw_displacement_ratio: float | None = None
+    scene_context_jitter_isolated_points_rejected: int | None = None
+    scene_context_footprint_center_offset_ratio: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +261,25 @@ class ObjectActivityEvidence:
                 else None
             ),
             "reasons": list(self.reasons),
+            "scene_context_jitter_allowance_ratio": round(
+                self.scene_context_jitter_allowance_ratio, 5
+            ),
+            "scene_context_footprint_match": self.scene_context_footprint_match,
+            "scene_context_footprint_sightings": self.scene_context_footprint_sightings,
+            "scene_context_jitter_absorbed": self.scene_context_jitter_absorbed,
+            "scene_context_jitter_raw_displacement_ratio": (
+                round(self.scene_context_jitter_raw_displacement_ratio, 5)
+                if self.scene_context_jitter_raw_displacement_ratio is not None
+                else None
+            ),
+            "scene_context_jitter_isolated_points_rejected": (
+                self.scene_context_jitter_isolated_points_rejected
+            ),
+            "scene_context_footprint_center_offset_ratio": (
+                round(self.scene_context_footprint_center_offset_ratio, 5)
+                if self.scene_context_footprint_center_offset_ratio is not None
+                else None
+            ),
         }
 
 
@@ -129,13 +338,26 @@ class ObjectIncidentAdmission:
         return self.attribution.observation
 
 
-def apply_stationary_alert(observation: dict[str, Any], *, presence: str, mode: str) -> None:
+def apply_stationary_alert(
+    observation: dict[str, Any],
+    *,
+    presence: str,
+    mode: str,
+    person_suppression: str = RECORDED_PERSON_SUPPRESSION,
+) -> None:
     """Clear alert eligibility for an enforced stationary subject.
 
     An unconfirmed track keeps its temporal reason. Shadow mode records the
-    counterfactual and leaves eligibility unchanged.
+    counterfactual and leaves eligibility unchanged. An exempt person is
+    neither suppressed nor a counterfactual.
     """
-    effect = stationary_subject_effect(str(observation.get("activity_role") or ""), presence, mode)
+    effect = stationary_subject_effect(
+        str(observation.get("activity_role") or ""),
+        presence,
+        mode,
+        label=observation.get("label"),
+        person_suppression=person_suppression,
+    )
     if effect == "shadow":
         observation["alert_shadow_reasons"] = ["stationary_scene_context"]
     if effect != "enforce":
@@ -148,13 +370,22 @@ def apply_stationary_alert(observation: dict[str, Any], *, presence: str, mode: 
     observation["alert_reasons"] = ["stationary_scene_context"]
 
 
-def stationary_subject_effect(role: str, presence: str, mode: str) -> str:
+def stationary_subject_effect(
+    role: str,
+    presence: str,
+    mode: str,
+    *,
+    label: object = "",
+    person_suppression: str = RECORDED_PERSON_SUPPRESSION,
+) -> str:
     """How a proven stationary subject affects establishment and alerts.
 
     ``enforce`` suppresses presence. ``shadow`` records the counterfactual.
-    Anything else, including a missing role, fails open.
+    Anything else, including a missing role or an exempt person, fails open.
     """
     if str(role or "") != "scene_context" or presence != "ignore":
+        return ""
+    if stationary_suppression_exempt(label, person_suppression):
         return ""
     if mode == "enforce":
         return "enforce"
@@ -215,9 +446,17 @@ class ObjectActivityAttributor:
         *,
         memory: SceneContextMemory | None = None,
         camera_id: str = "",
+        person_suppression: str = RECORDED_PERSON_SUPPRESSION,
     ) -> None:
         self.mode: AttributionMode = mode
         self.camera_id = camera_id
+        # The camera passes its effective setting; standalone use keeps the
+        # behaviour from before the setting, which suppressed a still person.
+        self.person_suppression = (
+            person_suppression
+            if person_suppression in PERSON_SUPPRESSION_VALUES
+            else RECORDED_PERSON_SUPPRESSION
+        )
         self.memory: SceneContextMemory = memory or InMemorySceneContextMemory()
         self.stationary_policy: StationaryObjectPolicy = stationary_object_policy(
             stationary_tolerance
@@ -284,6 +523,7 @@ class ObjectActivityAttributor:
                     source: dict(counts)
                     for source, counts in self._semantic_rescue_by_source.items()
                 },
+                "stationary_person_suppression": self.person_suppression,
                 "scene_context_memory_entries": self.memory.count(self.camera_id),
                 "scene_context_memory_ttl_seconds": self.stationary_policy.scene_memory_ttl_seconds,
                 "stationary_policy": self.stationary_policy.as_dict(),
@@ -322,6 +562,15 @@ class ObjectActivityAttributor:
     def reconfigure_stationary_tolerance(self, tolerance: str) -> None:
         with self._lock:
             self.stationary_policy = stationary_object_policy(tolerance)
+
+    def reconfigure_stationary_person_suppression(self, value: str) -> None:
+        with self._lock:
+            if value in PERSON_SUPPRESSION_VALUES:
+                self.person_suppression = value
+
+    def suppresses_stationary(self, observation: Mapping[str, Any]) -> bool:
+        """Whether this observation's label is suppressed when it is scene context."""
+        return not stationary_suppression_exempt(observation.get("label"), self.person_suppression)
 
     def stamp_recorded(
         self,
@@ -367,20 +616,34 @@ class ObjectActivityAttributor:
                 reasons=("not_object_detection",),
             )
         motion = temporal_object_motion_evidence(observation)
+        stable_displacement, stable_extent = self.stationary_policy.scene_stable_limits(motion)
+        # Without a box the limits would fall back to the largest movement
+        # threshold; such a sighting cannot be placed, so it is never still.
+        # Nor is one whose raw displacement is credible movement: the motion
+        # estimate drops a lone endpoint that its neighbours disagree with,
+        # and a track that is still until its last sample shows a departure.
+        can_be_still = bool(
+            motion.normalized_box is not None
+            and not self._raw_movement(
+                observation, motion, self._estimate_support(observation)[0]
+            )
+        )
+        consistent_track = self._consistent_track(observation)
         stable = bool(
-            observation.get("temporal_consensus") is True
+            can_be_still
+            and consistent_track
             and motion.stable(
-                maximum_displacement_ratio=self.stationary_policy.scene_stable_displacement_ratio,
-                maximum_path_ratio=self.stationary_policy.scene_stable_path_ratio,
+                maximum_displacement_ratio=stable_displacement,
+                maximum_path_ratio=stable_extent,
                 require_trigger_span=True,
             )
         )
         stable_observation = bool(
-            observation.get("temporal_consensus") is True
+            can_be_still
+            and consistent_track
             and motion.temporal_evidence_available
-            and motion.displacement_ratio
-            <= self.stationary_policy.scene_stable_displacement_ratio
-            and motion.movement_extent_ratio <= self.stationary_policy.scene_stable_path_ratio
+            and motion.displacement_ratio <= stable_displacement
+            and motion.movement_extent_ratio <= stable_extent
             and not motion.zone_entry
         )
         with self.memory.hold():
@@ -390,9 +653,30 @@ class ObjectActivityAttributor:
                 motion=motion,
                 stable=stable,
                 stable_observation=stable_observation,
+                consistent_track=consistent_track,
                 event_key=event_key,
                 observed_at_epoch=observed_at_epoch,
             )
+
+    @staticmethod
+    def _consistent_track(observation: Mapping[str, Any]) -> bool:
+        """Whether a track's samples may show it still across its event.
+
+        Recorded consensus also requires an admissible track, with an
+        observation in an incident zone and its confirmations at the
+        confidence floor, so a detector-ineligible track fails it however
+        consistent its samples are. Such a record is judged on its samples,
+        as the per-sample observations of the same track already are, and
+        still needs two of them. Its role is audit only: a detector-ineligible
+        object is never admitted or suppressed (_admit_one).
+        """
+        return bool(
+            observation.get("temporal_consensus") is True
+            or (
+                observation.get("incident_eligible") is False
+                and observation.get("auxiliary_detection") is not True
+            )
+        )
 
     def _attribute_stable(
         self,
@@ -402,6 +686,7 @@ class ObjectActivityAttributor:
         motion: TemporalObjectMotionEvidence,
         stable: bool,
         stable_observation: bool,
+        consistent_track: bool,
         event_key: str,
         observed_at_epoch: float,
     ) -> ObjectActivityAttribution:
@@ -411,7 +696,33 @@ class ObjectActivityAttributor:
             observed_at_epoch=observed_at_epoch,
         )
         ema_overlap = self._ema_overlap(observation, qualification)
-        if motion.credible_movement:
+        jitter_allowance = known_subject_jitter_allowance(motion.movement_threshold)
+        raw_displacement, rejected_points = self._estimate_support(observation)
+        footprint_match, footprint_sightings, footprint_offset, footprint_box = self._known_footprint_evidence(
+            observation,
+            motion,
+            jitter_allowance=jitter_allowance,
+            raw_displacement=raw_displacement,
+            rejected_points=rejected_points,
+            stable_observation=stable_observation,
+            consistent_track=consistent_track,
+            event_key=event_key,
+            observed_at_epoch=observed_at_epoch,
+        )
+        jitter_absorbed = bool(
+            footprint_match
+            and footprint_sightings >= KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS
+        )
+        # The subject a sighting that is not still keeps alive, if any.
+        refresh_box: tuple[float, float, float, float] | None = None
+        if jitter_absorbed:
+            # Not a still sighting, so it neither builds the memory nor,
+            # since it is not movement, erases it.
+            role = ObjectActivityRole.SCENE_CONTEXT
+            confidence = 0.8
+            reasons = (SPARSE_JITTER_SCENE_CONTEXT_REASON,)
+            refresh_box = footprint_box
+        elif motion.credible_movement:
             role = ObjectActivityRole.ACTIVE
             confidence = self._bounded(
                 0.72
@@ -433,6 +744,19 @@ class ObjectActivityAttributor:
             role = ObjectActivityRole.SCENE_CONTEXT
             confidence = self._bounded(0.86 + min(0.1, memory_sightings * 0.02))
             reasons = ("repeated_stable_scene_context",)
+        elif (
+            memory_match
+            and memory_sightings >= KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS
+            and not motion.robust_new_appearance
+            and not (motion.newly_appeared and not motion.temporal_evidence_available)
+            and not self._raw_movement(observation, motion, raw_displacement)
+        ):
+            role = ObjectActivityRole.SCENE_CONTEXT
+            confidence = 0.8
+            reasons = (ESTABLISHED_SCENE_CONTEXT_REASON,)
+            refresh_box = self._matched_reference(
+                observation, event_key=event_key, observed_at_epoch=observed_at_epoch,
+            )
         else:
             role = ObjectActivityRole.INDETERMINATE
             confidence = 0.35 if motion.track_observations >= 2 else 0.15
@@ -453,26 +777,183 @@ class ObjectActivityAttributor:
             memory_sightings=memory_sightings,
             memory_age=memory_age,
             reasons=reasons,
+            jitter_allowance=jitter_allowance,
+            footprint_match=footprint_match,
+            footprint_sightings=footprint_sightings,
+            jitter_absorbed=jitter_absorbed,
+            jitter_raw_displacement=raw_displacement,
+            jitter_rejected_points=rejected_points,
+            footprint_offset=footprint_offset,
         )
-        if stable_observation:
+        if stable_observation and role is not ObjectActivityRole.ACTIVE:
             self._remember_scene_context(
                 observation,
                 event_key=event_key,
                 observed_at_epoch=observed_at_epoch,
             )
         elif role is ObjectActivityRole.ACTIVE:
+            displacement_bound, extent_bound = location_invalidation_bounds(
+                motion.movement_threshold
+            )
             self._forget_scene_context_observation(
                 observation,
                 event_key=event_key,
                 invalidate_location=bool(
                     motion.zone_entry
-                    or motion.displacement_ratio
-                    >= max(0.02, motion.movement_threshold * 2.0)
-                    or motion.movement_extent_ratio
-                    >= max(0.04, motion.movement_threshold * 4.0)
+                    or motion.displacement_ratio >= displacement_bound
+                    or motion.movement_extent_ratio >= extent_bound
                 ),
             )
+        elif refresh_box is not None:
+            self.memory.refresh(
+                camera_id=self.camera_id,
+                label=str(observation.get("label") or "").strip().lower(),
+                reference_box=refresh_box,
+                event_key=event_key,
+                observed_at_epoch=observed_at_epoch,
+                ttl_seconds=self.stationary_policy.scene_memory_ttl_seconds,
+            )
         return result
+
+    @staticmethod
+    def _raw_movement(
+        observation: Mapping[str, Any],
+        motion: TemporalObjectMotionEvidence,
+        raw_displacement: float | None,
+    ) -> bool:
+        """Credible displacement on every sample, before any is rejected.
+
+        The motion estimate drops a lone endpoint that its neighbours disagree
+        with, and that endpoint is how a subject that starts to leave shows
+        up. The established rule therefore also checks the raw displacement,
+        and the legacy centre displacement, against the movement threshold.
+        """
+        try:
+            legacy = float(observation.get("temporal_center_displacement_ratio") or 0.0)
+        except (TypeError, ValueError):
+            legacy = 0.0
+        if not math.isfinite(legacy):
+            legacy = 0.0
+        return max(raw_displacement or 0.0, legacy) >= motion.movement_threshold
+
+    def _matched_reference(
+        self,
+        observation: Mapping[str, Any],
+        *,
+        event_key: str,
+        observed_at_epoch: float,
+    ) -> tuple[float, float, float, float] | None:
+        """Reference box of the subject the plain memory match chose."""
+        label = str(observation.get("label") or "").strip().lower()
+        box = self._normalized_box(observation)
+        if not label or box is None:
+            return None
+        candidates = self.memory.known_subjects(
+            camera_id=self.camera_id,
+            label=label,
+            box=box,
+            event_key=event_key,
+            observed_at_epoch=observed_at_epoch,
+            min_iou=self.stationary_policy.scene_memory_min_iou,
+            ttl_seconds=self.stationary_policy.scene_memory_ttl_seconds,
+        )
+        if not candidates:
+            return None
+        return max(
+            candidates,
+            key=lambda subject: (subject.prior_sightings, self._box_iou(subject.box, box)),
+        ).box
+
+    def _known_footprint_evidence(
+        self,
+        observation: Mapping[str, Any],
+        motion: TemporalObjectMotionEvidence,
+        *,
+        jitter_allowance: float,
+        raw_displacement: float | None,
+        rejected_points: int | None,
+        stable_observation: bool,
+        consistent_track: bool,
+        event_key: str,
+        observed_at_epoch: float,
+    ) -> tuple[bool, int, float | None, tuple[float, float, float, float] | None]:
+        """Whether a jittering sighting sits on a well-established footprint.
+
+        Only a sighting that fails stillness by its displacement or excursion
+        alone, from a sparse track, within the jitter allowance, is checked.
+        A still sighting keeps the plain rule, and zone entry, a robust new
+        appearance, a rejected sample, or incomplete evidence is never jitter.
+
+        Returns the match, the matched subject's prior sightings, the
+        distance of the box centre from the matched reference centre (or the
+        nearest well-established one when none matched), and the matched
+        reference box.
+        """
+        if not (
+            not stable_observation
+            and motion.normalized_box is not None
+            and consistent_track
+            and motion.temporal_evidence_available
+            and motion.track_observations <= KNOWN_SUBJECT_JITTER_MAX_TRACK_OBSERVATIONS
+            and not motion.zone_entry
+            and not motion.robust_new_appearance
+            and motion.displacement_ratio <= jitter_allowance
+            and motion.movement_extent_ratio <= jitter_allowance
+            and rejected_points == 0
+            and raw_displacement is not None
+            and raw_displacement <= jitter_allowance
+        ):
+            return False, 0, None, None
+        label = str(observation.get("label") or "").strip().lower()
+        box = self._normalized_box(observation)
+        if not label or box is None:
+            return False, 0, None, None
+        candidates = [
+            subject
+            for subject in self.memory.known_subjects(
+                camera_id=self.camera_id,
+                label=label,
+                box=box,
+                event_key=event_key,
+                observed_at_epoch=observed_at_epoch,
+                min_iou=KNOWN_SUBJECT_FOOTPRINT_MIN_IOU,
+                ttl_seconds=self.stationary_policy.scene_memory_ttl_seconds,
+            )
+            if subject.prior_sightings >= KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS
+        ]
+        if not candidates:
+            return False, 0, None, None
+        matched = [
+            subject
+            for subject in candidates
+            if _center_offset(subject.box, box) <= _footprint_offset_bound(subject.box, jitter_allowance)
+            and _sides_within(
+                subject.box, box, KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO,
+                _footprint_offset_bound(subject.box, jitter_allowance),
+            )
+        ]
+        if not matched:
+            return False, 0, min(_center_offset(subject.box, box) for subject in candidates), None
+        best = max(
+            matched,
+            key=lambda subject: (subject.prior_sightings, -_center_offset(subject.box, box)),
+        )
+        return True, best.prior_sightings, _center_offset(best.box, box), best.box
+
+    @staticmethod
+    def _estimate_support(observation: Mapping[str, Any]) -> tuple[float | None, int | None]:
+        """Raw displacement and rejected samples from a versioned motion estimate."""
+        estimate = observation.get("temporal_motion")
+        if not isinstance(estimate, Mapping) or estimate.get("version") != 2:
+            return None, None
+        try:
+            raw = float(estimate["raw_displacement_ratio"])
+            rejected = int(estimate["isolated_points_rejected"])
+        except (KeyError, TypeError, ValueError):
+            return None, None
+        if not math.isfinite(raw) or raw < 0.0 or rejected < 0:
+            return None, None
+        return raw, rejected
 
     def _result(
         self,
@@ -488,6 +969,13 @@ class ObjectActivityAttributor:
         memory_sightings: int = 0,
         memory_age: float | None = None,
         reasons: tuple[str, ...] = (),
+        jitter_allowance: float | None = None,
+        footprint_match: bool = False,
+        footprint_sightings: int = 0,
+        jitter_absorbed: bool = False,
+        jitter_raw_displacement: float | None = None,
+        jitter_rejected_points: int | None = None,
+        footprint_offset: float | None = None,
     ) -> ObjectActivityAttribution:
         motion = motion or temporal_object_motion_evidence(observation)
         overlap = self._ema_overlap(observation, qualification) if ema_overlap is None else ema_overlap
@@ -515,6 +1003,17 @@ class ObjectActivityAttributor:
                 scene_context_memory_sightings=memory_sightings,
                 scene_context_memory_age_seconds=memory_age,
                 reasons=reasons,
+                scene_context_jitter_allowance_ratio=(
+                    known_subject_jitter_allowance(motion.movement_threshold)
+                    if jitter_allowance is None
+                    else jitter_allowance
+                ),
+                scene_context_footprint_match=footprint_match,
+                scene_context_footprint_sightings=footprint_sightings,
+                scene_context_jitter_absorbed=jitter_absorbed,
+                scene_context_jitter_raw_displacement_ratio=jitter_raw_displacement,
+                scene_context_jitter_isolated_points_rejected=jitter_rejected_points,
+                scene_context_footprint_center_offset_ratio=footprint_offset,
             ),
         )
 
@@ -588,10 +1087,11 @@ class ObjectActivityAttributor:
     ) -> ObjectIncidentAdmission:
         observation = attribution.observation
         detector_eligible = observation.get("incident_eligible") is not False
-        counterfactual = bool(
-            detector_eligible
-            and attribution.role is ObjectActivityRole.SCENE_CONTEXT
-        )
+        scene_context = attribution.role is ObjectActivityRole.SCENE_CONTEXT
+        exempt = scene_context and not self.suppresses_stationary(observation)
+        # The role stays scene context for audit; an exempt person is neither
+        # suppressed nor a counterfactual suppression.
+        counterfactual = bool(detector_eligible and scene_context and not exempt)
         enforced = self.mode == "enforce" and counterfactual
         return ObjectIncidentAdmission(
             attribution=attribution,
@@ -605,6 +1105,8 @@ class ObjectActivityAttributor:
                 if counterfactual
                 else "detector_ineligible"
                 if not detector_eligible
+                else "stationary_person_exempt"
+                if exempt
                 else "activity_eligible"
             ),
         )
@@ -627,6 +1129,7 @@ class ObjectActivityAttributor:
                 counterfactual = bool(
                     result.observation.get("incident_eligible") is not False
                     and result.role is ObjectActivityRole.SCENE_CONTEXT
+                    and self.suppresses_stationary(result.observation)
                 )
                 if counterfactual:
                     self._counts["counterfactual_suppressions"] += 1

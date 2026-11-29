@@ -519,8 +519,12 @@ export function incidentObjectFocusStyle(frameSize, renderedBoxes, zoom = 1, max
   const zoomFactor = normalizeIncidentThumbnailObjectFocusZoom(zoom);
   const scaleCap = Math.min(5.5, Math.max(1, Number(maxScale) || 5.5));
   const scale = Math.min(scaleCap, Math.max(1, fitScale * zoomFactor));
+  // Center on the subject, but never slide the picture past the frame edge:
+  // a subject near a corner would otherwise leave empty bands in the tile.
+  const translateX = Math.min(0, Math.max(frameSize.width * (1 - scale), frameSize.width / 2 - centerX * scale));
+  const translateY = Math.min(0, Math.max(frameSize.height * (1 - scale), frameSize.height / 2 - centerY * scale));
   return {
-    transform: `translate3d(${frameSize.width / 2 - centerX * scale}px, ${frameSize.height / 2 - centerY * scale}px, 0) scale(${scale})`,
+    transform: `translate3d(${translateX}px, ${translateY}px, 0) scale(${scale})`,
     transformOrigin: "0 0",
   };
 }

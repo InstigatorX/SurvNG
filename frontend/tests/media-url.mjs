@@ -35,5 +35,14 @@ assert.equal(
 const observedCover = { snapshot_url: "/api/incidents/observations/obs-1/snapshot", snapshot_observation_id: "obs-1" };
 assert.equal(eventThumbnailUrl(observedCover, 720), "/survng/api/incidents/observations/obs-1/snapshot?width=720&quality=82");
 assert.equal(eventSnapshotUrl(observedCover), "/survng/api/incidents/observations/obs-1/snapshot");
+// A focused saved cover is cropped on the server from its original, around the boxes.
+assert.equal(
+  eventThumbnailUrl(observedCover, 640, 90, { objectFocus: true, zoom: 1.25, aspectWidth: 16, aspectHeight: 10, focusBox: { x1: 1881.3, y1: 352, x2: 2013.4, y2: 426.7 } }),
+  "/survng/api/incidents/observations/obs-1/snapshot?width=640&quality=90&focus_bbox=1881%2C352%2C2013%2C427&zoom=1.25&aspect_w=16&aspect_h=10",
+);
+assert.equal(
+  eventThumbnailUrl(observedCover, 640, 90, { objectFocus: true, zoom: 1.25, focusBox: null }),
+  "/survng/api/incidents/observations/obs-1/snapshot?width=640&quality=90",
+);
 
 console.log("media URL tests passed");
