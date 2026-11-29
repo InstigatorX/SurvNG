@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import json
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -444,13 +445,25 @@ def test_a_first_job_covers_the_whole_view_not_only_its_first_event(tmp_path):
     store.request_incident_analysis(incident)
     job = store.claim_scene_tracking("gate", "worker")
     assert (job["start_epoch"], job["end_epoch"]) == (995, 1165), "through the last activity plus the quiet boundary"
-    # Never longer than an episode may be.
+    checkpoint(store, job, cursor=1165)
+    assert store.incident_analysis_status(incident)["status"] == "complete"
+    # A view longer than an episode may be analyzed keeps its real end, so a
+    # request admits the limit and the rest is reported as cut off, not complete.
     late = store.add_event(camera_id="yard", kind="motion",
                            created_at=datetime.fromtimestamp(5000, timezone.utc).isoformat(), objects_json="[]")
-    assert lifecycle_for(store).bookmark_scene_view(late["id"], datetime.fromtimestamp(5000, timezone.utc), 99999)
+    store.settle_scene_incidents()
+    long_view = store.scene_incident(event_id=late["id"])["id"]
+    yard = lifecycle_for(store)
+    assert yard.bookmark_scene_view(late["id"], datetime.fromtimestamp(5000, timezone.utc), 5000 + 1200)
+    store.request_incident_analysis(long_view)
     with store._connect() as conn:
-        assert conn.execute("select end_epoch-start_epoch from scene_analysis_jobs where event_id=?", (late["id"],)).fetchone()[0] == 900
-
+        row = dict(conn.execute("select * from scene_analysis_jobs where event_id=?", (late["id"],)).fetchone())
+    assert (row["start_epoch"], row["end_epoch"], row["request_end_epoch"]) == (4995, 6245, 4995 + 900)
+    claimed = store.claim_scene_tracking("yard", "worker")
+    checkpoint(store, {**claimed, "end_epoch": row["request_end_epoch"]}, cursor=row["request_end_epoch"])
+    assert store.incident_analysis_status(long_view)["status"] in {"partial", "unavailable"}
+    with store._connect() as conn:
+        assert conn.execute("select last_error from scene_analysis_jobs where event_id=?", (late["id"],)).fetchone()[0] == "analysis_window_limit"
 
 def test_an_incident_that_has_not_settled_offers_nothing_to_start(tmp_path):
     store = EventStore(tmp_path)
@@ -462,6 +475,11 @@ def test_an_incident_that_has_not_settled_offers_nothing_to_start(tmp_path):
     assert store.incident_unanalyzed_views(incident) == []
     store.settle_scene_incidents()
     assert store.incident_analysis_status(incident)["episodes"][0]["startable"] is True
+    # Settled, but a trigger could still join this view inside the quiet boundary.
     with store._connect() as conn:
+        conn.execute("update scene_episodes set last_activity_epoch=?", (time.time() - 10,))
+    assert store.incident_unanalyzed_views(incident) == []
+    with store._connect() as conn:
+        conn.execute("update scene_episodes set last_activity_epoch=1000")
         conn.execute("update scene_incidents set state='unconfirmed'")
     assert store.incident_unanalyzed_views(incident) == []

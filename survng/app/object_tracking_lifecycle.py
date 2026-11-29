@@ -13,7 +13,6 @@ from typing import Any, Callable, Protocol
 import numpy as np
 
 from .config import CameraConfig
-from .event_store.scenes import MAX_SCENE_EPISODE_SECONDS
 from .object_activity import ObjectActivityAttributor
 from .object_tracking import (
     CatchupFrameProvider,
@@ -134,8 +133,11 @@ class ObjectTrackingLifecycle:
                 else (event_at.timestamp(), event_at.timestamp() + session.config.max_session_seconds)
             )
             end = max(end, event_at.timestamp() + 45.0)
+            # Not capped here, like a live job's end. A request admits at most
+            # the episode limit of it, and a view longer than that is then
+            # reported as cut off by the limit, not as complete.
             if activity_through is not None and math.isfinite(activity_through):
-                end = min(max(end, activity_through + 45.0), start + MAX_SCENE_EPISODE_SECONDS)
+                end = max(end, activity_through + 45.0)
             return self.scene_job_store.enqueue_scene_tracking(event_id, start, end, deferred=True, only_new=True) is not None
 
     def start_incident(

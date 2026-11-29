@@ -169,6 +169,14 @@ def test_nothing_is_started_where_the_work_cannot_be_done():
     declined.workers["gate"].tracking_lifecycle.bookmark_scene_view.return_value = False
     IncidentQueryService.analysis(declined, "incident", request=True, start=True)
     declined.events.request_incident_analysis.assert_not_called()
+    # Declined because another request made the job first: the fresh status is admitted and reported.
+    raced = unanalyzed_manager()
+    raced.workers["gate"].tracking_lifecycle.bookmark_scene_view.return_value = False
+    made = {"camera_id": "gate", "status": "deferred", "remaining": 1,
+            "episodes": [{"camera_id": "gate", "admission": "deferred", "status": "deferred", "startable": False}]}
+    raced.events.incident_analysis_status.side_effect = [raced.events.incident_analysis_status.return_value, made]
+    assert IncidentQueryService.analysis(raced, "incident", request=True, start=True)["status"] == "queued"
+    raced.events.request_incident_analysis.assert_called_once_with("incident", camera_ids={"gate"})
     # A waiting on-demand view can be started the usual way.
     waiting = manager_for_analysis()
     assert IncidentQueryService.analysis(waiting, "incident")["episodes"][0]["can_start"] is True

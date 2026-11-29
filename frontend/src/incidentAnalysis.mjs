@@ -1,5 +1,6 @@
 const ACTIVE = new Set(["queued", "running"]);
 const TERMINAL = new Set(["complete", "partial", "unavailable"]);
+const START_TIMEOUT_MS = 20000;
 
 // Share admission/renewal across open surfaces and React's development remounts.
 // This is only a short browser-side debounce; the durable job owns deduplication.
@@ -84,8 +85,13 @@ export function createIncidentAnalysisViewer({ incidentId, fetch, request, onCha
       generation += 1;
       const mine = generation;
       startingNow = true;
+      // A start that never answers must not hold up status reads and renewals for good.
+      const attempt = new AbortController();
+      const stop = () => attempt.abort();
+      controller.signal.addEventListener("abort", stop, { once: true });
+      const timer = setTimeout(stop, START_TIMEOUT_MS);
       try {
-        const response = await fetch(`/api/incidents/${encodeURIComponent(incidentId)}/analysis?start=true`, { method: "POST", signal: controller.signal });
+        const response = await fetch(`/api/incidents/${encodeURIComponent(incidentId)}/analysis?start=true`, { method: "POST", signal: attempt.signal });
         if (!response.ok) throw new Error("Could not start the analysis.");
         const data = await response.json();
         if (disposed || mine !== generation) return null;
@@ -95,10 +101,14 @@ export function createIncidentAnalysisViewer({ incidentId, fetch, request, onCha
         nextPollAt = now() + 5000;
         return data;
       } catch (error) {
-        if (disposed || error.name === "AbortError" || mine !== generation) return null;
-        fail(error.message);
+        if (disposed || mine !== generation) return null;
+        fail(error.name === "AbortError" ? "Could not start the analysis." : error.message);
         return null;
-      } finally { if (mine === generation) startingNow = false; }
+      } finally {
+        clearTimeout(timer);
+        controller.signal.removeEventListener("abort", stop);
+        if (mine === generation) startingNow = false;
+      }
     },
     retry() { admissionFailed = false; lastAdmissionAt = -Infinity; return poll({ force: true }); },
     dispose() { disposed = true; controller.abort(); },

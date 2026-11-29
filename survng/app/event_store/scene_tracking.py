@@ -153,7 +153,7 @@ class EventStoreSceneTrackingMixin:
         return "queued"
 
     @staticmethod
-    def _incident_analysis_startable(job):
+    def _incident_analysis_startable(job, now):
         """Whether this view has never had recorded analysis and could be given it.
 
         Only a view with no job at all: one that ran, however it ended, keeps
@@ -167,6 +167,10 @@ class EventStoreSceneTrackingMixin:
             return False
         if job["scene_incident_state"] != "complete":
             return False
+        # A settled incident can still be joined by a trigger inside the quiet
+        # boundary, which would hand this view to the live path after all.
+        if job["scene_last_activity_epoch"] > now - 45.0:
+            return False
         return json.loads(job["scene_coverage_json"] or "{}").get("state") != "historical"
 
     def _incident_analysis_status(self, conn, incident_id):
@@ -174,7 +178,7 @@ class EventStoreSceneTrackingMixin:
         episodes = [{"episode_id": row["scene_episode_id"],
                      "camera_id": row["scene_camera_id"], "admission": row["admission"],
                      "status": self._incident_analysis_job_status(row, now),
-                     "startable": self._incident_analysis_startable(row)}
+                     "startable": self._incident_analysis_startable(row, now)}
                     for row in self._incident_analysis_rows(conn, incident_id)]
         states = {item["status"] for item in episodes}
         status = next((state for state in ("running", "queued", "deferred", "partial") if state in states),
@@ -195,7 +199,7 @@ class EventStoreSceneTrackingMixin:
                      "event_id": row["scene_first_event_id"],
                      "last_activity_epoch": row["scene_last_activity_epoch"]}
                     for row in self._incident_analysis_rows(conn, incident_id)
-                    if self._incident_analysis_startable(row)
+                    if self._incident_analysis_startable(row, time.time())
                     and (camera_ids is None or row["scene_camera_id"] in camera_ids)]
 
     def request_incident_analysis(self, incident_id, *, camera_ids=None):

@@ -568,23 +568,30 @@ class IncidentQueryService:
                     and (worker.tracking_lifecycle.accepting()
                          or worker.tracking_lifecycle.recorded_available())):
                 available_ids.add(camera_id)
-        enabled = bool(available_ids) and (
-            tracking.analysis_mode == "on_demand"
-            or any(episode.get("admission") in {"deferred", "demand"}
-                   and episode["camera_id"] in available_ids for episode in status["episodes"])
-        )
+        def offered(current: dict[str, Any]) -> bool:
+            return bool(available_ids) and (
+                tracking.analysis_mode == "on_demand"
+                or any(episode.get("admission") in {"deferred", "demand"}
+                       and episode["camera_id"] in available_ids for episode in current["episodes"])
+            )
+        enabled = offered(status)
         # A person asking outright may also give a view that never had recorded
         # analysis its first job. It is made the way a new incident's would be,
         # deferred, and then admitted below like any waiting view.
         if request and start and available_ids:
-            for view in manager.events.incident_unanalyzed_views(incident_id, camera_ids=available_ids):
+            views = manager.events.incident_unanalyzed_views(incident_id, camera_ids=available_ids)
+            made = False
+            for view in views:
                 event = manager.events.get(int(view["event_id"]))
                 bookmark = getattr(manager.workers[view["camera_id"]].tracking_lifecycle, "bookmark_scene_view", None)
                 if event is None or not callable(bookmark):
                     continue
-                if bookmark(int(event["id"]), datetime.fromisoformat(str(event["created_at"]).replace("Z", "+00:00")),
-                            view.get("last_activity_epoch")):
-                    enabled = True
+                made = bool(bookmark(int(event["id"]), datetime.fromisoformat(str(event["created_at"]).replace("Z", "+00:00")),
+                                     view.get("last_activity_epoch"))) or made
+            if views:
+                # Read again: a bookmark also declines when another request made the job first.
+                status = manager.events.incident_analysis_status(incident_id)
+                enabled = made or offered(status)
         if request and enabled:
             try:
                 status = manager.events.request_incident_analysis(incident_id, camera_ids=available_ids)

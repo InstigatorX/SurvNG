@@ -85,9 +85,12 @@ export function WhyPanel({ incident, cameraName, hasSightings, onAnalysisDetail 
   // The note only stands while something is still waiting to be started.
   const showStartNote = startNote && analysis?.episodes?.some((episode) => episode.can_start);
   // One request covers every view of this incident that can be started.
+  const restoreFocusRef = useRef(false);
   async function startAnalysis() {
     if (startingRef.current) return;
     startingRef.current = true;
+    // Disabling the pressed button drops keyboard focus to the page; remember to give it back.
+    restoreFocusRef.current = Boolean(chipsRef.current?.contains(document.activeElement));
     setStarting(true);
     setStartNote("");
     try {
@@ -96,16 +99,22 @@ export function WhyPanel({ incident, cameraName, hasSightings, onAnalysisDetail 
     } finally {
       startingRef.current = false;
       setStarting(false);
-      // Disabling the pressed button drops keyboard focus to the page. Put it
-      // back on a button that is still there, or on the row; never take it
-      // from somewhere the person has since moved to.
-      window.requestAnimationFrame(() => {
-        const row = chipsRef.current;
-        if (!row || (document.activeElement !== document.body && !row.contains(document.activeElement))) return;
-        (row.querySelector("button.story-chip.action:not(:disabled)") || row).focus();
-      });
     }
   }
+  // Once the row has been drawn again: back to a button that is still there,
+  // or to the row. The answer reaches the chips a moment after the request
+  // ends and can remove the button just focused, so this holds for a short
+  // while. Only if focus was in the row when pressed and has gone nowhere
+  // since, and without scrolling the page.
+  const restoreUntilRef = useRef(0);
+  useEffect(() => {
+    if (starting) return;
+    if (restoreFocusRef.current) { restoreFocusRef.current = false; restoreUntilRef.current = Date.now() + 1500; }
+    if (Date.now() > restoreUntilRef.current) return;
+    const row = chipsRef.current;
+    if (!row || (document.activeElement !== document.body && !row.contains(document.activeElement))) { restoreUntilRef.current = 0; return; }
+    (row.querySelector("button.story-chip.action:not(:disabled)") || row).focus({ preventScroll: true });
+  }, [starting, startable]);
   const hasGaps = incident?.coverage?.gaps?.length || incident?.episodes?.some((episode) => episode.coverage?.gaps?.length);
   return <section className="story-context" aria-label={heading}>
     <h2>{heading}</h2>

@@ -59,7 +59,8 @@ export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail,
   const completedEpisodes = episodes.filter((episode) => ["complete", "partial", "unavailable"].includes(episode.status)).length;
   // An error keeps the last known status beside it; that status is not current.
   const active = !state.error && (state.status === "queued" || state.status === "running");
-  const terminal = !state.error && ["complete", "partial", "unavailable"].includes(state.status);
+  // Finished work has no progress to show, with or without an error beside it.
+  const terminal = ["complete", "partial", "unavailable"].includes(state.status);
   const progressMaximum = Math.max(1, episodes.length);
   const progressValue = state.status === "deferred" || state.error ? 0 : completedEpisodes;
   const progressLabel = state.error
