@@ -740,9 +740,124 @@ async function onDemandStartChecks() {
   await page.close();
 }
 
+// Moved from the old incident viewer: replay analysis, related incidents, zones and zoom.
+// Each control shows when its data exists, is off with a reason (or absent) when it does not,
+// and nothing here asks for incident analysis.
+async function viewerToolsChecks(width) {
+  for (const withData of [false, true]) {
+    const page = await browser.newPage({ viewport: { width, height: 900 } });
+    page.setDefaultTimeout(10000);
+    const errors = [], posts = [], relatedRequests = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const incident = storyIncident();
+    if (withData) incident.events[0].object_tracking = { state: "complete", frame_width: 1280, frame_height: 720, sample_fps: 2,
+      window_start_epoch: BASE, window_end_epoch: BASE + 60, analyzed_through: new Date((BASE + 45) * 1000).toISOString(),
+      tracks: [{ track_id: 1, label: "car", box: { x1: 154, y1: 288, x2: 486, y2: 533 } }] };
+    const config = withData ? { detector: { depth: { enabled: true, model_path: "/models/depth.xml" } }, cameras: [{ id: "front-driveway", zones: [
+      { name: "Driveway", points: [{ x: .05, y: .55 }, { x: .6, y: .5 }, { x: .7, y: .95 }] },
+      { name: "Street", behavior: "ignore", points: [{ x: .6, y: .2 }, { x: .98, y: .2 }, { x: .98, y: .45 }] }] }] } : { detector: {}, cameras: [] };
+    await page.route("**/api/**", async (route) => {
+      const url = new URL(route.request().url());
+      const path = url.pathname;
+      if (route.request().method() === "POST") posts.push(path);
+      if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
+      if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
+      if (path.endsWith("/api/config")) return route.fulfill({ json: config });
+      if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision }, camera_name: "Front Driveway" } });
+      if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: queueFor(incident.incident_id) });
+      if (path.endsWith("/related-incidents")) {
+        relatedRequests.push(path);
+        return route.fulfill({ json: { matches: [931, 932].map((id) => ({ event_id: id, camera_id: "front-door", created_at: incident.start_at, visually_similar: true })) } });
+      }
+      if (path.includes("/incidents/by-event/")) return route.fulfill({ json: { ...incident, id: "incident-related", incident_id: "incident-related", representative_event_id: 931 } });
+      if (path.includes("/recordings/window")) {
+        const start = Number(url.searchParams.get("start_epoch")), end = Number(url.searchParams.get("end_epoch"));
+        return route.fulfill({ json: { camera_id: "front-driveway", source: "main", start_epoch: start, end_epoch: end, recordings: [{ start_epoch: start, end_epoch: end, duration_seconds: end - start, name: "segment" }] } });
+      }
+      if (path.includes("/incidents/observations/") || path.endsWith(".jpg")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(`${origin}/survng/incidents/${incident.incident_id}`);
+    const picture = page.locator(".story-frame-image");
+    await picture.waitFor();
+    await page.waitForTimeout(300);
+
+    // Replay analysis: closed by default; Tracks and Depth say why they are off.
+    const replay = page.locator(".story-more > details", { has: page.getByText("Replay analysis", { exact: true }) });
+    assert.equal(await replay.evaluate((details) => details.open), false, "replay analysis starts closed");
+    await replay.locator("summary").click();
+    const modes = replay.getByRole("group", { name: "Replay analysis mode" });
+    const tracks = modes.getByRole("button", { name: "Tracks" });
+    const depth = modes.getByRole("button", { name: "Depth" });
+    assert.equal(await tracks.isEnabled(), withData);
+    assert.equal(await depth.isEnabled(), withData);
+    if (!withData) {
+      assert.match(await tracks.getAttribute("title"), /No stored tracks/);
+      assert.match(await depth.getAttribute("title"), /depth estimation/);
+    } else {
+      await depth.click();
+      await replay.getByRole("group", { name: "Depth overlay layers" }).getByRole("button", { name: "Heatmap" }).click();
+      await tracks.click();
+      assert.equal(await replay.getByRole("group", { name: "Depth overlay layers" }).count(), 0);
+      await replay.getByRole("progressbar", { name: "Tracking analysis coverage" }).waitFor();
+      assert.match(await replay.innerText(), /analyzed through .* 1 stored track · 2 FPS/);
+      await page.getByRole("button", { name: "Play incident", exact: true }).click();
+      await page.locator('.story-frame .incident-recording-player[data-analysis-mode="tracks"]').waitFor();
+      await page.locator(".story-frame-chip", { hasText: "Tracks" }).waitFor();
+      await page.locator(".incident-recording-player").getByRole("button", { name: /close|stop/i }).first().click().catch(() => {});
+      await page.reload();
+      await picture.waitFor();
+      await page.waitForTimeout(300);
+    }
+
+    // Zones: a toggle on the picture only where the camera has zones.
+    const zones = page.getByRole("button", { name: "Show zones" });
+    if (!withData) assert.equal(await zones.count(), 0, "no zones, no toggle");
+    else {
+      await zones.click();
+      assert.equal(await picture.locator(".snapshot-zone-layer polygon").count(), 2);
+      await page.getByRole("button", { name: "Hide zones" }).click();
+      assert.equal(await picture.locator(".snapshot-zone-layer").count(), 0);
+    }
+
+    // Zoom: the wheel zooms the picture, not the page; a double-click resets it.
+    await picture.scrollIntoViewIfNeeded();
+    const box = await picture.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    const scrollBefore = await page.evaluate(() => scrollY);
+    await page.mouse.wheel(0, -240);
+    await page.locator(".story-frame-image.zoomed").waitFor();
+    assert.equal(await page.evaluate(() => scrollY), scrollBefore, "zooming does not scroll the page");
+    await picture.dblclick();
+    await page.waitForFunction(() => !document.querySelector(".story-frame-image.zoomed"));
+
+    // Related incidents: asked for only when opened; a match opens in the preview and closing it comes back.
+    const related = page.locator(".story-more > details", { has: page.getByText("Related incidents", { exact: true }) });
+    assert.equal(relatedRequests.length, 0, "related incidents are not fetched until opened");
+    await related.locator("summary").click();
+    const tiles = related.locator(".incident-related-grid button");
+    await tiles.first().waitFor();
+    assert.equal(await tiles.count(), 2);
+    await tiles.first().click();
+    const preview = page.getByRole("dialog", { name: "Incident preview" });
+    await preview.waitFor();
+    assert.equal(await tiles.first().getAttribute("aria-pressed"), "true");
+    await page.keyboard.press("Escape");
+    await preview.waitFor({ state: "detached" });
+    assert.match(page.url(), new RegExp(`/incidents/${incident.incident_id}$`), "the incident page stays open");
+
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `nothing overflows sideways at ${width} px`);
+    assert.deepEqual(posts, [], "nothing here asks for incident analysis");
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+}
+
 try {
   await reviewToolsChecks();
   await onDemandStartChecks();
+  await viewerToolsChecks(1440);
+  await viewerToolsChecks(390);
   await reviewLayoutChecks();
   await stillEvidenceChecks();
   await followThemeChecks();

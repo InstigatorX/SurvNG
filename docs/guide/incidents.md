@@ -91,7 +91,10 @@ walks to Front Door*. Administrators can optionally have the AI provider word
 titles instead; see [AI incident titles](assistant.md#ai-incident-titles-optional).
 
 - **Player.** The incident opens on its best frame with every object's box.
-  **Play incident** plays each camera episode in order.
+  **Play incident** plays each camera episode in order. Scroll over the
+  picture to zoom in (up to 6x), drag to move around, and double-click to go
+  back to the whole frame. Where the camera has zones, **Zones** in the lower
+  right of the picture draws them over it.
 - **Storyline.** Closed until you open it, and it stays as you left it in this
   browser. One lane per camera episode on a shared time axis, with a bar for
   each object's visible interval: people blue, vehicles amber, uncertain objects
@@ -119,6 +122,16 @@ titles instead; see [AI incident titles](assistant.md#ai-incident-titles-optiona
   another one. Other objects offer the same through **Correct this object**. The
   full correction set, activity list and alert policy details remain under
   **Activity, alert policy and corrections**.
+- **Replay analysis.** Chooses how the recording is drawn while it plays:
+  **Clean**, **Tracks** (stored object tracks, with how much of the recording
+  tracking covered, the time it analyzed through and its frame rate), **AI**
+  (detection run on the frames as they play) or **Depth** (detection with
+  monocular depth: **Both**, **Boxes** or **Heatmap**). Tracks is off when the
+  recording has no stored tracks, and Depth when depth estimation is not set
+  up. Choosing a mode never starts incident analysis.
+- **Related incidents.** Incidents near this one in time that look alike,
+  share a route or are linked. They are looked up only when you open the
+  section. Select one to preview it; close the preview to come back.
 
 ### Review mode
 
@@ -155,7 +168,8 @@ Focused compact thumbnails are cropped from the **full-resolution snapshot on th
 ## Detection boxes, tracks and AI overlay
 
 In the incident preview, **Tools** turns on detection boxes, stored object
-tracks and an AI overlay while the recording plays. Stored object badges may
+tracks and an AI overlay while the recording plays. On the incident page,
+**Replay analysis** offers the same, plus depth replay. Stored object badges may
 also show an estimated distance when representative-frame depth enrichment was
 available. These values are monocular estimates; use them as scene context
 rather than precise measurements.

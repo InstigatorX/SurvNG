@@ -30,7 +30,15 @@ assert.doesNotMatch(
 assert.match(incidentCard, /IncidentRecordingPlayer/);
 assert.match(incidentCard, /<EvidenceTimeline/);
 assert.doesNotMatch(incidentCard, /incident-events-toggle|subEventsOpen|showSubEvents/);
-assert.match(incidentCard, /export function RelatedAppearanceIncidents\(/);
+// Related incidents and the replay modes moved to their own modules for the incident page.
+const relatedIncidents = readFileSync(join(directory, "../src/incidents/RelatedIncidents.jsx"), "utf8");
+const replayAnalysis = readFileSync(join(directory, "../src/incidents/IncidentReplayAnalysis.jsx"), "utf8");
+const incidentPage = readFileSync(join(directory, "../src/incidents/IncidentDetailPage.jsx"), "utf8");
+assert.match(relatedIncidents, /export function RelatedAppearanceIncidents\(/);
+assert.match(replayAnalysis, /export function ReplayAnalysisControls\(/);
+assert.doesNotMatch(incidentCard, /export function RelatedAppearanceIncidents\(|<h3>Replay analysis<\/h3>\s*<div className="incident-analysis-modes"/);
+assert.match(incidentCard, /import \{ RelatedAppearanceIncidents \} from "\.\/RelatedIncidents\.jsx"/);
+assert.match(incidentPage, /<RelatedAppearanceIncidents[\s\S]*<ReplayAnalysisControls|<ReplayAnalysisControls[\s\S]*<RelatedAppearanceIncidents/);
 assert.match(incidentCard, /export function CrossCameraTracePanel\(/);
 assert.doesNotMatch(incidentCard, /export function IncidentListItem\(/);
 assert.doesNotMatch(incidentCard, /export function IncidentClipLayer\(/);

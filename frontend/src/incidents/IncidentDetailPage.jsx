@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Camera, ChevronLeft, ChevronRight, ImageOff, Play, RefreshCw, X } from "lucide-react";
+import { Camera, ChevronLeft, ChevronRight, ImageOff, Pentagon, Play, RefreshCw, X } from "lucide-react";
 import { eventCoverEpoch, incidentGalleryFrames, incidentEvidenceFrames } from "../incidentNavigation.mjs";
 import { appUrl, fetch, recordingsHref } from "../shared/api.js";
 import { formatDateTime, formatTimeOnly } from "../shared/format.js";
@@ -10,6 +10,12 @@ import {
   objectBestObservation, objectName, observationSnapshotUrl, reviewKeyAction, reviewPosition, sameObservationFrame, storyObjects, storyline,
 } from "../incidentStory.mjs";
 import { IncidentRecordingPlayer } from "./IncidentRecordingPlayer.jsx";
+import { ReplayAnalysisControls } from "./IncidentReplayAnalysis.jsx";
+import { RelatedAppearanceIncidents } from "./RelatedIncidents.jsx";
+import { usePictureZoom } from "./usePictureZoom.js";
+import { EventOverlay, ZoneLayer, drawableZones } from "../shared/evidence.jsx";
+import { depthReplayConfigured, replayModeAvailability, segmentReplayTracking } from "../objectTrackReplay.mjs";
+import { loadRelatedIncident } from "../relatedIncidents.mjs";
 import { IncidentScenePanel } from "./IncidentScenePanel.jsx";
 import { IncidentSpeechPanel } from "./IncidentSpeech.jsx";
 import { IncidentStoryline } from "./IncidentStoryline.jsx";
@@ -82,7 +88,7 @@ function EvidenceViewer({ frames, selected, onClose }) {
 }
 
 // A still frame with every object's box from the same capture, colored by object.
-function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCover, cameraId = "" }) {
+function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCover, cameraId = "", zones = null }) {
   // Once loaded, the picture's own shape wins. The detection frame can have
   // another one (a 4:3 analysis stream beside a 16:9 recording), and fitting
   // the picture to that stretched it sideways. Boxes are fractions of the
@@ -91,6 +97,8 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
   // the best guess for its shape, so the frame does not flash to the
   // detection frame's shape and back on every change.
   const [natural, setNatural] = useState(null);
+  // Scroll to zoom, drag to pan and double-click to reset, as the incident viewer did.
+  const { zoom, handlers, ref: pictureRef } = usePictureZoom({ enabled: still.status !== "loading" && still.status !== "unavailable", resetKey: still.src });
   const loaded = natural?.src === still.src ? natural : null;
   const guess = loaded || (still.width && still.height ? null : natural?.cameraId === cameraId ? natural : null);
   const width = guess?.width || Number(still.width || anchor?.detection_frame_width || legacyBoxes?.[0]?.detection_frame_width) || 16;
@@ -98,7 +106,10 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
   if (still.status === "loading") return <span role="status" className="incident-detail-image-empty story-frame-empty">Loading recording frame…</span>;
   if (still.status === "unavailable") return <div className="incident-detail-image-empty story-frame-empty"><ImageOff size={28} />Image unavailable
     {onCover ? <button type="button" onClick={onCover}>Back to best frame</button> : null}</div>;
-  return <div className="story-frame-image" style={{ aspectRatio: `${width} / ${height}`, "--frame-w": width, "--frame-h": height }}>
+  const zoomed = zoom.scale > 1;
+  return <div ref={pictureRef} className={`story-frame-image${zoomed ? " zoomed" : ""}`} {...handlers}
+    title={zoomed ? "Drag to pan. Double-click to reset zoom." : "Scroll to zoom."}
+    style={{ aspectRatio: `${width} / ${height}`, "--frame-w": width, "--frame-h": height, ...(zoomed ? { transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` } : {}) }}>
     <img key={still.src} src={appUrl(still.src)} alt={label} onError={still.onError}
       onLoad={(event) => { const image = event.currentTarget; if (image.naturalWidth > 0 && image.naturalHeight > 0) setNatural({ src: still.src, cameraId, width: image.naturalWidth, height: image.naturalHeight }); }} />
     {boxes.map(({ object, observation }) => {
@@ -113,6 +124,7 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
       const style = observationBoxStyle(item);
       return style ? <span key={`legacy-${index}`} className={`story-box ${item.label === "person" ? "person" : "other"}`} style={style}><span>{objectName(item)}</span></span> : null;
     })}
+    {zones?.length ? <ZoneLayer zones={zones} frameWidth={width} frameHeight={height} /> : null}
   </div>;
 }
 
@@ -213,12 +225,23 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const [reviewError, setReviewError] = useState("");
   const [selectedFrame, setSelectedFrame] = useState(null);
   const zone = timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  // Replay analysis, zones and related incidents, from the old incident viewer.
+  const [appConfig, setAppConfig] = useState(null);
+  const [analysisMode, setAnalysisMode] = useState("clean");
+  const [depthLayer, setDepthLayer] = useState("both");
+  const [analysisStats, setAnalysisStats] = useState(null);
+  const [zonesVisible, setZonesVisible] = useState(false);
+  const [relatedOpen, setRelatedOpen] = useState(false);
+  const [relatedPreview, setRelatedPreview] = useState(null); // { eventId, detail, error }
+  const relatedRequestRef = useRef(0);
 
   useEffect(() => {
     const controller = new AbortController();
     fetch("/api/cameras", { signal: controller.signal }).then((response) => response.ok ? response.json() : []).then((cameras) => {
       setCameraNames(new Map((Array.isArray(cameras) ? cameras : []).map((camera) => [camera.id, camera.name || camera.id])));
     }).catch(() => {});
+    // Camera zones and whether depth replay is set up. Without it those controls stay off.
+    fetch("/api/config", { signal: controller.signal }).then((response) => response.ok ? response.json() : null).then(setAppConfig).catch(() => {});
     return () => controller.abort();
   }, []);
 
@@ -283,6 +306,10 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const cameraName = useCallback((id) => cameraNames.get(id) || (id === incident?.camera_id ? data?.camera_name : null) || id || "Camera",
     [cameraNames, data?.camera_name, incident?.camera_id]);
   const objects = useMemo(() => storyObjects(incident), [incident]);
+  useEffect(() => {
+    relatedRequestRef.current += 1;
+    setRelatedPreview(null);
+  }, [currentId]);
   const observations = useMemo(() => objects.flatMap((object) => object.observations || []), [objects]);
   const line = useMemo(() => storyline(incident, objects), [incident, objects]);
   const selected = objects.find((object) => String(object.id) === String(selectedId)) || null;
@@ -558,6 +585,32 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const crumbDay = Number.isFinite(startEpoch) ? dayLabel(startEpoch, zone) : "";
   const timelineHref = recordingsHref({ cameraId: frameCamera, epoch: Number.isFinite(shownEpoch) ? shownEpoch : startEpoch, source: still.source || "main" });
   const segment = playback?.segments[playback.index];
+  // Replay analysis follows the segment playing, or the one Play would start.
+  const replaySegment = segment || segmentsFor(selected)[0] || null;
+  const replayTracking = useMemo(() => segmentReplayTracking(incident, replaySegment),
+    [incident, replaySegment?.cameraId, replaySegment?.episodeId, replaySegment?.start, replaySegment?.end]);
+  const depthConfigured = depthReplayConfigured(appConfig);
+  // A mode the current recording cannot show replays clean; the choice is kept for the next one.
+  const replayMode = replayModeAvailability(replayTracking?.object_tracking, depthConfigured)[analysisMode]?.enabled ? analysisMode : "clean";
+  const replayModeLabel = { tracks: "Tracks", ai: "AI detection", depth: "Depth" }[replayMode];
+  const frameZones = drawableZones((appConfig?.cameras || []).find((camera) => camera.id === frameCamera)?.zones);
+  const relatedAnchorId = Number(incident?.representative_event_id) || Number((incident?.events || [])[0]?.id) || null;
+  async function previewRelated(match) {
+    const eventId = Number(match?.event_id || match?.id);
+    if (!Number.isInteger(eventId) || eventId <= 0) return;
+    const request = ++relatedRequestRef.current;
+    setRelatedPreview({ eventId, detail: null, error: "" });
+    try {
+      const detail = await loadRelatedIncident(eventId, fetch);
+      if (request === relatedRequestRef.current) setRelatedPreview({ eventId, detail, error: "" });
+    } catch (failure) {
+      if (request === relatedRequestRef.current) setRelatedPreview({ eventId, detail: null, error: failure.message || "Could not load related incident. Please try again." });
+    }
+  }
+  function closeRelated() {
+    relatedRequestRef.current += 1;
+    setRelatedPreview(null);
+  }
   const hasDetails = Boolean(data && !missing);
   const errorNotice = error ? <div className="incident-detail-notice" role="alert"><span>{error}{data ? " Showing the last received details." : ""}</span><button onClick={() => setRetry((value) => value + 1)}><RefreshCw size={16} />Retry</button></div> : null;
 
@@ -641,14 +694,21 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
               <div className="story-frame-media">{/* Media alone in its slot: the player is remounted per camera. */}
               {playback && segment ? <IncidentRecordingPlayer key={playback.key} cameraId={segment.cameraId} startEpoch={segment.start} endEpoch={segment.end}
                 initialEpoch={playback.initialEpoch} timeZone={zone} autoPlay onPlayhead={setCursor} onEnded={playbackEnded} onClose={stopPlayback}
+                analysisMode={replayMode} depthLayer={depthLayer} trackingEvent={replayTracking} onAnalysisStats={setAnalysisStats}
                 onUnavailable={() => { if (playback.index + 1 < playback.segments.length) playbackEnded(true); }} />
                 : <StillFrame still={still} anchor={anchor} boxes={boxes} selectedId={focusId} legacyBoxes={legacyBoxes}
-                  label={`Incident at ${cameraName(frameCamera)}`} cameraId={String(frameCamera || "")} onCover={!isCover ? () => selectObject(null) : null} />}
+                  label={`Incident at ${cameraName(frameCamera)}`} cameraId={String(frameCamera || "")} onCover={!isCover ? () => selectObject(null) : null}
+                  zones={zonesVisible ? frameZones : null} />}
               </div>
               <div className="story-frame-chips">
                 <span className="story-frame-chip strong">{cameraName(frameCamera)}</span>
                 <span className="story-frame-chip"><time dateTime={Number.isFinite(shownEpoch) ? new Date(shownEpoch * 1000).toISOString() : undefined}>{formatTimeOnly(shownEpoch, zone)}</time> · {playback ? (selected ? `Following ${objectName(selected)}` : "Playing incident") : mode}</span>
+                {playback && replayModeLabel ? <span className="story-frame-chip">{replayModeLabel}</span> : null}
               </div>
+              {!playback && frameZones.length ? <div className="story-frame-tools">
+                <button type="button" aria-pressed={zonesVisible} onClick={() => setZonesVisible((visible) => !visible)}
+                  title={zonesVisible ? "Hide zones" : "Show zones"} aria-label={zonesVisible ? "Hide zones" : "Show zones"}><Pentagon size={14} aria-hidden="true" />Zones</button>
+              </div> : null}
               <span className="sr-only" role="status" aria-live="polite">{notice?.text || ""}</span>
               {notice ? <div key={notice.key} className="story-switched" aria-hidden="true">{notice.text}</div> : null}
               {!playback ? <button type="button" className="story-play" disabled={!canPlay} onClick={() => startFollowing()}>
@@ -698,6 +758,15 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
           </div>
 
           <section className="story-more">
+            {canPlay ? <details className="story-replay-analysis">
+              <summary><ChevronRight size={14} aria-hidden="true" />Replay analysis</summary>
+              <div className="incident-replay-analysis story-replay-body">
+                <p className="story-muted small">How the recording is drawn while it plays. Choosing a mode starts no incident analysis.</p>
+                <ReplayAnalysisControls tracking={replayTracking?.object_tracking} analysisMode={analysisMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
+                  analysisStats={replayMode === analysisMode ? analysisStats : null} timeZone={zone}
+                  onAnalysisModeChange={(next) => { setAnalysisMode(next); setAnalysisStats(null); }} onDepthLayerChange={setDepthLayer} />
+              </div>
+            </details> : null}
             <IncidentPeople incidentId={incident.incident_id || currentId} eventIds={incident.event_ids || (incident.events || []).map((event) => event.id)} revision={incident.revision} onNames={setFaceNames} onObjects={setFaceObjects} />
             <details>
               <summary><ChevronRight size={14} aria-hidden="true" />Evidence images ({evidenceFrames.length})</summary>
@@ -706,6 +775,14 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
               </div>
               {!evidenceFrames.length ? <p>No evidence images are available.</p> : <p className="incident-detail-hint">Frames from expired recordings may be unavailable.</p>}
             </details>
+            {relatedAnchorId ? <details className="story-related" onToggle={(event) => setRelatedOpen(event.currentTarget.open)}>
+              <summary><ChevronRight size={14} aria-hidden="true" />Related incidents</summary>
+              {relatedPreview?.error ? <p role="alert" className="story-muted small story-error">{relatedPreview.error}</p> : null}
+              {/* Asked for only once opened. A match opens in the preview; closing it comes back here. */}
+              {relatedOpen ? <RelatedAppearanceIncidents anchorEventId={relatedAnchorId} selectedEventId={relatedPreview?.detail ? relatedPreview.eventId : null}
+                loadingEventId={relatedPreview && !relatedPreview.detail && !relatedPreview.error ? relatedPreview.eventId : null}
+                cameraNameById={{ get: cameraName }} timeZone={zone} onSelect={previewRelated} onReturn={closeRelated} headingHidden /> : null}
+            </details> : null}
             {incident.speech ? <details><summary><ChevronRight size={14} aria-hidden="true" />Speech</summary><IncidentSpeechPanel incident={incident} timeZone={zone} /></details> : null}
             <details>
               <summary><ChevronRight size={14} aria-hidden="true" />Activity, alert policy and corrections</summary>
@@ -721,6 +798,8 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
             </details>
             <a className="story-link" href={appUrl(canonicalIncidentHref(incident))}>Open in the incident list</a>
           </section>
+          {relatedPreview?.detail ? <EventOverlay livePreview cameraNameById={{ get: cameraName }} event={relatedPreview.detail} events={[relatedPreview.detail]}
+            timeZone={zone} canCorrectIncident={canCorrectIncident} onClose={closeRelated} onSelect={() => {}} onRefresh={() => {}} /> : null}
           {selectedFrame ? <EvidenceViewer frames={selectedFrame.frames} selected={selectedFrame.index} onClose={() => setSelectedFrame(null)} /> : null}
         </>}
   </main>;

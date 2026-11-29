@@ -505,6 +505,26 @@ export function incidentProgressiveImageWidth(renderedWidth, devicePixelRatio = 
   return 2560;
 }
 
+// Wheel and drag zoom on an incident picture: 1x to 6x, never panned past its edges.
+export const PICTURE_ZOOM_RESET = Object.freeze({ scale: 1, x: 0, y: 0 });
+
+export function clampPictureZoom(zoom, width, height) {
+  const scale = Math.max(1, Math.min(6, Number(zoom?.scale) || 1));
+  if (scale === 1) return PICTURE_ZOOM_RESET;
+  const limitX = Math.max(0, Number(width) || 0) * (scale - 1) / 2;
+  const limitY = Math.max(0, Number(height) || 0) * (scale - 1) / 2;
+  return { scale, x: Math.max(-limitX, Math.min(limitX, Number(zoom.x) || 0)), y: Math.max(-limitY, Math.min(limitY, Number(zoom.y) || 0)) };
+}
+
+// One wheel step, keeping the point under the pointer (relative to the picture's centre) where it is.
+export function zoomPictureAt(current, deltaY, anchorX, anchorY) {
+  const delta = Math.max(-120, Math.min(120, Number(deltaY) || 0));
+  const scale = Math.max(1, Math.min(6, current.scale * Math.exp(-delta * 0.0017)));
+  if (scale === 1) return PICTURE_ZOOM_RESET;
+  const ratio = scale / current.scale;
+  return { scale, x: anchorX - (anchorX - current.x) * ratio, y: anchorY - (anchorY - current.y) * ratio };
+}
+
 export function incidentZoomLayout(frameSize, zoom) {
   const width = Math.max(0, Number(frameSize?.width) || 0);
   const height = Math.max(0, Number(frameSize?.height) || 0);

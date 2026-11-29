@@ -217,12 +217,25 @@
 .story-more > details[open] > summary > svg { transform: rotate(90deg); }
 .story-more .incident-detail-frames { margin-top: 12px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
 .story-more .incident-scene-panel { margin-top: 12px; }
+.story-replay-body { display: grid; gap: 8px; margin-top: 10px; max-width: 560px; }
+.story-related .incident-related { display: grid; gap: 6px; margin-top: 10px; }
+.story-related .incident-related-head:has(h3.sr-only):not(:has(button)) { display: none; }
+.story-related .incident-related-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+/* Picture tools: lower right, clear of the camera and time chips and of Play. */
+.story-frame-tools { position: absolute; right: 12px; bottom: 12px; z-index: 6; display: flex; gap: 6px; }
+.story-frame-tools button { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border-radius: 4px; border: 1px solid rgba(255,255,255,.25); background: rgba(3, 4, 5, .82); color: #f3f4f6; font-size: var(--text-xs); font-weight: 600; cursor: pointer; }
+.story-frame-tools button[aria-pressed="true"] { border-color: var(--story-info); color: var(--story-info-ink); }
+.story-frame-image { transform-origin: center; }
+.story-frame-image.zoomed { cursor: grab; }
+.story-frame-image.zoomed:active { cursor: grabbing; }
 .story-observation-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .story-observation-picker select { max-width: 100%; min-height: 36px; }
 .incident-story-page .incident-detail-notice { margin: 12px 0 0; }
 
 @media (min-width: 900px) {
   .incident-story-page:has(.story-more > details:nth-of-type(3)) { --story-more-reserve: 190px; }
+  .incident-story-page:has(.story-more > details:nth-of-type(4)) { --story-more-reserve: 236px; }
+  .incident-story-page:has(.story-more > details:nth-of-type(5)) { --story-more-reserve: 282px; }
   .story-layout {
     --story-available-height: max(370px, calc(100dvh - var(--topbar-height, 58px) - var(--story-top-height, 80px) - 12px));
     /* Grow on tall screens once there is room for the collapsed disclosures. */

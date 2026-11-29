@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Incident page: replay analysis, related incidents, zoom and zones.** What
+  the side-by-side viewer offered here moves to the incident page.
+  **Replay analysis** (closed by default, under the storyline) draws the
+  playing recording clean, with stored tracks (with tracking coverage, the time
+  analyzed through and FPS), with AI detection, or with depth (**Both**,
+  **Boxes**, **Heatmap**). Tracks and Depth stay off, with the reason, when the
+  recording has no tracks or depth estimation is not set up, and no mode starts
+  incident analysis. **Related incidents** is looked up only when opened; a
+  match opens in the preview and closing it returns to the page. The picture
+  zooms with the scroll wheel (drag to move, double-click to reset), and
+  **Zones** on the picture draws the camera's zones.
 - **Incident page: tidier panel and disclosures.** A camera view waiting for
   analysis is named on its button, which starts the analysis without also
   saying **Analyze**, and the status line that repeated those buttons
