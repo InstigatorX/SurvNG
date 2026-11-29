@@ -9,6 +9,7 @@ import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from survng.app.events import EventStore
@@ -20,6 +21,7 @@ from survng.app.operations_routes import (
     create_operations_router,
 )
 from survng.app.recorder import Recorder
+from survng.app import storage_maintenance
 from survng.app.storage_maintenance import (
     DEFAULT_ORPHAN_MIN_AGE_SECONDS,
     StorageMaintenanceRunner,
@@ -633,7 +635,7 @@ class StorageRepairProductionWiringTest(unittest.TestCase):
         self,
         mode: str,
     ) -> tuple[dict[str, object], Path, Path, str]:
-        root = Path(self._tmp.name).resolve()
+        root = Path(tempfile.mkdtemp(dir=self._tmp.name)).resolve()
         media = root / "media"
         external = root / "external"
         media.mkdir()
@@ -651,7 +653,13 @@ class StorageRepairProductionWiringTest(unittest.TestCase):
                 MediaStorageLocationConfig(
                     id="archive",
                     path=archive_path,
-                    roles=["snapshots", "motion_audits"],
+                    # A location that also records is the kind production
+                    # enrolls (Recorder.start -> note_mounted).
+                    roles=(
+                        ["recordings", "snapshots", "motion_audits"]
+                        if mode in {"identity_mismatch", "empty_filesystem"}
+                        else ["snapshots", "motion_audits"]
+                    ),
                     enabled=mode != "disabled",
                     require_mount=mode.startswith("not_mounted"),
                 ),
@@ -666,10 +674,13 @@ class StorageRepairProductionWiringTest(unittest.TestCase):
         old = time.time() - 3600
         os.utime(orphan, (old, old))
         if mode in {"identity_mismatch", "empty_filesystem"}:
-            # Enroll the archive the supported operator way, then mount a
-            # different disk (other witness) or an empty one (no witness).
+            # Enroll the archive as production does when a recorder starts on
+            # a mounted volume, then mount a different disk (other witness) or
+            # an empty one (no witness).
             store = manager.recorder._volume_gate().store
-            self.assertTrue(store.reconcile(external, require_mount=False))
+            with patch("survng.app.volume_identity._mounted", return_value=True):
+                store.note_mounted(external)
+            self.assertIsNotNone(store.get(external))
             if mode == "identity_mismatch":
                 (external / WITNESS_NAME).write_text("another-disk")
             else:
@@ -703,6 +714,30 @@ class StorageRepairProductionWiringTest(unittest.TestCase):
                     return_value=False,
                 ))
                 stack.enter_context(patch("survng.app.volume_identity._mounted", return_value=False))
+            if mode == "read_only":
+                real_access = os.access
+
+                def archive_not_writable(path, *args, **kwargs):
+                    if Path(path) == external:
+                        return False
+                    return real_access(path, *args, **kwargs)
+
+                stack.enter_context(patch("os.access", archive_not_writable))
+            if mode == "low_space":
+                stack.enter_context(patch(
+                    "survng.app.media_storage.shutil.disk_usage",
+                    return_value=SimpleNamespace(total=1000, used=900, free=100),
+                ))
+            if mode == "reappeared":
+                # The first stat saw the referenced file missing; it is back
+                # (or the stat was wrong) by the time the volume gate looks.
+                real_presence = storage_maintenance.path_presence
+                missing.parent.mkdir(parents=True, exist_ok=True)
+                missing.write_bytes(b"back")
+                stack.enter_context(patch.object(
+                    storage_maintenance, "path_presence",
+                    lambda path: "missing" if str(path) == str(missing) else real_presence(path),
+                ))
             if mode == "transient_error":
                 # The referenced file errors throughout; the orphan errors
                 # only after a walk has nominated it, so the reclaim guard
@@ -773,12 +808,24 @@ class StorageRepairProductionWiringTest(unittest.TestCase):
     def test_transient_os_error_preserves_media(self) -> None:
         self._assert_preserved("transient_error")
 
+    def test_read_only_location_preserves_media(self) -> None:
+        self._assert_preserved("read_only")
+
+    def test_reference_is_kept_when_the_gate_finds_the_file_present(self) -> None:
+        repairs, missing, _orphan, stored = self._repair_through_route("reappeared")
+        self.assertEqual(repairs["event_media_references_cleared"], 0)
+        self.assertGreaterEqual(repairs["media_references_skipped"], 1)
+        self.assertEqual(stored, str(missing))
+        self.assertTrue(missing.is_file())
+
     def test_healthy_location_still_repairs(self) -> None:
-        repairs, _missing, orphan, stored = self._repair_through_route("healthy")
-        self.assertEqual(repairs["event_media_references_cleared"], 1)
-        self.assertEqual(stored, "")
-        self.assertEqual(repairs["orphan_media_deleted"], 1)
-        self.assertFalse(orphan.exists())
+        for mode in ("healthy", "low_space"):
+            with self.subTest(mode=mode):
+                repairs, _missing, orphan, stored = self._repair_through_route(mode)
+                self.assertEqual(repairs["event_media_references_cleared"], 1)
+                self.assertEqual(stored, "")
+                self.assertEqual(repairs["orphan_media_deleted"], 1)
+                self.assertFalse(orphan.exists())
 
 
 if __name__ == "__main__":
