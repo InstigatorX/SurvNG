@@ -12,6 +12,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from survng.app.config import ApiTokenConfig, config_path, load_config, save_config  # noqa: E402
+from survng.app.config_secrets import secrets_path  # noqa: E402
 from survng.app.security import hash_api_token  # noqa: E402
 
 
@@ -52,9 +53,40 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _uninitialized_config_message(path: Path) -> str | None:
+    """Explain how to reach a loadable configuration, or None when one exists.
+
+    Tokens are stored only through the encrypted secrets sidecar, so this
+    script never creates a configuration or a sidecar itself.
+    """
+    if not path.is_file():
+        return (
+            f"SurvNG configuration does not exist: {path}\n"
+            "Initialize a new installation first (this also creates the encrypted "
+            "secrets.json and secrets.key):\n"
+            "  .venv/bin/python -m survng.app.config_init "
+            f"--template config.example.json --config {path}"
+        )
+    sidecar = secrets_path(path)
+    if not sidecar.is_file():
+        return (
+            f"SurvNG secrets sidecar does not exist: {sidecar}\n"
+            f"{path} needs the secrets.json and secrets.key saved with it. Restore "
+            "both from the backup taken with this config.json; a config.json "
+            "without its sidecar is not supported (see docs/current-only.md). "
+            "For a new installation, run survng.app.config_init instead."
+        )
+    return None
+
+
 def main() -> int:
     args = parse_args()
     path = args.config or config_path()
+    problem = _uninitialized_config_message(path)
+    if problem is not None:
+        print(problem, file=sys.stderr)
+        print("No API token was created or changed.", file=sys.stderr)
+        return 2
     config = load_config(path)
     if args.action == "list":
         print(f"API authentication: {'enabled' if config.api_auth.enabled else 'disabled'}")
