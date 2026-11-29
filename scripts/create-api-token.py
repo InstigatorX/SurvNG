@@ -12,7 +12,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from survng.app.config import ApiTokenConfig, config_path, load_config, save_config  # noqa: E402
-from survng.app.config_secrets import secrets_path  # noqa: E402
+from survng.app.config_secrets import secrets_key_path, secrets_path  # noqa: E402
 from survng.app.security import hash_api_token  # noqa: E402
 
 
@@ -59,22 +59,30 @@ def _uninitialized_config_message(path: Path) -> str | None:
     Tokens are stored only through the encrypted secrets sidecar, so this
     script never creates a configuration or a sidecar itself.
     """
+    init_command = (
+        f"  cd {REPOSITORY_ROOT} && .venv/bin/python -m survng.app.config_init "
+        f"--template config.example.json --config {path.absolute()}"
+    )
     if not path.is_file():
         return (
             f"SurvNG configuration does not exist: {path}\n"
             "Initialize a new installation first (this also creates the encrypted "
             "secrets.json and secrets.key):\n"
-            "  .venv/bin/python -m survng.app.config_init "
-            f"--template config.example.json --config {path}"
+            f"{init_command}"
         )
     sidecar = secrets_path(path)
-    if not sidecar.is_file():
+    key = secrets_key_path(sidecar)
+    missing = [item for item in (sidecar, key) if not item.is_file()]
+    if missing:
         return (
-            f"SurvNG secrets sidecar does not exist: {sidecar}\n"
+            "SurvNG secrets sidecar does not exist: "
+            f"{', '.join(str(item) for item in missing)}\n"
             f"{path} needs the secrets.json and secrets.key saved with it. Restore "
             "both from the backup taken with this config.json; a config.json "
-            "without its sidecar is not supported (see docs/current-only.md). "
-            "For a new installation, run survng.app.config_init instead."
+            "without its sidecar is not supported (see docs/current-only.md).\n"
+            "For a new installation, move this config.json aside (initialization "
+            "refuses to overwrite it) and run:\n"
+            f"{init_command}"
         )
     return None
 

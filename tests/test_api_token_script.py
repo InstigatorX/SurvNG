@@ -101,6 +101,7 @@ class ApiTokenScriptTest(unittest.TestCase):
             self.assertEqual(result.stdout, "")
             self.assertIn("secrets sidecar does not exist", result.stderr)
             self.assertIn("Restore both from the backup", result.stderr)
+            self.assertIn("move this config.json aside", result.stderr)
             self.assertIn("No API token was created or changed.", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertEqual(config_path.read_text(encoding="utf-8"), original)
@@ -112,9 +113,26 @@ class ApiTokenScriptTest(unittest.TestCase):
             result = self.run_cli(config_path, "create", "--id", "ha", "--name", "HA", check=False)
 
             self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
             self.assertIn("survng.app.config_init", result.stderr)
+            self.assertIn(str(Path(__file__).resolve().parents[1]), result.stderr)
+            self.assertIn("No API token was created or changed.", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertEqual(list(Path(tmpdir).iterdir()), [])
+
+    def test_cli_refuses_sidecar_without_its_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.json"
+            self.initialize(config_path)
+            (Path(tmpdir) / "secrets.key").unlink()
+            before = {path.name: path.read_bytes() for path in Path(tmpdir).iterdir()}
+            result = self.run_cli(config_path, "create", "--id", "ha", "--name", "HA", check=False)
+
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("secrets.key", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            after = {path.name: path.read_bytes() for path in Path(tmpdir).iterdir()}
+            self.assertEqual(after, before)
 
 
 if __name__ == "__main__":

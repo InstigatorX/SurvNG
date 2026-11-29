@@ -414,8 +414,10 @@ class ManagerLifecycleTest(unittest.TestCase):
         self.assertEqual(native, mqtt)
         self.assertEqual(native["event_url"], f"{base_url}/incidents/{quote(payload['incident_id'], safe='')}")
         self.assertEqual(native["incidents_url"], f"{base_url}/incidents")
-        self.assertEqual(native["snapshot_url"].split("?")[0],
-                         f"{base_url}/api/events/{payload['representative_event_id']}/snapshot.jpg")
+        revision = payload.get("evidence_revision")
+        self.assertEqual(native["snapshot_url"],
+                         f"{base_url}/api/events/{payload['representative_event_id']}/snapshot.jpg"
+                         + (f"?v={int(revision)}" if revision is not None else ""))
         # The public URL builder itself, for payloads without an incident id.
         self.assertEqual(manager.incident_notification_payload({"representative_event_id": 41})["event_url"],
                          f"{base_url}/incidents?event_ids=41")
