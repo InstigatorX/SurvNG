@@ -694,8 +694,48 @@ async function reviewToolsChecks() {
   await page.close();
 }
 
+// On-demand mode: opening the incident asks for nothing; the chip's button does.
+async function onDemandStartChecks() {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(10000);
+  const incident = storyIncident();
+  const posts = [];
+  let analysis = { status: "deferred", mode: "on_demand", enabled: true, remaining: 1,
+    episodes: incident.episodes.map((episode) => ({ episode_id: episode.id, camera_id: episode.camera_id, admission: episode.camera_id === "side-yard" ? "deferred" : "automatic",
+      status: episode.camera_id === "side-yard" ? "deferred" : "complete", startable: false, can_start: episode.camera_id === "side-yard" })) };
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
+    if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
+    if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision }, camera_name: "Front Driveway" } });
+    if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: queueFor(incident.incident_id) });
+    if (path.endsWith("/analysis")) {
+      if (route.request().method() === "POST") {
+        posts.push(url.search);
+        analysis = { ...analysis, status: "queued", remaining: 0, episodes: analysis.episodes.map((episode) => episode.status === "deferred" ? { ...episode, admission: "demand", status: "queued", can_start: false } : episode) };
+      }
+      return route.fulfill({ json: analysis });
+    }
+    if (path.includes("/incidents/observations/") || path.endsWith(".jpg")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(`${origin}/survng/incidents/${incident.incident_id}`);
+  const chip = page.getByRole("button", { name: /Side Yard analysis pending/ });
+  await chip.waitFor();
+  // Long enough for the first status reads; an automatic start would have posted by now.
+  await page.waitForTimeout(1500);
+  assert.deepEqual(posts, [], "opening the incident starts nothing");
+  assert.equal(await page.getByRole("button", { name: "Analyze extra details" }).count(), 0, "the chip is the one control");
+  await chip.click();
+  await page.locator(".story-chip", { hasText: "Side Yard analysis queued" }).waitFor();
+  assert.deepEqual(posts, ["?start=true"]);
+  await page.close();
+}
+
 try {
   await reviewToolsChecks();
+  await onDemandStartChecks();
   await reviewLayoutChecks();
   await stillEvidenceChecks();
   await followThemeChecks();
