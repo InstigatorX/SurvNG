@@ -329,7 +329,8 @@ export function coverageChips(incident, cameraName) {
     if (!state || ["sampled", "historical"].includes(state)) continue;
     const gaps = episode.coverage?.gaps?.length;
     const reason = String(episode.coverage?.reason || "");
-    const notComing = reason.startsWith("sampled detector frames") || (!hasObjects && !reason.startsWith("recorded analysis"));
+    const waiting = reason === "recorded analysis queued" || reason === "recorded analysis deferred until viewed";
+    const notComing = reason.startsWith("sampled detector frames") || (!hasObjects && !waiting);
     if (!gaps && notComing) continue;
     chips.push({ tone: "warn", text: `${cameraName(episode.camera_id)} analysis ${gaps ? "incomplete" : "pending"}` });
   }

@@ -579,19 +579,23 @@ class IncidentQueryService:
         # analysis its first job. It is made the way a new incident's would be,
         # deferred, and then admitted below like any waiting view.
         if request and start and available_ids:
-            views = manager.events.incident_unanalyzed_views(incident_id, camera_ids=available_ids)
-            made = False
-            for view in views:
-                event = manager.events.get(int(view["event_id"]))
-                bookmark = getattr(manager.workers[view["camera_id"]].tracking_lifecycle, "bookmark_scene_view", None)
-                if event is None or not callable(bookmark):
-                    continue
-                made = bool(bookmark(int(event["id"]), datetime.fromisoformat(str(event["created_at"]).replace("Z", "+00:00")),
-                                     view.get("last_activity_epoch"))) or made
-            # Read again: another request may have made a job since the first
-            # read, before this one listed the views or while it bookmarked them.
-            status = manager.events.incident_analysis_status(incident_id)
-            enabled = made or offered(status)
+            try:
+                views = manager.events.incident_unanalyzed_views(incident_id, camera_ids=available_ids)
+                made = False
+                for view in views:
+                    event = manager.events.get(int(view["event_id"]))
+                    bookmark = getattr(manager.workers[view["camera_id"]].tracking_lifecycle, "bookmark_scene_view", None)
+                    if event is None or not callable(bookmark):
+                        continue
+                    made = bool(bookmark(int(event["id"]), datetime.fromisoformat(str(event["created_at"]).replace("Z", "+00:00")),
+                                         view.get("last_activity_epoch"))) or made
+                # Read again: another request may have made a job since the first
+                # read, before this one listed the views or while it bookmarked them.
+                status = manager.events.incident_analysis_status(incident_id)
+                enabled = made or offered(status)
+            except LookupError as exc:
+                # Removed between the reads above and these.
+                raise HTTPException(status_code=404, detail="incident was not found") from exc
         if request and enabled:
             try:
                 status = manager.events.request_incident_analysis(incident_id, camera_ids=available_ids)

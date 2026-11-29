@@ -180,3 +180,21 @@ def test_nothing_is_started_where_the_work_cannot_be_done():
     # A waiting on-demand view can be started the usual way.
     waiting = manager_for_analysis()
     assert IncidentQueryService.analysis(waiting, "incident")["episodes"][0]["can_start"] is True
+
+
+def test_a_start_that_finds_the_job_already_made_admits_it_and_a_removed_incident_is_not_found():
+    # Another request made the job between this one's first read and its listing of views.
+    manager = unanalyzed_manager()
+    manager.events.incident_unanalyzed_views.return_value = []
+    made = {"camera_id": "gate", "status": "deferred", "remaining": 1,
+            "episodes": [{"camera_id": "gate", "admission": "deferred", "status": "deferred", "startable": False}]}
+    manager.events.incident_analysis_status.side_effect = [manager.events.incident_analysis_status.return_value, made]
+    assert IncidentQueryService.analysis(manager, "incident", request=True, start=True)["status"] == "queued"
+    manager.workers["gate"].tracking_lifecycle.bookmark_scene_view.assert_not_called()
+    manager.events.request_incident_analysis.assert_called_once_with("incident", camera_ids={"gate"})
+    # Removed while the request was being served.
+    gone = unanalyzed_manager()
+    gone.events.incident_unanalyzed_views.side_effect = KeyError("incident")
+    with pytest.raises(HTTPException) as missing:
+        IncidentQueryService.analysis(gone, "incident", request=True, start=True)
+    assert missing.value.status_code == 404

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Plainer names for the stationary-object settings.** In Object Detection
+  and on each camera's Motion/Object tab, "Repeated scene context" is now
+  **Parked and fixed objects** (Enforce, Shadow, Off), "Stationary subject
+  presence" is **When a learned object is just sitting there** (Ignore it
+  until it moves, Count it anyway) and "Still people" is **People standing or
+  sitting still** (Always count them, Ignore them like a parked car), each
+  with new help text. A camera's inherit option now reads "Use global
+  setting:" followed by the global value's option name. Labels only: stored
+  values and config fields are unchanged. The three sit together under
+  **Things that don't move**, and the second and third are disabled, with
+  their values kept, while Parked and fixed objects is effectively Off.
 - **Incident page: start analysis, steadier layout.** A camera view whose
   recording has never been analyzed, or is waiting in on-demand mode, is named
   on a button in **Why this is an incident**; **Analyze** starts it
@@ -14,12 +25,13 @@
   until opened.
 - **Upgrade note: still people count again by default.** A person proven to be
   stationary scene context (someone standing on a porch, people sitting
-  indoors) was suppressed like a parked car when stationary subject presence
-  was "only when it moves" and scene context was enforced. The new
-  **Still people** setting (`detector.stationary_person_suppression`, default
+  indoors) was suppressed like a parked car when "When a learned object is
+  just sitting there" was "Ignore it until it moves" and "Parked and fixed
+  objects" was "Enforce". The new **People standing or sitting still**
+  setting (`detector.stationary_person_suppression`, default
   `exempt`; per camera `inherit`, `exempt` or `suppress`) now lets such a
   person establish incidents and alert. Set a camera, or the global setting, to
-  **Suppress like other stationary subjects** to keep the earlier behaviour.
+  **Ignore them like a parked car** to keep the earlier behaviour.
   Only the `person` label is affected; the role is still recorded as scene
   context, shadow mode reports no counterfactual for an exempt person, and
   incidents recorded before the setting keep their recorded decision.

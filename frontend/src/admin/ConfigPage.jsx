@@ -69,6 +69,7 @@ import { formatDateTime, formatTimeOnly, formatBytes, formatMilliseconds, format
 import { useStoredState, useModalFocus } from "../shared/hooks.js";
 import { mediaStorageConfigurationError, slugify, inferredBackendLabel, cameraWithDerivedConnection, camerasWithGeneratedIds } from "../shared/cameras.js";
 import { defaultCamera, CameraStreamsEditor, CameraOnvifEditor, LiveViewFramingEditor, defaultCameraMotionQualification, cameraMotionQualificationInherited } from "./cameraEditors.jsx";
+import { StationarySettingsFields } from "./StationarySettingsFields.jsx";
 import { AccessSettings } from "./AccessSettings.jsx";
 import { ModelsAndHardwarePanel } from "./ModelsAndHardwarePanel.jsx";
 import { AdminOverview } from "./AdminOverview.jsx";
@@ -2470,22 +2471,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
                         <option value="true">Zones</option>
                         <option value="false">Zones + Full Frame</option>
                       </select><small>Ignore zones always suppress their matching object classes.</small></label>
-                      <label>Repeated scene context<select value={selectedCamera.object_activity_attribution || "inherit"} onChange={(event) => updateCamera(selectedCamera.id, ["object_activity_attribution"], event.target.value)}>
-                        <option value="inherit">Use global ({config.detector?.object_activity_attribution === "shadow" ? "Observe" : config.detector?.object_activity_attribution === "off" ? "Off" : "Prevent labels"})</option>
-                        <option value="enforce">Prevent false incident labels</option>
-                        <option value="shadow">Observe only</option>
-                        <option value="off">Off</option>
-                      </select><small>Controls whether a repeated stationary subject can establish an incident or raise an alert. Evidence is still stored. Moving and uncertain objects stay eligible.</small></label>
-                      <label>Stationary subject presence<select value={selectedCamera.stationary_subject_presence || "inherit"} onChange={(event) => updateCamera(selectedCamera.id, ["stationary_subject_presence"], event.target.value)}>
-                        <option value="inherit">Use global ({config.detector?.stationary_subject_presence === "activity" ? "Presence counts" : "Only on movement"})</option>
-                        <option value="ignore">Only when it moves, arrives, or departs</option>
-                        <option value="activity">Presence can establish and alert</option>
-                      </select><small>Applies to incident establishment and alerts on this camera, not only live labels.</small></label>
-                      <label>Still people<select value={selectedCamera.stationary_person_suppression || "inherit"} onChange={(event) => updateCamera(selectedCamera.id, ["stationary_person_suppression"], event.target.value)}>
-                        <option value="inherit">Use global ({config.detector?.stationary_person_suppression === "suppress" ? "Suppress" : "Always count"})</option>
-                        <option value="exempt">Always count a person</option>
-                        <option value="suppress">Suppress like other stationary subjects</option>
-                      </select><small>Whether a person known to be standing or sitting still can establish an incident and alert on this camera.</small></label>
+                      <StationarySettingsFields detector={config.detector} camera={selectedCamera} onChange={(field, value) => updateCamera(selectedCamera.id, [field], value)} />
                     </div> : null}
 
                     {cameraSection === "info" ? <div className="field-row camera-info-fields">
@@ -4542,19 +4528,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
             </header>
             <div className="detection-field-grid">
               <label>Stationary object policy<select value={config.motion_qualification?.stationary_object_tolerance || "balanced"} onChange={(event) => updateConfig(["motion_qualification", "stationary_object_tolerance"], event.target.value)}><option value="low">Light</option><option value="balanced">Standard</option><option value="high">Strong</option></select><small>Coordinates EMA background learning, stationary-motion scoring, and parked-object scene memory. Strong may ignore unusually slow or distant travel.</small></label>
-              <label>Repeated scene context<select value={config.detector?.object_activity_attribution || "enforce"} onChange={(event) => updateConfig(["detector", "object_activity_attribution"], event.target.value)}>
-                <option value="enforce">Prevent false incident labels</option>
-                <option value="shadow">Observe without changing incidents</option>
-                <option value="off">Off</option>
-              </select><small>Runs after object detection and again on recorded evidence. In enforcement mode a repeated stationary subject does not establish an incident or raise an alert; moving or uncertain objects remain eligible. Evidence is still stored.</small></label>
-              <label>Stationary subject presence<select value={config.detector?.stationary_subject_presence || "ignore"} onChange={(event) => updateConfig(["detector", "stationary_subject_presence"], event.target.value)}>
-                <option value="ignore">Only when it moves, arrives, or departs</option>
-                <option value="activity">Presence can establish and alert</option>
-              </select><small>Applies to incident establishment and alerts, not only live labels. Choose presence when a camera should treat a known stationary subject as activity.</small></label>
-              <label>Still people<select value={config.detector?.stationary_person_suppression || "exempt"} onChange={(event) => updateConfig(["detector", "stationary_person_suppression"], event.target.value)}>
-                <option value="exempt">Always count a person</option>
-                <option value="suppress">Suppress like other stationary subjects</option>
-              </select><small>A person known to be standing or sitting still still establishes incidents and alerts unless a camera is set to suppress. Other stationary subjects follow the presence policy above.</small></label>
+              <StationarySettingsFields detector={config.detector} onChange={(field, value) => updateConfig(["detector", field], value)} />
               <div className="detection-settings-subhead"><strong>Fixed areas remain explicit</strong><small>Object Ignore zones suppress only their matching classes. “Exclude from EMA” independently removes all visual motion in that polygon.</small></div>
             </div>
           </section> : null}
@@ -4565,7 +4539,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
               <div><h3>Continuous tracking</h3><p>Identification and path overlays after an incident is confirmed. Tracking does not decide whether an incident is kept.</p></div>
             </header>
             <div className="detection-field-grid">
-              <label>When to analyze extra details<select value={config.detector?.tracking?.analysis_mode ?? "eager"} onChange={(event) => updateConfig(["detector", "tracking", "analysis_mode"], event.target.value)}><option value="eager">Automatically (current behavior)</option><option value="on_demand">When an incident is opened (experimental)</option></select><small>On-demand mode defers detailed recorded tracking, not initial alert verification or recording. Additional objects and details may not be searchable until the incident is opened. Saved results are reused.</small></label>
+              <label>When to analyze extra details<select value={config.detector?.tracking?.analysis_mode ?? "eager"} onChange={(event) => updateConfig(["detector", "tracking", "analysis_mode"], event.target.value)}><option value="eager">Automatically (current behavior)</option><option value="on_demand">When asked for on an incident (experimental)</option></select><small>On-demand mode defers detailed recorded tracking, not initial alert verification or recording. Additional objects and details may not be searchable until someone selects Analyze on the incident. Saved results are reused.</small></label>
               <label className="compact-toggle"><input type="checkbox" checked={config.detector?.best_cover_pass_enabled ?? false} onChange={(event) => updateConfig(["detector", "best_cover_pass_enabled"], event.target.checked)} /><span>Pick the best cover after activity ends</span><small>Once an incident's activity window closes, samples it at a low rate and replaces the cover only with a clearly better view saved from the main recording. Works without tracking, including on-demand mode. Changes the picture only; no new alert is sent.</small></label>
               <label>Best cover frames<input type="number" min="1" max="60" step="1" value={config.detector?.best_cover_max_frames ?? 12} disabled={!(config.detector?.best_cover_pass_enabled ?? false)} onChange={(event) => updateConfig(["detector", "best_cover_max_frames"], Number(event.target.value))} /><small>Most frames checked per incident window; each runs object detection once.</small></label>
               <label>Tracking detail<select value={String(config.detector?.tracking?.sample_fps ?? 2)} onChange={(event) => updateConfig(["detector", "tracking", "sample_fps"], Number(event.target.value))}><option value="1">Lower CPU (1 frame/sec)</option><option value="2">Balanced (2 frames/sec)</option><option value="3">Smoother (3 frames/sec)</option><option value="5">Maximum detail (5 frames/sec)</option></select><small>OpenVINO runs once for every analyzed tracking frame.</small></label>
