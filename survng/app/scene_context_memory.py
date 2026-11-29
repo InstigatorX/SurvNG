@@ -117,6 +117,12 @@ def recover_sighting_epochs(
     since an event cannot count a subject not yet known to it in any case. A
     key that is not a timestamp stays without a time. Recovered times are
     held in the working set and written with the subject's next change.
+
+    Two approximations remain. A key names its event's start, which the
+    tracking session may have recorded a sighting some seconds after. And a
+    row whose last sighting time an older merge moved backwards dates a later
+    key at that time, so an event between the two counts it, as it did when
+    it dated every untimed sighting there.
     """
     epochs = dict(sighting_epochs)
     for key in event_keys:
