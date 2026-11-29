@@ -184,9 +184,10 @@ def _categorically_excluded(detected: dict[str, Any]) -> bool:
 
     Every other ineligible state (confidence, temporal confirmation, incident
     zone, motion correlation, stationary context, rescue, auxiliary, unknown)
-    stays provisional: a refinement, tracking promotion or semantic rescue may
-    still admit it, and that path needs the event row this gate creates. A zone
-    result computed on untrusted substream geometry is provisional too.
+    stays provisional: recorded refinement, semantic rescue or tracking
+    promotion may still admit it, and tracking can only follow an object of an
+    event this gate creates. A zone result computed on untrusted substream
+    geometry is provisional too.
     """
     return bool(
         detected.get("incident_eligible") is False

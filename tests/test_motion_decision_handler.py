@@ -13,7 +13,7 @@ from survng.app.object_activity import ObjectActivityAttributor
 from survng.app.motion_pipeline import MotionDecisionHandler
 from survng.app.motion_pipeline.decision_handler import motion_correlated_objects
 from survng.app.motion_pipeline.object_detection import RecordedDetectionResult
-from survng.app.zones import apply_detection_zones
+from survng.app.zones import apply_depth_zone_filters, apply_detection_zones
 
 
 class RecordingEventStore:
@@ -1505,6 +1505,48 @@ class EligibleObjectRequirementTest(unittest.TestCase):
                 self.assertIs(qualification["scene_evidence_present"], True)
                 self.assertIs(qualification["object_requirement_evidence_present"], False)
                 self.assertIs(qualification["alert_eligible"], False)
+
+    def test_requiring_trigger_with_only_depth_ignored_person_creates_no_event(self) -> None:
+        camera = CameraConfig(
+            id="yard", name="Yard", stream_url="rtsp://example.invalid/main",
+            zones=[DetectionZone(
+                name="Far street", behavior="ignore", min_depth_m=20.0,
+                points=[{"x": 0.0, "y": 0.5}, {"x": 1.0, "y": 0.5},
+                        {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 1.0}],
+            )],
+        )
+
+        def zoned(detected: dict) -> dict:
+            apply_detection_zones(camera, [detected], 100, 100, 0.35)
+            apply_depth_zone_filters(camera, [detected])
+            return detected
+
+        excluded = zoned({
+            "label": "person", "confidence": 0.9,
+            "box": {"x1": 40, "y1": 60, "x2": 50, "y2": 90},
+            "depth_stats": {"median_m": 35.0},
+        })
+        self.assertEqual(excluded["zone_admission_reason"], "depth_ignore_zone")
+        eligible = zoned({
+            "label": "person", "confidence": 0.9,
+            "box": {"x1": 12, "y1": 12, "x2": 28, "y2": 30},
+            "depth_stats": {"median_m": 5.0},
+        })
+        self.assertIs(eligible["incident_eligible"], True)
+        for objects, expected_event in (([excluded], None), ([excluded, eligible], 42)):
+            with self.subTest(expected_event=expected_event):
+                events = RecordingEventStore()
+                outcome = self._handler(objects, events).handle(
+                    "adaptive/visual_backup", "backup",
+                    datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+                    self._qualification({}),
+                    require_eligible_object=True,
+                    require_motion_correlation=True,
+                )
+                self.assertEqual(outcome.event_id, expected_event)
+                if expected_event is None:
+                    self.assertEqual(outcome.rejection_reason, "no_eligible_object")
+                    self.assertIsNone(events.payload)
 
     def test_requiring_trigger_with_eligible_person_creates_event(self) -> None:
         person = _garage_zoned({
