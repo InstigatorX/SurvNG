@@ -588,10 +588,10 @@ class IncidentQueryService:
                     continue
                 made = bool(bookmark(int(event["id"]), datetime.fromisoformat(str(event["created_at"]).replace("Z", "+00:00")),
                                      view.get("last_activity_epoch"))) or made
-            if views:
-                # Read again: a bookmark also declines when another request made the job first.
-                status = manager.events.incident_analysis_status(incident_id)
-                enabled = made or offered(status)
+            # Read again: another request may have made a job since the first
+            # read, before this one listed the views or while it bookmarked them.
+            status = manager.events.incident_analysis_status(incident_id)
+            enabled = made or offered(status)
         if request and enabled:
             try:
                 status = manager.events.request_incident_analysis(incident_id, camera_ids=available_ids)

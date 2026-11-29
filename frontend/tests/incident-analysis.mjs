@@ -120,6 +120,11 @@ console.log("Incident analysis admission, deduplication, visibility, renewal, te
   assert.equal(await viewer.startUnanalyzed(), null);
   assert.match(changes.at(-1).error, /Could not start the analysis/);
   assert.equal(changes.at(-1).episodes[0].can_start, true);
+  // The work may have started all the same, so the status is read again shortly.
+  time += 6000;
+  await viewer.poll();
+  assert.equal(calls.at(-1), "GET /api/incidents/scene%2Fone/analysis");
+  assert.equal(changes.at(-1).error, "");
   failStart = false;
   // A status read that began before the start must not put the old answer back.
   let release;

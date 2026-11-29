@@ -103,6 +103,9 @@ export function createIncidentAnalysisViewer({ incidentId, fetch, request, onCha
       } catch (error) {
         if (disposed || mine !== generation) return null;
         fail(error.name === "AbortError" ? "Could not start the analysis." : error.message);
+        // The server may have started the work all the same; read the status again soon.
+        terminal = false;
+        nextPollAt = now() + 5000;
         return null;
       } finally {
         clearTimeout(timer);

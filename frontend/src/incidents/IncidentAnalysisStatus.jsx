@@ -7,7 +7,7 @@ import "./incident-analysis.css";
 const request = createAnalysisRequester(fetch);
 
 // Only mount in an opened incident, never in feed cards or prefetch paths.
-export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail, embedded = false, hideComplete = false, onState = null, controlRef = null }) {
+export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail, embedded = false, hideComplete = false, onState = null, controlRef = null, startButton = true }) {
   const [state, setState] = useState(null);
   const viewer = useRef(null);
   const detailHandler = useRef(onDetail);
@@ -92,6 +92,6 @@ export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail,
       <small>{progressLabel}</small>
     </div> : null}
     {state.error ? <button type="button" onClick={() => { void viewer.current?.retry(); }}>Retry extra details</button> : null}
-    {!state.error && !autoStart && state.enabled && state.status === "deferred" ? <button type="button" onClick={() => { void viewer.current?.start(); }}>Analyze extra details</button> : null}
+    {startButton && !state.error && !autoStart && state.enabled && state.status === "deferred" ? <button type="button" onClick={() => { void viewer.current?.start(); }}>Analyze extra details</button> : null}
   </aside>;
 }

@@ -129,7 +129,8 @@ export function WhyPanel({ incident, cameraName, hasSightings, onAnalysisDetail 
     </div> : null}
     {showStartNote ? <p role="status" className="story-muted small">{startNote}</p> : null}
     {status && status !== "established" ? <a className="story-link" href={appUrl("/observations")}>Review observations</a> : null}
-    <IncidentAnalysisStatus hideComplete key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} onState={setAnalysis} controlRef={analysisControl} onDetail={onAnalysisDetail} />
+    {/* Opening an incident starts nothing: the chip above is the way to ask for analysis. */}
+    <IncidentAnalysisStatus hideComplete autoStart={false} startButton={false} key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} onState={setAnalysis} controlRef={analysisControl} onDetail={onAnalysisDetail} />
   </section>;
 }
 
