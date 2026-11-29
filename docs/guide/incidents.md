@@ -110,9 +110,10 @@ titles instead; see [AI incident titles](assistant.md#ai-incident-titles-optiona
 - **Why this is an incident.** With nothing selected, the panel explains which
   evidence established the incident, whether the alert policy's criteria were
   met (a policy decision), and any known gaps in the recording analysis. A
-  camera view whose recording was not analyzed, or whose analysis ended early,
-  is named on a button: select **Analyze** to run it now. Views that are queued
-  or running say so. Open
+  camera view whose recording has not been analyzed is named on a button:
+  select **Analyze** to start it. One press starts every such view of the
+  incident. Views that are queued, running or ended incomplete say so; analysis
+  that has already run is not repeated. Open
   **Activity, alert policy and corrections** for per-camera coverage and the
   observation picker.
 - **Corrections.** Selecting an uncertain object offers corrections for that

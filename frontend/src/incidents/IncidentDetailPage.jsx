@@ -87,10 +87,14 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
   // another one (a 4:3 analysis stream beside a 16:9 recording), and fitting
   // the picture to that stretched it sideways. Boxes are fractions of the
   // frame, so they stay on their subjects either way.
+  // Until the next picture loads, the last picture's shape is the best guess
+  // for it (the same camera, usually), so the frame does not flash to the
+  // detection frame's shape and back on every change.
   const [natural, setNatural] = useState(null);
   const loaded = natural?.src === still.src ? natural : null;
-  const width = loaded?.width || Number(still.width || anchor?.detection_frame_width || legacyBoxes?.[0]?.detection_frame_width) || 16;
-  const height = loaded?.height || Number(still.height || anchor?.detection_frame_height || legacyBoxes?.[0]?.detection_frame_height) || 9;
+  const guess = loaded || (still.width && still.height ? null : natural);
+  const width = guess?.width || Number(still.width || anchor?.detection_frame_width || legacyBoxes?.[0]?.detection_frame_width) || 16;
+  const height = guess?.height || Number(still.height || anchor?.detection_frame_height || legacyBoxes?.[0]?.detection_frame_height) || 9;
   if (still.status === "loading") return <span role="status" className="incident-detail-image-empty story-frame-empty">Loading recording frame…</span>;
   if (still.status === "unavailable") return <div className="incident-detail-image-empty story-frame-empty"><ImageOff size={28} />Image unavailable
     {onCover ? <button type="button" onClick={onCover}>Back to best frame</button> : null}</div>;
@@ -118,25 +122,35 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
 function SmoothAside({ children, ...props }) {
   const aside = useRef(null);
   const last = useRef(null);
+  const observer = useRef(null);
+  const observed = useRef(null);
   useLayoutEffect(() => {
-    const element = aside.current;
-    const content = element?.firstElementChild;
-    if (!content || typeof ResizeObserver === "undefined") return undefined;
-    if (last.current == null) last.current = element.getBoundingClientRect().height;
-    const observer = new ResizeObserver(() => {
-      if (element.getAnimations().some((animation) => animation.id === "story-aside-height")) return;
+    if (typeof ResizeObserver === "undefined") return undefined;
+    observer.current = new ResizeObserver(() => {
+      const element = aside.current;
+      if (!element) return;
+      const running = element.getAnimations().find((animation) => animation.id === "story-aside-height");
+      // Mid-roll, carry on from where the panel is now towards the new height.
+      const previous = running ? element.getBoundingClientRect().height : last.current;
+      running?.cancel();
       const next = element.getBoundingClientRect().height;
-      const previous = last.current;
       last.current = next;
       if (previous == null || Math.abs(next - previous) < 2 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
       const animation = element.animate([{ height: `${previous}px`, overflow: "hidden" }, { height: `${next}px`, overflow: "hidden" }],
         { duration: 200, easing: "cubic-bezier(.2, 0, 0, 1)" });
       animation.id = "story-aside-height";
-      animation.onfinish = () => { last.current = element.getBoundingClientRect().height; };
     });
-    observer.observe(content);
-    return () => observer.disconnect();
-  }); // Every render: the panel inside is replaced when its kind changes.
+    return () => { observer.current?.disconnect(); observer.current = null; observed.current = null; };
+  }, []);
+  // The panel inside is replaced when its kind changes; follow it, without a new observer per render.
+  useLayoutEffect(() => {
+    const content = aside.current?.firstElementChild || null;
+    if (!observer.current || content === observed.current) return;
+    if (last.current == null) last.current = aside.current.getBoundingClientRect().height;
+    if (observed.current) observer.current.unobserve(observed.current);
+    observed.current = content;
+    if (content) observer.current.observe(content);
+  });
   return <aside ref={aside} {...props}>{children}</aside>;
 }
 
@@ -176,6 +190,8 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const updateIncident = (detail, forId) => setLoaded((current) => (current && current.id === forId
     ? { ...current, payload: { ...current.payload, incident: { ...current.payload.incident, ...detail } } } : current));
   const currentIdRef = useRef(incidentId);
+  const incidentRevisionRef = useRef(0);
+  incidentRevisionRef.current = Number(data?.incident?.revision) || 0;
   const titleRef = useRef(null);
   const topRef = useRef(null);
   const frameElementRef = useRef(null);
@@ -674,7 +690,10 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
             {/* Stays mounted while a sighting is selected: it watches the analysis it may have started. */}
             <aside className="story-aside" aria-label="Incident details" hidden={Boolean(selected)}>
               <WhyPanel incident={incident} cameraName={cameraName} hasSightings={objects.length > 0}
-                onAnalysisDetail={(detail) => updateIncident(detail, currentId)} />
+                onAnalysisDetail={(detail) => {
+                  // A read that started before a correction must not put the old evidence back.
+                  if (Number(detail?.revision) >= Number(incidentRevisionRef.current || 0)) updateIncident(detail, currentId);
+                }} />
             </aside>
           </div>
 

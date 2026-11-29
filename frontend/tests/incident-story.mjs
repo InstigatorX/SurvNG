@@ -133,11 +133,14 @@ assert.deepEqual(coverageChips({ labels: ["person"], episodes: [{ camera_id: "si
 
 // Chips from the analysis status: what each view is doing, and which can be started.
 assert.deepEqual(analysisChips({ episodes: [
-  { camera_id: "front-door", status: "complete" }, { camera_id: "side-yard", status: "deferred", can_start: true },
+  { camera_id: "front-door", status: "complete" }, { camera_id: "side-yard", status: "deferred", can_start: false },
   { camera_id: "front-driveway", status: "running" }, { camera_id: "side-yard", status: "deferred", can_start: true },
-] }, cameraName).map((chip) => [chip.text, Boolean(chip.start)]), [["Side Yard analysis pending", true], ["Front Driveway analysis running", false]]);
+] }, cameraName).map((chip) => [chip.text, chip.start]), [["Side Yard analysis pending", true], ["Front Driveway analysis running", false]],
+"views of one camera in one state share a chip, startable if any is");
+// Work that ran is reported, never offered again; a view nothing can start is left out.
 assert.deepEqual(analysisChips({ episodes: [{ camera_id: "side-yard", status: "unavailable", can_start: false }, { camera_id: "front-door", status: "partial", can_start: true },
-  { camera_id: "front-driveway", status: "unavailable", can_start: true }] }, cameraName).map((chip) => chip.text), ["Front Door analysis incomplete", "Front Driveway not analyzed"]);
+  { camera_id: "front-driveway", status: "unavailable", can_start: true }] }, cameraName).map((chip) => [chip.text, chip.start]),
+[["Front Door analysis incomplete", false], ["Front Driveway not analyzed", true]]);
 assert.deepEqual(analysisChips(null, cameraName), []);
 
 console.log("incident story helpers passed");

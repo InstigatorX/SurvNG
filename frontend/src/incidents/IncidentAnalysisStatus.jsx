@@ -17,7 +17,7 @@ export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail,
   useEffect(() => { stateHandler.current?.(state); }, [state]);
   useEffect(() => {
     if (!controlRef) return undefined;
-    controlRef.current = { restart: () => viewer.current?.restart() };
+    controlRef.current = { startUnanalyzed: () => viewer.current?.startUnanalyzed() ?? null };
     return () => { controlRef.current = null; };
   }, [controlRef]);
   useEffect(() => {

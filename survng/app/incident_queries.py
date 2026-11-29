@@ -548,7 +548,7 @@ class IncidentQueryService:
                 "camera_name": camera.name if camera else detail.get("camera_id"), "incident_id": detail["id"]}
 
     @staticmethod
-    def analysis(manager: AppManager, incident_id: str, *, request: bool = False, restart: bool = False) -> dict[str, Any]:
+    def analysis(manager: AppManager, incident_id: str, *, request: bool = False, start: bool = False) -> dict[str, Any]:
         """Read progress or explicitly admit bounded, optional recorded work.
 
         This is deliberately separate from detail/search: polling and prefetch
@@ -573,13 +573,20 @@ class IncidentQueryService:
             or any(episode.get("admission") in {"deferred", "demand"}
                    and episode["camera_id"] in available_ids for episode in status["episodes"])
         )
-        # A person asking outright may also start a view that has no job, or
-        # rerun one that ended badly, on any camera able to do the work.
-        restart = bool(request and restart and available_ids)
-        if request and (enabled or restart):
+        # A person asking outright may also give a view that never had recorded
+        # analysis its first job. It is made the way a new incident's would be,
+        # deferred, and then admitted below like any waiting view.
+        if request and start and available_ids:
+            for view in manager.events.incident_unanalyzed_views(incident_id, camera_ids=available_ids):
+                event = manager.events.get(int(view["event_id"]))
+                bookmark = getattr(manager.workers[view["camera_id"]].tracking_lifecycle, "bookmark_scene_view", None)
+                if event is None or not callable(bookmark):
+                    continue
+                if bookmark(int(event["id"]), datetime.fromisoformat(str(event["created_at"]).replace("Z", "+00:00"))):
+                    enabled = True
+        if request and enabled:
             try:
-                status = manager.events.request_incident_analysis(
-                    incident_id, camera_ids=available_ids, **({"restart": True} if restart else {}))
+                status = manager.events.request_incident_analysis(incident_id, camera_ids=available_ids)
             except LookupError as exc:
                 raise HTTPException(status_code=404, detail="incident was not found") from exc
             # Commit happens before this advisory signal. The existing camera
@@ -606,7 +613,7 @@ class IncidentQueryService:
         # can_start: asking now would begin work for this view.
         status = {**status, "episodes": [
             {**episode, "can_start": episode["camera_id"] in available_ids
-             and (bool(episode.get("restartable")) or (enabled and episode["status"] == "deferred"))}
+             and (bool(episode.get("startable")) or (enabled and episode["status"] == "deferred"))}
             for episode in status["episodes"]]}
         result = {**status, "mode": tracking.analysis_mode, "enabled": enabled}
         if any(episode["camera_id"] not in available_ids
@@ -1027,8 +1034,8 @@ def create_incident_query_router(
         return with_manager(lambda active: service.analysis(active, incident_id))
 
     @router.post("/api/incidents/{incident_id}/analysis")
-    def request_incident_analysis(incident_id: str, restart: bool = False):
-        return with_manager(lambda active: service.analysis(active, incident_id, request=True, restart=restart))
+    def request_incident_analysis(incident_id: str, start: bool = False):
+        return with_manager(lambda active: service.analysis(active, incident_id, request=True, start=start))
 
     return IncidentQueryRouteBundle(
         router=router,

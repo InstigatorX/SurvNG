@@ -337,19 +337,21 @@ export function coverageChips(incident, cameraName) {
 }
 
 // The same chips from the analysis status itself, which knows what each view
-// is doing. A chip with ``start`` can be pressed to begin that work.
+// is doing. A chip with ``start`` can be pressed to begin that work. Views of
+// one camera in the same state share a chip, startable if any of them is.
 export function analysisChips(state, cameraName) {
-  const chips = [];
+  const chips = new Map();
+  const add = (tone, text, start = false) => chips.set(text, { tone, text, start: start || Boolean(chips.get(text)?.start) });
   for (const episode of state?.episodes || []) {
     const name = cameraName(episode.camera_id);
     const start = Boolean(episode.can_start);
-    if (episode.status === "running") chips.push({ tone: "info", text: `${name} analysis running` });
-    else if (episode.status === "queued") chips.push({ tone: "info", text: `${name} analysis queued` });
-    else if (episode.status === "deferred") chips.push({ tone: "warn", text: `${name} analysis pending`, start });
-    else if (episode.status === "partial") chips.push({ tone: "warn", text: `${name} analysis incomplete`, start });
-    else if (episode.status === "unavailable" && start) chips.push({ tone: "warn", text: `${name} not analyzed`, start });
+    if (episode.status === "running") add("info", `${name} analysis running`);
+    else if (episode.status === "queued") add("info", `${name} analysis queued`);
+    else if (episode.status === "deferred") add("warn", `${name} analysis pending`, start);
+    else if (episode.status === "partial") add("warn", `${name} analysis incomplete`);
+    else if (episode.status === "unavailable" && start) add("warn", `${name} not analyzed`, true);
   }
-  return chips.filter((chip, index) => chips.findIndex((other) => other.text === chip.text) === index);
+  return [...chips.values()];
 }
 
 export function findObservation(objects, observationId) {

@@ -175,6 +175,7 @@
 .story-context.uncertain { border-color: var(--story-uncertain); }
 .story-context p { margin: 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.5; }
 .story-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.story-chips:focus { outline: none; }
 .story-chip { padding: 4px 8px; border-radius: 4px; font-size: var(--text-xs); background: var(--control-muted); color: var(--muted); }
 .story-chip.info { background: color-mix(in srgb, var(--story-info) 16%, var(--panel-solid)); color: var(--story-info-ink); }
 .story-chip.warn { background: color-mix(in srgb, var(--story-vehicle) 16%, var(--panel-solid)); color: var(--story-warn-ink); }

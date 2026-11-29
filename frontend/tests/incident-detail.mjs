@@ -601,9 +601,10 @@ async function reviewToolsChecks() {
   page.on("pageerror", (error) => errors.push(error.message));
   const incident = storyIncident();
   const posts = [];
+  let failStart = false;
   // Side Yard never got a job; the other views are done.
   const episodes = incident.episodes.map((episode) => ({ episode_id: episode.id, camera_id: episode.camera_id, admission: episode.camera_id === "side-yard" ? null : "automatic",
-    status: episode.camera_id === "side-yard" ? "unavailable" : "complete", restartable: episode.camera_id === "side-yard", can_start: episode.camera_id === "side-yard" }));
+    status: episode.camera_id === "side-yard" ? "unavailable" : "complete", startable: episode.camera_id === "side-yard", can_start: episode.camera_id === "side-yard" }));
   let analysis = { status: "partial", mode: "eager", enabled: false, remaining: 0, episodes };
   // A 4:3 picture, while the fixture's detection frames are 16:9.
   const tall = '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect width="800" height="600" fill="#30483d"/></svg>';
@@ -617,9 +618,10 @@ async function reviewToolsChecks() {
     if (path.endsWith("/analysis")) {
       if (route.request().method() === "POST") {
         posts.push(url.search);
-        if (url.searchParams.get("restart") === "true") {
+        if (failStart) return route.fulfill({ status: 500, json: {} });
+        if (url.searchParams.get("start") === "true") {
           analysis = { ...analysis, status: "queued", enabled: true, episodes: episodes.map((episode) => episode.camera_id === "side-yard"
-            ? { ...episode, admission: "demand", status: "queued", restartable: false, can_start: false } : episode) };
+            ? { ...episode, admission: "demand", status: "queued", startable: false, can_start: false } : episode) };
         }
       }
       return route.fulfill({ json: analysis });
@@ -649,10 +651,17 @@ async function reviewToolsChecks() {
   const chip = page.getByRole("button", { name: /Side Yard not analyzed/ });
   await chip.waitFor();
   assert.equal(await page.locator(".story-chip.action").count(), 1, "finished views offer nothing to start");
+  // A start that fails says so and leaves the button to press again.
+  failStart = true;
+  await chip.click();
+  await page.getByText("Could not start the analysis", { exact: false }).waitFor();
+  await chip.waitFor();
+  failStart = false;
   await chip.click();
   await page.locator(".story-chip", { hasText: "Side Yard analysis queued" }).waitFor();
-  assert.deepEqual(posts, ["?restart=true"]);
+  assert.deepEqual(posts, ["?start=true", "?start=true"]);
   assert.equal(await page.locator(".story-chip.action").count(), 0);
+  assert.ok(await page.evaluate(() => document.activeElement?.classList.contains("story-chips")), "focus stays in the chip row when the button goes");
 
   // Opening the correction rolls the panel to its new height; what is below follows instead of jumping.
   await page.locator(".story-card").first().click();

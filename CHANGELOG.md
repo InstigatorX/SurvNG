@@ -3,13 +3,13 @@
 ## Unreleased
 
 - **Incident page: start analysis, steadier layout.** A camera view whose
-  recording was never analyzed, or whose analysis ended with an error or gaps,
-  is named on a button in **Why this is an incident**; **Analyze** runs it now
-  (`POST /api/incidents/{id}/analysis?restart=true`). Reopening an incident
-  still never repeats failed work. The panel beside the picture rolls to its
-  new height when a correction opens instead of jumping, the main picture keeps
-  its own shape when the analysis stream has another one, and the storyline is
-  closed until opened.
+  recording has never been analyzed, or is waiting in on-demand mode, is named
+  on a button in **Why this is an incident**; **Analyze** starts it
+  (`POST /api/incidents/{id}/analysis?start=true`). Analysis that has already
+  run is never repeated. The panel beside the picture rolls to its new height
+  when a correction opens instead of jumping, the main picture keeps its own
+  shape when the analysis stream has another one, and the storyline is closed
+  until opened.
 - **Upgrade note: still people count again by default.** A person proven to be
   stationary scene context (someone standing on a porch, people sitting
   indoors) was suppressed like a parked car when stationary subject presence

@@ -126,7 +126,9 @@ class EventStoreSceneTrackingMixin:
         if not conn.execute("select 1 from scene_incidents where id=?", (canonical,)).fetchone():
             raise KeyError(incident_id)
         return conn.execute(
-            "select p.id as scene_episode_id,p.camera_id as scene_camera_id,j.* from scene_episodes p "
+            "select p.id as scene_episode_id,p.camera_id as scene_camera_id,p.coverage_json as scene_coverage_json,"
+            "(select min(m.event_id) from scene_event_membership m where m.episode_id=p.id) as scene_first_event_id,"
+            "j.* from scene_episodes p "
             "left join scene_analysis_jobs j on j.episode_id=p.id "
             "where p.incident_id=? order by p.start_epoch,p.id", (canonical,),
         ).fetchall()
@@ -146,26 +148,23 @@ class EventStoreSceneTrackingMixin:
         return "queued"
 
     @staticmethod
-    def _incident_analysis_restartable(job):
-        """Whether a person may ask for this view's recorded analysis from the start.
+    def _incident_analysis_startable(job):
+        """Whether this view has never had recorded analysis and could be given it.
 
-        True where there is nothing to wait for: no job was ever made, or one
-        ended with an error or with gaps. A clean result is kept, pending work
-        is left to run, and a view cut off by the window limit would only be
-        cut off again.
+        Only a view with no job at all: one that ran, however it ended, keeps
+        its result. Historical evidence has no recording to analyze, and a view
+        with no event has nothing to anchor a window on.
         """
-        if job["episode_id"] is None:
-            return True
-        if job["state"] != "complete" or job["last_error"] == "analysis_window_limit":
+        if job["episode_id"] is not None or job["scene_first_event_id"] is None:
             return False
-        return bool(job["last_error"] or json.loads(job["coverage_gaps_json"]))
+        return json.loads(job["scene_coverage_json"] or "{}").get("state") != "historical"
 
     def _incident_analysis_status(self, conn, incident_id):
         now = time.time()
         episodes = [{"episode_id": row["scene_episode_id"],
                      "camera_id": row["scene_camera_id"], "admission": row["admission"],
                      "status": self._incident_analysis_job_status(row, now),
-                     "restartable": self._incident_analysis_restartable(row)}
+                     "startable": self._incident_analysis_startable(row)}
                     for row in self._incident_analysis_rows(conn, incident_id)]
         states = {item["status"] for item in episodes}
         status = next((state for state in ("running", "queued", "deferred", "partial") if state in states),
@@ -179,13 +178,17 @@ class EventStoreSceneTrackingMixin:
         with self._connect() as conn:
             return self._incident_analysis_status(conn, incident_id)
 
-    def request_incident_analysis(self, incident_id, *, camera_ids=None, restart=False):
-        """Renew shared demand and admit at most eight finite episode windows.
+    def incident_unanalyzed_views(self, incident_id, *, camera_ids=None):
+        """The first event of each view that could be given its first analysis."""
+        with self._connect() as conn:
+            return [{"episode_id": row["scene_episode_id"], "camera_id": row["scene_camera_id"],
+                     "event_id": row["scene_first_event_id"]}
+                    for row in self._incident_analysis_rows(conn, incident_id)
+                    if self._incident_analysis_startable(row)
+                    and (camera_ids is None or row["scene_camera_id"] in camera_ids)]
 
-        ``restart`` is a person asking outright: it also starts views that have
-        no job and reruns, from the beginning, ones that ended with an error or
-        gaps. Reopening an incident never does that by itself.
-        """
+    def request_incident_analysis(self, incident_id, *, camera_ids=None):
+        """Renew shared demand and admit at most eight finite episode windows."""
         now = time.time()
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
@@ -199,10 +202,6 @@ class EventStoreSceneTrackingMixin:
             )
             for job in jobs:
                 if camera_ids is not None and job["scene_camera_id"] not in camera_ids:
-                    continue
-                if restart and self._incident_analysis_restartable(job):
-                    if admitted < DEMAND_REQUEST_EPISODES and self._restart_scene_analysis(conn, job, now):
-                        admitted += 1
                     continue
                 if job["episode_id"] is None or job["admission"] == "automatic" or job["state"] == "complete":
                     continue
@@ -222,33 +221,6 @@ class EventStoreSceneTrackingMixin:
             # After renewing this incident, so its own lapsed work resumes as before.
             self._defer_lapsed_demand(conn, now)
             return self._incident_analysis_status(conn, incident_id)
-
-    def _restart_scene_analysis(self, conn, job, now):
-        """Queue one view's recorded analysis from its start, as demand work."""
-        episode_id = job["scene_episode_id"]
-        episode = conn.execute("select start_epoch,end_epoch from scene_episodes where id=?", (episode_id,)).fetchone()
-        start = job["start_epoch"] if job["episode_id"] is not None else episode["start_epoch"]
-        end = job["end_epoch"] if job["episode_id"] is not None else episode["end_epoch"]
-        target = min(end, now, start + MAX_SCENE_EPISODE_SECONDS)
-        if target <= start:
-            return False
-        if job["episode_id"] is None:
-            event = conn.execute("select e.id,e.created_at from events e join scene_event_membership m "
-                                 "on m.event_id=e.id where m.episode_id=? order by e.id limit 1", (episode_id,)).fetchone()
-            if event is None:
-                return False
-            event_epoch = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00")).timestamp()
-            conn.execute("insert into scene_analysis_jobs(episode_id,event_id,camera_id,event_epoch,start_epoch,end_epoch,"
-                         "state,admission,requested_until,request_end_epoch) values(?,?,?,?,?,?,'queued','demand',?,?)",
-                         (episode_id, event["id"], job["scene_camera_id"], event_epoch, start, end, now + DEMAND_VIEW_SECONDS, target))
-        else:
-            # The same reset an earlier start gives a job: no cursor, no lease.
-            conn.execute("update scene_analysis_jobs set admission='demand',requested_until=?,request_end_epoch=?,state='queued',"
-                         "cursor_epoch=null,analyzed_epoch=null,lease_owner='',lease_expires=0,retry_at=0,attempts=0,"
-                         "last_error='',coverage_gaps_json='[]' where episode_id=?",
-                         (now + DEMAND_VIEW_SECONDS, target, episode_id))
-        self._scene_tracking_extent(conn, episode_id, start, end, pending=True)
-        return True
 
     def claim_scene_tracking(self, camera_id, lease_owner, lease_seconds=60.0, end_limit=None,
                              demand_lease_seconds=None, demand_only=False):

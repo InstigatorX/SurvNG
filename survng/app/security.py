@@ -541,6 +541,8 @@ def required_api_scope(method: str, path: str) -> ApiScope:
     # A deliberate viewer capability, NOT a read-only query: this endpoint
     # admits only server-selected incident windows, with durable deduplication,
     # expiring requests and a global one-job optional-work cap.
+    # ``start=true`` only gives a view that never had a job its first one,
+    # once; it cannot repeat or restart work that has run.
     if (normalized_method == "POST"
             and re.fullmatch(r"/api/incidents/[^/]+/analysis", path)):
         return "read"
