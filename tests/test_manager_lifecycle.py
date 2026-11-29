@@ -8,6 +8,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote
 from unittest.mock import Mock, patch
 
 from survng.app.config import AppConfig, CameraConfig, DetectionZone, MediaStorageConfig, MediaStorageLocationConfig
@@ -16,9 +17,36 @@ from survng.app.camera_control import CameraControlService
 from survng.app.camera_startup import CameraStartupCoordinator
 from survng.app.manager import AppManager
 from survng.app.detection_watch import RouteDetectionWatch
+from survng.app.event_store import EventStore
+from survng.app.incident_lifecycle import IncidentLifecycle
 from survng.app.mqtt_lifecycle import MqttLifecycle
 from survng.app.recording_lifecycle import RecordingLifecycle
 from survng.app.runtime_monitor import ApplicationRuntimeMonitor
+
+
+def person(**extra) -> dict:
+    """One detected subject as the motion pipeline stores it on an event."""
+    return {"label": "person", "confidence": 0.8, "incident_eligible": True,
+            "alert_eligible": True, "captured_at_epoch": 1000, "frame_source": "recorded_main",
+            "track_id": 7, "box": {"x1": 10, "y1": 10, "x2": 30, "y2": 70}, **extra}
+
+
+def published_incident(objects: list[dict], *, camera_id: str = "gate") -> dict:
+    """The payload production publishes for one event's incident.
+
+    A real EventStore builds the scene incident and its alert decisions, and
+    IncidentLifecycle replays it through canonical_incident_payload, exactly
+    as AppManager wires them.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = EventStore(Path(tmpdir))
+        store.add_event(camera_id, "motion",
+                        created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(),
+                        objects_json=json.dumps(objects))
+        published: list[dict] = []
+        IncidentLifecycle(store, published.append).run_once()
+    assert len(published) == 1, published
+    return published[0]
 
 
 def manager_with_mocks() -> AppManager:
@@ -350,14 +378,18 @@ class ManagerLifecycleTest(unittest.TestCase):
     def test_native_incident_publication_does_not_require_mqtt(self) -> None:
         manager = manager_with_mocks()
         manager.config.mqtt.enabled = False
-        payload = {"incident_id": "incident-gate-41", "state": "complete", "revision": 2}
+        payload = published_incident([person()])
+        incident_path = f"/incidents/{quote(payload['incident_id'], safe='')}"
+        expected = {**payload, "notifications_enabled": True, "camera_name": "Gate",
+                    "incident_path": incident_path,
+                    "event_url": f"{manager.config.base_path}{incident_path}"}
         manager._publish_incident_notification(payload)
-        manager.state_events.publish.assert_called_once_with("incident_lifecycle", {**payload, "notifications_enabled": True, "incident_path": "/incidents/incident-gate-41", "event_url": f"{manager.config.base_path}/incidents/incident-gate-41"})
+        manager.state_events.publish.assert_called_once_with("incident_lifecycle", expected)
         manager.mqtt.publish.assert_not_called()
         manager.config.mqtt.enabled = True
         manager.config.mqtt.incident_events_enabled = True
         manager._publish_incident_notification(payload)
-        manager.mqtt.publish.assert_called_once_with("events/incidents", {**payload, "notifications_enabled": True, "incident_path": "/incidents/incident-gate-41", "event_url": f"{manager.config.base_path}/incidents/incident-gate-41"}, retain=False, confirm=True)
+        manager.mqtt.publish.assert_called_once_with("events/incidents", expected, retain=False, confirm=True)
 
     def test_notification_link_stays_stable_when_representative_changes(self):
         manager = manager_with_mocks()
@@ -371,41 +403,53 @@ class ManagerLifecycleTest(unittest.TestCase):
 
     def test_public_notification_url_applies_to_mqtt_and_native_payloads(self):
         manager = manager_with_mocks()
-        manager.config.integration_notifications.base_url = "https://ha.loebees.com/survng"
+        base_url = "https://ha.loebees.com/survng"
+        manager.config.integration_notifications.base_url = base_url
         manager.config.mqtt.enabled = True
         manager.config.mqtt.incident_events_enabled = True
-        manager._publish_incident_notification({"camera_id": "gate", "representative_event_id": 41})
+        payload = published_incident([person()])
+        manager._publish_incident_notification(payload)
         native = manager.state_events.publish.call_args.args[1]
         mqtt = manager.mqtt.publish.call_args.args[1]
         self.assertEqual(native, mqtt)
-        self.assertEqual(native["event_url"], "https://ha.loebees.com/survng/incidents?event_ids=41")
-        self.assertEqual(native["snapshot_url"], "https://ha.loebees.com/survng/api/events/41/snapshot.jpg")
-        self.assertEqual(manager.incident_notification_payload({})["event_url"],
-                         "https://ha.loebees.com/survng/incidents")
+        self.assertEqual(native["event_url"], f"{base_url}/incidents/{quote(payload['incident_id'], safe='')}")
+        self.assertEqual(native["incidents_url"], f"{base_url}/incidents")
+        self.assertEqual(native["snapshot_url"].split("?")[0],
+                         f"{base_url}/api/events/{payload['representative_event_id']}/snapshot.jpg")
+        # The public URL builder itself, for payloads without an incident id.
+        self.assertEqual(manager.incident_notification_payload({"representative_event_id": 41})["event_url"],
+                         f"{base_url}/incidents?event_ids=41")
+        self.assertEqual(manager.incident_notification_payload({"representative_event_id": 41})["snapshot_url"],
+                         f"{base_url}/api/events/41/snapshot.jpg")
+        self.assertEqual(manager.incident_notification_payload({})["event_url"], f"{base_url}/incidents")
 
     def test_shared_motion_filter_gates_mqtt_without_disabling_object_updates(self):
         manager = manager_with_mocks()
         manager.config.mqtt.enabled = True
         manager.config.mqtt.incident_events_enabled = True
-        self.assertTrue(manager.incident_notification_allowed({}))
+        motion_only = published_incident([])
+        self.assertTrue(manager.incident_notification_allowed(motion_only))
         manager.config.integration_notifications.exclude_motion = True
-        for evidence, allowed in (({}, False), ({"classes": ["person"]}, True),
-                                  ({"objects": [{"label": "car"}]}, True), ({"has_objects": True}, True)):
+        for incident, allowed in ((motion_only, False), (published_incident([person()]), True),
+                                  (published_incident([person(label="car")]), True)):
             for state in ("new", "updated", "complete"):
+                manager.state_events.publish.reset_mock()
                 manager.mqtt.publish.reset_mock()
-                manager._publish_incident_notification({"camera_id": "gate", "state": state, **evidence})
+                manager._publish_incident_notification({**incident, "state": state})
+                self.assertTrue(manager.state_events.publish.called)
                 self.assertEqual(manager.mqtt.publish.called, allowed)
 
     def test_global_notification_switch_preserves_scene_updates(self):
         manager = manager_with_mocks()
         manager.config.mqtt.enabled = True
         manager.config.mqtt.incident_events_enabled = True
+        incident = published_incident([person()])
         for enabled in (False, True):
             manager.config.integration_notifications.enabled = enabled
             for state in ("new", "updated", "complete"):
                 manager.state_events.publish.reset_mock()
                 manager.mqtt.publish.reset_mock()
-                payload = {"camera_id": "gate", "state": state, "classes": ["person"]}
+                payload = {**incident, "state": state}
                 self.assertEqual(manager.incident_notification_allowed(payload), enabled)
                 self.assertEqual(manager.incident_notification_payload(payload)["notifications_enabled"], enabled)
                 manager._publish_incident_notification(payload)
@@ -417,12 +461,13 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.config.mqtt.enabled = True
         manager.config.mqtt.incident_events_enabled = True
         camera = manager.config.cameras[0]
+        incident = published_incident([person()], camera_id=camera.id)
         for enabled in (False, True):
             camera.incident_notifications_enabled = enabled
             for state in ("new", "updated", "complete"):
                 manager.state_events.publish.reset_mock()
                 manager.mqtt.publish.reset_mock()
-                payload = {"camera_id": camera.id, "state": state, "classes": ["person"]}
+                payload = {**incident, "state": state}
                 self.assertEqual(manager.incident_notification_allowed(payload), enabled)
                 manager._publish_incident_notification(payload)
                 self.assertTrue(manager.state_events.publish.called)
@@ -438,8 +483,10 @@ class ManagerLifecycleTest(unittest.TestCase):
         ]
         for zones, allowed in ((["Porch"], False), (["Porch", "Driveway"], True),
                                ([], True), (["unknown"], True)):
+            manager.state_events.publish.reset_mock()
             manager.mqtt.publish.reset_mock()
-            manager._publish_incident_notification({"camera_id": "gate", "zones": zones})
+            manager._publish_incident_notification(published_incident([person(zones=zones)]))
+            self.assertTrue(manager.state_events.publish.called)
             self.assertEqual(manager.state_events.publish.call_args.args[1]["notifications_enabled"], allowed)
             self.assertEqual(manager.mqtt.publish.called, allowed)
 
