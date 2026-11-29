@@ -94,7 +94,11 @@ titles instead; see [AI incident titles](assistant.md#ai-incident-titles-optiona
   **Play incident** plays each camera episode in order. Scroll over the
   picture to zoom in (up to 6x), drag to move around, and double-click to go
   back to the whole frame. Where the camera has zones, **Zones** in the lower
-  right of the picture draws them over it.
+  right of the picture draws them over it. **Snapshot** beside it downloads
+  the incident's saved snapshot at full size. It is greyed out when the
+  incident has no saved snapshot. Click an object's box on the picture to
+  select that sighting and open its **Find similar**, the same as the sighting's
+  own **Find similar** button. Uncertain objects open their correction instead.
 - **Storyline.** Closed until you open it, and it stays as you left it in this
   browser. One lane per camera episode on a shared time axis, with a bar for
   each object's visible interval: people blue, vehicles amber, uncertain objects
@@ -132,6 +136,17 @@ titles instead; see [AI incident titles](assistant.md#ai-incident-titles-optiona
 - **Related incidents.** Incidents near this one in time that look alike,
   share a route or are linked. They are looked up only when you open the
   section. Select one to preview it; close the preview to come back.
+- **Cross-camera trace.** The matches for this incident on other cameras, in
+  time order, with how strong each match is (a face, or a visually similar
+  appearance). It is looked up only when you open the section, and it does not
+  use the assistant. Select a match to preview it.
+- **Technical details.** The boxes on the picture shown, in detection-frame
+  pixels; the event count, the trigger, additional motion updates, the duration,
+  the start and end times, and the loaded picture's size.
+- **Ask assistant.** Opens the assistant with this incident as its context and
+  asks it to analyze the incident. The assistant panel appears on this page
+  only after you ask. Viewers, who have no assistant, do not see the button.
+  Asking the assistant does not start the incident analysis described above.
 
 ### Review mode
 

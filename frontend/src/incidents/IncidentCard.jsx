@@ -10,10 +10,8 @@ import {
   Images,
   Pentagon,
   Play,
-  Sparkles,
   X,
 } from "lucide-react";
-import { crossCameraMatchCameraLabel, crossCameraMatchLabel, crossCameraTracePath } from "../crossCameraTrace.mjs";
 import { incidentReplayTracking } from "../objectTrackReplay.mjs";
 import { incidentSceneObjects, observedObjectSummaries } from "../incidentScene.mjs";
 import { eventCoverTime, incidentEvidenceTimeline, incidentMosaicEvents, incidentMosaicPage, incidentTriggerLabel, showIncidentCardAnnotations } from "../incidentNavigation.mjs";
@@ -32,7 +30,7 @@ import {
 import { writeVisualSearchTrail } from "../visualSearchTrail.mjs";
 import { appUrl, fetch, incidentRecordingContext, recordingsHref } from "../shared/api.js";
 import { formatDateTime, formatTimeOnly, formatDuration } from "../shared/format.js";
-import { eventSnapshotDownloadUrl, eventClipUrl } from "../shared/mediaUrls.js";
+import { eventClipUrl } from "../shared/mediaUrls.js";
 import {
   IncidentObjectBadges,
   IncidentSourceDot,
@@ -722,99 +720,7 @@ export function VisualSimilarIncidents({
   );
 }
 
-export function CrossCameraTracePanel({
-  anchorEventId,
-  cameraNameById,
-  timeZone,
-  onSelect,
-  loadingEventId,
-}) {
-  const [trace, setTrace] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const [open, setOpen] = useState(false);
-
-  useEffect(() => {
-    if (!open) {
-      setTrace(null);
-      setError("");
-      setLoading(false);
-      return undefined;
-    }
-    if (!Number.isInteger(Number(anchorEventId)) || Number(anchorEventId) <= 0) {
-      setTrace(null);
-      return undefined;
-    }
-    const controller = new AbortController();
-    let cancelled = false;
-    setLoading(true);
-    setError("");
-    fetch(appUrl(crossCameraTracePath(anchorEventId, { time_zone: timeZone })), {
-      signal: controller.signal,
-    })
-      .then((response) => response.ok ? response.json() : response.json().then((payload) => Promise.reject(new Error(payload.detail || "Cross-camera trace unavailable"))))
-      .then((payload) => {
-        if (!cancelled) setTrace(payload);
-      })
-      .catch((requestError) => {
-        if (!cancelled && requestError?.name !== "AbortError") {
-          setTrace(null);
-          setError(requestError.message || "Cross-camera trace unavailable");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [anchorEventId, open, timeZone]);
-
-  if (!Number.isInteger(Number(anchorEventId)) || Number(anchorEventId) <= 0) return null;
-
-  return (
-    <section className="incident-cross-camera-trace">
-      <div className="incident-related-head">
-        <div>
-          <h3>Cross-camera trace</h3>
-          <small>Chronological matches across cameras without using the assistant.</small>
-        </div>
-        <button type="button" onClick={() => setOpen((current) => !current)}>
-          {open ? "Hide trace" : "Trace across cameras"}
-        </button>
-      </div>
-      {open && loading ? <p>Finding cross-camera matches…</p> : null}
-      {open && error ? <p className="incident-cross-camera-trace-error">{error}</p> : null}
-      {open && trace ? <>
-        <p className="incident-cross-camera-trace-summary">{trace.summary}</p>
-        <div className="assistant-timeline incident-cross-camera-timeline">
-          {trace.matches?.length ? trace.matches.map((match) => {
-            const eventId = Number(match.event_id);
-            const pending = eventId === Number(loadingEventId);
-            return (
-              <button
-                type="button"
-                className="assistant-timeline-link"
-                key={eventId}
-                disabled={pending}
-                onClick={() => onSelect?.(match)}
-                title={`Open incident from ${crossCameraMatchCameraLabel(match, cameraNameById)}`}
-              >
-                <span>{formatDateTime(match.start_at, timeZone)}</span>
-                <strong>{crossCameraMatchCameraLabel(match, cameraNameById)}</strong>
-                <small>{pending ? "Loading…" : crossCameraMatchLabel(match)}</small>
-              </button>
-            );
-          }) : <small>No related incidents were found in this time window.</small>}
-        </div>
-        {trace.limitations?.[3] ? <p className="incident-cross-camera-trace-limitations">{trace.limitations[3]}</p> : null}
-      </> : null}
-    </section>
-  );
-}
-
-export function IncidentInspector({ open = false, incident, faceEvent, searchEvent = null, anchorEventId, visualAnchorEventId = anchorEventId, appearanceAnchorEventId = anchorEventId, selectedRelatedEventId, relatedLoadingEventId, relatedError = "", cameraNameById, appConfig, timeZone, imageSize, analysisMode = "clean", depthLayer = "both", analysisStats, analysisPanel = null, selectedObjectIndex = null, findSimilarObjectIndex = null, onSelectObject = null, onFindSimilar = null, onAnalysisModeChange, onDepthLayerChange, onRelatedSelect, onRelatedReturn, onClose, onAskAssistant = null }) {
+export function IncidentInspector({ open = false, incident, faceEvent, searchEvent = null, anchorEventId, visualAnchorEventId = anchorEventId, appearanceAnchorEventId = anchorEventId, selectedRelatedEventId, relatedLoadingEventId, relatedError = "", cameraNameById, appConfig, timeZone, analysisMode = "clean", depthLayer = "both", analysisStats, analysisPanel = null, selectedObjectIndex = null, findSimilarObjectIndex = null, onSelectObject = null, onFindSimilar = null, onAnalysisModeChange, onDepthLayerChange, onRelatedSelect, onRelatedReturn, onClose }) {
   const inspectorRef = useRef(null);
   useEffect(() => {
     if (!open) return undefined;
@@ -843,7 +749,6 @@ export function IncidentInspector({ open = false, incident, faceEvent, searchEve
   const inspectedEvent = faceEvent || incident;
   const findSimilarSourceEvent = searchEvent || inspectedEvent;
   const searchableObjects = visualSearchObjects(findSimilarSourceEvent);
-  const objects = searchableObjects;
   const findSimilarActive = isValidObjectIndex(findSimilarObjectIndex);
   const selectedSearchObject = findSimilarActive
     ? searchableObjects[Number(findSimilarObjectIndex)]
@@ -922,29 +827,8 @@ export function IncidentInspector({ open = false, incident, faceEvent, searchEve
         selectedEventId={selectedRelatedEventId}
         onClear={onFindSimilar ? () => onFindSimilar(null) : (onSelectObject ? () => onSelectObject(null) : null)}
       />
-      <CrossCameraTracePanel anchorEventId={open ? anchorEventId : null} cameraNameById={cameraNameById} timeZone={timeZone} onSelect={onRelatedSelect} loadingEventId={relatedLoadingEventId} />
-      <details className="incident-technical-details">
-        <summary>Technical details</summary>
-        <div className="incident-technical-body">
-          {objects.length ? <div className="incident-technical-objects">{objects.map((object, index) => {
-            const box = object.box || {};
-            return <code key={`${object.label}-${index}`}>{object.label}: {Math.round(Number(box.x1 || 0))}, {Math.round(Number(box.y1 || 0))} → {Math.round(Number(box.x2 || 0))}, {Math.round(Number(box.y2 || 0))}</code>;
-          })}</div> : null}
-          <dl>
-            <div><dt>Events</dt><dd>{incident.event_count || incident.events?.length || 1}</dd></div>
-            <div><dt>Selected trigger</dt><dd>{incidentTriggerLabel(inspectedEvent)}</dd></div>
-            <div><dt>Additional motion</dt><dd>{incident.motion_observation_count || incident.motion_observations?.length || 0}</dd></div>
-            <div><dt>Duration</dt><dd>{formatDuration(incident.duration_seconds || 0)}</dd></div>
-            <div><dt>Start</dt><dd>{formatTimeOnly(incident.start_at || incident.created_at, timeZone)}</dd></div>
-            <div><dt>End</dt><dd>{formatTimeOnly(incident.end_at || incident.created_at, timeZone)}</dd></div>
-            <div><dt>Loaded image</dt><dd>{imageSize?.width && imageSize?.height ? `${imageSize.width} × ${imageSize.height} px` : "—"}</dd></div>
-          </dl>
-        </div>
-      </details>
       <div className="incident-inspector-actions">
         {clipUrl ? <a href={clipUrl} download={`survng-${incident.camera_id}-${eventId}.mp4`}><Download size={15} /> Video</a> : null}
-        {inspectedEvent.snapshot_path && eventSnapshotDownloadUrl(inspectedEvent) ? <a href={eventSnapshotDownloadUrl(inspectedEvent)}><Download size={15} /> Snapshot</a> : null}
-        {onAskAssistant ? <button type="button" className="incident-ask-assistant" onClick={() => onAskAssistant("Analyze this incident")}><Sparkles size={15} /> Ask assistant</button> : null}
       </div>
     </aside>
   );

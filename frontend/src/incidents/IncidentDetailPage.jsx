@@ -1,17 +1,20 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Camera, ChevronLeft, ChevronRight, ImageOff, Pentagon, Play, RefreshCw, X } from "lucide-react";
+import { Camera, ChevronLeft, ChevronRight, Download, ImageOff, Pentagon, Play, RefreshCw, Sparkles, X } from "lucide-react";
 import { eventCoverEpoch, incidentGalleryFrames, incidentEvidenceFrames } from "../incidentNavigation.mjs";
 import { appUrl, fetch, recordingsHref } from "../shared/api.js";
 import { formatDateTime, formatTimeOnly } from "../shared/format.js";
-import { recordingPreviewUrl } from "../shared/mediaUrls.js";
+import { eventSnapshotDownloadUrl, recordingPreviewUrl } from "../shared/mediaUrls.js";
 import { observationBoxStyle, canonicalIncidentHref, incidentEpisodeClips } from "../incidentScene.mjs";
 import {
-  cardIdentities, epochOf, estimatedBox, findObservation, followSegments, formatSpan, frameBoxes, incidentStoryTitle, nearestObservation,
-  objectBestObservation, objectName, observationSnapshotUrl, reviewKeyAction, reviewPosition, sameObservationFrame, storyObjects, storyline,
+  boxFindsSimilar, cardIdentities, epochOf, estimatedBox, findObservation, followSegments, formatSpan, frameBoxes, incidentAssistantContext, incidentStoryTitle,
+  nearestObservation, objectBestObservation, objectName, observationSnapshotUrl, reviewKeyAction, reviewPosition, sameObservationFrame, snapshotDownloadEvent,
+  storyObjects, storyline,
 } from "../incidentStory.mjs";
 import { IncidentRecordingPlayer } from "./IncidentRecordingPlayer.jsx";
 import { ReplayAnalysisControls } from "./IncidentReplayAnalysis.jsx";
 import { RelatedAppearanceIncidents } from "./RelatedIncidents.jsx";
+import { CrossCameraTracePanel } from "./CrossCameraTrace.jsx";
+import { IncidentTechnicalDetails } from "./IncidentTechnicalDetails.jsx";
 import { usePictureZoom } from "./usePictureZoom.js";
 import { EventOverlay, ZoneLayer, drawableZones } from "../shared/evidence.jsx";
 import { depthReplayConfigured, replayModeAvailability, segmentReplayTracking } from "../objectTrackReplay.mjs";
@@ -88,7 +91,9 @@ function EvidenceViewer({ frames, selected, onClose }) {
 }
 
 // A still frame with every object's box from the same capture, colored by object.
-function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCover, cameraId = "", zones = null }) {
+// A box whose sighting can be searched is a button: it opens Find similar for
+// that sighting, as the sighting card's Find similar button does.
+function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCover, cameraId = "", zones = null, onBoxSelect = null, onImageSize = null }) {
   // Once loaded, the picture's own shape wins. The detection frame can have
   // another one (a 4:3 analysis stream beside a 16:9 recording), and fitting
   // the picture to that stretched it sideways. Boxes are fractions of the
@@ -111,13 +116,20 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
     title={zoomed ? "Drag to pan. Double-click to reset zoom." : "Scroll to zoom."}
     style={{ aspectRatio: `${width} / ${height}`, "--frame-w": width, "--frame-h": height, ...(zoomed ? { transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` } : {}) }}>
     <img key={still.src} src={appUrl(still.src)} alt={label} onError={still.onError}
-      onLoad={(event) => { const image = event.currentTarget; if (image.naturalWidth > 0 && image.naturalHeight > 0) setNatural({ src: still.src, cameraId, width: image.naturalWidth, height: image.naturalHeight }); }} />
+      onLoad={(event) => {
+        const image = event.currentTarget;
+        if (image.naturalWidth <= 0 || image.naturalHeight <= 0) return;
+        setNatural({ src: still.src, cameraId, width: image.naturalWidth, height: image.naturalHeight });
+        onImageSize?.({ src: still.src, width: image.naturalWidth, height: image.naturalHeight });
+      }} />
     {boxes.map(({ object, observation }) => {
       const style = observationBoxStyle(observation);
       if (!style) return null;
       const dimmed = selectedId != null && String(object.id) !== String(selectedId);
       return <span key={observation.id} className={`story-box ${object.kind}${dimmed ? " dimmed" : ""}${observation.estimated ? " estimated" : ""}`} style={style}>
         <span>{objectName(object)}{object.kind === "uncertain" ? "? · uncertain" : ""}{observation.estimated ? " · estimated" : ""}</span>
+        {onBoxSelect && boxFindsSimilar(object) ? <button type="button" className="story-box-hit" aria-label={`Find similar to ${objectName(object)}`}
+          title={`Find incidents similar to this ${objectName(object).toLowerCase()}`} onClick={() => onBoxSelect(object)} /> : null}
       </span>;
     })}
     {(legacyBoxes || []).map((item, index) => {
@@ -186,7 +198,8 @@ function routeState() {
   return { id: match ? safeDecode(match[1]) : null, review: params.get("review") === "1" };
 }
 
-export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = false }) {
+// ``onAskAssistant`` is given only to those who may use the assistant.
+export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = false, onAskAssistant = null, onAssistantContextChange = null }) {
   const [faceNames, setFaceNames] = useState([]);
   // Scene object id -> names from face capture (faces bound to that tracked person).
   const [faceObjects, setFaceObjects] = useState({});
@@ -234,6 +247,9 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const [relatedOpen, setRelatedOpen] = useState(false);
   const [relatedPreview, setRelatedPreview] = useState(null); // { eventId, detail, error }
   const relatedRequestRef = useRef(0);
+  const [traceOpen, setTraceOpen] = useState(false);
+  const [similarRequest, setSimilarRequest] = useState(null); // { objectId, key } from a box click
+  const [imageSize, setImageSize] = useState(null); // the shown picture's loaded size
 
   useEffect(() => {
     const controller = new AbortController();
@@ -261,6 +277,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
     setSelectedId(null); setCorrecting(false); setFrameRef(null); setCursor(null); setPlayback(null); setNotice(null); setReviewError(""); setSelectedFrame(null);
     setFaceNames([]);
     setFaceObjects({}); // the next incident's faces are looked up afresh
+    setSimilarRequest(null); setImageSize(null);
   }, [currentId]);
 
   useEffect(() => {
@@ -306,6 +323,12 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const cameraName = useCallback((id) => cameraNames.get(id) || (id === incident?.camera_id ? data?.camera_name : null) || id || "Camera",
     [cameraNames, data?.camera_name, incident?.camera_id]);
   const objects = useMemo(() => storyObjects(incident), [incident]);
+  // The assistant, once asked from this page, answers about the incident shown.
+  const assistantContext = useMemo(() => (incident ? incidentAssistantContext(incident) : null),
+    [incident?.incident_id, incident?.representative_event_id, incident?.camera_id]);
+  useEffect(() => {
+    if (assistantContext) onAssistantContextChange?.(assistantContext);
+  }, [assistantContext, onAssistantContextChange]);
   useEffect(() => {
     relatedRequestRef.current += 1;
     setRelatedPreview(null);
@@ -521,6 +544,11 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
     setNotice(null);
   }
 
+  function findSimilarFromBox(object) {
+    selectObject(object.id);
+    setSimilarRequest({ objectId: object.id, key: Date.now() });
+  }
+
   function jumpToBar(bar, epoch) {
     const object = objects.find((item) => String(item.id) === String(bar.objectId));
     const from = frameCamera;
@@ -595,6 +623,14 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const replayModeLabel = { tracks: "Tracks", ai: "AI detection", depth: "Depth" }[replayMode];
   const frameZones = drawableZones((appConfig?.cameras || []).find((camera) => camera.id === frameCamera)?.zones);
   const relatedAnchorId = Number(incident?.representative_event_id) || Number((incident?.events || [])[0]?.id) || null;
+  const snapshotEvent = snapshotDownloadEvent(incident);
+  const snapshotHref = snapshotEvent ? eventSnapshotDownloadUrl(snapshotEvent) : "";
+  // Technical details list the boxes on the picture shown and its event's trigger.
+  const technicalEvent = {
+    trigger_source: (coverEvent || incident)?.trigger_source,
+    objects: [...boxes.map(({ object, observation }) => ({ label: objectName(object), box: observation.box })),
+      ...(legacyBoxes || []).map((item) => ({ label: item.label, box: item.box }))],
+  };
   async function previewRelated(match) {
     const eventId = Number(match?.event_id || match?.id);
     if (!Number.isInteger(eventId) || eventId <= 0) return;
@@ -698,16 +734,20 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                 onUnavailable={() => { if (playback.index + 1 < playback.segments.length) playbackEnded(true); }} />
                 : <StillFrame still={still} anchor={anchor} boxes={boxes} selectedId={focusId} legacyBoxes={legacyBoxes}
                   label={`Incident at ${cameraName(frameCamera)}`} cameraId={String(frameCamera || "")} onCover={!isCover ? () => selectObject(null) : null}
-                  zones={zonesVisible ? frameZones : null} />}
+                  zones={zonesVisible ? frameZones : null} onBoxSelect={findSimilarFromBox} onImageSize={setImageSize} />}
               </div>
               <div className="story-frame-chips">
                 <span className="story-frame-chip strong">{cameraName(frameCamera)}</span>
                 <span className="story-frame-chip"><time dateTime={Number.isFinite(shownEpoch) ? new Date(shownEpoch * 1000).toISOString() : undefined}>{formatTimeOnly(shownEpoch, zone)}</time> · {playback ? (selected ? `Following ${objectName(selected)}` : "Playing incident") : mode}</span>
                 {playback && replayModeLabel ? <span className="story-frame-chip">{replayModeLabel}</span> : null}
               </div>
-              {!playback && frameZones.length ? <div className="story-frame-tools">
-                <button type="button" aria-pressed={zonesVisible} onClick={() => setZonesVisible((visible) => !visible)}
-                  title={zonesVisible ? "Hide zones" : "Show zones"} aria-label={zonesVisible ? "Hide zones" : "Show zones"}><Pentagon size={14} aria-hidden="true" />Zones</button>
+              {!playback ? <div className="story-frame-tools">
+                {frameZones.length ? <button type="button" aria-pressed={zonesVisible} onClick={() => setZonesVisible((visible) => !visible)}
+                  title={zonesVisible ? "Hide zones" : "Show zones"} aria-label={zonesVisible ? "Hide zones" : "Show zones"}><Pentagon size={14} aria-hidden="true" />Zones</button> : null}
+                {/* The incident's saved snapshot at full size, as the old viewer offered. */}
+                {snapshotHref ? <a href={snapshotHref} download aria-label="Download snapshot" title="Download the incident's saved snapshot at full size">
+                  <Download size={14} aria-hidden="true" />Snapshot</a>
+                  : <button type="button" disabled aria-label="Download snapshot" title="This incident has no saved snapshot"><Download size={14} aria-hidden="true" />Snapshot</button>}
               </div> : null}
               <span className="sr-only" role="status" aria-live="polite">{notice?.text || ""}</span>
               {notice ? <div key={notice.key} className="story-switched" aria-hidden="true">{notice.text}</div> : null}
@@ -727,7 +767,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                       updateIncident(detail, currentId);
                     }} onDone={() => setCorrecting(false)} />
                   : <PathPanel object={selected} cameraName={cameraName} timeZone={zone} activeCameraId={frameCamera} canCorrect={canCorrectIncident}
-                    onCorrect={() => setCorrecting(true)} onOpenEvent={async (eventId) => {
+                    similarRequest={similarRequest} onCorrect={() => setCorrecting(true)} onOpenEvent={async (eventId) => {
                       if (!eventId) return;
                       const from = currentId;
                       const response = await fetch(`/api/incidents/by-event/${encodeURIComponent(eventId)}`).catch(() => null);
@@ -783,6 +823,13 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                 loadingEventId={relatedPreview && !relatedPreview.detail && !relatedPreview.error ? relatedPreview.eventId : null}
                 cameraNameById={{ get: cameraName }} timeZone={zone} onSelect={previewRelated} onReturn={closeRelated} headingHidden /> : null}
             </details> : null}
+            {relatedAnchorId ? <details className="story-trace" onToggle={(event) => setTraceOpen(event.currentTarget.open)}>
+              <summary><ChevronRight size={14} aria-hidden="true" />Cross-camera trace</summary>
+              <p className="story-muted small">Chronological matches of this incident on other cameras, without the assistant.</p>
+              {/* Asked for only once opened. A match opens in the preview, as related incidents do. */}
+              {traceOpen ? <CrossCameraTracePanel anchorEventId={relatedAnchorId} cameraNameById={{ get: cameraName }} timeZone={zone} onSelect={previewRelated}
+                loadingEventId={relatedPreview && !relatedPreview.detail && !relatedPreview.error ? relatedPreview.eventId : null} headingHidden /> : null}
+            </details> : null}
             {incident.speech ? <details><summary><ChevronRight size={14} aria-hidden="true" />Speech</summary><IncidentSpeechPanel incident={incident} timeZone={zone} /></details> : null}
             <details>
               <summary><ChevronRight size={14} aria-hidden="true" />Activity, alert policy and corrections</summary>
@@ -796,7 +843,16 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   if (next >= 0) startPlayback(all, next, null, segment?.cameraId);
                 } : null} />
             </details>
-            <a className="story-link" href={appUrl(canonicalIncidentHref(incident))}>Open in the incident list</a>
+            <details className="story-technical">
+              <summary><ChevronRight size={14} aria-hidden="true" />Technical details</summary>
+              <IncidentTechnicalDetails incident={incident} event={technicalEvent} imageSize={!playback && still.status === "ready" && imageSize?.src === still.src ? imageSize : null} timeZone={zone} />
+            </details>
+            <div className="story-more-links">
+              {onAskAssistant ? <button type="button" className="story-link-button" disabled={!assistantContext?.incident_event_id}
+                title={assistantContext?.incident_event_id ? "Open the assistant with this incident as its context" : "This incident has no event to give the assistant"}
+                onClick={() => onAskAssistant("Analyze this incident")}><Sparkles size={14} aria-hidden="true" />Ask assistant</button> : null}
+              <a className="story-link" href={appUrl(canonicalIncidentHref(incident))}>Open in the incident list</a>
+            </div>
           </section>
           {relatedPreview?.detail ? <EventOverlay livePreview cameraNameById={{ get: cameraName }} event={relatedPreview.detail} events={[relatedPreview.detail]}
             timeZone={zone} canCorrectIncident={canCorrectIncident} onClose={closeRelated} onSelect={() => {}} onRefresh={() => {}} /> : null}

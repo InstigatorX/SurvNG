@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Incident page: cross-camera trace, technical details, snapshot download,
+  Ask assistant and click-a-box Find similar.** These were the remaining
+  incident viewer tools, which until now could not be reached anywhere. Each
+  moved to the incident page.
+  - **Cross-camera trace** and **Technical details** are closed disclosures
+    under the player. The trace is looked up only when you open it, and a match
+    opens in the incident preview.
+  - **Snapshot** in the lower right of the picture downloads the saved
+    snapshot. It is greyed out, with the reason, when there is none.
+  - Clicking a searchable object's box opens that sighting's own **Find
+    similar**.
+  - **Ask assistant**, which viewers do not see, opens the assistant with the
+    incident as its context. The assistant panel appears on the incident page
+    only after you ask.
+  - None of these starts incident analysis.
+  - The unmounted viewer code in `IncidentCard.jsx` no longer has these parts.
+    Its trace panel moved to `CrossCameraTrace.jsx`, and its technical details
+    moved to `IncidentTechnicalDetails.jsx`.
 - **Incident page: replay analysis, related incidents, zoom and zones.** What
   the side-by-side viewer offered here moves to the incident page.
   **Replay analysis** (closed by default, under the storyline) draws the
