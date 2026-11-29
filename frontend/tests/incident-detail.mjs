@@ -660,14 +660,23 @@ async function reviewToolsChecks() {
   await aside.getByRole("button", { name: "Correct this object" }).waitFor();
   await page.waitForFunction(() => !document.querySelector(".story-aside:not([hidden])").getAnimations().length);
   const before = (await aside.boundingBox()).height;
+  // Record the height animation itself: sampling mid-flight depends on timing.
+  await page.evaluate(() => {
+    const animate = Element.prototype.animate;
+    window.storyHeights = [];
+    Element.prototype.animate = function record(frames, options) {
+      if (this.classList?.contains("story-aside")) window.storyHeights.push(frames.map((frame) => parseFloat(frame.height)));
+      return animate.call(this, frames, options);
+    };
+  });
   await aside.getByRole("button", { name: "Correct this object" }).click();
   await aside.getByRole("heading", { name: "Correct this object" }).waitFor();
-  const during = await aside.evaluate((element) => ({ running: element.getAnimations().some((animation) => animation.id === "story-aside-height"), height: element.getBoundingClientRect().height }));
-  assert.ok(during.running, "the panel animates to its new height");
+  await page.waitForFunction(() => window.storyHeights.length > 0);
   await page.waitForFunction(() => !document.querySelector(".story-aside:not([hidden])").getAnimations().length);
   const after = (await aside.boundingBox()).height;
+  const [from, to] = await page.evaluate(() => window.storyHeights[0]);
   assert.ok(Math.abs(after - before) > 4, "the two panels differ in height in this fixture");
-  assert.ok(Math.abs(during.height - before) < Math.abs(after - before), "it starts from the old height, not the new one");
+  assert.ok(Math.abs(from - before) < 1 && Math.abs(to - after) < 1, `the panel rolls from its old height to its new one (${from} to ${to}; ${before} to ${after})`);
   // The analysis watcher stays in place while a sighting is selected.
   assert.equal(await page.locator(".story-aside[hidden] .story-context").count(), 1);
   assert.deepEqual(errors, []);
