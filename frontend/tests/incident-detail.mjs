@@ -592,6 +592,25 @@ async function reviewLayoutChecks() {
 
 // Analysis can be started from its chip, the picture keeps its own shape, the
 // side panel rolls to a new height, and the storyline starts closed.
+// The panel beside the picture has settled: no roll running and the same height
+// over two frames. A switch starts its roll a frame after the content changes,
+// so "no animation running" alone can be read in between, mid-switch.
+async function asideSettled(page) {
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const aside = document.querySelector(".story-aside");
+    if (!aside) { reject(new Error("no side panel")); return; }
+    const giveUp = setTimeout(() => reject(new Error("the side panel did not settle")), 5000);
+    let last = aside.getBoundingClientRect().height, steady = 0;
+    const tick = () => {
+      const height = aside.getBoundingClientRect().height;
+      steady = !aside.getAnimations().length && Math.abs(height - last) < 0.5 ? steady + 1 : 0;
+      last = height;
+      if (steady >= 2) { clearTimeout(giveUp); resolve(); } else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }));
+}
+
 async function reviewToolsChecks() {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(10000);
@@ -669,7 +688,7 @@ async function reviewToolsChecks() {
   await page.locator(".story-card").first().click();
   const aside = page.getByRole("complementary", { name: "Selected sighting" });
   await aside.getByRole("button", { name: "Correct this object" }).waitFor();
-  await page.waitForFunction(() => !document.querySelector(".story-aside:not([hidden])").getAnimations().length);
+  await asideSettled(page);
   const before = (await aside.boundingBox()).height;
   // Record the height animation itself: sampling mid-flight depends on timing.
   await page.evaluate(() => {
@@ -683,7 +702,7 @@ async function reviewToolsChecks() {
   await aside.getByRole("button", { name: "Correct this object" }).click();
   await aside.getByRole("heading", { name: "Correct this object" }).waitFor();
   await page.waitForFunction(() => window.storyHeights.length > 0);
-  await page.waitForFunction(() => !document.querySelector(".story-aside:not([hidden])").getAnimations().length);
+  await asideSettled(page);
   const after = (await aside.boundingBox()).height;
   const [from, to] = await page.evaluate(() => window.storyHeights[0]);
   assert.ok(Math.abs(after - before) > 4, "the two panels differ in height in this fixture");
