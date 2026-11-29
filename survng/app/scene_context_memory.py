@@ -13,6 +13,7 @@ import math
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Iterable, Iterator, Mapping, Protocol
 
 
@@ -74,12 +75,57 @@ def normalized_box(
 
 
 def sighting_epoch(subject: SceneContextSubject, event_key: str) -> float:
-    """When a sighting was recorded.
+    """When a sighting was recorded, for counting it toward an event.
 
-    A ledger written before sightings carried times has none; such a sighting
-    dates from the subject's last sighting, which every in-order event follows.
+    A sighting whose time is unknown (see recover_sighting_epochs) dates from
+    the subject's last sighting, which every in-order event follows; it never
+    counts toward an event before that.
     """
     return subject.sighting_epochs.get(event_key, subject.last_seen_epoch)
+
+
+def event_key_epoch(event_key: str) -> float | None:
+    """The time an event key names, or None when the key is not a timestamp.
+
+    Every production caller keys a sighting by the ISO-8601 time of its event.
+    A naive time is UTC, as the live decision handler normalizes it.
+    """
+    try:
+        when = datetime.fromisoformat(
+            event_key[:-1] + "+00:00" if event_key.endswith("Z") else event_key
+        )
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        epoch = when.timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return epoch if math.isfinite(epoch) else None
+
+
+def recover_sighting_epochs(
+    event_keys: Iterable[str],
+    sighting_epochs: Mapping[str, float],
+    *,
+    first_seen_epoch: float,
+    last_seen_epoch: float,
+) -> dict[str, float]:
+    """Recorded sighting times, with a missing one recovered from its event key.
+
+    A ledger row written before sightings carried times has none. Its event
+    key still names the time of its event, held within the subject's own
+    lifetime: never after its last sighting, and never before its first,
+    since an event cannot count a subject not yet known to it in any case. A
+    key that is not a timestamp stays without a time. Recovered times are
+    held in the working set and written with the subject's next change.
+    """
+    epochs = dict(sighting_epochs)
+    for key in event_keys:
+        if key in epochs:
+            continue
+        when = event_key_epoch(key)
+        if when is not None:
+            epochs[key] = min(max(when, first_seen_epoch), last_seen_epoch)
+    return epochs
 
 
 def prior_sightings(
@@ -169,14 +215,12 @@ def merge_subjects(
     survivor = min(subjects, key=lambda subject: (subject.first_seen_epoch, subject.row_id or 0))
     keys: list[str] = []
     epochs: dict[str, float] = {}
-    dated: dict[str, float] = {}
     for subject in sorted(subjects, key=lambda subject: subject.first_seen_epoch):
         for key in subject.stable_event_keys:
             if key not in keys:
                 keys.append(key)
-            when = sighting_epoch(subject, key)
-            dated[key] = min(dated.get(key, when), when)
             if key in subject.sighting_epochs:
+                when = subject.sighting_epochs[key]
                 epochs[key] = min(epochs.get(key, when), when)
     last_seen = max(subject.last_seen_epoch for subject in subjects)
     evicted = list(dict.fromkeys(
@@ -184,11 +228,15 @@ def merge_subjects(
         if key not in keys
     ))
 
+    def dated(key: str) -> float:
+        # A sighting whose time is unknown is the oldest, so trimmed first.
+        return epochs.get(key, -math.inf)
+
     def latest(candidates: list[str]) -> list[str]:
         # Keep the latest sightings by time; a late, older event goes first.
         if len(candidates) <= max_sightings:
             return candidates
-        kept = set(sorted(candidates, key=lambda key: dated[key])[-max_sightings:])
+        kept = set(sorted(candidates, key=dated)[-max_sightings:])
         evicted.extend(key for key in candidates if key not in kept)
         return [key for key in candidates if key in kept]
 
@@ -200,12 +248,11 @@ def merge_subjects(
         and event_key not in evicted
         and (
             len(keys) < max_sightings
-            or observed_at_epoch > min(dated[key] for key in keys)
+            or observed_at_epoch > min(dated(key) for key in keys)
         )
     ):
         added = True
         keys.append(event_key)
-        dated[event_key] = observed_at_epoch
         epochs[event_key] = observed_at_epoch
         survivor.box = blend_reference_box(survivor.box, box)
         last_seen = max(last_seen, observed_at_epoch)
@@ -654,15 +701,20 @@ class DurableSceneContextMemory:
         self._subjects: list[SceneContextSubject] = []
         self.writes = 0
         for row in store.load_scene_context(camera_id):
+            first_seen = float(row["first_seen_epoch"])
+            last_seen = float(row["last_seen_epoch"])
             self._subjects.append(SceneContextSubject(
                 label=str(row["label"]),
                 box=(float(row["box_x1"]), float(row["box_y1"]), float(row["box_x2"]), float(row["box_y2"])),
-                last_seen_epoch=float(row["last_seen_epoch"]),
-                first_seen_epoch=float(row["first_seen_epoch"]),
+                last_seen_epoch=last_seen,
+                first_seen_epoch=first_seen,
                 stable_event_keys=list(row["sightings"]),
                 row_id=int(row["id"]) if row.get("id") is not None else None,
                 last_moved_epoch=row.get("last_moved_epoch"),
-                sighting_epochs=dict(row.get("sighting_epochs") or {}),
+                sighting_epochs=recover_sighting_epochs(
+                    row["sightings"], row.get("sighting_epochs") or {},
+                    first_seen_epoch=first_seen, last_seen_epoch=last_seen,
+                ),
             ))
 
     @contextmanager

@@ -80,7 +80,11 @@ class EventStoreSceneContextMixin:
 
     def scene_context_snapshot(self, conn, camera_id: str):
         """Subjects visible to the caller's open transaction, without taking the events lock."""
-        from ..scene_context_memory import SceneContextSnapshot, SceneContextSubject
+        from ..scene_context_memory import (
+            SceneContextSnapshot,
+            SceneContextSubject,
+            recover_sighting_epochs,
+        )
 
         rows = conn.execute(
             "select id, label, box_x1, box_y1, box_x2, box_y2, first_seen_epoch, "
@@ -98,15 +102,21 @@ class EventStoreSceneContextMixin:
                 sightings = []
             # A repeated event is one sighting, however the row was written.
             keys = list(dict.fromkeys(str(item) for item in sightings))
+            first_seen = float(row["first_seen_epoch"])
+            last_seen = float(row["last_seen_epoch"])
             subjects.append(SceneContextSubject(
                 label=str(row["label"]),
                 box=(float(row["box_x1"]), float(row["box_y1"]), float(row["box_x2"]), float(row["box_y2"])),
-                last_seen_epoch=float(row["last_seen_epoch"]),
-                first_seen_epoch=float(row["first_seen_epoch"]),
+                last_seen_epoch=last_seen,
+                first_seen_epoch=first_seen,
                 stable_event_keys=keys,
                 row_id=int(row["id"]) if row["id"] is not None else None,
                 last_moved_epoch=row["last_moved_epoch"],
-                sighting_epochs=_sighting_epochs(row["sighting_epochs_json"], keys),
+                # As the durable memory loads the row.
+                sighting_epochs=recover_sighting_epochs(
+                    keys, _sighting_epochs(row["sighting_epochs_json"], keys),
+                    first_seen_epoch=first_seen, last_seen_epoch=last_seen,
+                ),
             ))
         return SceneContextSnapshot(subjects)
 

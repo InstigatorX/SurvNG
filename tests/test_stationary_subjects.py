@@ -1111,3 +1111,226 @@ def test_a_sightings_column_with_repeated_events_counts_each_once(tmp_path):
     assert store.scene_context_memory("gate").match(**query)[:2] == (True, 2)
     with store._connect() as conn:
         assert store.scene_context_snapshot(conn, "gate").match(**query)[:2] == (True, 2)
+
+
+# A ledger row written before sightings carried times: event keys are the
+# ISO-8601 time of their event, which recovers the time of each sighting.
+_LEGACY_BASE = 1_795_212_000.0  # 2026-11-20T22:00:00+00:00
+
+
+def _iso(epoch):
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+
+
+def _legacy_row(store, *, keys=None, dated=(14, 15), extra_keys=()):
+    """Sixteen sightings ten minutes apart; only those in ``dated`` carry a time."""
+    epochs = [_LEGACY_BASE + index * 600.0 for index in range(16)]
+    keys = list(keys) if keys is not None else [_iso(epoch) for epoch in epochs]
+    store.save_scene_context("gate", {
+        "label": "car", "box": (0.1, 0.1, 0.3, 0.3),
+        "first_seen_epoch": epochs[0], "last_seen_epoch": epochs[-1],
+        "sightings": [*keys, *extra_keys],
+        "sighting_epochs": {keys[index]: epochs[index] for index in dated},
+    })
+    return keys, epochs
+
+
+def _legacy_query(event_key, epoch):
+    return dict(camera_id="gate", label="car", box=(0.1, 0.1, 0.3, 0.3), event_key=event_key,
+                observed_at_epoch=epoch, min_iou=0.72, ttl_seconds=7200.0)
+
+
+def _stored_epochs(store):
+    import json
+
+    with store._connect() as conn:
+        raw = conn.execute("select sighting_epochs_json from scene_context_subjects").fetchone()[0]
+    return json.loads(raw or "{}")
+
+
+def _subjects(memory):
+    return [
+        (s.label, s.box, s.first_seen_epoch, s.last_seen_epoch,
+         list(s.stable_event_keys), dict(s.sighting_epochs))
+        for s in memory._subjects
+    ]
+
+
+@pytest.mark.parametrize("kind", ["durable", "snapshot", "attributor"])
+def test_a_late_event_counts_legacy_sightings_by_the_time_of_their_event(kind, tmp_path):
+    store = EventStore(tmp_path)
+    _keys, epochs = _legacy_row(store)
+    # Recorded analysis of an event between the 11th and 12th sightings.
+    late_at = epochs[10] + 30.0
+    query = _legacy_query(_iso(late_at), late_at)
+
+    if kind == "durable":
+        assert store.scene_context_memory("gate").match(**query)[:2] == (True, 11)
+    elif kind == "snapshot":
+        with store._connect() as conn:
+            assert store.scene_context_snapshot(conn, "gate").match(**query)[:2] == (True, 11)
+    else:
+        attributor = ObjectActivityAttributor(
+            "enforce", memory=store.scene_context_memory("gate"), camera_id="gate",
+        )
+        late = _sighting(attributor, _iso(late_at), late_at)
+        # The eleven sightings before it, none of the five after it.
+        assert late.attribution.evidence.scene_context_memory_sightings == 11
+        assert late.attribution.role.value == "scene_context"
+        assert late.admitted is False
+
+
+def test_a_legacy_sighting_from_after_an_event_never_counts_toward_it(tmp_path):
+    store = EventStore(tmp_path)
+    _keys, epochs = _legacy_row(store)
+    memory = store.scene_context_memory("gate")
+    with store._connect() as conn:
+        snapshot = store.scene_context_snapshot(conn, "gate")
+    for index, epoch in enumerate(epochs[:-1]):
+        for at in (epoch - 1.0, epoch, epoch + 1.0):
+            query = _legacy_query(f"late-{index}", at)
+            found = memory.match(**query)
+            assert found == snapshot.match(**query)
+            if at < epochs[0]:
+                # The subject was not yet known.
+                assert found[0] is False
+            else:
+                # Only the sightings at or before the event count.
+                assert found[1] == sum(1 for other in epochs if other <= at)
+
+
+def test_new_sightings_on_a_legacy_row_are_kept_and_the_oldest_legacy_ones_trimmed(tmp_path):
+    store = EventStore(tmp_path)
+    keys, epochs = _legacy_row(store)
+    memory = store.scene_context_memory("gate")
+    common = dict(camera_id="gate", label="car", min_iou=0.72, ttl_seconds=7200.0,
+                  max_entries=64, max_sightings=16)
+    new = [epochs[-1] + 600.0 * (index + 1) for index in range(8)]
+    for epoch in new:
+        memory.remember(box=(0.1, 0.1, 0.3, 0.3), event_key=_iso(epoch), observed_at_epoch=epoch, **common)
+
+    subject = memory._subjects[0]
+    assert subject.stable_event_keys == [*keys[8:], *(_iso(epoch) for epoch in new)]
+    assert subject.sighting_epochs == {
+        **{keys[index]: epochs[index] for index in range(8, 16)},
+        **{_iso(epoch): epoch for epoch in new},
+    }
+    # The recovered times are written with the subject and reload as held.
+    assert _stored_epochs(store) == subject.sighting_epochs
+    store._scene_context_memories.clear()
+    assert _subjects(store.scene_context_memory("gate")) == _subjects(memory)
+
+
+def test_unparseable_legacy_keys_are_trimmed_first_and_never_count_late(tmp_path):
+    store = EventStore(tmp_path)
+    epochs = [_LEGACY_BASE + index * 600.0 for index in range(16)]
+    keys = [_iso(epoch) for epoch in epochs[:14]] + ["legacy-a", "legacy-b"]
+    _legacy_row(store, keys=keys, dated=())
+    memory = store.scene_context_memory("gate")
+    with store._connect() as conn:
+        snapshot = store.scene_context_snapshot(conn, "gate")
+
+    # A late event after every recoverable sighting: the two without a time
+    # are not known to be before it.
+    late_at = epochs[-1] - 1.0
+    for source in (memory, snapshot):
+        assert source.match(**_legacy_query("late", late_at))[:2] == (True, 14)
+    # An in-order event still counts all sixteen, as before.
+    after = epochs[-1] + 60.0
+    for source in (memory, snapshot):
+        assert source.match(**_legacy_query("after", after))[:2] == (True, 16)
+
+    common = dict(camera_id="gate", label="car", min_iou=0.72, ttl_seconds=7200.0,
+                  max_entries=64, max_sightings=16)
+    memory.remember(box=(0.1, 0.1, 0.3, 0.3), event_key="new", observed_at_epoch=after, **common)
+    memory.remember(box=(0.1, 0.1, 0.3, 0.3), event_key="newer", observed_at_epoch=after + 60.0, **common)
+    subject = memory._subjects[0]
+    assert subject.stable_event_keys == [*keys[:14], "new", "newer"]
+    # A third new sighting now trims the oldest recovered one.
+    memory.remember(box=(0.1, 0.1, 0.3, 0.3), event_key="newest", observed_at_epoch=after + 120.0, **common)
+    assert subject.stable_event_keys == [*keys[1:14], "new", "newer", "newest"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "2026-11-20T23:40:00+00:00",
+        "2026-11-20T23:40:00Z",
+        "2026-11-20T18:40:00-05:00",
+        "2026-11-21T08:40:00+09:00",
+        "2026-11-20T23:40:00",  # naive: event times are UTC where SurvNG writes them
+        "2026-11-20T23:40:00.000000",
+    ],
+)
+def test_a_legacy_key_recovers_the_instant_of_its_event(key, tmp_path, monkeypatch):
+    import time
+
+    # A host clock away from UTC must not shift a naive key.
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    try:
+        store = EventStore(tmp_path)
+        epochs = [_LEGACY_BASE + index * 600.0 for index in range(16)]
+        keys = [_iso(epoch) for epoch in epochs]
+        keys[10] = key  # 23:40 UTC is the eleventh sighting
+        _legacy_row(store, keys=keys, dated=(15,))
+        memory = store.scene_context_memory("gate")
+        assert memory._subjects[0].sighting_epochs[key] == epochs[10]
+        with store._connect() as conn:
+            snapshot = store.scene_context_snapshot(conn, "gate")
+        for source in (memory, snapshot):
+            assert source.match(**_legacy_query("late", epochs[10] - 1.0))[1] == 10
+            assert source.match(**_legacy_query("late", epochs[10]))[1] == 11
+    finally:
+        monkeypatch.delenv("TZ")
+        time.tzset()
+
+
+def test_a_recovered_time_stays_within_the_subject_lifetime(tmp_path):
+    store = EventStore(tmp_path)
+    epochs = [_LEGACY_BASE + index * 600.0 for index in range(16)]
+    keys = [_iso(epoch) for epoch in epochs]
+    keys[0] = _iso(epochs[0] - 3600.0)  # before the subject was first seen
+    keys[15] = _iso(epochs[15] + 3600.0)  # after it was last seen
+    _legacy_row(store, keys=keys, dated=())
+    memory = store.scene_context_memory("gate")
+    subject = memory._subjects[0]
+
+    assert subject.sighting_epochs[keys[0]] == epochs[0]
+    assert subject.sighting_epochs[keys[15]] == epochs[15]
+    with store._connect() as conn:
+        snapshot = store.scene_context_snapshot(conn, "gate")
+    for source in (memory, snapshot):
+        # The key after the last sighting does not count before it.
+        assert source.match(**_legacy_query("late", epochs[15] - 1.0))[1] == 15
+
+
+def test_recovered_times_are_not_written_until_the_subject_changes(tmp_path):
+    store = EventStore(tmp_path)
+    keys, epochs = _legacy_row(store)
+    memory = store.scene_context_memory("gate")
+    held = _subjects(memory)
+
+    # Loading and matching write nothing; a reload recovers the same times.
+    attributor = ObjectActivityAttributor("enforce", memory=memory, camera_id="gate")
+    _sighting(attributor, keys[3], epochs[3])  # a later frame of a recorded sighting
+    assert memory.writes == 0
+    assert set(_stored_epochs(store)) == {keys[14], keys[15]}
+    store._scene_context_memories.clear()
+    assert _subjects(store.scene_context_memory("gate")) == held
+    with store._connect() as conn:
+        snapshot = store.scene_context_snapshot(conn, "gate")
+    assert [
+        (s.label, s.box, s.first_seen_epoch, s.last_seen_epoch,
+         list(s.stable_event_keys), dict(s.sighting_epochs))
+        for s in snapshot._subjects
+    ] == held
+
+    # The next sighting writes the recovered times once, with itself.
+    _sighting(attributor, "next", epochs[-1] + 60.0)
+    assert memory.writes == 1
+    assert _stored_epochs(store) == memory._subjects[0].sighting_epochs
+    store._scene_context_memories.clear()
+    assert _subjects(store.scene_context_memory("gate")) == _subjects(memory)
