@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Incidents: the side-by-side viewer is removed.** The incident list is the
+  gallery, and each incident has its own page. **Open viewer**, its paged rail,
+  list and grid density, previous and next arrows and inspector are gone.
+  **Changed:** a link to one incident (`/incidents?incident_id=…` or
+  `/incidents?event_ids=…`, as used by **Open in the incident list**,
+  notifications without an incident page, assistant answers, search results
+  and the Live page) now opens the gallery on that incident's day with the
+  incident's preview open, on desktop as on a phone. Closing the preview
+  leaves the gallery, or goes back to the page named by `return_to`. Old links
+  keep working. Depth replay, the Related incidents and cross-camera trace
+  panels, **Ask assistant**, the technical details block, snapshot download
+  and the zones overlay were only in the viewer and have no replacement yet.
 - **Incident page: start analysis, steadier layout.** A camera view whose
   recording has never been analyzed, or is waiting in on-demand mode, is named
   on a button in **Why this is an incident**; **Analyze** starts it

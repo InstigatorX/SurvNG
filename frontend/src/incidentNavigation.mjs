@@ -39,29 +39,6 @@ export function incidentOpenedFromHref(eventId, returnPath = "") {
   return `/incidents?${params.toString()}`;
 }
 
-export function incidentSelectionHref(currentHref, eventId, basePath = "") {
-  const numericId = Number(eventId);
-  const current = String(currentHref || "");
-  if (!Number.isInteger(numericId) || numericId <= 0) return current;
-  const fallbackBase = "http://localhost";
-  let url;
-  try {
-    url = new URL(current || `${fallbackBase}/incidents`, fallbackBase);
-  } catch {
-    return current;
-  }
-  url.searchParams.set("event_ids", String(numericId));
-  const normalizedBase = String(basePath || "").replace(/\/+$/, "");
-  // Prefer an app-root-relative URL so embedded reverse proxies / HA ingress
-  // do not treat replaceState as a document navigation to an absolute origin URL.
-  const path = url.pathname.startsWith(normalizedBase + "/") || url.pathname === normalizedBase
-    ? url.pathname
-    : `${normalizedBase}${url.pathname.startsWith("/") ? url.pathname : `/${url.pathname}`}`;
-  const search = url.search || "";
-  const hash = url.hash || "";
-  return `${path}${search}${hash}`;
-}
-
 export function incidentDetectionFrameSize(event) {
   const detected = (Array.isArray(event?.objects) ? event.objects : []).find((object) => (
     Number(object?.detection_frame_width) > 0
@@ -345,17 +322,6 @@ export function incidentIndexForEvent(incidents, event) {
   ));
 }
 
-export function incidentFocusStep({ index, count, page, pageCount, direction }) {
-  const step = direction < 0 ? -1 : 1;
-  if (!Number.isInteger(index) || index < 0 || !Number.isInteger(count) || count <= 0) return null;
-  const nextIndex = index + step;
-  if (nextIndex >= 0 && nextIndex < count) return { index: nextIndex };
-  if (!Number.isInteger(page) || !Number.isInteger(pageCount)) return null;
-  const nextPage = page + step;
-  if (nextPage < 0 || nextPage >= pageCount) return null;
-  return { page: nextPage, edge: step > 0 ? "start" : "end" };
-}
-
 export function adjacentIncident(incidents, event, direction) {
   if (!Array.isArray(incidents) || incidents.length < 2) return null;
   const currentIndex = incidentIndexForEvent(incidents, event);
@@ -602,12 +568,6 @@ export const INCIDENT_GALLERY_CHUNK = 60;
 export function incidentGalleryColumns(value) {
   const columns = Math.round(Number(value));
   return Number.isFinite(columns) && columns >= 2 && columns <= 8 ? columns : 4;
-}
-
-// How many incidents the gallery must hold to include the one at ``index``.
-export function incidentGalleryWanted(index, current = INCIDENT_GALLERY_CHUNK) {
-  const needed = Math.ceil((Math.max(0, Number(index) || 0) + 1) / INCIDENT_GALLERY_CHUNK) * INCIDENT_GALLERY_CHUNK;
-  return Math.max(INCIDENT_GALLERY_CHUNK, Number(current) || 0, needed);
 }
 
 // A multi-value filter is "all" or the chosen values joined by commas, the form the search endpoint reads.

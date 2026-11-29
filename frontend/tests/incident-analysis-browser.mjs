@@ -41,22 +41,15 @@ try {
     return route.fulfill({ status: 404, json: {} });
   });
   const origin = `http://127.0.0.1:${server.address().port}`;
+  // A desktop link to one incident opens the gallery's preview, which never admits optional work.
   await page.goto(`${origin}/incidents?incident_id=scene-1`);
-  const inspector = page.locator("#incident-inspector");
-  const analyze = inspector.getByRole("button", { name: "Analyze extra details" });
-  await analyze.waitFor();
-  await inspector.getByRole("progressbar", { name: "Extra analysis progress" }).waitFor();
-  assert.equal(await inspector.locator(".incident-inspector-extra-analysis").evaluate((section) => section.previousElementSibling?.querySelector("h3")?.textContent), "Replay analysis");
-  assert.equal(posts, 0, "desktop selected feed preview never admits optional work");
-  await analyze.click();
-  await page.getByText("Extra details queued", { exact: true }).waitFor();
-  assert.equal(posts, 1);
-  status = "complete";
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await inspector.getByText("Extra details ready", { exact: true }).waitFor();
-  await inspector.getByLabel("Analysis finished").waitFor();
-  assert.equal(await inspector.getByRole("progressbar", { name: "Extra analysis progress" }).count(), 0, "finished analysis hides progress");
-  assert.equal(await inspector.getByText("Recording playback does not wait for this analysis.").count(), 0);
+  const preview = page.getByRole("dialog", { name: "Incident preview" });
+  await preview.waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(posts, 0, "desktop incident preview never admits optional work");
+  await page.keyboard.press("Escape");
+  await preview.waitFor({ state: "detached" });
+  assert.equal(new URL(page.url()).search, "", "closing a linked preview leaves the plain gallery address");
 
   status = "queued";
   await page.goto(`${origin}/incidents/incident-scene-1`);
@@ -83,5 +76,5 @@ try {
   await page.locator(".event-overlay").getByText("Extra details queued", { exact: true }).waitFor();
   assert.equal(posts, terminalPosts + 1, "mobile open overlay admits work");
   assert.deepEqual(errors, []);
-  console.log("Incident analysis desktop opt-in, detail playback independence, errors, partial results and mobile overlay checks passed");
+  console.log("Incident analysis desktop preview without work, detail playback independence, errors, partial results and mobile overlay checks passed");
 } finally { await browser.close(); await new Promise((resolve) => server.close(resolve)); }

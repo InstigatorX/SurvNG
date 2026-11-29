@@ -132,32 +132,6 @@ try {
   page.off("request", recordPreviewRequests);
   assert.ok(!previewRequests.some((path) => path.endsWith("/analysis") || path.includes("/speech/segments")), "Live preview opens without requesting analysis or transcripts");
   await page.setViewportSize({ width: 1600, height: 1000 });
-  await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents?incident_id=scene-1`);
-  const inspector = page.locator("#incident-inspector");
-  await inspector.getByRole("heading", { name: "Observed objects" }).waitFor();
-  assert.equal(await inspector.getByRole("heading", { name: "Current incident" }).count(), 0);
-  assert.equal(await inspector.locator(".incident-scene-activity, .incident-scene-panel").count(), 0);
-  const inspectorObjects = inspector.locator(".incident-observed-objects li");
-  assert.equal(await inspectorObjects.count(), 2);
-  assert.equal(await inspectorObjects.nth(0).textContent(), "person75%");
-  assert.equal(await inspectorObjects.nth(1).textContent(), "car75%");
-  assert.doesNotMatch(await inspector.locator(".incident-observed-objects ul").textContent(), /Uncertain|Possible|first observed|Activity established|missing video/);
-  const retainedCover = page.locator('.incident-card img[src*="/incidents/observations/obs-1/snapshot"]').first();
-  await retainedCover.waitFor();
-  assert.equal(await retainedCover.evaluate((img) => img.closest(".snapshot-frame").classList.contains("object-focus-crop")), false,
-    "retained observation images use client framing instead of assuming a server crop");
-  const viewToggle = page.locator(".incident-desktop-focus .incident-workspace-view-toggle");
-  const zoneButton = viewToggle.locator("button", { hasText: "Zones" });
-  await zoneButton.waitFor();
-  assert.equal(await viewToggle.locator("button").last().innerText(), "Zones");
-  assert.equal(await zoneButton.locator("svg").count(), 1);
-  assert.equal(await zoneButton.getAttribute("aria-pressed"), "false");
-  assert.equal(await page.locator(".incident-desktop-focus .snapshot-zone-layer").count(), 0);
-  await zoneButton.click();
-  assert.equal(await zoneButton.getAttribute("aria-pressed"), "true");
-  assert.equal(await page.locator(".incident-desktop-focus .snapshot-zone-layer polygon").count(), 1);
-  await zoneButton.click();
-  assert.equal(await page.locator(".incident-desktop-focus .snapshot-zone-layer").count(), 0);
   // On the detail page the primary inventory owns browsing, while a compact
   // picker lets the operator inspect observations and make advanced corrections.
   const openDetails = () => page.getByText("Activity, alert policy and corrections", { exact: true }).click();
@@ -322,16 +296,6 @@ try {
       box: { x1: 10, y1: 20, x2: 40, y2: 60 }, detection_frame_width: 1280, detection_frame_height: 800 }],
   })) };
   await page.setViewportSize({ width: 1600, height: 1000 });
-  await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents?incident_id=scene-1`);
-  await page.locator(".incident-desktop-focus .incident-workspace-view-toggle").getByRole("button", { name: "Evidence", exact: true }).click();
-  const strip = page.locator(".incident-evidence-strip");
-  assert.equal(await strip.locator("button").count(), 4, "two event covers plus two additional images");
-  for (const i of [1, 2]) {
-    const button = strip.locator("button").filter({ has: page.locator(`img[src*="/evidence/gallery-${i}/snapshot"]`) });
-    await button.click();
-    await page.locator(`.incident-evidence-hero img[src*="/evidence/gallery-${i}/snapshot"]`).waitFor();
-    assert.equal(await button.getAttribute("aria-pressed"), "true", "different images of the same event remain selectable");
-  }
   await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents/incident-scene-1`);
   await page.getByText(/^Evidence images/).click();
   for (const i of [1, 2]) {

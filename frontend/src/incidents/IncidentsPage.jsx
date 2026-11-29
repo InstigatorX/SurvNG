@@ -2,22 +2,15 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "
 import {
   ChevronLeft,
   ChevronRight,
-  Grid2X2,
-  LayoutGrid,
-  PanelLeft,
   Radar,
   ScanSearch,
   Search,
   SlidersHorizontal,
-  Rows3,
-  X,
 } from "lucide-react";
-import { loadRelatedIncident } from "../relatedIncidents.mjs";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
-import { incidentReplayTracking, incidentTrackingSource, storedObjectTracks } from "../objectTrackReplay.mjs";
-import { incidentDetailQuery, incidentFocusStep, incidentReturnPath, incidentSelectionHref, incidentThumbnailPageSize, incidentGalleryColumns, incidentGalleryWanted, INCIDENT_GALLERY_CHUNK, incidentFilterValues, keepIncidentIdentity, mergeIncidentHead, toggleIncidentFilterValue, linkedIncidentEventFilter } from "../incidentNavigation.mjs";
+import { incidentDetailQuery, incidentReturnPath, incidentGalleryColumns, INCIDENT_GALLERY_CHUNK, incidentFilterValues, keepIncidentIdentity, mergeIncidentHead, toggleIncidentFilterValue, linkedIncidentEventFilter } from "../incidentNavigation.mjs";
 import { keepListedIncidents, mapWithConcurrency, rankSemanticIncidentDetails, semanticIncidentRequest } from "../incidentSemanticSearch.mjs";
-import { APP_BASE_PATH, appUrl, incidentRecordingContext, fetch } from "../shared/api.js";
+import { appUrl, incidentRecordingContext, fetch } from "../shared/api.js";
 import { eventThumbnailUrl, thumbnailWidthFor } from "../shared/mediaUrls.js";
 import { INCIDENT_REFRESH_FALLBACK_MS } from "../shared/constants.js";
 import { dateKeyForTimeZone, addDaysToDateKey, zonedDateSecondToEpoch } from "../shared/datetime.js";
@@ -26,10 +19,18 @@ import { clearLegacyIncidentFilterStorage } from "../shared/cameras.js";
 import { useAppEvents } from "../shared/events.js";
 import { usePollingData, useIncidentDetails } from "../shared/polling.js";
 import { IncidentListItem, IncidentObjectIcon, EventOverlay } from "../shared/evidence.jsx";
-import { IncidentCard, IncidentInspector } from "./IncidentCard.jsx";
-import { IncidentAnalysisStatus } from "./IncidentAnalysisStatus.jsx";
-import { useIncidentPlayback } from "./useIncidentPlayback.js";
 import "./mobile-incidents.css";
+
+// A link to one incident (?incident_id=… or ?event_ids=…) opens the gallery on
+// that incident's day with its preview open, as selecting its picture does.
+const INCIDENT_LINK_PARAMS = ["incident_id", "event_ids"];
+function incidentLinkParams() {
+  if (typeof window === "undefined") return null;
+  const params = new URLSearchParams(window.location.search);
+  const incidentId = params.get("incident_id");
+  const eventIds = incidentId ? null : params.get("event_ids");
+  return incidentId || eventIds ? { incidentId, eventIds } : null;
+}
 
 const REVIEWED_VERDICTS = new Set(["reviewed", "nothing_here"]);
 // A long gallery re-renders often, and most tiles have not changed.
@@ -82,7 +83,6 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const [bulkReview, setBulkReview] = useState(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [incidentPeople, setIncidentPeople] = useState([]);
-  const [incidentDensity, setIncidentDensity] = useStoredState("survng.incidentDensity.v1", "compact");
   const today = dateKeyForTimeZone(Date.now(), timeZone);
   const [incidentDay, setIncidentDay] = useState(today);
   const [incidents, setIncidents] = useState([]);
@@ -97,12 +97,10 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const [semanticIncidentLoading, setSemanticIncidentLoading] = useState(false);
   const [semanticIncidentError, setSemanticIncidentError] = useState("");
   const semanticIncidentRequestRef = useRef(null);
-  const incidentLoadedQueryRef = useRef("");
   const incidentEventRefreshTimer = useRef(null);
   const incidentEvidenceRefreshSequence = useRef(0);
   const {
     incidentDetailCacheRef,
-    incidentDetails,
     setIncidentDetails,
     selectedEvent,
     setSelectedEvent,
@@ -110,23 +108,9 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     openIncidentOverlay,
     closeIncidentOverlay,
   } = useIncidentDetails();
-  const [focusedFaceEventId, setFocusedFaceEventId] = useState(null);
-  const [linkedIncidentDetail, setLinkedIncidentDetail] = useState(null);
-  const [linkedIncidentEventId, setLinkedIncidentEventId] = useState(null);
   const [linkedIncidentError, setLinkedIncidentError] = useState("");
-  const [linkedIncidentLoading, setLinkedIncidentLoading] = useState(() => (
-    Boolean(typeof window !== "undefined" && (new URLSearchParams(window.location.search).get("event_ids") || new URLSearchParams(window.location.search).get("incident_id")))
-  ));
-  const linkedIncidentBootRef = useRef(
-    typeof window !== "undefined" ? (new URLSearchParams(window.location.search).get("event_ids") || new URLSearchParams(window.location.search).get("incident_id")) : null,
-  );
-  const [expandedIncidentId, setExpandedIncidentId] = useState(null);
-  const [incidentPage, setIncidentPage] = useState(0);
+  const [linkedIncidentLoading, setLinkedIncidentLoading] = useState(() => Boolean(incidentLinkParams()));
   const incidentRailListRef = useRef(null);
-  const incidentPageEdgeRef = useRef(null);
-  const incidentGalleryToggleRef = useRef(null);
-  // The gallery is the page's home. A link to one incident opens its viewer.
-  const [galleryExpanded, setGalleryExpanded] = useState(() => !linkedIncidentBootRef.current);
   const [storedGalleryColumns, setStoredGalleryColumns] = useStoredState("survng.incidentGalleryColumns.v1", 4);
   const galleryColumns = incidentGalleryColumns(storedGalleryColumns);
   // How many incidents the gallery has asked for. Scrolling near the end asks for more.
@@ -148,12 +132,8 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     return count === base && current.scope === scope ? current : { scope, count };
   });
   const [galleryMoreError, setGalleryMoreError] = useState("");
-  const [filtersPinned, setFiltersPinned] = useState(false);
   const galleryLoadedRef = useRef({ key: "", token: -1, items: [] });
   const galleryGrowthRef = useRef({ count: 0, total: 0, wanted: INCIDENT_GALLERY_CHUNK });
-  // 0: nothing to reveal. Infinity: waiting for the gallery to hold the open
-  // incident. Otherwise the time until which a layout change repeats the scroll.
-  const galleryRevealRef = useRef(0);
   // The next chunk, fetched before it is needed: { key, token, offset, limit, promise }.
   const galleryAheadRef = useRef(null);
   const warmedImagesRef = useRef([]);
@@ -161,34 +141,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const galleryFullRefreshRef = useRef(true);
   const refreshPollCountRef = useRef(0);
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window !== "undefined" ? window.innerWidth : 1440));
-  const [incidentPageSize, setIncidentPageSize] = useState(12);
-  const retainedGallerySelectionRef = useRef(null);
-  const galleryPageAnchorRef = useRef(null);
-  const incidentPagingRef = useRef(null);
-  const [desktopAnalysisMode, setDesktopAnalysisMode] = useStoredState("survng.incidentDesktopAnalysis.v1", "clean");
-  const [desktopDepthLayer, setDesktopDepthLayer] = useStoredState("survng.incidentDesktopDepthLayer.v1", "both");
-  const [desktopAnalysisStats, setDesktopAnalysisStats] = useState(null);
-  const [desktopReplayRequest, setDesktopReplayRequest] = useState(0);
-  const [focusedImageSize, setFocusedImageSize] = useState(null);
-  const [relatedPreviewError, setRelatedPreviewError] = useState("");
-  const [relatedPreviewIncident, setRelatedPreviewIncident] = useState(null);
-  const [relatedPreviewEventId, setRelatedPreviewEventId] = useState(null);
-  const [relatedPreviewLoadingEventId, setRelatedPreviewLoadingEventId] = useState(null);
-  const [selectedVisualObject, setSelectedVisualObject] = useState(null);
-  const [observationPreviewRequest, setObservationPreviewRequest] = useState(null);
-  const [findSimilarObject, setFindSimilarObject] = useState(null);
-  const [tabletInspectorOpen, setTabletInspectorOpen] = useState(false);
-  const [focusedDetailError, setFocusedDetailError] = useState("");
-  const [focusedDetailLoading, setFocusedDetailLoading] = useState(false);
-  const [focusedDetailRetry, setFocusedDetailRetry] = useState(0);
-  const tabletInspectorToggleRef = useRef(null);
-  const relatedPreviewRequestRef = useRef(0);
   const mobileView = isMobileViewport();
-  // The phone layout is always the gallery; a tile there opens the incident's page.
-  const galleryMode = mobileView || galleryExpanded;
-  const galleryModeRef = useRef(galleryMode);
-  galleryModeRef.current = galleryMode;
-  const incidentsPerPage = galleryMode ? galleryWanted : incidentPageSize;
   const cameraNameById = useMemo(() => new Map(cameras.map((camera) => [camera.id, camera.name || camera.id])), [cameras]);
   const incidentCameraOptions = incidentFacets.camera_ids || [];
   const incidentObjectOptions = incidentFacets.labels || [];
@@ -202,77 +155,24 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const displayedIncidentLoading = semanticIncidentActive ? semanticIncidentLoading : incidentLoading;
   const displayedIncidentError = semanticIncidentActive ? semanticIncidentError : incidentLoadError;
 
-  function closeTabletInspector({ restoreFocus = true } = {}) {
-    setTabletInspectorOpen(false);
-    if (restoreFocus) window.requestAnimationFrame(() => tabletInspectorToggleRef.current?.focus());
-  }
-
   function closeOpenedIncident() {
     const returnTo = incidentReturnPath(window.location.search);
     closeIncidentOverlay();
-    if (returnTo) window.location.assign(appUrl(returnTo));
+    if (returnTo) {
+      window.location.assign(appUrl(returnTo));
+      return;
+    }
+    // Closing a linked incident leaves the plain gallery, so a reload does not reopen it.
+    const url = new URL(window.location.href);
+    if (INCIDENT_LINK_PARAMS.some((name) => url.searchParams.has(name))) {
+      for (const name of INCIDENT_LINK_PARAMS) url.searchParams.delete(name);
+      window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+    }
   }
 
-  useEffect(() => {
-    if (!tabletInspectorOpen) return undefined;
-    function closeOnEscape(event) {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      closeTabletInspector();
-    }
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [tabletInspectorOpen]);
-  const visibleIncidents = semanticIncidentActive
-    ? incidentResultSource.slice(incidentPage * incidentsPerPage, (incidentPage + 1) * incidentsPerPage)
-    : incidentResultSource;
+  // Visual search ranks every match at once; the gallery shows as many as it has asked for.
+  const visibleIncidents = semanticIncidentActive ? incidentResultSource.slice(0, galleryWanted) : incidentResultSource;
   const sameIncidentId = (left, right) => left != null && right != null && String(left) === String(right);
-  const explicitlyFocusedSummary = visibleIncidents.find((incident) => sameIncidentId(incident.id, expandedIncidentId))
-    || (sameIncidentId(retainedGallerySelectionRef.current?.id, expandedIncidentId) ? retainedGallerySelectionRef.current : null)
-    || (sameIncidentId(linkedIncidentDetail?.id, expandedIncidentId) ? linkedIncidentDetail : null);
-  // While a deep-linked event_ids bootstrap is in flight, avoid auto-focusing the first
-  // gallery row (that clobbers the deep link URL and can leave a blank investigation).
-  const focusedSummary = mobileView
-    ? explicitlyFocusedSummary
-    : (explicitlyFocusedSummary || (linkedIncidentBootRef.current || galleryMode ? null : visibleIncidents[0]) || null);
-  const focusedDetailQuery = incidentDetailQuery(focusedSummary);
-  const focusedIncident = focusedSummary ? incidentDetails[focusedDetailQuery] || focusedSummary : null;
-  const focusedEvent = (focusedIncident?.events || []).find((event) => Number(event.id) === Number(focusedFaceEventId))
-    || (focusedIncident?.events || []).find((event) => Number(event.id) === Number(focusedIncident.representative_event_id))
-    || focusedIncident;
-  const relatedAnchorEvent = incidentTrackingSource(focusedEvent, focusedIncident) || focusedEvent;
-  const relatedAnchorEventId = Number(relatedAnchorEvent?.representative_event_id || relatedAnchorEvent?.id) || null;
-  const displayedIncident = relatedPreviewIncident || focusedIncident;
-  const scenePlayback = useIncidentPlayback(displayedIncident);
-  const displayedEvent = relatedPreviewIncident
-    ? (
-      (relatedPreviewIncident.events || []).find((event) => Number(event.id) === Number(relatedPreviewEventId))
-      || (relatedPreviewIncident.events || []).find((event) => Number(event.id) === Number(relatedPreviewIncident.representative_event_id))
-      || relatedPreviewIncident
-    )
-    : (
-      (focusedIncident?.events || []).find((event) => Number(event.id) === Number(focusedFaceEventId))
-      || (focusedIncident?.events || []).find((event) => Number(event.id) === Number(focusedIncident.representative_event_id))
-      || focusedIncident
-    );
-  const findSimilarEvent = (focusedIncident?.events || []).find((event) => Number(event.id) === Number(findSimilarObject?.eventId)) || focusedEvent;
-  const findSimilarEventId = findSimilarObject?.eventId
-    ? Number(incidentTrackingSource(findSimilarEvent, focusedIncident)?.id || findSimilarEvent.id)
-    : relatedAnchorEventId;
-  const visualFindSimilarEventId = Number(findSimilarEvent?.representative_event_id || findSimilarEvent?.id) || null;
-  const focusedSnapshotEvent = displayedEvent;
-  const focusedSnapshotEventId = Number(focusedSnapshotEvent?.representative_event_id || focusedSnapshotEvent?.id);
-  const focusedLoadedImageSize = Number(focusedImageSize?.eventId) === focusedSnapshotEventId ? focusedImageSize : null;
-  const galleryIncidents = visibleIncidents;
-  const incidentPageCount = Math.max(1, Math.ceil(displayedIncidentTotal / incidentsPerPage));
-  const clampedIncidentPage = Math.min(incidentPage, incidentPageCount - 1);
-  const pagedIncidents = galleryIncidents;
-  incidentPagingRef.current = {
-    // The old page stays visible while the next request is in flight. Anchor
-    // its actual offset if the user toggles the gallery before that load ends.
-    offset: semanticIncidentActive ? incidentPage * incidentsPerPage : Number(new URLSearchParams(incidentLoadedQueryRef.current).get("offset")) || 0,
-    pageSize: incidentsPerPage, items: visibleIncidents, selectedId: focusedIncident?.id,
-  };
   // Tiles are memoized, so they get handlers that never change identity.
   const tileHandlersRef = useRef({});
   const selectTile = useCallback((incident) => tileHandlersRef.current.select(incident), []);
@@ -281,8 +181,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   // Ask for pictures near the size they are shown at, not one large size for every layout.
   const pixelRatio = typeof window !== "undefined" ? window.devicePixelRatio : 1;
   const tileCssWidth = mobileView ? viewportWidth - 40
-    : galleryMode ? (viewportWidth - FILTER_PANE_WIDTH - 16 - 8 * (galleryColumns - 1)) / galleryColumns
-    : 160;
+    : (viewportWidth - FILTER_PANE_WIDTH - 16 - 8 * (galleryColumns - 1)) / galleryColumns;
   // A phone shows one picture per row; past 1.5x the extra detail is not worth the bytes on a mobile link.
   const tileThumbnailWidth = thumbnailWidthFor(tileCssWidth, mobileView ? Math.min(1.5, pixelRatio) : pixelRatio);
   const tileImageRef = useRef({});
@@ -393,14 +292,10 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   }, [reviewError]);
 
   useEffect(() => {
-    if (!displayedIncident && tabletInspectorOpen) setTabletInspectorOpen(false);
-  }, [displayedIncident, tabletInspectorOpen]);
-
-  useEffect(() => {
     onAssistantContextChange?.({
       page: "incidents",
-      camera_id: focusedIncident?.camera_id || (incidentFilterValues(incidentCameraFilter).length === 1 ? incidentCameraFilter : ""),
-      incident_event_id: Number(focusedEvent?.representative_event_id || focusedEvent?.id) || null,
+      camera_id: incidentFilterValues(incidentCameraFilter).length === 1 ? incidentCameraFilter : "",
+      incident_event_id: null,
       filters: {
         day: incidentDay,
         event_type: eventFilter,
@@ -409,67 +304,36 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         zone: incidentZoneFilter,
       },
     });
-  }, [eventFilter, focusedEvent?.id, focusedEvent?.representative_event_id, focusedIncident?.camera_id, incidentCameraFilter, incidentDay, incidentObjectFilter, incidentZoneFilter, onAssistantContextChange]);
+  }, [eventFilter, incidentCameraFilter, incidentDay, incidentObjectFilter, incidentZoneFilter, onAssistantContextChange]);
 
   useEffect(() => {
-    if (mobileView || !focusedEvent || relatedPreviewIncident || linkedIncidentBootRef.current) return;
-    const eventId = Number(focusedEvent.representative_event_id || focusedEvent.id);
-    if (!Number.isInteger(eventId) || eventId <= 0) return;
-    const nextHref = focusedIncident?.incident_id && focusedIncident?.revision != null
-      ? (() => { const url = new URL(window.location.href); url.searchParams.set("incident_id", focusedIncident.incident_id); url.searchParams.delete("event_ids"); return `${url.pathname}${url.search}${url.hash}`; })()
-      : incidentSelectionHref(
-      `${window.location.pathname}${window.location.search}${window.location.hash}`,
-      eventId,
-      APP_BASE_PATH,
-    );
-    const currentHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
-    if (nextHref && nextHref !== currentHref) {
-      window.history.replaceState(window.history.state, "", nextHref);
-    }
-  }, [focusedIncident?.incident_id, focusedEvent?.id, focusedEvent?.representative_event_id, mobileView, relatedPreviewIncident]);
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const canonicalId = params.get("incident_id");
-    const eventIds = canonicalId ? null : (linkedIncidentBootRef.current || params.get("event_ids"));
-    if (!eventIds && !canonicalId) {
+    const link = incidentLinkParams();
+    if (!link) {
       setLinkedIncidentLoading(false);
       return undefined;
     }
     let cancelled = false;
     setLinkedIncidentLoading(true);
     setLinkedIncidentError("");
-    const query = new URLSearchParams(canonicalId ? { incident_id: canonicalId } : { event_ids: eventIds, gap_seconds: "45" });
+    const query = new URLSearchParams(link.incidentId ? { incident_id: link.incidentId } : { event_ids: link.eventIds, gap_seconds: "45" });
     fetch(`/api/incidents/detail?${query}`)
       .then((response) => response.ok ? response.json() : Promise.reject(new Error("Linked incident unavailable")))
       .then((detail) => {
         if (cancelled) return;
-        const requestedEventId = eventIds ? Number(String(eventIds).split(",")[0]) : Number(detail.representative_event_id);
-        if (mobileView) {
-          setSelectedEvent(detail);
-          linkedIncidentBootRef.current = null;
-          setLinkedIncidentLoading(false);
-          return;
-        }
-        setLinkedIncidentDetail(detail);
-        setLinkedIncidentEventId(Number.isInteger(requestedEventId) ? requestedEventId : Number(detail.representative_event_id) || null);
-        setExpandedIncidentId(detail.id);
-        setFocusedFaceEventId(Number.isInteger(requestedEventId) ? requestedEventId : Number(detail.representative_event_id) || null);
+        // The gallery behind the preview shows the incident's day and kind.
         const linkedEpoch = new Date(detail.start_at || detail.created_at || 0).getTime();
         if (Number.isFinite(linkedEpoch) && linkedEpoch > 0) setIncidentDay(dateKeyForTimeZone(linkedEpoch, timeZone));
         setEventFilter(linkedIncidentEventFilter(detail));
-        linkedIncidentBootRef.current = null;
+        setSelectedEvent(detail);
         setLinkedIncidentLoading(false);
-        setLinkedIncidentError("");
       })
       .catch(() => {
         if (cancelled) return;
-        linkedIncidentBootRef.current = null;
         setLinkedIncidentLoading(false);
         setLinkedIncidentError("Linked incident unavailable.");
       });
     return () => { cancelled = true; };
-  }, [mobileView, timeZone]);
+  }, [timeZone]);
 
   useEffect(() => {
     clearLegacyIncidentFilterStorage();
@@ -483,29 +347,9 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     function updateRailSize() {
       const rect = rail.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const width = rect.width;
-      const height = rect.height;
       setViewportWidth(window.innerWidth);
-      if (galleryExpanded) {
-        // The gallery has no pages; a taller or wider list may need more rows.
-        galleryPageAnchorRef.current = null;
-        // The list animates to full width, which moves every row.
-        revealChosenInGallery();
-        loadMoreGalleryIfNearEnd();
-        return;
-      }
-      const pageSize = incidentThumbnailPageSize({ width, height, density: incidentDensity,
-          ...(incidentDensity === "comfortable" ? { columns: 2, gap: 6, horizontalPadding: 16 } : {}) });
-      const paging = incidentPagingRef.current;
-      if (paging.pageSize !== pageSize) {
-        const selectedIndex = paging.items.findIndex((item) => sameIncidentId(item.id, paging.selectedId));
-        const anchor = galleryPageAnchorRef.current ?? (paging.offset + Math.max(0, selectedIndex));
-        // Change limit and offset together, after layout settles, so animation
-        // frames cannot each start another incident search.
-        setIncidentPage(Math.floor(anchor / pageSize));
-        setIncidentPageSize(pageSize);
-      }
-      galleryPageAnchorRef.current = null;
+      // A taller or wider list may need more rows.
+      loadMoreGalleryIfNearEnd();
     }
     function scheduleResize() {
       window.clearTimeout(resizeTimer);
@@ -515,25 +359,13 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     const observer = new ResizeObserver(scheduleResize);
     observer.observe(rail);
     return () => { observer.disconnect(); window.clearTimeout(resizeTimer); };
-  }, [mobileView, galleryExpanded, incidentDensity]);
-
-  function revealChosenInGallery() {
-    const armed = galleryRevealRef.current;
-    if (!armed || !galleryModeRef.current) return;
-    if (armed !== Infinity && performance.now() > armed) { galleryRevealRef.current = 0; return; }
-    // Wait for the gallery's own list; until then the viewer's page is still shown.
-    if (!semanticIncidentActive && !incidentLoadedQueryRef.current.startsWith("gallery:")) return;
-    const chosen = incidentRailListRef.current?.querySelector(".live-activity-item.selected");
-    if (!chosen) return;
-    if (armed === Infinity) galleryRevealRef.current = performance.now() + 1000;
-    chosen.scrollIntoView({ block: "center" });
-  }
+  }, [mobileView]);
 
   // Arrow keys move between pictures in the gallery; Enter or Space opens one as usual.
   function onGalleryKeyDown(event) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const current = event.target instanceof HTMLElement ? event.target.closest(".live-activity-select") : null;
-    if (!current || !galleryModeRef.current) return;
+    if (!current) return;
     const columns = mobileView ? 1 : galleryColumns;
     const tiles = [...event.currentTarget.querySelectorAll(".live-activity-select")];
     const index = tiles.indexOf(current);
@@ -551,7 +383,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     const scroller = list && list.scrollHeight > list.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(list).overflowY)
       ? list : document.scrollingElement;
     const growth = galleryGrowthRef.current;
-    if (!scroller || !galleryModeRef.current) return;
+    if (!scroller) return;
     // Fewer shown than asked for means a load is in flight or has failed.
     if (growth.count >= growth.total || growth.count < growth.wanted) return;
     // Start early: the next incidents are already fetched, so appending them is immediate.
@@ -560,13 +392,9 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   }
 
   useEffect(() => {
-    if (!galleryMode) return undefined;
-    const frame = window.requestAnimationFrame(() => {
-      revealChosenInGallery();
-      loadMoreGalleryIfNearEnd();
-    });
+    const frame = window.requestAnimationFrame(() => loadMoreGalleryIfNearEnd());
     return () => window.cancelAnimationFrame(frame);
-  }, [galleryMode, incidentResultSource, displayedIncidentTotal, galleryColumns, galleryWanted, semanticIncidentActive]);
+  }, [incidentResultSource, displayedIncidentTotal, galleryColumns, galleryWanted, semanticIncidentActive]);
 
   useEffect(() => {
     if (!mobileView) return undefined;
@@ -597,10 +425,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     // Keep visible evidence until its replacement arrives, including on failure.
     // Drop only inactive details so future selections fetch fresh evidence.
     const selections = [
-      [focusedSummary, null],
       [selectedEvent, setSelectedEvent],
-      [linkedIncidentDetail, setLinkedIncidentDetail],
-      [relatedPreviewIncident, setRelatedPreviewIncident],
     ];
     const retainedQueries = new Set(selections.map(([selection]) => incidentDetailQuery(selection)).filter(Boolean));
     setIncidentDetails((current) => Object.fromEntries(
@@ -623,8 +448,6 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     event?.preventDefault();
     const queryText = String(requestedQuery || "").trim();
     if (!queryText) return;
-    retainedGallerySelectionRef.current = null;
-    galleryPageAnchorRef.current = null;
     semanticIncidentRequestRef.current?.abort();
     const controller = new AbortController();
     semanticIncidentRequestRef.current = controller;
@@ -633,7 +456,6 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     setSemanticIncidentResults([]);
     setSemanticIncidentLoading(true);
     setSemanticIncidentError("");
-    setIncidentPage(0);
     setEventFilter("object");
     try {
       const nextDay = addDaysToDateKey(incidentDay || today, 1);
@@ -705,8 +527,6 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   }
 
   function resetSemanticIncidentSearch() {
-    retainedGallerySelectionRef.current = null;
-    galleryPageAnchorRef.current = null;
     semanticIncidentRequestRef.current?.abort();
     semanticIncidentRequestRef.current = null;
     setSemanticIncidentQuery("");
@@ -714,7 +534,6 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     setSemanticIncidentResults([]);
     setSemanticIncidentLoading(false);
     setSemanticIncidentError("");
-    setIncidentPage(0);
   }
 
   function clearIncidentFilters() {
@@ -738,7 +557,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     const affectedId = Number(data?.event_id);
     const affectedIncidentId = data?.incident_id;
     const forceReconcile = data?.reason === "operator_correction";
-    const visible = [focusedIncident, selectedEvent, linkedIncidentDetail, relatedPreviewIncident, ...incidents];
+    const visible = [selectedEvent, ...incidents];
     const affectsVisibleEvidence = visible.some((incident) => (
       sameIncidentId(incident?.incident_id || incident?.id, affectedIncidentId)
       || Number(incident?.representative_event_id) === affectedId
@@ -746,7 +565,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       || incident?.events?.some((event) => Number(event.id) === affectedId)
       || incident?.event_ids?.some((eventId) => Number(eventId) === affectedId)
     ));
-    if (type !== "resync" && !forceReconcile && !affectsVisibleEvidence && (incidentDay !== today || incidentPage !== 0)) return;
+    if (type !== "resync" && !forceReconcile && !affectsVisibleEvidence && incidentDay !== today) return;
     if (incidentEventRefreshTimer.current) return;
     incidentEventRefreshTimer.current = window.setTimeout(
       () => {
@@ -893,7 +712,6 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           galleryFullRefreshRef.current = false;
         }
         galleryLoadedRef.current = { key: baseKey, token: incidentRefreshToken, items };
-        incidentLoadedQueryRef.current = `${baseKey}&offset=0`;
         setIncidents(items);
         setIncidentTotal(Math.max(Number(payload.total || 0), items.length));
         setIncidentFacets(payload.facets || { camera_ids: [], labels: [], zones: [] });
@@ -929,303 +747,32 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       if (incidentPersonFilter !== "all") filters.set("person_id", incidentPersonFilter);
       if (confidenceApplies && incidentMinConfidence > 0) filters.set("min_confidence", String(incidentMinConfidence / 100));
       if (reviewFilter !== "all") filters.set("review", reviewFilter);
-      if (galleryMode) {
-        // Gallery tiles do not draw the per-event list, which is most of a busy incident's card.
-        filters.set("compact", "true");
-        return loadGallery(filters);
-      }
-      galleryLoadedRef.current = { key: "", token: -1, items: [] };
-      const query = new URLSearchParams(filters);
-      query.set("limit", String(incidentsPerPage));
-      query.set("offset", String(incidentPage * incidentsPerPage));
-      const queryKey = query.toString();
-      const foregroundLoad = incidentLoadedQueryRef.current !== queryKey;
-      if (foregroundLoad) {
-        setIncidentLoading(true);
-        setIncidentLoadError("");
-      }
-      try {
-        const response = await fetch(`/api/incidents/search?${query}`, { signal: superseded.signal });
-        if (!response.ok) throw new Error("Unable to load incidents");
-        const payload = await response.json();
-        if (cancelled) return;
-        incidentLoadedQueryRef.current = queryKey;
-        const items = payload.items || [];
-        if (items.some((item) => sameIncidentId(item.id, retainedGallerySelectionRef.current?.id))) {
-          retainedGallerySelectionRef.current = null;
-        }
-        setIncidents(items);
-        setIncidentTotal(Number(payload.total || 0));
-        setIncidentFacets(payload.facets || { camera_ids: [], labels: [], zones: [] });
-        setIncidentLoadError("");
-        if (!mobileView && items.length && !incidentPageEdgeRef.current) {
-          setExpandedIncidentId((current) => current || items[0].id);
-        }
-      } catch (error) {
-        if (!cancelled && foregroundLoad) {
-          setIncidents([]);
-          setIncidentTotal(0);
-          setIncidentLoadError(error.message || "Unable to load incidents");
-        }
-      } finally {
-        if (!cancelled && foregroundLoad) setIncidentLoading(false);
-      }
+      // Gallery tiles do not draw the per-event list, which is most of a busy incident's card.
+      filters.set("compact", "true");
+      return loadGallery(filters);
     }
     loadIncidentPage();
     return () => {
       cancelled = true;
       superseded.abort();
     };
-  }, [incidentDay, today, timeZone, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, confidenceApplies, reviewFilter, incidentPage, incidentsPerPage, incidentRefreshToken, galleryMode]);
+  }, [incidentDay, today, timeZone, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, confidenceApplies, reviewFilter, galleryWanted, incidentRefreshToken]);
 
   useEffect(() => {
-    retainedGallerySelectionRef.current = null;
-    galleryPageAnchorRef.current = null;
-    setIncidentPage(0);
     const list = incidentRailListRef.current || document.getElementById("incident-results");
-    if (galleryModeRef.current && list) list.scrollTop = 0;
-  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, reviewFilter, incidentDay, incidentDensity]);
+    if (list) list.scrollTop = 0;
+  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, reviewFilter, incidentDay]);
 
   useEffect(() => {
-    if (incidentPage >= incidentPageCount) setIncidentPage(Math.max(0, incidentPageCount - 1));
-  }, [incidentPage, incidentPageCount]);
-
-  useEffect(() => {
-    setFocusedFaceEventId(
-      sameIncidentId(linkedIncidentDetail?.id, focusedIncident?.id) ? linkedIncidentEventId : null,
-    );
-    setDesktopAnalysisStats(null);
-    relatedPreviewRequestRef.current += 1;
-    setRelatedPreviewIncident(null);
-    setRelatedPreviewEventId(null);
-    setRelatedPreviewLoadingEventId(null);
-    setRelatedPreviewError("");
-    setSelectedVisualObject(null);
-    setObservationPreviewRequest(null);
-    setFindSimilarObject(null);
-    setTabletInspectorOpen(false);
-  }, [focusedIncident?.id, linkedIncidentDetail?.id, linkedIncidentEventId]);
-
-  useEffect(() => {
-    setFocusedDetailError("");
-    if (!focusedSummary || !focusedDetailQuery || incidentDetails[focusedDetailQuery]) {
-      setFocusedDetailLoading(false);
-      return;
-    }
-    let cancelled = false;
-    const sequence = incidentEvidenceRefreshSequence.current;
-    setFocusedDetailLoading(true);
-    incidentDetailCacheRef.current.load(focusedDetailQuery).then((detail) => {
-      if (!cancelled && sequence === incidentEvidenceRefreshSequence.current) {
-        setIncidentDetails((current) => ({ ...current, [focusedDetailQuery]: detail }));
-        setFocusedDetailError("");
-        setFocusedDetailLoading(false);
-      }
-    }).catch(() => {
-      if (!cancelled && sequence === incidentEvidenceRefreshSequence.current) {
-        setFocusedDetailError("Could not load the full incident evidence. The compact summary is still shown.");
-        setFocusedDetailLoading(false);
-      }
-    });
-    return () => { cancelled = true; };
-  }, [focusedSummary?.id, focusedDetailQuery, focusedDetailRetry, incidentDetails]);
-
-  useEffect(() => {
-    if (desktopAnalysisMode !== "tracks") return;
-    const trackingEvent = incidentReplayTracking(displayedEvent, displayedIncident);
-    if (!storedObjectTracks(trackingEvent).length) setDesktopAnalysisMode("clean");
-  }, [desktopAnalysisMode, displayedEvent, displayedIncident, setDesktopAnalysisMode]);
-
-  useEffect(() => {
-    if (desktopAnalysisMode !== "depth") return;
-    const depthConfigured = Boolean(
-      appConfig?.detector?.depth?.enabled
-      && String(appConfig?.detector?.depth?.model_path || "").trim(),
-    );
-    if (!depthConfigured) setDesktopAnalysisMode("clean");
-  }, [appConfig?.detector?.depth?.enabled, appConfig?.detector?.depth?.model_path, desktopAnalysisMode, setDesktopAnalysisMode]);
-
-  useEffect(() => {
-    const context = incidentRecordingContext(selectedEvent || focusedEvent);
+    const context = incidentRecordingContext(selectedEvent);
     if (context) onRecordingContextChange(context);
-  }, [selectedEvent?.id, focusedEvent?.id, focusedEvent?.created_at, focusedEvent?.camera_id, onRecordingContextChange]);
+  }, [selectedEvent?.id, onRecordingContextChange]);
 
-  useEffect(() => {
-    if (expandedIncidentId
-      && !sameIncidentId(retainedGallerySelectionRef.current?.id, expandedIncidentId)
-      && !sameIncidentId(linkedIncidentDetail?.id, expandedIncidentId)
-      && !visibleIncidents.some((incident) => sameIncidentId(incident.id, expandedIncidentId))) {
-      setExpandedIncidentId(null);
-    }
-  }, [expandedIncidentId, linkedIncidentDetail?.id, visibleIncidents]);
-
-  useEffect(() => {
-    function onKey(keyEvent) {
-      if (keyEvent.defaultPrevented || tabletInspectorOpen) return;
-      // Escape leaves the viewer for the gallery, the page's home.
-      // Escape in a field, or one that closes something else, is not a request to leave.
-      const typing = keyEvent.target instanceof Element && keyEvent.target.closest("input:not([type='checkbox'], [type='radio'], [type='range'], [type='button']), select, textarea, [contenteditable], [role='dialog'], [aria-modal='true']");
-      if (keyEvent.key === "Escape" && !typing && !mobileView && !galleryExpanded && !selectedEvent) {
-        keyEvent.preventDefault();
-        changeGallery(true);
-        return;
-      }
-      if (keyEvent.key === "Escape" && mobileView && expandedIncidentId && !selectedEvent) {
-        keyEvent.preventDefault();
-        setExpandedIncidentId(null);
-      }
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [expandedIncidentId, selectedEvent, galleryExpanded, tabletInspectorOpen, focusedIncident]);
-
-  function changeGallery(expanded, selectedIncident = focusedIncident) {
-    retainedGallerySelectionRef.current = selectedIncident;
-    const paging = incidentPagingRef.current;
-    const index = paging.items.findIndex((item) => sameIncidentId(item.id, selectedIncident?.id));
-    const anchor = paging.offset + Math.max(0, index);
-    galleryPageAnchorRef.current = anchor;
-    setTabletInspectorOpen(false);
-    if (expanded) {
-      // Load far enough to include the open incident, then bring it into view.
-      galleryRevealRef.current = index >= 0 ? Infinity : 0;
-      setGalleryWanted((wanted) => incidentGalleryWanted(anchor, wanted));
-      setIncidentPage(0);
-    } else {
-      setIncidentPage(Math.floor(anchor / Math.max(1, incidentPageSize)));
-      if (incidentRailListRef.current) incidentRailListRef.current.scrollTop = 0;
-    }
-    setGalleryExpanded(expanded);
-    incidentGalleryToggleRef.current?.focus({ preventScroll: true });
+  // On a desktop a picture opens the incident preview; on a phone, the incident's own page.
+  function openIncidentPage(incident) {
+    window.location.assign(appUrl(`/incidents/${encodeURIComponent(incident.id)}`));
   }
-
-  function selectGalleryIncident(incident) {
-    toggleIncident(incident.id);
-  }
-  tileHandlersRef.current = { select: !mobileView && galleryExpanded ? openIncidentOverlay : selectGalleryIncident, preview: openIncidentOverlay, review: changeReview };
-
-  function changeIncidentPage(page, { scroll = true } = {}) {
-    retainedGallerySelectionRef.current = null;
-    galleryPageAnchorRef.current = null;
-    setIncidentPage(page);
-    if (scroll && incidentRailListRef.current) incidentRailListRef.current.scrollTop = 0;
-  }
-
-  function alignIncidentList(edge) {
-    const rail = incidentRailListRef.current;
-    if (!rail) return;
-    rail.scrollTop = edge === "end" ? Math.max(0, rail.scrollHeight - rail.clientHeight) : 0;
-  }
-
-  function toggleIncident(incidentId) {
-    if (mobileView) {
-      const incident = visibleIncidents.find((candidate) => sameIncidentId(candidate.id, incidentId));
-      if (incident) window.location.assign(appUrl(`/incidents/${encodeURIComponent(incident.id)}`));
-      return;
-    }
-    if (!sameIncidentId(incidentId, linkedIncidentDetail?.id)) {
-      setLinkedIncidentDetail(null);
-      setLinkedIncidentEventId(null);
-      setLinkedIncidentError("");
-    }
-    setExpandedIncidentId(incidentId);
-  }
-
-  const focusedIndex = focusedIncident
-    ? visibleIncidents.findIndex((incident) => sameIncidentId(incident.id, focusedIncident.id))
-    : -1;
-
-  function moveFocus(direction) {
-    const step = incidentFocusStep({
-      index: focusedIndex,
-      count: visibleIncidents.length,
-      page: clampedIncidentPage,
-      pageCount: incidentPageCount,
-      direction,
-    });
-    if (!step) return;
-    if (step.index != null) {
-      setExpandedIncidentId(visibleIncidents[step.index].id);
-      return;
-    }
-    if (incidentPageEdgeRef.current || (!semanticIncidentActive && incidentLoading)) return;
-    incidentPageEdgeRef.current = step.edge;
-    changeIncidentPage(step.page, { scroll: false });
-  }
-
-  useEffect(() => {
-    const edge = incidentPageEdgeRef.current;
-    if (!edge) return undefined;
-    if (!semanticIncidentActive && incidentLoading) return undefined;
-    if (!semanticIncidentActive) {
-      const loadedOffset = Number(new URLSearchParams(incidentLoadedQueryRef.current).get("offset")) || 0;
-      if (loadedOffset !== incidentPage * incidentsPerPage) return undefined;
-    }
-    if (!visibleIncidents.length) {
-      incidentPageEdgeRef.current = null;
-      return undefined;
-    }
-    incidentPageEdgeRef.current = null;
-    const target = edge === "end" ? visibleIncidents[visibleIncidents.length - 1] : visibleIncidents[0];
-    setExpandedIncidentId(target.id);
-    const frame = window.requestAnimationFrame(() => alignIncidentList(edge));
-    return () => window.cancelAnimationFrame(frame);
-  }, [incidentLoading, incidentPage, incidentsPerPage, semanticIncidentActive, visibleIncidents]);
-
-  function selectDesktopAnalysisMode(mode) {
-    setDesktopAnalysisMode(mode);
-    setDesktopAnalysisStats(null);
-    setDesktopReplayRequest((request) => request + 1);
-  }
-
-  async function selectRelatedIncident(match) {
-    const eventId = Number(match?.event_id || match?.id);
-    if (!Number.isInteger(eventId) || eventId <= 0) return;
-    const request = ++relatedPreviewRequestRef.current;
-    setRelatedPreviewLoadingEventId(eventId);
-    setRelatedPreviewError("");
-    try {
-      const detail = await loadRelatedIncident(eventId, fetch);
-      if (request !== relatedPreviewRequestRef.current) return;
-      setRelatedPreviewIncident(detail);
-      setRelatedPreviewEventId(eventId);
-      // Keep focusedFaceEventId on the anchor incident so URL sync / Find similar
-      // do not jump to the related hit or remount into a blank investigation.
-      setDesktopAnalysisMode("clean");
-      setDesktopAnalysisStats(null);
-    } catch (error) {
-      if (request === relatedPreviewRequestRef.current) {
-        setRelatedPreviewError(error.message || "Could not load related incident. Please try again.");
-      }
-    } finally {
-      if (request === relatedPreviewRequestRef.current) setRelatedPreviewLoadingEventId(null);
-    }
-  }
-
-  function returnToSelectedIncident() {
-    relatedPreviewRequestRef.current += 1;
-    setRelatedPreviewIncident(null);
-    setRelatedPreviewEventId(null);
-    setRelatedPreviewLoadingEventId(null);
-    setRelatedPreviewError("");
-    setDesktopAnalysisMode("clean");
-    setDesktopAnalysisStats(null);
-  }
-
-  useEffect(() => {
-    if (mobileView || selectedEvent || galleryExpanded) return undefined;
-    function onIncidentArrow(event) {
-      const target = event.target;
-      if (target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName))) return;
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-      const direction = event.key === "ArrowLeft" ? -1 : 1;
-      if (!incidentFocusStep({ index: focusedIndex, count: visibleIncidents.length, page: clampedIncidentPage, pageCount: incidentPageCount, direction })) return;
-      event.preventDefault();
-      moveFocus(direction);
-    }
-    window.addEventListener("keydown", onIncidentArrow);
-    return () => window.removeEventListener("keydown", onIncidentArrow);
-  }, [mobileView, selectedEvent, galleryExpanded, focusedIndex, visibleIncidents, clampedIncidentPage, incidentPageCount, incidentLoading, semanticIncidentActive]);
+  tileHandlersRef.current = { select: mobileView ? openIncidentPage : openIncidentOverlay, preview: openIncidentOverlay, review: changeReview };
 
   function shiftIncidentDay(days) {
     const next = addDaysToDateKey(incidentDay || today, days);
@@ -1258,12 +805,11 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     </div>
   );
 
-  const tileHud = galleryMode || incidentDensity === "comfortable";
   function renderTile(incident) {
     return <IncidentTile key={incident.id} incident={incident} cameraName={cameraNameById.get(incident.camera_id) || incident.camera_id} timeZone={timeZone}
-      selected={sameIncidentId(incident.id, focusedIncident?.id)} thumbnailAnnotations={thumbnailAnnotations} thumbnailObjectFocus={thumbnailObjectFocus}
-      thumbnailObjectFocusZoom={thumbnailObjectFocusZoom} thumbnailWidth={tileThumbnailWidth} hud={tileHud}
-      reviewed={tileHud ? isReviewed(incident) : null} reviewDisabled={!canCorrectIncident} onReviewChange={reviewTile}
+      thumbnailAnnotations={thumbnailAnnotations} thumbnailObjectFocus={thumbnailObjectFocus}
+      thumbnailObjectFocusZoom={thumbnailObjectFocusZoom} thumbnailWidth={tileThumbnailWidth} hud
+      reviewed={isReviewed(incident)} reviewDisabled={!canCorrectIncident} onReviewChange={reviewTile}
       onSelect={selectTile} onOpenOverlay={previewTile} />;
   }
   // The list covers one day. Its end offers the day before, one step away.
@@ -1281,6 +827,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const galleryStatus = (
     <div className="incident-gallery-status" role="status">
       {reviewError ? <span className="incident-gallery-error">{reviewError}</span> : null}
+      {linkedIncidentError ? <span className="incident-gallery-error">{linkedIncidentError}</span> : null}
       {listUpdating ? <span>Updating…</span> : null}
       {galleryMoreError ? <><span>{galleryMoreError}</span><button type="button" onClick={() => setIncidentRefreshToken((value) => value + 1)}>Retry</button></>
         : listUpdating ? null
@@ -1357,186 +904,51 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
 
   if (!mobileView) {
     return (
-      <main className={`incidents-desktop-page with-inspector${galleryExpanded ? " gallery-expanded" : ""}`}>
+      <main className="incidents-desktop-page with-inspector gallery-expanded">
         <section className="bento-card incidents-desktop-shell">
-          {galleryExpanded || filtersPinned ? (
-            <aside className="incident-filter-pane" aria-label="Incident filters">
-              <div className="incident-filter-pane-top">
-                <div className="incident-filter-toggle compact incident-filter-segments" role="group" aria-label="Incident type filter">
-                  <button className={eventFilter === "object" ? "active" : ""} aria-pressed={eventFilter === "object"} onClick={() => setEventFilter("object")}><ScanSearch size={15} aria-hidden="true" />Objects</button>
-                  <button className={eventFilter === "motion" ? "active" : ""} aria-pressed={eventFilter === "motion"} onClick={() => { resetSemanticIncidentSearch(); setEventFilter("motion"); }}><Radar size={15} aria-hidden="true" />Motion</button>
-                </div>
-                {reviewFilterControl}
-                {semanticIncidentControl}
-                {incidentDayControl()}
+          <aside className="incident-filter-pane" aria-label="Incident filters">
+            <div className="incident-filter-pane-top">
+              <div className="incident-filter-toggle compact incident-filter-segments" role="group" aria-label="Incident type filter">
+                <button className={eventFilter === "object" ? "active" : ""} aria-pressed={eventFilter === "object"} onClick={() => setEventFilter("object")}><ScanSearch size={15} aria-hidden="true" />Objects</button>
+                <button className={eventFilter === "motion" ? "active" : ""} aria-pressed={eventFilter === "motion"} onClick={() => { resetSemanticIncidentSearch(); setEventFilter("motion"); }}><Radar size={15} aria-hidden="true" />Motion</button>
               </div>
-              <div className="incident-filter-pane-scroll">
-                {filterLists}
-              </div>
-              <div className="incident-filter-pane-foot incident-toolbar-summary" aria-label={`${activeIncidentFilterCount} active filters`}>
-                <button type="button" onClick={clearIncidentFilters} disabled={!activeIncidentFilterCount}>Clear filters{activeIncidentFilterCount ? ` (${activeIncidentFilterCount})` : ""}</button>
-              </div>
-            </aside>
-          ) : null}
+              {reviewFilterControl}
+              {semanticIncidentControl}
+              {incidentDayControl()}
+            </div>
+            <div className="incident-filter-pane-scroll">
+              {filterLists}
+            </div>
+            <div className="incident-filter-pane-foot incident-toolbar-summary" aria-label={`${activeIncidentFilterCount} active filters`}>
+              <button type="button" onClick={clearIncidentFilters} disabled={!activeIncidentFilterCount}>Clear filters{activeIncidentFilterCount ? ` (${activeIncidentFilterCount})` : ""}</button>
+            </div>
+          </aside>
 
           <div className="incidents-desktop-workspace">
-            <aside className={`incident-rail ${incidentDensity}`}>
+            <aside className="incident-rail">
               <div className="incident-rail-head">
-                <button ref={incidentGalleryToggleRef} type="button" className="incident-gallery-toggle" aria-controls="incident-results" title={galleryExpanded ? "Open the incident viewer" : "Back to the gallery (Esc)"} onClick={() => changeGallery(!galleryExpanded)}>
-                  {galleryExpanded ? <PanelLeft size={15} /> : <LayoutGrid size={15} />}
-                  {galleryExpanded ? "Open viewer" : "Gallery"}
-                </button>
-                {galleryExpanded ? (
-                  <>
-                    <span className="shown-bubble">{displayedIncidentTotal} {semanticIncidentActive ? "matches" : "shown"}</span>
-                    {bulkReviewControl}
-                    <label className="incident-gallery-columns">
-                      <span>Per row</span>
-                      <input type="range" min={2} max={8} step={1} value={galleryColumns} onChange={(event) => setStoredGalleryColumns(incidentGalleryColumns(event.target.value))} aria-label="Incidents per row" style={{ "--fill": `${(galleryColumns - 2) / 6 * 100}%` }} />
-                      <output>{galleryColumns}</output>
-                    </label>
-                  </>
-                ) : (
-                  <button type="button" className="incident-filter-pin" aria-pressed={filtersPinned} onClick={() => setFiltersPinned((pinned) => !pinned)}>
-                    <SlidersHorizontal size={15} />Filters{activeIncidentFilterCount ? ` (${activeIncidentFilterCount})` : ""}
-                  </button>
-                )}
-                <div className="density-control" aria-label="Thumbnail density" hidden={galleryExpanded}>
-                  <button type="button" className={incidentDensity === "compact" ? "active" : ""} aria-pressed={incidentDensity === "compact"} onClick={() => setIncidentDensity("compact")} title="List view" aria-label="List view"><Rows3 size={15} /></button>
-                  <button type="button" className={incidentDensity === "comfortable" ? "active" : ""} aria-pressed={incidentDensity === "comfortable"} onClick={() => setIncidentDensity("comfortable")} title="Grid view" aria-label="Grid view"><Grid2X2 size={15} /></button>
-                </div>
+                <span className="shown-bubble">{displayedIncidentTotal} {semanticIncidentActive ? "matches" : "shown"}</span>
+                {bulkReviewControl}
+                <label className="incident-gallery-columns">
+                  <span>Per row</span>
+                  <input type="range" min={2} max={8} step={1} value={galleryColumns} onChange={(event) => setStoredGalleryColumns(incidentGalleryColumns(event.target.value))} aria-label="Incidents per row" style={{ "--fill": `${(galleryColumns - 2) / 6 * 100}%` }} />
+                  <output>{galleryColumns}</output>
+                </label>
               </div>
-              <div id="incident-results" className={`incident-rail-list${listUpdating ? " updating" : ""}`} aria-busy={listUpdating} ref={incidentRailListRef} aria-label="Incidents" onKeyDown={galleryExpanded ? onGalleryKeyDown : undefined} onScroll={galleryExpanded ? loadMoreGalleryIfNearEnd : undefined} onWheel={() => { galleryRevealRef.current = 0; }} onPointerDown={() => { galleryRevealRef.current = 0; }} style={galleryExpanded ? { "--incident-gallery-columns": galleryColumns } : undefined}>
-                {displayedIncidentLoading && !galleryIncidents.length ? <div className="empty-state">{semanticIncidentActive ? "Searching indexed incidents..." : "Loading incidents..."}</div> : null}
-                {!galleryIncidents.length && displayedIncidentError ? <div className="empty-state">{displayedIncidentError}</div> : null}
-                {galleryIncidents.length ? pagedIncidents.map(renderTile) : null}
-                {!displayedIncidentLoading && !displayedIncidentError && !galleryIncidents.length ? (
+              <div id="incident-results" className={`incident-rail-list${listUpdating ? " updating" : ""}`} aria-busy={listUpdating} ref={incidentRailListRef} aria-label="Incidents" onKeyDown={onGalleryKeyDown} onScroll={loadMoreGalleryIfNearEnd} style={{ "--incident-gallery-columns": galleryColumns }}>
+                {displayedIncidentLoading && !visibleIncidents.length ? <div className="empty-state">{semanticIncidentActive ? "Searching indexed incidents..." : "Loading incidents..."}</div> : null}
+                {!visibleIncidents.length && displayedIncidentError ? <div className="empty-state">{displayedIncidentError}</div> : null}
+                {visibleIncidents.length ? visibleIncidents.map(renderTile) : null}
+                {!displayedIncidentLoading && !displayedIncidentError && !visibleIncidents.length ? (
                   <div className="empty-state">
                     {linkedIncidentLoading
                       ? "Opening linked incident…"
-                      : linkedIncidentError
-                        ? linkedIncidentError
-                        : (semanticIncidentActive ? "No semantic matches for the selected filters." : "No other incidents.")}
+                      : (semanticIncidentActive ? "No semantic matches for the selected filters." : "No other incidents.")}
                   </div>
                 ) : null}
               </div>
-              {galleryExpanded ? (
-                galleryStatus
-              ) : (
-                <div className={`incident-pager ${displayedIncidentTotal > incidentsPerPage ? "" : "placeholder"}`} aria-label="Incident pages" aria-hidden={displayedIncidentTotal <= incidentsPerPage}>
-                  <button type="button" onClick={() => changeIncidentPage(Math.max(0, incidentPage - 1))} disabled={clampedIncidentPage === 0}>Prev</button>
-                  <span>{clampedIncidentPage + 1} / {incidentPageCount}</span>
-                  <button type="button" onClick={() => changeIncidentPage(Math.min(incidentPageCount - 1, incidentPage + 1))} disabled={clampedIncidentPage >= incidentPageCount - 1}>Next</button>
-                </div>
-              )}
+              {galleryStatus}
             </aside>
-
-            <section className="incident-investigation" inert={galleryExpanded} aria-hidden={galleryExpanded}>
-              <div className="incident-desktop-focus">
-                <div className="incident-focus-actions">
-                  <button ref={tabletInspectorToggleRef} type="button" className="incident-inspector-toggle" onClick={() => setTabletInspectorOpen((open) => !open)} aria-expanded={tabletInspectorOpen} aria-controls="incident-inspector" disabled={!displayedIncident}>Details</button>
-                  {incidentReturnPath(window.location.search) ? <button type="button" className="incident-return-close" onClick={closeOpenedIncident} aria-label="Close incident"><X size={18} /></button> : null}
-                </div>
-                {focusedIncident ? (
-                  <>
-                    <button type="button" className="incident-focus-arrow previous" onClick={() => moveFocus(-1)} disabled={!incidentFocusStep({ index: focusedIndex, count: visibleIncidents.length, page: clampedIncidentPage, pageCount: incidentPageCount, direction: -1 })} title="Previous incident" aria-label="Previous incident"><ChevronLeft size={26} /></button>
-                    <button type="button" className="incident-focus-arrow next" onClick={() => moveFocus(1)} disabled={!incidentFocusStep({ index: focusedIndex, count: visibleIncidents.length, page: clampedIncidentPage, pageCount: incidentPageCount, direction: 1 })} title="Next incident" aria-label="Next incident"><ChevronRight size={26} /></button>
-                  </>
-                ) : null}
-                {displayedIncident ? (
-                  <>{focusedDetailLoading && !relatedPreviewIncident ? <div className="incident-focus-load-status" role="status">Loading full incident evidence…</div> : null}{focusedDetailError && !relatedPreviewIncident ? <div className="incident-focus-load-error" role="alert"><span>{focusedDetailError}</span><button type="button" onClick={() => setFocusedDetailRetry((value) => value + 1)}>Retry</button></div> : null}<IncidentCard
-                    key={`${focusedIncident?.id || "none"}:${displayedIncident.id || displayedIncident.representative_event_id}`}
-                    incident={displayedIncident}
-                    scenePlayback={scenePlayback}
-                    timeZone={timeZone}
-                    expanded
-                    thumbnailAnnotations={thumbnailAnnotations}
-                    thumbnailObjectFocus={thumbnailObjectFocus}
-                    thumbnailObjectFocusZoom={thumbnailObjectFocusZoom}
-                    desktopWorkspace
-                    zones={(appConfig?.cameras || []).find((camera) => camera.id === displayedIncident.camera_id)?.zones}
-                    analysisMode={desktopAnalysisMode}
-                    depthLayer={desktopDepthLayer}
-                    replayRequest={desktopReplayRequest}
-                    observationPreviewRequest={relatedPreviewIncident ? null : observationPreviewRequest}
-                    selectedObjectIndex={relatedPreviewIncident ? null : (selectedVisualObject?.objectIndex ?? findSimilarObject?.objectIndex ?? null)}
-                    onSelectObject={relatedPreviewIncident ? null : ((selection) => {
-                      setSelectedVisualObject(selection);
-                      if (!selection) {
-                        setFindSimilarObject(null);
-                        return;
-                      }
-                      // Main-viewer object click is an explicit Find similar action.
-                      setFindSimilarObject(selection);
-                      setTabletInspectorOpen(true);
-                    })}
-                    onReturnToSelected={relatedPreviewIncident ? returnToSelectedIncident : null}
-                    onAnalysisStats={setDesktopAnalysisStats}
-                    onToggle={toggleIncident}
-                    onPreviewChange={relatedPreviewIncident ? undefined : setFocusedFaceEventId}
-                    onImageSize={setFocusedImageSize}
-                  /></>
-                ) : (
-                  <div className="empty-state">
-                    {linkedIncidentLoading
-                      ? "Opening linked incident…"
-                      : (linkedIncidentError || "No incidents match the current filters.")}
-                  </div>
-                )}
-              </div>
-            </section>
-
-            {tabletInspectorOpen ? <button type="button" className="incident-inspector-backdrop" onClick={() => closeTabletInspector()} aria-label="Close incident details" /> : null}
-            <IncidentInspector
-              open={tabletInspectorOpen}
-              incident={displayedIncident}
-              scenePlayback={scenePlayback}
-              faceEvent={displayedEvent}
-              searchEvent={findSimilarEvent}
-              anchorEventId={findSimilarEventId}
-              visualAnchorEventId={visualFindSimilarEventId}
-              appearanceAnchorEventId={findSimilarEventId}
-              selectedRelatedEventId={relatedPreviewEventId}
-              relatedLoadingEventId={relatedPreviewLoadingEventId}
-              relatedError={relatedPreviewError}
-              cameraNameById={cameraNameById}
-              appConfig={appConfig}
-              timeZone={timeZone}
-              imageSize={focusedLoadedImageSize}
-              analysisMode={desktopAnalysisMode}
-              depthLayer={desktopDepthLayer}
-              analysisStats={desktopAnalysisStats}
-              analysisPanel={!galleryExpanded && displayedIncident?.incident_id ? <IncidentAnalysisStatus key={displayedIncident.incident_id} incidentId={displayedIncident.incident_id} autoStart={false} embedded onDetail={(detail) => {
-                const query = incidentDetailQuery(detail);
-                setIncidentDetails((current) => Number(current[query]?.revision) > Number(detail.revision) ? current : { ...current, [query]: detail });
-                setRelatedPreviewIncident((current) => current?.incident_id === detail.incident_id && Number(current.revision) <= Number(detail.revision) ? detail : current);
-              }} /> : null}
-              selectedObjectIndex={selectedVisualObject?.objectIndex ?? null}
-              findSimilarObjectIndex={findSimilarObject?.objectIndex ?? null}
-              onSelectObject={setSelectedVisualObject}
-              onSelectObservation={(observation) => { if (observation.event_id) setObservationPreviewRequest({ eventId: observation.event_id }); }}
-              onSceneChanged={(detail) => {
-                incidentDetailCacheRef.current.clear();
-                setIncidentDetails((current) => ({ ...current, [incidentDetailQuery(detail)]: detail }));
-                setLinkedIncidentDetail(detail); setExpandedIncidentId(detail.id);
-                setIncidentRefreshToken((value) => value + 1);
-              }}
-              onFindSimilar={(selection) => {
-                if (selection?.eventId) setObservationPreviewRequest({ eventId: selection.eventId });
-                // Find similar runs only from an explicit Find similar control.
-                setFindSimilarObject(selection);
-                if (selection) {
-                  setSelectedVisualObject(selection);
-                  setTabletInspectorOpen(true);
-                }
-              }}
-              onAnalysisModeChange={selectDesktopAnalysisMode}
-              onDepthLayerChange={setDesktopDepthLayer}
-              onRelatedSelect={selectRelatedIncident}
-              onRelatedReturn={returnToSelectedIncident}
-              onClose={() => closeTabletInspector()}
-              onAskAssistant={onAskAssistant}
-            />
           </div>
         </section>
         {/* The same incident overlay the Live page opens. */}
@@ -1574,7 +986,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         <div id="incident-results" className={`incident-gallery incident-phone-gallery${listUpdating ? " updating" : ""}`} aria-busy={listUpdating} aria-label="Incidents" onKeyDown={onGalleryKeyDown}>
           {displayedIncidentLoading && !visibleIncidents.length ? <div className="empty-state">{semanticIncidentActive ? "Searching indexed incidents..." : "Loading incidents..."}</div> : null}
           {!visibleIncidents.length && displayedIncidentError ? <div className="empty-state">{displayedIncidentError}</div> : null}
-          {visibleIncidents.length ? pagedIncidents.map(renderTile) : null}
+          {visibleIncidents.length ? visibleIncidents.map(renderTile) : null}
           {!displayedIncidentLoading && !displayedIncidentError && !visibleIncidents.length ? <div className="empty-state">{semanticIncidentActive ? "No semantic matches for the selected filters." : "No incidents match the current filters."}</div> : null}
         </div>
         {galleryStatus}
