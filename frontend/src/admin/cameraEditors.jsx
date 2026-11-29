@@ -16,6 +16,7 @@ export function defaultCamera(cameras, seed = {}) {
     live_view: structuredClone(seed.live_view || {
       main: { fit: "cover", focal_x: 50, focal_y: 50, zoom: 1 },
       live: { fit: "cover", focal_x: 50, focal_y: 50, zoom: 1 },
+      lens: { projection: "standard", fov_degrees: 180, center_x: 50, center_y: 50, radius: 50 },
     }),
     record: seed.record ?? true,
     record_sub: seed.record_sub ?? false,
@@ -117,6 +118,9 @@ export function LiveViewFramingEditor({ camera, onChange }) {
   const framing = normalizedLiveFraming(camera, source);
   const sourceName = source === "main" ? "Main" : "Sub";
   const update = (field, value) => onChange(["live_view", source, field], value);
+  const lens = camera.live_view?.lens || {};
+  const fisheye = lens.projection === "fisheye";
+  const updateLens = (field, value) => onChange(["live_view", "lens", field], value);
 
   useEffect(() => {
     setSource(camera.live_stream_url ? "live" : "main");
@@ -159,6 +163,18 @@ export function LiveViewFramingEditor({ camera, onChange }) {
           </div>
         </section>
         <label className="live-framing-field"><span>Display zoom (×)</span><input type="number" size="5" min="1" max="3" step="0.05" value={framing.zoom.toFixed(2)} onChange={(event) => update("zoom", Number(event.target.value))} /></label>
+        <h4>Lens</h4>
+        <label className="live-framing-field live-framing-fill"><span>Picture shape</span>
+          <select value={fisheye ? "fisheye" : "standard"} onChange={(event) => updateLens("projection", event.target.value)}>
+            <option value="standard">Standard</option>
+            <option value="fisheye">Round fisheye (flatten when viewing)</option>
+          </select>
+        </label>
+        {fisheye ? <>
+          <label className="live-framing-field"><span>Field of view (°)</span><input type="number" size="5" min="90" max="220" step="1" value={lens.fov_degrees ?? 180} onChange={(event) => updateLens("fov_degrees", Number(event.target.value))} /></label>
+          <label className="live-framing-field"><span>Circle radius (% of width)</span><input type="number" size="5" min="10" max="100" step="0.5" value={lens.radius ?? 50} onChange={(event) => updateLens("radius", Number(event.target.value))} /></label>
+          <p className="settings-help">Live view and Timeline playback show a flattened picture you can drag to look around. Recordings, snapshots and detection keep the round picture. The framing controls above apply only to the round picture.</p>
+        </> : null}
       </div>
     </div>
   </section>;

@@ -168,6 +168,7 @@ class ConfigRoutesTest(unittest.TestCase):
         self.assertEqual(payload["cameras"][0]["live_view"], {
             "main": {"fit": "cover", "focal_x": 50.0, "focal_y": 50.0, "zoom": 1.0},
             "live": {"fit": "cover", "focal_x": 50.0, "focal_y": 50.0, "zoom": 1.0},
+            "lens": {"projection": "standard", "fov_degrees": 180.0, "center_x": 50.0, "center_y": 50.0, "radius": 50.0},
         })
 
     def test_multiple_masked_api_tokens_round_trip_through_config_put(self) -> None:

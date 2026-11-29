@@ -603,11 +603,30 @@ class CameraViewFrameConfig(BaseModel):
     zoom: float = Field(default=1.0, ge=1.0, le=3.0)
 
 
+class CameraLensConfig(BaseModel):
+    """Display-only lens description for a camera that sends a round fisheye image.
+
+    The viewer flattens the picture in the browser. Recordings, snapshots and
+    detection keep the image exactly as the camera sends it.
+    """
+
+    projection: Literal["standard", "fisheye"] = "standard"
+    # Angle the image circle covers, edge to edge.
+    fov_degrees: float = Field(default=180.0, ge=90.0, le=220.0)
+    # Image circle centre and radius, as percentages of the frame width
+    # (centre_y of the frame height). A 180-degree circle that spans the
+    # frame width and is cut at the top and bottom has radius 50.
+    center_x: float = Field(default=50.0, ge=0.0, le=100.0)
+    center_y: float = Field(default=50.0, ge=0.0, le=100.0)
+    radius: float = Field(default=50.0, ge=10.0, le=100.0)
+
+
 class CameraLiveViewConfig(BaseModel):
     """Presentation framing kept separate for Main and Sub streams."""
 
     main: CameraViewFrameConfig = Field(default_factory=CameraViewFrameConfig)
     live: CameraViewFrameConfig = Field(default_factory=CameraViewFrameConfig)
+    lens: CameraLensConfig = Field(default_factory=CameraLensConfig)
 
 
 WHISPER_DEFAULT_MODEL_BY_DEVICE: dict[str, str] = {"CPU": "base.en", "GPU": "small.en"}

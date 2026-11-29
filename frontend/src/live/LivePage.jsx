@@ -29,6 +29,7 @@ import { liveCustomDropTarget, liveCustomGridMetrics, liveCustomTilePlacement, m
 import { focusedLiveCameraId, liveActivityQuickFilter, liveActivityQuickSelection, liveDensityPage, normalizedLiveDensity, orderedLiveCamerasForFocus, uniformLiveGridLayout } from "../liveWorkspace.mjs";
 import { cameraCaptureConnectivity, cameraTileLiveState } from "../cameraConnectivity.mjs";
 import { liveFramingStyle } from "../liveFraming.mjs";
+import { FisheyeView } from "../shared/FisheyeView.jsx";
 import { focusLiveMosaicLayout, focusedLiveCameraId as validFocusCameraId } from "../liveFocusLayout.mjs";
 import { detectionStatus, recordingStatus } from "../liveCameraStatus.mjs";
 import { createIncidentPageCache, encodeIncidentFilterValue, incidentDetailQuery, incidentThumbnailPageSize, incidentsNewestFirst, retainFocusedIncident } from "../incidentNavigation.mjs";
@@ -555,6 +556,7 @@ export function CameraTile({ camera, timeZone, refresh, onOpen, onPreviewOpen, o
                 />
               </div>
             ) : null}
+            <FisheyeView camera={camera} />
           </>
         )}
         <button
@@ -820,6 +822,7 @@ export function LiveCameraOverlay({ camera, timeZone, onClose, onClosed, mode = 
               </div>
             </>
           ) : null}
+          <FisheyeView camera={camera} interactive={!preview} />
         </div>
       </section>
     </div>
