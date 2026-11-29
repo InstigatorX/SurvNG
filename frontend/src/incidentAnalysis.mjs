@@ -36,6 +36,7 @@ export function createIncidentAnalysisViewer({ incidentId, fetch, request, onCha
   let nextPollAt = 0, lastAdmissionAt = -Infinity;
   // Counts explicit starts. An answer read before one is older than what the
   // start returned and must not replace it.
+  let wasWorking = false;
   let generation = 0;
   // While a start is in flight no status is read: the server may answer such
   // a read from before the start, and it would arrive looking current.
@@ -63,9 +64,14 @@ export function createIncidentAnalysisViewer({ incidentId, fetch, request, onCha
         catch (error) { admissionFailed = true; throw error; }
       }
       if (disposed || !visible() || started !== generation) return;
-      terminal = !data.enabled || TERMINAL.has(data.status) || (!activated && data.status === "deferred");
+      // Work that is queued or running is followed to its end even where
+      // nothing can be asked for here (automatic analysis): otherwise the page
+      // would say "queued" until reloaded and never load the new details.
+      const working = ACTIVE.has(data.status);
+      terminal = TERMINAL.has(data.status) || (!working && (!data.enabled || (!activated && data.status === "deferred")));
       report(data);
-      if (data.enabled && data.status !== "deferred") onProgress?.(data);
+      if (data.status !== "deferred" && (data.enabled || working || wasWorking)) onProgress?.(data);
+      wasWorking = working;
       nextPollAt = now() + 5000;
     } catch (error) {
       if (disposed || error.name === "AbortError" || started !== generation) return;

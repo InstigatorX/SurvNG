@@ -158,3 +158,23 @@ console.log("Incident analysis admission, deduplication, visibility, renewal, te
   assert.equal(calls.at(-1), "GET /api/incidents/scene%2Fone/analysis", "and reading resumes afterwards");
   second.dispose();
 }
+
+// Automatic analysis (nothing to ask for here) is still followed while it works, and its result is fetched.
+{
+  let status = "queued", time = 9000;
+  const calls = [], changes = [], progress = [];
+  const fetch = async (url, options) => { calls.push(options?.method || "GET"); return { ok: true, json: async () => ({ mode: "eager", enabled: false, status, episodes: [] }) }; };
+  const viewer = createIncidentAnalysisViewer({ incidentId: "scene/one", fetch, request: createAnalysisRequester(fetch, () => time), visible: () => true, now: () => time,
+    autoStart: false, onChange: (value) => changes.push(value), onProgress: (value) => progress.push(value.status) });
+  await viewer.poll();
+  time += 6000; status = "running";
+  await viewer.poll();
+  time += 6000; status = "complete";
+  await viewer.poll();
+  assert.deepEqual(changes.map((change) => change.status), ["queued", "running", "complete"]);
+  assert.deepEqual(progress, ["queued", "running", "complete"], "the finished details are fetched once it completes");
+  time += 6000;
+  await viewer.poll();
+  assert.deepEqual(calls, ["GET", "GET", "GET"], "nothing is requested, and reading stops once it is finished");
+  viewer.dispose();
+}
