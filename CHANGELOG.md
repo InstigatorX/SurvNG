@@ -30,9 +30,10 @@
   and the Live page) now opens the gallery on that incident's day with the
   incident's preview open, on desktop as on a phone. Closing the preview
   leaves the gallery, or goes back to the page named by `return_to`. Old links
-  keep working. Depth replay, the Related incidents and cross-camera trace
-  panels, **Ask assistant**, the technical details block, snapshot download
-  and the zones overlay were only in the viewer and have no replacement yet.
+  keep working. Replay analysis, depth replay, related incidents, zoom and the
+  zones overlay move to the incident page (see above); the cross-camera trace
+  panel, **Ask assistant**, the technical details block and snapshot download
+  were only in the viewer and have no replacement yet.
 - **Plainer names for the stationary-object settings.** In Object Detection
   and on each camera's Motion/Object tab, "Repeated scene context" is now
   **Parked and fixed objects** (Enforce, Shadow, Off), "Stationary subject
