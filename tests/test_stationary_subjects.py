@@ -1334,3 +1334,142 @@ def test_recovered_times_are_not_written_until_the_subject_changes(tmp_path):
     assert _stored_epochs(store) == memory._subjects[0].sighting_epochs
     store._scene_context_memories.clear()
     assert _subjects(store.scene_context_memory("gate")) == _subjects(memory)
+
+
+# The event-level record of a detector-ineligible track, as recorded
+# consensus builds it: ``temporal_consensus`` is false because the track is
+# not admissible (here: outside every incident zone), however consistent its
+# samples are.
+_EVENT_OFFSETS = (-1.0, -0.5, 0.0, 0.5, 1.0, 2.0)
+
+
+def _event_record(*, eligible, offsets=_EVENT_OFFSETS, step=0.0, label="car"):
+    import numpy as np
+
+    from survng.app.motion_pipeline.recorded_evidence import (
+        _RecordedDetectionSample,
+        _temporal_consensus,
+    )
+
+    samples = []
+    for index, offset in enumerate(offsets):
+        x = 20.0 + index * step + (index % 2) * 0.1
+        detected = {
+            "label": label, "confidence": 0.9,
+            "box": {"x1": x, "y1": 20.0, "x2": x + 40.0, "y2": 60.0},
+            "detection_frame_width": 200, "detection_frame_height": 200,
+            "confidence_threshold": 0.5, "confidence_eligible": True,
+            "temporal_candidate_eligible": True, "temporal_candidate_threshold": 0.25,
+            "incident_eligible": eligible, "spatial_zone_eligible": eligible,
+        }
+        samples.append(_RecordedDetectionSample(
+            offset=offset, frame=np.full((200, 200, 3), 80, dtype=np.uint8),
+            objects=[detected], recording_path="sample.mp4",
+        ))
+    _selected, objects = _temporal_consensus(samples, minimum_confirmations=2)
+    return next(item for item in objects if item.get("label") == label)
+
+
+def _ineligible_priors(attributor, count, *, start=1000.0):
+    """Per-sample observations of the ignore-zone car learn it, one per event."""
+    for index in range(count):
+        _sighting(attributor, f"night-{index}", start + index * 60.0, incident_eligible=False)
+
+
+@pytest.mark.parametrize("priors", [0, 1, 2, 3, 5, 6, 15])
+def test_an_ignore_zone_car_has_the_event_level_role_its_memory_gives(priors, tmp_path):
+    store = EventStore(tmp_path)
+    attributor = ObjectActivityAttributor(
+        "enforce", memory=store.scene_context_memory("gate"), camera_id="gate",
+    )
+    _ineligible_priors(attributor, priors)
+    record = _event_record(eligible=False)
+    assert record["temporal_consensus"] is False
+    assert record["incident_ineligible_reasons"] == ["outside_incident_zone"]
+    twin = _event_record(eligible=True)
+    assert twin["temporal_consensus"] is True
+
+    admission = attributor.admit([record], {}, event_key="night-event", observed_at_epoch=2000.0)[0]
+
+    # The same still track, admissible, would have this role from memory.
+    expected = "scene_context" if priors >= 2 else "indeterminate"
+    assert admission.attribution.role.value == expected
+    assert admission.attribution.evidence.scene_context_memory_sightings == priors
+    # It stays ineligible: never admitted, never a (counterfactual) suppression.
+    assert admission.detector_eligible is False
+    assert admission.admitted is False
+    assert admission.counterfactual_suppressed is False
+    assert admission.reason == "detector_ineligible"
+    stored = admission.stored_observation()
+    assert stored["incident_eligible"] is False
+    assert stored["incident_ineligible_reasons"] == ["outside_incident_zone"]
+    assert attributor.status()["enforced_suppressions"] == 0
+
+
+def test_an_unconfirmed_single_ignore_zone_detection_is_never_learned(tmp_path):
+    store = EventStore(tmp_path)
+    memory = store.scene_context_memory("gate")
+    attributor = ObjectActivityAttributor("enforce", memory=memory, camera_id="gate")
+    for index in range(4):
+        record = _event_record(eligible=False, offsets=(0.0,))
+        assert record["temporal_track_observations"] == 1
+        admission = attributor.admit(
+            [record], {}, event_key=f"single-{index}", observed_at_epoch=1000.0 + index * 60.0,
+        )[0]
+        assert admission.attribution.role.value == "indeterminate"
+        # Nor from its single per-sample observation.
+        _sighting(attributor, f"single-{index}", 1000.0 + index * 60.0, incident_eligible=False,
+                  temporal_consensus=False, temporal_track_observations=1)
+
+    assert memory.count("gate") == 0
+    assert memory.writes == 0
+
+
+def test_a_moving_ignore_zone_object_is_never_scene_context(tmp_path):
+    store = EventStore(tmp_path)
+    memory = store.scene_context_memory("gate")
+    attributor = ObjectActivityAttributor("enforce", memory=memory, camera_id="gate")
+    _ineligible_priors(attributor, 8)
+    record = _event_record(eligible=False, step=4.0)  # 20 px across the event
+
+    admission = attributor.admit([record], {}, event_key="leaving", observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.role.value == "active"
+    assert admission.admitted is False
+    assert admission.reason == "detector_ineligible"
+
+
+def test_removing_the_ignore_zone_finds_the_car_already_known(tmp_path):
+    store = EventStore(tmp_path)
+    memory = store.scene_context_memory("gate")
+    attributor = ObjectActivityAttributor("enforce", memory=memory, camera_id="gate")
+    for index in range(3):
+        key, epoch = f"night-{index}", 1000.0 + index * 60.0
+        _sighting(attributor, key, epoch, incident_eligible=False)
+        attributor.admit([_event_record(eligible=False)], {}, event_key=key, observed_at_epoch=epoch)
+
+    # The event-level record of the same event is not another sighting.
+    assert memory._subjects[0].stable_event_keys == ["night-0", "night-1", "night-2"]
+    # The zone is removed: the car is admissible but already known.
+    admission = attributor.admit(
+        [_event_record(eligible=True)], {}, event_key="morning", observed_at_epoch=2000.0,
+    )[0]
+
+    assert admission.attribution.role.value == "scene_context"
+    assert admission.attribution.evidence.scene_context_memory_sightings == 3
+    assert admission.admitted is False
+    assert admission.reason == "stationary_scene_context"
+
+
+def test_an_auxiliary_detection_is_not_judged_on_its_samples(tmp_path):
+    store = EventStore(tmp_path)
+    attributor = ObjectActivityAttributor(
+        "enforce", memory=store.scene_context_memory("gate"), camera_id="gate",
+    )
+    _ineligible_priors(attributor, 3)
+    record = {**_event_record(eligible=False), "auxiliary_detection": True}
+
+    admission = attributor.admit([record], {}, event_key="aux", observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.role.value == "indeterminate"
+    assert admission.admitted is False

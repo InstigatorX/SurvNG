@@ -605,9 +605,10 @@ class ObjectActivityAttributor:
                 observation, motion, self._estimate_support(observation)[0]
             )
         )
+        consistent_track = self._consistent_track(observation)
         stable = bool(
             can_be_still
-            and observation.get("temporal_consensus") is True
+            and consistent_track
             and motion.stable(
                 maximum_displacement_ratio=stable_displacement,
                 maximum_path_ratio=stable_extent,
@@ -616,7 +617,7 @@ class ObjectActivityAttributor:
         )
         stable_observation = bool(
             can_be_still
-            and observation.get("temporal_consensus") is True
+            and consistent_track
             and motion.temporal_evidence_available
             and motion.displacement_ratio <= stable_displacement
             and motion.movement_extent_ratio <= stable_extent
@@ -629,9 +630,30 @@ class ObjectActivityAttributor:
                 motion=motion,
                 stable=stable,
                 stable_observation=stable_observation,
+                consistent_track=consistent_track,
                 event_key=event_key,
                 observed_at_epoch=observed_at_epoch,
             )
+
+    @staticmethod
+    def _consistent_track(observation: Mapping[str, Any]) -> bool:
+        """Whether a track's samples may show it still across its event.
+
+        Recorded consensus also requires an admissible track, with an
+        observation in an incident zone and its confirmations at the
+        confidence floor, so a detector-ineligible track fails it however
+        consistent its samples are. Such a record is judged on its samples,
+        as the per-sample observations of the same track already are, and
+        still needs two of them. Its role is audit only: a detector-ineligible
+        object is never admitted or suppressed (_admit_one).
+        """
+        return bool(
+            observation.get("temporal_consensus") is True
+            or (
+                observation.get("incident_eligible") is False
+                and observation.get("auxiliary_detection") is not True
+            )
+        )
 
     def _attribute_stable(
         self,
@@ -641,6 +663,7 @@ class ObjectActivityAttributor:
         motion: TemporalObjectMotionEvidence,
         stable: bool,
         stable_observation: bool,
+        consistent_track: bool,
         event_key: str,
         observed_at_epoch: float,
     ) -> ObjectActivityAttribution:
@@ -659,6 +682,7 @@ class ObjectActivityAttributor:
             raw_displacement=raw_displacement,
             rejected_points=rejected_points,
             stable_observation=stable_observation,
+            consistent_track=consistent_track,
             event_key=event_key,
             observed_at_epoch=observed_at_epoch,
         )
@@ -826,6 +850,7 @@ class ObjectActivityAttributor:
         raw_displacement: float | None,
         rejected_points: int | None,
         stable_observation: bool,
+        consistent_track: bool,
         event_key: str,
         observed_at_epoch: float,
     ) -> tuple[bool, int, float | None, tuple[float, float, float, float] | None]:
@@ -844,7 +869,7 @@ class ObjectActivityAttributor:
         if not (
             not stable_observation
             and motion.normalized_box is not None
-            and observation.get("temporal_consensus") is True
+            and consistent_track
             and motion.temporal_evidence_available
             and motion.track_observations <= KNOWN_SUBJECT_JITTER_MAX_TRACK_OBSERVATIONS
             and not motion.zone_entry
