@@ -19,6 +19,13 @@ const server = createServer(async (req, res) => {
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+// The storyline starts closed; these checks cover it open unless they say otherwise.
+const plainPage = browser.newPage.bind(browser);
+browser.newPage = async (options) => {
+  const page = await plainPage(options);
+  await page.addInitScript(() => { if (!sessionStorage.getItem("storyline-default")) localStorage.setItem("survng.incidentStoryline", "open"); });
+  return page;
+};
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800"><rect width="1280" height="800" fill="#30483d"/></svg>';
 
 // Legacy notification-only incident: no scene objects or episodes, people from faces.
@@ -583,7 +590,92 @@ async function reviewLayoutChecks() {
   await page.close();
 }
 
+// Analysis can be started from its chip, the picture keeps its own shape, the
+// side panel rolls to a new height, and the storyline starts closed.
+async function reviewToolsChecks() {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(10000);
+  // Undo the suite-wide "open" once, then leave the stored choice to the page.
+  await page.addInitScript(() => { if (!sessionStorage.getItem("storyline-default")) { sessionStorage.setItem("storyline-default", "1"); localStorage.removeItem("survng.incidentStoryline"); } });
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const incident = storyIncident();
+  const posts = [];
+  // Side Yard never got a job; the other views are done.
+  const episodes = incident.episodes.map((episode) => ({ episode_id: episode.id, camera_id: episode.camera_id, admission: episode.camera_id === "side-yard" ? null : "automatic",
+    status: episode.camera_id === "side-yard" ? "unavailable" : "complete", restartable: episode.camera_id === "side-yard", can_start: episode.camera_id === "side-yard" }));
+  let analysis = { status: "partial", mode: "eager", enabled: false, remaining: 0, episodes };
+  // A 4:3 picture, while the fixture's detection frames are 16:9.
+  const tall = '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect width="800" height="600" fill="#30483d"/></svg>';
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
+    if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
+    if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision }, camera_name: "Front Driveway" } });
+    if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: queueFor(incident.incident_id) });
+    if (path.endsWith("/analysis")) {
+      if (route.request().method() === "POST") {
+        posts.push(url.search);
+        if (url.searchParams.get("restart") === "true") {
+          analysis = { ...analysis, status: "queued", enabled: true, episodes: episodes.map((episode) => episode.camera_id === "side-yard"
+            ? { ...episode, admission: "demand", status: "queued", restartable: false, can_start: false } : episode) };
+        }
+      }
+      return route.fulfill({ json: analysis });
+    }
+    if (path.includes("/incidents/observations/") || path.endsWith(".jpg")) return route.fulfill({ contentType: "image/svg+xml", body: tall });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(`${origin}/survng/incidents/${incident.incident_id}`);
+  await page.getByRole("heading", { name: "Why this is an incident" }).waitFor();
+
+  // The storyline is closed until asked for, and remembers being opened.
+  const storyline = page.getByRole("button", { name: /^Storyline/ });
+  assert.equal(await storyline.getAttribute("aria-expanded"), "false");
+  assert.equal(await page.locator(".story-bar").count(), 0);
+  assert.match(await storyline.innerText(), /3 camera views/);
+  await storyline.click();
+  await page.locator(".story-bar").first().waitFor();
+  assert.equal(await page.evaluate(() => localStorage.getItem("survng.incidentStoryline")), "open");
+  await storyline.click();
+  assert.equal(await page.locator(".story-bar").count(), 0);
+
+  // The picture is shown in its own 4:3 shape, not stretched to the 16:9 detection frame.
+  await page.waitForFunction(() => { const image = document.querySelector(".story-frame-image img"); return image?.complete && image.naturalWidth === 800; });
+  await page.waitForFunction(() => { const box = document.querySelector(".story-frame-image").getBoundingClientRect(); return Math.abs(box.width / box.height - 4 / 3) < 0.02; });
+
+  // The view that was never analyzed says so on a button; pressing it asks for the work.
+  const chip = page.getByRole("button", { name: /Side Yard not analyzed/ });
+  await chip.waitFor();
+  assert.equal(await page.locator(".story-chip.action").count(), 1, "finished views offer nothing to start");
+  await chip.click();
+  await page.locator(".story-chip", { hasText: "Side Yard analysis queued" }).waitFor();
+  assert.deepEqual(posts, ["?restart=true"]);
+  assert.equal(await page.locator(".story-chip.action").count(), 0);
+
+  // Opening the correction rolls the panel to its new height; what is below follows instead of jumping.
+  await page.locator(".story-card").first().click();
+  const aside = page.getByRole("complementary", { name: "Selected sighting" });
+  await aside.getByRole("button", { name: "Correct this object" }).waitFor();
+  await page.waitForFunction(() => !document.querySelector(".story-aside:not([hidden])").getAnimations().length);
+  const before = (await aside.boundingBox()).height;
+  await aside.getByRole("button", { name: "Correct this object" }).click();
+  await aside.getByRole("heading", { name: "Correct this object" }).waitFor();
+  const during = await aside.evaluate((element) => ({ running: element.getAnimations().some((animation) => animation.id === "story-aside-height"), height: element.getBoundingClientRect().height }));
+  assert.ok(during.running, "the panel animates to its new height");
+  await page.waitForFunction(() => !document.querySelector(".story-aside:not([hidden])").getAnimations().length);
+  const after = (await aside.boundingBox()).height;
+  assert.ok(Math.abs(after - before) > 4, "the two panels differ in height in this fixture");
+  assert.ok(Math.abs(during.height - before) < Math.abs(after - before), "it starts from the old height, not the new one");
+  // The analysis watcher stays in place while a sighting is selected.
+  assert.equal(await page.locator(".story-aside[hidden] .story-context").count(), 1);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 try {
+  await reviewToolsChecks();
   await reviewLayoutChecks();
   await stillEvidenceChecks();
   await followThemeChecks();

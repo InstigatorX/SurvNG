@@ -357,3 +357,62 @@ def test_lapsed_unstarted_demand_returns_to_deferred(tmp_path, monkeypatch):
     now[0] += 61
     EventStore(tmp_path)  # a restart tidies the ones nobody reopened
     assert state(third_job) == "deferred"
+
+
+def test_a_person_can_rerun_analysis_that_ended_badly(tmp_path):
+    store = EventStore(tmp_path)
+    _, _, incident = bookmark(store)
+    store.request_incident_analysis(incident)
+    job = store.claim_scene_tracking("gate", "worker")
+    checkpoint(store, job, cursor=1012, gaps=[{"start_epoch": 1005, "end_epoch": 1010, "reason": "missing_recording"}])
+    status = store.incident_analysis_status(incident)
+    assert status["status"] == "partial" and status["episodes"][0]["restartable"] is True
+    # Reopening does not repeat it; asking outright does, from the start.
+    assert store.request_incident_analysis(incident)["status"] == "partial"
+    restarted = store.request_incident_analysis(incident, restart=True)
+    assert restarted["status"] == "queued" and restarted["episodes"][0]["restartable"] is False
+    again = store.claim_scene_tracking("gate", "again")
+    assert again["episode_id"] == job["episode_id"] and again["admission"] == "demand"
+    assert again["cursor_epoch"] is None and again["last_error"] == "" and again["coverage_gaps_json"] == "[]"
+    reason = store.scene_incident(incident)["episodes"][0]["coverage"]["reason"]
+    assert reason == "recorded analysis queued"
+
+
+def test_a_person_can_start_analysis_for_a_view_that_never_had_a_job(tmp_path):
+    store = EventStore(tmp_path)
+    event = store.add_event(camera_id="gate", kind="motion",
+                            created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(), objects_json="[]")
+    store.add_event(camera_id="gate", kind="motion",
+                    created_at=datetime.fromtimestamp(1010, timezone.utc).isoformat(), objects_json="[]")
+    incident = store.scene_incident(event_id=event["id"])["id"]
+    status = store.incident_analysis_status(incident)
+    assert status["status"] == "unavailable" and status["episodes"][0]["restartable"] is True
+    assert store.request_incident_analysis(incident)["status"] == "unavailable"
+    assert store.claim_scene_tracking("gate", "worker") is None
+    assert store.request_incident_analysis(incident, restart=True)["status"] == "queued"
+    job = store.claim_scene_tracking("gate", "worker")
+    assert job["event_id"] == event["id"] and job["admission"] == "demand" and job["end_epoch"] > job["start_epoch"]
+
+
+def test_restart_leaves_clean_results_pending_work_and_other_cameras_alone(tmp_path):
+    store = EventStore(tmp_path)
+    _, _, clean = bookmark(store, 1000)
+    store.request_incident_analysis(clean)
+    checkpoint(store, store.claim_scene_tracking("gate", "worker"))
+    assert store.incident_analysis_status(clean)["episodes"][0]["restartable"] is False
+    assert store.request_incident_analysis(clean, restart=True)["status"] == "complete"
+    assert store.claim_scene_tracking("gate", "again") is None
+    # Automatic work that is still queued is not touched.
+    _, queued, pending = bookmark(store, 5000, deferred=False)
+    assert store.request_incident_analysis(pending, restart=True)["episodes"][0]["admission"] == "automatic"
+    # A view cut off by the window limit would only be cut off again.
+    with store._connect() as conn:
+        conn.execute("update scene_analysis_jobs set state='complete',last_error='analysis_window_limit' where episode_id=?", (queued["episode_id"],))
+    assert store.incident_analysis_status(pending)["episodes"][0]["restartable"] is False
+    # A camera that cannot do the work is not queued.
+    event = store.add_event(camera_id="yard", kind="motion",
+                            created_at=datetime.fromtimestamp(9000, timezone.utc).isoformat(), objects_json="[]")
+    store.add_event(camera_id="yard", kind="motion",
+                    created_at=datetime.fromtimestamp(9010, timezone.utc).isoformat(), objects_json="[]")
+    other = store.scene_incident(event_id=event["id"])["id"]
+    assert store.request_incident_analysis(other, camera_ids={"gate"}, restart=True)["status"] == "unavailable"

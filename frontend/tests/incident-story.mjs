@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  cardIdentities, cardOrder, coverageChips, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
+  analysisChips, cardIdentities, cardOrder, coverageChips, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
   layoutStoryLane, nearestObservation, objectKind, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
 } from "../src/incidentStory.mjs";
 import { BASE, CAMERAS, queueFor, storyIncident } from "./fixtures/incident-story.mjs";
@@ -130,5 +130,14 @@ for (const ended of ["detection turned off before recorded analysis finished", "
 }
 assert.deepEqual(coverageChips({ labels: ["person"], episodes: [{ camera_id: "side-yard", coverage: { state: "incomplete", gaps: [],
   reason: "sampled detector frames; continuous coverage not established" } }] }, cameraName), []);
+
+// Chips from the analysis status: what each view is doing, and which can be started.
+assert.deepEqual(analysisChips({ episodes: [
+  { camera_id: "front-door", status: "complete" }, { camera_id: "side-yard", status: "deferred", can_start: true },
+  { camera_id: "front-driveway", status: "running" }, { camera_id: "side-yard", status: "deferred", can_start: true },
+] }, cameraName).map((chip) => [chip.text, Boolean(chip.start)]), [["Side Yard analysis pending", true], ["Front Driveway analysis running", false]]);
+assert.deepEqual(analysisChips({ episodes: [{ camera_id: "side-yard", status: "unavailable", can_start: false }, { camera_id: "front-door", status: "partial", can_start: true },
+  { camera_id: "front-driveway", status: "unavailable", can_start: true }] }, cameraName).map((chip) => chip.text), ["Front Door analysis incomplete", "Front Driveway not analyzed"]);
+assert.deepEqual(analysisChips(null, cameraName), []);
 
 console.log("incident story helpers passed");

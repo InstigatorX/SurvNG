@@ -7,11 +7,19 @@ import "./incident-analysis.css";
 const request = createAnalysisRequester(fetch);
 
 // Only mount in an opened incident, never in feed cards or prefetch paths.
-export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail, embedded = false, hideComplete = false }) {
+export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail, embedded = false, hideComplete = false, onState = null, controlRef = null }) {
   const [state, setState] = useState(null);
   const viewer = useRef(null);
   const detailHandler = useRef(onDetail);
   detailHandler.current = onDetail;
+  const stateHandler = useRef(onState);
+  stateHandler.current = onState;
+  useEffect(() => { stateHandler.current?.(state); }, [state]);
+  useEffect(() => {
+    if (!controlRef) return undefined;
+    controlRef.current = { restart: () => viewer.current?.restart() };
+    return () => { controlRef.current = null; };
+  }, [controlRef]);
   useEffect(() => {
     setState(null);
     if (!incidentId) return undefined;

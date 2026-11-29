@@ -93,3 +93,27 @@ assert.equal(analysisLabel("partial"), "Extra details partly available");
   assert.equal(h.posts, 2, "explicitly started viewer renews while visible");
 }
 console.log("Incident analysis admission, deduplication, visibility, renewal, terminal state, error and teardown tests passed");
+
+// Asking outright posts a restart, shows the answer and keeps watching it.
+{
+  const calls = [], changes = [];
+  let status = "partial", enabled = false;
+  const fetch = async (url, options) => {
+    calls.push(`${options?.method || "GET"} ${url}`);
+    if (options?.method === "POST" && url.endsWith("?restart=true")) { status = "queued"; enabled = true; }
+    return { ok: true, json: async () => ({ mode: "eager", enabled, status, episodes: [{ camera_id: "gate", status, can_start: status === "partial" }] }) };
+  };
+  let time = 5000;
+  const viewer = createIncidentAnalysisViewer({ incidentId: "scene/one", fetch, request: createAnalysisRequester(fetch, () => time), visible: () => true, now: () => time, onChange: (value) => changes.push(value) });
+  await viewer.poll();
+  assert.equal(changes.at(-1).status, "partial");
+  assert.deepEqual(calls, ["GET /api/incidents/scene%2Fone/analysis"], "reading never starts work that ended");
+  await viewer.restart();
+  assert.equal(calls.at(-1), "POST /api/incidents/scene%2Fone/analysis?restart=true");
+  assert.equal(changes.at(-1).status, "queued");
+  // No longer terminal: the next poll reads progress again.
+  time += 6000;
+  await viewer.poll();
+  assert.equal(calls.at(-1), "GET /api/incidents/scene%2Fone/analysis");
+  viewer.dispose();
+}

@@ -126,3 +126,31 @@ def test_completed_analysis_does_not_warn_about_current_camera_state():
     status = manager.events.incident_analysis_status.return_value
     status["status"] = status["episodes"][0]["status"] = "complete"
     assert "message" not in IncidentQueryService.analysis(manager, "incident")
+
+
+def test_a_restart_reaches_views_that_reopening_would_not():
+    # Eager mode with a view whose analysis ended badly: nothing to request by reopening.
+    manager = manager_for_analysis(mode="eager")
+    ended = {"camera_id": "gate", "status": "partial", "remaining": 0,
+             "episodes": [{"camera_id": "gate", "admission": "automatic", "status": "partial", "restartable": True}]}
+    manager.events.incident_analysis_status.return_value = ended
+    status = IncidentQueryService.analysis(manager, "incident")
+    assert status["enabled"] is False and status["episodes"][0]["can_start"] is True
+    assert IncidentQueryService.analysis(manager, "incident", request=True)["status"] == "partial"
+    manager.events.request_incident_analysis.assert_not_called()
+    assert IncidentQueryService.analysis(manager, "incident", request=True, restart=True)["status"] == "queued"
+    manager.events.request_incident_analysis.assert_called_once_with("incident", camera_ids={"gate"}, restart=True)
+    manager.workers["gate"].motion_incidents.notify_scene_analysis_requested.assert_called_once_with()
+
+
+def test_nothing_can_be_started_on_a_camera_that_cannot_do_the_work():
+    manager = manager_for_analysis(mode="eager", accepting=False)
+    manager.events.incident_analysis_status.return_value = {
+        "camera_id": "gate", "status": "unavailable", "remaining": 0,
+        "episodes": [{"camera_id": "gate", "admission": None, "status": "unavailable", "restartable": True}]}
+    assert IncidentQueryService.analysis(manager, "incident")["episodes"][0]["can_start"] is False
+    IncidentQueryService.analysis(manager, "incident", request=True, restart=True)
+    manager.events.request_incident_analysis.assert_not_called()
+    # A waiting on-demand view can be started the usual way.
+    waiting = manager_for_analysis()
+    assert IncidentQueryService.analysis(waiting, "incident")["episodes"][0]["can_start"] is True

@@ -336,6 +336,22 @@ export function coverageChips(incident, cameraName) {
   return chips.filter((chip, index) => chips.findIndex((other) => other.text === chip.text) === index);
 }
 
+// The same chips from the analysis status itself, which knows what each view
+// is doing. A chip with ``start`` can be pressed to begin that work.
+export function analysisChips(state, cameraName) {
+  const chips = [];
+  for (const episode of state?.episodes || []) {
+    const name = cameraName(episode.camera_id);
+    const start = Boolean(episode.can_start);
+    if (episode.status === "running") chips.push({ tone: "info", text: `${name} analysis running` });
+    else if (episode.status === "queued") chips.push({ tone: "info", text: `${name} analysis queued` });
+    else if (episode.status === "deferred") chips.push({ tone: "warn", text: `${name} analysis pending`, start });
+    else if (episode.status === "partial") chips.push({ tone: "warn", text: `${name} analysis incomplete`, start });
+    else if (episode.status === "unavailable" && start) chips.push({ tone: "warn", text: `${name} not analyzed`, start });
+  }
+  return chips.filter((chip, index) => chips.findIndex((other) => other.text === chip.text) === index);
+}
+
 export function findObservation(objects, observationId) {
   for (const object of objects) {
     const observation = (object.observations || []).find((item) => String(item.id) === String(observationId));

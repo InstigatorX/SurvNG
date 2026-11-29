@@ -64,6 +64,25 @@ export function createIncidentAnalysisViewer({ incidentId, fetch, request, onCha
   return {
     poll,
     start() { activated = true; return poll({ force: true }); },
+    // A person asking outright: also starts views with no job and reruns ones that ended badly.
+    async restart() {
+      if (disposed) return;
+      activated = true;
+      admissionFailed = false;
+      try {
+        const response = await fetch(`/api/incidents/${encodeURIComponent(incidentId)}/analysis?restart=true`, { method: "POST", signal: controller.signal });
+        if (!response.ok) throw new Error("Could not start the analysis.");
+        const data = await response.json();
+        if (disposed) return;
+        lastAdmissionAt = now();
+        terminal = !data.enabled || TERMINAL.has(data.status);
+        onChange({ ...data, error: "" });
+        nextPollAt = now() + 5000;
+      } catch (error) {
+        if (disposed || error.name === "AbortError") return;
+        onChange({ error: `${error.message} Video and saved evidence are still available.` });
+      }
+    },
     retry() { admissionFailed = false; lastAdmissionAt = -Infinity; return poll({ force: true }); },
     dispose() { disposed = true; controller.abort(); },
   };

@@ -83,13 +83,20 @@ function EvidenceViewer({ frames, selected, onClose }) {
 
 // A still frame with every object's box from the same capture, colored by object.
 function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCover }) {
-  const width = Number(still.width || anchor?.detection_frame_width || legacyBoxes?.[0]?.detection_frame_width) || 16;
-  const height = Number(still.height || anchor?.detection_frame_height || legacyBoxes?.[0]?.detection_frame_height) || 9;
+  // Once loaded, the picture's own shape wins. The detection frame can have
+  // another one (a 4:3 analysis stream beside a 16:9 recording), and fitting
+  // the picture to that stretched it sideways. Boxes are fractions of the
+  // frame, so they stay on their subjects either way.
+  const [natural, setNatural] = useState(null);
+  const loaded = natural?.src === still.src ? natural : null;
+  const width = loaded?.width || Number(still.width || anchor?.detection_frame_width || legacyBoxes?.[0]?.detection_frame_width) || 16;
+  const height = loaded?.height || Number(still.height || anchor?.detection_frame_height || legacyBoxes?.[0]?.detection_frame_height) || 9;
   if (still.status === "loading") return <span role="status" className="incident-detail-image-empty story-frame-empty">Loading recording frame…</span>;
   if (still.status === "unavailable") return <div className="incident-detail-image-empty story-frame-empty"><ImageOff size={28} />Image unavailable
     {onCover ? <button type="button" onClick={onCover}>Back to best frame</button> : null}</div>;
   return <div className="story-frame-image" style={{ aspectRatio: `${width} / ${height}`, "--frame-w": width, "--frame-h": height }}>
-    <img key={still.src} src={appUrl(still.src)} alt={label} onError={still.onError} />
+    <img key={still.src} src={appUrl(still.src)} alt={label} onError={still.onError}
+      onLoad={(event) => { const image = event.currentTarget; if (image.naturalWidth > 0 && image.naturalHeight > 0) setNatural({ src: still.src, width: image.naturalWidth, height: image.naturalHeight }); }} />
     {boxes.map(({ object, observation }) => {
       const style = observationBoxStyle(observation);
       if (!style) return null;
@@ -103,6 +110,34 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
       return style ? <span key={`legacy-${index}`} className={`story-box ${item.label === "person" ? "person" : "other"}`} style={style}><span>{objectName(item)}</span></span> : null;
     })}
   </div>;
+}
+
+// The panel beside the picture changes height when its content does (path to
+// correction, a form opening). Roll to the new height instead of jumping, so
+// what sits below moves with it.
+function SmoothAside({ children, ...props }) {
+  const aside = useRef(null);
+  const last = useRef(null);
+  useLayoutEffect(() => {
+    const element = aside.current;
+    const content = element?.firstElementChild;
+    if (!content || typeof ResizeObserver === "undefined") return undefined;
+    if (last.current == null) last.current = element.getBoundingClientRect().height;
+    const observer = new ResizeObserver(() => {
+      if (element.getAnimations().some((animation) => animation.id === "story-aside-height")) return;
+      const next = element.getBoundingClientRect().height;
+      const previous = last.current;
+      last.current = next;
+      if (previous == null || Math.abs(next - previous) < 2 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      const animation = element.animate([{ height: `${previous}px`, overflow: "hidden" }, { height: `${next}px`, overflow: "hidden" }],
+        { duration: 200, easing: "cubic-bezier(.2, 0, 0, 1)" });
+      animation.id = "story-aside-height";
+      animation.onfinish = () => { last.current = element.getBoundingClientRect().height; };
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }); // Every render: the panel inside is replaced when its kind changes.
+  return <aside ref={aside} {...props}>{children}</aside>;
 }
 
 function localDay(epoch, timeZone) {
@@ -603,7 +638,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
               {!playback ? <button type="button" className="story-play" disabled={!canPlay} onClick={() => startFollowing()}>
                 <Play size={16} fill="currentColor" />{selected ? `Follow ${objectName(selected)}` : "Play incident"}</button> : null}
             </section>
-            {selected ? <aside className="story-aside" aria-label="Selected sighting">
+            {selected ? <SmoothAside className="story-aside" aria-label="Selected sighting">
               {selected.kind === "uncertain" || correcting
                   ? <CorrectPanel incident={incident} object={selected} objects={objects} cameraName={cameraName} canCorrect={canCorrectIncident}
                     timeZone={zone} onCorrected={(detail, keepId) => {
@@ -623,7 +658,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                       if (target?.incident_id || target?.id) navigate(target.incident_id || target.id, false);
                       else setNotice({ text: "Could not open that incident. Try again.", key: Date.now() });
                     }} />}
-            </aside> : null}
+            </SmoothAside> : null}
             <IncidentStoryline line={line} cameraName={cameraName} selectedId={focusId} cursor={Number.isFinite(shownEpoch) ? shownEpoch : null} timeZone={zone} onBar={jumpToBar} />
             {objects.length ? <section className="story-sightings" aria-label="Sightings">
               <div className="story-sightings-heading">
@@ -636,9 +671,11 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
               {incident.continuity_uncertain ? <p className="story-muted small">Some sightings may show the same subject.</p> : null}
               <ObjectCards objects={objects} selectedId={focusId} cameraName={cameraName} timeZone={zone} identities={cardNames} objectNames={faceObjects} onSelect={selectObject} />
             </section> : null}
-            {!selected ? <aside className="story-aside" aria-label="Incident details">
-              <WhyPanel incident={incident} cameraName={cameraName} hasSightings={objects.length > 0} />
-            </aside> : null}
+            {/* Stays mounted while a sighting is selected: it watches the analysis it may have started. */}
+            <aside className="story-aside" aria-label="Incident details" hidden={Boolean(selected)}>
+              <WhyPanel incident={incident} cameraName={cameraName} hasSightings={objects.length > 0}
+                onAnalysisDetail={(detail) => updateIncident(detail, currentId)} />
+            </aside>
           </div>
 
           <section className="story-more">

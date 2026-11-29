@@ -1,10 +1,10 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { appUrl, fetch } from "../shared/api.js";
 import { formatTimeOnly } from "../shared/format.js";
 import { recordingPreviewUrl } from "../shared/mediaUrls.js";
 import { sceneEstablishmentText } from "../incidentScene.mjs";
 import {
-  cardOrder, coverageChips, cropBackgroundStyle, epochOf, establishmentReasonText, objectBestObservation, objectName, objectPath,
+  analysisChips, cardOrder, coverageChips, cropBackgroundStyle, epochOf, establishmentReasonText, objectBestObservation, objectName, objectPath,
   objectSummary, observationSnapshotUrl,
 } from "../incidentStory.mjs";
 import { VisualSimilarIncidents } from "./IncidentCard.jsx";
@@ -65,25 +65,39 @@ function alertChip(decisions) {
   return { tone: "info", text: `Met alert criteria${label ? ` · ${label}` : ""}` };
 }
 
-export function WhyPanel({ incident, cameraName, hasSightings }) {
+export function WhyPanel({ incident, cameraName, hasSightings, onAnalysisDetail = null }) {
   const establishment = sceneEstablishmentText(incident?.establishment);
   const reason = establishmentReasonText(incident, cameraName) || establishment?.explanation;
   const status = establishment?.status;
   const motionOnly = !hasSightings && (incident.has_objects === false || !incident.labels?.length);
   const heading = status && status !== "established" ? establishment.title : motionOnly ? "Motion only" : "Why this is an incident";
   const alert = alertChip(incident?.alert_decisions);
-  const coverage = coverageChips(incident, cameraName);
+  // The analysis status says what each view is doing; the stored coverage is
+  // the fallback until it answers, or where it is not offered.
+  const [analysis, setAnalysis] = useState(null);
+  const [starting, setStarting] = useState(false);
+  const analysisControl = useRef(null);
+  const coverage = analysis?.episodes ? analysisChips(analysis, cameraName) : coverageChips(incident, cameraName);
+  async function startAnalysis() {
+    if (starting) return;
+    setStarting(true);
+    try { await analysisControl.current?.restart(); }
+    finally { setStarting(false); }
+  }
   const hasGaps = incident?.coverage?.gaps?.length || incident?.episodes?.some((episode) => episode.coverage?.gaps?.length);
   return <section className="story-context" aria-label={heading}>
     <h2>{heading}</h2>
     {reason ? <p>{reason}</p> : null}
     {alert || hasGaps || coverage.length ? <div className="story-chips">
       {alert ? <span className={`story-chip ${alert.tone}`}>{alert.text}</span> : null}
-      {coverage.map((chip) => <span key={chip.text} className={`story-chip ${chip.tone}`}>{chip.text}</span>)}
+      {coverage.map((chip) => chip.start
+        ? <button key={chip.text} type="button" className={`story-chip action ${chip.tone}`} disabled={starting} onClick={() => void startAnalysis()}
+          title="Analyze the recording for this incident">{chip.text}<span className="story-chip-action">{starting ? "Starting…" : "Analyze"}</span></button>
+        : <span key={chip.text} className={`story-chip ${chip.tone}`}>{chip.text}</span>)}
       {hasGaps && !coverage.length ? <span className="story-chip warn">Recording analysis has gaps</span> : null}
     </div> : null}
     {status && status !== "established" ? <a className="story-link" href={appUrl("/observations")}>Review observations</a> : null}
-    <IncidentAnalysisStatus hideComplete key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} />
+    <IncidentAnalysisStatus hideComplete key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} onState={setAnalysis} controlRef={analysisControl} onDetail={onAnalysisDetail} />
   </section>;
 }
 
