@@ -57,11 +57,12 @@ try {
   const camera = page.getByTestId("camera");
   const global = page.getByTestId("global");
   const config = async () => JSON.parse(await page.getByTestId("config").textContent());
-  const options = (scope, label) => scope.getByLabel(label).locator("option").allTextContents();
+  const starts = (text) => new RegExp(`^${text}`);
+  const options = (scope, label) => scope.getByLabel(starts(label)).locator("option").allTextContents();
   const parked = "Parked and fixed objects";
   const sitting = "When a learned object is just sitting there";
   const people = "People standing or sitting still";
-  await global.getByLabel(parked).waitFor();
+  await global.getByLabel(starts(parked)).waitFor();
 
   assert.deepEqual(await options(global, parked), ["Enforce", "Shadow", "Off"]);
   assert.deepEqual(await options(global, sitting), ["Ignore it until it moves", "Count it anyway"]);
@@ -76,32 +77,81 @@ try {
   }
 
   // The camera's inherit option follows the global value.
-  await global.getByLabel(parked).selectOption({ label: "Shadow" });
-  await global.getByLabel(sitting).selectOption({ label: "Count it anyway" });
-  await global.getByLabel(people).selectOption({ label: "Ignore them like a parked car" });
+  await global.getByLabel(starts(parked)).selectOption({ label: "Shadow" });
+  await global.getByLabel(starts(sitting)).selectOption({ label: "Count it anyway" });
+  await global.getByLabel(starts(people)).selectOption({ label: "Ignore them like a parked car" });
   assert.equal((await options(camera, parked))[0], "Use global setting: Shadow");
   assert.equal((await options(camera, sitting))[0], "Use global setting: Count it anyway");
   assert.equal((await options(camera, people))[0], "Use global setting: Ignore them like a parked car");
   assert.deepEqual((await config()).detector, { object_activity_attribution: "shadow", stationary_subject_presence: "activity", stationary_person_suppression: "suppress" });
 
   // Saved values are the same stored values as before.
-  await camera.getByLabel(parked).selectOption({ label: "Off" });
-  await camera.getByLabel(sitting).selectOption({ label: "Ignore it until it moves" });
-  await camera.getByLabel(people).selectOption({ label: "Always count them" });
+  await camera.getByLabel(starts(sitting)).selectOption({ label: "Ignore it until it moves" });
+  await camera.getByLabel(starts(people)).selectOption({ label: "Always count them" });
+  await camera.getByLabel(starts(parked)).selectOption({ label: "Off" });
   let saved = (await config()).cameras[0];
   assert.deepEqual([saved.object_activity_attribution, saved.stationary_subject_presence, saved.stationary_person_suppression], ["off", "ignore", "exempt"]);
-  await camera.getByLabel(parked).selectOption({ label: "Use global setting: Shadow" });
+  await camera.getByLabel(starts(parked)).selectOption({ label: "Use global setting: Shadow" });
   saved = (await config()).cameras[0];
   assert.equal(saved.object_activity_attribution, "inherit");
-  await global.getByLabel(parked).selectOption({ label: "Enforce" });
+  await global.getByLabel(starts(parked)).selectOption({ label: "Enforce" });
   assert.equal((await config()).detector.object_activity_attribution, "enforce");
 
-  if (process.env.STATIONARY_SCREENSHOT_DIR) {
-    await camera.screenshot({ path: join(process.env.STATIONARY_SCREENSHOT_DIR, "stationary-camera.png") });
-    await global.screenshot({ path: join(process.env.STATIONARY_SCREENSHOT_DIR, "stationary-global.png") });
+  const shots = process.env.STATIONARY_SCREENSHOT_DIR;
+  if (shots) {
+    await camera.screenshot({ path: join(shots, "stationary-camera.png") });
+    await global.screenshot({ path: join(shots, "stationary-global.png") });
   }
+
+  // One group heading on each page, the three controls after it in order.
+  for (const scope of [camera, global]) {
+    assert.equal(await scope.getByText("Things that don't move", { exact: true }).count(), 1);
+    const labels = await scope.locator("label").evaluateAll((nodes) => nodes.map((node) => node.firstChild.textContent));
+    assert.deepEqual(labels, [parked, sitting, people]);
+  }
+
+  // Settings 2 and 3 are disabled while setting 1 is effectively Off; values stay.
+  const note = "No effect while Parked and fixed objects is Off";
+  const enabled = async (scope) => [await scope.getByLabel(starts(sitting)).isEnabled(), await scope.getByLabel(starts(people)).isEnabled()];
+  const values = async () => {
+    const current = await config();
+    const pick = (source) => [source.stationary_subject_presence, source.stationary_person_suppression];
+    return { global: pick(current.detector), camera: pick(current.cameras[0]) };
+  };
+  await global.getByLabel(starts(sitting)).selectOption({ label: "Count it anyway" });
+  await camera.getByLabel(starts(people)).selectOption({ label: "Ignore them like a parked car" });
+  const before = await values();
+  assert.deepEqual(before, { global: ["activity", "suppress"], camera: ["ignore", "suppress"] });
+  assert.deepEqual([await enabled(camera), await enabled(global)], [[true, true], [true, true]]);
+  assert.equal(await page.getByText(note).count(), 0);
+
+  await global.getByLabel(starts(parked)).selectOption({ label: "Off" });
+  assert.deepEqual(await enabled(global), [false, false], "global page follows the global value");
+  assert.deepEqual(await enabled(camera), [false, false], "an inheriting camera follows the global value");
+  assert.equal(await global.getByText(note).count(), 2);
+  assert.equal(await camera.getByText(note).count(), 2);
+  assert.equal(await global.getByLabel(starts(parked)).isEnabled(), true);
+  assert.equal(await camera.getByLabel(starts(parked)).isEnabled(), true);
+  assert.equal((await options(camera, parked))[0], "Use global setting: Off");
+  assert.deepEqual(await global.getByLabel(starts(sitting)).inputValue(), "activity");
+  assert.deepEqual(await camera.getByLabel(starts(people)).inputValue(), "suppress");
+  if (shots) {
+    await camera.screenshot({ path: join(shots, "stationary-camera-off.png") });
+    await global.screenshot({ path: join(shots, "stationary-global-off.png") });
+  }
+
+  await camera.getByLabel(starts(parked)).selectOption({ label: "Enforce" });
+  assert.deepEqual(await enabled(camera), [true, true], "a camera's own value overrides an Off global value");
+  assert.deepEqual(await enabled(global), [false, false]);
+  assert.equal(await camera.getByText(note).count(), 0);
+
+  await global.getByLabel(starts(parked)).selectOption({ label: "Shadow" });
+  await camera.getByLabel(starts(parked)).selectOption({ label: "Off" });
+  assert.deepEqual(await enabled(camera), [false, false], "a camera's own Off disables its settings");
+  assert.deepEqual(await enabled(global), [true, true]);
+  assert.deepEqual(await values(), before, "disabling never changes or clears stored values");
   assert.deepEqual(pageErrors, []);
-  console.log("Stationary settings labels, inherit text, and stored values passed on both pages");
+  console.log("Stationary settings labels, inherit text, stored values, grouping, and Off disabling passed on both pages");
 } finally {
   await browser?.close();
   await server?.close();

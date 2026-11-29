@@ -10,7 +10,9 @@
   sitting still** (Always count them, Ignore them like a parked car), each
   with new help text. A camera's inherit option now reads "Use global
   setting:" followed by the global value's option name. Labels only: stored
-  values and config fields are unchanged.
+  values and config fields are unchanged. The three sit together under
+  **Things that don't move**, and the second and third are disabled, with
+  their values kept, while Parked and fixed objects is effectively Off.
 - **Incident page: start analysis, steadier layout.** A camera view whose
   recording has never been analyzed, or is waiting in on-demand mode, is named
   on a button in **Why this is an incident**; **Analyze** starts it
