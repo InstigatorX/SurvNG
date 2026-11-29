@@ -101,7 +101,7 @@ class ApiTokenScriptTest(unittest.TestCase):
             self.assertEqual(result.stdout, "")
             self.assertIn("secrets sidecar does not exist", result.stderr)
             self.assertIn("Restore both from the backup", result.stderr)
-            self.assertIn("move this config.json aside", result.stderr)
+            self.assertIn(f"move aside {config_path}", result.stderr)
             self.assertIn("No API token was created or changed.", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertEqual(config_path.read_text(encoding="utf-8"), original)
@@ -129,7 +129,11 @@ class ApiTokenScriptTest(unittest.TestCase):
             result = self.run_cli(config_path, "create", "--id", "ha", "--name", "HA", check=False)
 
             self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
             self.assertIn("secrets.key", result.stderr)
+            # Initialization refuses while secrets.json exists, so the advice names it.
+            self.assertIn(f"move aside {config_path}, {Path(tmpdir).resolve() / 'secrets.json'}", result.stderr)
+            self.assertIn("No API token was created or changed.", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             after = {path.name: path.read_bytes() for path in Path(tmpdir).iterdir()}
             self.assertEqual(after, before)

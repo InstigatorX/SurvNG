@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import secrets
 import sys
 from pathlib import Path
@@ -60,8 +61,8 @@ def _uninitialized_config_message(path: Path) -> str | None:
     script never creates a configuration or a sidecar itself.
     """
     init_command = (
-        f"  cd {REPOSITORY_ROOT} && .venv/bin/python -m survng.app.config_init "
-        f"--template config.example.json --config {path.absolute()}"
+        f"  cd {shlex.quote(str(REPOSITORY_ROOT))} && .venv/bin/python -m survng.app.config_init "
+        f"--template config.example.json --config {shlex.quote(str(path.absolute()))}"
     )
     if not path.is_file():
         return (
@@ -74,14 +75,17 @@ def _uninitialized_config_message(path: Path) -> str | None:
     key = secrets_key_path(sidecar)
     missing = [item for item in (sidecar, key) if not item.is_file()]
     if missing:
+        # config_init refuses while any of its three artifacts exists.
+        present = [item for item in (path, sidecar, key) if item.exists()]
         return (
             "SurvNG secrets sidecar does not exist: "
             f"{', '.join(str(item) for item in missing)}\n"
             f"{path} needs the secrets.json and secrets.key saved with it. Restore "
             "both from the backup taken with this config.json; a config.json "
             "without its sidecar is not supported (see docs/current-only.md).\n"
-            "For a new installation, move this config.json aside (initialization "
-            "refuses to overwrite it) and run:\n"
+            "For a new installation, move aside "
+            f"{', '.join(str(item) for item in present)} (initialization refuses to "
+            "overwrite them) and run:\n"
             f"{init_command}"
         )
     return None
