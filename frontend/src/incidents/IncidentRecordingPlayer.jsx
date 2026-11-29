@@ -399,6 +399,7 @@ export function IncidentRecordingPlayer({
       data-camera-id={cameraId}
       data-start-epoch={startEpoch}
       data-end-epoch={safeEnd}
+      data-analysis-mode={analysisMode}
       onClick={(event) => event.stopPropagation()}
     >
       {manifestUrl ? (

@@ -666,21 +666,6 @@ p {
   color: var(--danger);
 }
 
-.incident-focus-load-error {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--warning, #bc934e);
-  border-radius: 10px;
-}
-
-.incident-focus-load-status {
-  padding: 8px 12px;
-  color: var(--muted-text, #9aa4b2);
-}
-
 .incident-filter-panel>.incident-semantic-search {
   margin-top: 8px;
 }
@@ -743,64 +728,15 @@ p {
   overscroll-behavior: contain;
 }
 
-.incident-rail.compact .incident-rail-list {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
-}
-
-.incident-rail.comfortable .incident-rail-list {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.incident-rail.comfortable .live-activity-item {
-  min-width: 0;
-}
-
-.incident-rail.comfortable .live-activity-select {
-  grid-template-columns: 1fr;
-  gap: 5px;
-  min-height: 0;
-  padding: 4px;
-}
-
-.incident-rail.comfortable .live-activity-copy {
-  gap: 1px;
-  padding-right: 0;
-}
-
-.incident-rail.comfortable .live-activity-copy b,
-.incident-rail.comfortable .live-activity-copy time {
-  font-size: var(--text-2xs);
-}
-
 /* With the larger type the full timestamp no longer fits a narrow rail;
    wrap it instead of cutting off the time zone. */
 .incident-rail .live-activity-copy time {
   white-space: normal;
 }
 
-.incident-rail.comfortable .live-activity-kind {
-  display: none;
-}
-
-.incident-rail.comfortable .live-activity-trigger {
-  width: 28px;
-  min-width: 28px;
-  min-height: 28px;
-}
-
-.incident-rail .incident-pager.placeholder,
 .events-zone>.incident-pager.placeholder {
   visibility: hidden;
   pointer-events: none;
-}
-
-.incident-investigation {
-  display: grid;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
 }
 
 .incident-focus-nav {
@@ -839,11 +775,6 @@ p {
   flex-wrap: nowrap;
 }
 
-.incident-inspector-toggle {
-  display: none;
-}
-
-.incident-inspector-backdrop,
 .incident-inspector-close {
   display: none;
 }
@@ -863,48 +794,6 @@ p {
   font-size: var(--text-xs);
   font-weight: 800;
   text-align: center;
-}
-
-.incident-desktop-focus {
-  position: relative;
-  display: grid;
-  align-items: stretch;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.incident-focus-arrow {
-  position: absolute;
-  top: 50%;
-  z-index: 12;
-  border-color: rgba(255, 255, 255, 0.18);
-  background: rgba(3, 10, 12, 0.7);
-  color: #fff;
-  transform: translateY(-50%);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
-}
-
-.incident-focus-arrow:disabled {
-  cursor: not-allowed;
-  opacity: 0.28;
-}
-
-.incident-desktop-focus .incident-card {
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-  grid-template-rows: minmax(0, 1fr) auto;
-  margin: 0 auto;
-}
-
-.incident-desktop-focus .incident-preview,
-.incident-desktop-focus .incident-preview .snapshot-frame {
-  height: 100%;
-  min-height: 0;
-  max-height: 100%;
-  aspect-ratio: auto;
 }
 
 .incident-workspace-chrome {
@@ -1110,8 +999,7 @@ p {
   min-height: 0;
 }
 
-.incident-card.expanded .incident-preview .incident-evidence-hero .snapshot-frame,
-.incident-desktop-focus .incident-preview .incident-evidence-hero .snapshot-frame {
+.incident-card.expanded .incident-preview .incident-evidence-hero .snapshot-frame {
   width: 100%;
   height: 100%;
   min-height: 0;
@@ -1167,8 +1055,7 @@ p {
   font-weight: 650;
 }
 
-.incident-card.expanded .incident-preview .incident-evidence-thumb .snapshot-frame,
-.incident-desktop-focus .incident-preview .incident-evidence-thumb .snapshot-frame {
+.incident-card.expanded .incident-preview .incident-evidence-thumb .snapshot-frame {
   width: 100%;
   height: 54px;
   min-height: 0;
@@ -1179,9 +1066,7 @@ p {
 }
 
 .incident-card.expanded .incident-preview .incident-evidence-thumb:hover .snapshot-frame,
-.incident-card.expanded .incident-preview .incident-evidence-thumb:focus-visible .snapshot-frame,
-.incident-desktop-focus .incident-preview .incident-evidence-thumb:hover .snapshot-frame,
-.incident-desktop-focus .incident-preview .incident-evidence-thumb:focus-visible .snapshot-frame {
+.incident-card.expanded .incident-preview .incident-evidence-thumb:focus-visible .snapshot-frame {
   border-color: rgba(45, 212, 191, .8);
 }
 
@@ -1190,8 +1075,7 @@ p {
   color: #ccfbf1;
 }
 
-.incident-card.expanded .incident-preview .incident-evidence-thumb.selected .snapshot-frame,
-.incident-desktop-focus .incident-preview .incident-evidence-thumb.selected .snapshot-frame {
+.incident-card.expanded .incident-preview .incident-evidence-thumb.selected .snapshot-frame {
   border-color: #2dd4bf;
   box-shadow: 0 0 0 1px #2dd4bf;
 }
@@ -1769,17 +1653,6 @@ p {
     pointer-events: auto;
   }
 
-  .incident-inspector-backdrop {
-    position: absolute;
-    z-index: 29;
-    inset: 0;
-    display: block;
-    border: 0;
-    border-radius: 0;
-    background: rgba(2, 8, 9, .38);
-    padding: 0;
-  }
-
   .incident-inspector-head {
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: start;
@@ -1792,11 +1665,6 @@ p {
     min-height: 44px;
     place-items: center;
     padding: 0;
-  }
-
-  .incident-inspector-toggle {
-    display: inline-flex;
-    min-height: 44px;
   }
 
 }
@@ -3180,10 +3048,6 @@ button.live-overlay-backdrop:active {
 
 .incident-preview.zoomable.zoomed:active {
   cursor: grabbing;
-}
-
-.incident-desktop-focus .snapshot-layer {
-  transition: none;
 }
 
 .snapshot-frame {

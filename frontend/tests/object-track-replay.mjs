@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { trackingCoverageLabel, containedFrameTransform, hlsPlaybackOffset, hlsProgramStartEpoch, incidentReplayTracking, incidentTrackingSource, playbackEpochAt, incidentTrackFramesAt, snapshotObjectTracks, snapshotTrackOverview, storedObjectTracks, trackFrameAt, trackPathD, withoutIsolatedTrackSpikes } from "../src/objectTrackReplay.mjs";
+import { depthReplayConfigured, replayModeAvailability, segmentReplayTracking, trackingCoverageLabel, containedFrameTransform, hlsPlaybackOffset, hlsProgramStartEpoch, incidentReplayTracking, incidentTrackingSource, playbackEpochAt, incidentTrackFramesAt, snapshotObjectTracks, snapshotTrackOverview, storedObjectTracks, trackFrameAt, trackPathD, withoutIsolatedTrackSpikes } from "../src/objectTrackReplay.mjs";
 import { eventCoverEpoch } from "../src/incidentNavigation.mjs";
 
 const tracks = storedObjectTracks({ object_tracking: { tracks: [{
@@ -265,3 +265,36 @@ assert.equal(trackPathD([[0, 0], [10, 10]]), "M 0 0 L 10 10", "two observations 
 assert.equal(trackPathD([[0, 0], [10, 0], [10, 10]], 2), "M 0 0 L 8 0 Q 10 0 10 2 L 10 10", "round a turn while preserving endpoints");
 assert.equal(trackPathD([[0, 0], [10, 0], [10, 0], [10, 10]], 2), "M 0 0 L 8 0 Q 10 0 10 2 L 10 10", "stationary samples do not produce invalid curves");
 assert.equal(trackPathD([[0, 0], [3, 0], [3, 3]], 50), "M 0 0 L 2 0 Q 3 0 3 1 L 3 3", "limit rounding to local segment lengths");
+
+// The incident page draws the tracks of the episode clip a playback segment plays.
+{
+  const at = (seconds) => new Date(seconds * 1000).toISOString();
+  const tracked = { id: 7, camera_id: "gate", created_at: at(110), object_tracking: { state: "complete", frame_width: 100, frame_height: 100, sample_fps: 2,
+    window_start_epoch: 100, window_end_epoch: 150, tracks: [{ track_id: 1, label: "person", box: { x1: 1, y1: 1, x2: 5, y2: 5 } }] } };
+  const plain = { id: 8, camera_id: "door", created_at: at(160) };
+  const incident = { id: "incident-1", incident_id: "incident-1", camera_id: "gate", events: [tracked, plain], episodes: [
+    { id: "ep-gate", camera_id: "gate", start_at: at(100), end_at: at(150), event_ids: [7] },
+    { id: "ep-door", camera_id: "door", start_at: at(150), end_at: at(200), event_ids: [8] },
+  ] };
+  const gate = segmentReplayTracking(incident, { cameraId: "gate", episodeId: "ep-gate", start: 100, end: 150 });
+  assert.equal(gate.camera_id, "gate");
+  assert.equal(gate.object_tracking.tracks.length, 1, "the gate clip carries its stored tracks");
+  // A follow segment has no episode; the clip it overlaps on that camera is used.
+  assert.equal(segmentReplayTracking(incident, { cameraId: "gate", start: 120, end: 130 }).object_tracking.tracks.length, 1);
+  assert.equal(segmentReplayTracking(incident, { cameraId: "door", episodeId: "ep-door", start: 150, end: 200 }), null, "no tracking, no tracks");
+  assert.equal(segmentReplayTracking(incident, { cameraId: "gate", start: 300, end: 310 }), null, "outside every clip");
+  assert.equal(segmentReplayTracking(null, { cameraId: "gate", start: 100, end: 150 }), null);
+
+  const none = replayModeAvailability(null, false);
+  assert.deepEqual([none.clean.enabled, none.tracks.enabled, none.ai.enabled, none.depth.enabled], [true, false, true, false]);
+  assert.match(none.tracks.reason, /No stored tracks/);
+  assert.match(none.depth.reason, /depth estimation/);
+  const all = replayModeAvailability(gate.object_tracking, true);
+  assert.deepEqual([all.tracks.enabled, all.depth.enabled, all.tracks.reason, all.depth.reason], [true, true, "", ""]);
+  assert.equal(replayModeAvailability({ state: "active", tracks: [] }, false).tracks.enabled, true, "tracking in progress can be shown");
+
+  assert.equal(depthReplayConfigured({ detector: { depth: { enabled: true, model_path: " /models/depth.xml " } } }), true);
+  assert.equal(depthReplayConfigured({ detector: { depth: { enabled: true, model_path: "  " } } }), false);
+  assert.equal(depthReplayConfigured({ detector: { depth: { enabled: false, model_path: "/m.xml" } } }), false);
+  assert.equal(depthReplayConfigured(null), false);
+}

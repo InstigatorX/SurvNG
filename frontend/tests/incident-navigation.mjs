@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentEvidenceTimeline, incidentFocusStep, incidentImageRenderRect, incidentIndexForEvent, incidentMosaicEvents, incidentMosaicPage, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentSelectionHref, incidentThumbnailPageSize, incidentTrackingFrameSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident, showIncidentCardAnnotations } from "../src/incidentNavigation.mjs";
+import { PICTURE_ZOOM_RESET, clampPictureZoom, zoomPictureAt, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentEvidenceTimeline, incidentImageRenderRect, incidentIndexForEvent, incidentMosaicEvents, incidentMosaicPage, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentTrackingFrameSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident, showIncidentCardAnnotations } from "../src/incidentNavigation.mjs";
 
 const incidents = [
   { id: 100, events: [{ id: 101 }, { id: 102 }] },
@@ -15,20 +15,8 @@ assert.equal(adjacentIncident(incidents, { id: 101 }, 1), incidents[1]);
 assert.equal(adjacentIncident(incidents, { id: 201 }, -1), incidents[0]);
 assert.equal(adjacentIncident(incidents, { id: 301 }, 1), incidents[0]);
 assert.equal(adjacentIncident([incidents[0]], incidents[0], 1), null);
-assert.deepEqual(incidentFocusStep({ index: 1, count: 3, page: 0, pageCount: 2, direction: 1 }), { index: 2 });
-assert.deepEqual(incidentFocusStep({ index: 2, count: 3, page: 0, pageCount: 2, direction: 1 }), { page: 1, edge: "start" });
-assert.deepEqual(incidentFocusStep({ index: 0, count: 3, page: 1, pageCount: 2, direction: -1 }), { page: 0, edge: "end" });
-assert.equal(incidentFocusStep({ index: 2, count: 3, page: 1, pageCount: 2, direction: 1 }), null);
-assert.equal(incidentFocusStep({ index: 0, count: 3, page: 0, pageCount: 2, direction: -1 }), null);
-assert.equal(incidentFocusStep({ index: -1, count: 3, page: 0, pageCount: 2, direction: 1 }), null);
 assert.equal(incidentArrowNavigationAllowed({ closest: () => null }), true);
 assert.equal(incidentArrowNavigationAllowed({ closest: () => ({ tagName: "VIDEO" }) }), false);
-assert.equal(incidentSelectionHref("https://example.test/survng/incidents?day=2026-08-16", 42, "/survng"), "/survng/incidents?day=2026-08-16&event_ids=42");
-assert.equal(incidentSelectionHref("https://example.test/survng/incidents?event_ids=1", 42, "/survng"), "/survng/incidents?event_ids=42");
-assert.equal(incidentSelectionHref("/survng/incidents", "bad", "/survng"), "/survng/incidents");
-assert.equal(incidentSelectionHref("/incidents?day=2026-08-16", 42, "/survng"), "/survng/incidents?day=2026-08-16&event_ids=42");
-assert.equal(incidentSelectionHref("/incidents?event_ids=1", 42), "/incidents?event_ids=42");
-assert.equal(incidentSelectionHref("/incidents#focus", 7), "/incidents?event_ids=7#focus");
 const searchReturn = incidentReturnPath(`?event_ids=7&return_to=${encodeURIComponent("/search?q=red truck&camera=gate")}`);
 const searchReturnUrl = new URL(searchReturn, "http://survng.local");
 assert.equal(searchReturnUrl.pathname, "/search");
@@ -361,3 +349,13 @@ const gallery = incidentGalleryFrames({
 });
 assert.equal(eventCoverTime(gallery[0].event), "2026-11-11T01:22:10Z");
 console.log("incident cover time tests passed");
+
+// Picture zoom on the incident page: bounded scale, anchored at the pointer, never panned off the picture.
+assert.deepEqual(clampPictureZoom({ scale: 0.5, x: 30, y: 30 }, 400, 200), PICTURE_ZOOM_RESET);
+assert.deepEqual(clampPictureZoom({ scale: 9, x: 0, y: 0 }, 400, 200).scale, 6);
+assert.deepEqual(clampPictureZoom({ scale: 2, x: 500, y: -500 }, 400, 200), { scale: 2, x: 200, y: -100 });
+const zoomedIn = zoomPictureAt(PICTURE_ZOOM_RESET, -120, 100, 0);
+assert.ok(zoomedIn.scale > 1 && zoomedIn.scale < 1.3, "one wheel step zooms in a little");
+assert.ok(Math.abs(zoomedIn.x - (100 - 100 * zoomedIn.scale)) < 1e-9, "the point under the pointer stays put");
+assert.deepEqual(zoomPictureAt(zoomedIn, 10000, 0, 0), PICTURE_ZOOM_RESET, "zooming out past 1x resets");
+assert.equal(zoomPictureAt({ scale: 6, x: 0, y: 0 }, -120, 0, 0).scale, 6, "6x is the limit");

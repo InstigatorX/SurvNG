@@ -162,6 +162,28 @@ export function objectBoxes(event) {
     .filter((box) => box.x2 > box.x1 && box.y2 > box.y1);
 }
 
+// Enabled zones with enough points to draw.
+export function drawableZones(zones) {
+  return (Array.isArray(zones) ? zones : []).filter((zone) => zone?.enabled !== false && (zone.points || []).length >= 3);
+}
+
+// A camera's zones over a picture. Zone points are fractions of the image,
+// which is drawn at ``image`` (x, y, width, height) inside a frame of
+// ``frameWidth`` by ``frameHeight``.
+export function ZoneLayer({ zones, frameWidth, frameHeight, image = { x: 0, y: 0, width: frameWidth, height: frameHeight } }) {
+  return <svg className="snapshot-zone-layer" viewBox={`0 0 ${frameWidth} ${frameHeight}`} preserveAspectRatio="none" aria-hidden="true">
+    {drawableZones(zones).map((zone) => {
+      const points = zone.points.map((point) => `${image.x + Number(point.x) * image.width},${image.y + Number(point.y) * image.height}`).join(" ");
+      const color = zone.color || (zone.behavior === "ignore" ? "#f59e0b" : "#22c55e");
+      const anchor = zone.points[0];
+      return <g key={zone.name}>
+        <polygon points={points} fill={`${color}33`} stroke={color} strokeWidth="2" vectorEffect="non-scaling-stroke" />
+        <text x={image.x + Number(anchor.x) * image.width} y={image.y + Number(anchor.y) * image.height} fill="#fff" fontSize="12" fontWeight="700">{zone.name}</text>
+      </g>;
+    })}
+  </svg>;
+}
+
 export function SnapshotImage({ event, alt, iconSize = 24, className = "", layerStyle = null, zoom = null, allowObjectFocus = true, objectFocusMode = null, objectFocusZoom = 1, objectFocusAspect = { width: 16, height: 9 }, objectFocusControls = true, showAnnotations = true, showTracking = false, thumbnail = false, thumbnailWidth = null, progressive = false, fullResolution = false, highQualityZoom = false, zones = null, zonesVisible = false, selectedObjectIndex = null, onSelectObject = null, onRequestFullResolution, onImageSize, children }) {
   const boxes = objectBoxes(event);
   const tracks = showTracking ? snapshotTrackOverview(event, eventCoverEpoch(event)) : [];
@@ -178,7 +200,7 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
   const [loadedImageKey, setLoadedImageKey] = useState("");
   const [frameSize, setFrameSize] = useState(null);
   const [objectFocused, setObjectFocused] = useState(focusMode === "auto");
-  const zoneShapes = (Array.isArray(zones) ? zones : []).filter((zone) => zone?.enabled !== false && (zone.points || []).length >= 3);
+  const zoneShapes = drawableZones(zones);
   const [progressiveState, setProgressiveState] = useState({ key: "", base: false, intermediate: false, full: false });
   const progressiveReady = progressiveState.key === progressiveImageKey ? progressiveState : { base: false, intermediate: false, full: false };
   const devicePixelRatio = Math.max(1, Math.min(4, Number(window.devicePixelRatio) || 1));
@@ -477,17 +499,7 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
           </div>
         ) : null}
         {imageReady && zonesVisible && renderedImage && renderingFrameSize && zoneShapes.length ? (
-          <svg className="snapshot-zone-layer" viewBox={`0 0 ${renderingFrameSize.width} ${renderingFrameSize.height}`} preserveAspectRatio="none" aria-hidden="true">
-            {zoneShapes.map((zone) => {
-              const points = zone.points.map((point) => `${renderedImage.x + Number(point.x) * renderedImage.width},${renderedImage.y + Number(point.y) * renderedImage.height}`).join(" ");
-              const color = zone.color || (zone.behavior === "ignore" ? "#f59e0b" : "#22c55e");
-              const anchor = zone.points[0];
-              return <g key={zone.name}>
-                <polygon points={points} fill={`${color}33`} stroke={color} strokeWidth="2" vectorEffect="non-scaling-stroke" />
-                <text x={renderedImage.x + Number(anchor.x) * renderedImage.width} y={renderedImage.y + Number(anchor.y) * renderedImage.height} fill="#fff" fontSize="12" fontWeight="700">{zone.name}</text>
-              </g>;
-            })}
-          </svg>
+          <ZoneLayer zones={zoneShapes} frameWidth={renderingFrameSize.width} frameHeight={renderingFrameSize.height} image={renderedImage} />
         ) : null}
       </div>
       {showFocusButton ? (

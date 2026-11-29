@@ -44,11 +44,10 @@ and a review mark at its upper right.
   only Reviewed marks, never Keep for later or Nothing here.
 - Select a picture to preview that incident in the same overlay the Live page
   uses: play it, open the full incident, or close it to return to the gallery.
-- **Open viewer** switches to the side-by-side viewer; **Gallery**, or `Esc`,
-  returns with the viewer's incident marked. A link to one incident opens the
-  viewer directly.
-
-![The side-by-side incident viewer](images/incidents-workspace.png)
+- A link to one incident, such as **Open in the incident list** on an incident
+  page, a notification without its own incident page, or an assistant answer,
+  opens the gallery on that incident's day with the incident's preview open.
+  Closing the preview leaves the gallery.
 
 On a phone the gallery shows one picture per row with the same marks, loads as
 you scroll, and opens an incident's own page when you select a picture.
@@ -69,9 +68,6 @@ Filters sit in a pane left of the gallery:
 - **Confidence threshold**: keep incidents with at least one detection at or
   above the chosen confidence. With object types checked, one of those objects
   must reach it. It does not apply to motion-only incidents.
-
-In the viewer the pane is hidden to leave room for the picture; **Filters** in
-the list header shows it again.
 
 Open an incident to see:
 
@@ -95,7 +91,10 @@ walks to Front Door*. Administrators can optionally have the AI provider word
 titles instead; see [AI incident titles](assistant.md#ai-incident-titles-optional).
 
 - **Player.** The incident opens on its best frame with every object's box.
-  **Play incident** plays each camera episode in order.
+  **Play incident** plays each camera episode in order. Scroll over the
+  picture to zoom in (up to 6x), drag to move around, and double-click to go
+  back to the whole frame. Where the camera has zones, **Zones** in the lower
+  right of the picture draws them over it.
 - **Storyline.** Closed until you open it, and it stays as you left it in this
   browser. One lane per camera episode on a shared time axis, with a bar for
   each object's visible interval: people blue, vehicles amber, uncertain objects
@@ -110,8 +109,9 @@ titles instead; see [AI incident titles](assistant.md#ai-incident-titles-optiona
 - **Why this is an incident.** With nothing selected, the panel explains which
   evidence established the incident, whether the alert policy's criteria were
   met (a policy decision), and any known gaps in the recording analysis. A
-  camera view whose recording has not been analyzed is named on a button:
-  select **Analyze** to start it. One press starts every such view of the
+  camera view whose recording has not been analyzed is named on a button,
+  such as **Front Door analysis pending**: select it to start the analysis.
+  One press starts every such view of the
   incident. Opening an incident starts nothing by itself, including in
   on-demand mode: the button is how analysis is asked for. Views that are queued, running or ended incomplete say so; analysis
   that has already run is not repeated. Open
@@ -122,6 +122,16 @@ titles instead; see [AI incident titles](assistant.md#ai-incident-titles-optiona
   another one. Other objects offer the same through **Correct this object**. The
   full correction set, activity list and alert policy details remain under
   **Activity, alert policy and corrections**.
+- **Replay analysis.** Chooses how the recording is drawn while it plays:
+  **Clean**, **Tracks** (stored object tracks, with how much of the recording
+  tracking covered, the time it analyzed through and its frame rate), **AI**
+  (detection run on the frames as they play) or **Depth** (detection with
+  monocular depth: **Both**, **Boxes** or **Heatmap**). Tracks is off when the
+  recording has no stored tracks, and Depth when depth estimation is not set
+  up. Choosing a mode never starts incident analysis.
+- **Related incidents.** Incidents near this one in time that look alike,
+  share a route or are linked. They are looked up only when you open the
+  section. Select one to preview it; close the preview to come back.
 
 ### Review mode
 
@@ -139,10 +149,6 @@ and previous incident without deciding. Shortcuts work only in review mode and
 never while you are typing in a field. If new evidence arrives after a verdict,
 the incident is marked as changed since review.
 
-## Focus vs mosaic
-
-Inside the viewer, an incident can show one primary piece of evidence at a time (**Focus**) or a denser mosaic of thumbnails. Pick whichever helps you review faster; SurvNG remembers the preference for the session.
-
 ## Progressive pictures
 
 Snapshots often load a lighter preview first, then a sharper original when you zoom. That keeps browsing responsive on slower links.
@@ -157,22 +163,16 @@ Under **Admin → Storage**, you can crop compact incident thumbnails to detecte
 
 **Object focus zoom** (0.25–5.5) tightens or loosens that crop. `1` fits objects with padding; values below `1` show more context (useful for distant tiny detections); values above `1` zoom tighter. Detection-box overlays are a separate checkbox and do not need to be on for focus/zoom.
 
-Focused compact thumbnails are cropped from the **full-resolution snapshot on the server**, then resized near the tile size — so the client downloads a small crop instead of a large full-frame JPEG. Padding favors showing the full subject (head/feet often sit outside detection boxes). The crop expands with background to match the tile aspect (16:9 in lists, 16:10 in card previews) so tiles stay uniform without letterboxing. Expanded viewers can still use CSS focus when a manual button is shown. Zoom is capped so SurvNG does not over-crop distant detections into empty blur.
+Focused compact thumbnails are cropped from the **full-resolution snapshot on the server**, then resized near the tile size — so the client downloads a small crop instead of a large full-frame JPEG. Padding favors showing the full subject (head/feet often sit outside detection boxes). The crop expands with background to match the tile aspect (16:9 in lists, 16:10 in card previews) so tiles stay uniform without letterboxing. Zoom is capped so SurvNG does not over-crop distant detections into empty blur.
 
-## Clean, AI, tracks, and depth
+## Detection boxes, tracks and AI overlay
 
-Depending on what SurvNG stored for the incident, you may switch between:
-
-- A clean picture
-- Annotated detection overlays
-- Track playback when object tracking produced a path
-- **Depth** replay when monocular depth is configured
-
-Depth replay runs object detection and depth estimation over the camera recording, in the incident viewer. Playback uses the same recording window as Timeline and starts at the incident, so SurvNG does not build a separate clip.
-Choose **Both**, **Boxes**, or **Heatmap** to show distance-labeled boxes, the
-depth heatmap, or both. Stored object badges may also show an estimated distance
-when representative-frame depth enrichment was available. These values are
-monocular estimates; use them as scene context rather than precise measurements.
+In the incident preview, **Tools** turns on detection boxes, stored object
+tracks and an AI overlay while the recording plays. On the incident page,
+**Replay analysis** offers the same, plus depth replay. Stored object badges may
+also show an estimated distance when representative-frame depth enrichment was
+available. These values are monocular estimates; use them as scene context
+rather than precise measurements.
 
 ## Example review flow
 
@@ -180,7 +180,7 @@ monocular estimates; use them as scene context rather than precise measurements.
 2. Filter to `Front Door` and object `person`.
 3. Open the latest incident.
 4. Confirm the picture matches what you expect.
-5. Play the incident. The recording opens in the center of the viewer, already at the incident, and you can scrub across it. Choose **View in Timeline** when you want the surrounding day.
+5. Play the incident. The recording opens on the incident page, already at the incident, and you can scrub across it. Choose **View in Timeline** when you want the surrounding day.
 
 ## What is not an incident
 

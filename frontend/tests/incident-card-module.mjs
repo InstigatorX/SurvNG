@@ -18,13 +18,9 @@ assert.match(incidentCard, /incident-workspace-chrome/);
 assert.match(incidentCard, /active=\{findSimilarActive\}/);
 assert.match(incidentCard, /visualAnchorEventId=\{visualAnchorEventId\}/);
 assert.match(incidentCard, /appearanceAnchorEventId=\{appearanceAnchorEventId\}/);
-assert.match(incidentsPage, /visualAnchorEventId=\{visualFindSimilarEventId\}/);
-assert.match(incidentsPage, /appearanceAnchorEventId=\{findSimilarEventId\}/);
 assert.match(incidentCard, /incident-inspector-extra-analysis[\s\S]*<RelatedAppearanceIncidents anchorEventId=\{anchorEventId\}/);
 // Names are on the object cards and the People section now, not an inspector box.
 assert.doesNotMatch(incidentCard, /<h3>Faces<\/h3>/);
-assert.match(incidentsPage, /analysisPanel=\{!galleryExpanded[\s\S]*<IncidentAnalysisStatus[\s\S]*embedded/);
-assert.doesNotMatch(incidentsPage, /<IncidentCard[\s\S]*\/>\{!galleryExpanded && displayedIncident\.incident_id \? <IncidentAnalysisStatus/);
 assert.doesNotMatch(incidentCard, /<RelatedAppearanceIncidents[^>]*\bactive=/);
 assert.match(incidentCard, /isValidObjectIndex\(findSimilarObjectIndex\)/);
 assert.doesNotMatch(
@@ -34,7 +30,15 @@ assert.doesNotMatch(
 assert.match(incidentCard, /IncidentRecordingPlayer/);
 assert.match(incidentCard, /<EvidenceTimeline/);
 assert.doesNotMatch(incidentCard, /incident-events-toggle|subEventsOpen|showSubEvents/);
-assert.match(incidentCard, /export function RelatedAppearanceIncidents\(/);
+// Related incidents and the replay modes moved to their own modules for the incident page.
+const relatedIncidents = readFileSync(join(directory, "../src/incidents/RelatedIncidents.jsx"), "utf8");
+const replayAnalysis = readFileSync(join(directory, "../src/incidents/IncidentReplayAnalysis.jsx"), "utf8");
+const incidentPage = readFileSync(join(directory, "../src/incidents/IncidentDetailPage.jsx"), "utf8");
+assert.match(relatedIncidents, /export function RelatedAppearanceIncidents\(/);
+assert.match(replayAnalysis, /export function ReplayAnalysisControls\(/);
+assert.doesNotMatch(incidentCard, /export function RelatedAppearanceIncidents\(|<h3>Replay analysis<\/h3>\s*<div className="incident-analysis-modes"/);
+assert.match(incidentCard, /import \{ RelatedAppearanceIncidents \} from "\.\/RelatedIncidents\.jsx"/);
+assert.match(incidentPage, /<RelatedAppearanceIncidents[\s\S]*<ReplayAnalysisControls|<ReplayAnalysisControls[\s\S]*<RelatedAppearanceIncidents/);
 assert.match(incidentCard, /export function CrossCameraTracePanel\(/);
 assert.doesNotMatch(incidentCard, /export function IncidentListItem\(/);
 assert.doesNotMatch(incidentCard, /export function IncidentClipLayer\(/);
@@ -50,7 +54,10 @@ assert.match(evidence, /IncidentRecordingPlayer/);
 assert.doesNotMatch(evidence, /loadIncidentClipInfo\(/);
 assert.doesNotMatch(evidence, /playback\.mimeType === "video\/mp4" \? <video/);
 
-assert.match(incidentsPage, /import \{ IncidentCard, IncidentInspector \} from "\.\/IncidentCard\.jsx"/);
+// The incident list is the gallery; the old side-by-side viewer is gone, and a
+// link to one incident opens the same preview overlay a picture does.
+assert.doesNotMatch(incidentsPage, /IncidentCard|IncidentInspector|IncidentAnalysisStatus|galleryExpanded/);
+assert.match(incidentsPage, /setSelectedEvent\(detail\)/);
 assert.match(livePage, /import \{ IncidentListItem, EventOverlay \} from "\.\.\/shared\/evidence\.jsx"/);
 assert.match(livePage, /data\?\.reason === "operator_correction"/);
 assert.match(livePage, /type === "resync"/);

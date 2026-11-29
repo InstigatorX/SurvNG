@@ -2,29 +2,22 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { FaceNameChips } from "../people/IncidentPeople.jsx";
 import { IncidentSpeechBadge, IncidentSpeechPanel } from "./IncidentSpeech.jsx";
 import {
-  Activity,
   ChevronLeft,
   ChevronRight,
   Crop,
-  Clock3,
   Download,
   Grid2X2,
   Images,
-  Layers,
   Pentagon,
-  ListTree,
-  Link2,
   Play,
-  Route,
-  ScanEye,
   Sparkles,
   X,
 } from "lucide-react";
 import { crossCameraMatchCameraLabel, crossCameraMatchLabel, crossCameraTracePath } from "../crossCameraTrace.mjs";
-import { incidentReplayTracking, trackingCoverageLabel } from "../objectTrackReplay.mjs";
+import { incidentReplayTracking } from "../objectTrackReplay.mjs";
 import { incidentSceneObjects, observedObjectSummaries } from "../incidentScene.mjs";
 import { eventCoverTime, incidentEvidenceTimeline, incidentMosaicEvents, incidentMosaicPage, incidentTriggerLabel, showIncidentCardAnnotations } from "../incidentNavigation.mjs";
-import { relatedEvidenceReasons, relatedIncidentThumbnailPath, relatedIncidentsPath, visibleRelatedAppearances } from "../relatedIncidents.mjs";
+import { relatedIncidentThumbnailPath } from "../relatedIncidents.mjs";
 import {
   appearanceCapableLabel,
   appearanceMatchesPath,
@@ -44,12 +37,13 @@ import {
   IncidentObjectBadges,
   IncidentSourceDot,
   SnapshotImage,
-  formatDepthMeters,
   hasDetectedObjects,
   incidentClipWindow,
   incidentLabels,
 } from "../shared/evidence.jsx";
 import { IncidentRecordingPlayer, incidentRecordingBounds } from "./IncidentRecordingPlayer.jsx";
+import { ReplayAnalysisControls } from "./IncidentReplayAnalysis.jsx";
+import { RelatedAppearanceIncidents } from "./RelatedIncidents.jsx";
 
 function evidenceSpanLabel(seconds) {
   if (!Number.isFinite(seconds) || seconds < 1) return "";
@@ -728,88 +722,6 @@ export function VisualSimilarIncidents({
   );
 }
 
-export function RelatedAppearanceIncidents({
-  anchorEventId,
-  selectedEventId,
-  loadingEventId,
-  cameraNameById,
-  timeZone,
-  onSelect,
-  onReturn,
-}) {
-  const [matches, setMatches] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(false);
-
-  useEffect(() => {
-    if (!Number.isInteger(Number(anchorEventId)) || Number(anchorEventId) <= 0) {
-      setMatches([]);
-      setLoading(false);
-      setError(false);
-      return undefined;
-    }
-    const controller = new AbortController();
-    let cancelled = false;
-    setLoading(true);
-    setError(false);
-    setMatches([]);
-    fetch(appUrl(relatedIncidentsPath(anchorEventId)), {
-      signal: controller.signal,
-    })
-      .then((response) => response.ok ? response.json() : Promise.reject(new Error("Related incidents unavailable")))
-      .then((payload) => {
-        if (!cancelled) setMatches(visibleRelatedAppearances(payload, anchorEventId, 8));
-      })
-      .catch((requestError) => {
-        if (!cancelled && requestError?.name !== "AbortError") {
-          setMatches([]);
-          setError(true);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [anchorEventId]);
-
-  return (
-    <section className="incident-related">
-      <div className="incident-related-head">
-        <h3>Related incidents</h3>
-        {selectedEventId ? <button type="button" onClick={onReturn}>Selected incident</button> : null}
-      </div>
-      {loading ? <p>Finding related incidents…</p> : null}
-      {!loading && error ? <p>Related incidents are unavailable.</p> : null}
-      {!loading && !error && !matches.length ? <p>No related incidents were found in this time window.</p> : null}
-      {matches.length ? <div className="incident-related-grid">
-        {matches.map((match) => {
-          const eventId = Number(match.event_id);
-          const selected = eventId === Number(selectedEventId);
-          const pending = eventId === Number(loadingEventId);
-          const reasons = relatedEvidenceReasons(match);
-          const relatedTitle = `${cameraNameById.get(match.camera_id) || match.camera_id}: ${reasons.map((reason) => reason.label).join("; ")}`;
-          return (
-            <button type="button" className={selected ? "selected" : ""} key={eventId} onClick={() => onSelect(match)} disabled={pending} aria-pressed={selected} title={relatedTitle} aria-label={relatedTitle}>
-              <img src={appUrl(relatedIncidentThumbnailPath(eventId))} alt={`${cameraNameById.get(match.camera_id) || match.camera_id} related incident`} loading="lazy" />
-              <span className="incident-related-reasons">
-                {reasons.map(({ kind, label }) => {
-                  const Icon = { appearance: ScanEye, route: Route, time: Clock3, related: Link2 }[kind];
-                  return <span key={kind} title={label} role="img" aria-label={label}><Icon size={12} aria-hidden="true" /></span>;
-                })}
-              </span>
-              <strong>{cameraNameById.get(match.camera_id) || match.camera_id}</strong>
-              <small>{pending ? "Loading…" : formatDateTime(match.created_at, timeZone)}</small>
-            </button>
-          );
-        })}
-      </div> : null}
-    </section>
-  );
-}
-
 export function CrossCameraTracePanel({
   anchorEventId,
   cameraNameById,
@@ -938,10 +850,6 @@ export function IncidentInspector({ open = false, incident, faceEvent, searchEve
     : (isValidObjectIndex(selectedObjectIndex) ? searchableObjects[Number(selectedObjectIndex)] : null);
   const selectedTrackId = resolveObjectTrackId(selectedSearchObject, findSimilarSourceEvent);
   const incidentTracking = incidentReplayTracking(inspectedEvent, incident)?.object_tracking;
-  const objectTracks = incidentTracking?.tracks || [];
-  const trackingWindowSeconds = Number(incidentTracking?.window_end_epoch) - Number(incidentTracking?.window_start_epoch);
-  const analyzedSeconds = incidentTracking?.analyzed_through
-    ? Date.parse(incidentTracking.analyzed_through) / 1000 - Number(incidentTracking.window_start_epoch) : 0;
 
   const eventId = Number(inspectedEvent.representative_event_id || inspectedEvent.id);
   const findSimilarAnchorId = Number(
@@ -990,33 +898,8 @@ export function IncidentInspector({ open = false, incident, faceEvent, searchEve
       </section>
       <section className="incident-replay-analysis">
         <h3>Replay analysis</h3>
-        <div className="incident-analysis-modes" role="group" aria-label="Replay analysis mode">
-          <button type="button" className={analysisMode === "clean" ? "active" : ""} aria-pressed={analysisMode === "clean"} onClick={() => onAnalysisModeChange("clean")} title="Replay without an analysis overlay"><Play size={14} /> Clean</button>
-          <button type="button" className={analysisMode === "tracks" ? "active" : ""} aria-pressed={analysisMode === "tracks"} onClick={() => onAnalysisModeChange("tracks")} disabled={!incidentTracking?.state && !objectTracks.length} title={incidentTracking?.state || objectTracks.length ? "Replay stored object tracks" : "No stored tracks for this incident"}><ListTree size={14} /> Tracks</button>
-          <button type="button" className={analysisMode === "ai" ? "active" : ""} aria-pressed={analysisMode === "ai"} onClick={() => onAnalysisModeChange("ai")} title="Run OpenVINO detection while replaying"><Activity size={14} /> AI</button>
-          <button type="button" className={analysisMode === "depth" ? "active" : ""} aria-pressed={analysisMode === "depth"} onClick={() => onAnalysisModeChange("depth")} disabled={!depthConfigured} title={depthConfigured ? "Run detection with monocular depth while replaying" : "Enable depth estimation in Intelligence settings"}><Layers size={14} /> Depth</button>
-        </div>
-        {analysisMode === "depth" ? (
-          <div className="incident-depth-layers" role="group" aria-label="Depth overlay layers">
-            <button type="button" className={depthLayer === "both" ? "active" : ""} aria-pressed={depthLayer === "both"} onClick={() => onDepthLayerChange?.("both")} title="Show heatmap and distance boxes">Both</button>
-            <button type="button" className={depthLayer === "boxes" ? "active" : ""} aria-pressed={depthLayer === "boxes"} onClick={() => onDepthLayerChange?.("boxes")} title="Show distance boxes only">Boxes</button>
-            <button type="button" className={depthLayer === "heatmap" ? "active" : ""} aria-pressed={depthLayer === "heatmap"} onClick={() => onDepthLayerChange?.("heatmap")} title="Show depth heatmap only">Heatmap</button>
-          </div>
-        ) : null}
-        {analysisMode === "tracks" && trackingWindowSeconds > 0 ? <progress
-          className="incident-tracking-progress" aria-label="Tracking analysis coverage"
-          max={trackingWindowSeconds} value={Math.max(0, Math.min(trackingWindowSeconds, analyzedSeconds))}
-        /> : null}
-        {analysisMode === "tracks" ? <small>{trackingCoverageLabel(incidentTracking)}{incidentTracking?.analyzed_through ? ` · analyzed through ${formatTimeOnly(incidentTracking.analyzed_through, timeZone)}` : ""} · {objectTracks.length} stored track{objectTracks.length === 1 ? "" : "s"} · {Number(incidentTracking?.sample_fps || 0) || "?"} FPS</small> : null}
-        {analysisMode === "ai" && analysisStats ? <small className={analysisStats.error ? "analysis-error" : ""}>{analysisStats.error || `${analysisStats.inferenceMs ?? "--"} ms · ${analysisStats.objects ?? 0} current objects`}</small> : null}
-        {analysisMode === "depth" && analysisStats ? (
-          <small className={analysisStats.error || analysisStats.depthError ? "analysis-error" : ""}>
-            {analysisStats.error
-              || analysisStats.depthError
-              || `${analysisStats.inferenceMs ?? "--"} ms (${analysisStats.detectMs ?? "--"} detect · ${analysisStats.depthMs ?? "--"} depth) · ${analysisStats.objects ?? 0} objects`}
-            {analysisStats.heatmapRange ? ` · ${formatDepthMeters(analysisStats.heatmapRange.min_m)}–${formatDepthMeters(analysisStats.heatmapRange.max_m)}` : ""}
-          </small>
-        ) : null}
+        <ReplayAnalysisControls tracking={incidentTracking} analysisMode={analysisMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
+          analysisStats={analysisStats} timeZone={timeZone} onAnalysisModeChange={onAnalysisModeChange} onDepthLayerChange={onDepthLayerChange} />
       </section>
       {analysisPanel ? <section className="incident-inspector-extra-analysis">
         {analysisPanel}

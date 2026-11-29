@@ -79,7 +79,7 @@ try {
         && (!review || reviewed(item) === (review === "reviewed")));
       return route.fulfill({ json: { items: matched.slice(offset, offset + limit), total: matched.length, facets: { camera_ids: CAMERAS.map((camera) => camera.id), labels: ["car", "person"], zones: ["Entry"] } } });
     }
-    if (path.endsWith("/incidents/detail")) return route.fulfill({ json: incidents.find((item) => item.id === url.searchParams.get("incident_id")) || incidents[0] });
+    if (path.endsWith("/incidents/detail")) return route.fulfill({ json: incidents.find((item) => item.id === url.searchParams.get("incident_id")) || incidents[Number(url.searchParams.get("event_ids")) - 1000] || incidents[0] });
     if (path.endsWith(".jpg") || path.endsWith(".webp") || path.endsWith("/snapshot")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
     return route.fulfill({ json: {} });
   });
@@ -363,39 +363,6 @@ try {
   await page.keyboard.press("Escape");
   await page.mouse.click(10, 500);
 
-  // The viewer is one button away; Escape returns to the gallery with its incident marked and in view.
-  await page.getByRole("button", { name: "Open viewer" }).click();
-  await page.waitForFunction(() => !document.querySelector(".gallery-expanded"));
-  assert.equal(await pane.count(), 0, "the viewer keeps its width unless filters are asked for");
-  const pager = page.locator(".incident-pager");
-  await pager.waitFor();
-  await page.getByRole("button", { name: /^Filters/ }).click();
-  await pane.waitFor();
-  // Escape while typing in a field does not leave the viewer.
-  await page.getByLabel("Describe incidents to find").focus();
-  await page.keyboard.press("Escape");
-  await page.waitForTimeout(200);
-  assert.equal(await page.locator(".gallery-expanded").count(), 0, "Escape in the search field stays in the viewer");
-  await page.getByRole("button", { name: /^Filters/ }).click();
-  for (const pageNumber of [2, 3]) {
-    await pager.getByRole("button", { name: "Next" }).click();
-    await page.waitForFunction((number) => document.querySelector(".incident-pager span").innerText.startsWith(`${number} /`), pageNumber);
-  }
-  await page.locator("#incident-results .live-activity-item").nth(1).locator(".live-activity-select").click();
-  await page.locator("#incident-results .live-activity-item.selected").waitFor();
-  const openId = await page.waitForFunction(() => new URLSearchParams(location.search).get("incident_id")).then((handle) => handle.jsonValue());
-  assert.notEqual(openId, "incident-0");
-  await page.keyboard.press("Escape");
-  await page.locator(".gallery-expanded").waitFor();
-  await page.locator("#incident-results .live-activity-item.selected").waitFor();
-  await page.waitForFunction(() => document.querySelector("#incident-results").getBoundingClientRect().width > 1000);
-  await page.waitForTimeout(800);
-  assert.ok(await page.evaluate(() => {
-    const box = document.querySelector("#incident-results .live-activity-item.selected")?.getBoundingClientRect();
-    const frame = document.querySelector("#incident-results").getBoundingClientRect();
-    return Boolean(box) && box.top >= frame.top && box.bottom <= frame.bottom;
-  }), "the open incident is in view after the gallery settles");
-
   // Visual search matches follow the review filter and carry the review marks.
   honorReview = true;
   await page.getByLabel("Describe incidents to find").fill("someone at the door");
@@ -411,10 +378,17 @@ try {
   await reviewFilter.getByRole("button", { name: "Unreviewed", exact: true }).click();
   await page.waitForFunction((count) => document.querySelectorAll("#incident-results .live-activity-item").length >= count, INCIDENT_GALLERY_CHUNK);
 
-  // A link to one incident still opens its viewer.
-  await page.goto(`${origin}/survng/incidents?incident_id=incident-3`);
-  await page.locator(".incident-pager").waitFor();
-  assert.equal(await page.locator(".gallery-expanded").count(), 0);
+  // A link to one incident opens the gallery with that incident's preview, as its picture does.
+  for (const link of ["incident_id=incident-3", "event_ids=1003"]) {
+    await page.goto(`${origin}/survng/incidents?${link}`);
+    const linked = page.getByRole("dialog", { name: "Incident preview" });
+    await linked.waitFor();
+    assert.equal(await page.locator(".gallery-expanded").count(), 1, "the gallery stays behind a linked preview");
+    assert.match(await linked.getByRole("link", { name: "Open incident" }).getAttribute("href"), /\/incidents\/incident-3$/);
+    await page.keyboard.press("Escape");
+    await linked.waitFor({ state: "detached" });
+    assert.equal(new URL(page.url()).search, "", "closing a linked preview leaves the plain gallery address");
+  }
   assert.deepEqual(errors, []);
   await page.close();
 
@@ -476,5 +450,5 @@ try {
   await phone.waitForURL("**/survng/incidents/incident-1");
   assert.deepEqual(phoneErrors, []);
   await phone.close();
-  console.log("Incident gallery: default view, scroll loading, per-row sizing, picture overlay, multi-select filters, confidence, review marks, earlier days, incident preview, viewer round trip and phone layout passed");
+  console.log("Incident gallery: default view, scroll loading, per-row sizing, picture overlay, multi-select filters, confidence, review marks, earlier days, incident preview, incident links and phone layout passed");
 } finally { await browser.close(); await new Promise((resolve) => server.close(resolve)); }

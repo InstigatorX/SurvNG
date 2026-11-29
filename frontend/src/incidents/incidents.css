@@ -100,8 +100,7 @@
   grid-template-columns: 306px minmax(0, 1fr) 278px;
 }
 
-/* Expand the existing rail over the workspace. The investigation keeps its
- * size and mounted media, avoiding a second viewer or a playback restart. */
+/* The rail is laid over the whole workspace as the gallery. */
 .incidents-desktop-workspace > .incident-rail {
   position: absolute;
   inset: 0 auto 0 0;
@@ -109,34 +108,9 @@
   width: var(--incident-rail-width);
 }
 
-.incidents-desktop-workspace > .incident-investigation {
-  grid-column: 2;
-}
-
-.incidents-desktop-workspace > .incident-inspector {
-  grid-column: 3;
-}
-
 .gallery-expanded .incidents-desktop-workspace > .incident-rail {
   width: 100%;
   border-right: 0;
-}
-
-.gallery-expanded .incident-inspector {
-  visibility: hidden;
-}
-
-.incident-gallery-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 4px 7px;
-  font-size: var(--text-xs);
-}
-
-.incident-rail-head .density-control[hidden] {
-  display: none;
 }
 
 .gallery-expanded .incident-rail-head {
@@ -202,10 +176,6 @@
   grid-column: 1 / -1;
 }
 
-.incident-investigation {
-  grid-template-rows: minmax(0, 1fr);
-}
-
 .incident-rail {
   background: var(--panel-solid);
 }
@@ -251,55 +221,6 @@
   min-height: 42px;
   border-radius: 0;
   background: var(--panel-soft);
-}
-
-.incident-desktop-focus {
-  background: #030708;
-  padding: 0;
-}
-
-.incident-focus-actions {
-  position: absolute;
-  z-index: 13;
-  top: 9px;
-  right: 9px;
-  display: flex;
-  gap: 6px;
-}
-
-.incident-focus-actions button {
-  min-height: 32px;
-  border-radius: 3px;
-  font-size: var(--text-xs);
-  font-weight: 550;
-}
-
-.incident-return-close {
-  width: 32px;
-  min-width: 32px;
-  padding: 0;
-}
-
-.incident-desktop-focus .incident-card {
-  border: 0;
-  border-radius: 0;
-  background: #030708;
-}
-
-.incident-focus-arrow {
-  width: 40px;
-  min-width: 40px;
-  min-height: 52px;
-  border-radius: 3px;
-  box-shadow: none;
-}
-
-.incident-focus-arrow.previous {
-  left: 10px;
-}
-
-.incident-focus-arrow.next {
-  right: 10px;
 }
 
 .incident-workspace-chrome {
@@ -813,20 +734,6 @@
   min-height: 34px;
 }
 
-.incident-filter-pin {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 4px 7px;
-  font-size: var(--text-xs);
-}
-
-.incident-filter-pin[aria-pressed="true"] {
-  border-color: var(--accent);
-  color: var(--active-ink);
-}
-
 .incident-gallery-columns {
   display: inline-flex;
   align-items: center;
@@ -930,7 +837,6 @@
 
 /* The review mark takes the upper right; the source dot moves to the lower right. */
 .live-activity-item.with-hud .live-activity-trigger,
-.incident-rail.comfortable .live-activity-item.with-hud .live-activity-trigger,
 .gallery-expanded .incident-rail .live-activity-item.with-hud .live-activity-trigger {
   top: auto;
   right: 8px;
@@ -1001,34 +907,15 @@
   }
 }
 
-/* The viewer's grid list sizes its pages for 16:10 cards. */
-.incidents-desktop-page:not(.gallery-expanded) .incident-rail.comfortable .live-activity-item.with-hud .live-activity-thumb {
-  aspect-ratio: 16 / 10;
-}
-
-.incidents-desktop-page:not(.gallery-expanded) .incident-rail .live-activity-item.with-hud.selected {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-
-/* Switching between gallery and viewer fades the list in. Animating the list's
- * width re-laid out every tile on every frame. */
+/* The gallery fades its list in. Animating the list's width re-laid out
+ * every tile on every frame. */
 @keyframes incident-gallery-in {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: none; }
 }
 
-@keyframes incident-rail-in {
-  from { opacity: 0; transform: translateX(-8px); }
-  to { opacity: 1; transform: none; }
-}
-
 .incidents-desktop-page.gallery-expanded .incident-rail-list {
   animation: incident-gallery-in 220ms cubic-bezier(.22, .8, .25, 1);
-}
-
-.incidents-desktop-page:not(.gallery-expanded) .incident-rail-list {
-  animation: incident-rail-in 220ms cubic-bezier(.22, .8, .25, 1);
 }
 
 .gallery-expanded .incident-rail .live-activity-item {

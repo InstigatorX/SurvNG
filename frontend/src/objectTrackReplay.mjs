@@ -1,3 +1,5 @@
+import { incidentEpisodeClips } from "./incidentScene.mjs";
+
 function finiteNumber(value) {
   if (value === null || value === undefined || value === "") return null;
   const number = Number(value);
@@ -219,6 +221,35 @@ export function incidentReplayTracking(event, incident = null) {
       analyzed_through: new Date(Math.max(end, ...sources.map((item) => Date.parse(item.object_tracking.analyzed_through) / 1000).filter(Number.isFinite)) * 1000).toISOString(),
       coverage_incomplete: sources.some((item) => item.object_tracking.coverage_incomplete),
     },
+  };
+}
+
+// The tracks to draw over one playback segment of the incident page: the
+// episode clip that segment plays, with tracking built from its stored runs
+// and the scene's observations, as the incident viewer built it for a clip.
+export function segmentReplayTracking(incident, segment) {
+  if (!incident || !segment?.cameraId) return null;
+  const clips = incidentEpisodeClips(incident).filter((episode) => episode.clip && episode.camera_id === segment.cameraId);
+  const overlaps = (clip) => Number(segment.start) < Number(clip.last_epoch) && Number(segment.end) > Number(clip.start_epoch);
+  const clip = (clips.find((episode) => episode.episode_id === segment.episodeId && overlaps(episode.clip))
+    || clips.find((episode) => overlaps(episode.clip)))?.clip;
+  if (!clip) return null;
+  const replay = incidentReplayTracking(clip, incident);
+  return replay?.object_tracking ? { ...clip, object_tracking: replay.object_tracking } : null;
+}
+
+export function depthReplayConfigured(config) {
+  return Boolean(config?.detector?.depth?.enabled && String(config?.detector?.depth?.model_path || "").trim());
+}
+
+// Which replay modes the stored data allows, and why one cannot be used.
+export function replayModeAvailability(tracking, depthConfigured) {
+  const tracks = Boolean(tracking?.state || tracking?.tracks?.length);
+  return {
+    clean: { enabled: true, reason: "" },
+    tracks: { enabled: tracks, reason: tracks ? "" : "No stored tracks for this recording" },
+    ai: { enabled: true, reason: "" },
+    depth: { enabled: Boolean(depthConfigured), reason: depthConfigured ? "" : "Enable depth estimation in Intelligence settings" },
   };
 }
 

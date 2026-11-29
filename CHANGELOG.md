@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- **Incident page: replay analysis, related incidents, zoom and zones.** What
+  the side-by-side viewer offered here moves to the incident page.
+  **Replay analysis** (closed by default, under the storyline) draws the
+  playing recording clean, with stored tracks (with tracking coverage, the time
+  analyzed through and FPS), with AI detection, or with depth (**Both**,
+  **Boxes**, **Heatmap**). Tracks and Depth stay off, with the reason, when the
+  recording has no tracks or depth estimation is not set up, and no mode starts
+  incident analysis. **Related incidents** is looked up only when opened; a
+  match opens in the preview and closing it returns to the page. The picture
+  zooms with the scroll wheel (drag to move, double-click to reset), and
+  **Zones** on the picture draws the camera's zones.
+- **Incident page: tidier panel and disclosures.** A camera view waiting for
+  analysis is named on its button, which starts the analysis without also
+  saying **Analyze**, and the status line that repeated those buttons
+  ("Extra details waiting") is gone; an error and its **Retry** still show.
+  Going from a sighting back to **Why this is an incident** rolls the panel to
+  its new height, as opening a correction does. **Evidence images**,
+  **Speech** and **Activity, alert policy and corrections** open and close
+  with the same chevron, padding and closed height as the storyline.
+- **Incidents: the side-by-side viewer is removed.** The incident list is the
+  gallery, and each incident has its own page. **Open viewer**, its paged rail,
+  list and grid density, previous and next arrows and inspector are gone.
+  **Changed:** a link to one incident (`/incidents?incident_id=…` or
+  `/incidents?event_ids=…`, as used by **Open in the incident list**,
+  notifications without an incident page, assistant answers, search results
+  and the Live page) now opens the gallery on that incident's day with the
+  incident's preview open, on desktop as on a phone. Closing the preview
+  leaves the gallery, or goes back to the page named by `return_to`. Old links
+  keep working. Replay analysis, depth replay, related incidents, zoom and the
+  zones overlay move to the incident page (see above); the cross-camera trace
+  panel, **Ask assistant**, the technical details block and snapshot download
+  were only in the viewer and have no replacement yet.
 - **Plainer names for the stationary-object settings.** In Object Detection
   and on each camera's Motion/Object tab, "Repeated scene context" is now
   **Parked and fixed objects** (Enforce, Shadow, Off), "Stationary subject

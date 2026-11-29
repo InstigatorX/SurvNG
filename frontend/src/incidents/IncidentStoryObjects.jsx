@@ -65,7 +65,7 @@ function alertChip(decisions) {
   return { tone: "info", text: `Met alert criteria${label ? ` · ${label}` : ""}` };
 }
 
-export function WhyPanel({ incident, cameraName, hasSightings, onAnalysisDetail = null }) {
+export function WhyPanel({ incident, cameraName, hasSightings, hidden = false, onAnalysisDetail = null }) {
   const establishment = sceneEstablishmentText(incident?.establishment);
   const reason = establishmentReasonText(incident, cameraName) || establishment?.explanation;
   const status = establishment?.status;
@@ -116,21 +116,22 @@ export function WhyPanel({ incident, cameraName, hasSightings, onAnalysisDetail 
     (row.querySelector("button.story-chip.action:not(:disabled)") || row).focus({ preventScroll: true });
   }, [starting, startable]);
   const hasGaps = incident?.coverage?.gaps?.length || incident?.episodes?.some((episode) => episode.coverage?.gaps?.length);
-  return <section className="story-context" aria-label={heading}>
+  return <section className="story-context" aria-label={heading} hidden={hidden}>
     <h2>{heading}</h2>
     {reason ? <p>{reason}</p> : null}
     {alert || hasGaps || coverage.length ? <div className="story-chips" ref={chipsRef} tabIndex={-1} role="group" aria-label="Alert and analysis status">
       {alert ? <span className={`story-chip ${alert.tone}`}>{alert.text}</span> : null}
       {coverage.map((chip) => chip.start
         ? <button key={chip.text} type="button" className={`story-chip action ${chip.tone}`} disabled={starting} onClick={() => void startAnalysis()}
-          title={startable > 1 ? "Analyze every view of this incident that has not been analyzed" : "Analyze this view's recording"}>{chip.text}<span className="story-chip-action">{starting ? "Starting…" : startable > 1 ? "Analyze all" : "Analyze"}</span></button>
+          title={startable > 1 ? "Analyze every view of this incident that has not been analyzed" : "Analyze this view's recording"}
+          aria-label={`${chip.text}. ${startable > 1 ? "Analyze all" : "Analyze"}`}>{chip.text}{starting ? <span className="story-chip-action">Starting…</span> : null}</button>
         : <span key={chip.text} className={`story-chip ${chip.tone}`}>{chip.text}</span>)}
       {hasGaps && !coverage.length ? <span className="story-chip warn">Recording analysis has gaps</span> : null}
     </div> : null}
     {showStartNote ? <p role="status" className="story-muted small">{startNote}</p> : null}
     {status && status !== "established" ? <a className="story-link" href={appUrl("/observations")}>Review observations</a> : null}
     {/* Opening an incident starts nothing: the chip above is the way to ask for analysis. */}
-    <IncidentAnalysisStatus hideComplete autoStart={false} startButton={false} key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} onState={setAnalysis} controlRef={analysisControl} onDetail={onAnalysisDetail} />
+    <IncidentAnalysisStatus hideComplete errorsOnly autoStart={false} startButton={false} key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} onState={setAnalysis} controlRef={analysisControl} onDetail={onAnalysisDetail} />
   </section>;
 }
 

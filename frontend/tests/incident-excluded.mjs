@@ -47,22 +47,21 @@ try {
     return route.fulfill({ json: {} });
   });
   await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents`);
-  // The page opens on the gallery; the viewer is one button away.
-  await page.getByRole("button", { name: "Open viewer" }).click();
-  const detections = page.locator(".incident-inspector .incident-observed-objects li");
-  const excludedBox = page.locator(".object-box").filter({ hasText: "car" }).first();
-  await detections.filter({ hasText: "car" }).waitFor();
+  // A picture opens the incident preview; its detection boxes are one tool away.
+  await page.locator("#incident-results .live-activity-select").first().click();
+  const preview = page.getByRole("dialog", { name: "Incident preview" });
+  await preview.waitFor();
+  await preview.getByText("Tools", { exact: true }).click();
+  await preview.getByRole("button", { name: "Detection boxes", exact: true }).click();
+  const detections = preview.locator(".object-box");
+  const excludedBox = detections.filter({ hasText: "car" }).first();
+  await excludedBox.waitFor();
   assert.equal(await page.getByText("outside incident zone", { exact: true }).count(), 0);
   assert.equal(await detections.count(), 2);
   assert.equal(await page.getByRole("button", { name: /show excluded/i }).count(), 0);
-  await excludedBox.waitFor();
   assert.match(await excludedBox.textContent(), /car/);
-  assert.doesNotMatch(await page.locator(".incident-inspector").textContent(), /excluded/i);
   assert.doesNotMatch(await excludedBox.textContent(), /excluded/i);
   assert.equal(await excludedBox.evaluate(el => getComputedStyle(el).borderTopStyle), "solid");
-  // Entries keep their original indexes for object selection/search.
-  await excludedBox.click();
-  assert.equal(await excludedBox.getAttribute("aria-pressed"), "true");
 
   // A visibility refresh uses the same path as polling and SSE resynchronization.
   // Hold the response to verify full details never regress to the compact summary.
@@ -77,7 +76,6 @@ try {
     }
     assert.ok(pendingDetail, "refresh requests fresh details");
     assert.equal(await detections.count(), 2, "details remain visible during refresh");
-    assert.equal(await excludedBox.getAttribute("aria-pressed"), "true");
   };
   await refresh();
   const failed = page.waitForResponse(response => response.url().includes("/incidents/detail"));
