@@ -966,7 +966,46 @@ async function viewerToolsChecks(width) {
   }
 }
 
+// Signing out leaves the incident page before the logout request, so no picture
+// is asked for after it (the logout response empties the browser cache), and
+// then reloads: the login screen comes from a fresh session read.
+async function signOutChecks() {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(10000);
+  const incident = storyIncident();
+  let signedIn = true, loggedOut = false, sessionReads = 0;
+  const afterLogout = [];
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (loggedOut && !path.endsWith("/auth/session")) afterLogout.push(path);
+    if (path.endsWith("/auth/session")) {
+      sessionReads += 1;
+      return route.fulfill({ json: signedIn ? { enabled: true, user: { id: "u1", username: "admin", display_name: "Admin", role: "admin" } } : { enabled: true, user: null } });
+    }
+    if (path.endsWith("/auth/logout")) { signedIn = false; loggedOut = true; return route.fulfill({ json: { ok: true }, headers: { "Clear-Site-Data": '"cache"' } }); }
+    if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
+    if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision }, camera_name: "Front Driveway" } });
+    if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: queueFor(incident.incident_id) });
+    if (path.includes("/incidents/observations/") || path.endsWith(".jpg")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(`${origin}/survng/incidents/${incident.incident_id}`);
+  await page.locator(".story-frame-image img").waitFor();
+  await page.getByRole("button", { name: "Account: Admin" }).click();
+  // The sign-in screen shows at once; the reload follows the logout reply and reads the session afresh.
+  const reread = page.waitForRequest((request) => loggedOut && request.url().endsWith("/api/auth/session"));
+  await page.getByRole("menuitem", { name: "Sign out" }).click();
+  await reread;
+  await page.waitForLoadState("load");
+  await page.locator(".login-submit").waitFor();
+  assert.ok(sessionReads >= 2);
+  assert.match(page.url(), new RegExp(`/survng/incidents/${incident.incident_id}$`), "the reload stays on the same address under the base path");
+  assert.deepEqual(afterLogout, [], "nothing is requested after logout, so the cleared cache is not filled again");
+  await page.close();
+}
+
 try {
+  await signOutChecks();
   await reviewToolsChecks();
   await onDemandStartChecks();
   await viewerToolsChecks(1440);

@@ -152,7 +152,10 @@
   (`Cache-Control: private, max-age=2592000, immutable`). Signing out,
   terminating your own session or deleting your own account answers with
   `Clear-Site-Data: "cache"`, so the browser empties its HTTP cache for the
-  SurvNG origin, and sign-out reloads the page. Browsers act on that header
+  SurvNG origin. A browser whose session was ended elsewhere is sent the same
+  header the next time it reads its session, which also removes its stale
+  cookie. Sign-out leaves the page and stops its loads before logging out, then
+  reloads. Browsers act on that header
   over HTTPS or on localhost only; elsewhere, and after a session expires,
   cached pictures last at most 30 days. See `docs/guide/access.md`.
 

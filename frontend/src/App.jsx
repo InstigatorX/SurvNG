@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
 import { CircleAlert } from "lucide-react";
 
 import "./typeScale.css";
@@ -109,16 +110,22 @@ function App() {
     }
   }
   async function signOut() {
-    // Leave the signed-in page before logging out so it stops asking for
-    // pictures, then reload: nothing from the old page can put images back
-    // into the browser cache that logout clears, and if logout failed the
-    // reloaded page shows that the session is still open.
-    setSession((current) => ({ ...(current || {}), user: null, enabled: true, bootstrap_required: false }));
+    // Leave the signed-in page first (committed now, not on the next render)
+    // and stop what it is still loading, so no picture answered after logout
+    // can go back into the browser cache that the logout response empties.
+    flushSync(() => setSession((current) => ({ ...(current || {}), user: null, enabled: true, bootstrap_required: false })));
+    window.stop();
+    let answered = false;
     try {
       await fetch("/api/auth/logout", { method: "POST" });
-    } finally {
-      window.location.reload();
+      answered = true;
+    } catch {
+      // Unreachable server: the session could not be ended here. Stay on the
+      // sign-in screen, as before; a reload would show the browser's error page.
     }
+    // A fresh page drops everything the old one held. If logout was refused,
+    // it shows that the session is still open.
+    if (answered) window.location.reload();
   }
   useEffect(() => {
     void loadSession();

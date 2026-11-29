@@ -271,6 +271,28 @@ class AuthRouteTest(unittest.TestCase):
         self.assertEqual(logout.status_code, 200)
         self.assertEqual(logout.headers["clear-site-data"], '"cache"')
 
+    def test_session_read_with_a_stale_cookie_clears_the_cache_once(self) -> None:
+        # No cookie at all: an ordinary signed-out read, nothing to clear.
+        self.assertNotIn("clear-site-data", TestClient(self.app).get("/api/auth/session").headers)
+        login = self.client.post("/api/auth/login", json={"username": "alex", "password": "correct-horse"})
+        self.client.cookies.set(SESSION_COOKIE_NAME, login.cookies.get(SESSION_COOKIE_NAME))
+        other = TestClient(self.app)
+        other_token = other.post("/api/auth/login", json={"username": "pat", "password": "viewer-pass"}).cookies.get(SESSION_COOKIE_NAME)
+        other.cookies.set(SESSION_COOKIE_NAME, other_token)
+        self.assertNotIn("clear-site-data", other.get("/api/auth/session").headers)
+        # An administrator ends that browser's session from this one.
+        other_id = hashlib.sha256(other_token.encode()).hexdigest()[:16]
+        self.assertEqual(self.client.delete(f"/api/auth/sessions/{other_id}").status_code, 200)
+        stale = other.get("/api/auth/session")
+        self.assertEqual(stale.status_code, 200)
+        self.assertIsNone(stale.json().get("user"))
+        self.assertEqual(stale.headers["clear-site-data"], '"cache"')
+        self.assertIn(f"{SESSION_COOKIE_NAME}=", stale.headers.get("set-cookie") or "")
+        self.assertIn("max-age=0", (stale.headers.get("set-cookie") or "").lower())
+        # The stale cookie is gone, so the next read does not clear again.
+        other.cookies.clear()
+        self.assertNotIn("clear-site-data", other.get("/api/auth/session").headers)
+
     def test_logout_clears_the_browser_cache(self) -> None:
         self._sign_in()
         response = self.client.post("/api/auth/logout")

@@ -413,6 +413,16 @@ def create_auth_router(deps: AuthRouteDependencies) -> APIRouter:
                 config=config,
                 existing=csrf,
             )
+        elif config.web_auth.enabled and session_cookie_value(request.headers.get("cookie", "")):
+            # This browser still sends a session cookie that no longer signs
+            # it in: the session was ended from another browser, the user was
+            # removed, or a password change signed it out. The app reads the
+            # session on every load and after every 401, so this is where that
+            # browser learns it is signed out. Drop the stale cookies and the
+            # pictures it may still hold, once.
+            _clear_session_cookie(response, request, config)
+            _clear_csrf_cookie(response, request, config)
+            response.headers[CLEAR_SITE_DATA_HEADER] = CLEAR_BROWSER_CACHE
         return response
 
     @router.post("/api/auth/login")
