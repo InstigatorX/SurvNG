@@ -166,8 +166,11 @@ def is_confident_nuisance(result: MotionQualificationResult) -> bool:
             features.get("global_change_threshold", 1.0)
         )
     if result.reason == "stationary_region":
+        # At or above the threshold the region alone vetoed motion the scorer
+        # would accept, so it is verified like stationary_foreground.
         return bool(
-            int(features.get("stationary_region_count", 0)) > 0
+            result.score < result.threshold
+            and int(features.get("stationary_region_count", 0)) > 0
             and float(features.get("motion_progress", 1.0)) < 0.55
             and float(features.get("robust_displacement", 1.0))
             < float(features.get("stationary_max_displacement_threshold", 0.0))

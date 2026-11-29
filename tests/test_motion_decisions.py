@@ -725,6 +725,124 @@ def test_learned_camera_nuisance_remains_suppressed_without_forced_check() -> No
     assert published["confident_nuisance"] is True
 
 
+def _region_rejection(score: float) -> MotionQualificationResult:
+    """A learned stationary-region rejection with all its categorical evidence."""
+    return MotionQualificationResult(
+        False,
+        score,
+        0.48,
+        "stationary_region",
+        4,
+        {
+            "stationary_region_count": 1,
+            "motion_progress": 0.2,
+            "robust_displacement": 0.01,
+            "stationary_max_displacement_threshold": 0.03,
+        },
+    )
+
+
+@pytest.mark.parametrize("score", [0.48, 0.51, 0.71])
+def test_a_region_rejection_scoring_at_the_threshold_is_not_a_confident_nuisance(score) -> None:
+    # The region alone vetoed motion the scorer would otherwise accept.
+    assert not is_confident_nuisance(_region_rejection(score))
+    assert is_confident_nuisance(_region_rejection(0.47))
+
+
+def _camera_batch_orchestrator(result, *, decision_id, rate=0.0, mode="camera"):
+    events = MotionEventCoordinator(queue_size=4, retry_limit=2)
+    now = datetime.now(timezone.utc)
+    qualification = Mock()
+    qualification.settings.return_value = (mode, "balanced", 640)
+    qualification.rescue_settings.return_value = (True, 0.03)
+    qualification.suppression_verification_rate.return_value = rate
+    qualification.qualify_burst.return_value = (result, {})
+    qualification.with_pipeline_telemetry.return_value = result
+    incidents = Mock()
+    incidents.process.return_value = Mock(as_dict=Mock(return_value={
+        "event_id": None,
+        "object_detected": False,
+        "snapshot_path": "",
+        "rejection_reason": "no_eligible_object",
+    }))
+    state = Mock()
+    orchestrator = MotionDecisionOrchestrator(
+        camera_id="gate",
+        events=events,
+        audit_recorder=Mock(),
+        config=MotionQualificationConfig(burst_quiet_seconds=0.1),
+        qualification=qualification,
+        incidents=incidents,
+        media=Mock(),
+        analysis=Mock(),
+        state=state,
+    )
+    trigger = MotionTrigger(
+        topic="onvif/motion",
+        message="motion",
+        event_at=now,
+        received_at=now.timestamp(),
+        decision_id=decision_id,
+    )
+    return orchestrator, trigger, incidents, state
+
+
+@pytest.mark.parametrize("score", [0.48, 0.51, 0.71])
+def test_a_region_rejection_scoring_at_the_threshold_is_verified_by_the_detector(score) -> None:
+    orchestrator, trigger, incidents, state = _camera_batch_orchestrator(
+        _region_rejection(score), decision_id="camera-region-above",
+    )
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    # Verified exactly like a stationary_foreground rejection.
+    assert incidents.process.call_count == 1
+    assert incidents.process.call_args.kwargs["require_eligible_object"] is True
+    published = state.publish_event.call_args.args[1]
+    assert published["confident_nuisance"] is False
+    assert published["borderline_candidate"] is False
+    assert published["suppression_verification_candidate"] is True
+    assert published["camera_uncertainty_verification"] is True
+    state.increment_stat.assert_any_call("camera_uncertainty_checks", 1)
+
+
+def test_a_region_rejection_below_the_threshold_still_skips_the_detector() -> None:
+    orchestrator, trigger, incidents, state = _camera_batch_orchestrator(
+        _region_rejection(0.47), decision_id="camera-region-below",
+    )
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    incidents.process.assert_not_called()
+    published = state.publish_event.call_args.args[1]
+    assert published["confident_nuisance"] is True
+    assert published["suppression_verification_candidate"] is False
+
+
+def test_an_adaptive_only_region_rejection_keeps_the_sampled_check() -> None:
+    result = _region_rejection(0.71)
+    orchestrator, _trigger, incidents, state = _camera_batch_orchestrator(
+        result, decision_id="adaptive-region-above", mode="adaptive",
+    )
+    now = datetime.now(timezone.utc)
+    trigger = MotionTrigger(
+        topic="adaptive/motion",
+        message="adaptive motion",
+        event_at=now,
+        received_at=now.timestamp(),
+        decision_id="adaptive-region-above",
+        prequalified=result,
+    )
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    # Adaptive-only batches are verified only by the sampled rate, as before.
+    incidents.process.assert_not_called()
+    published = state.publish_event.call_args.args[1]
+    assert published["suppression_verification_candidate"] is False
+    assert published["camera_uncertainty_verification"] is False
+
+
 @pytest.mark.parametrize("live_probe", [False, True])
 def test_active_followup_requires_correlated_object_and_records_audit(
     live_probe: bool,
