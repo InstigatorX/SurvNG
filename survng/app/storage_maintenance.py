@@ -21,6 +21,10 @@ RECENT_MEDIA_SECONDS = 60.0
 # Age gate for opt-in orphan reclaim (crash debris between write and DB commit).
 DEFAULT_ORPHAN_MIN_AGE_SECONDS = 86400 * 7
 QUICK_MEDIA_REFERENCE_LIMIT = 500
+# Location states in which the configured directory exists, any required
+# mount is present, and the location is enabled. "unavailable" (disabled,
+# missing directory, stat failure) and "not_mounted" block repair.
+VOLUME_CONFIRMED_LOCATION_STATES = frozenset({"online", "low_space", "full", "read_only"})
 # Owners of snapshot files that are not always copied onto events.snapshot_path.
 # This matches EventStore._delete_snapshot_if_unreferenced, plus the retention
 # registry (scene_snapshot_assets), which can be the only row for a supporting
@@ -251,8 +255,39 @@ class StorageReconciler:
         return bool(raw_path) and self._media_verdict(raw_path) == "confirmed_absent"
 
     def _media_location_blocks_clear(self, path_value: object) -> bool:
-        """Refuse to clear references when the expected volume cannot be confirmed."""
-        return self._media_verdict(path_value) not in {"present", "confirmed_absent"}
+        """Refuse to clear references when the expected volume cannot be confirmed.
+
+        Both checks must pass. The volume gate confirms the file against the
+        expected disk; the registry state covers what the gate does not judge
+        (a disabled location, a required mount that is absent) and keeps
+        repair from acting where every other media writer already refuses.
+        """
+        if self._media_verdict(path_value) not in {"present", "confirmed_absent"}:
+            return True
+        return not self._media_location_confirmed(path_value)
+
+    def _media_location_confirmed(self, path_value: object) -> bool:
+        """Return whether every location containing the path reports its volume present.
+
+        Every containing location is checked, so a nested root on a disk that
+        is absent is not masked by an online parent location. A path outside
+        every location is left to the volume gate, which refuses it when the
+        recorder has the registry.
+        """
+        if self.media_storage is None:
+            return True
+        try:
+            resolved = self._media_path(path_value).resolve(strict=False)
+            for location_id, root in self.media_storage._roots.items():
+                try:
+                    resolved.relative_to(root)
+                except ValueError:
+                    continue
+                if self.media_storage.status(location_id).state not in VOLUME_CONFIRMED_LOCATION_STATES:
+                    return False
+        except OSError:
+            return False
+        return True
 
     def _display_path(self, path_value: object) -> str:
         path = self._media_path(path_value)

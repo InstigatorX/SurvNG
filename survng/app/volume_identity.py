@@ -336,9 +336,12 @@ class VolumeGate:
     def _require_mount(self, root: Path) -> bool:
         if self.media_storage is None:
             return False
+        # Match the registry's resolved roots (what root_for returns), not the
+        # configured string: "~" or a symlinked path would never compare
+        # equal and silently drop the mount requirement.
         root_abs = _abspath(root)
-        for location in self.media_storage._locations.values():
-            if _abspath(location.path) == root_abs:
+        for location_id, location in self.media_storage._locations.items():
+            if _abspath(self.media_storage._roots[location_id]) == root_abs:
                 return bool(location.require_mount)
         return False
 
