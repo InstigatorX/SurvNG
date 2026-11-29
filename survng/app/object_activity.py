@@ -72,11 +72,17 @@ KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS = 6
 # that bound, the other held, changes the side by exactly that much and moves
 # the centre half as far, so the size test accepts no edge error that the
 # position test would refuse; a larger multiple would accept both edges
-# erring apart, a differently sized vehicle. It matters only for a side
-# shorter than five times the bound, where 1.2 is tighter: the flat production
-# car's 5.4% height (bound 0.0117) was sampled 0.0094 and 0.0099 shorter, a
-# factor of 1.21 and 1.23, with its centre on the reference.
+# erring apart by the full bound, a differently sized vehicle. It matters only
+# for a side shorter than five times the bound, where 1.2 is tighter: the flat
+# production car's 5.4% height (bound 0.0117) was sampled 0.0094 and 0.0099
+# shorter, a factor of 1.21 and 1.23, with its centre on the reference.
+#
+# The bound is close to 6% of the box's long side, so for a very flat box it
+# is a large part of the short one (40% of the height at 8:1 in frame units).
+# No side may therefore differ by more than a factor of 1.25, whatever the
+# bound: past that it is another vehicle, not box error.
 KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO = 1.2
+KNOWN_SUBJECT_FOOTPRINT_MAX_THIN_SIDE_RATIO = 1.25
 # IoU only confirms that the box is the remembered subject, with the
 # tracker's own same-object test. It is below the plain memory match of 0.72
 # on purpose: within the two bounds above, a flat box reaches IoU 0.63 at the
@@ -189,7 +195,11 @@ def _sides_within(
         if expected <= 0.0 or observed <= 0.0:
             return False
         shorter, longer = sorted((expected, observed))
-        if longer > max(ratio * shorter, shorter + absolute):
+        allowed = max(
+            ratio * shorter,
+            min(shorter + absolute, KNOWN_SUBJECT_FOOTPRINT_MAX_THIN_SIDE_RATIO * shorter),
+        )
+        if longer > allowed:
             return False
     return True
 

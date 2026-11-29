@@ -7,6 +7,7 @@ import pytest
 from survng.app.object_activity import (
     ObjectActivityAttributor,
     KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO,
+    KNOWN_SUBJECT_FOOTPRINT_MAX_THIN_SIDE_RATIO,
     ObjectActivityRole,
     known_subject_jitter_allowance,
 )
@@ -1098,14 +1099,46 @@ def test_a_side_is_bounded_by_the_ratio_or_the_centre_offset_bound() -> None:
     def sides(dy1: float, dx2: float = 0.0) -> bool:
         return _sides_within(reference, (x1, y1 + dy1, x2 + dx2, y2), ratio, absolute)
 
-    # The thin side (5.37%) may differ by the absolute bound, either way,
-    # which is more than the ratio allows it.
-    assert (y2 - y1) * (ratio - 1.0) < absolute
-    for sign in (1.0, -1.0):
-        assert sides(sign * (absolute - 1e-5))
-        assert not sides(sign * (absolute + 1e-5))
+    # The thin side (5.37%) may grow by the absolute bound, which is more
+    # than the ratio allows it, and shrink by it up to the 1.25 cap.
+    height = y2 - y1
+    assert height * (ratio - 1.0) < absolute
+    # (A positive dy1 lowers the top edge: the box shrinks.)
+    assert sides(-(absolute - 1e-5))
+    assert not sides(-(absolute + 1e-5))
+    cap = height - height / KNOWN_SUBJECT_FOOTPRINT_MAX_THIN_SIDE_RATIO
+    assert height - height / ratio < cap < absolute
+    assert sides(cap - 1e-5)
+    assert not sides(cap + 1e-5)
     # The long side (18.7%) keeps the ratio, which is wider than the bound.
     width = x2 - x1
     assert sides(0.0, width * (ratio - 1.0) - 1e-5)
     assert not sides(0.0, width * (ratio - 1.0) + 1e-5)
     assert not sides(0.0, -(width - width / ratio) - 1e-5)
+
+
+# A very flat footprint, 24% x 3% of the frame (8:1): its centre bound is
+# about 40% of its height, so the bound alone would admit another vehicle.
+FLAT_REFERENCE_BOX = (0.38, 0.50, 0.62, 0.53)
+
+
+@pytest.mark.parametrize(
+    ("height_ratio", "width_ratio"),
+    [(1.4, 1.0), (1 / 1.4, 1.0), (1.3, 1.0), (1 / 1.3, 1.0)],
+    ids=["taller", "shorter", "a_little_taller", "a_little_shorter"],
+)
+def test_another_vehicle_on_a_very_flat_footprint_is_not_absorbed(height_ratio, width_ratio) -> None:
+    attributor = parked_at(FLAT_REFERENCE_BOX)
+    before = remembered(attributor)
+    box = reference_box_with(FLAT_REFERENCE_BOX, height_ratio=height_ratio, width_ratio=width_ratio)
+    shift = ((FLAT_REFERENCE_BOX[3] - FLAT_REFERENCE_BOX[1]) * (height_ratio - 1.0) / 2) * 1000
+    box = {**box, "y1": box["y1"] + shift, "y2": box["y2"] + shift}
+
+    admission = attributor.admit(
+        [night_car_at(box, credible_jitter(box, 1.05))], {}, event_key="other",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    assert admission.attribution.evidence.scene_context_footprint_match is False
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert remembered(attributor) == before
