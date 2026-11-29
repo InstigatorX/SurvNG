@@ -81,23 +81,36 @@ export function WhyPanel({ incident, cameraName, hasSightings, onAnalysisDetail 
   const chipsRef = useRef(null);
   const coverage = analysis?.episodes ? analysisChips(analysis, cameraName) : coverageChips(incident, cameraName);
   const startable = coverage.filter((chip) => chip.start).length;
+  const startingRef = useRef(false);
+  // The note only stands while something is still waiting to be started.
+  const showStartNote = startNote && analysis?.episodes?.some((episode) => episode.can_start);
   // One request covers every view of this incident that can be started.
   async function startAnalysis() {
-    if (starting) return;
+    if (startingRef.current) return;
+    startingRef.current = true;
     setStarting(true);
     setStartNote("");
     try {
       const answer = await analysisControl.current?.startUnanalyzed();
-      // The pressed button may be gone now; keep keyboard focus in the row.
-      chipsRef.current?.focus();
       if (answer?.episodes?.some((episode) => episode.can_start)) setStartNote("Some views could not be started just now. Try again shortly.");
-    } finally { setStarting(false); }
+    } finally {
+      startingRef.current = false;
+      setStarting(false);
+      // Disabling the pressed button drops keyboard focus to the page. Put it
+      // back on a button that is still there, or on the row; never take it
+      // from somewhere the person has since moved to.
+      window.requestAnimationFrame(() => {
+        const row = chipsRef.current;
+        if (!row || (document.activeElement !== document.body && !row.contains(document.activeElement))) return;
+        (row.querySelector("button.story-chip.action:not(:disabled)") || row).focus();
+      });
+    }
   }
   const hasGaps = incident?.coverage?.gaps?.length || incident?.episodes?.some((episode) => episode.coverage?.gaps?.length);
   return <section className="story-context" aria-label={heading}>
     <h2>{heading}</h2>
     {reason ? <p>{reason}</p> : null}
-    {alert || hasGaps || coverage.length ? <div className="story-chips" ref={chipsRef} tabIndex={-1}>
+    {alert || hasGaps || coverage.length ? <div className="story-chips" ref={chipsRef} tabIndex={-1} role="group" aria-label="Alert and analysis status">
       {alert ? <span className={`story-chip ${alert.tone}`}>{alert.text}</span> : null}
       {coverage.map((chip) => chip.start
         ? <button key={chip.text} type="button" className={`story-chip action ${chip.tone}`} disabled={starting} onClick={() => void startAnalysis()}
@@ -105,7 +118,7 @@ export function WhyPanel({ incident, cameraName, hasSightings, onAnalysisDetail 
         : <span key={chip.text} className={`story-chip ${chip.tone}`}>{chip.text}</span>)}
       {hasGaps && !coverage.length ? <span className="story-chip warn">Recording analysis has gaps</span> : null}
     </div> : null}
-    {startNote ? <p role="status" className="story-muted small">{startNote}</p> : null}
+    {showStartNote ? <p role="status" className="story-muted small">{startNote}</p> : null}
     {status && status !== "established" ? <a className="story-link" href={appUrl("/observations")}>Review observations</a> : null}
     <IncidentAnalysisStatus hideComplete key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} onState={setAnalysis} controlRef={analysisControl} onDetail={onAnalysisDetail} />
   </section>;

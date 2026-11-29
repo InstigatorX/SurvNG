@@ -57,8 +57,9 @@ export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail,
   if (hideComplete && state.status === "complete" && !state.error) return null;
   const episodes = Array.isArray(state.episodes) ? state.episodes : [];
   const completedEpisodes = episodes.filter((episode) => ["complete", "partial", "unavailable"].includes(episode.status)).length;
-  const active = state.status === "queued" || state.status === "running";
-  const terminal = ["complete", "partial", "unavailable"].includes(state.status);
+  // An error keeps the last known status beside it; that status is not current.
+  const active = !state.error && (state.status === "queued" || state.status === "running");
+  const terminal = !state.error && ["complete", "partial", "unavailable"].includes(state.status);
   const progressMaximum = Math.max(1, episodes.length);
   const progressValue = state.status === "deferred" || state.error ? 0 : completedEpisodes;
   const progressLabel = state.error
@@ -82,7 +83,7 @@ export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail,
   return <aside className={`incident-analysis-status${embedded ? " embedded" : ""}`} aria-label="Extra incident details">
     {embedded ? <div className="incident-analysis-heading">
       <h3>Analyze</h3>
-      {state.status === "complete" ? <span className="incident-analysis-complete" aria-label="Analysis finished"><Check size={11} strokeWidth={3} /></span> : null}
+      {state.status === "complete" && !state.error ? <span className="incident-analysis-complete" aria-label="Analysis finished"><Check size={11} strokeWidth={3} /></span> : null}
     </div> : null}
     <span role="status"><strong>{state.error ? "Extra details paused" : analysisLabel(state.status)}</strong>{message ? <> {message}</> : null}</span>
     {embedded && !terminal ? <div className="incident-analysis-progress">

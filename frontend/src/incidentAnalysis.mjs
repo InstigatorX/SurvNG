@@ -36,13 +36,16 @@ export function createIncidentAnalysisViewer({ incidentId, fetch, request, onCha
   // Counts explicit starts. An answer read before one is older than what the
   // start returned and must not replace it.
   let generation = 0;
+  // While a start is in flight no status is read: the server may answer such
+  // a read from before the start, and it would arrive looking current.
+  let startingNow = false;
   let known = null;
   const report = (data) => { known = data; onChange({ ...data, error: "" }); };
   // An error keeps what was last known beside it, so the page does not lose its place.
   const fail = (message) => onChange({ ...(known || {}), error: `${message} Video and saved evidence are still available.` });
   const controller = new AbortController();
   async function poll({ force = false } = {}) {
-    if (disposed || busy || !visible() || (!force && (terminal || now() < nextPollAt))) return;
+    if (disposed || busy || startingNow || !visible() || (!force && (terminal || now() < nextPollAt))) return;
     busy = true;
     const started = generation;
     try {
@@ -80,6 +83,7 @@ export function createIncidentAnalysisViewer({ incidentId, fetch, request, onCha
       admissionFailed = false;
       generation += 1;
       const mine = generation;
+      startingNow = true;
       try {
         const response = await fetch(`/api/incidents/${encodeURIComponent(incidentId)}/analysis?start=true`, { method: "POST", signal: controller.signal });
         if (!response.ok) throw new Error("Could not start the analysis.");
@@ -94,7 +98,7 @@ export function createIncidentAnalysisViewer({ incidentId, fetch, request, onCha
         if (disposed || error.name === "AbortError" || mine !== generation) return null;
         fail(error.message);
         return null;
-      }
+      } finally { if (mine === generation) startingNow = false; }
     },
     retry() { admissionFailed = false; lastAdmissionAt = -Infinity; return poll({ force: true }); },
     dispose() { disposed = true; controller.abort(); },

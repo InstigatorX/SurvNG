@@ -656,12 +656,14 @@ async function reviewToolsChecks() {
   await chip.click();
   await page.getByText("Could not start the analysis", { exact: false }).waitFor();
   await chip.waitFor();
+  // Focus is back on the button that is still there.
+  await page.waitForFunction(() => document.activeElement?.classList.contains("story-chip"));
   failStart = false;
   await chip.click();
   await page.locator(".story-chip", { hasText: "Side Yard analysis queued" }).waitFor();
   assert.deepEqual(posts, ["?start=true", "?start=true"]);
   assert.equal(await page.locator(".story-chip.action").count(), 0);
-  assert.ok(await page.evaluate(() => document.activeElement?.classList.contains("story-chips")), "focus stays in the chip row when the button goes");
+  await page.waitForFunction(() => document.activeElement?.classList.contains("story-chips"));
 
   // Opening the correction rolls the panel to its new height; what is below follows instead of jumping.
   await page.locator(".story-card").first().click();

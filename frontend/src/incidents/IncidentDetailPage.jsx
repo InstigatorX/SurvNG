@@ -82,17 +82,17 @@ function EvidenceViewer({ frames, selected, onClose }) {
 }
 
 // A still frame with every object's box from the same capture, colored by object.
-function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCover }) {
+function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCover, cameraId = "" }) {
   // Once loaded, the picture's own shape wins. The detection frame can have
   // another one (a 4:3 analysis stream beside a 16:9 recording), and fitting
   // the picture to that stretched it sideways. Boxes are fractions of the
   // frame, so they stay on their subjects either way.
-  // Until the next picture loads, the last picture's shape is the best guess
-  // for it (the same camera, usually), so the frame does not flash to the
+  // Until the next picture loads, the last picture from the same camera is
+  // the best guess for its shape, so the frame does not flash to the
   // detection frame's shape and back on every change.
   const [natural, setNatural] = useState(null);
   const loaded = natural?.src === still.src ? natural : null;
-  const guess = loaded || (still.width && still.height ? null : natural);
+  const guess = loaded || (still.width && still.height ? null : natural?.cameraId === cameraId ? natural : null);
   const width = guess?.width || Number(still.width || anchor?.detection_frame_width || legacyBoxes?.[0]?.detection_frame_width) || 16;
   const height = guess?.height || Number(still.height || anchor?.detection_frame_height || legacyBoxes?.[0]?.detection_frame_height) || 9;
   if (still.status === "loading") return <span role="status" className="incident-detail-image-empty story-frame-empty">Loading recording frame…</span>;
@@ -100,7 +100,7 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
     {onCover ? <button type="button" onClick={onCover}>Back to best frame</button> : null}</div>;
   return <div className="story-frame-image" style={{ aspectRatio: `${width} / ${height}`, "--frame-w": width, "--frame-h": height }}>
     <img key={still.src} src={appUrl(still.src)} alt={label} onError={still.onError}
-      onLoad={(event) => { const image = event.currentTarget; if (image.naturalWidth > 0 && image.naturalHeight > 0) setNatural({ src: still.src, width: image.naturalWidth, height: image.naturalHeight }); }} />
+      onLoad={(event) => { const image = event.currentTarget; if (image.naturalWidth > 0 && image.naturalHeight > 0) setNatural({ src: still.src, cameraId, width: image.naturalWidth, height: image.naturalHeight }); }} />
     {boxes.map(({ object, observation }) => {
       const style = observationBoxStyle(observation);
       if (!style) return null;
@@ -643,7 +643,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                 initialEpoch={playback.initialEpoch} timeZone={zone} autoPlay onPlayhead={setCursor} onEnded={playbackEnded} onClose={stopPlayback}
                 onUnavailable={() => { if (playback.index + 1 < playback.segments.length) playbackEnded(true); }} />
                 : <StillFrame still={still} anchor={anchor} boxes={boxes} selectedId={focusId} legacyBoxes={legacyBoxes}
-                  label={`Incident at ${cameraName(frameCamera)}`} onCover={!isCover ? () => selectObject(null) : null} />}
+                  label={`Incident at ${cameraName(frameCamera)}`} cameraId={String(frameCamera || "")} onCover={!isCover ? () => selectObject(null) : null} />}
               </div>
               <div className="story-frame-chips">
                 <span className="story-frame-chip strong">{cameraName(frameCamera)}</span>
@@ -692,7 +692,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
               <WhyPanel incident={incident} cameraName={cameraName} hasSightings={objects.length > 0}
                 onAnalysisDetail={(detail) => {
                   // A read that started before a correction must not put the old evidence back.
-                  if (Number(detail?.revision) >= Number(incidentRevisionRef.current || 0)) updateIncident(detail, currentId);
+                  if (detail && !(Number(detail.revision) < Number(incidentRevisionRef.current || 0))) updateIncident(detail, currentId);
                 }} />
             </aside>
           </div>

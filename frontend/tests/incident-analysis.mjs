@@ -138,4 +138,18 @@ console.log("Incident analysis admission, deduplication, visibility, renewal, te
   assert.equal(calls.at(-1), "GET /api/incidents/scene%2Fone/analysis");
   assert.equal(changes.at(-1).status, "queued");
   viewer.dispose();
+  // Nor is a status read begun while a start is still in flight: none is made until it answers.
+  status = "unavailable"; enabled = false;
+  const second = createIncidentAnalysisViewer({ incidentId: "scene/one", fetch, request: createAnalysisRequester(fetch, () => time), visible: () => true, now: () => time, onChange: (value) => changes.push(value) });
+  await second.poll();
+  const before = calls.length;
+  const pending = second.startUnanalyzed();
+  await second.poll({ force: true });
+  assert.equal(calls.length, before + 1, "only the start itself was sent");
+  await pending;
+  assert.equal(changes.at(-1).status, "queued");
+  time += 6000;
+  await second.poll();
+  assert.equal(calls.at(-1), "GET /api/incidents/scene%2Fone/analysis", "and reading resumes afterwards");
+  second.dispose();
 }
