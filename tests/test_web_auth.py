@@ -243,6 +243,49 @@ class AuthRouteTest(unittest.TestCase):
         self.assertEqual(ended.status_code, 200)
         self.assertIsNone(authenticate_session(f"{SESSION_COOKIE_NAME}={token}", self.config.web_auth))
 
+    def test_only_responses_that_end_this_browsers_session_clear_its_cache(self) -> None:
+        self.assertEqual(auth_routes.CLEAR_BROWSER_CACHE, '"cache"')
+        login = self.client.post("/api/auth/login", json={"username": "alex", "password": "correct-horse"})
+        self.assertNotIn("clear-site-data", login.headers)
+        token = login.cookies.get(SESSION_COOKIE_NAME)
+        self.client.cookies.set(SESSION_COOKIE_NAME, token)
+        self.assertNotIn("clear-site-data", self.client.get("/api/auth/session").headers)
+        # Ending another browser's session leaves this one's cache alone.
+        other = TestClient(self.app).post("/api/auth/login", json={"username": "pat", "password": "viewer-pass"})
+        other_id = hashlib.sha256(other.cookies.get(SESSION_COOKIE_NAME).encode()).hexdigest()[:16]
+        ended_other = self.client.delete(f"/api/auth/sessions/{other_id}")
+        self.assertEqual(ended_other.status_code, 200)
+        self.assertNotIn("clear-site-data", ended_other.headers)
+        # A password change for yourself keeps this browser signed in.
+        changed = self.client.put("/api/auth/users/alex/password", json={"password": "new-password"})
+        self.assertEqual(changed.status_code, 200)
+        self.assertNotIn("clear-site-data", changed.headers)
+        token = changed.cookies.get(SESSION_COOKIE_NAME)
+        self.client.cookies.set(SESSION_COOKIE_NAME, token)
+        own_id = hashlib.sha256(token.encode()).hexdigest()[:16]
+        ended_own = self.client.delete(f"/api/auth/sessions/{own_id}")
+        self.assertEqual(ended_own.status_code, 200)
+        self.assertEqual(ended_own.headers["clear-site-data"], '"cache"')
+        # Logout clears the cache even when the session is already gone.
+        logout = self.client.post("/api/auth/logout")
+        self.assertEqual(logout.status_code, 200)
+        self.assertEqual(logout.headers["clear-site-data"], '"cache"')
+
+    def test_logout_clears_the_browser_cache(self) -> None:
+        self._sign_in()
+        response = self.client.post("/api/auth/logout")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["clear-site-data"], '"cache"')
+
+    def test_deleting_your_own_account_clears_the_browser_cache(self) -> None:
+        self._sign_in()
+        deleted_other = self.client.delete("/api/auth/users/pat")
+        self.assertEqual(deleted_other.status_code, 200)
+        self.assertNotIn("clear-site-data", deleted_other.headers)
+        deleted_self = self.client.delete("/api/auth/users/alex")
+        self.assertEqual(deleted_self.status_code, 200)
+        self.assertEqual(deleted_self.headers["clear-site-data"], '"cache"')
+
     def _reload_persisted_auth_without_memory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"

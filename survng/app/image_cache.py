@@ -13,7 +13,13 @@ from typing import Any
 from fastapi.responses import FileResponse, Response
 
 
-IMMUTABLE_IMAGE = "private, max-age=31536000, immutable"
+# How long a browser may keep a pinned interface image without asking again.
+# Signing out clears the browser cache (auth_routes.CLEAR_BROWSER_CACHE); this
+# bounds what is left where that cannot happen: session expiry, an account
+# removed from another browser, or plain HTTP, where browsers ignore
+# Clear-Site-Data.
+PINNED_IMAGE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
+IMMUTABLE_IMAGE = f"private, max-age={PINNED_IMAGE_MAX_AGE_SECONDS}, immutable"
 
 
 class LocalImageCache:
@@ -117,8 +123,8 @@ def revalidated_image_response(
     etag = f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
     headers = {"Cache-Control": "private, no-cache", "ETag": etag}
     # A request that names the exact version of the source file it wants may
-    # keep the answer for good. Any other request, or one whose version is no
-    # longer current, is revalidated as before.
+    # keep the answer for PINNED_IMAGE_MAX_AGE_SECONDS. Any other request, or
+    # one whose version is no longer current, is revalidated as before.
     if version and filename is None:
         try:
             if version == image_version(source if source is not None else path):

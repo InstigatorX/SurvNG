@@ -147,6 +147,14 @@
   the ±10 s skips, or `,` and `.`), with exact server-decoded frames and their
   time to the millisecond. New endpoints `recordings/frames.json` and
   `recordings/frame.jpg`; see `docs/recording-frame-api.md`.
+- Cached incident pictures: a thumbnail or snapshot whose URL names its file
+  version (`s=`) is now kept by the browser for 30 days instead of a year
+  (`Cache-Control: private, max-age=2592000, immutable`). Signing out,
+  terminating your own session or deleting your own account answers with
+  `Clear-Site-Data: "cache"`, so the browser empties its HTTP cache for the
+  SurvNG origin, and sign-out reloads the page. Browsers act on that header
+  over HTTPS or on localhost only; elsewhere, and after a session expires,
+  cached pictures last at most 30 days. See `docs/guide/access.md`.
 
 ## SurvNG v1.2
 

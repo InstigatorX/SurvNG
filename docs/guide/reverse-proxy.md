@@ -138,6 +138,7 @@ Notes:
 - `proxy_read_timeout 3600s` and `proxy_buffering off` keep live video from stalling.
 - HTTP on port 80 should **redirect to HTTPS**. SurvNG cannot do that redirect when it only sees localhost HTTP from nginx.
 - You can also set HSTS in nginx (shown above). SurvNG adds HSTS on responses it believes are HTTPS, which requires a trusted `X-Forwarded-Proto`.
+- Let the `Clear-Site-Data` response header through. SurvNG sends `Clear-Site-Data: "cache"` on sign-out so the browser drops cached incident pictures (see [Access](access.md#sign-out-and-cached-pictures)). nginx passes it by default; do not add `proxy_hide_header Clear-Site-Data`, and check that a CDN or other proxy in front does not strip it. The browser applies it to the whole public origin (scheme, host and port), not only to `/survng/`, and only over HTTPS.
 
 If you serve SurvNG at the site root instead of `/survng/`, set **Web Base Path** to empty in Admin → General, Save, then use `location /` with the same `proxy_pass` and headers.
 

@@ -49,6 +49,15 @@ _LOGIN_FAILURE_SWEEP_SECONDS = 60.0
 _LOGIN_FAILURE_MAX_KEYS = 8192
 _login_failure_last_sweep = 0.0
 _BOOTSTRAP_TOKEN_NAME = "bootstrap.token"
+# Sent on a response that ends the requesting browser's own session. Pinned
+# interface images may be kept by the browser without asking again (see
+# image_cache.IMMUTABLE_IMAGE); this drops them, with every other HTTP-cached
+# response for the origin, so they cannot be shown after sign-out. Only the
+# cache: cookies and storage belong to the whole origin, not to the base path,
+# and logout already removes its own cookies. Browsers act on it in a secure
+# context only (HTTPS or localhost).
+CLEAR_SITE_DATA_HEADER = "Clear-Site-Data"
+CLEAR_BROWSER_CACHE = '"cache"'
 LOGGER = logging.getLogger(__name__)
 
 
@@ -455,6 +464,7 @@ def create_auth_router(deps: AuthRouteDependencies) -> APIRouter:
         cleared = deps.get_config()
         _clear_session_cookie(response, request, cleared)
         _clear_csrf_cookie(response, request, cleared)
+        response.headers[CLEAR_SITE_DATA_HEADER] = CLEAR_BROWSER_CACHE
         return response
 
     @router.post("/api/auth/bootstrap", status_code=201)
@@ -517,7 +527,7 @@ def create_auth_router(deps: AuthRouteDependencies) -> APIRouter:
         return {"sessions": list_web_sessions()}
 
     @router.delete("/api/auth/sessions/{session_id}")
-    def terminate_session(request: Request, session_id: str) -> dict[str, bool]:
+    def terminate_session(request: Request, response: Response, session_id: str) -> dict[str, bool]:
         require_admin(request)
         if len(session_id) != 16 or any(character not in "0123456789abcdef" for character in session_id):
             raise HTTPException(status_code=400, detail="invalid session id")
@@ -526,6 +536,10 @@ def create_auth_router(deps: AuthRouteDependencies) -> APIRouter:
             raise HTTPException(status_code=404, detail="session not found")
         _persist_revocation(*revocation)
         revoke_web_session(session_id)
+        own = session_cookie_value(request.headers.get("cookie", ""))
+        if own and hashlib.sha256(own.encode("utf-8")).hexdigest() == revocation[0]:
+            # Ending this browser's own session signs it out.
+            response.headers[CLEAR_SITE_DATA_HEADER] = CLEAR_BROWSER_CACHE
         return {"ok": True}
 
     @router.put("/api/auth/settings")
@@ -657,6 +671,7 @@ def create_auth_router(deps: AuthRouteDependencies) -> APIRouter:
         response = JSONResponse(payload)
         if deleting_self:
             _clear_session_cookie(response, request, effective)
+            response.headers[CLEAR_SITE_DATA_HEADER] = CLEAR_BROWSER_CACHE
         return response
 
     return router

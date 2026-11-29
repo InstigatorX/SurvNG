@@ -109,8 +109,16 @@ function App() {
     }
   }
   async function signOut() {
-    await fetch("/api/auth/logout", { method: "POST" });
+    // Leave the signed-in page before logging out so it stops asking for
+    // pictures, then reload: nothing from the old page can put images back
+    // into the browser cache that logout clears, and if logout failed the
+    // reloaded page shows that the session is still open.
     setSession((current) => ({ ...(current || {}), user: null, enabled: true, bootstrap_required: false }));
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } finally {
+      window.location.reload();
+    }
   }
   useEffect(() => {
     void loadSession();
