@@ -102,6 +102,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const {
     incidentDetailCacheRef,
     setIncidentDetails,
+    incidentSelectionRequestRef,
     selectedEvent,
     setSelectedEvent,
     incidentPreviewLoading,
@@ -155,6 +156,15 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const displayedIncidentLoading = semanticIncidentActive ? semanticIncidentLoading : incidentLoading;
   const displayedIncidentError = semanticIncidentActive ? semanticIncidentError : incidentLoadError;
 
+  // A linked incident is opened once: afterwards the address is the plain gallery's.
+  function forgetIncidentLink() {
+    const url = new URL(window.location.href);
+    if (INCIDENT_LINK_PARAMS.some((name) => url.searchParams.has(name))) {
+      for (const name of INCIDENT_LINK_PARAMS) url.searchParams.delete(name);
+      window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+    }
+  }
+
   function closeOpenedIncident() {
     const returnTo = incidentReturnPath(window.location.search);
     closeIncidentOverlay();
@@ -162,12 +172,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       window.location.assign(appUrl(returnTo));
       return;
     }
-    // Closing a linked incident leaves the plain gallery, so a reload does not reopen it.
-    const url = new URL(window.location.href);
-    if (INCIDENT_LINK_PARAMS.some((name) => url.searchParams.has(name))) {
-      for (const name of INCIDENT_LINK_PARAMS) url.searchParams.delete(name);
-      window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
-    }
+    forgetIncidentLink();
   }
 
   // Visual search ranks every match at once; the gallery shows as many as it has asked for.
@@ -284,12 +289,17 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       return next;
     });
   }, [incidents]);
-  // A message about a failed save does not outstay the moment.
+  // A message about a failed save or link does not outstay the moment.
   useEffect(() => {
     if (!reviewError) return undefined;
     const timer = window.setTimeout(() => setReviewError(""), 8000);
     return () => window.clearTimeout(timer);
   }, [reviewError]);
+  useEffect(() => {
+    if (!linkedIncidentError) return undefined;
+    const timer = window.setTimeout(() => setLinkedIncidentError(""), 8000);
+    return () => window.clearTimeout(timer);
+  }, [linkedIncidentError]);
 
   useEffect(() => {
     onAssistantContextChange?.({
@@ -313,6 +323,8 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       return undefined;
     }
     let cancelled = false;
+    // A picture opened while the link loads wins over the link.
+    const selection = incidentSelectionRequestRef.current;
     setLinkedIncidentLoading(true);
     setLinkedIncidentError("");
     const query = new URLSearchParams(link.incidentId ? { incident_id: link.incidentId } : { event_ids: link.eventIds, gap_seconds: "45" });
@@ -320,17 +332,19 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       .then((response) => response.ok ? response.json() : Promise.reject(new Error("Linked incident unavailable")))
       .then((detail) => {
         if (cancelled) return;
+        setLinkedIncidentLoading(false);
+        if (selection !== incidentSelectionRequestRef.current) return;
         // The gallery behind the preview shows the incident's day and kind.
         const linkedEpoch = new Date(detail.start_at || detail.created_at || 0).getTime();
         if (Number.isFinite(linkedEpoch) && linkedEpoch > 0) setIncidentDay(dateKeyForTimeZone(linkedEpoch, timeZone));
         setEventFilter(linkedIncidentEventFilter(detail));
         setSelectedEvent(detail);
-        setLinkedIncidentLoading(false);
       })
       .catch(() => {
         if (cancelled) return;
         setLinkedIncidentLoading(false);
         setLinkedIncidentError("Linked incident unavailable.");
+        forgetIncidentLink();
       });
     return () => { cancelled = true; };
   }, [timeZone]);
