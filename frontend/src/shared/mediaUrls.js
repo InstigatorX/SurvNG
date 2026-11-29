@@ -37,6 +37,20 @@ export function eventThumbnailUrl(event, width = 720, quality = 82, options = {}
     });
     // Naming the file version lets the browser keep the picture without asking again.
     if (event.image_version) params.set("s", String(event.image_version));
+    // A saved image is cropped from its full-size original on the server,
+    // around the given box in that image's pixels.
+    const box = options?.objectFocus ? options.focusBox : null;
+    if (box && [box.x1, box.y1, box.x2, box.y2].every(Number.isFinite) && box.x2 > box.x1 && box.y2 > box.y1) {
+      params.set("focus_bbox", [box.x1, box.y1, box.x2, box.y2].map((value) => String(Math.round(value))).join(","));
+      const zoom = Number(options.zoom);
+      if (Number.isFinite(zoom)) params.set("zoom", String(zoom));
+      const aspectW = Number(options.aspectWidth);
+      const aspectH = Number(options.aspectHeight);
+      if (Number.isFinite(aspectW) && Number.isFinite(aspectH) && aspectW > 0 && aspectH > 0) {
+        params.set("aspect_w", String(aspectW));
+        params.set("aspect_h", String(aspectH));
+      }
+    }
     return appUrl(`${event.snapshot_url}${event.snapshot_url.includes("?") ? "&" : "?"}${params}`);
   }
   const eventId = Number(event?.representative_event_id || event?.id);

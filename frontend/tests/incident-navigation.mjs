@@ -209,6 +209,15 @@ assert.ok(incidentObjectFocusMaxScale(2560, 160, 2) >= 5);
   assert.equal(cappedScale, 1.5);
   assert.equal(incidentObjectFocusStyle({ width: 200, height: 100 }, [], 1), null);
 }
+{
+  // A subject near the top-right corner: the zoomed picture still covers the frame.
+  const frame = { width: 300, height: 169 };
+  const style = incidentObjectFocusStyle(frame, [{ left: 220, top: 41, width: 15, height: 9 }], 1.25, 1.44);
+  const [, x, y, scale] = /translate3d\(([-\d.e]+)px, ([-\d.e]+)px, 0\) scale\(([\d.]+)\)/.exec(style.transform).map(Number);
+  assert.ok(scale > 1);
+  assert.ok(x <= 0 && x + frame.width * scale >= frame.width - 1e-9);
+  assert.ok(y <= 0 && y + frame.height * scale >= frame.height - 1e-9);
+}
 assert.equal(incidentProgressiveImageWidth(0, 1), 1280);
 assert.equal(incidentProgressiveImageWidth(390, 3), 1280);
 assert.equal(incidentProgressiveImageWidth(1440, 1), 1920);
