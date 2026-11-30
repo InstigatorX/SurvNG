@@ -743,8 +743,10 @@ class EventStoreSceneMixin:
         # An outcome only analysis requested after the fact reached is marked:
         # the page shows it, notifications ignore it. Events without such
         # decisions keep their payload byte for byte.
-        if conn.execute("select 1 from scene_retrospective_decisions r join scene_observation_decisions d on d.id=r.decision_id "
-                        "join scene_observations o on o.id=d.observation_id where o.event_id=? limit 1", (event_id,)).fetchone():
+        superseded = []
+        if (conn.execute("select 1 from scene_retrospective_decisions limit 1").fetchone()
+                and conn.execute("select 1 from scene_retrospective_decisions r join scene_observation_decisions d on d.id=r.decision_id "
+                                 "join scene_observations o on o.id=d.observation_id where o.event_id=? limit 1", (event_id,)).fetchone()):
             for alert, entry in zip(alerts, rows):
                 live = conn.execute(
                     "select 1 from scene_observation_decisions d join scene_observations o on o.id=d.observation_id "
@@ -755,7 +757,26 @@ class EventStoreSceneMixin:
                 ).fetchone()
                 if live is None:
                     alert["retrospective"] = True
-        alert_payload = _json({"event_id":event_id,"objects":alerts,"eligible":any(o["eligible"] for o in alerts)})
+            # Explicit decisions supersede legacy ones for a subject. When only
+            # retrospective analysis supplied the explicit ones, the live legacy
+            # outcomes still decide notifications (the page does not show them).
+            superseded = [{**json.loads(o["payload_json"]), "object_id": o["object_id"], "observation_id": o["observation_id"]}
+                          for o in conn.execute(
+                "select o.object_id,d.payload_json,o.id observation_id,max(o.captured_epoch) "
+                "from scene_observation_decisions d join scene_observations o on o.id=d.observation_id "
+                "where o.event_id=? and d.source!='explicit' "
+                "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id) "
+                "and exists(select 1 from scene_observation_decisions x join scene_observations xo on xo.id=x.observation_id "
+                "where xo.event_id=o.event_id and xo.object_id=o.object_id and x.source='explicit') "
+                "and not exists(select 1 from scene_observation_decisions x join scene_observations xo on xo.id=x.observation_id "
+                "where xo.event_id=o.event_id and xo.object_id=o.object_id and x.source='explicit' "
+                "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=x.id)) "
+                "group by o.object_id,json_remove(d.payload_json,'$.label') order by o.object_id,max(o.captured_epoch)",
+                (event_id,))]
+        alert_payload = {"event_id":event_id,"objects":alerts,"eligible":any(o["eligible"] for o in alerts)}
+        if superseded:
+            alert_payload["live_superseded_objects"] = superseded
+        alert_payload = _json(alert_payload)
         old_alert = conn.execute("select payload_json from scene_alert_decisions where event_id=?",(event_id,)).fetchone()
         conn.execute("insert into scene_alert_decisions values(?,?) on conflict(event_id) do update set payload_json=excluded.payload_json",
                      (event_id,alert_payload))
@@ -1244,6 +1265,10 @@ class EventStoreSceneMixin:
         for decision in payload.get("alert_decisions", []):
             decision["objects"] = [item for item in decision.get("objects", [])
                                    if item.get("observation_id") in visible_ids]
+            if "live_superseded_objects" in decision:
+                decision["live_superseded_objects"] = [
+                    item for item in decision["live_superseded_objects"]
+                    if item.get("observation_id") in visible_ids]
         payload["evidence_images"] = self._scene_gallery_payload(conn, incident_id)
         return payload
 

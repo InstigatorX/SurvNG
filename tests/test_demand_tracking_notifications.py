@@ -257,14 +257,14 @@ def alert_person(epoch, *, alert, zones=()):
     return {**person(epoch), "alert_eligible": alert, "zones": list(zones)}
 
 
-def old_live_incident(tmp_path, *, live_alert=False, zone_alert_rules=None):
+def old_live_incident(tmp_path, *, live_alert=False, zone_alert_rules=None, live_object=None):
     """A delivered live incident whose deferred analysis the viewer requests."""
     from survng.app.incident_lifecycle import IncidentLifecycle
 
     store = EventStore(tmp_path, zone_alert_rules=zone_alert_rules)
     event = store.add_event("gate", "motion",
                             created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(),
-                            objects_json=json.dumps([alert_person(1000, alert=live_alert)]))
+                            objects_json=json.dumps([live_object or alert_person(1000, alert=live_alert)]))
     store.enqueue_scene_tracking(event["id"], 1000, 1045, deferred=True)
     store.settle_scene_incidents()
     IncidentLifecycle(store, lambda _payload: None).run_once()
@@ -414,21 +414,44 @@ def test_demand_analysis_keeps_a_live_alert_decision_notifying(tmp_path):
 def test_new_live_evidence_after_demand_analysis_still_notifies(tmp_path):
     store, event, identity, incident_id = old_live_incident(tmp_path)
     analyse(store, event, identity)
-    # Live work later finds its own eligible person (new evidence, not the
-    # retrospective decision re-projected): that is a live alert.
-    with store._connect() as conn:
-        conn.execute("update scene_analysis_jobs set admission='automatic',state='queued'")
-    job = store.claim_scene_tracking("gate", "live-worker")
-    assert job["admission"] == "automatic"
-    store.update_object_tracking(event["id"], {
-        "scene_analysis_job": {"episode_id": job["episode_id"], "lease_owner": "live-worker"},
-        "state": "complete",
-        "window_end_epoch": 1045, "scene_cursor_epoch": 1045,
-        "scene_observations": [{**alert_person(1030, alert=True), "track_id": 9,
-                                "box": {"x1": 200, "y1": 10, "x2": 240, "y2": 90}}],
-    })
+    # A new live detection joins the incident: that is a live alert.
+    store.add_event("gate", "motion",
+                    created_at=datetime.fromtimestamp(1030, timezone.utc).isoformat(),
+                    objects_json=json.dumps([{**alert_person(1030, alert=True), "track_id": 3,
+                                              "box": {"x1": 300, "y1": 10, "x2": 340, "y2": 90}}]))
     published = delivered(notifying_manager(), store)
-    assert published and published[-1]["notifications_enabled"] is True
+    assert published and published[-1]["incident_id"] == incident_id
+    assert published[-1]["notifications_enabled"] is True
     retrospective = [subject for decision in published[-1]["alert_decisions"]
                      for subject in decision["objects"] if subject.get("retrospective")]
     assert retrospective, "the demand-only outcome stays marked"
+
+
+def legacy_person(epoch, *, eligible):
+    """A detection recorded before objects carried alert_eligible."""
+    item = {**person(epoch), "incident_eligible": eligible}
+    item.pop("alert_eligible")
+    return item
+
+
+@pytest.mark.parametrize("exclude_motion", [False, True])
+@pytest.mark.parametrize("live_eligible,demand_alert", [(False, True), (True, True), (True, False)])
+def test_demand_analysis_leaves_a_legacy_live_decision_in_charge(tmp_path, exclude_motion,
+                                                                 live_eligible, demand_alert):
+    store, event, identity, incident_id = old_live_incident(
+        tmp_path, live_object=legacy_person(1000, eligible=live_eligible))
+    manager = notifying_manager()
+    manager.config.integration_notifications.exclude_motion = exclude_motion
+
+    def notifies():
+        incident = store.scene_incident(incident_id=incident_id)
+        return manager.incident_notification_allowed(manager.incident_notification_payload(incident))
+
+    before = notifies()
+    assert before is live_eligible
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": identity, "state": "complete",
+        "window_end_epoch": 1045, "scene_cursor_epoch": 1045,
+        "scene_observations": [alert_person(1020, alert=demand_alert)],
+    })
+    assert notifies() is before

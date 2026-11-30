@@ -1850,8 +1850,10 @@ class AppManager:
         rules = {zone.name: zone.notifications_enabled for zone in camera.zones} if camera else {}
         # Outcomes only analysis requested after the fact reached (a demand
         # job on recorded footage) are shown on the incident, never notified:
-        # the decision is judged as if that analysis had not run.
+        # the decision is judged as if that analysis had not run, including
+        # live legacy outcomes its explicit decisions superseded.
         subjects = [subject for subject in decision.get("objects", []) if not subject.get("retrospective")]
+        subjects.extend(decision.get("live_superseded_objects") or [])
         for subject in subjects:
             zones = subject.get("zones") or []
             if subject.get("eligible") and (not zones or any(rules.get(zone, True) for zone in zones)):
