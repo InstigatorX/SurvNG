@@ -37,7 +37,7 @@ from .assistant import (
     sanitize_assistant_data,
 )
 from .config import ApiScope
-from .camera_api_routes import live_camera_jpeg
+from .camera_api_routes import fetch_live_camera_jpeg
 from .incident_utils import event_snapshot_path
 from .intelligence_routes import IntelligenceService
 from .manager import AppManager
@@ -822,14 +822,16 @@ class McpEndpoint:
         return _image_outcome({"event_id": event_id}, encoded)
 
     def _live_frame(self, camera_id: str, source: str) -> _ToolOutcome:
-        def load(manager: AppManager) -> bytes | _ToolOutcome:
-            try:
-                return live_camera_jpeg(manager, camera_id, source)
-            except HTTPException as exc:
-                detail = exc.detail if isinstance(exc.detail, str) else "no frame available"
-                return _text_result(detail, is_error=True)
-
-        located = self._with_generation_lease(load)
+        try:
+            # The go2rtc fetch runs outside the generation lease.
+            located: bytes | _ToolOutcome | None = fetch_live_camera_jpeg(
+                self._with_generation_lease, camera_id, source,
+            )
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, str) else "no frame available"
+            located = _text_result(detail, is_error=True)
+        if located is None:
+            return _text_result("no frame available", is_error=True)
         if isinstance(located, _ToolOutcome):
             return located
         try:

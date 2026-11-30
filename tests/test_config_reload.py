@@ -649,6 +649,173 @@ class ConfigReloadTest(unittest.TestCase):
         finally:
             main.RESTART_REQUIRED.clear()
 
+    def test_camera_save_busy_with_requests_is_a_clean_retryable_refusal(self) -> None:
+        """A save refused because API requests held the manager changes nothing.
+
+        Production: live-view snapshot requests held the active generation past
+        the drain period; PUT /api/config/cameras answered 500.
+        """
+        from fastapi.testclient import TestClient
+
+        from survng.app.config import save_config as real_save_config
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            current = AppConfig(
+                storage_dir=str(Path(directory) / "storage"),
+                cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")],
+            )
+            real_save_config(current, path, assign_ids=False)
+            on_disk = path.read_text(encoding="utf-8")
+            active = Mock()
+            active.config = current
+            active.runtime_preferences.return_value = {"camera_enabled": {}}
+            replacement = Mock()
+            main.config = current
+            main.manager = active
+            changes_before = main.CONFIG_CHANGE_LOG.recent(100)
+            update = {"cameras": [{
+                "id": "gate",
+                "name": "Gate",
+                "stream_url": "rtsp://camera/replacement",
+            }]}
+
+            def save_to_test_file(value, *_args, assign_ids=True, **_kwargs):
+                real_save_config(value, path, assign_ids=assign_ids)
+
+            with (
+                patch("survng.app.main.AppManager", return_value=replacement) as factory,
+                patch.object(main, "save_config", side_effect=save_to_test_file),
+                patch.object(main, "MANAGER_ACCESS_DRAIN_SECONDS", 0.05),
+                patch.object(main, "prepare_bootstrap_token"),
+                patch.object(main, "_active_storage_tasks", return_value=[]),
+                patch.object(main, "_active_ai_operations", return_value={}),
+                patch.object(main, "_start_face_observation_sync"),
+                patch.object(main._recording_media_runtime, "prewarmer_running", return_value=True),
+                patch.object(main._recording_media_runtime, "_stop_recording_prewarmer") as stop_prewarmer,
+                patch.object(main._recording_media_runtime, "_start_recording_prewarmer") as start_prewarmer,
+                patch.object(main._recording_media_runtime, "rebind_media_exports"),
+                patch.object(main._recording_media_runtime, "clear_runtime_caches"),
+            ):
+                client = TestClient(main.app, raise_server_exceptions=False)
+                # A request (a live-view snapshot) still uses the active manager.
+                with main.MANAGER_ACCESS.lease(main.MANAGER_RELOAD_LOCK, main.get_manager):
+                    refused = client.put("/api/config/cameras", json=update)
+
+                self.assertEqual(refused.status_code, 503, refused.text)
+                self.assertEqual(refused.headers.get("Retry-After"), "5")
+                detail = refused.json()["detail"]
+                self.assertIn("Nothing was saved or changed", detail)
+                self.assertIn("try again", detail)
+                self.assertTrue(refused.json()["retryable"])
+                self.assertNotIn("Traceback", refused.text)
+                self.assertNotIn("RuntimeError", refused.text)
+                # Nothing changed: file, history, active generation, prewarmer.
+                self.assertEqual(path.read_text(encoding="utf-8"), on_disk)
+                self.assertEqual(main.CONFIG_CHANGE_LOG.recent(100), changes_before)
+                self.assertIs(main.manager, active)
+                self.assertIs(main.config, current)
+                active.stop_all_with_runtime_preferences.assert_not_called()
+                active.apply_runtime_preferences.assert_not_called()
+                replacement.start_all.assert_not_called()
+                replacement.stop_all.assert_called_once_with()
+                stop_prewarmer.assert_called_once_with()
+                start_prewarmer.assert_called_once_with()
+                self.assertFalse(main.APPLICATION_STOPPING.is_set())
+
+                # The same save succeeds once the request has finished.
+                accepted = client.put("/api/config/cameras", json=update)
+
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+            self.assertEqual(accepted.json()["apply_mode"], "manager_reload")
+            self.assertEqual(factory.call_count, 2)
+            self.assertIs(main.manager, replacement)
+            active.stop_all_with_runtime_preferences.assert_called_once_with()
+            self.assertIn("rtsp://camera/replacement", path.read_text(encoding="utf-8"))
+            self.assertEqual(main.config.cameras[0].stream_url, "rtsp://camera/replacement")
+
+    def test_camera_save_succeeds_while_a_live_snapshot_waits_on_go2rtc(self) -> None:
+        """Production: snapshot polling held the manager across go2rtc fetches."""
+        from fastapi.testclient import TestClient
+
+        current = AppConfig(cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")])
+        fetching, release = threading.Event(), threading.Event()
+
+        def slow_go2rtc(_camera, _source="live"):
+            fetching.set()
+            assert release.wait(5.0)
+            return b"\xff\xd8frame"
+
+        active = Mock()
+        active.config = current
+        active.runtime_preferences.return_value = {"camera_enabled": {}}
+        active.workers = {"gate": SimpleNamespace(status=lambda: {"running": True}, snapshot=Mock())}
+        active.camera = lambda camera_id: current.cameras[0] if camera_id == "gate" else None
+        active.go2rtc.snapshot.side_effect = slow_go2rtc
+        replacement = Mock()
+        main.config = current
+        main.manager = active
+        update = {"cameras": [{"id": "gate", "name": "Gate", "stream_url": "rtsp://camera/replacement"}]}
+        snapshot: dict = {}
+        with (
+            patch("survng.app.main.AppManager", return_value=replacement),
+            patch.object(main, "save_config"),
+            patch.object(main, "MANAGER_ACCESS_DRAIN_SECONDS", 0.5),
+            patch.object(main, "prepare_bootstrap_token"),
+            patch.object(main, "_active_storage_tasks", return_value=[]),
+            patch.object(main, "_active_ai_operations", return_value={}),
+            patch.object(main, "_start_face_observation_sync"),
+            patch.object(main._recording_media_runtime, "prewarmer_running", return_value=False),
+            patch.object(main._recording_media_runtime, "_stop_recording_prewarmer"),
+            patch.object(main._recording_media_runtime, "rebind_media_exports"),
+            patch.object(main._recording_media_runtime, "clear_runtime_caches"),
+        ):
+            client = TestClient(main.app, raise_server_exceptions=False)
+            poller = threading.Thread(
+                target=lambda: snapshot.update(response=client.get("/api/cameras/gate/snapshot.jpg")),
+                daemon=True,
+            )
+            poller.start()
+            try:
+                self.assertTrue(fetching.wait(2.0))
+                saved = client.put("/api/config/cameras", json=update)
+            finally:
+                release.set()
+                poller.join(5.0)
+
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()["apply_mode"], "manager_reload")
+        self.assertIs(main.manager, replacement)
+        self.assertFalse(poller.is_alive())
+        self.assertEqual(snapshot["response"].status_code, 200)
+        self.assertEqual(snapshot["response"].content, b"\xff\xd8frame")
+
+    def test_camera_save_that_needs_a_restart_still_reports_restart_pending(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from survng.app.manager_reload import ManagerReloadRestartPending
+
+        current = AppConfig(cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")])
+        active = Mock()
+        active.config = current
+        main.config = current
+        main.manager = active
+        update = {"cameras": [{"id": "gate", "name": "Gate", "stream_url": "rtsp://camera/replacement"}]}
+        client = TestClient(main.app, raise_server_exceptions=False)
+        saved = ManagerReloadRestartPending("stuck; restarting", persisted=True)
+        with patch("survng.app.main.reload_manager", side_effect=saved):
+            response = client.put("/api/config/cameras", json=update)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["apply_mode"], "restart_pending")
+        self.assertTrue(response.json()["persisted"])
+
+        # Not saved and the process is restarting: a server fault, never a retry.
+        unsaved = ManagerReloadRestartPending("stuck; restarting", persisted=False)
+        with patch("survng.app.main.reload_manager", side_effect=unsaved):
+            response = client.put("/api/config/cameras", json=update)
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn("Retry-After", response.headers)
+
     def test_no_change_is_applied_while_surviving_a_restart_to_apply_a_saved_one(self) -> None:
         from fastapi import HTTPException
 

@@ -1848,11 +1848,17 @@ class AppManager:
             # A press is a visitor at the door: notify whatever the video found.
             return True
         rules = {zone.name: zone.notifications_enabled for zone in camera.zones} if camera else {}
-        for subject in decision.get("objects", []):
+        # Outcomes only analysis requested after the fact reached (a demand
+        # job on recorded footage) are shown on the incident, never notified:
+        # the decision is judged as if that analysis had not run, including
+        # live legacy outcomes its explicit decisions superseded.
+        subjects = [subject for subject in decision.get("objects", []) if not subject.get("retrospective")]
+        subjects.extend(decision.get("live_superseded_objects") or [])
+        for subject in subjects:
             zones = subject.get("zones") or []
             if subject.get("eligible") and (not zones or any(rules.get(zone, True) for zone in zones)):
                 return True
-        if decision.get("objects"):
+        if subjects:
             return False
         if doorbell_started and camera is not None and camera.doorbell.notify == "never":
             return False

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ADMIN_RESPONSIBILITY_GROUPS, adminDestination, ADMIN_NAV_GROUPS, adminWorkspaceId, adminWorkspaceSearch, baselineCamerasAfterSave, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, preferredStoredValue, readAdminSubsection, readAdminWorkspace, resolveAdminWorkspace, telemetryLocationOptions } from "../src/adminWorkspace.mjs";
+import { ADMIN_RESPONSIBILITY_GROUPS, adminDestination, ADMIN_NAV_GROUPS, adminWorkspaceId, adminWorkspaceSearch, baselineCamerasAfterSave, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, preferredStoredValue, readAdminSubsection, readAdminWorkspace, resolveAdminWorkspace, saveFailureMessage, telemetryLocationOptions } from "../src/adminWorkspace.mjs";
 
 assert.deepEqual(ADMIN_RESPONSIBILITY_GROUPS.map((group) => group.label), ["Configure", "Observe", "Act"]);
 assert.deepEqual(ADMIN_RESPONSIBILITY_GROUPS[0].items.slice(0, 5).map((item) => item.label), ["Cameras", "Detection", "Storage", "Integrations", "Access"]);
@@ -160,3 +160,35 @@ assert.doesNotMatch(
 assert.match(saveAllBlock[0], /const orderIds = cameras\.map\(\(camera\) => savedById\.get\(camera\.id\)\?\.id \?\? camera\.id\)/);
 assert.match(saveAllBlock[0], /if \(!configValuesEqual\(orderIds, savedOrder\)\) await saveCameraOrder\(orderIds\)/);
 assert.doesNotMatch(saveAllBlock[0], /if \(cameraOrderDirty\)/);
+
+// A save SurvNG refused for a moment (busy finishing other requests) shows the
+// server's plain message, and the camera edits stay unsaved so Save retries.
+{
+  const busy = "The change was not saved: SurvNG was still finishing other requests (such as live view images) and could not apply it in time. Nothing was saved or changed. Wait a few seconds and try again.";
+  const refused = new Response(JSON.stringify({ detail: busy, retryable: true }), {
+    status: 503,
+    headers: { "Content-Type": "application/json", "Retry-After": "5" },
+  });
+  assert.equal(await saveFailureMessage(refused, "Unable to save camera settings."), busy);
+  // Other bodies keep what the page showed before; an empty one says the status.
+  assert.equal(await saveFailureMessage(new Response("Internal Server Error", { status: 500 }), "Unable to save."), "Internal Server Error");
+  const invalid = JSON.stringify({ detail: [{ msg: "Field required" }] });
+  assert.equal(await saveFailureMessage(new Response(invalid, { status: 422 }), "Unable to save."), invalid);
+  assert.equal(await saveFailureMessage(new Response("", { status: 503 }), "Unable to save camera settings."), "Unable to save camera settings. (HTTP 503)");
+
+  const saveCamerasBlock = configPageSource.match(/async function saveCameras\(cameras\) \{[\s\S]*?\n  \}\n/);
+  assert.ok(saveCamerasBlock, "saveCameras is present");
+  const body = saveCamerasBlock[0];
+  const refusedAt = body.indexOf("if (!response.ok) throw new Error(await saveFailureMessage(response, ");
+  assert.ok(refusedAt > 0, "a refused camera save shows the server message");
+  // Nothing about the edits or the saved baseline changes before the refusal.
+  assert.ok(refusedAt < body.indexOf("setConfig("));
+  assert.ok(refusedAt < body.indexOf("baselineConfigRef.current.cameras ="));
+  const failure = body.slice(body.indexOf("} catch (error) {"));
+  assert.doesNotMatch(failure, /setConfig|baselineConfigRef|setSelectedId/);
+  assert.match(failure, /setSaveNotice\(\{ state: "error", text: error\.message/);
+  // With the baseline untouched the edited camera still counts as unsaved.
+  const baseline = [{ id: "gate", name: "Gate", stream_url: "rtsp://camera/main", zones: [] }];
+  const edited = [{ ...baseline[0], stream_url: "rtsp://camera/replacement" }];
+  assert.equal(dirtyCameraCount(perCameraDirtyState(edited, baseline)), 1);
+}

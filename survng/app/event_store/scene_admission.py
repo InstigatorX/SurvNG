@@ -61,6 +61,8 @@ class EventStoreSceneAdmissionMixin:
         columns = {row[1] for row in conn.execute("pragma table_info(scene_context_projection_jobs)")}
         if "notify" not in columns:
             conn.execute("alter table scene_context_projection_jobs add column notify integer not null default 1")
+        if "retrospective" not in columns:
+            conn.execute("alter table scene_context_projection_jobs add column retrospective integer not null default 0")
 
     def _acquire_event_samples(self, conn, row, objects=None):
         """Compatibility sources also acquire before incident projection."""
@@ -266,8 +268,12 @@ class EventStoreSceneAdmissionMixin:
         return changed
 
     def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
-                      objects=None, zone_alert_objects=None):
-        """``objects`` is the decoded ``row["objects_json"]`` when the caller has it; it is only read."""
+                      objects=None, zone_alert_objects=None, retrospective=False):
+        """``objects`` is the decoded ``row["objects_json"]`` when the caller has it; it is only read.
+
+        ``retrospective``: analysis the viewer requested after the fact (a
+        demand job); its new alert decisions never make the incident notify.
+        """
         from ..scene_activity import evaluate_scene_activity
 
         row = dict(row)
@@ -373,7 +379,7 @@ class EventStoreSceneAdmissionMixin:
             conn, row, historical=historical, notify=False, activity=supported and activity,
             activity_epoch=decision.get("activity_epoch") if supported and activity else None,
             force_revision=force_revision, defer_alerts=force_revision, objects=objects,
-            evidence_notify=notify,
+            evidence_notify=notify, retrospective=retrospective,
         )
         alerts_pending = force_revision
         episode = conn.execute("select p.* from scene_episodes p join scene_event_membership m on m.episode_id=p.id where m.event_id=?", (row["id"],)).fetchone()
@@ -395,19 +401,23 @@ class EventStoreSceneAdmissionMixin:
                            "order by s.captured_epoch,s.id limit 200", (row["camera_id"],context_start,context_end,episode["id"])).fetchall()
         if ids:
             if self._project_acquired_context(
-                conn, episode, row, self._sample_payloads(conn, [key[0] for key in ids]), notify=notify
+                conn, episode, row, self._sample_payloads(conn, [key[0] for key in ids]), notify=notify,
+                retrospective=retrospective,
             ):
                 alerts_pending = False
         if len(ids) == 200:
             conn.execute(
                 "insert into scene_context_projection_jobs "
-                "(episode_id,anchor_event_id,context_start,context_end,created_at,notify) values(?,?,?,?,?,?) "
+                "(episode_id,anchor_event_id,context_start,context_end,created_at,notify,retrospective) "
+                "values(?,?,?,?,?,?,?) "
                 "on conflict(episode_id) do update set "
                 "context_start=min(context_start,excluded.context_start),"
                 "context_end=max(context_end,excluded.context_end),"
                 "anchor_event_id=excluded.anchor_event_id,"
-                "notify=max(notify,excluded.notify)",
-                (episode["id"], row["id"], context_start, context_end, time.time(), int(notify)),
+                "notify=max(notify,excluded.notify),"
+                "retrospective=min(retrospective,excluded.retrospective)",
+                (episode["id"], row["id"], context_start, context_end, time.time(), int(notify),
+                 int(retrospective)),
             )
         if alerts_pending:
             self._scene_refresh_alerts(conn, row["id"])
@@ -456,7 +466,7 @@ class EventStoreSceneAdmissionMixin:
                 self._project_acquired_context(
                     conn, episode, anchor,
                     self._sample_payloads(conn, [row[0] for row in ids]),
-                    notify=bool(job["notify"]),
+                    notify=bool(job["notify"]), retrospective=bool(job["retrospective"]),
                 )
             if len(ids) < 200:
                 conn.execute(
@@ -471,7 +481,7 @@ class EventStoreSceneAdmissionMixin:
                 self._scene_changed(conn, episode["incident_id"], notify=bool(job["notify"]))
             return len(ids)
 
-    def _project_acquired_context(self, conn, episode, anchor, samples, *, notify=True):
+    def _project_acquired_context(self, conn, episode, anchor, samples, *, notify=True, retrospective=False):
         evidence = []
         for sample in samples:
             if conn.execute("select 1 from acquired_sample_episodes where sample_id=? and episode_id=?", (sample["id"],episode["id"])).fetchone():
@@ -489,7 +499,7 @@ class EventStoreSceneAdmissionMixin:
             projected = dict(anchor)
             projected["objects_json"] = _json([{"status": "scene_observations", "observations": evidence}])
             self._scene_project(conn, projected, activity=False, notify=False, target_episode_id=episode["id"], context_only=True,
-                                evidence_notify=notify)
+                                evidence_notify=notify, retrospective=retrospective)
         return bool(evidence)
 
     def _attach_open_episode_context(self, conn, row, samples):

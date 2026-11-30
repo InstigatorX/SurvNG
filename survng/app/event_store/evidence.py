@@ -134,7 +134,7 @@ class EventStoreEvidenceMixin:
         self._evidence_outbox(conn, row, "cover_required", policy_version=1, deadline_epoch=now + 300)
 
     def _finish_evidence_commit(self, conn, event_id, before, *, reason, cover_satisfied=False,
-                                notify=True, activity=True, zone_alert_objects=None):
+                                notify=True, activity=True, zone_alert_objects=None, retrospective=False):
         """Finish a writer's transaction; bytes/annotations/revision advance together."""
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         if row is None:
@@ -151,15 +151,18 @@ class EventStoreEvidenceMixin:
             # release that lease, and use it for both projection passes.
             demand = self.is_demand_scene_tracking(tracking.get("scene_analysis_job"), conn=conn)
             notify = activity = not demand
+            # Its alert decisions update the incident but never notify: the
+            # viewer asked for analysis after the fact.
             self._scene_ingest(conn, row, force_revision=True, objects=after_objects,
-                               notify=notify, activity=activity)
+                               notify=notify, activity=activity, retrospective=demand)
             # An extended episode window can now contain acquired context.
             if self._checkpoint_scene_tracking(conn, event_id, tracking):
                 self._scene_ingest(conn, row, objects=after_objects,
-                                   notify=notify, activity=activity)
+                                   notify=notify, activity=activity, retrospective=demand)
         else:
             self._scene_ingest(conn, row, force_revision=changed, objects=after_objects,
-                               notify=notify, activity=activity, zone_alert_objects=zone_alert_objects)
+                               notify=notify, activity=activity, zone_alert_objects=zone_alert_objects,
+                               retrospective=retrospective)
         if changed:
             conn.execute("update events set evidence_revision=evidence_revision+1 where id=?", (event_id,))
             row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
