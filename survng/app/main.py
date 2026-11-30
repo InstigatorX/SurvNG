@@ -58,6 +58,7 @@ from .manager_access import ManagerAccessCoordinator
 from .config_changes import ConfigChangeActorMiddleware, ConfigChangeLog
 from .manager_reload import (
     ManagerGenerationLifecycle,
+    ManagerReloadBusy,
     ManagerReloadHooks,
     ManagerReloadRestartPending,
 )
@@ -1279,6 +1280,21 @@ async def ai_operations_active_handler(
     return JSONResponse(
         status_code=409,
         content={"detail": str(error), "active_ai_operations": error.operations},
+    )
+
+
+@app.exception_handler(ManagerReloadBusy)
+async def manager_reload_busy_handler(
+    _request: Request,
+    error: ManagerReloadBusy,
+) -> JSONResponse:
+    # Transient and nothing changed: 503 with Retry-After, the status the
+    # interface reads as "temporarily unavailable, try again" (409 there
+    # means the page is stale and must be refreshed).
+    return JSONResponse(
+        status_code=503,
+        content={"detail": str(error), "retryable": True},
+        headers={"Retry-After": str(error.retry_after_seconds)},
     )
 
 
