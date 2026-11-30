@@ -4,10 +4,7 @@ import {
   clampFisheyeView,
   DEFAULT_FISHEYE_VIEW,
   fisheyeSourcePoint,
-  fisheyeViewStorageKey,
   panFisheyeView,
-  storedFisheyeView,
-  storeFisheyeView,
   zoomFisheyeView,
 } from "../src/fisheyeView.mjs";
 
@@ -63,16 +60,5 @@ near(panned.yaw, -10, "pan yaw");
 near(panned.pitch, 5, "pan pitch");
 assert.equal(zoomFisheyeView({ yaw: 0, pitch: 0, fov: 100 }, lens, 2).fov, 50);
 assert.equal(zoomFisheyeView({ yaw: 0, pitch: 0, fov: 100 }, lens, 0.1).fov, 170);
-
-// The chosen view is remembered per camera and survives a broken store.
-const values = new Map();
-const storage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
-storeFisheyeView(storage, "door", { yaw: 12.34, pitch: -5.06, fov: 95 });
-assert.equal(values.get(fisheyeViewStorageKey("door")), JSON.stringify({ yaw: 12.3, pitch: -5.1, fov: 95 }));
-assert.deepEqual(storedFisheyeView(storage, "door", lens), { yaw: 12.3, pitch: -5.1, fov: 95 });
-assert.deepEqual(storedFisheyeView(storage, "other", lens), DEFAULT_FISHEYE_VIEW);
-values.set(fisheyeViewStorageKey("door"), "{broken");
-assert.deepEqual(storedFisheyeView(storage, "door", lens), DEFAULT_FISHEYE_VIEW);
-assert.deepEqual(storedFisheyeView({ getItem() { throw new Error("blocked"); } }, "door", lens), DEFAULT_FISHEYE_VIEW);
 
 console.log("fisheye view tests passed");

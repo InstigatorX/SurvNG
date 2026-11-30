@@ -4,22 +4,11 @@ import {
   clampFisheyeView,
   DEFAULT_FISHEYE_VIEW,
   panFisheyeView,
-  storedFisheyeView,
-  storeFisheyeView,
   zoomFisheyeView,
 } from "../fisheyeView.mjs";
 import { createFisheyeRenderer } from "./fisheyeRenderer.mjs";
 
-const VIEW_EVENT = "survng-fisheye-view";
 const STREAMED_IMAGE_INTERVAL_MS = 200;
-
-function browserStorage() {
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
 
 function shown(element) {
   if (element.hidden || element.classList.contains("standby")) return false;
@@ -46,26 +35,14 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
   const [flat, setFlat] = useState(true);
   const [drawn, setDrawn] = useState(false);
   const [failed, setFailed] = useState(false);
-  // Only a view that can be dragged keeps where it was left. Tiles always
-  // look straight ahead, so a dashboard shows every camera's middle.
-  const startingView = () => interactive
-    ? storedFisheyeView(browserStorage(), cameraId, lens)
-    : clampFisheyeView(DEFAULT_FISHEYE_VIEW, lens);
-  if (!viewRef.current) viewRef.current = startingView();
+  // The view lasts only while this camera stays on show here: it starts
+  // straight ahead and returns there when the camera changes or the view closes.
+  if (!viewRef.current) viewRef.current = clampFisheyeView(DEFAULT_FISHEYE_VIEW, lens);
 
   useEffect(() => {
-    viewRef.current = startingView();
+    viewRef.current = clampFisheyeView(DEFAULT_FISHEYE_VIEW, lens);
     redrawRef.current = true;
-    if (!interactive) return undefined;
-    // Every view of this camera on the page follows the one being dragged.
-    const follow = (event) => {
-      if (event.detail?.cameraId !== cameraId || event.detail.origin === canvasRef.current) return;
-      viewRef.current = clampFisheyeView(event.detail.view, lens);
-      redrawRef.current = true;
-    };
-    window.addEventListener(VIEW_EVENT, follow);
-    return () => window.removeEventListener(VIEW_EVENT, follow);
-  }, [cameraId, lens, interactive]);
+  }, [cameraId, lens]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -166,29 +143,21 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
     };
   }, [flat, failed, lens, sources]);
 
-  const applyView = (next, remember) => {
+  const applyView = (next) => {
     viewRef.current = next;
     redrawRef.current = true;
-    window.dispatchEvent(new CustomEvent(VIEW_EVENT, { detail: { cameraId, view: next, origin: canvasRef.current } }));
-    if (remember) storeFisheyeView(browserStorage(), cameraId, next);
   };
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!interactive || !flat || failed || !canvas) return undefined;
-    let rememberTimer = 0;
     const wheel = (event) => {
       event.preventDefault();
-      applyView(zoomFisheyeView(viewRef.current, lens, Math.exp(-event.deltaY * 0.0015)), false);
-      window.clearTimeout(rememberTimer);
-      rememberTimer = window.setTimeout(() => storeFisheyeView(browserStorage(), cameraId, viewRef.current), 400);
+      applyView(zoomFisheyeView(viewRef.current, lens, Math.exp(-event.deltaY * 0.0015)));
     };
     canvas.addEventListener("wheel", wheel, { passive: false });
-    return () => {
-      window.clearTimeout(rememberTimer);
-      canvas.removeEventListener("wheel", wheel);
-    };
-  }, [interactive, flat, failed, lens, cameraId]);
+    return () => canvas.removeEventListener("wheel", wheel);
+  }, [interactive, flat, failed, lens]);
 
   if (failed) return null;
 
@@ -215,17 +184,15 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
       gesture.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
       const canvas = event.currentTarget;
       if (gesture.pointers.size === 1) {
-        applyView(panFisheyeView(viewRef.current, lens, dx, dy, canvas.clientWidth, canvas.clientHeight), false);
+        applyView(panFisheyeView(viewRef.current, lens, dx, dy, canvas.clientWidth, canvas.clientHeight));
       } else if (gesture.pointers.size === 2) {
         const distance = pinchDistance(gesture.pointers);
-        if (gesture.pinch > 0 && distance > 0) applyView(zoomFisheyeView(viewRef.current, lens, distance / gesture.pinch), false);
+        if (gesture.pinch > 0 && distance > 0) applyView(zoomFisheyeView(viewRef.current, lens, distance / gesture.pinch));
         gesture.pinch = distance;
       }
     },
     onPointerUp: (event) => {
-      const gesture = gestureRef.current;
-      gesture.pointers.delete(event.pointerId);
-      if (!gesture.pointers.size && gesture.moved) storeFisheyeView(browserStorage(), cameraId, viewRef.current);
+      gestureRef.current.pointers.delete(event.pointerId);
     },
     onPointerCancel: (event) => gestureRef.current.pointers.delete(event.pointerId),
     // A drag must not also count as a click on the player underneath.
@@ -238,7 +205,7 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
     },
     onDoubleClick: (event) => {
       event.stopPropagation();
-      applyView(clampFisheyeView(DEFAULT_FISHEYE_VIEW, lens), true);
+      applyView(clampFisheyeView(DEFAULT_FISHEYE_VIEW, lens));
     },
   } : {};
 

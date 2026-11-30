@@ -8,8 +8,10 @@
   tiles, the enlarged live view, Timeline playback and the all-cameras grid
   then show a flattened picture, drawn in the browser.
   - In the enlarged live view and the Timeline player, drag to look around,
-    scroll or pinch to zoom and double-click to reset. The view is remembered
-    per camera in the browser; tiles always look straight ahead. **Flat / Round** switches back to the picture as
+    scroll or pinch to zoom and double-click to reset. The view is not
+    remembered: tiles and the enlarged live view always start straight ahead,
+    and the Timeline player keeps its view while you scrub and resets when you
+    pick another camera or leave the page. **Flat / Round** switches back to the picture as
     the camera sends it.
   - Recordings, snapshots, thumbnails, exports and detection keep the round
     picture, and so do the incident player, frame stepping and scrub previews.

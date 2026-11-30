@@ -106,28 +106,3 @@ export function panFisheyeView(view, lens, dx, dy, width, height) {
 export function zoomFisheyeView(view, lens, factor) {
   return clampFisheyeView({ ...view, fov: view.fov / (factor > 0 ? factor : 1) }, lens);
 }
-
-export function fisheyeViewStorageKey(cameraId) {
-  return `survng.fisheyeView.${cameraId}`;
-}
-
-export function storedFisheyeView(storage, cameraId, lens) {
-  try {
-    const value = JSON.parse(storage?.getItem(fisheyeViewStorageKey(cameraId)) || "null");
-    return clampFisheyeView(value && typeof value === "object" ? value : DEFAULT_FISHEYE_VIEW, lens);
-  } catch {
-    return clampFisheyeView(DEFAULT_FISHEYE_VIEW, lens);
-  }
-}
-
-export function storeFisheyeView(storage, cameraId, view) {
-  try {
-    storage?.setItem(fisheyeViewStorageKey(cameraId), JSON.stringify({
-      yaw: Math.round(view.yaw * 10) / 10,
-      pitch: Math.round(view.pitch * 10) / 10,
-      fov: Math.round(view.fov * 10) / 10,
-    }));
-  } catch {
-    // Private browsing or a full store: the view simply is not remembered.
-  }
-}
