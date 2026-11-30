@@ -1,0 +1,223 @@
+import hashlib
+import importlib.util
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from survng.app.semantic_attributes import AttributeClass, AttributeGroup, build_attribute_bank
+from survng.app.semantic_search import SemanticEvidence, SemanticIndex, SemanticModelIdentity
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "calibrate-semantic-attributes.py"
+spec = importlib.util.spec_from_file_location("calibrate_semantic_attributes", SCRIPT)
+calibration = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = calibration  # dataclasses resolve their module
+spec.loader.exec_module(calibration)
+
+DIMENSIONS = 16
+GROUPS = (
+    AttributeGroup(
+        key="bag",
+        classes=(AttributeClass("backpack", ("a backpack",)), AttributeClass("no_bag", ("no bag",))),
+        reported=("backpack",),
+    ),
+    AttributeGroup(
+        key="headwear",
+        classes=(
+            AttributeClass("hat", ("a hat",)),
+            AttributeClass("helmet", ("a helmet",)),
+            AttributeClass("bare_head", ("bare head",)),
+        ),
+        reported=("hat", "helmet"),
+    ),
+)
+
+
+def hashed_encode_text(texts):
+    rows = []
+    for text in texts:
+        seed = int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "little")
+        rows.append(np.random.default_rng(seed).normal(size=DIMENSIONS))
+    return np.asarray(rows, dtype=np.float32)
+
+
+def unit(rng):
+    vector = rng.normal(size=DIMENSIONS).astype(np.float32)
+    return vector / np.linalg.norm(vector)
+
+
+@pytest.fixture
+def bank():
+    return build_attribute_bank(hashed_encode_text, "model-a:prep-a", groups=GROUPS, temperature=20.0)
+
+
+@pytest.fixture
+def database(tmp_path):
+    path = tmp_path / "events.db"
+    with sqlite3.connect(path) as connection:
+        connection.execute("create table events (id integer primary key)")
+        connection.executemany("insert into events(id) values (?)", [(event,) for event in range(1, 7)])
+    return path
+
+
+def test_load_person_crops_keeps_only_person_object_crops(database):
+    index = SemanticIndex(database)
+    identity = SemanticModelIdentity("test", "model-a", "prep-a", DIMENSIONS)
+    rng = np.random.default_rng(1)
+    evidence = [
+        SemanticEvidence(1, "gate", "2026-01-01T00:00:00+00:00", "object_crop", "person:0", "a.jpg", "person", (0, 0, 40, 120)),
+        SemanticEvidence(2, "gate", "2026-01-01T00:00:01+00:00", "object_crop", "person:0", "b.jpg", "person", (0, 0, 10, 20)),
+        SemanticEvidence(3, "gate", "2026-01-01T00:00:02+00:00", "object_crop", "car:0", "c.jpg", "car", (0, 0, 80, 80)),
+        SemanticEvidence(4, "gate", "2026-01-01T00:00:03+00:00", "full_frame", "frame", "d.jpg"),
+        SemanticEvidence(5, "yard", "2026-01-01T00:00:04+00:00", "object_crop", "person:0", "e.jpg", "person", (5, 5, 45, 130)),
+    ]
+    index.upsert(evidence, np.stack([unit(rng) for _ in evidence]), identity)
+    other = SemanticModelIdentity("test", "model-b", "prep-a", DIMENSIONS)
+    index.upsert(evidence[:1], np.stack([unit(rng)]), other)
+
+    connection = sqlite3.connect(database)
+    try:
+        crops = calibration.load_person_crops(connection, identity, minimum_height=48)
+        gate_only = calibration.load_person_crops(connection, identity, camera_ids=["gate"])
+    finally:
+        connection.close()
+
+    assert [(crop.event_id, crop.bbox) for crop in crops] == [(1, (0, 0, 40, 120)), (5, (5, 5, 45, 130))]
+    assert [crop.event_id for crop in gate_only] == [1, 2]
+    assert crops[0].vector.shape == (DIMENSIONS,)
+
+
+def test_uniform_only_inclusion_probability_is_sampling_fraction():
+    probabilities = {"backpack": np.linspace(0, 1, 50)}
+    positions, inclusion = calibration.stratified_sample(
+        probabilities, per_share=0, uniform=10, rng=np.random.default_rng(0),
+    )
+    assert len(positions) == 10 == len(set(positions.tolist()))
+    assert np.allclose(inclusion, 10 / 50)
+
+
+def test_weighted_estimate_recovers_population_precision():
+    """Horvitz-Thompson weights undo the deliberate over-sampling of high bins."""
+    rng = np.random.default_rng(3)
+    population = 4000
+    scores = rng.beta(0.6, 1.6, size=population)
+    truth = rng.random(population) < scores**2  # precision rises with score
+    threshold = 0.6
+    true_precision = truth[scores >= threshold].mean()
+    naive, weighted = [], []
+    for seed in range(60):
+        positions, inclusion = calibration.stratified_sample(
+            {"attr": scores}, per_share=8, uniform=20, rng=np.random.default_rng(seed),
+        )
+        chosen = scores[positions] >= threshold
+        weights = 1.0 / inclusion
+        naive.append(truth[positions][chosen].mean())
+        weighted.append((weights * truth[positions])[chosen].sum() / weights[chosen].sum())
+    assert abs(np.mean(weighted) - true_precision) < 0.02
+    # Sanity check that the test is meaningful: the design does bias a naive estimate.
+    assert abs(np.mean(naive) - true_precision) > abs(np.mean(weighted) - true_precision)
+
+
+def test_build_sample_writes_crops_and_label_page(tmp_path, bank):
+    rng = np.random.default_rng(5)
+    image = np.full((200, 200, 3), 128, dtype=np.uint8)
+    cv2.imwrite(str(tmp_path / "frame.jpg"), image)
+    crops = [
+        calibration.PersonCrop(row, row, "gate", "2026-01-01T00:00:00+00:00",
+                               "frame.jpg" if row % 5 else "missing.jpg", (20, 20, 80, 180), unit(rng))
+        for row in range(1, 41)
+    ]
+
+    def resolve(raw):
+        path = tmp_path / raw
+        if not path.exists():
+            raise FileNotFoundError(raw)
+        return path
+
+    output = tmp_path / "out"
+    sample = calibration.build_sample(crops, bank, output, resolve, per_share=1, uniform=10, seed=1, minimum_height=48)
+
+    assert sample["population"] == 40
+    assert sample["min_crop_height"] == 48
+    assert sample["missing_media"] > 0
+    assert sample["samples"], "expected labelled candidates"
+    for item in sample["samples"]:
+        assert (output / item["crop_file"]).is_file()
+        assert 0 < item["inclusion_probability"] <= 1
+        assert set(item["probabilities"]) == {"backpack", "hat", "helmet"}
+        assert item["source_height"] == 160
+    page = calibration.render_label_page({**sample, "camera": "</script><b>"})
+    assert "</script><b>" not in page
+    embedded = page.split('type="application/json">', 1)[1].split("</script>", 1)[0]
+    assert json.loads(embedded)["generation"] == "model-a:prep-a"
+
+
+def _sample_with(scores_by_id, groups=GROUPS):
+    return {
+        "generation": "g", "temperature": 20.0,
+        "groups": calibration.group_definitions(build_attribute_bank(hashed_encode_text, "g", groups=groups)),
+        "samples": [
+            {"sample_id": sid, "inclusion_probability": 0.5, "probabilities": probabilities}
+            for sid, probabilities in scores_by_id.items()
+        ],
+    }
+
+
+def test_report_calibrates_and_excludes_unknown_and_rejected():
+    scores = {}
+    labels = {}
+    for number in range(40):
+        sid = str(number)
+        backpack = 0.95 - number * 0.02
+        scores[sid] = {"backpack": backpack, "hat": 0.5, "helmet": 0.1}
+        labels[sid] = {"bag": "backpack" if number < 20 else "no_bag", "headwear": "unknown"}
+    labels["0"] = {"reject": True}
+    labels["1"]["bag"] = "unknown"
+    labels["stale"] = {"bag": "backpack"}
+
+    report = calibration.attribute_report(
+        _sample_with(scores), labels, target_precision=0.9, minimum_support=15,
+    )
+
+    backpack = report["attributes"]["backpack"]
+    assert backpack["labelled"] == 38
+    assert backpack["positives"] == 18
+    assert backpack["recommendation"] == "enable"
+    assert backpack["at_calibrated"]["precision"] >= 0.9
+    assert report["thresholds"]["backpack"] == backpack["calibrated_threshold"]
+    assert report["attributes"]["hat"]["recommendation"] == "hide"
+    assert "hat" not in report["thresholds"]
+    assert report["rejected_crops"] == 1
+    assert "backpack" in calibration.format_report(report)
+
+
+def test_report_command_rejects_labels_from_another_generation(tmp_path):
+    sample_path = tmp_path / "sample.json"
+    labels_path = tmp_path / "labels.json"
+    sample_path.write_text(json.dumps(_sample_with({})))
+    labels_path.write_text(json.dumps({"generation": "other", "labels": {}}))
+    with pytest.raises(SystemExit, match="different model generation"):
+        calibration.main(["report", str(sample_path), str(labels_path)])
+
+
+def test_report_hides_threshold_that_selects_nearly_everyone():
+    # Scores carry no signal: a low target is "met" only by selecting all rows.
+    rng = np.random.default_rng(9)
+    scores, labels = {}, {}
+    for number in range(80):
+        sid = str(number)
+        scores[sid] = {"backpack": float(rng.random()), "hat": 0.5, "helmet": 0.1}
+        labels[sid] = {"bag": "backpack" if number % 2 else "no_bag", "headwear": "unknown"}
+
+    report = calibration.attribute_report(
+        _sample_with(scores), labels, target_precision=0.4, minimum_support=15,
+    )
+
+    backpack = report["attributes"]["backpack"]
+    assert backpack["lift"] is not None and backpack["lift"] < calibration.MINIMUM_LIFT
+    assert backpack["recommendation"] == "hide"
+    assert "backpack" not in report["thresholds"]

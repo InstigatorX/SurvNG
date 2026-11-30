@@ -327,8 +327,13 @@ def calibrate_threshold(
     *,
     target_precision: float = 0.9,
     minimum_support: int = 20,
+    weights: np.ndarray | None = None,
 ) -> float | None:
     """Lowest threshold whose precision on labelled crops meets the target.
+
+    ``weights`` are optional inverse inclusion probabilities, so a stratified
+    labelling sample still estimates precision for the whole population.
+    ``minimum_support`` counts actual labelled positives, not weighted ones.
 
     Returns ``None`` when there are too few positives or the target is never
     reached; the attribute should then stay hidden for this generation rather
@@ -336,12 +341,18 @@ def calibrate_threshold(
     """
     scores = np.asarray(probabilities, dtype=np.float64)
     truth = np.asarray(labels, dtype=bool)
-    if scores.shape != truth.shape or int(truth.sum()) < minimum_support:
+    weight = np.ones_like(scores) if weights is None else np.asarray(weights, dtype=np.float64)
+    if scores.shape != truth.shape or weight.shape != scores.shape or int(truth.sum()) < minimum_support:
         return None
-    order = np.argsort(scores)[::-1]
-    hits = np.cumsum(truth[order])
-    precision = hits / np.arange(1, len(order) + 1)
+    order = np.argsort(scores, kind="stable")[::-1]
+    ordered_scores = scores[order]
+    # Evaluate only at distinct score boundaries: ">= threshold" selects every
+    # tied row, so precision must include the whole tie group.
+    boundaries = np.flatnonzero(np.r_[ordered_scores[1:] != ordered_scores[:-1], True])
+    hits = np.cumsum(weight[order] * truth[order])[boundaries]
+    selected = np.cumsum(weight[order])[boundaries]
+    precision = hits / selected
     passing = np.flatnonzero(precision >= target_precision)
     if passing.size == 0:
         return None
-    return float(scores[order][passing[-1]])
+    return float(ordered_scores[boundaries[passing[-1]]])
