@@ -1598,9 +1598,11 @@ _recording_route_bundle = create_recording_router(
             after,
             active_manager=active_manager,
         ),
+        # Routes run the returned build after releasing the manager lease.
         ensure_event_clip=lambda active_manager, *args, **kwargs: _recording_media_runtime._ensure_event_clip(
             *args,
             active_manager=active_manager,
+            defer_build=True,
             **kwargs,
         ),
         encoded_fragment_source=(

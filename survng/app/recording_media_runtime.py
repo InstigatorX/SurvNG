@@ -52,7 +52,7 @@ from .recording_frame_steps import (
     parse_packet_listing,
     scaled_size,
 )
-from .recording_routes import recording_source
+from .recording_routes import PendingEventClip, recording_source
 from .security import redact_secret_text
 
 LOGGER = logging.getLogger(__name__)
@@ -1723,7 +1723,17 @@ class RecordingMediaRuntime:
         suffix = f'-scene-{int(float(anchor) * 1000)}' if anchor is not None else ''
         return clip_dir / f'{event_id}-{safe_before}-{safe_after}-a3-{accel_mode}{suffix}.mp4'
 
-    def _ensure_event_clip(self, event: dict, *, before: float, after: float, source: str='main', active_manager: AppManager | None=None) -> Path:
+    def _ensure_event_clip(self, event: dict, *, before: float, after: float, source: str='main', active_manager: AppManager | None=None, defer_build: bool=False) -> Path | PendingEventClip:
+        """Return the cached clip, building it first when it is missing.
+
+        Resolving the recording rows and paths needs the manager generation;
+        the transcode (up to 600 s) does not. With ``defer_build`` a missing
+        clip comes back as a PendingEventClip whose ``build`` the caller runs
+        after releasing its manager lease, so a configuration save can retire
+        the generation meanwhile. The build then uses only what was resolved
+        here: path checks against that generation's media storage (never
+        closed) and the process-wide media-session admission.
+        """
         selected_manager = active_manager or self.manager
         clip_source = recording_source(source)
         # Freeze the same input rows for the cache identity and the builder.
@@ -1760,6 +1770,18 @@ class RecordingMediaRuntime:
         clip_path = base_path.with_name(f"{base_path.stem}-r{revision}{base_path.suffix}")
         if clip_path.exists() and clip_path.stat().st_size > 0:
             return clip_path
+
+        def build() -> Path:
+            return self._build_missing_event_clip(
+                event, before=before, after=after, clip_source=clip_source,
+                clip_path=clip_path, selected_manager=selected_manager,
+            )
+
+        if defer_build:
+            return PendingEventClip(path=clip_path, build=build)
+        return build()
+
+    def _build_missing_event_clip(self, event: dict, *, before: float, after: float, clip_source: str, clip_path: Path, selected_manager: AppManager) -> Path:
         cache_key = str(clip_path)
         with self.event_clip_locks_guard:
             lock = self.event_clip_locks.setdefault(cache_key, threading.Lock())
