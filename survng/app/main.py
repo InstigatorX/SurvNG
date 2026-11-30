@@ -58,6 +58,7 @@ from .manager_access import ManagerAccessCoordinator
 from .config_changes import ConfigChangeActorMiddleware, ConfigChangeLog
 from .manager_reload import (
     ManagerGenerationLifecycle,
+    ManagerReloadBusy,
     ManagerReloadHooks,
     ManagerReloadRestartPending,
 )
@@ -796,6 +797,19 @@ def _request_server_restart() -> dict[str, object]:
     }
 
 
+def _wait_for_manager_requests(active: AppManager) -> bool:
+    """Wait for requests using the active generation; log what still holds it."""
+    if MANAGER_ACCESS.wait_idle(active, MANAGER_ACCESS_DRAIN_SECONDS):
+        return True
+    LOGGER.warning(
+        "%d request(s) still used the active manager after %.0f s; "
+        "the configuration change was refused",
+        MANAGER_ACCESS.active_leases(active),
+        MANAGER_ACCESS_DRAIN_SECONDS,
+    )
+    return False
+
+
 def reload_manager(
     next_config: AppConfig,
     *,
@@ -841,10 +855,7 @@ def reload_manager(
             refresh_runtime_caches=refresh_runtime_caches,
             storage_error=StorageTasksActiveError,
             ai_error=AiOperationsActiveError,
-            wait_for_manager_idle=lambda active: MANAGER_ACCESS.wait_idle(
-                active,
-                MANAGER_ACCESS_DRAIN_SECONDS,
-            ),
+            wait_for_manager_idle=_wait_for_manager_requests,
             request_supervisor_restart=process_exit.request_supervisor_restart,
         ),
     )
@@ -1279,6 +1290,21 @@ async def ai_operations_active_handler(
     return JSONResponse(
         status_code=409,
         content={"detail": str(error), "active_ai_operations": error.operations},
+    )
+
+
+@app.exception_handler(ManagerReloadBusy)
+async def manager_reload_busy_handler(
+    _request: Request,
+    error: ManagerReloadBusy,
+) -> JSONResponse:
+    # Transient and nothing changed: 503 with Retry-After ("temporarily
+    # unavailable, try again"); "retryable" tells it apart from the 503 for
+    # settings frozen while SurvNG restarts.
+    return JSONResponse(
+        status_code=503,
+        content={"detail": str(error), "retryable": True},
+        headers={"Retry-After": str(error.retry_after_seconds)},
     )
 
 

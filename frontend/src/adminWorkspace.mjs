@@ -211,6 +211,20 @@ export function perCameraDirtyState(cameras = [], baselineCameras = []) {
 // was sent with. Matches are looked up in the baseline from before the save: a
 // new camera's assigned id can equal another sent camera's client id, and must
 // not replace that camera's entry.
+// The message for a refused save: the server's plain detail when it sent one
+// (a refusal that changed nothing says so and asks for a retry), otherwise the
+// body as before, or the fallback with the status when the body is empty.
+export async function saveFailureMessage(response, fallback) {
+  const text = await response.text().catch(() => "");
+  try {
+    const detail = JSON.parse(text)?.detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+  } catch {
+    // Not JSON: show the body itself.
+  }
+  return text.trim() || `${fallback} (HTTP ${response.status})`;
+}
+
 export function baselineCamerasAfterSave(baselineCameras = [], sentCameras = [], savedById = new Map()) {
   const before = new Map(baselineCameras.map((camera) => [camera.id, camera]));
   const replaced = new Map();

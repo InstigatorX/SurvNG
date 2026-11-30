@@ -27,6 +27,24 @@ class ManagerReloadRestartPending(RuntimeError):
         self.restarting = restarting
 
 
+class ManagerReloadBusy(RuntimeError):
+    """The reload was refused before anything changed; the caller may retry.
+
+    Requests still using the active generation did not finish within the
+    drain period. Nothing was saved, the active generation never stopped,
+    and the recording prewarmer is running again as before.
+    """
+
+    retry_after_seconds = 5
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The change was not saved: SurvNG was still finishing other requests "
+            "(such as live view images) and could not apply it in time. Nothing "
+            "was saved or changed. Wait a few seconds and try again."
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ManagerReloadHooks:
     active_storage_tasks: Callable[[AppManager], list[str]]
@@ -136,9 +154,11 @@ class ManagerGenerationLifecycle:
                 preferences = previous_manager.runtime_preferences()
                 self._hooks.stop_prewarmer()
                 if not self._hooks.wait_for_manager_idle(previous_manager):
-                    raise RuntimeError(
-                        "configuration reload timed out waiting for active API requests"
+                    LOGGER.warning(
+                        "configuration reload refused: active API requests did not "
+                        "finish in time; the active manager was not stopped"
                     )
+                    raise ManagerReloadBusy()
                 previous_stop_attempted = True
                 previous_manager.stop_all_with_runtime_preferences()
                 previous_stopped = True
@@ -182,6 +202,11 @@ class ManagerGenerationLifecycle:
                 if not previous_stop_attempted:
                     if prewarmer_was_running:
                         self._hooks.start_prewarmer()
+                    if isinstance(reload_error, ManagerReloadBusy) and not self._stopping.is_set():
+                        # The replacement is closed and the prewarmer runs
+                        # again: everything is as before, so a retry is safe.
+                        # Not while SurvNG began to stop: a retry cannot work.
+                        raise reload_error
                     raise RuntimeError(
                         "configuration reload failed before the active manager was stopped"
                     ) from reload_error
