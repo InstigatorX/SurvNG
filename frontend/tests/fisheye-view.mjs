@@ -2,11 +2,16 @@ import assert from "node:assert/strict";
 import {
   cameraFisheyeLens,
   clampFisheyeView,
+  fisheyeFitExtent,
+  fisheyeFitScale,
+  fisheyeFitSourcePoint,
   DEFAULT_FISHEYE_VIEW,
   defaultFisheyeView,
   fisheyeSourcePoint,
   panFisheyeView,
   panoramaVerticalFov,
+  storedFisheyeLayout,
+  storeFisheyeLayout,
   zoomFisheyeView,
 } from "../src/fisheyeView.mjs";
 
@@ -106,5 +111,41 @@ near(clampFisheyeView({ fov: 170 }, shortStrip, { viewAspect: 2.28, frameAspect:
 assert.ok(clampFisheyeView({ yaw: 500, fov: 30 }, shortStrip, { viewAspect: 2.28, frameAspect: stripAspect }).yaw > 70);
 assert.deepEqual(defaultFisheyeView(lens), DEFAULT_FISHEYE_VIEW);
 assert.deepEqual(clampFisheyeView({ yaw: 500, pitch: 500, fov: 80 }, strip), { yaw: 70, pitch: 30, fov: 80 });
+
+// Fit: the whole picture, unrolled. A D260-style circle that spans a 4:3
+// frame's width reaches 90 degrees to each side and 67.5 degrees up.
+const circleFit = fisheyeFitExtent(lens, frameAspect);
+near(circleFit.side, Math.PI / 2, "fisheye fit side");
+near(circleFit.up, (67.5 * Math.PI) / 180, "fisheye fit up");
+const fitCentre = fisheyeFitSourcePoint(lens, 0, 0, 16 / 9, frameAspect);
+near(fitCentre.u, 0.5, "fit centre u");
+near(fitCentre.v, 0.5, "fit centre v");
+// The layout is about square, so in a 16:9 player it is held by its height:
+// the top middle is the top of the frame, and the sides are past the picture.
+const fitTop = fisheyeFitSourcePoint(lens, 0, 0.9999, 16 / 9, frameAspect);
+assert.ok(fitTop && fitTop.v < 0.001, "fit reaches the top of the frame");
+assert.equal(fisheyeFitSourcePoint(lens, 0.95, 0, 16 / 9, frameAspect), null);
+const fitScale = fisheyeFitScale(circleFit, 16 / 9);
+const fitEdge = fisheyeFitSourcePoint(lens, (circleFit.side / fitScale.x) * 0.9999, 0, 16 / 9, frameAspect);
+assert.ok(fitEdge && fitEdge.u > 0.999, "fit reaches the side of the circle");
+// A panorama fills the width; its top and bottom are the strip's.
+const stripFit = fisheyeFitExtent({ ...strip, vfov: 48 }, stripAspect);
+near(stripFit.side, Math.PI / 2, "panorama fit side");
+near(stripFit.up, (24 * Math.PI) / 180, "panorama fit up");
+const stripRight = fisheyeFitSourcePoint({ ...strip, vfov: 48 }, 0.9999, 0, 16 / 9, stripAspect);
+assert.ok(stripRight && stripRight.u > 0.999, "panorama fit reaches the end of the strip");
+const stripScale = fisheyeFitScale(stripFit, 16 / 9);
+assert.ok(stripScale.y > 2 * Math.tan(stripFit.up / 2), "a panorama is letterboxed in a 16:9 player");
+
+// The Fit / Pan choice is remembered per browser and defaults to Pan.
+const layouts = new Map();
+const layoutStorage = { getItem: (key) => layouts.get(key) ?? null, setItem: (key, value) => layouts.set(key, value) };
+assert.equal(storedFisheyeLayout(layoutStorage), "pan");
+storeFisheyeLayout(layoutStorage, "fit");
+assert.equal(storedFisheyeLayout(layoutStorage), "fit");
+storeFisheyeLayout(layoutStorage, "anything");
+assert.equal(storedFisheyeLayout(layoutStorage), "pan");
+assert.equal(storedFisheyeLayout({ getItem() { throw new Error("blocked"); } }), "pan");
+storeFisheyeLayout({ setItem() { throw new Error("full"); } }, "fit");
 
 console.log("fisheye view tests passed");

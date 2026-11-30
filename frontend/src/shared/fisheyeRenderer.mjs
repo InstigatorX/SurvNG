@@ -1,6 +1,7 @@
 // WebGL drawing of a flattened fisheye picture. The mapping in the fragment
-// shader mirrors fisheyeSourcePoint() in ../fisheyeView.mjs.
-import { fisheyeViewRotation, fisheyeViewScale, panoramaVerticalFov } from "../fisheyeView.mjs";
+// shader mirrors fisheyeSourcePoint() and fisheyeFitSourcePoint() in
+// ../fisheyeView.mjs.
+import { fisheyeFitExtent, fisheyeFitScale, fisheyeViewRotation, fisheyeViewScale, panoramaVerticalFov } from "../fisheyeView.mjs";
 
 const VERTEX_SHADER = `
 attribute vec2 aPosition;
@@ -20,13 +21,24 @@ uniform vec2 uRadius;
 uniform float uHalfFov;
 uniform float uPanorama;
 uniform vec2 uSpan;
+uniform float uFit;
+uniform vec2 uFitExtent;
 varying vec2 vView;
 void main() {
   vec2 p = vView * uScale;
-  float r = length(p);
-  float theta = 2.0 * atan(r * 0.5);
-  vec3 direction = r > 1e-6 ? vec3(p * (sin(theta) / r), cos(theta)) : vec3(0.0, 0.0, 1.0);
-  vec3 lens = uRotation * direction;
+  vec3 lens;
+  bool outside = false;
+  if (uFit > 0.5) {
+    float longitude = p.x;
+    float latitude = 2.0 * atan(p.y * 0.5);
+    outside = abs(longitude) > uFitExtent.x || abs(latitude) > uFitExtent.y;
+    lens = vec3(cos(latitude) * sin(longitude), sin(latitude), cos(latitude) * cos(longitude));
+  } else {
+    float r = length(p);
+    float theta = 2.0 * atan(r * 0.5);
+    vec3 direction = r > 1e-6 ? vec3(p * (sin(theta) / r), cos(theta)) : vec3(0.0, 0.0, 1.0);
+    lens = uRotation * direction;
+  }
   float fromCentre = acos(clamp(lens.z, -1.0, 1.0)) / uHalfFov;
   float planar = length(lens.xy);
   vec2 unit = planar > 1e-6 ? lens.xy / planar : vec2(0.0);
@@ -35,7 +47,7 @@ void main() {
     fromCentre = 0.0;
     uv = uCenter + vec2(atan(lens.x, lens.z) / uSpan.x, -asin(clamp(lens.y, -1.0, 1.0)) / uSpan.y);
   }
-  if (fromCentre > 1.0 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+  if (outside || fromCentre > 1.0 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
     gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
   } else {
     gl_FragColor = vec4(texture2D(uFrame, uv).rgb, 1.0);
@@ -88,7 +100,7 @@ export function createFisheyeRenderer(canvas) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    uniforms = Object.fromEntries(["uFrame", "uScale", "uRotation", "uCenter", "uRadius", "uHalfFov", "uPanorama", "uSpan"]
+    uniforms = Object.fromEntries(["uFrame", "uScale", "uRotation", "uCenter", "uRadius", "uHalfFov", "uPanorama", "uSpan", "uFit", "uFitExtent"]
       .map((name) => [name, gl.getUniformLocation(program, name)]));
     gl.uniform1i(uniforms.uFrame, 0);
     frameWidth = 0;
@@ -110,10 +122,14 @@ export function createFisheyeRenderer(canvas) {
       frameHeight = height;
       return true;
     },
+    /** Paint a view, or with view null the whole picture fitted to the canvas. */
     draw(view, lens) {
       if (!frameWidth || !frameHeight || !canvas.width || !canvas.height) return;
-      const scale = fisheyeViewScale(view.fov, canvas.width / canvas.height);
-      const m = fisheyeViewRotation(view);
+      const fitted = view ? null : fisheyeFitExtent(lens, frameWidth / frameHeight);
+      const scale = fitted ? fisheyeFitScale(fitted, canvas.width / canvas.height) : fisheyeViewScale(view.fov, canvas.width / canvas.height);
+      const m = fisheyeViewRotation(view || { yaw: 0, pitch: 0 });
+      gl.uniform1f(uniforms.uFit, fitted ? 1 : 0);
+      gl.uniform2f(uniforms.uFitExtent, fitted?.side || 0, fitted?.up || 0);
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.uniform2f(uniforms.uScale, scale.x, scale.y);
       // WebGL takes matrices column by column.

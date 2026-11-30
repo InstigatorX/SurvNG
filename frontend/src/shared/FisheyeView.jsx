@@ -4,11 +4,21 @@ import {
   clampFisheyeView,
   defaultFisheyeView,
   panFisheyeView,
+  storedFisheyeLayout,
+  storeFisheyeLayout,
   zoomFisheyeView,
 } from "../fisheyeView.mjs";
 import { createFisheyeRenderer } from "./fisheyeRenderer.mjs";
 
 const STREAMED_IMAGE_INTERVAL_MS = 200;
+
+function browserStorage() {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
 function shown(element) {
   if (element.hidden || element.classList.contains("standby")) return false;
@@ -44,6 +54,11 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
   const redrawRef = useRef(true);
   const gestureRef = useRef({ pointers: new Map(), moved: false, pinch: 0 });
   const [flat, setFlat] = useState(true);
+  // Only a view a person can drag offers the choice; tiles always pan.
+  const [layout, setLayout] = useState(() => (interactive ? storedFisheyeLayout(browserStorage()) : "pan"));
+  const fit = interactive && layout === "fit";
+  const fitRef = useRef(fit);
+  if (fitRef.current !== fit) { fitRef.current = fit; redrawRef.current = true; }
   const [drawn, setDrawn] = useState(false);
   const [failed, setFailed] = useState(false);
   // The view lasts only while this camera stays on show here: it starts
@@ -137,11 +152,15 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
         if (redrawRef.current && renderer.hasFrame()) {
           // The limits of a view depend on the shape of the frame and of
           // this canvas, which are only known here.
-          viewRef.current = clampFisheyeView(viewRef.current, lens, {
-            viewAspect: canvas.width / canvas.height,
-            frameAspect: renderer.frameAspect(),
-          });
-          renderer.draw(viewRef.current, lens);
+          if (fitRef.current) {
+            renderer.draw(null, lens);
+          } else {
+            viewRef.current = clampFisheyeView(viewRef.current, lens, {
+              viewAspect: canvas.width / canvas.height,
+              frameAspect: renderer.frameAspect(),
+            });
+            renderer.draw(viewRef.current, lens);
+          }
           redrawRef.current = false;
           if (!visible) { visible = true; setDrawn(true); }
         }
@@ -170,14 +189,14 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!interactive || !flat || failed || !canvas) return undefined;
+    if (!interactive || fit || !flat || failed || !canvas) return undefined;
     const wheel = (event) => {
       event.preventDefault();
       applyView(zoomFisheyeView(viewRef.current, lens, Math.exp(-event.deltaY * 0.0015)));
     };
     canvas.addEventListener("wheel", wheel, { passive: false });
     return () => canvas.removeEventListener("wheel", wheel);
-  }, [interactive, flat, failed, lens]);
+  }, [interactive, fit, flat, failed, lens]);
 
   if (failed) return null;
 
@@ -185,7 +204,7 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
     const [a, b] = [...pointers.values()];
     return Math.hypot(a.x - b.x, a.y - b.y);
   };
-  const handlers = interactive ? {
+  const handlers = interactive && !fit ? {
     onPointerDown: (event) => {
       const gesture = gestureRef.current;
       if (!gesture.pointers.size) gesture.moved = false;
@@ -229,21 +248,45 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
     },
   } : {};
 
+  const chooseLayout = (event, next) => {
+    event.stopPropagation();
+    setLayout(next);
+    storeFisheyeLayout(browserStorage(), next);
+  };
+
   return <>
     {flat ? <canvas
       ref={canvasRef}
-      className={`fisheye-view${drawn ? " drawn" : ""}${interactive ? " interactive" : ""}`}
-      aria-label={interactive ? "Flattened camera picture. Drag to look around, scroll or pinch to zoom, double-click to reset." : undefined}
+      className={`fisheye-view${drawn ? " drawn" : ""}${interactive && !fit ? " interactive" : ""}`}
+      aria-label={!interactive ? undefined
+        : fit ? "Flattened camera picture, whole view fitted to the player."
+        : "Flattened camera picture. Drag to look around, scroll or pinch to zoom, double-click to reset."}
       aria-hidden={interactive ? undefined : "true"}
       {...handlers}
     /> : null}
-    {interactive ? <button
-      type="button"
-      className="fisheye-view-toggle"
-      aria-pressed={flat}
-      title={flat ? "Show the round picture as the camera sends it" : "Flatten the round picture"}
-      onClick={(event) => { event.stopPropagation(); setFlat((value) => !value); }}
-    >{flat ? "Flat" : "Round"}</button> : null}
+    {interactive ? <div className="fisheye-view-controls">
+      {flat ? <div className="fisheye-view-layout" role="group" aria-label="Flattened picture layout">
+        <button
+          type="button"
+          aria-pressed={fit}
+          title="Show the whole picture fitted to the player"
+          onClick={(event) => chooseLayout(event, "fit")}
+        >Fit</button>
+        <button
+          type="button"
+          aria-pressed={!fit}
+          title="Drag to look around, scroll or pinch to zoom"
+          onClick={(event) => chooseLayout(event, "pan")}
+        >Pan</button>
+      </div> : null}
+      <button
+        type="button"
+        className="fisheye-view-toggle"
+        aria-pressed={flat}
+        title={flat ? "Show the round picture as the camera sends it" : "Flatten the round picture"}
+        onClick={(event) => { event.stopPropagation(); setFlat((value) => !value); }}
+      >{flat ? "Flat" : "Round"}</button>
+    </div> : null}
   </>;
 }
 

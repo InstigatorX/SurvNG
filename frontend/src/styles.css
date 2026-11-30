@@ -13919,11 +13919,48 @@ video.recording-startup-pending {
   cursor: grabbing;
 }
 
-.fisheye-view-toggle {
+.fisheye-view-controls {
   position: absolute;
   z-index: 4;
   right: 10px;
   bottom: 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fisheye-view-layout {
+  display: flex;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.fisheye-view-layout button {
+  min-height: 26px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.fisheye-view-layout button[aria-pressed="true"],
+.fisheye-view-layout button[aria-pressed="true"]:hover {
+  background: rgba(255, 255, 255, 0.9);
+  color: #000;
+}
+
+.fisheye-view-layout button:hover:not([aria-pressed="true"]),
+.fisheye-view-layout button:focus-visible:not([aria-pressed="true"]) {
+  background: rgba(0, 0, 0, 0.4);
+  color: #fff;
+}
+
+.fisheye-view-toggle {
   min-height: 28px;
   padding: 0 10px;
   border: 1px solid rgba(255, 255, 255, 0.28);

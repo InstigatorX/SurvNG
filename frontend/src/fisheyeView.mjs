@@ -162,6 +162,11 @@ export function fisheyeSourcePoint(view, lens, x, y, viewAspect, frameAspect) {
   const lx = m[0] * dx + m[1] * dy + m[2] * dz;
   const ly = m[3] * dx + m[4] * dy + m[5] * dz;
   const lz = m[6] * dx + m[7] * dy + m[8] * dz;
+  return fisheyeDirectionSourcePoint(lens, [lx, ly, lz], frameAspect);
+}
+
+/** Where in the camera frame a direction in front of the lens is drawn. */
+export function fisheyeDirectionSourcePoint(lens, [lx, ly, lz], frameAspect) {
   if (lens.panorama) {
     const u = lens.centerX + Math.atan2(lx, lz) / (lens.fov * RADIANS);
     const v = lens.centerY - Math.asin(Math.max(-1, Math.min(1, ly))) / (panoramaVerticalFov(lens, frameAspect) * RADIANS);
@@ -190,4 +195,82 @@ export function panFisheyeView(view, lens, dx, dy, width, height) {
 /** Zoom by a factor (above 1 narrows the view). */
 export function zoomFisheyeView(view, lens, factor) {
   return clampFisheyeView({ ...view, fov: view.fov / (factor > 0 ? factor : 1) }, lens);
+}
+
+// Fit: the whole picture at once, laid out as a cylinder unrolled flat.
+// Across, the angle to the side grows evenly. Up and down it follows
+// y = 2 tan(latitude / 2), which keeps shapes true near the horizon without
+// stretching the top and bottom of a tall fisheye as far as Mercator would.
+
+const MAX_FIT_LATITUDE = 80 * RADIANS;
+
+/**
+ * How far the picture reaches to the side and up/down, in radians.
+ *
+ * For a fisheye whose circle is cut by the frame, the cut decides; the reach
+ * is measured straight ahead, where the picture reaches furthest.
+ */
+export function fisheyeFitExtent(lens, frameAspect) {
+  const aspect = frameAspect > 0 ? frameAspect : 1;
+  const half = (lens.fov / 2) * RADIANS;
+  if (lens.panorama) {
+    return {
+      side: half,
+      up: Math.min(MAX_FIT_LATITUDE, (panoramaVerticalFov(lens, aspect) / 2) * RADIANS),
+    };
+  }
+  const sideways = Math.min(lens.centerX, 1 - lens.centerX) / lens.radius;
+  const upward = Math.min(lens.centerY, 1 - lens.centerY) / (lens.radius * aspect);
+  return {
+    side: Math.min(half, sideways * half),
+    up: Math.min(MAX_FIT_LATITUDE, half, upward * half),
+  };
+}
+
+/** Half-extents of the fitted layout across a view of the given shape. */
+export function fisheyeFitScale(extent, viewAspect) {
+  const aspect = viewAspect > 0 ? viewAspect : 1;
+  const width = extent.side;
+  const height = 2 * Math.tan(extent.up / 2);
+  return width / height > aspect
+    ? { x: width, y: width / aspect }
+    : { x: height * aspect, y: height };
+}
+
+/**
+ * Where in the camera frame a point of the fitted layout comes from.
+ *
+ * Same arguments and result as fisheyeSourcePoint(), without a view.
+ */
+export function fisheyeFitSourcePoint(lens, x, y, viewAspect, frameAspect) {
+  const extent = fisheyeFitExtent(lens, frameAspect);
+  const scale = fisheyeFitScale(extent, viewAspect);
+  const longitude = x * scale.x;
+  const latitude = 2 * Math.atan((y * scale.y) / 2);
+  if (Math.abs(longitude) > extent.side + 1e-9 || Math.abs(latitude) > extent.up + 1e-9) return null;
+  // A straight-ahead view whose direction is the one asked for.
+  return fisheyeDirectionSourcePoint(lens, [
+    Math.cos(latitude) * Math.sin(longitude),
+    Math.sin(latitude),
+    Math.cos(latitude) * Math.cos(longitude),
+  ], frameAspect);
+}
+
+export const FISHEYE_LAYOUT_STORAGE_KEY = "survng.fisheyeLayout";
+
+/** "pan" (drag to look around) or "fit" (the whole picture), as last chosen. */
+export function storedFisheyeLayout(storage) {
+  try {
+    return storage?.getItem(FISHEYE_LAYOUT_STORAGE_KEY) === "fit" ? "fit" : "pan";
+  } catch {
+    return "pan";
+  }
+}
+
+export function storeFisheyeLayout(storage, layout) {
+  try {
+    storage?.setItem(FISHEYE_LAYOUT_STORAGE_KEY, layout === "fit" ? "fit" : "pan");
+  } catch {
+    // Private browsing or a full store: the choice lasts for this page only.
+  }
 }
