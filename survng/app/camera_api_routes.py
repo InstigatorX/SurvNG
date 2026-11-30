@@ -63,29 +63,80 @@ def cached_camera_snapshot(
     return None, False
 
 
-def live_camera_jpeg(manager: AppManager, camera_id: str, source: str = "live") -> bytes:
-    """Return one current JPEG using the same path as the camera snapshot route."""
+@dataclass(frozen=True, slots=True)
+class _Go2RtcFrameRequest:
+    """A go2rtc frame fetch resolved from one generation, run outside it."""
+
+    go2rtc: Any
+    camera: Any
+    source: str
+    fallback_source: str
+
+
+def _plan_live_jpeg(
+    manager: AppManager,
+    camera_id: str,
+    source: str,
+    *,
+    powered_off_is_error: bool,
+) -> bytes | _Go2RtcFrameRequest | None:
+    """Resolve under the generation lease: a cached frame, a go2rtc fetch, or none."""
     worker = manager.workers.get(camera_id)
     camera = manager.camera(camera_id)
     if worker is None or camera is None:
         raise HTTPException(status_code=404, detail="camera not found")
     status = worker.status()
-    if not status.get("running"):
+    running = bool(status.get("running"))
+    if not running and powered_off_is_error:
         raise HTTPException(status_code=503, detail="camera is powered off")
     image, stale = cached_camera_snapshot(worker, camera, source, status)
-    if image is None and not stale:
-        try:
-            image = manager.go2rtc.snapshot(camera, source)
-        except Go2RtcError:
-            fallback = (
-                "live"
-                if source == "main" and camera.source_url("main") == camera.source_url("live")
-                else source
-            )
-            image = worker.snapshot(fallback)
-    if image is None:
-        raise HTTPException(status_code=503, detail="no frame available")
-    return image
+    if image is not None:
+        return image
+    if stale or not running:
+        return None
+    fallback = (
+        "live"
+        if source == "main" and camera.source_url("main") == camera.source_url("live")
+        else source
+    )
+    return _Go2RtcFrameRequest(manager.go2rtc, camera, source, fallback)
+
+
+def _current_worker_frame(manager: AppManager, camera_id: str, source: str) -> bytes | None:
+    worker = manager.workers.get(camera_id)
+    return worker.snapshot(source) if worker is not None else None
+
+
+def fetch_live_camera_jpeg(
+    with_lease: Callable[[Callable[[AppManager], Any]], Any],
+    camera_id: str,
+    source: str = "live",
+    *,
+    powered_off_is_error: bool = True,
+) -> bytes | None:
+    """Return one current JPEG, or None; the camera snapshot route's path.
+
+    ``with_lease`` runs a callable with the active manager under a generation
+    lease. The go2rtc request (up to 5 s for its stream list plus 12 s for
+    the frame) runs outside that lease: a configuration reload waits for
+    leased requests, and slow live-view images made saves time out. The
+    go2rtc client is a plain HTTP client that a retired generation never
+    closes, so finishing the request after a reload is harmless.
+    """
+    plan = with_lease(
+        lambda manager: _plan_live_jpeg(
+            manager, camera_id, source, powered_off_is_error=powered_off_is_error,
+        )
+    )
+    if not isinstance(plan, _Go2RtcFrameRequest):
+        return plan
+    try:
+        return plan.go2rtc.snapshot(plan.camera, plan.source)
+    except Go2RtcError:
+        # The decoded frame belongs to whichever generation is current now.
+        return with_lease(
+            lambda manager: _current_worker_frame(manager, camera_id, plan.fallback_source)
+        )
 
 
 RECORDING_STREAM_INFO = RecordingStreamInfo()
@@ -110,42 +161,28 @@ def create_camera_api_router(deps: CameraApiDependencies) -> CameraApiRouteBundl
 
     @router.get("/api/cameras/{camera_id}/snapshot.jpg")
     def snapshot(camera_id: str, source: str = "live") -> Response:
-        def response(active_manager: AppManager) -> Response:
-            image = live_camera_jpeg(active_manager, camera_id, source)
+        image = fetch_live_camera_jpeg(with_manager_lease, camera_id, source)
+        if image is None:
+            raise HTTPException(status_code=503, detail="no frame available")
+        return Response(
+            image,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/api/cameras/{camera_id}/zone-snapshot.jpg")
+    def zone_snapshot(camera_id: str, source: str = "live") -> Response:
+        image = fetch_live_camera_jpeg(
+            with_manager_lease, camera_id, source, powered_off_is_error=False,
+        )
+        if image is not None:
             return Response(
                 image,
                 media_type="image/jpeg",
                 headers={"Cache-Control": "no-store"},
             )
 
-        return with_manager_lease(response)
-
-    @router.get("/api/cameras/{camera_id}/zone-snapshot.jpg")
-    def zone_snapshot(camera_id: str, source: str = "live") -> Response:
-        def response(active_manager: AppManager) -> Response:
-            worker = active_manager.workers.get(camera_id)
-            camera = active_manager.camera(camera_id)
-            if worker is None or camera is None:
-                raise HTTPException(status_code=404, detail="camera not found")
-            status = worker.status()
-            image, stale = cached_camera_snapshot(worker, camera, source, status)
-            if image is None and status.get("running") and not stale:
-                try:
-                    image = active_manager.go2rtc.snapshot(camera, source)
-                except Go2RtcError:
-                    fallback = (
-                        "live"
-                        if source == "main"
-                        and camera.source_url("main") == camera.source_url("live")
-                        else source
-                    )
-                    image = worker.snapshot(fallback)
-            if image is not None:
-                return Response(
-                    image,
-                    media_type="image/jpeg",
-                    headers={"Cache-Control": "no-store"},
-                )
+        def latest_event_image(active_manager: AppManager) -> Response:
             for event in active_manager.events.recent(1000):
                 if event.get("camera_id") != camera_id:
                     continue
@@ -166,7 +203,7 @@ def create_camera_api_router(deps: CameraApiDependencies) -> CameraApiRouteBundl
                 status_code=503, detail="no camera or event snapshot available"
             )
 
-        return with_manager_lease(response)
+        return with_manager_lease(latest_event_image)
 
     @router.get("/api/cameras/{camera_id}/live-info")
     def live_info(camera_id: str, response: Response, source: str = "live") -> dict[str, Any]:

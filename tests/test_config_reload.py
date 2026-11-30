@@ -734,6 +734,62 @@ class ConfigReloadTest(unittest.TestCase):
             self.assertIn("rtsp://camera/replacement", path.read_text(encoding="utf-8"))
             self.assertEqual(main.config.cameras[0].stream_url, "rtsp://camera/replacement")
 
+    def test_camera_save_succeeds_while_a_live_snapshot_waits_on_go2rtc(self) -> None:
+        """Production: snapshot polling held the manager across go2rtc fetches."""
+        from fastapi.testclient import TestClient
+
+        current = AppConfig(cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")])
+        fetching, release = threading.Event(), threading.Event()
+
+        def slow_go2rtc(_camera, _source="live"):
+            fetching.set()
+            assert release.wait(5.0)
+            return b"\xff\xd8frame"
+
+        active = Mock()
+        active.config = current
+        active.runtime_preferences.return_value = {"camera_enabled": {}}
+        active.workers = {"gate": SimpleNamespace(status=lambda: {"running": True}, snapshot=Mock())}
+        active.camera = lambda camera_id: current.cameras[0] if camera_id == "gate" else None
+        active.go2rtc.snapshot.side_effect = slow_go2rtc
+        replacement = Mock()
+        main.config = current
+        main.manager = active
+        update = {"cameras": [{"id": "gate", "name": "Gate", "stream_url": "rtsp://camera/replacement"}]}
+        snapshot: dict = {}
+        with (
+            patch("survng.app.main.AppManager", return_value=replacement),
+            patch.object(main, "save_config"),
+            patch.object(main, "MANAGER_ACCESS_DRAIN_SECONDS", 0.5),
+            patch.object(main, "prepare_bootstrap_token"),
+            patch.object(main, "_active_storage_tasks", return_value=[]),
+            patch.object(main, "_active_ai_operations", return_value={}),
+            patch.object(main, "_start_face_observation_sync"),
+            patch.object(main._recording_media_runtime, "prewarmer_running", return_value=False),
+            patch.object(main._recording_media_runtime, "_stop_recording_prewarmer"),
+            patch.object(main._recording_media_runtime, "rebind_media_exports"),
+            patch.object(main._recording_media_runtime, "clear_runtime_caches"),
+        ):
+            client = TestClient(main.app, raise_server_exceptions=False)
+            poller = threading.Thread(
+                target=lambda: snapshot.update(response=client.get("/api/cameras/gate/snapshot.jpg")),
+                daemon=True,
+            )
+            poller.start()
+            try:
+                self.assertTrue(fetching.wait(2.0))
+                saved = client.put("/api/config/cameras", json=update)
+            finally:
+                release.set()
+                poller.join(5.0)
+
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()["apply_mode"], "manager_reload")
+        self.assertIs(main.manager, replacement)
+        self.assertFalse(poller.is_alive())
+        self.assertEqual(snapshot["response"].status_code, 200)
+        self.assertEqual(snapshot["response"].content, b"\xff\xd8frame")
+
     def test_camera_save_that_needs_a_restart_still_reports_restart_pending(self) -> None:
         from fastapi.testclient import TestClient
 

@@ -441,6 +441,39 @@ def test_live_frame_returns_the_current_jpeg_outside_the_manager_lock(tmp_path) 
         mcp_routes._bounded_jpeg_bytes = original
 
 
+def test_live_frame_fetches_go2rtc_without_holding_the_manager(tmp_path) -> None:
+    lock = threading.RLock()
+    client, manager = build_client(tmp_path, token_config("read"), manager_lock=lock)
+    ok, encoded = cv2.imencode(".jpg", np.zeros((90, 160, 3), dtype=np.uint8))
+    assert ok
+    held_during_fetch: list[bool] = []
+
+    def go2rtc_snapshot(_camera, _source="live") -> bytes:
+        # A configuration reload (another thread) could take the lock now.
+        free: list[bool] = []
+
+        def probe() -> None:
+            acquired = lock.acquire(blocking=False)
+            if acquired:
+                lock.release()
+            free.append(acquired)
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join()
+        held_during_fetch.append(not free[0])
+        return encoded.tobytes()
+
+    camera = SimpleNamespace(normalized_source=lambda source, default="live": source or default,
+                             source_url=lambda source="live": "rtsp://camera/" + source)
+    manager.workers = {"gate": SimpleNamespace(status=lambda: {"running": True}, snapshot=lambda _source: None)}
+    manager.camera = lambda camera_id: camera if camera_id == "gate" else None
+    manager.go2rtc = SimpleNamespace(snapshot=go2rtc_snapshot)
+    found = post_rpc(client, "tools/call", {"name": "get_live_frame", "arguments": {"camera_id": "gate"}})
+    assert found.json()["result"]["isError"] is False
+    assert held_during_fetch == [False]
+
+
 def test_incident_image_refuses_oversized_frames_outside_the_manager_lock(tmp_path, monkeypatch) -> None:
     lock = threading.RLock()
     client, manager = build_client(tmp_path, token_config("read"), manager_lock=lock)

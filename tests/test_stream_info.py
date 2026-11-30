@@ -131,3 +131,103 @@ def test_probe_reads_a_real_recording(tmp_path) -> None:
         check=True, timeout=60,
     )
     assert probe_video(clip, "ffmpeg") == {"width": 320, "height": 180, "fps": 12.0, "codec": "h264"}
+
+
+# --- Live snapshots never hold the manager generation across go2rtc ---------
+# A go2rtc frame request can take up to 17 s (5 s stream list + 12 s frame).
+# Holding the manager lease that long made configuration saves time out.
+
+class _SlowGo2Rtc:
+    def __init__(self, image: bytes | None = b"\xff\xd8go2rtc") -> None:
+        self.image = image
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def snapshot(self, _camera, _source="live") -> bytes:
+        from survng.app.go2rtc import Go2RtcError
+
+        self.entered.set()
+        assert self.release.wait(5.0)
+        if self.image is None:
+            raise Go2RtcError("go2rtc snapshot failed")
+        return self.image
+
+
+def _snapshot_routes(go2rtc, *, worker_frame=b"\xff\xd8worker", running=True):
+    from survng.app.config import CameraConfig
+
+    camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")
+    worker = SimpleNamespace(status=lambda: {"running": running},
+                             snapshot=Mock(return_value=worker_frame))
+    manager = SimpleNamespace(workers={"gate": worker},
+                              camera=lambda camera_id: camera if camera_id == "gate" else None,
+                              go2rtc=go2rtc, events=SimpleNamespace(recent=lambda _limit: []),
+                              storage_dir=Path("/nonexistent"))
+    access = ManagerAccessCoordinator()
+    bundle = create_camera_api_router(CameraApiDependencies(
+        get_manager=lambda: manager,
+        manager_lock=threading.RLock(),
+        manager_access=access,
+    ))
+    return bundle.handlers, manager, worker, access
+
+
+def _call_while_fetching(handler, go2rtc, manager, access, *args):
+    result: dict = {}
+
+    def call() -> None:
+        try:
+            result["response"] = handler(*args)
+        except BaseException as error:  # noqa: BLE001 - reported to the test
+            result["error"] = error
+
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    assert go2rtc.entered.wait(2.0)
+    # A configuration reload waiting for this generation is not held up.
+    leases = access.active_leases(manager)
+    idle = access.wait_idle(manager, 0.0)
+    go2rtc.release.set()
+    thread.join(5.0)
+    assert not thread.is_alive()
+    return leases, idle, result
+
+
+@pytest.mark.parametrize("route", ["snapshot", "zone_snapshot"])
+def test_live_snapshot_fetches_go2rtc_outside_the_manager_lease(route) -> None:
+    go2rtc = _SlowGo2Rtc()
+    handlers, manager, worker, access = _snapshot_routes(go2rtc)
+    leases, idle, result = _call_while_fetching(handlers[route], go2rtc, manager, access, "gate", "live")
+    assert (leases, idle) == (0, True)
+    assert result["response"].body == b"\xff\xd8go2rtc"
+    worker.snapshot.assert_not_called()
+
+
+@pytest.mark.parametrize("route", ["snapshot", "zone_snapshot"])
+def test_live_snapshot_falls_back_to_the_current_worker_when_go2rtc_fails(route) -> None:
+    go2rtc = _SlowGo2Rtc(image=None)
+    handlers, manager, worker, access = _snapshot_routes(go2rtc)
+    leases, idle, result = _call_while_fetching(handlers[route], go2rtc, manager, access, "gate", "main")
+    assert (leases, idle) == (0, True)
+    assert result["response"].body == b"\xff\xd8worker"
+    # Main and live share one URL here, so the fallback reads the live frame.
+    worker.snapshot.assert_called_once_with("live")
+    assert access.active_leases(manager) == 0
+
+
+def test_live_snapshot_errors_are_unchanged() -> None:
+    go2rtc = _SlowGo2Rtc(image=None)
+    handlers, manager, worker, access = _snapshot_routes(go2rtc, worker_frame=None)
+    with pytest.raises(HTTPException) as missing:
+        handlers["snapshot"]("porch", "live")
+    assert missing.value.status_code == 404
+    leases, idle, result = _call_while_fetching(handlers["snapshot"], go2rtc, manager, access, "gate", "live")
+    assert result["error"].status_code == 503 and result["error"].detail == "no frame available"
+    powered_off, *_ = _snapshot_routes(_SlowGo2Rtc(), running=False)
+    with pytest.raises(HTTPException) as off:
+        powered_off["snapshot"]("gate", "live")
+    assert (off.value.status_code, off.value.detail) == (503, "camera is powered off")
+    # A powered-off camera's zone image comes from its events, never go2rtc.
+    with pytest.raises(HTTPException) as zone:
+        powered_off["zone_snapshot"]("gate", "live")
+    assert zone.value.detail == "no camera or event snapshot available"
