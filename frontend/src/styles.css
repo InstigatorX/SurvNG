@@ -3846,6 +3846,7 @@ button.live-overlay-backdrop:active {
   .incident-recording-controls input[type="range"] { flex-basis: 60px; }
 }
 
+/* Over video in every theme: always light on dark, like the player's controls. */
 .incident-recording-close {
   position: absolute;
   z-index: 9;
@@ -3853,7 +3854,15 @@ button.live-overlay-backdrop:active {
   right: 8px;
   width: 44px;
   height: 44px;
-  background: #171d19;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+}
+
+.incident-recording-close:hover,
+.incident-recording-close:focus-visible {
+  background: rgba(0, 0, 0, 0.82);
+  color: #fff;
 }
 
 .incident-video-status.preparing,
@@ -13925,8 +13934,11 @@ video.recording-startup-pending {
 }
 
 /* The incident player's own controls run along the bottom; its close button
-   is at the top right. */
-.incident-video-layer .fisheye-view-controls {
+   is at the top right. The live view and the incident preview's still use
+   the same place, so the controls do not jump when playback starts. */
+.incident-video-layer .fisheye-view-controls,
+.live-overlay-media .fisheye-view-controls,
+.event-detail-media .fisheye-view-controls {
   top: 12px;
   right: 62px;
   bottom: auto;

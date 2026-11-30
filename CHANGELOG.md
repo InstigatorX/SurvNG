@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Incident player: the close button shows in the light theme.** It took
+  the page's dark text colour over its dark backing, so it only appeared on
+  hover. It is now light on dark in every theme.
 - **Fisheye cameras: flattened picture in Live and Timeline.** A camera that
   sends a round 180° picture (for example the Tapo D260) can be marked
   **Round fisheye** under the camera's **Live view framing → Lens**. Live
@@ -20,7 +23,8 @@
     and applies to every fisheye and panorama camera; tiles always pan.
   - The incident preview flattens too: the still and the recording can be
     dragged and zoomed, a click on the still still plays the recording, and
-    **Fit / Pan** and **Flat / Round** sit beside the player's close button.
+    **Fit / Pan** and **Flat / Round** sit at the top right, beside the
+    player's close button. The enlarged live view uses the same place.
     The incident page's player is flattened the same way while it plays; the
     incident page's still keeps the round picture, since its boxes are drawn
     and selected on it.
