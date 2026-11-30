@@ -68,6 +68,7 @@ import { secretInputValue, secretInputHint } from "../shared/secrets.js";
 import { formatDateTime, formatTimeOnly, formatBytes, formatMilliseconds, formatAge, formatDuration, formatCompactDuration } from "../shared/format.js";
 import { useStoredState, useModalFocus } from "../shared/hooks.js";
 import { mediaStorageConfigurationError, slugify, inferredBackendLabel, cameraWithDerivedConnection, camerasWithGeneratedIds } from "../shared/cameras.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { defaultCamera, CameraStreamsEditor, CameraOnvifEditor, LiveViewFramingEditor, defaultCameraMotionQualification, cameraMotionQualificationInherited } from "./cameraEditors.jsx";
 import { StationarySettingsFields } from "./StationarySettingsFields.jsx";
 import { AccessSettings } from "./AccessSettings.jsx";
@@ -1815,10 +1816,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
       });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        const detail = typeof payload.detail === "string"
-          ? payload.detail
-          : `Configuration could not be saved (${response.status}).`;
-        throw new Error(detail);
+        throw new Error(apiErrorDetail(payload, `Configuration could not be saved (${response.status}).`));
       }
       const payload = await response.json();
       if (payload.apply_mode === "restart_pending" || payload.apply_mode === "restart_required") {
