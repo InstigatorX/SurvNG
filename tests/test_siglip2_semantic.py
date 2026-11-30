@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import threading
 import time
@@ -117,13 +118,34 @@ class Siglip2PackageTest(unittest.TestCase):
                 storage / "models" / "siglip2-base-patch16-224",
             )
             self.assertEqual(
-                siglip2_package_dir("cache/siglip", storage),
-                storage / "cache" / "siglip",
-            )
-            self.assertEqual(
                 siglip2_package_dir(str(storage / "absolute"), storage),
                 storage / "absolute",
             )
+
+    def test_relative_cache_path_is_read_from_the_working_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            storage = root / "storage"
+            checkout = root / "checkout"
+            checkout.mkdir()
+            previous = os.getcwd()
+            os.chdir(checkout)
+            try:
+                relative = "models/siglip2-base-patch16-224"
+                self.assertEqual(siglip2_package_dir(relative, storage), Path(relative))
+                # A finished package at the old storage-relative location is
+                # kept rather than downloaded again...
+                legacy = storage / relative
+                legacy.mkdir(parents=True)
+                (legacy / "semantic_model.json").write_text("{}", encoding="utf-8")
+                self.assertEqual(siglip2_package_dir(relative, storage), legacy)
+                # ...until the package is in the working-directory location.
+                local = checkout / relative
+                local.mkdir(parents=True)
+                (local / "semantic_model.json").write_text("{}", encoding="utf-8")
+                self.assertEqual(siglip2_package_dir(relative, storage), Path(relative))
+            finally:
+                os.chdir(previous)
 
 
 class Siglip2ContractTest(unittest.TestCase):
