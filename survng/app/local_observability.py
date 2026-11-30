@@ -348,6 +348,15 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
         "onvif_connected": bool(raw.get("onvif_connected")),
         "onvif_unreachable": bool(raw.get("onvif_unreachable")),
         "onvif_abandoned_workers": int(_number(raw.get("onvif_abandoned_workers"))),
+        "onvif_resubscriptions": int(_number(raw.get("onvif_resubscriptions"))),
+        "onvif_poll_connection_drops": int(_number(raw.get("onvif_poll_connection_drops"))),
+        "onvif_poll_drops_recovered": int(_number(raw.get("onvif_poll_drops_recovered"))),
+        "onvif_notifications_received": int(_number(raw.get("onvif_notifications_received"))),
+        "onvif_motion_events_received": int(_number(raw.get("onvif_motion_events_received"))),
+        "onvif_duplicate_notifications": int(_number(raw.get("onvif_duplicate_notifications"))),
+        "onvif_prompt_empty_poll_pauses": int(
+            _number(raw.get("onvif_prompt_empty_poll_pauses"))
+        ),
         "lifecycle_generation": _optional_number(lifecycle.get("generation")),
         "motion": _motion_snapshot(raw.get("motion_qualification"), tracking),
         "spatial_alignment": {

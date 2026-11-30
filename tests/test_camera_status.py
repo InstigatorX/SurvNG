@@ -50,6 +50,10 @@ def _service(*, enabled: bool = True, live_clock: float | None = 99.0):
         "retry_attempts": 1,
         "poll_timeouts": 2,
         "poll_errors": 3,
+        "poll_connection_drops": 15,
+        "poll_drops_recovered": 16,
+        "duplicate_notifications": 17,
+        "prompt_empty_poll_pauses": 18,
         "resubscriptions": 4,
         "notifications_received": 5,
         "motion_events_received": 6,
@@ -156,6 +160,10 @@ def test_status_snapshot_preserves_api_shape_and_dynamic_subsystem_state() -> No
     }
     assert status["lifecycle"]["active_worker_count"] == 4
     assert status["onvif_poll_timeouts"] == 2
+    assert status["onvif_poll_connection_drops"] == 15
+    assert status["onvif_poll_drops_recovered"] == 16
+    assert status["onvif_duplicate_notifications"] == 17
+    assert status["onvif_prompt_empty_poll_pauses"] == 18
     assert status["onvif_doorbell_presses"] == 14
     assert status["onvif_last_doorbell_press_at"] == "doorbell-at"
     assert status["onvif_subscription_lifetime_seconds"] == 3600.0
@@ -196,6 +204,9 @@ def test_motion_demand_and_existing_metrics_reach_local_snapshot() -> None:
     }
     camera = _camera_snapshot(service.snapshot())
     assert camera["detection_enabled"] is False
+    assert camera["onvif_duplicate_notifications"] == 17
+    assert camera["onvif_prompt_empty_poll_pauses"] == 18
+    assert camera["onvif_motion_events_received"] == 6
     motion = camera["motion"]
     assert motion["demand"] == {
         "adaptive_analysis_required": False, "continuous_primary_required": False,

@@ -880,7 +880,9 @@ class DoorbellRecognitionTest(unittest.TestCase):
         self.assertIn('PropertyOperation="Changed"', message)
         on_motion.assert_not_called()
         self.assertEqual(listener.doorbell_presses, 2)
-        self.assertEqual(listener.doorbell_notifications, 5)
+        # The identical re-sent press (same UtcTime) is a copy, not a notification.
+        self.assertEqual(listener.doorbell_notifications, 4)
+        self.assertEqual(listener.duplicate_notifications, 1)
         self.assertEqual(listener.unrecognized_notifications, 0)
         self.assertTrue(listener.last_doorbell_press_at)
 
