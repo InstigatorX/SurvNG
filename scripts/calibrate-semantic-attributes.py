@@ -30,7 +30,7 @@ Example::
 
     .venv/bin/python scripts/calibrate-semantic-attributes.py sample \\
         --database runtime/database/survng.sqlite3 \\
-        --storage-dir /path/to/storage \\
+        --config config.json \\
         --model-dir /path/to/mobileclip2-b-openvino \\
         --output-dir /tmp/attribute-calibration
     # open /tmp/attribute-calibration/labels.html, label, Download labels.json
@@ -145,6 +145,78 @@ def load_person_crops(
     return crops
 
 
+class MediaResolver:
+    """Resolve stored snapshot references across every media location.
+
+    Mirrors ``stored_media_path``: relative references live under the storage
+    directory, absolute ones must sit inside the storage directory or a
+    configured media location. ``path_maps`` rewrite absolute prefixes first,
+    for running on a Docker host against container paths stored in the
+    database. Media outside every allowed root is refused, not read.
+    """
+
+    SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+
+    def __init__(
+        self,
+        storage_dir: Path,
+        media_roots: Sequence[Path] = (),
+        path_maps: Sequence[tuple[str, str]] = (),
+    ) -> None:
+        self.path_maps = tuple(
+            (str(Path(source)), str(Path(target))) for source, target in path_maps
+        )
+        self.storage_dir = self._map(Path(storage_dir).expanduser()).resolve(strict=False)
+        self.roots = (self.storage_dir, *(
+            self._map(Path(root).expanduser()).resolve(strict=False) for root in media_roots
+        ))
+
+    def _map(self, path: Path) -> Path:
+        text = str(path)
+        for source, target in self.path_maps:
+            if text == source or text.startswith(source.rstrip("/") + "/"):
+                return Path(target + text[len(source):])
+        return path
+
+    def __call__(self, raw: str) -> Path:
+        value = str(raw or "").strip()
+        if not value:
+            raise FileNotFoundError("snapshot reference is empty")
+        path = Path(value)
+        resolved = (self._map(path) if path.is_absolute() else self.storage_dir / path).resolve(strict=False)
+        if not any(resolved.is_relative_to(root) for root in self.roots):
+            raise PermissionError(f"snapshot is outside configured media storage: {value}")
+        if resolved.suffix.lower() not in self.SUFFIXES:
+            raise PermissionError(f"snapshot is not an image: {value}")
+        if not resolved.is_file():
+            raise FileNotFoundError(value)
+        return resolved
+
+
+def media_settings_from_config(path: Path) -> tuple[Path, list[Path]]:
+    """Read ``storage_dir`` and media location paths from a SurvNG config.
+
+    Only those two public sections are read; the secrets sidecar is never
+    opened. Relative paths resolve from the current directory, as the
+    service resolves them from its working directory.
+    """
+    from survng.app.config import MediaStorageConfig
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    storage_dir = Path(str(raw.get("storage_dir") or "survng/storage")).expanduser()
+    media = MediaStorageConfig.model_validate(raw.get("media_storage") or {})
+    return storage_dir, [
+        Path(location.path).expanduser() for location in media.locations if location.enabled
+    ]
+
+
+def parse_path_map(value: str) -> tuple[str, str]:
+    source, separator, target = value.partition("=")
+    if not separator or not source.startswith("/") or not target:
+        raise argparse.ArgumentTypeError("expected FROM=TO with an absolute FROM path")
+    return source, target
+
+
 def stratified_sample(
     probabilities: Mapping[str, np.ndarray],
     *,
@@ -245,12 +317,16 @@ def build_sample(
     crops_dir.mkdir(parents=True, exist_ok=True)
     samples: list[dict[str, Any]] = []
     missing = 0
+    outside = 0
     for position, pi in zip(positions.tolist(), inclusion.tolist(), strict=True):
         crop = crops[position]
         crop_name = f"{crop.row_id}.jpg"
         try:
             source_height = write_crop(resolve_image(crop.image_path), crop.bbox, crops_dir / crop_name)
-        except (FileNotFoundError, PermissionError):
+        except PermissionError:
+            outside += 1
+            continue
+        except FileNotFoundError:
             source_height = None
         if source_height is None:
             missing += 1
@@ -274,6 +350,7 @@ def build_sample(
         "population": len(crops),
         "min_crop_height": minimum_height,
         "missing_media": missing,
+        "outside_media": outside,
         "seed": seed,
         "groups": group_definitions(bank),
         "samples": [samples[index] for index in order],
@@ -501,13 +578,33 @@ def format_report(report: Mapping[str, Any]) -> str:
 
 
 def _sample_command(args: argparse.Namespace) -> int:
-    from survng.app.incident_utils import event_snapshot_path
     from survng.app.semantic_search import (
         IsolatedOpenVinoManifestEncoder,
         SemanticIndex,
         load_semantic_manifest,
     )
 
+    if args.config is None and args.storage_dir is None:
+        raise SystemExit("pass --config (recommended for multiple media locations) or --storage-dir")
+    storage_dir, media_roots = (
+        media_settings_from_config(args.config) if args.config else (args.storage_dir, [])
+    )
+    if args.storage_dir is not None:
+        storage_dir = args.storage_dir
+    resolver = MediaResolver(storage_dir, [*media_roots, *(args.media_root or ())], args.path_map or ())
+    print("media roots: " + ", ".join(str(root) for root in resolver.roots))
+    missing_roots = [root for root in resolver.roots if not root.is_dir()]
+    if len(missing_roots) == len(resolver.roots):
+        raise SystemExit(
+            "no media root is a readable directory here"
+            " (on a Docker host, map container paths with --path-map FROM=TO)"
+        )
+    if missing_roots:
+        print(
+            "warning: media roots not found (unmounted, or a container path needing --path-map): "
+            + ", ".join(str(root) for root in missing_roots),
+            file=sys.stderr,
+        )
     manifest = load_semantic_manifest(args.model_dir)
     index = SemanticIndex(args.database)
     identity = (
@@ -538,17 +635,25 @@ def _sample_command(args: argparse.Namespace) -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     sample = build_sample(
         crops, bank, args.output_dir,
-        lambda raw: event_snapshot_path(args.storage_dir, {"snapshot_path": raw}),
+        resolver,
         per_share=args.per_share, uniform=args.uniform, seed=args.seed,
         minimum_height=args.min_crop_height,
     )
     (args.output_dir / "sample.json").write_text(json.dumps(sample, indent=2) + "\n", encoding="utf-8")
     (args.output_dir / "labels.html").write_text(render_label_page(sample), encoding="utf-8")
+    drawn = len(sample["samples"]) + sample["missing_media"] + sample["outside_media"]
     print(
-        f"scored {sample['population']} person crops; wrote {len(sample['samples'])} to label "
-        f"({sample['missing_media']} skipped for missing media)\n"
+        f"scored {sample['population']} person crops; wrote {len(sample['samples'])} of {drawn} drawn to label "
+        f"({sample['missing_media']} missing or unreadable, "
+        f"{sample['outside_media']} outside the media roots)\n"
         f"open {args.output_dir / 'labels.html'} and use 'Download labels.json' when done"
     )
+    if drawn and (sample["missing_media"] + sample["outside_media"]) / drawn > 0.1:
+        print(
+            "warning: over 10% of drawn crops could not be read; estimates assume the rest are "
+            "representative. Check --config/--media-root/--path-map before labelling.",
+            file=sys.stderr,
+        )
     return 0
 
 
@@ -573,7 +678,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     sample = commands.add_parser("sample", help="score person crops and write a labelling page")
     sample.add_argument("--database", type=Path, required=True)
-    sample.add_argument("--storage-dir", type=Path, required=True)
+    sample.add_argument("--config", type=Path, help="SurvNG config.json: reads storage_dir and media_storage locations")
+    sample.add_argument("--storage-dir", type=Path, help="primary storage directory (overrides --config)")
+    sample.add_argument("--media-root", type=Path, action="append", help="extra media location root (repeatable)")
+    sample.add_argument(
+        "--path-map", type=parse_path_map, action="append", metavar="FROM=TO",
+        help="rewrite a stored absolute path prefix, e.g. /media/disk2=/mnt/disk2 (repeatable)",
+    )
     sample.add_argument("--model-dir", type=Path, required=True, help="OpenVINO Smart Search package directory")
     sample.add_argument("--implementation", choices=("openvino", "siglip2"), default="openvino")
     sample.add_argument("--device", default="CPU")

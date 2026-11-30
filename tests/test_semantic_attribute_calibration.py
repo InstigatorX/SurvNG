@@ -221,3 +221,56 @@ def test_report_hides_threshold_that_selects_nearly_everyone():
     assert backpack["lift"] is not None and backpack["lift"] < calibration.MINIMUM_LIFT
     assert backpack["recommendation"] == "hide"
     assert "backpack" not in report["thresholds"]
+
+
+def test_media_resolver_reads_every_location_and_refuses_outside(tmp_path):
+    primary = tmp_path / "storage"
+    second = tmp_path / "disk2"
+    outside = tmp_path / "elsewhere"
+    for directory in (primary / "snapshots", second / "snapshots", outside):
+        directory.mkdir(parents=True)
+    for path in (primary / "snapshots" / "a.jpg", second / "snapshots" / "b.jpg", outside / "c.jpg"):
+        path.write_bytes(b"jpg")
+    resolver = calibration.MediaResolver(primary, [second])
+
+    assert resolver("snapshots/a.jpg") == (primary / "snapshots" / "a.jpg").resolve()
+    assert resolver(str(second / "snapshots" / "b.jpg")) == (second / "snapshots" / "b.jpg").resolve()
+    with pytest.raises(PermissionError):
+        resolver(str(outside / "c.jpg"))
+    with pytest.raises(PermissionError):
+        resolver(str(second / ".." / "elsewhere" / "c.jpg"))
+    with pytest.raises(FileNotFoundError):
+        resolver(str(second / "snapshots" / "gone.jpg"))
+
+
+def test_media_resolver_maps_container_paths_to_host(tmp_path):
+    host_disk = tmp_path / "mnt" / "disk2"
+    (host_disk / "snapshots").mkdir(parents=True)
+    (host_disk / "snapshots" / "b.jpg").write_bytes(b"jpg")
+    resolver = calibration.MediaResolver(
+        tmp_path / "storage", ["/media/disk2"], [("/media/disk2", str(host_disk))],
+    )
+    assert resolver("/media/disk2/snapshots/b.jpg") == (host_disk / "snapshots" / "b.jpg").resolve()
+    with pytest.raises(PermissionError):
+        resolver("/media/disk20/snapshots/b.jpg")  # prefix match is per path component
+
+
+def test_media_settings_from_config_reads_locations_without_secrets(tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "storage_dir": str(tmp_path / "storage"),
+        "media_storage": {"locations": [
+            {"id": "primary", "path": str(tmp_path / "storage")},
+            {"id": "disk2", "path": str(tmp_path / "disk2")},
+            {"id": "off", "path": str(tmp_path / "off"), "enabled": False},
+        ]},
+    }))
+    storage_dir, roots = calibration.media_settings_from_config(config)
+    assert storage_dir == tmp_path / "storage"
+    assert roots == [tmp_path / "storage", tmp_path / "disk2"]
+
+
+def test_parse_path_map_requires_absolute_source():
+    assert calibration.parse_path_map("/media/disk2=/mnt/disk2") == ("/media/disk2", "/mnt/disk2")
+    with pytest.raises(calibration.argparse.ArgumentTypeError):
+        calibration.parse_path_map("media=/mnt")
