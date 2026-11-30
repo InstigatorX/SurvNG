@@ -126,8 +126,9 @@
 /* With no export open the strip under the player takes no space. */
 :is(.timeline-layout-rail, .timeline-layout-catchup) .rail-controls:not(:has(.recordings-v2-export-panel)) { display: none; }
 
-/* Player HUD: day navigation, Today and speed follow the transport; event
-   actions sit beside Main/Sub on the second row. */
+/* Player HUD: one row. Day navigation, Today, speed and Find similar follow
+   the transport; event actions and Main/Sub are pushed to the right. A narrow
+   player wraps them to a second row, still on the right. */
 .timeline-hud-day,
 .timeline-hud-actions {
   display: flex;

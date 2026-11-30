@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Timeline player controls on one row.** **Find similar** follows the date
+  controls, and Previous, Next, Nearby, Export and Main/Sub sit on the same
+  row, pushed to the right; a narrow player wraps them to a second row,
+  still on the right. A fisheye or panorama camera's **Fit / Pan** and
+  **Flat / Round** sit just above the controls instead of under them.
 - **Incident player: the close button shows in the light theme.** It took
   the page's dark text colour over its dark backing, so it only appeared on
   hover. It is now light on dark in every theme.
