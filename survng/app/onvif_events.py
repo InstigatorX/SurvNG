@@ -6,7 +6,7 @@ import random
 import re
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -50,16 +50,20 @@ MAX_POLL_FAILURES = 6
 # subscription: resubscribing drops the events the camera has queued, and
 # frequent subscription churn makes these cameras worse.
 POLL_DROP_RETRY_SECONDS = (0.25, 0.5, 1.0, 2.0)
-POLL_DROP_RESUBSCRIBE_SECONDS = 120.0
+POLL_DROP_RESUBSCRIBE_SECONDS = 60.0
+# A drop streak this long is reported as disconnected, so consumers fall back
+# as they would without ONVIF; normal streaks end within about 12 s.
+POLL_DROP_DISCONNECTED_SECONDS = 30.0
 # A long drop streak checks the subscription with Renew: a camera that lost it
 # without sending a Fault is resubscribed then instead of after the full window.
 POLL_DROP_RENEW_CHECK_EVERY = 10
 POLL_DROP_LOG_INTERVAL_SECONDS = 300.0
 # Some cameras (Tapo) do not consume pulled messages: for about a second every
-# pull returns the newest message again, answered at once. A timestamped
-# message identical to one seen recently carries no new information.
+# pull returns the newest message again, answered at once. A copy of the last
+# message delivered on a topic, carrying the camera's UtcTime, is not new.
 NOTIFICATION_REPEAT_WINDOW_SECONDS = 30.0
-NOTIFICATION_REPEAT_MEMORY = 256
+NOTIFICATION_REPEAT_MAX_TOPICS = 256
+UTC_TIME_ATTRIBUTE = re.compile(r"""\bUtcTime\s*=\s*["'][^"']+["']""")
 # A pull answered at once with nothing new would otherwise loop at network
 # speed; spec-following cameras hold an empty pull for the whole timeout.
 POLL_PROMPT_ANSWER_SECONDS = 1.0
@@ -277,7 +281,11 @@ class OnvifEventListener:
         self.poll_drops_recovered = 0
         self.duplicate_notifications = 0
         self.prompt_empty_poll_pauses = 0
-        self._recent_notifications: OrderedDict[tuple[str, str], float] = OrderedDict()
+        # Last delivered message per topic: (message, monotonic time). Reset by
+        # each full subscribe; an overlap resubscribe keeps it, as it keeps the
+        # doorbell state, because no state is lost. A retiring worker may still
+        # write one entry; single dict operations keep that harmless.
+        self._last_delivered: dict[str, tuple[str, float]] = {}
         self._drop_log_at: float | None = None
         self._drops_since_log = 0
         self.resubscriptions = 0
@@ -576,6 +584,9 @@ class OnvifEventListener:
                 # A release missed while disconnected must not hide the next
                 # press; the new subscription reports the current state.
                 self._doorbell_states.clear()
+                # The new subscription's first report of the current state is
+                # delivered even when it repeats the last one.
+                self._last_delivered = {}
                 retry_delay = RETRY_INITIAL_SECONDS
                 self.retry_attempts = 0
                 self.connected = True
@@ -680,7 +691,7 @@ class OnvifEventListener:
                             notification, raw_notification
                         )
                         event_at = self._event_time(notification, message)
-                        if self._is_repeated_notification(topic, message, event_at):
+                        if self._is_repeated_notification(topic, message, notification):
                             self.duplicate_notifications += 1
                             continue
                         delivered += 1
@@ -853,7 +864,7 @@ class OnvifEventListener:
                                 drops,
                             )
                             break
-                        self.connected = True
+                        self.connected = stalled_for < POLL_DROP_DISCONNECTED_SECONDS
                         self.last_error = (
                             "poll connection dropped; retrying on the same "
                             f"subscription ({drops}): {error_text[:200]}"
@@ -1025,28 +1036,32 @@ class OnvifEventListener:
         return remaining <= margin
 
     def _is_repeated_notification(
-        self, topic: str, message: str, event_at: datetime | None
+        self, topic: str, message: str, notification: Any
     ) -> bool:
-        """True for a re-sent copy of a recent timestamped notification.
+        """True for a re-sent copy of the last message delivered on ``topic``.
 
-        Only timestamped messages are compared: without the camera's time,
-        identical payloads can be distinct events (a repeated button press).
+        Only the newest message is compared, so a quick true, false, true is
+        three events even within one second. Only messages carrying the
+        camera's UtcTime are compared: without it, identical payloads can be
+        distinct events (a repeated button press).
         """
-        if event_at is None:
+        if getattr(notification, "UtcTime", None) is None and not UTC_TIME_ATTRIBUTE.search(
+            message
+        ):
             return False
         now = _monotonic()
-        recent = self._recent_notifications
-        while recent:
-            oldest_key, seen_at = next(iter(recent.items()))
-            if now - seen_at <= NOTIFICATION_REPEAT_WINDOW_SECONDS and len(
-                recent
-            ) <= NOTIFICATION_REPEAT_MEMORY:
-                break
-            del recent[oldest_key]
-        key = (topic, message)
-        if key in recent:
+        last = self._last_delivered.get(topic)
+        if (
+            last is not None
+            and last[0] == message
+            and now - last[1] <= NOTIFICATION_REPEAT_WINDOW_SECONDS
+        ):
             return True
-        recent[key] = now
+        if topic not in self._last_delivered and len(
+            self._last_delivered
+        ) >= NOTIFICATION_REPEAT_MAX_TOPICS:
+            self._last_delivered = {}
+        self._last_delivered[topic] = (message, now)
         return False
 
     def _has_subscription_manager(self, generation: int) -> bool:

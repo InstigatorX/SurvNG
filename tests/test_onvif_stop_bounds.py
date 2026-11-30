@@ -536,19 +536,19 @@ def _run_never_delivering(limit: int):
     return listener, subscribed_at, unsubscribe
 
 
-def test_drops_resubscribe_only_after_two_minutes_without_a_successful_pull():
-    listener, subscribed_at, unsubscribe = _run_never_delivering(limit=70)
+def test_drops_resubscribe_only_after_a_minute_without_a_successful_pull():
+    listener, subscribed_at, unsubscribe = _run_never_delivering(limit=40)
     assert len(subscribed_at) == 2
-    # ~120 s of same-subscription retries, then the 2 s resubscribe wait.
-    assert 120.0 <= subscribed_at[1] - subscribed_at[0] <= 125.0
+    # ~60 s of same-subscription retries, then the 2 s resubscribe wait.
+    assert 60.0 <= subscribed_at[1] - subscribed_at[0] <= 65.0
     assert unsubscribe.call_count == 1
 
 
-def test_subscriptions_that_never_deliver_resubscribe_at_most_every_two_minutes():
+def test_subscriptions_that_never_deliver_resubscribe_at_most_every_minute():
     listener, subscribed_at, unsubscribe = _run_never_delivering(limit=300)
     gaps = [b - a for a, b in zip(subscribed_at, subscribed_at[1:])]
     assert len(gaps) >= 3
-    assert all(120.0 <= gap <= 125.0 for gap in gaps)
+    assert all(60.0 <= gap <= 65.0 for gap in gaps)
 
 
 def test_a_fault_still_resubscribes_immediately():
@@ -611,7 +611,7 @@ def test_a_long_drop_streak_resubscribes_when_the_renew_check_fails():
         listener._run_until_stopped(listener._generation, stop)
     assert renew.call_count >= 1
     assert len(subscribed_at) >= 2
-    # Resubscribed after the 10th drop (~11.75 s), long before the 120 s window.
+    # Resubscribed after the 10th drop (~11.75 s), long before the 60 s window.
     assert subscribed_at[1] - subscribed_at[0] < 20.0
 
 
@@ -661,6 +661,39 @@ def test_connected_stays_true_while_drops_are_retried():
     assert states == [True] * 5
     assert listener.connected is True
     assert "retrying on the same subscription" in listener.last_error
+
+
+def test_a_drop_streak_past_thirty_seconds_reports_disconnected():
+    states: list[bool] = []
+    listener = OnvifEventListener(_camera(), Mock())
+    pullpoint = Mock()
+    recovered = {"done": False}
+    stop = _ClockedStop(30)
+
+    def pull(*_args, **_kwargs):
+        states.append(listener.connected)
+        if recovered["done"]:
+            raise _faulted_pull()
+        if stop.now - 1000.0 > 40.0:
+            recovered["done"] = True
+            stop.now += 5.0  # a held empty pull: the camera answers again
+            return SimpleNamespace(NotificationMessage=[])
+        raise _dropped_pull()
+
+    pullpoint.PullMessages.side_effect = pull
+    with (
+        patch.object(listener, "_subscribe", return_value=pullpoint),
+        patch.object(listener, "_unsubscribe"),
+        patch.object(listener, "_close_transport"),
+        patch("survng.app.onvif_events._monotonic", side_effect=lambda: stop.now),
+    ):
+        listener._run_until_stopped(listener._generation, stop)
+    first_false = states.index(False)
+    assert first_false > 5 and all(states[:first_false])
+    recovered_at = len(states) - states[::-1].index(False)  # first pull after the streak
+    # The successful pull reports connected again before the next pull.
+    assert states[recovered_at] is True
+    assert listener.poll_drops_recovered == 1
 
 
 def test_a_stop_during_a_drop_wait_ends_the_worker_without_another_pull():
@@ -725,21 +758,35 @@ def _pulled(*notices):
     return SimpleNamespace(NotificationMessage=list(notices))
 
 
-def _run_notices(outcomes, limit: int, *, pull_seconds: float = 0.0):
-    """Pulls answered after ``pull_seconds`` on the fake clock."""
+def _run_notices(
+    outcomes, limit: int, *, pull_seconds: float = 0.0, listener=None, raw: bool = False
+):
+    """Pulls answered after ``pull_seconds`` on the fake clock.
+
+    With ``raw``, each outcome is a list of (topic, message XML) delivered as a
+    raw SOAP response through the PullMessages capture, as on real cameras.
+    """
+    from survng.app.onvif_events import _PullMessagesResponseCapture
+
     on_motion = Mock()
-    listener = OnvifEventListener(_camera(), on_motion)
+    listener = listener or OnvifEventListener(_camera(), on_motion)
+    on_motion = listener.on_motion
     pending = list(outcomes)
     stop = _ClockedStop(limit)
+    capture = _PullMessagesResponseCapture()
 
     def pull(*_args, **_kwargs):
         stop.now += pull_seconds
         outcome = pending.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
+        if raw:
+            capture._response = _soap(outcome)
+            return SimpleNamespace(NotificationMessage=[])
         return outcome
 
     pullpoint = Mock()
+    pullpoint._survng_pullmessages_capture = capture
     pullpoint.PullMessages.side_effect = pull
     with (
         patch.object(listener, "_subscribe", return_value=pullpoint),
@@ -803,3 +850,138 @@ def test_a_held_empty_pull_is_not_paced():
     )
     assert stop.waits == [2.0]
     assert listener.prompt_empty_poll_pauses == 0
+
+
+def _soap(notices) -> str:
+    body = "".join(
+        '<wsnt:NotificationMessage><wsnt:Topic Dialect="http://www.onvif.org/ver10/'
+        f'tev/topicExpression/ConcreteSet">{topic}</wsnt:Topic>'
+        f"<wsnt:Message>{message}</wsnt:Message></wsnt:NotificationMessage>"
+        for topic, message in notices
+    )
+    return (
+        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+        'xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2" '
+        'xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body>'
+        f"<tev:PullMessagesResponse xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\">{body}"
+        "</tev:PullMessagesResponse></s:Body></s:Envelope>"
+    )
+
+
+def _tapo_xml(active: bool, utc: str = "2026-11-30T02:46:48Z") -> str:
+    value = "true" if active else "false"
+    return (
+        f'<tt:Message UtcTime="{utc}" PropertyOperation="Changed">'
+        '<tt:Source><tt:SimpleItem Name="Source" Value="VideoSourceToken"/></tt:Source>'
+        f'<tt:Data><tt:SimpleItem Name="IsMotion" Value="{value}"/></tt:Data></tt:Message>'
+    )
+
+
+def test_raw_soap_copies_are_delivered_once():
+    start, end = _tapo_xml(True), _tapo_xml(False, "2026-11-30T02:46:49Z")
+    listener, stop, on_motion = _run_notices(
+        [[(_MOTION_TOPIC, start)], [(_MOTION_TOPIC, start)], [(_MOTION_TOPIC, end)],
+         [(_MOTION_TOPIC, end)], _faulted_pull()],
+        limit=3,
+        raw=True,
+    )
+    assert [call.kwargs["active"] for call in on_motion.call_args_list] == [True, False]
+    assert listener.duplicate_notifications == 2
+    assert stop.waits == [0.5, 0.5, 2.0]
+
+
+def test_a_quick_flip_within_one_second_is_three_events():
+    # Whole-second camera clocks: true, false, true can share a UtcTime.
+    on, off = _tapo_xml(True), _tapo_xml(False)
+    listener, stop, on_motion = _run_notices(
+        [[(_MOTION_TOPIC, on)], [(_MOTION_TOPIC, off)], [(_MOTION_TOPIC, on)], _faulted_pull()],
+        limit=1,
+        raw=True,
+    )
+    assert [call.kwargs["active"] for call in on_motion.call_args_list] == [True, False, True]
+    assert listener.duplicate_notifications == 0
+
+
+def test_a_new_subscription_delivers_the_current_state_again():
+    on = _tapo_xml(True)
+    listener, stop, on_motion = _run_notices(
+        [[(_MOTION_TOPIC, on)], _faulted_pull(), [(_MOTION_TOPIC, on)], _faulted_pull()],
+        limit=2,
+        raw=True,
+    )
+    assert on_motion.call_count == 2
+    assert listener.duplicate_notifications == 0
+
+
+def test_a_doorbell_press_after_a_resubscribe_is_not_lost():
+    # A doorbell without PropertyOperation needs the re-reported release after a
+    # resubscribe to count the next press.
+    on_doorbell = Mock(return_value=True)
+    listener = OnvifEventListener(
+        CameraConfig.model_validate({
+            "id": "front-door", "name": "Front door",
+            "stream_url": "rtsp://example.invalid/main",
+            "onvif": {"enabled": True, "host": "example.invalid", "username": "admin"},
+            "doorbell": {"enabled": True},
+        }),
+        Mock(),
+        on_doorbell=on_doorbell,
+    )
+    topic = "tns1:RuleEngine/MyRuleDetector/Visitor"
+
+    def visitor(state: str, utc: str) -> str:
+        return (
+            f'<tt:Message UtcTime="{utc}"><tt:Source><tt:SimpleItem Name="Source" '
+            f'Value="000"/></tt:Source><tt:Data><tt:SimpleItem Name="State" '
+            f'Value="{state}"/></tt:Data></tt:Message>'
+        )
+
+    released = visitor("false", "2026-11-30T10:00:00Z")
+    pressed = visitor("true", "2026-11-30T10:00:05Z")
+    _run_notices(
+        [[(topic, released)], _faulted_pull(), [(topic, released)], [(topic, pressed)],
+         _faulted_pull()],
+        limit=2,
+        raw=True,
+        listener=listener,
+    )
+    assert listener.doorbell_presses == 1
+    assert on_doorbell.call_count == 1
+
+
+def test_a_timestamp_in_the_data_alone_does_not_enable_dedupe():
+    # Without the camera's UtcTime, identical payloads can be separate events.
+    message = (
+        '<tt:Message><tt:Data><tt:SimpleItem Name="IsMotion" Value="true"/>'
+        '<tt:SimpleItem Name="Since" Value="2026-01-01T00:00:00Z"/></tt:Data></tt:Message>'
+    )
+    listener, stop, on_motion = _run_notices(
+        [[(_MOTION_TOPIC, message)], [(_MOTION_TOPIC, message)], _faulted_pull()],
+        limit=1,
+        raw=True,
+    )
+    assert on_motion.call_count == 2
+
+
+def test_copies_are_matched_per_topic_when_topics_interleave():
+    other = "tns1:VideoSource/MotionAlarm"
+    a, b = _tapo_xml(True), _tapo_xml(True).replace("VideoSourceToken", "Other")
+    listener, stop, on_motion = _run_notices(
+        [[(_MOTION_TOPIC, a), (other, b)], [(_MOTION_TOPIC, a)], [(other, b)], _faulted_pull()],
+        limit=3,
+        raw=True,
+    )
+    assert listener.duplicate_notifications == 2
+    assert listener.notifications_received == 2
+
+
+def test_a_raw_copy_after_the_repeat_window_is_delivered_again():
+    on = _tapo_xml(True)
+    listener, stop, on_motion = _run_notices(
+        [[(_MOTION_TOPIC, on)], [(_MOTION_TOPIC, on)], _faulted_pull()],
+        limit=1,
+        pull_seconds=31.0,
+        raw=True,
+    )
+    assert on_motion.call_count == 2
+    assert listener.duplicate_notifications == 0
