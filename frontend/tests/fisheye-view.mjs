@@ -3,8 +3,10 @@ import {
   cameraFisheyeLens,
   clampFisheyeView,
   DEFAULT_FISHEYE_VIEW,
+  defaultFisheyeView,
   fisheyeSourcePoint,
   panFisheyeView,
+  panoramaVerticalFov,
   zoomFisheyeView,
 } from "../src/fisheyeView.mjs";
 
@@ -14,9 +16,9 @@ const near = (actual, expected, message) => assert.ok(Math.abs(actual - expected
 assert.equal(cameraFisheyeLens({}), null);
 assert.equal(cameraFisheyeLens({ live_view: { lens: { projection: "standard", fov_degrees: 180 } } }), null);
 assert.deepEqual(cameraFisheyeLens({ live_view: { lens: { projection: "fisheye" } } }),
-  { fov: 180, centerX: 0.5, centerY: 0.5, radius: 0.5 });
+  { panorama: false, vfov: null, fov: 180, centerX: 0.5, centerY: 0.5, radius: 0.5 });
 assert.deepEqual(cameraFisheyeLens({ live_view: { lens: { projection: "fisheye", fov_degrees: 999, center_x: 40, center_y: -3, radius: 28 } } }),
-  { fov: 220, centerX: 0.4, centerY: 0, radius: 0.28 });
+  { panorama: false, vfov: null, fov: 220, centerX: 0.4, centerY: 0, radius: 0.28 });
 
 const lens = { fov: 180, centerX: 0.5, centerY: 0.5, radius: 0.5 };
 const frameAspect = 4 / 3;
@@ -60,5 +62,26 @@ near(panned.yaw, -10, "pan yaw");
 near(panned.pitch, 5, "pan pitch");
 assert.equal(zoomFisheyeView({ yaw: 0, pitch: 0, fov: 100 }, lens, 2).fov, 50);
 assert.equal(zoomFisheyeView({ yaw: 0, pitch: 0, fov: 100 }, lens, 0.1).fov, 170);
+
+// A panorama strip: angle grows evenly across and up the frame.
+const strip = cameraFisheyeLens({ live_view: { lens: { projection: "panorama", fov_degrees: 180 } } });
+assert.deepEqual(strip, { panorama: true, vfov: null, fov: 180, centerX: 0.5, centerY: 0.5, radius: 0.5 });
+const stripAspect = 2.25;
+near(panoramaVerticalFov(strip, stripAspect), 80, "automatic panorama height");
+near(panoramaVerticalFov({ ...strip, vfov: 70 }, stripAspect), 70, "set panorama height");
+const stripCentre = fisheyeSourcePoint({ yaw: 0, pitch: 0, fov: 100 }, strip, 0, 0, 2, stripAspect);
+near(stripCentre.u, 0.5, "panorama centre u");
+near(stripCentre.v, 0.5, "panorama centre v");
+// Turning 45 degrees right is a quarter of a 180-degree strip; 20 degrees up
+// is a quarter of its 80-degree height.
+const stripTurned = fisheyeSourcePoint({ yaw: 45, pitch: 20, fov: 60 }, strip, 0, 0, 1, stripAspect);
+near(stripTurned.u, 0.75, "panorama yaw u");
+near(stripTurned.v, 0.25, "panorama pitch v");
+assert.equal(fisheyeSourcePoint({ yaw: 0, pitch: 0, fov: 60 }, strip, 0, 1, 0.3, stripAspect) === null, false);
+assert.equal(fisheyeSourcePoint({ yaw: 0, pitch: 45, fov: 60 }, strip, 0, 0, 1, stripAspect), null);
+// A panorama starts wider, and its view cannot be lifted off the short strip.
+assert.deepEqual(defaultFisheyeView(strip), { yaw: 0, pitch: 0, fov: 150 });
+assert.deepEqual(defaultFisheyeView(lens), DEFAULT_FISHEYE_VIEW);
+assert.deepEqual(clampFisheyeView({ yaw: 500, pitch: 500, fov: 80 }, strip), { yaw: 70, pitch: 30, fov: 80 });
 
 console.log("fisheye view tests passed");

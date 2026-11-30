@@ -15,6 +15,11 @@
     the camera sends it.
   - While a live picture refreshes or reconnects, the last flattened frame
     stays on screen instead of the round picture showing through.
+  - **Wide panorama strip** is a second lens choice, for cameras that send a
+    stitched 180° strip (for example the Dahua IPC-Color4K-T180). It gets the
+    same flattened, draggable view, in which things at the edges keep their
+    shape. `live_view.lens.projection` accepts `panorama`, with an optional
+    `vertical_fov_degrees` (worked out from the frame shape when not set).
   - Recordings, snapshots, thumbnails, exports and detection keep the round
     picture, and so do the incident player, frame stepping and scrub previews.
     The Timeline AI overlay shows the round picture so its boxes line up.

@@ -515,7 +515,10 @@ class AppConfigTest(unittest.TestCase):
 
         self.assertEqual(camera().live_view.lens.model_dump(), {
             "projection": "standard", "fov_degrees": 180.0, "center_x": 50.0, "center_y": 50.0, "radius": 50.0,
+            "vertical_fov_degrees": None,
         })
+        panorama = camera({"projection": "panorama", "vertical_fov_degrees": 75}).live_view.lens
+        self.assertEqual((panorama.projection, panorama.fov_degrees, panorama.vertical_fov_degrees), ("panorama", 180, 75))
         fisheye = camera({"projection": "fisheye", "fov_degrees": 190, "radius": 48.5}).live_view.lens
         self.assertEqual((fisheye.projection, fisheye.fov_degrees, fisheye.radius), ("fisheye", 190, 48.5))
         for invalid in (
@@ -524,6 +527,7 @@ class AppConfigTest(unittest.TestCase):
             {"fov_degrees": 300},
             {"center_x": 101},
             {"radius": 5},
+            {"vertical_fov_degrees": 10},
         ):
             with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
                 camera(invalid)

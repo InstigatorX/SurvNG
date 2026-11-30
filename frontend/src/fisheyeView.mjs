@@ -1,8 +1,10 @@
-// Flattening a round fisheye picture in the viewer.
+// Flattening a round fisheye picture, or a wide panorama strip, in the viewer.
 //
-// The lens model is an equidistant fisheye: the distance of a point from the
+// A fisheye is modelled as equidistant: the distance of a point from the
 // centre of the image circle grows in proportion to its angle from the lens
-// axis. The flattened view is a virtual camera that looks in a direction
+// axis. A panorama is modelled as a strip in which the angle to the side
+// grows evenly across the frame and the angle up and down evenly along its
+// height. The flattened view is a virtual camera that looks in a direction
 // (yaw, pitch) and uses a stereographic projection, which stays close to an
 // ordinary lens when zoomed in and still holds a very wide view together.
 //
@@ -13,6 +15,19 @@ const RADIANS = Math.PI / 180;
 
 export const FISHEYE_VIEW_LIMITS = Object.freeze({ minFov: 30, maxFov: 170 });
 export const DEFAULT_FISHEYE_VIEW = Object.freeze({ yaw: 0, pitch: 0, fov: 140 });
+// A panorama strip is wide and short, so a wider view still fills its tile.
+export const DEFAULT_PANORAMA_VIEW = Object.freeze({ yaw: 0, pitch: 0, fov: 150 });
+
+/** The straight-ahead view a lens starts from and resets to. */
+export function defaultFisheyeView(lens) {
+  return clampFisheyeView(lens?.panorama ? DEFAULT_PANORAMA_VIEW : DEFAULT_FISHEYE_VIEW, lens);
+}
+
+/** Angle a panorama covers top to bottom, in degrees. */
+export function panoramaVerticalFov(lens, frameAspect) {
+  if (lens.vfov) return lens.vfov;
+  return Math.max(20, Math.min(180, lens.fov / (frameAspect > 0 ? frameAspect : 2)));
+}
 
 function bounded(value, minimum, maximum, fallback) {
   const number = Number(value);
@@ -23,8 +38,12 @@ function bounded(value, minimum, maximum, fallback) {
 /** Lens settings of a camera, or null when its picture needs no flattening. */
 export function cameraFisheyeLens(camera) {
   const lens = camera?.live_view?.lens;
-  if (lens?.projection !== "fisheye") return null;
+  if (lens?.projection !== "fisheye" && lens?.projection !== "panorama") return null;
+  const panorama = lens.projection === "panorama";
   return {
+    panorama,
+    // Null leaves a panorama's height to be worked out from the frame shape.
+    vfov: panorama && Number(lens.vertical_fov_degrees) > 0 ? bounded(lens.vertical_fov_degrees, 20, 180, null) : null,
     fov: bounded(lens.fov_degrees, 90, 220, 180),
     centerX: bounded(lens.center_x, 0, 100, 50) / 100,
     centerY: bounded(lens.center_y, 0, 100, 50) / 100,
@@ -36,11 +55,12 @@ export function cameraFisheyeLens(camera) {
 export function clampFisheyeView(view, lens) {
   const fov = bounded(view?.fov, FISHEYE_VIEW_LIMITS.minFov, FISHEYE_VIEW_LIMITS.maxFov, DEFAULT_FISHEYE_VIEW.fov);
   // The centre of the view may travel until about half the view is past the
-  // edge of the image circle.
+  // edge of the picture.
   const reach = Math.max(0, (lens?.fov ?? 180) / 2 - fov / 4);
+  const lift = lens?.panorama ? Math.max(0, (lens.vfov ?? 80) / 2 - fov / 8) : reach;
   return {
     yaw: bounded(view?.yaw, -reach, reach, 0),
-    pitch: bounded(view?.pitch, -reach, reach, 0),
+    pitch: bounded(view?.pitch, -lift, lift, 0),
     fov,
   };
 }
@@ -82,6 +102,11 @@ export function fisheyeSourcePoint(view, lens, x, y, viewAspect, frameAspect) {
   const lx = m[0] * dx + m[1] * dy + m[2] * dz;
   const ly = m[3] * dx + m[4] * dy + m[5] * dz;
   const lz = m[6] * dx + m[7] * dy + m[8] * dz;
+  if (lens.panorama) {
+    const u = lens.centerX + Math.atan2(lx, lz) / (lens.fov * RADIANS);
+    const v = lens.centerY - Math.asin(Math.max(-1, Math.min(1, ly))) / (panoramaVerticalFov(lens, frameAspect) * RADIANS);
+    return u < 0 || u > 1 || v < 0 || v > 1 ? null : { u, v };
+  }
   const fromCentre = Math.acos(Math.max(-1, Math.min(1, lz))) / ((lens.fov / 2) * RADIANS);
   if (fromCentre > 1) return null;
   const length = Math.hypot(lx, ly);

@@ -604,14 +604,17 @@ class CameraViewFrameConfig(BaseModel):
 
 
 class CameraLensConfig(BaseModel):
-    """Display-only lens description for a camera that sends a round fisheye image.
+    """Display-only lens description for a camera whose picture is not flat.
+
+    ``fisheye`` is a round image circle; ``panorama`` is a wide stitched strip
+    in which angle grows evenly across and up the frame.
 
     The viewer flattens the picture in the browser. Recordings, snapshots and
     detection keep the image exactly as the camera sends it.
     """
 
-    projection: Literal["standard", "fisheye"] = "standard"
-    # Angle the image circle covers, edge to edge.
+    projection: Literal["standard", "fisheye", "panorama"] = "standard"
+    # Angle the image circle, or the width of a panorama, covers edge to edge.
     fov_degrees: float = Field(default=180.0, ge=90.0, le=220.0)
     # Image circle centre and radius, as percentages of the frame width
     # (centre_y of the frame height). A 180-degree circle that spans the
@@ -619,6 +622,9 @@ class CameraLensConfig(BaseModel):
     center_x: float = Field(default=50.0, ge=0.0, le=100.0)
     center_y: float = Field(default=50.0, ge=0.0, le=100.0)
     radius: float = Field(default=50.0, ge=10.0, le=100.0)
+    # Angle a panorama covers top to bottom. None derives it from the frame
+    # shape, taking a degree to be as tall as it is wide.
+    vertical_fov_degrees: float | None = Field(default=None, ge=20.0, le=180.0)
 
 
 class CameraLiveViewConfig(BaseModel):
