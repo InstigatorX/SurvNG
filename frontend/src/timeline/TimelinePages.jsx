@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
   Crop,
@@ -694,6 +694,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   const growingRowsRef = useRef({ at: 0, inFlight: false });
   const [showPlaybackDiagnostics] = useState(() => playbackDiagnosticsEnabled(transportOverride));
   const heroMediaRef = useRef(null);
+  const heroControlsRef = useRef(null);
   const [playbackTransport, setPlaybackTransport] = useState(null);
   const playbackTransportRef = useRef(null);
   const playbackRequestRef = useRef(0);
@@ -793,6 +794,25 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   // All cameras is a desktop and tablet view; a phone opens the first camera.
   const phoneTimeline = useViewportQuery("(max-width: 760px)");
   const isAllCameras = cameraId === ALL_RECORDING_CAMERAS_ID && !phoneTimeline;
+  const heroControlsShown = !isAllCameras && !Number.isFinite(frameSearchEpoch);
+  // The control bar lies over the bottom of the picture; anything else drawn
+  // at the bottom of the picture (the fisheye controls) sits above it. The bar
+  // wraps on narrow players, so follow its real height.
+  useLayoutEffect(() => {
+    const controls = heroControlsRef.current;
+    const media = heroMediaRef.current;
+    if (!controls || !media) return undefined;
+    const update = () => {
+      const overlaid = getComputedStyle(controls).position === "absolute";
+      const covered = overlaid ? Math.max(0, media.getBoundingClientRect().bottom - controls.getBoundingClientRect().top) : 0;
+      media.style.setProperty("--timeline-controls-cover", `${Math.round(covered)}px`);
+    };
+    const observer = new ResizeObserver(update);
+    observer.observe(controls);
+    observer.observe(media);
+    update();
+    return () => observer.disconnect();
+  }, [heroControlsShown]);
   // Its layout follows Live: Automatic (density and pages), Focus, and Custom
   // (here, a chosen set of cameras); Focus and Custom need desktop width.
   const gridLayoutsAvailable = useViewportQuery("(min-width: 1051px)");
@@ -3189,7 +3209,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
             </button>
           ) : null}
           {!isAllCameras && !Number.isFinite(frameSearchEpoch) ? (
-            <div className="recording-grid-controls recording-hero-controls">
+            <div ref={heroControlsRef} className="recording-grid-controls recording-hero-controls">
               {Number.isFinite(playhead) && hasPlaybackMedia && !playbackError ? <>
               <button type="button" onClick={() => skipPlayback(-10)} aria-label="Back 10 seconds"><SkipBack size={16} /></button>
               <button type="button" className="primary" onClick={toggleHeroPlayback}>
@@ -3217,7 +3237,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
               </button>
               </> : null}
               {hudPlayExtras()}
-              <>{hudDayControls()}<span className="timeline-hud-break" aria-hidden="true" /></>
+              {hudDayControls()}
               {Number.isFinite(playhead) && hasPlaybackMedia && !playbackError ? <>
               <button
                 type="button"
