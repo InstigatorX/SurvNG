@@ -10,6 +10,7 @@ import numpy as np
 from survng.app.config import CameraConfig, DetectionZone
 from survng.app.face_candidates import FaceCandidate
 from survng.app.object_activity import ObjectActivityAttributor
+from survng.app.stationary_policy import SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED
 from survng.app.motion_pipeline import MotionDecisionHandler
 from survng.app.motion_pipeline.decision_handler import motion_correlated_objects
 from survng.app.motion_pipeline.object_detection import RecordedDetectionResult
@@ -651,7 +652,8 @@ class MotionDecisionHandlerTest(unittest.TestCase):
                 [detected],
                 {},
                 event_key=f"prior-{index}",
-                observed_at_epoch=event_at.timestamp() - 120 + index * 60,
+                # Known for the minimum known time by the event.
+                observed_at_epoch=event_at.timestamp() - SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED + index * 60,
             )
         handler = MotionDecisionHandler(
             camera_id="front-door",

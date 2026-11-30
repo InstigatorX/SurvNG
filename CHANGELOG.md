@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Parked and fixed objects: a subject must be known for a few minutes
+  before it is ignored.** A vehicle seen still at the same place in two
+  earlier incidents used to become scene context at once, even when those
+  incidents were seconds apart, so a car that stopped for a drop-off could be
+  ignored about a minute after it stopped. Every scene-context rule, and
+  establishment's role for an unstamped box, now also requires the subject to
+  have been known at that place for 3 minutes at the `high` stationary object
+  tolerance, 5 at `balanced` and 10 at `low`, measured at each event's own
+  time. Until then it is admitted like an unknown subject, and its sightings
+  still count toward learning it. A newly parked vehicle therefore raises on
+  every trigger for that long. Stored evidence records
+  `scene_context_memory_known_seconds` and `scene_context_min_known_seconds`.
+
 - **Fisheye cameras: flattened picture in Live and Timeline.** A camera that
   sends a round 180° picture (for example the Tapo D260) can be marked
   **Round fisheye** under the camera's **Live view framing → Lens**. Live

@@ -15,9 +15,10 @@ from .camera_semantics import semantic_label_compatible
 from .config import CameraConfig, DetectionZone
 from .motion_correlation import _aligned_motion_regions, assess_motion_objects
 from .scene_activity import _number, evaluate_scene_activity
-from .scene_context_memory import normalized_box
+from .scene_context_memory import known_long_enough, normalized_box
 from .stationary_policy import (
     DEFAULT_PERSON_SUPPRESSION,
+    ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS,
     PERSON_SUPPRESSION_VALUES,
     STATIONARY_EXEMPTABLE_LABELS,
     policy_person_suppression,
@@ -550,6 +551,9 @@ def _assign_known_stationary_roles(
 
     An explicit role is left alone. The current event does not count as a prior,
     and a snapshot recorded before this policy does not consult the live ledger.
+    The subject must also have been known for the minimum known time at the
+    event's own time; the policy snapshot does not record the camera's
+    tolerance, so the longest minimum applies.
     """
     if memory is None:
         return
@@ -572,7 +576,7 @@ def _assign_known_stationary_roles(
             box = normalized_box(payload)
             if not label or box is None:
                 continue
-            matched, priors, _age = memory.match(
+            found = memory.lookup(
                 camera_id=camera_id,
                 label=label,
                 box=box,
@@ -581,7 +585,13 @@ def _assign_known_stationary_roles(
                 min_iou=thresholds.scene_memory_min_iou,
                 ttl_seconds=thresholds.scene_memory_ttl_seconds,
             )
-            if matched and priors >= thresholds.scene_memory_min_prior_sightings:
+            if (
+                found is not None
+                and found.prior_sightings >= thresholds.scene_memory_min_prior_sightings
+                and known_long_enough(
+                    found.known_seconds, ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS,
+                )
+            ):
                 payload["activity_role"] = "scene_context"
 
 

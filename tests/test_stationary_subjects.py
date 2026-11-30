@@ -13,7 +13,7 @@ from survng.app.scene_zone_admission import (
     establishment_zone_policy,
     evaluate_scene_establishment,
 )
-from tests.test_object_activity import observation
+from tests.test_object_activity import KNOWN_LONG_ENOUGH, observation
 from tests.test_scene_zone_admission import box, physical, restricting
 
 
@@ -39,7 +39,7 @@ def test_scene_context_memory_survives_a_new_attributor(tmp_path):
         camera_id="gate",
     )
 
-    third = _stable(restarted, "three", 1120.0)
+    third = _stable(restarted, "three", 1000.0 + KNOWN_LONG_ENOUGH)
 
     assert third.attribution.role.value == "scene_context"
     assert restarted.status()["scene_context_memory_entries"] == 1
@@ -191,7 +191,7 @@ def test_later_frames_of_one_event_stay_scene_context():
     _stable(attributor, "two", 1060.0)
     frames = [observation(), observation()]
 
-    attributor.stamp_recorded(frames, event_key="three", observed_at_epoch=1120.0)
+    attributor.stamp_recorded(frames, event_key="three", observed_at_epoch=1000.0 + KNOWN_LONG_ENOUGH)
 
     assert [frame["activity_role"] for frame in frames] == ["scene_context", "scene_context"]
 
@@ -219,7 +219,7 @@ def test_overlapping_ledger_rows_collapse_to_one_subject(tmp_path):
     )
     stamped = observation()
 
-    attributor.stamp_recorded([stamped], event_key="five", observed_at_epoch=1120.0)
+    attributor.stamp_recorded([stamped], event_key="five", observed_at_epoch=1000.0 + KNOWN_LONG_ENOUGH)
 
     assert stamped["activity_role"] == "scene_context"
     rows = store.load_scene_context("gate")
@@ -249,10 +249,10 @@ def test_unstamped_box_on_a_known_subject_does_not_verify_a_notice(tmp_path):
     decision = evaluate_scene_establishment(
         samples,
         policy=_policy(stationary_subject_presence="ignore", object_activity_attribution="enforce"),
-        notice={"source": "motion", "epoch": 1120},
+        notice={"source": "motion", "epoch": 1000 + KNOWN_LONG_ENOUGH},
         scene_context_memory=store.scene_context_memory("gate"),
         event_key="three",
-        observed_at_epoch=1120.0,
+        observed_at_epoch=1000.0 + KNOWN_LONG_ENOUGH,
     )
 
     assert decision["status"] == "unsupported"
@@ -354,8 +354,8 @@ def test_opposite_box_errors_still_match_one_subject(kind, tmp_path):
     # disagree with each other: one detection is 15% large, the next 12.5%
     # small.
     _sighting(attributor, "two", 1060.0, box=_scaled(1.15))
-    third = _sighting(attributor, "three", 1120.0, box=_scaled(0.875))
-    fourth = _sighting(attributor, "four", 1180.0)
+    third = _sighting(attributor, "three", 1000.0 + KNOWN_LONG_ENOUGH, box=_scaled(0.875))
+    fourth = _sighting(attributor, "four", 1060.0 + KNOWN_LONG_ENOUGH)
 
     assert third.attribution.role.value == "scene_context"
     assert fourth.attribution.role.value == "scene_context"
@@ -368,7 +368,8 @@ def test_a_vehicle_flipping_between_car_and_truck_is_one_subject(kind, tmp_path)
     attributor = ObjectActivityAttributor("enforce", memory=memory, camera_id="gate")
     labels = ["car", "truck", "car", "bus"]
     admissions = [
-        _sighting(attributor, f"event-{index}", 1000.0 + index * 60.0, label=label)
+        # The third is past the minimum known time.
+        _sighting(attributor, f"event-{index}", 1000.0 + index * KNOWN_LONG_ENOUGH / 2, label=label)
         for index, label in enumerate(labels)
     ]
 
@@ -640,11 +641,12 @@ def test_a_ledger_from_before_sighting_times_still_loads_and_matches(tmp_path):
 
     # Sightings without times date from the last one, so in-order events
     # count them as before, and a late event before it does not.
-    assert _sighting(attributor, "three", 1120.0).attribution.role.value == "scene_context"
+    three = 1000.0 + KNOWN_LONG_ENOUGH
+    assert _sighting(attributor, "three", three).attribution.role.value == "scene_context"
     late = _sighting(attributor, "late", 1030.0)
     assert late.attribution.role.value == "indeterminate"
     assert upgraded.load_scene_context("gate")[0]["sighting_epochs"] == {
-        "three": 1120.0, "late": 1030.0,
+        "three": three, "late": 1030.0,
     }
 
 
@@ -887,9 +889,10 @@ def _still_person(role="scene_context", label="person"):
 
 
 def _known(attributor, label, count=2):
+    """Known since before 1200 s, the time of the events that follow, by the minimum."""
     for index in range(count):
         attributor.admit([observation(label=label)], {}, event_key=f"seen-{label}-{index}",
-                         observed_at_epoch=1000.0 + index * 60.0)
+                         observed_at_epoch=1200.0 - KNOWN_LONG_ENOUGH + index * 60.0)
 
 
 def test_person_suppression_defaults_to_exempt_and_cameras_inherit_it():
@@ -1065,9 +1068,9 @@ def test_a_role_assigned_from_memory_does_not_suppress_an_exempt_person(tmp_path
 
     decision = evaluate_scene_establishment(
         samples, policy=_enforcing(stationary_person_suppression="exempt"),
-        notice={"source": "motion", "epoch": 1120},
+        notice={"source": "motion", "epoch": 1000 + KNOWN_LONG_ENOUGH},
         scene_context_memory=store.scene_context_memory("gate"),
-        event_key="three", observed_at_epoch=1120.0,
+        event_key="three", observed_at_epoch=1000.0 + KNOWN_LONG_ENOUGH,
     )
 
     # The role is still recorded for audit.
@@ -1473,3 +1476,139 @@ def test_an_auxiliary_detection_is_not_judged_on_its_samples(tmp_path):
 
     assert admission.attribution.role.value == "indeterminate"
     assert admission.admitted is False
+
+
+# The minimum known time applies on every path that reads the memory: live
+# attribution, the durable ledger, establishment's snapshot, and its role
+# assignment for an unstamped box.
+def _minimum_known(tolerance="balanced"):
+    from survng.app.stationary_policy import stationary_object_policy
+
+    return stationary_object_policy(tolerance).scene_memory_min_known_seconds
+
+
+def _lookup(source, event_key, epoch, box=(0.1, 0.1, 0.3, 0.3)):
+    return source.lookup(
+        camera_id="gate", label="car", box=box, event_key=event_key,
+        observed_at_epoch=epoch, min_iou=0.72, ttl_seconds=7200.0,
+    )
+
+
+def _snapshot(store):
+    with store._connect() as conn:
+        return store.scene_context_snapshot(conn, "gate")
+
+
+@pytest.mark.parametrize("kind", ["memory", "durable"])
+def test_a_revoked_first_sighting_moves_the_known_time(kind, tmp_path):
+    minimum = _minimum_known()
+    memory = _memory(kind, tmp_path)
+    attributor = ObjectActivityAttributor("enforce", memory=memory, camera_id="gate")
+    for key, epoch in (("one", 1000.0), ("two", 1200.0), ("three", 1250.0)):
+        _sighting(attributor, key, epoch)
+    # Refinement shows the first event moved, short of forgetting the place.
+    refined = _sighting(
+        attributor, "one", 1000.0,
+        temporal_center_displacement_ratio=0.015, temporal_center_path_ratio=0.02,
+    )
+    assert refined.attribution.role.value == "active"
+    if kind == "durable":
+        assert memory._store.load_scene_context("gate")[0]["first_seen_epoch"] == 1200.0
+
+    early = _sighting(attributor, "early", 1200.0 + minimum - 1.0)
+    late = _sighting(attributor, "late", 1200.0 + minimum)
+
+    assert early.attribution.evidence.scene_context_memory_sightings == 2
+    assert early.attribution.role.value == "indeterminate"
+    assert early.admitted is True
+    assert late.attribution.role.value == "scene_context"
+
+
+def test_a_legacy_row_with_unparseable_keys_is_known_since_its_first_sighting(tmp_path):
+    minimum = _minimum_known()
+    store = EventStore(tmp_path)
+    store.save_scene_context("gate", {
+        "label": "car", "box": (0.1, 0.1, 0.3, 0.3),
+        "first_seen_epoch": 1000.0, "last_seen_epoch": 1100.0,
+        "sightings": ["alpha", "beta", "gamma"],
+    })
+    attributor = ObjectActivityAttributor(
+        "enforce", memory=store.scene_context_memory("gate"), camera_id="gate",
+    )
+    early_snapshot = _lookup(_snapshot(store), "early", 1000.0 + minimum - 1.0)
+
+    early = _sighting(attributor, "early", 1000.0 + minimum - 1.0)
+    late = _sighting(attributor, "late", 1000.0 + minimum)
+
+    # The untimed keys date from the last sighting, so they count as priors,
+    # but the row's own first sighting dates the subject.
+    assert early_snapshot.prior_sightings == 3
+    assert early_snapshot.known_seconds == minimum - 1.0
+    assert early.attribution.evidence.scene_context_memory_sightings == 3
+    assert early.attribution.role.value == "indeterminate"
+    assert late.attribution.role.value == "scene_context"
+
+
+def test_the_known_time_reloads_and_reads_the_same_from_every_source(tmp_path):
+    minimum = _minimum_known()
+    store = EventStore(tmp_path)
+    memory = store.scene_context_memory("gate")
+    attributor = ObjectActivityAttributor("enforce", memory=memory, camera_id="gate")
+    for index in range(20):
+        _sighting(attributor, f"dense-{index}", 1000.0 + 5.0 * index)
+    store._scene_context_memories.clear()
+    reloaded = store.scene_context_memory("gate")
+    snapshot = _snapshot(store)
+
+    for key, epoch in (("q1", 1050.0), ("q2", 1000.0 + minimum), ("q3", 4000.0), ("q4", 990.0)):
+        found = _lookup(memory, key, epoch)
+        assert found == _lookup(reloaded, key, epoch) == _lookup(snapshot, key, epoch)
+        if found is not None:
+            assert found.known_seconds == epoch - 1000.0
+        assert memory.match(**_legacy_query(key, epoch)) == snapshot.match(**_legacy_query(key, epoch))
+    assert reloaded._subjects[0].first_seen_epoch == 1000.0
+
+
+def test_sightings_before_the_minimum_are_each_written_once(tmp_path):
+    store = EventStore(tmp_path)
+    memory = store.scene_context_memory("gate")
+    attributor = ObjectActivityAttributor("enforce", memory=memory, camera_id="gate")
+    for index in range(4):
+        _sighting(attributor, f"event-{index}", 1000.0 + 30.0 * index)
+        written = memory.writes
+        # Later frames of the same event change nothing.
+        _sighting(attributor, f"event-{index}", 1001.0 + 30.0 * index)
+        assert memory.writes == written
+
+    assert memory.writes == 4
+    assert len(store.load_scene_context("gate")[0]["sightings"]) == 4
+
+
+@pytest.mark.parametrize("source", ["durable", "snapshot"])
+def test_establishment_assigns_a_role_from_memory_only_after_the_minimum(source, tmp_path):
+    from survng.app.stationary_policy import ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS
+
+    minimum = ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS
+    store = EventStore(tmp_path)
+    attributor = ObjectActivityAttributor("enforce", memory=store.scene_context_memory("gate"),
+                                          camera_id="gate")
+    for key, epoch in (("one", 1000.0), ("two", 1060.0)):
+        attributor.admit([_parked_box()], {}, event_key=key, observed_at_epoch=epoch)
+
+    def establish(event_key, epoch):
+        memory = _snapshot(store) if source == "snapshot" else store.scene_context_memory("gate")
+        samples = physical(["car"], [box(20, 80)])
+        decision = evaluate_scene_establishment(
+            samples, policy=_enforcing(), notice={"source": "motion", "epoch": epoch},
+            scene_context_memory=memory, event_key=event_key, observed_at_epoch=epoch,
+        )
+        return decision, samples[0]["observations"][0].get("activity_role")
+
+    early, early_role = establish("early", 1000.0 + minimum - 1.0)
+    late, late_role = establish("late", 1000.0 + minimum)
+
+    assert early["status"] == "supported"
+    assert early_role is None
+    assert late["status"] == "unsupported"
+    assert late["reason"] == "stationary_scene_context"
+    assert late_role == "scene_context"

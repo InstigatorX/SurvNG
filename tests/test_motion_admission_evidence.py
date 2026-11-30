@@ -12,6 +12,7 @@ from survng.app.motion_pipeline.object_detection import (
     _temporal_consensus,
 )
 from survng.app.object_activity import ObjectActivityAttributor, ObjectActivityRole
+from survng.app.stationary_policy import SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED
 from survng.app.object_motion import estimate_object_motion, temporal_object_motion_evidence
 from survng.app.incident_presenter import _incident_event_payload
 
@@ -199,7 +200,11 @@ def test_new_detection_evidence_drives_memory_and_correlation_consistently():
 
     attribution = ObjectActivityAttributor("enforce")
     for i in range(3):
-        admission = attribution.admit([item], {}, event_key=f"event-{i}", observed_at_epoch=100 + i)[0]
+        # The third event is past the minimum known time.
+        admission = attribution.admit(
+            [item], {}, event_key=f"event-{i}",
+            observed_at_epoch=100 + i * SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED / 2,
+        )[0]
     assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
     assert not admission.admitted
 

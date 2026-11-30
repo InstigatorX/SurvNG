@@ -175,6 +175,39 @@ def subject_visible(
     return bool(event_key) and event_key in subject.stable_event_keys
 
 
+def known_since(subject: SceneContextSubject, observed_at_epoch: float) -> float | None:
+    """When the subject became known to an event at this time, or None.
+
+    That is its earliest sighting at or before the event, which is its first
+    sighting: every sighting is dated at or after ``first_seen_epoch`` (a
+    recovered legacy time is held within the subject's lifetime). The first
+    sighting is kept even when the sixteen-sighting cap has trimmed it, since
+    a trimmed sighting is always the oldest; dating the subject from its
+    oldest kept sighting instead would make a car parked through a burst of
+    events look newly arrived again. A merge keeps the earliest first
+    sighting across the merged subjects, and a revoked sighting moves it to
+    the first one that remains (see revoke_sighting).
+
+    An event before the first sighting does not know the subject yet, even
+    when it records one of its sightings (a later frame analysed first); a
+    later sighting never dates the subject for an earlier event.
+    """
+    if subject.first_seen_epoch <= observed_at_epoch:
+        return subject.first_seen_epoch
+    return None
+
+
+def known_seconds(subject: SceneContextSubject, observed_at_epoch: float) -> float | None:
+    """How long the subject had been known at the event's own time, or None."""
+    since = known_since(subject, observed_at_epoch)
+    return None if since is None else observed_at_epoch - since
+
+
+def known_long_enough(seconds: float | None, minimum: float) -> bool:
+    """Whether a subject known for ``seconds`` meets the minimum known time."""
+    return seconds is not None and seconds >= minimum
+
+
 def revoke_sighting(subject: SceneContextSubject, event_key: str) -> bool:
     """Remove one event's sighting; True when the subject recorded it.
 
@@ -295,29 +328,28 @@ class SceneContextSnapshot:
         min_iou: float,
         ttl_seconds: float,
     ) -> tuple[bool, int, float | None]:
+        return match_result(self.lookup(
+            camera_id=camera_id, label=label, box=box, event_key=event_key,
+            observed_at_epoch=observed_at_epoch, min_iou=min_iou, ttl_seconds=ttl_seconds,
+        ))
+
+    def lookup(
+        self,
+        *,
+        camera_id: str,
+        label: str,
+        box: tuple[float, float, float, float],
+        event_key: str,
+        observed_at_epoch: float,
+        min_iou: float,
+        ttl_seconds: float,
+    ) -> KnownSubject | None:
         del camera_id
         cutoff = observed_at_epoch - ttl_seconds
-        matches = [
-            subject
-            for subject in self._subjects
-            if same_subject_label(subject.label, label)
-            and subject.last_seen_epoch >= cutoff
-            and subject_visible(subject, event_key, observed_at_epoch)
-            and box_iou(subject.box, box) >= min_iou
-        ]
-        if not matches:
-            return False, 0, None
-        found = max(
-            matches,
-            key=lambda subject: (
-                prior_sightings(subject, event_key, observed_at_epoch),
-                box_iou(subject.box, box),
-            ),
-        )
-        return (
-            True,
-            prior_sightings(found, event_key, observed_at_epoch),
-            max(0.0, observed_at_epoch - found.last_seen_epoch),
+        return best_known_subject(
+            (subject for subject in self._subjects if subject.last_seen_epoch >= cutoff),
+            label=label, box=box, event_key=event_key,
+            observed_at_epoch=observed_at_epoch, min_iou=min_iou,
         )
 
     def known_subjects(
@@ -355,11 +387,16 @@ def box_iou(
 
 @dataclass(frozen=True, slots=True)
 class KnownSubject:
-    """A remembered subject as one event sees it: its reference box and priors."""
+    """A remembered subject as one event sees it: its reference box and priors.
+
+    ``known_seconds`` is how long it had been known at the event's own time
+    (see known_since); None when the event precedes its first sighting.
+    """
 
     box: tuple[float, float, float, float]
     prior_sightings: int
     age_seconds: float
+    known_seconds: float | None = None
 
 
 def known_subjects(
@@ -377,12 +414,42 @@ def known_subjects(
             box=subject.box,
             prior_sightings=prior_sightings(subject, event_key, observed_at_epoch),
             age_seconds=max(0.0, observed_at_epoch - subject.last_seen_epoch),
+            known_seconds=known_seconds(subject, observed_at_epoch),
         )
         for subject in subjects
         if same_subject_label(subject.label, label)
         and subject_visible(subject, event_key, observed_at_epoch)
         and box_iou(subject.box, box) >= min_iou
     ]
+
+
+def best_known_subject(
+    subjects: Iterable[SceneContextSubject],
+    *,
+    label: str,
+    box: tuple[float, float, float, float],
+    event_key: str,
+    observed_at_epoch: float,
+    min_iou: float,
+) -> KnownSubject | None:
+    """The subject the memory match chooses: the most prior sightings, then the best overlap."""
+    candidates = known_subjects(
+        subjects, label=label, box=box, event_key=event_key,
+        observed_at_epoch=observed_at_epoch, min_iou=min_iou,
+    )
+    if not candidates:
+        return None
+    return max(
+        candidates,
+        key=lambda subject: (subject.prior_sightings, box_iou(subject.box, box)),
+    )
+
+
+def match_result(found: KnownSubject | None) -> tuple[bool, int, float | None]:
+    """The match, its prior sightings, and its age since last seen."""
+    if found is None:
+        return False, 0, None
+    return True, found.prior_sightings, found.age_seconds
 
 
 @dataclass(slots=True)
@@ -450,6 +517,18 @@ class SceneContextMemory(Protocol):
         min_iou: float,
         ttl_seconds: float,
     ) -> tuple[bool, int, float | None]: ...
+
+    def lookup(
+        self,
+        *,
+        camera_id: str,
+        label: str,
+        box: tuple[float, float, float, float],
+        event_key: str,
+        observed_at_epoch: float,
+        min_iou: float,
+        ttl_seconds: float,
+    ) -> KnownSubject | None: ...
 
     def known_subjects(
         self,
@@ -528,29 +607,28 @@ class InMemorySceneContextMemory:
         min_iou: float,
         ttl_seconds: float,
     ) -> tuple[bool, int, float | None]:
+        return match_result(self.lookup(
+            camera_id=camera_id, label=label, box=box, event_key=event_key,
+            observed_at_epoch=observed_at_epoch, min_iou=min_iou, ttl_seconds=ttl_seconds,
+        ))
+
+    def lookup(
+        self,
+        *,
+        camera_id: str,
+        label: str,
+        box: tuple[float, float, float, float],
+        event_key: str,
+        observed_at_epoch: float,
+        min_iou: float,
+        ttl_seconds: float,
+    ) -> KnownSubject | None:
         with self._lock:
             self._prune(camera_id, observed_at_epoch, ttl_seconds)
-            matches = [
-                subject
-                for stored_camera, subject in self._subjects
-                if stored_camera == camera_id
-                and same_subject_label(subject.label, label)
-                and subject_visible(subject, event_key, observed_at_epoch)
-                and box_iou(subject.box, box) >= min_iou
-            ]
-            if not matches:
-                return False, 0, None
-            match = max(
-                matches,
-                key=lambda subject: (
-                    prior_sightings(subject, event_key, observed_at_epoch),
-                    box_iou(subject.box, box),
-                ),
-            )
-            return (
-                True,
-                prior_sightings(match, event_key, observed_at_epoch),
-                max(0.0, observed_at_epoch - match.last_seen_epoch),
+            return best_known_subject(
+                (subject for stored, subject in self._subjects if stored == camera_id),
+                label=label, box=box, event_key=event_key,
+                observed_at_epoch=observed_at_epoch, min_iou=min_iou,
             )
 
     def known_subjects(
@@ -739,30 +817,29 @@ class DurableSceneContextMemory:
         min_iou: float,
         ttl_seconds: float,
     ) -> tuple[bool, int, float | None]:
+        return match_result(self.lookup(
+            camera_id=camera_id, label=label, box=box, event_key=event_key,
+            observed_at_epoch=observed_at_epoch, min_iou=min_iou, ttl_seconds=ttl_seconds,
+        ))
+
+    def lookup(
+        self,
+        *,
+        camera_id: str,
+        label: str,
+        box: tuple[float, float, float, float],
+        event_key: str,
+        observed_at_epoch: float,
+        min_iou: float,
+        ttl_seconds: float,
+    ) -> KnownSubject | None:
         if camera_id != self.camera_id:
-            return False, 0, None
+            return None
         with self._lock:
             self._prune(observed_at_epoch, ttl_seconds)
-            matches = [
-                subject
-                for subject in self._subjects
-                if same_subject_label(subject.label, label)
-                and subject_visible(subject, event_key, observed_at_epoch)
-                and box_iou(subject.box, box) >= min_iou
-            ]
-            if not matches:
-                return False, 0, None
-            match = max(
-                matches,
-                key=lambda subject: (
-                    prior_sightings(subject, event_key, observed_at_epoch),
-                    box_iou(subject.box, box),
-                ),
-            )
-            return (
-                True,
-                prior_sightings(match, event_key, observed_at_epoch),
-                max(0.0, observed_at_epoch - match.last_seen_epoch),
+            return best_known_subject(
+                self._subjects, label=label, box=box, event_key=event_key,
+                observed_at_epoch=observed_at_epoch, min_iou=min_iou,
             )
 
     def known_subjects(

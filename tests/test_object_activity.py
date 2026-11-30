@@ -13,6 +13,11 @@ from survng.app.object_activity import (
 )
 
 
+# At least every tolerance's minimum known time (stationary_policy): a deciding
+# event this long after a subject's first sighting meets it.
+KNOWN_LONG_ENOUGH = 600.0
+
+
 def observation(**values: object) -> dict[str, object]:
     result: dict[str, object] = {
         "label": "car",
@@ -61,7 +66,8 @@ def test_activity_policy_is_class_agnostic(label: str) -> None:
             observed_at_epoch=1000.0 + index,
         )
     admission = attributor.admit(
-        [observation(label=label)], {}, event_key="current", observed_at_epoch=1002.0
+        [observation(label=label)], {}, event_key="current",
+        observed_at_epoch=1000.0 + KNOWN_LONG_ENOUGH,
     )[0]
 
     assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
@@ -119,7 +125,7 @@ def test_repeated_stable_robust_appearance_builds_scene_context_memory() -> None
         [appeared], {}, event_key="event-2", observed_at_epoch=1060.0
     )[0]
     third = attributor.admit(
-        [appeared], {}, event_key="event-3", observed_at_epoch=1120.0
+        [appeared], {}, event_key="event-3", observed_at_epoch=1000.0 + KNOWN_LONG_ENOUGH
     )[0]
 
     assert first.attribution.role is ObjectActivityRole.INDETERMINATE
@@ -171,7 +177,7 @@ def test_shadow_mode_reports_counterfactual_without_changing_eligibility() -> No
     attributor.admit([observation()], {}, event_key="one", observed_at_epoch=1000.0)
     attributor.admit([observation()], {}, event_key="two", observed_at_epoch=1001.0)
     admission = attributor.admit(
-        [observation()], {}, event_key="three", observed_at_epoch=1002.0
+        [observation()], {}, event_key="three", observed_at_epoch=1000.0 + KNOWN_LONG_ENOUGH
     )[0]
 
     assert admission.counterfactual_suppressed is True
@@ -219,7 +225,7 @@ def test_repeated_stable_object_becomes_context_across_distinct_incidents() -> N
         [short_clip], {}, event_key="event-2", observed_at_epoch=1060.0
     )[0]
     third = attributor.admit(
-        [short_clip], {}, event_key="event-3", observed_at_epoch=1120.0
+        [short_clip], {}, event_key="event-3", observed_at_epoch=1000.0 + KNOWN_LONG_ENOUGH
     )[0]
 
     assert first.attribution.role is ObjectActivityRole.INDETERMINATE
@@ -889,7 +895,7 @@ def test_a_rejected_glitch_below_the_movement_threshold_is_still_still() -> None
     )
     roles = [
         attributor.admit([dict(sighting)], {}, event_key=f"event-{index}",
-                         observed_at_epoch=1000.0 + index * 60.0)[0].attribution.role
+                         observed_at_epoch=1000.0 + index * KNOWN_LONG_ENOUGH / 2)[0].attribution.role
         for index in range(3)
     ]
     assert roles[-1] is ObjectActivityRole.SCENE_CONTEXT
@@ -1142,3 +1148,263 @@ def test_another_vehicle_on_a_very_flat_footprint_is_not_absorbed(height_ratio, 
     assert admission.attribution.evidence.scene_context_footprint_match is False
     assert admission.attribution.role is ObjectActivityRole.ACTIVE
     assert remembered(attributor) == before
+
+
+# A subject must have been known for a minimum time before any rule may class
+# a sighting of it as scene context. Production: two cars became scene context
+# about a minute after they stopped, each after two prior sightings 30-60 s
+# apart, so a drop-off was background before it left.
+def minimum_known(tolerance: str) -> float:
+    from survng.app.stationary_policy import stationary_object_policy
+
+    return stationary_object_policy(tolerance).scene_memory_min_known_seconds
+
+
+def still_sightings(
+    attributor: ObjectActivityAttributor,
+    epochs: list[float],
+    *,
+    prefix: str = "still",
+    **values: object,
+) -> list:
+    return [
+        attributor.admit(
+            [observation(**values)], {}, event_key=f"{prefix}-{index}", observed_at_epoch=epoch,
+        )[0]
+        for index, epoch in enumerate(epochs)
+    ]
+
+
+# Every key the audit recorded before the minimum known time existed.
+EVIDENCE_KEYS_BEFORE_MINIMUM_KNOWN_TIME = {
+    "displacement_ratio", "path_ratio", "excursion_ratio", "motion_evidence_method",
+    "movement_threshold", "track_observations", "pretrigger_observations",
+    "posttrigger_observations", "robust_new_appearance", "zone_entry",
+    "ema_region_overlap", "ema_alignment_reliable", "credible_movement",
+    "stable_across_trigger", "scene_context_memory_match",
+    "scene_context_memory_sightings", "scene_context_memory_age_seconds", "reasons",
+    "scene_context_jitter_allowance_ratio", "scene_context_footprint_match",
+    "scene_context_footprint_sightings", "scene_context_jitter_absorbed",
+    "scene_context_jitter_raw_displacement_ratio",
+    "scene_context_jitter_isolated_points_rejected",
+    "scene_context_footprint_center_offset_ratio",
+}
+
+
+def test_the_minimum_known_time_is_a_few_minutes_and_high_is_quickest() -> None:
+    from survng.app.stationary_policy import ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS
+
+    low, balanced, high = (minimum_known(name) for name in ("low", "balanced", "high"))
+
+    assert low >= balanced >= high
+    assert 120.0 <= high and low <= 15 * 60.0
+    # Establishment does not know the camera's tolerance: it is never quicker.
+    assert ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS == low
+
+
+def test_a_car_seen_twice_within_a_minute_of_stopping_is_not_yet_scene_context() -> None:
+    attributor = ObjectActivityAttributor("enforce")
+
+    third = still_sightings(attributor, [1000.0, 1030.0, 1075.0])[2]
+
+    evidence = third.attribution.evidence
+    assert evidence.scene_context_memory_match is True
+    assert evidence.scene_context_memory_sightings == 2
+    # Exactly as an unknown subject: indeterminate and admitted.
+    assert third.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert evidence.reasons == ("insufficient_causal_evidence",)
+    assert third.admitted is True
+    assert third.counterfactual_suppressed is False
+    audit = evidence.as_dict()
+    assert EVIDENCE_KEYS_BEFORE_MINIMUM_KNOWN_TIME <= set(audit)
+    assert audit["scene_context_memory_known_seconds"] == 75.0
+    assert audit["scene_context_min_known_seconds"] == minimum_known("balanced")
+
+
+@pytest.mark.parametrize("tolerance", ["low", "balanced", "high"])
+def test_a_subject_is_scene_context_once_known_for_the_minimum(tolerance: str) -> None:
+    minimum = minimum_known(tolerance)
+    attributor = ObjectActivityAttributor("enforce", tolerance)
+    still_sightings(attributor, [1000.0, 1020.0, 1040.0])
+
+    before = attributor.admit(
+        [observation()], {}, event_key="before", observed_at_epoch=1000.0 + minimum - 1.0,
+    )[0]
+    at = attributor.admit(
+        [observation()], {}, event_key="at", observed_at_epoch=1000.0 + minimum,
+    )[0]
+
+    assert before.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert before.admitted is True
+    assert at.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert at.admitted is False
+    assert at.attribution.evidence.as_dict()["scene_context_memory_known_seconds"] == minimum
+
+
+def test_sightings_before_the_minimum_are_still_learned() -> None:
+    attributor = ObjectActivityAttributor("enforce")
+
+    results = still_sightings(attributor, [1000.0 + 20.0 * index for index in range(6)])
+
+    assert [item.attribution.evidence.scene_context_memory_sightings for item in results] == [
+        0, 1, 2, 3, 4, 5,
+    ]
+    assert all(item.admitted for item in results)
+    assert remembered(attributor) == [[f"still-{index}" for index in range(6)]]
+
+
+def test_a_delivery_that_leaves_within_the_minimum_is_never_ignored() -> None:
+    attributor = ObjectActivityAttributor("enforce")
+    # A van parked with its door open, seen still every 45 s for almost four minutes.
+    parked = still_sightings(attributor, [1000.0 + 45.0 * index for index in range(6)])
+
+    departure = attributor.admit(
+        [observation(temporal_center_displacement_ratio=0.05, temporal_center_path_ratio=0.08)],
+        {}, event_key="departure", observed_at_epoch=1240.0,
+    )[0]
+
+    assert [item.attribution.role for item in parked] == [ObjectActivityRole.INDETERMINATE] * 6
+    assert all(item.admitted for item in parked)
+    assert departure.attribution.role is ObjectActivityRole.ACTIVE
+    assert attributor.memory.count() == 0
+
+
+def parked_quickly(tolerance: str = "high", sightings: int = 8) -> ObjectActivityAttributor:
+    """Well established by count, all within the first 70 s."""
+    attributor = ObjectActivityAttributor("enforce", tolerance)
+    for index in range(sightings):
+        attributor.admit(
+            [night_car(0.001)], {}, event_key=f"parked-{index}",
+            observed_at_epoch=1000.0 + index * 10.0,
+        )
+    return attributor
+
+
+def test_the_established_rule_also_waits_for_the_minimum() -> None:
+    minimum = minimum_known("high")
+    attributor = parked_quickly()
+
+    early = attributor.admit(
+        [banded_car()], {}, event_key="early", observed_at_epoch=1000.0 + minimum - 1.0,
+    )[0]
+    late = attributor.admit(
+        [banded_car()], {}, event_key="late", observed_at_epoch=1000.0 + minimum,
+    )[0]
+
+    assert early.attribution.evidence.scene_context_memory_sightings == 8
+    assert early.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert early.admitted is True
+    assert late.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert late.attribution.evidence.reasons == (ESTABLISHED_REASON,)
+
+
+def test_sparse_jitter_also_waits_for_the_minimum() -> None:
+    minimum = minimum_known("high")
+    attributor = parked_quickly()
+    jitter = max(PRODUCTION_NIGHT_JITTER)
+
+    early = attributor.admit(
+        [night_car(jitter)], {}, event_key="early", observed_at_epoch=1000.0 + minimum - 1.0,
+    )[0]
+    late = attributor.admit(
+        [night_car(jitter)], {}, event_key="late", observed_at_epoch=1000.0 + minimum,
+    )[0]
+
+    assert early.attribution.role is not ObjectActivityRole.SCENE_CONTEXT
+    assert early.attribution.evidence.scene_context_jitter_absorbed is False
+    assert early.admitted is True
+    assert late.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert late.attribution.evidence.reasons == ("sparse_jitter_on_known_scene_context",)
+    assert late.attribution.evidence.as_dict()["scene_context_footprint_known_seconds"] == minimum
+
+
+def test_a_late_event_is_judged_by_how_long_the_subject_was_known_at_its_own_time() -> None:
+    minimum = minimum_known("balanced")
+    attributor = ObjectActivityAttributor("enforce")
+    still_sightings(attributor, [1000.0, 1010.0])
+    attributor.admit([observation()], {}, event_key="later", observed_at_epoch=1000.0 + 2 * minimum)
+
+    # Analysed after the later event, these two count only what came before them.
+    short = attributor.admit(
+        [observation()], {}, event_key="late-a", observed_at_epoch=1000.0 + minimum - 1.0,
+    )[0]
+    long = attributor.admit(
+        [observation()], {}, event_key="late-b", observed_at_epoch=1000.0 + minimum,
+    )[0]
+
+    assert short.attribution.evidence.scene_context_memory_sightings == 2
+    assert short.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert long.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+
+
+def test_trimmed_sightings_still_date_the_subject_from_its_first() -> None:
+    minimum = minimum_known("balanced")
+    attributor = ObjectActivityAttributor("enforce")
+    still_sightings(attributor, [1000.0 + 5.0 * index for index in range(20)])
+    subject = attributor.memory._subjects[0][1]
+    # Only the latest sixteen are kept; the first sighting still dates it.
+    assert len(subject.stable_event_keys) == 16
+    assert min(subject.sighting_epochs.values()) == 1020.0
+    assert subject.first_seen_epoch == 1000.0
+
+    admission = attributor.admit(
+        [observation()], {}, event_key="after", observed_at_epoch=1000.0 + minimum,
+    )[0]
+
+    assert admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+
+
+def test_merged_subjects_are_known_since_the_earliest_sighting_across_them() -> None:
+    minimum = minimum_known("balanced")
+    attributor = ObjectActivityAttributor("enforce")
+    left = {"x1": 100, "y1": 100, "x2": 300, "y2": 300}
+    right = {"x1": 160, "y1": 100, "x2": 360, "y2": 300}
+    middle = {"x1": 130, "y1": 100, "x2": 330, "y2": 300}
+    attributor.admit([observation(box=left)], {}, event_key="a1", observed_at_epoch=1000.0)
+    for key, epoch in (("b1", 1200.0), ("b2", 1210.0)):
+        attributor.admit([observation(box=right)], {}, event_key=key, observed_at_epoch=epoch)
+    assert attributor.memory.count() == 2
+
+    # Judged against the right-hand subject, known for 110 s; then merged.
+    first = attributor.admit(
+        [observation(box=middle)], {}, event_key="m", observed_at_epoch=1000.0 + minimum + 10.0,
+    )[0]
+    second = attributor.admit(
+        [observation(box=middle)], {}, event_key="n", observed_at_epoch=1000.0 + minimum + 20.0,
+    )[0]
+
+    assert first.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert attributor.memory.count() == 1
+    assert second.attribution.evidence.scene_context_memory_sightings == 4
+    assert second.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+
+
+def test_a_car_that_drives_off_and_comes_back_is_not_instantly_background() -> None:
+    minimum = minimum_known("balanced")
+    attributor = ObjectActivityAttributor("enforce")
+    parked = still_sightings(attributor, [1000.0 + 60.0 * index for index in range(11)])
+    assert parked[-1].attribution.role is ObjectActivityRole.SCENE_CONTEXT
+
+    # It drives off from its spot: the departure forgets the location.
+    departure = attributor.admit(
+        [observation(temporal_center_displacement_ratio=0.05, temporal_center_path_ratio=0.08)],
+        {}, event_key="departure", observed_at_epoch=1700.0,
+    )[0]
+    assert departure.attribution.role is ObjectActivityRole.ACTIVE
+    assert attributor.memory.count() == 0
+    # Twenty minutes later, well within the memory's TTL, it parks there again.
+    arrival = attributor.admit(
+        [observation(temporal_center_displacement_ratio=0.05, temporal_center_path_ratio=0.08)],
+        {}, event_key="arrival", observed_at_epoch=2900.0,
+    )[0]
+    back = still_sightings(
+        attributor, [2960.0 + 60.0 * index for index in range(5)], prefix="back",
+    )
+    settled = attributor.admit(
+        [observation()], {}, event_key="settled", observed_at_epoch=2960.0 + minimum,
+    )[0]
+
+    assert arrival.admitted is True
+    assert [item.attribution.role for item in back] == [ObjectActivityRole.INDETERMINATE] * 5
+    assert all(item.admitted for item in back)
+    assert settled.attribution.role is ObjectActivityRole.SCENE_CONTEXT
