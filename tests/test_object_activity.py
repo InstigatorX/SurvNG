@@ -1408,3 +1408,353 @@ def test_a_car_that_drives_off_and_comes_back_is_not_instantly_background() -> N
     assert [item.attribution.role for item in back] == [ObjectActivityRole.INDETERMINATE] * 5
     assert all(item.admitted for item in back)
     assert settled.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+
+
+# A remembered subject partly hidden. Production: with a car filling much of
+# the frame and people walking in front of it, the detected box's left edge
+# moved, fell below the memory match, and created a second subject while the
+# car was admitted again. These boxes are pixels in a 1000 x 1000 frame.
+BIG_CAR = {"x1": 200, "y1": 300, "x2": 900, "y2": 800}
+
+
+def car_cut_at(x1: float, **values: object) -> dict[str, object]:
+    """The remembered car with its left part hidden up to ``x1``."""
+    return observation(box={**BIG_CAR, "x1": x1}, **values)
+
+
+def person_between(x1: float, x2: float, *, y1: float = 250, y2: float = 850) -> dict[str, object]:
+    return observation(
+        label="person", box={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+        temporal_center_displacement_ratio=0.03, temporal_center_path_ratio=0.05,
+    )
+
+
+def in_frame(at: float, *items: dict[str, object]) -> list[dict[str, object]]:
+    """Detections from one frame: they may explain one another's hidden parts."""
+    for item in items:
+        item["frame_captured_at_epoch"] = at
+    return list(items)
+
+
+def parked_big_car(
+    tolerance: str = "balanced", sightings: int = 8, *, memory=None,
+) -> ObjectActivityAttributor:
+    attributor = ObjectActivityAttributor("enforce", tolerance, memory=memory)
+    for index in range(sightings):
+        attributor.admit(
+            [observation(box=dict(BIG_CAR))], {}, event_key=f"parked-{index}",
+            observed_at_epoch=1000.0 + index * 60.0,
+        )
+    return attributor
+
+
+def memory_state(attributor: ObjectActivityAttributor) -> list[tuple]:
+    return [
+        (subject.label, subject.box, list(subject.stable_event_keys), subject.first_seen_epoch)
+        for _, subject in attributor.memory._subjects
+    ]
+
+
+def test_a_remembered_car_partly_hidden_by_a_person_is_still_the_remembered_one() -> None:
+    attributor = parked_big_car()
+    before = memory_state(attributor)
+    car = car_cut_at(450)
+
+    car_admission, person_admission = attributor.admit(
+        in_frame(2000.0, car, person_between(300, 460)), {}, event_key="people",
+        observed_at_epoch=2000.0,
+    )
+
+    evidence = car_admission.attribution.evidence
+    assert evidence.scene_context_memory_match is True
+    assert evidence.scene_context_memory_sightings == 8
+    assert car_admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert car_admission.admitted is False
+    assert evidence.as_dict()["scene_context_occlusion_match"] is True
+    # The person walking in front is admitted as before.
+    assert person_admission.admitted is True
+    # No new subject, no new sighting, and the reference keeps its shape.
+    assert memory_state(attributor) == before
+
+
+def test_without_the_occluder_a_partial_box_is_judged_as_today() -> None:
+    attributor = parked_big_car()
+
+    admission = attributor.admit(
+        [car_cut_at(450, frame_captured_at_epoch=2000.0)], {}, event_key="alone",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    assert admission.attribution.evidence.scene_context_memory_match is False
+    assert admission.attribution.evidence.as_dict()["scene_context_occlusion_match"] is False
+    assert admission.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert admission.admitted is True
+    assert attributor.memory.count() == 2
+
+
+def test_an_occluder_from_another_frame_is_not_evidence() -> None:
+    attributor = parked_big_car()
+    car = car_cut_at(450, frame_captured_at_epoch=2000.0)
+    person = person_between(300, 460)
+    person["frame_captured_at_epoch"] = 2001.5
+
+    admission = attributor.admit([car, person], {}, event_key="apart", observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.evidence.scene_context_memory_match is False
+    assert attributor.memory.count() == 2
+
+
+def test_recorded_frames_with_people_in_front_keep_one_subject() -> None:
+    attributor = parked_big_car()
+    before = memory_state(attributor)
+    roles = []
+    # People walk across: the visible left edge moves on every frame.
+    for frame, (cut, left, right) in enumerate(
+        [(330, 200, 340), (450, 300, 460), (520, 340, 530), (450, 300, 460)]
+    ):
+        car = car_cut_at(cut, captured_at_epoch=2000.0 + frame)
+        person = person_between(left, right)
+        person["captured_at_epoch"] = 2000.0 + frame
+        attributor.stamp_recorded([car, person], event_key="walkers", observed_at_epoch=2000.0 + frame)
+        roles.append(car["activity_role"])
+
+    assert roles == ["scene_context"] * 4
+    assert memory_state(attributor) == before
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({"temporal_center_displacement_ratio": 0.05, "temporal_center_path_ratio": 0.08},
+         ObjectActivityRole.ACTIVE),
+        ({"temporal_zone_entry": True}, ObjectActivityRole.ACTIVE),
+        ({"temporal_robust_new_appearance": True, "temporal_pretrigger_observations": 0},
+         ObjectActivityRole.INDETERMINATE),
+    ],
+    ids=["credible_movement", "zone_entry", "robust_new_appearance"],
+)
+def test_an_occluded_sighting_keeps_every_movement_guard(change, expected) -> None:
+    attributor = parked_big_car()
+
+    admission = attributor.admit(
+        in_frame(2000.0, car_cut_at(450, **change), person_between(300, 460)), {},
+        event_key="guarded", observed_at_epoch=2000.0,
+    )[0]
+
+    assert admission.attribution.role is expected
+    assert admission.admitted is True
+
+
+def test_an_occluded_sighting_keeps_the_raw_displacement_guard() -> None:
+    attributor = parked_big_car(sightings=16)
+    # The motion estimate dropped the last sample, which shows a departure;
+    # within the event the car is otherwise in the band.
+    sighting = car_cut_at(
+        450,
+        temporal_track_observations=6,
+        temporal_center_displacement_ratio=0.004,
+        temporal_center_path_ratio=0.03,
+        temporal_motion={
+            "version": 2, "displacement_ratio": 0.004, "excursion_ratio": 0.03,
+            "raw_displacement_ratio": 0.05, "samples": 6, "isolated_points_rejected": 1,
+        },
+    )
+
+    admission = attributor.admit(
+        in_frame(2000.0, sighting, person_between(300, 460)), {}, event_key="raw",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    assert admission.attribution.role is not ObjectActivityRole.SCENE_CONTEXT
+    assert admission.admitted is True
+
+
+@pytest.mark.parametrize(
+    ("sightings", "known"),
+    [(1, True), (2, False)],
+    ids=["one_prior_sighting", "not_known_long_enough"],
+)
+def test_an_occluded_sighting_needs_the_same_priors_and_known_time(sightings, known) -> None:
+    attributor = ObjectActivityAttributor("enforce")
+    for index in range(sightings):
+        attributor.admit([observation(box=dict(BIG_CAR))], {}, event_key=f"seen-{index}",
+                         observed_at_epoch=1000.0 + index * 30.0)
+    at = 1000.0 + (KNOWN_LONG_ENOUGH if known else 90.0)
+
+    admission = attributor.admit(
+        in_frame(at, car_cut_at(450), person_between(300, 460)), {}, event_key="hidden",
+        observed_at_epoch=at,
+    )[0]
+
+    assert admission.attribution.evidence.as_dict()["scene_context_occlusion_match"] is True
+    assert admission.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert admission.admitted is True
+    # Still never a new subject or sighting.
+    assert attributor.memory.count() == 1
+    assert len(attributor.memory._subjects[0][1].stable_event_keys) == sightings
+
+
+# Adversarial: a different object must never be absorbed as the remembered
+# one partly hidden. Each ends as it does today, or stricter.
+
+def test_a_smaller_car_parked_inside_the_footprint_is_not_absorbed() -> None:
+    attributor = parked_big_car()
+    # Same height and bay, aligned with the right edge, 64% of the width.
+    smaller = car_cut_at(450)
+
+    alone = attributor.admit(in_frame(2000.0, smaller), {}, event_key="small",
+                             observed_at_epoch=2000.0)[0]
+    # A person beside it, covering too little of the empty part of the bay.
+    beside = attributor.admit(
+        in_frame(2060.0, car_cut_at(450), person_between(370, 455)), {}, event_key="small-2",
+        observed_at_epoch=2060.0,
+    )[0]
+
+    for admission in (alone, beside):
+        assert admission.attribution.evidence.as_dict()["scene_context_occlusion_match"] is False
+        assert admission.attribution.role is ObjectActivityRole.INDETERMINATE
+        assert admission.admitted is True
+
+
+def test_a_smaller_car_learned_after_the_remembered_one_left_keeps_its_own_subject() -> None:
+    attributor = parked_big_car()
+    # The big car leaves unseen; a smaller one parks in the bay and is learned.
+    for index in range(3):
+        attributor.admit([car_cut_at(450)], {}, event_key=f"small-{index}",
+                         observed_at_epoch=2000.0 + index * 60.0)
+    # Now someone stands in the empty part of the bay, covering it.
+    admission = attributor.admit(
+        in_frame(2200.0, car_cut_at(450), person_between(250, 460)), {}, event_key="person",
+        observed_at_epoch=2200.0,
+    )[0]
+
+    evidence = admission.attribution.evidence
+    assert evidence.as_dict()["scene_context_occlusion_match"] is False
+    assert evidence.scene_context_memory_sightings == 3
+    # Judged against its own subject, known for 200 s: not yet ignored.
+    assert admission.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert admission.admitted is True
+
+
+def test_a_car_pulling_out_with_less_in_view_each_sample_is_active() -> None:
+    attributor = parked_big_car()
+    pulling_out = car_cut_at(
+        600, temporal_center_displacement_ratio=0.2, temporal_center_path_ratio=0.2,
+    )
+
+    admission = attributor.admit(
+        in_frame(2000.0, pulling_out, person_between(450, 610)), {}, event_key="out",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.admitted is True
+
+
+def test_a_car_leaving_at_the_frame_edge_is_not_absorbed() -> None:
+    attributor = ObjectActivityAttributor("enforce")
+    edge = {"x1": 0, "y1": 300, "x2": 400, "y2": 700}
+    for index in range(4):
+        attributor.admit([observation(box=dict(edge))], {}, event_key=f"edge-{index}",
+                         observed_at_epoch=1000.0 + index * 200.0)
+    # Still within its event, only 60% of it is left in view at the edge.
+    leaving = attributor.admit(
+        in_frame(2000.0, observation(box={**edge, "x2": 240})), {}, event_key="leaving",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    assert leaving.attribution.evidence.as_dict()["scene_context_occlusion_match"] is False
+    assert leaving.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert leaving.admitted is True
+
+
+def test_a_car_passing_in_front_hides_the_remembered_one_but_is_not_absorbed() -> None:
+    attributor = parked_big_car()
+    before = memory_state(attributor)
+    passing = observation(
+        box={"x1": 0, "y1": 450, "x2": 480, "y2": 950},
+        temporal_center_displacement_ratio=0.06, temporal_center_path_ratio=0.08,
+    )
+
+    remembered_car, other = attributor.admit(
+        in_frame(2000.0, car_cut_at(470), passing), {}, event_key="traffic",
+        observed_at_epoch=2000.0,
+    )
+
+    assert remembered_car.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert other.attribution.role is ObjectActivityRole.ACTIVE
+    assert other.admitted is True
+    assert memory_state(attributor) == before
+
+
+def test_a_car_stopped_in_front_of_the_remembered_one_is_not_absorbed() -> None:
+    attributor = parked_big_car()
+    double_parked = observation(box={"x1": 0, "y1": 450, "x2": 480, "y2": 950})
+
+    _, other = attributor.admit(
+        in_frame(2000.0, car_cut_at(470), double_parked), {}, event_key="double",
+        observed_at_epoch=2000.0,
+    )
+
+    assert other.attribution.evidence.as_dict()["scene_context_occlusion_match"] is False
+    assert other.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert other.admitted is True
+
+
+def test_a_car_behind_the_remembered_one_is_not_absorbed() -> None:
+    attributor = parked_big_car()
+    behind = observation(box={"x1": 500, "y1": 150, "x2": 1000, "y2": 420})
+
+    remembered_car, other = attributor.admit(
+        in_frame(2000.0, observation(box=dict(BIG_CAR)), behind), {}, event_key="behind",
+        observed_at_epoch=2000.0,
+    )
+
+    assert remembered_car.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert other.attribution.evidence.scene_context_memory_match is False
+    assert other.attribution.role is ObjectActivityRole.INDETERMINATE
+
+
+def test_another_view_of_the_same_place_is_not_an_occluder() -> None:
+    attributor = parked_big_car()
+    # Two vehicle boxes inside the remembered footprint: neither explains
+    # the other as the remembered car partly hidden.
+    left = observation(box={**BIG_CAR, "x2": 480})
+    right = car_cut_at(470)
+
+    first, second = attributor.admit(in_frame(2000.0, left, right), {}, event_key="two",
+                                     observed_at_epoch=2000.0)
+
+    for admission in (first, second):
+        assert admission.attribution.evidence.as_dict()["scene_context_occlusion_match"] is False
+        assert admission.admitted is True
+
+
+def test_the_whole_remembered_car_in_view_means_a_partial_box_is_something_else() -> None:
+    attributor = parked_big_car()
+
+    whole, part = attributor.admit(
+        in_frame(2000.0, observation(box=dict(BIG_CAR)), car_cut_at(450), person_between(300, 460)),
+        {}, event_key="both", observed_at_epoch=2000.0,
+    )[:2]
+
+    assert whole.attribution.role is ObjectActivityRole.SCENE_CONTEXT
+    assert part.attribution.evidence.as_dict()["scene_context_occlusion_match"] is False
+    assert part.admitted is True
+
+
+def test_a_person_standing_inside_a_remembered_person_is_not_absorbed() -> None:
+    attributor = ObjectActivityAttributor("enforce", person_suppression="suppress")
+    seated = {"x1": 400, "y1": 300, "x2": 600, "y2": 800}
+    for index in range(4):
+        attributor.admit([observation(label="person", box=dict(seated))], {},
+                         event_key=f"seated-{index}", observed_at_epoch=1000.0 + index * 200.0)
+    standing = observation(label="person", box={**seated, "x1": 500})
+    bag = observation(label="suitcase", box={"x1": 390, "y1": 280, "x2": 510, "y2": 820})
+
+    admission = attributor.admit(in_frame(2000.0, standing, bag), {}, event_key="standing",
+                                 observed_at_epoch=2000.0)[0]
+
+    assert admission.attribution.evidence.as_dict()["scene_context_occlusion_match"] is False
+    assert admission.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert admission.admitted is True

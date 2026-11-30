@@ -1612,3 +1612,164 @@ def test_establishment_assigns_a_role_from_memory_only_after_the_minimum(source,
     assert late["status"] == "unsupported"
     assert late["reason"] == "stationary_scene_context"
     assert late_role == "scene_context"
+
+
+# Occlusion: a remembered car partly hidden is attached to that subject on
+# every path, and never reshapes the memory.
+def _big_car_attributor(memory, sightings=8):
+    from tests.test_object_activity import BIG_CAR
+
+    attributor = ObjectActivityAttributor("enforce", memory=memory, camera_id="gate")
+    for index in range(sightings):
+        attributor.admit([observation(box=dict(BIG_CAR))], {}, event_key=f"parked-{index}",
+                         observed_at_epoch=1000.0 + index * 60.0)
+    return attributor
+
+
+def _rows(store):
+    return [
+        {key: row[key] for key in ("label", "box_x1", "box_y1", "box_x2", "box_y2",
+                                   "first_seen_epoch", "sightings")}
+        for row in store.load_scene_context("gate")
+    ]
+
+
+_OCCLUDED_CAR = (0.45, 0.3, 0.9, 0.8)
+_PERSON_IN_FRONT = ("person", (0.3, 0.25, 0.46, 0.85))
+
+
+@pytest.mark.parametrize("epoch", [2000.0, 1000.0 + 7200.0, 1300.0, 990.0])
+def test_an_occluded_lookup_reads_the_same_from_every_source(epoch, tmp_path):
+    store = EventStore(tmp_path)
+    memory = store.scene_context_memory("gate")
+    in_process = _memory("memory", tmp_path)
+    _big_car_attributor(memory)
+    _big_car_attributor(in_process)
+    store._scene_context_memories.clear()
+    reloaded = store.scene_context_memory("gate")
+    snapshot = _snapshot(store)
+
+    def lookup(source):
+        return source.lookup(
+            camera_id="gate", label="car", box=_OCCLUDED_CAR, event_key="hidden",
+            observed_at_epoch=epoch, min_iou=0.72, ttl_seconds=7200.0,
+            occluders=[_PERSON_IN_FRONT],
+        )
+
+    found = lookup(memory)
+    assert found == lookup(in_process) == lookup(reloaded) == lookup(snapshot)
+    if epoch == 2000.0:
+        assert found is not None and found.occluded is True and found.prior_sightings == 8
+
+
+def test_an_occluded_sighting_refreshes_once_and_never_reshapes_the_ledger(tmp_path):
+    from tests.test_object_activity import car_cut_at, in_frame, person_between
+
+    store = EventStore(tmp_path)
+    memory = store.scene_context_memory("gate")
+    attributor = _big_car_attributor(memory)
+    rows = _rows(store)
+    written = memory.writes
+
+    for frame in range(3):
+        at = 2000.0 + frame
+        admission = attributor.admit(
+            in_frame(at, car_cut_at(450), person_between(300, 460)), {}, event_key="people",
+            observed_at_epoch=at,
+        )[0]
+        assert admission.attribution.role.value == "scene_context"
+
+    # One liveness refresh for the event, nothing else.
+    assert memory.writes == written + 1
+    assert _rows(store) == rows
+    assert store.load_scene_context("gate")[0]["last_seen_epoch"] == 2000.0
+    store._scene_context_memories.clear()
+    reloaded = store.scene_context_memory("gate")
+    assert [(s.box, s.stable_event_keys, s.last_seen_epoch) for s in reloaded._subjects] == [
+        (s.box, s.stable_event_keys, s.last_seen_epoch) for s in memory._subjects
+    ]
+
+
+@pytest.mark.parametrize("kind", ["memory", "durable"])
+def test_an_existing_duplicate_of_a_partly_hidden_car_collapses(kind, tmp_path):
+    from tests.test_object_activity import BIG_CAR, car_cut_at, in_frame, person_between
+
+    memory = _memory(kind, tmp_path)
+    attributor = _big_car_attributor(memory)
+    # Before occlusion was recognised, partial boxes became a second subject.
+    for index in range(2):
+        attributor.admit([car_cut_at(450)], {}, event_key=f"partial-{index}",
+                         observed_at_epoch=1500.0 + index * 30.0)
+    assert memory.count("gate") == 2
+    # The whole car is seen again after the duplicate appeared.
+    attributor.admit([observation(box=dict(BIG_CAR))], {}, event_key="whole",
+                     observed_at_epoch=1600.0)
+    whole = max(
+        (s for s in (memory._subjects if kind == "durable" else [s for _, s in memory._subjects])),
+        key=lambda s: len(s.stable_event_keys),
+    )
+    keys = list(whole.stable_event_keys)
+
+    admission = attributor.admit(
+        in_frame(2000.0, car_cut_at(450), person_between(300, 460)), {}, event_key="people",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    assert admission.attribution.evidence.scene_context_memory_sightings == 9
+    assert admission.attribution.role.value == "scene_context"
+    assert memory.count("gate") == 1
+    survivor = memory._subjects[0] if kind == "durable" else memory._subjects[0][1]
+    assert survivor.stable_event_keys == keys
+    if kind == "durable":
+        assert [row["sightings"] for row in memory._store.load_scene_context("gate")] == [keys]
+
+
+@pytest.mark.parametrize("kind", ["memory", "durable"])
+def test_a_smaller_car_that_replaced_the_remembered_one_is_not_collapsed(kind, tmp_path):
+    from tests.test_object_activity import car_cut_at, in_frame, person_between
+
+    memory = _memory(kind, tmp_path)
+    attributor = _big_car_attributor(memory)
+    for index in range(3):
+        attributor.admit([car_cut_at(450)], {}, event_key=f"small-{index}",
+                         observed_at_epoch=2000.0 + index * 60.0)
+
+    admission = attributor.admit(
+        in_frame(2200.0, car_cut_at(450), person_between(250, 460)), {}, event_key="person",
+        observed_at_epoch=2200.0,
+    )[0]
+
+    assert admission.attribution.evidence.scene_context_memory_sightings == 3
+    assert memory.count("gate") == 2
+
+
+@pytest.mark.parametrize("source", ["durable", "snapshot"])
+@pytest.mark.parametrize("hidden_by_person", [True, False])
+def test_establishment_knows_an_unstamped_car_partly_hidden(source, hidden_by_person, tmp_path):
+    store = EventStore(tmp_path)
+    attributor = ObjectActivityAttributor("enforce", memory=store.scene_context_memory("gate"),
+                                          camera_id="gate")
+    parked = {"x1": 90, "y1": 20, "x2": 150, "y2": 80}
+    for key, epoch in (("one", 1000.0), ("two", 1060.0)):
+        attributor.admit(
+            [observation(box=dict(parked), detection_frame_width=160, detection_frame_height=100)],
+            {}, event_key=key, observed_at_epoch=epoch,
+        )
+    labels = ["car", "person"] if hidden_by_person else ["car"]
+    boxes = [{**parked, "x1": 115}, {"x1": 100, "y1": 10, "x2": 118, "y2": 95}][:len(labels)]
+    samples = physical(labels, boxes)
+    # One frame: both detections in one sample.
+    sample = samples[0]
+    sample["observations"] = [item for each in samples for item in each["observations"]]
+    sample["metadata"]["activity_witnesses"] = []
+    at = 1000.0 + KNOWN_LONG_ENOUGH
+    memory = _snapshot(store) if source == "snapshot" else store.scene_context_memory("gate")
+
+    evaluate_scene_establishment(
+        [sample], policy=_enforcing(), notice={"source": "motion", "epoch": at},
+        scene_context_memory=memory, event_key="hidden", observed_at_epoch=at,
+    )
+
+    car = sample["observations"][0]
+    assert car.get("activity_role") == ("scene_context" if hidden_by_person else None)
+    assert store.scene_context_memory("gate").count("gate") == 1
