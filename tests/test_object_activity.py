@@ -1842,3 +1842,41 @@ def test_one_frame_without_the_occluder_does_not_switch_occlusion_off() -> None:
     # explained frame claims the car again and that duplicate collapses.
     assert seen == [(True, 1), (False, 2), (True, 1), (True, 1)]
     assert memory_state(attributor) == before
+
+
+def test_a_vehicle_arriving_into_part_of_a_remembered_footprint_forgets_it() -> None:
+    attributor = parked_big_car()
+    # The van leaves; its departure is seen only once it is out of the bay.
+    attributor.admit(
+        [observation(box={"x1": 0, "y1": 600, "x2": 200, "y2": 900},
+                     temporal_center_displacement_ratio=0.05, temporal_center_path_ratio=0.08)],
+        {}, event_key="departure", observed_at_epoch=1970.0,
+    )
+    assert attributor.memory.count() == 1
+    # A shorter car drives into the bay, well within three minutes.
+    arrival = attributor.admit(
+        [car_cut_at(450, temporal_center_displacement_ratio=0.05, temporal_center_path_ratio=0.08)],
+        {}, event_key="arrival", observed_at_epoch=2010.0,
+    )[0]
+    stopped = attributor.admit(
+        in_frame(2040.0, car_cut_at(450), person_between(250, 460)), {}, event_key="dropoff",
+        observed_at_epoch=2040.0,
+    )[0]
+
+    assert arrival.attribution.role is ObjectActivityRole.ACTIVE
+    assert stopped.attribution.evidence.as_dict()["scene_context_occlusion_match"] is False
+    assert stopped.attribution.role is ObjectActivityRole.INDETERMINATE
+    assert stopped.admitted is True
+
+
+def test_movement_short_of_leaving_does_not_forget_a_partly_hidden_vehicle() -> None:
+    attributor = parked_big_car()
+    before = memory_state(attributor)
+
+    # Credible but below the bound that forgets a location.
+    attributor.admit(
+        [car_cut_at(450, temporal_center_displacement_ratio=0.015, temporal_center_path_ratio=0.02)],
+        {}, event_key="shuffle", observed_at_epoch=2000.0,
+    )
+
+    assert memory_state(attributor) == before

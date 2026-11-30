@@ -1799,3 +1799,19 @@ def test_establishment_does_not_claim_for_a_vehicle_not_seen_whole_lately(source
     )
 
     assert sample["observations"][0].get("activity_role") is None
+
+
+def test_an_arrival_into_part_of_a_remembered_footprint_forgets_it_durably(tmp_path):
+    from tests.test_object_activity import car_cut_at
+
+    store = EventStore(tmp_path)
+    memory = store.scene_context_memory("gate")
+    attributor = _big_car_attributor(memory)
+
+    attributor.admit(
+        [car_cut_at(450, temporal_center_displacement_ratio=0.05, temporal_center_path_ratio=0.08)],
+        {}, event_key="arrival", observed_at_epoch=2010.0,
+    )
+
+    assert memory.count("gate") == 0
+    assert store.load_scene_context("gate") == []

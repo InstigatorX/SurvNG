@@ -25,8 +25,10 @@
   vehicle's sightings and known time and keeps every movement, zone-entry
   and new-appearance guard, but it never adds a sighting, moves the
   remembered box or creates a subject. Duplicates learned earlier from
-  partial boxes of one vehicle collapse. Stored evidence records
-  `scene_context_occlusion_match`.
+  partial boxes of one vehicle collapse, and a vehicle that moves out of or
+  into part of a remembered vehicle's place forgets it. Recognition depends
+  on a recent unobstructed sighting: a vehicle not seen whole for longer is
+  judged as before. Stored evidence records `scene_context_occlusion_match`.
 
 - **Fisheye cameras: flattened picture in Live and Timeline.** A camera that
   sends a round 180° picture (for example the Tapo D260) can be marked

@@ -532,6 +532,23 @@ def occlusion_explained(
     return length >= OCCLUDER_MIN_STRIP_FRACTION * (strip[1] - strip[0])
 
 
+def leaves_occluded_view(subject: SceneContextSubject, label: str, box: Box) -> bool:
+    """Whether movement that leaves a place, with this box, also leaves ``subject``.
+
+    Forgetting is symmetric with claiming: a vehicle box that could be
+    claimed as the subject partly hidden, when still, forgets it when it
+    moves out of or into that place, as a box matching the memory does. A
+    vehicle arriving into part of a remembered footprint after the
+    remembered one left unseen thus removes it instead of inheriting it.
+    This only ever forgets, so it fails open.
+    """
+    return bool(
+        label in OCCLUSION_SUBJECT_LABELS
+        and same_subject_label(subject.label, label)
+        and hidden_side(subject.box, box) is not None
+    )
+
+
 def _seen_until(subject: SceneContextSubject, observed_at_epoch: float) -> float:
     """The subject's latest still sighting at or before the event.
 
@@ -1112,7 +1129,9 @@ class InMemorySceneContextMemory:
                     and same_subject_label(subject.label, label)
                     and box_iou(subject.box, box) >= min_iou
                 )
-                if matches and invalidate_location:
+                if invalidate_location and stored_camera == camera_id and (
+                    matches or leaves_occluded_view(subject, label, box)
+                ):
                     continue
                 if matches:
                     revoke_sighting(subject, event_key)
@@ -1355,7 +1374,7 @@ class DurableSceneContextMemory:
                     same_subject_label(subject.label, label)
                     and box_iou(subject.box, box) >= min_iou
                 )
-                if matches and invalidate_location:
+                if invalidate_location and (matches or leaves_occluded_view(subject, label, box)):
                     subject.last_moved_epoch = subject.last_seen_epoch
                     self._delete(subject)
                     continue
