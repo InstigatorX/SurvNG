@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   cameraFisheyeLens,
+  clampFisheyeView,
   defaultFisheyeView,
   panFisheyeView,
   zoomFisheyeView,
@@ -134,6 +135,12 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
           redrawRef.current = true;
         }
         if (redrawRef.current && renderer.hasFrame()) {
+          // The limits of a view depend on the shape of the frame and of
+          // this canvas, which are only known here.
+          viewRef.current = clampFisheyeView(viewRef.current, lens, {
+            viewAspect: canvas.width / canvas.height,
+            frameAspect: renderer.frameAspect(),
+          });
           renderer.draw(viewRef.current, lens);
           redrawRef.current = false;
           if (!visible) { visible = true; setDrawn(true); }
