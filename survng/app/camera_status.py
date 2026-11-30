@@ -262,7 +262,9 @@ class CameraStatusService:
         fields = (
             "last_error", "last_connected_at", "last_poll_success_at",
             "last_poll_error", "last_poll_error_at", "retry_attempts",
-            "poll_timeouts", "poll_errors", "resubscriptions",
+            "poll_timeouts", "poll_errors", "poll_connection_drops",
+            "poll_drops_recovered", "duplicate_notifications",
+            "prompt_empty_poll_pauses", "resubscriptions",
             "notifications_received", "motion_events_received",
             "inactive_motion_events", "unrecognized_notifications",
             "callback_errors", "doorbell_notifications", "doorbell_presses",

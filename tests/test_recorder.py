@@ -377,6 +377,64 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(second, first)
         self.assertEqual(probe.call_count, 2)
 
+    def test_rejected_audio_copy_switches_the_next_start_to_aac(self) -> None:
+        """A G.711 camera whose codec go2rtc could not report: copy, fail, transcode."""
+        rejected = (
+            "[mp4 @ 0x5da8ffab5d40] Could not find tag for codec pcm_alaw in stream #1, "
+            "codec not currently supported in container\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")
+            with patch.object(
+                recorder,
+                "_probe_audio_stream",
+                return_value=AudioStreamInfo(known=False),
+            ):
+                self.assertEqual(
+                    recorder._audio_output_args(camera, "main"),
+                    ["-map", "0:a:0?", "-c:a", "copy"],
+                )
+                with self.assertLogs("survng.app.recorder", level="WARNING") as captured:
+                    recorder._monitor_ffmpeg_stderr(
+                        ("gate", "main"),
+                        Mock(pid=4321, stderr=iter([rejected, rejected])),
+                        recorder._audio_cache_key(camera, "main"),
+                    )
+                after = recorder._audio_output_args(camera, "main")
+                other_source = recorder._audio_output_args(camera, "live")
+
+        self.assertEqual(after, ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "64k"])
+        self.assertEqual(other_source, ["-map", "0:a:0?", "-c:a", "copy"])
+        self.assertEqual(
+            sum("cannot be copied into MP4" in line for line in captured.output),
+            1,
+        )
+        self.assertTrue(recorder._watchdog_wake.is_set())
+
+    def test_rejected_video_stream_does_not_change_audio_handling(self) -> None:
+        rejected_video = (
+            "[mp4 @ 0x1] Could not find tag for codec mjpeg in stream #0, "
+            "codec not currently supported in container\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")
+            with patch.object(
+                recorder,
+                "_probe_audio_stream",
+                return_value=AudioStreamInfo(known=False),
+            ):
+                with self.assertLogs("survng.app.recorder", level="WARNING"):
+                    recorder._monitor_ffmpeg_stderr(
+                        ("gate", "main"),
+                        Mock(pid=4321, stderr=iter([rejected_video])),
+                        recorder._audio_cache_key(camera, "main"),
+                    )
+                args = recorder._audio_output_args(camera, "main")
+
+        self.assertEqual(args, ["-map", "0:a:0?", "-c:a", "copy"])
+
     def test_recorder_starts_below_reserve_and_fails_over_only_when_full(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

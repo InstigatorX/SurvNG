@@ -29,6 +29,10 @@ LOGGER = logging.getLogger("survng.app.recorder")
 
 DTS_WARNING_WINDOW_SECONDS = 5.0
 DTS_WARNING_RESTART_COUNT = 12
+# Output stream #1 is the audio: the recorder maps video first (-map 0:v:0).
+_UNSUPPORTED_AUDIO_COPY = re.compile(
+    r"Could not find tag for codec (\S+) in stream #1\b.*not currently supported in container"
+)
 TIMESTAMP_ROLLOVER_LIMIT = 3
 TIMESTAMP_ROLLOVER_LIMIT_WINDOW_SECONDS = 300.0
 
@@ -223,7 +227,7 @@ class Recorder(RecordingIndexMixin):
             )
             threading.Thread(
                 target=self._monitor_ffmpeg_stderr,
-                args=(key, process),
+                args=(key, process, self._audio_cache_key(camera, source)),
                 name=f"recorder-stderr-{camera.id}-{source}",
                 daemon=True,
             ).start()
@@ -264,10 +268,13 @@ class Recorder(RecordingIndexMixin):
                 self._starting.discard(key)
         self.cleanup_duplicate_recorders({key})
 
+    @staticmethod
+    def _audio_cache_key(camera: CameraConfig, source: str) -> tuple[str, str, str]:
+        return (camera.id, source, camera.source_url(source))
+
     def audio_stream_info(self, camera: CameraConfig, source: str) -> AudioStreamInfo:
         """Cached go2rtc audio metadata; ``known=False`` when it cannot be read."""
-        source_url = camera.source_url(source)
-        cache_key = (camera.id, source, source_url)
+        cache_key = self._audio_cache_key(camera, source)
         with self._lock:
             info = self._audio_stream_cache.get(cache_key)
         if info is None:
@@ -326,7 +333,12 @@ class Recorder(RecordingIndexMixin):
         except (ValueError, TypeError):
             return AudioStreamInfo(known=False)
 
-    def _monitor_ffmpeg_stderr(self, key: RecorderKey, process: subprocess.Popen) -> None:
+    def _monitor_ffmpeg_stderr(
+        self,
+        key: RecorderKey,
+        process: subprocess.Popen,
+        audio_cache_key: tuple[str, str, str] | None = None,
+    ) -> None:
         if process.stderr is None:
             return
         dts_warnings: deque[float] = deque()
@@ -372,6 +384,42 @@ class Recorder(RecordingIndexMixin):
                 key[1],
                 redact_secret_text(line),
             )
+            if audio_cache_key is not None:
+                self._note_rejected_audio_copy(key, audio_cache_key, line)
+
+    def _note_rejected_audio_copy(
+        self,
+        key: RecorderKey,
+        audio_cache_key: tuple[str, str, str],
+        line: str,
+    ) -> None:
+        """Learn that copied audio cannot go into MP4 and transcode from the next start.
+
+        Unknown audio is copied, since most cameras send AAC. G.711
+        (pcm_alaw/pcm_mulaw) cannot be muxed into MP4: FFmpeg fails the
+        segment header and exits, and the watchdog restarts the recorder,
+        which then finds the codec in the cache and transcodes to AAC.
+        """
+        match = _UNSUPPORTED_AUDIO_COPY.search(line)
+        if match is None:
+            return
+        codec = match.group(1).strip().lower()
+        with self._lock:
+            cached = self._audio_stream_cache.get(audio_cache_key)
+            if cached is not None and cached.known and cached.codec == codec:
+                return
+            self._audio_stream_cache[audio_cache_key] = AudioStreamInfo(
+                known=True,
+                codec=codec,
+            )
+        LOGGER.warning(
+            "Recorder %s/%s: audio codec %s cannot be copied into MP4; "
+            "transcoding it to AAC from the next recorder start",
+            key[0],
+            key[1],
+            codec,
+        )
+        self._watchdog_wake.set()
 
     @staticmethod
     def _timestamp_warning_kind(line: str) -> str | None:

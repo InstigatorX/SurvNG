@@ -423,3 +423,383 @@ def test_the_restart_button_gets_through_while_a_manual_restart_is_required(monk
         main.APPLICATION_STOPPING.clear()
         main.RESTART_REQUIRED.clear()
         main.SERVER_RESTART_SCHEDULED = False
+
+
+# --- Dropped pull connections (Tapo): retry on the same subscription --------
+
+
+class _ClockedStop:
+    """Records each wait, advances a fake clock by it, stops after ``limit``."""
+
+    def __init__(self, limit: int) -> None:
+        self.waits: list[float] = []
+        self.now = 1000.0
+        self._limit = limit
+        self._set = False
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def wait(self, seconds: float) -> bool:
+        self.waits.append(seconds)
+        self.now += seconds
+        if len(self.waits) >= self._limit:
+            self._set = True
+        return self._set
+
+
+def _dropped_pull() -> Exception:
+    """What python-onvif raises: ONVIFError with the requests error as context."""
+    import http.client
+
+    from onvif.exceptions import ONVIFError
+
+    try:
+        try:
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+        except http.client.RemoteDisconnected as error:
+            raise requests.ConnectionError(("Connection aborted.", error)) from error
+    except requests.ConnectionError as error:
+        try:
+            raise ONVIFError(error)
+        except ONVIFError as wrapped:
+            return wrapped
+
+
+def _faulted_pull() -> Exception:
+    from onvif.exceptions import ONVIFError
+    from zeep.exceptions import Fault
+
+    try:
+        try:
+            raise Fault("Invalid subscription")
+        except Fault as error:
+            raise ONVIFError(error)
+    except ONVIFError as wrapped:
+        return wrapped
+
+
+def _run_pulls(outcomes, limit: int):
+    listener = OnvifEventListener(_camera(), Mock())
+    pullpoint = Mock()
+    pullpoint.PullMessages.side_effect = list(outcomes)
+    stop = _ClockedStop(limit)
+    with (
+        patch.object(listener, "_subscribe", return_value=pullpoint) as subscribe,
+        patch.object(listener, "_unsubscribe") as unsubscribe,
+        patch.object(listener, "_close_transport"),
+        patch("survng.app.onvif_events._monotonic", side_effect=lambda: stop.now),
+    ):
+        listener._run_until_stopped(listener._generation, stop)
+    return listener, stop, subscribe, unsubscribe
+
+
+def test_a_dropped_pull_is_retried_on_the_same_subscription(caplog):
+    answered = SimpleNamespace(NotificationMessage=[])
+    with caplog.at_level("DEBUG", logger="uvicorn.error"):
+        listener, stop, subscribe, unsubscribe = _run_pulls(
+            [_dropped_pull(), _dropped_pull(), answered, _faulted_pull()],
+            limit=4,
+        )
+    # Two short retries on one subscription; the instant empty answer pauses
+    # the next pull; then the fault resubscribes.
+    assert stop.waits == [0.25, 0.5, 0.5, 2.0]
+    assert subscribe.call_count == 1
+    assert listener.poll_connection_drops == 2
+    assert listener.poll_drops_recovered == 1
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    # The one rate-limited drop report, then the fault's resubscribe.
+    assert len(warnings) == 2
+    assert "dropped 1 event pull connection" in warnings[0]
+    assert "re-subscribing" in warnings[1]
+
+
+def _run_never_delivering(limit: int):
+    """Every pull drops; returns the fake-clock time of each subscribe."""
+    listener = OnvifEventListener(_camera(), Mock())
+    pullpoint = Mock()
+    pullpoint.PullMessages.side_effect = lambda *_a, **_k: (_ for _ in ()).throw(_dropped_pull())
+    stop = _ClockedStop(limit)
+    subscribed_at: list[float] = []
+
+    def subscribe(*_args, **_kwargs):
+        subscribed_at.append(stop.now)
+        return pullpoint
+
+    with (
+        patch.object(listener, "_subscribe", side_effect=subscribe),
+        patch.object(listener, "_unsubscribe") as unsubscribe,
+        patch.object(listener, "_close_transport"),
+        patch("survng.app.onvif_events._monotonic", side_effect=lambda: stop.now),
+    ):
+        listener._run_until_stopped(listener._generation, stop)
+    return listener, subscribed_at, unsubscribe
+
+
+def test_drops_resubscribe_only_after_two_minutes_without_a_successful_pull():
+    listener, subscribed_at, unsubscribe = _run_never_delivering(limit=70)
+    assert len(subscribed_at) == 2
+    # ~120 s of same-subscription retries, then the 2 s resubscribe wait.
+    assert 120.0 <= subscribed_at[1] - subscribed_at[0] <= 125.0
+    assert unsubscribe.call_count == 1
+
+
+def test_subscriptions_that_never_deliver_resubscribe_at_most_every_two_minutes():
+    listener, subscribed_at, unsubscribe = _run_never_delivering(limit=300)
+    gaps = [b - a for a, b in zip(subscribed_at, subscribed_at[1:])]
+    assert len(gaps) >= 3
+    assert all(120.0 <= gap <= 125.0 for gap in gaps)
+
+
+def test_a_fault_still_resubscribes_immediately():
+    listener, stop, subscribe, unsubscribe = _run_pulls(
+        [_faulted_pull(), _faulted_pull()], limit=2
+    )
+    # A successful subscribe resets the backoff, as before.
+    assert stop.waits == [2.0, 2.0]
+    assert subscribe.call_count == 2
+    assert listener.poll_connection_drops == 0
+
+
+def test_dropped_pull_warnings_are_rate_limited_per_camera(caplog):
+    answered = SimpleNamespace(NotificationMessage=[])
+    outcomes = []
+    for _ in range(30):
+        outcomes += [_dropped_pull(), answered]
+    with caplog.at_level("WARNING", logger="uvicorn.error"):
+        # Each drop retry and each instant empty answer waits: stop on the 30th drop.
+        listener, stop, subscribe, unsubscribe = _run_pulls(outcomes, limit=59)
+    warnings = [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()]
+    assert len(warnings) == 1
+    assert listener.poll_connection_drops == 30
+    assert listener.poll_drops_recovered == 29
+    assert subscribe.call_count == 1
+
+
+def test_connection_drops_are_told_apart_from_unreachable_and_faults():
+    assert OnvifEventListener._is_dropped_connection_error(_dropped_pull())
+    assert not OnvifEventListener._is_dropped_connection_error(_faulted_pull())
+    refused = requests.ConnectionError(
+        "Failed to establish a new connection: [Errno 111] Connection refused"
+    )
+    assert not OnvifEventListener._is_dropped_connection_error(refused)
+    assert not OnvifEventListener._is_dropped_connection_error(requests.ReadTimeout("Read timed out"))
+
+
+def test_a_long_drop_streak_resubscribes_when_the_renew_check_fails():
+    listener = OnvifEventListener(_camera(), Mock())
+    pullpoint = Mock()
+    pullpoint.PullMessages.side_effect = lambda *_a, **_k: (_ for _ in ()).throw(_dropped_pull())
+    stop = _ClockedStop(14)
+    subscribed_at: list[float] = []
+
+    def subscribe(*_args, generation=None, **_kwargs):
+        subscribed_at.append(stop.now)
+        with listener._lifecycle_lock:
+            listener._subscription_manager = Mock()
+            listener._subscription_generation = generation
+        return pullpoint
+
+    with (
+        patch.object(listener, "_subscribe", side_effect=subscribe),
+        patch.object(listener, "_unsubscribe"),
+        patch.object(listener, "_close_transport"),
+        patch.object(listener, "_subscription_renewal_due", return_value=False),
+        patch.object(listener, "_renew_subscription_with_retries", return_value=False) as renew,
+        patch("survng.app.onvif_events._monotonic", side_effect=lambda: stop.now),
+    ):
+        listener._run_until_stopped(listener._generation, stop)
+    assert renew.call_count >= 1
+    assert len(subscribed_at) >= 2
+    # Resubscribed after the 10th drop (~11.75 s), long before the 120 s window.
+    assert subscribed_at[1] - subscribed_at[0] < 20.0
+
+
+def test_a_passing_renew_check_keeps_the_subscription():
+    listener = OnvifEventListener(_camera(), Mock())
+    pullpoint = Mock()
+    pullpoint.PullMessages.side_effect = lambda *_a, **_k: (_ for _ in ()).throw(_dropped_pull())
+    stop = _ClockedStop(25)
+
+    def subscribe(*_args, generation=None, **_kwargs):
+        with listener._lifecycle_lock:
+            listener._subscription_manager = Mock()
+            listener._subscription_generation = generation
+        return pullpoint
+
+    with (
+        patch.object(listener, "_subscribe", side_effect=subscribe) as subscribe_mock,
+        patch.object(listener, "_unsubscribe"),
+        patch.object(listener, "_close_transport"),
+        patch.object(listener, "_subscription_renewal_due", return_value=False),
+        patch.object(listener, "_renew_subscription_with_retries", return_value=True) as renew,
+        patch("survng.app.onvif_events._monotonic", side_effect=lambda: stop.now),
+    ):
+        listener._run_until_stopped(listener._generation, stop)
+    assert renew.call_count == 2  # after drops 10 and 20
+    assert subscribe_mock.call_count == 1
+
+
+def test_connected_stays_true_while_drops_are_retried():
+    states: list[bool] = []
+    listener = OnvifEventListener(_camera(), Mock())
+    pullpoint = Mock()
+
+    def pull(*_args, **_kwargs):
+        states.append(listener.connected)
+        raise _dropped_pull()
+
+    pullpoint.PullMessages.side_effect = pull
+    stop = _ClockedStop(5)
+    with (
+        patch.object(listener, "_subscribe", return_value=pullpoint),
+        patch.object(listener, "_unsubscribe"),
+        patch.object(listener, "_close_transport"),
+        patch("survng.app.onvif_events._monotonic", side_effect=lambda: stop.now),
+    ):
+        listener._run_until_stopped(listener._generation, stop)
+    assert states == [True] * 5
+    assert listener.connected is True
+    assert "retrying on the same subscription" in listener.last_error
+
+
+def test_a_stop_during_a_drop_wait_ends_the_worker_without_another_pull():
+    listener, stop, subscribe, unsubscribe = _run_pulls([_dropped_pull(), _dropped_pull()], limit=1)
+    assert stop.waits == [0.25]
+    assert subscribe.call_count == 1
+
+
+def test_the_dropped_pull_warning_returns_after_the_interval(caplog):
+    listener = OnvifEventListener(_camera(), Mock())
+    now = {"t": 1000.0}
+    with (
+        caplog.at_level("DEBUG", logger="uvicorn.error"),
+        patch("survng.app.onvif_events._monotonic", side_effect=lambda: now["t"]),
+    ):
+        listener._log_dropped_poll(1, "first")
+        now["t"] = 1100.0
+        listener._log_dropped_poll(1, "suppressed")
+        now["t"] = 1301.0
+        listener._log_dropped_poll(1, "third")
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    debug = [r.getMessage() for r in caplog.records if r.levelname == "DEBUG"]
+    assert len(warnings) == 2
+    assert "dropped 1 event pull connection" in warnings[0]
+    # The suppressed drop is counted in the next report.
+    assert "dropped 2 event pull connection" in warnings[1]
+    assert any("suppressed" in line for line in debug)
+
+
+def test_a_truncated_response_is_a_dropped_connection_too():
+    import http.client
+
+    try:
+        try:
+            raise http.client.IncompleteRead(b"partial", 100)
+        except http.client.IncompleteRead as error:
+            raise requests.exceptions.ChunkedEncodingError(("Connection broken", error)) from error
+    except requests.exceptions.ChunkedEncodingError as error:
+        broken = error
+    assert OnvifEventListener._is_dropped_connection_error(broken)
+
+
+# --- Re-sent notifications (Tapo): deliver once, pace instant empty answers ---
+
+
+_MOTION_TOPIC = "tns1:RuleEngine/CellMotionDetector/Motion"
+
+
+def _motion_notice(active: bool, utc: str | None = "2026-11-30T02:46:48Z"):
+    stamp = f' UtcTime="{utc}"' if utc else ""
+    value = "true" if active else "false"
+    return SimpleNamespace(
+        Topic=_MOTION_TOPIC,
+        Message=(
+            f'<tt:Message{stamp} PropertyOperation="Changed"><tt:Data>'
+            f'<tt:SimpleItem Name="IsMotion" Value="{value}"/></tt:Data></tt:Message>'
+        ),
+    )
+
+
+def _pulled(*notices):
+    return SimpleNamespace(NotificationMessage=list(notices))
+
+
+def _run_notices(outcomes, limit: int, *, pull_seconds: float = 0.0):
+    """Pulls answered after ``pull_seconds`` on the fake clock."""
+    on_motion = Mock()
+    listener = OnvifEventListener(_camera(), on_motion)
+    pending = list(outcomes)
+    stop = _ClockedStop(limit)
+
+    def pull(*_args, **_kwargs):
+        stop.now += pull_seconds
+        outcome = pending.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    pullpoint = Mock()
+    pullpoint.PullMessages.side_effect = pull
+    with (
+        patch.object(listener, "_subscribe", return_value=pullpoint),
+        patch.object(listener, "_unsubscribe"),
+        patch.object(listener, "_close_transport"),
+        patch("survng.app.onvif_events._monotonic", side_effect=lambda: stop.now),
+    ):
+        listener._run_until_stopped(listener._generation, stop)
+    return listener, stop, on_motion
+
+
+def test_resent_copies_are_delivered_once_and_the_next_pull_is_paced():
+    start, end = _motion_notice(True), _motion_notice(False, "2026-11-30T02:46:49Z")
+    listener, stop, on_motion = _run_notices(
+        [_pulled(start), _pulled(start), _pulled(start), _pulled(end),
+         _pulled(end), _faulted_pull()],
+        limit=4,
+    )
+    assert [call.kwargs["active"] for call in on_motion.call_args_list] == [True, False]
+    assert listener.duplicate_notifications == 3
+    assert listener.notifications_received == 2
+    assert listener.motion_events_received == 1
+    # Only the instant pulls that brought nothing new wait before the next pull.
+    assert stop.waits == [0.5, 0.5, 0.5, 2.0]
+    assert listener.prompt_empty_poll_pauses == 3
+
+
+def test_a_new_motion_start_after_an_end_is_delivered():
+    first = _motion_notice(True, "2026-11-30T02:46:48Z")
+    end = _motion_notice(False, "2026-11-30T02:46:49Z")
+    again = _motion_notice(True, "2026-11-30T02:46:50Z")
+    listener, stop, on_motion = _run_notices(
+        [_pulled(first, end), _pulled(again), _faulted_pull()], limit=1
+    )
+    assert [call.kwargs["active"] for call in on_motion.call_args_list] == [True, False, True]
+    assert listener.duplicate_notifications == 0
+    assert stop.waits == [2.0]
+
+
+def test_untimestamped_repeats_are_still_delivered():
+    notice = _motion_notice(True, utc=None)
+    listener, stop, on_motion = _run_notices(
+        [_pulled(notice), _pulled(notice), _faulted_pull()], limit=1
+    )
+    assert on_motion.call_count == 2
+    assert listener.duplicate_notifications == 0
+
+
+def test_copies_older_than_the_repeat_window_are_delivered_again():
+    notice = _motion_notice(True)
+    listener, stop, on_motion = _run_notices(
+        [_pulled(notice), _pulled(notice), _faulted_pull()], limit=1, pull_seconds=31.0
+    )
+    assert on_motion.call_count == 2
+
+
+def test_a_held_empty_pull_is_not_paced():
+    # Spec-following cameras hold an empty pull for the whole timeout.
+    listener, stop, on_motion = _run_notices(
+        [_pulled(), _pulled(), _faulted_pull()], limit=1, pull_seconds=5.0
+    )
+    assert stop.waits == [2.0]
+    assert listener.prompt_empty_poll_pauses == 0

@@ -6,7 +6,7 @@ import random
 import re
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -45,6 +45,37 @@ STOP_FORCE_SECONDS = 5
 # Small, because fleet stops wait on cameras one after another.
 STOP_INTERRUPTED_MIN_SECONDS = 0.05
 MAX_POLL_FAILURES = 6
+# Some cameras (Tapo) close a PullMessages connection without a response in
+# bursts while the subscription stays valid. The pull is retried on the same
+# subscription: resubscribing drops the events the camera has queued, and
+# frequent subscription churn makes these cameras worse.
+POLL_DROP_RETRY_SECONDS = (0.25, 0.5, 1.0, 2.0)
+POLL_DROP_RESUBSCRIBE_SECONDS = 120.0
+# A long drop streak checks the subscription with Renew: a camera that lost it
+# without sending a Fault is resubscribed then instead of after the full window.
+POLL_DROP_RENEW_CHECK_EVERY = 10
+POLL_DROP_LOG_INTERVAL_SECONDS = 300.0
+# Some cameras (Tapo) do not consume pulled messages: for about a second every
+# pull returns the newest message again, answered at once. A timestamped
+# message identical to one seen recently carries no new information.
+NOTIFICATION_REPEAT_WINDOW_SECONDS = 30.0
+NOTIFICATION_REPEAT_MEMORY = 256
+# A pull answered at once with nothing new would otherwise loop at network
+# speed; spec-following cameras hold an empty pull for the whole timeout.
+POLL_PROMPT_ANSWER_SECONDS = 1.0
+POLL_REPEAT_PAUSE_SECONDS = 0.5
+DROPPED_CONNECTION_WORDS = (
+    "remote end closed connection",
+    "remotedisconnected",
+    "connection aborted",
+    "connection reset",
+    "connectionreseterror",
+    "connectionabortederror",
+    "brokenpipeerror",
+    "protocolerror",
+    "incompleteread",
+    "connection broken",
+)
 TIMEOUT_WORDS = ("timed out", "timeout", "read timed out", "operation timed out")
 PULLPOINT_NAMESPACE = "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription"
 SUBSCRIPTION_MANAGER_BINDING = "{http://www.onvif.org/ver10/events/wsdl}SubscriptionManagerBinding"
@@ -82,6 +113,11 @@ REOLINK_MOTION_TOPICS = frozenset({
 # manager reload replaces the listener objects while these may still run.
 _ABANDONED_LOCK = threading.Lock()
 _ABANDONED: dict[str, list[threading.Thread]] = {}
+
+
+def _monotonic() -> float:
+    """Poll-loop clock; a seam for tests."""
+    return time.monotonic()
 
 
 def _record_abandoned(camera_id: str, thread: threading.Thread) -> int:
@@ -235,6 +271,15 @@ class OnvifEventListener:
         self.retry_attempts = 0
         self.poll_timeouts = 0
         self.poll_errors = 0
+        # Dropped pull connections retried on the same subscription, and the
+        # drop streaks that ended in a successful pull.
+        self.poll_connection_drops = 0
+        self.poll_drops_recovered = 0
+        self.duplicate_notifications = 0
+        self.prompt_empty_poll_pauses = 0
+        self._recent_notifications: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._drop_log_at: float | None = None
+        self._drops_since_log = 0
         self.resubscriptions = 0
         self.notifications_received = 0
         self.motion_events_received = 0
@@ -562,6 +607,8 @@ class OnvifEventListener:
                 continue
 
             failures = 0
+            drops = 0
+            last_pull_ok = _monotonic()
             planned_resubscription = False
             while not stop_event.is_set() and self._generation_matches(generation):
                 if self._subscription_renewal_due():
@@ -584,6 +631,8 @@ class OnvifEventListener:
                         pullpoint = overlapped
                         capture = self._capture_of(pullpoint)
                         failures = 0
+                        drops = 0
+                        last_pull_ok = _monotonic()
                         retry_delay = RETRY_INITIAL_SECONDS
                         continue
                     planned_resubscription = True
@@ -591,6 +640,7 @@ class OnvifEventListener:
                 try:
                     if capture is not None:
                         capture.clear()
+                    pull_started = _monotonic()
                     response = pullpoint.PullMessages(
                         {"Timeout": f"PT{PULL_TIMEOUT_SECONDS}S", "MessageLimit": 10}
                     )
@@ -603,6 +653,10 @@ class OnvifEventListener:
                     )
                     self._record_subscription_times(response)
                     failures = 0
+                    if drops:
+                        self.poll_drops_recovered += 1
+                        drops = 0
+                    last_pull_ok = _monotonic()
                     self.connected = True
                     self.last_error = ""
                     self.last_poll_success_at = datetime.now(timezone.utc).isoformat()
@@ -617,6 +671,7 @@ class OnvifEventListener:
                         parsed_notifications,
                         raw_notifications,
                     )
+                    delivered = 0
                     for notification, raw_notification in notification_inputs:
                         # A stopped (or retired) worker delivers nothing more.
                         if stop_event.is_set() or not self._generation_matches(generation):
@@ -625,6 +680,10 @@ class OnvifEventListener:
                             notification, raw_notification
                         )
                         event_at = self._event_time(notification, message)
+                        if self._is_repeated_notification(topic, message, event_at):
+                            self.duplicate_notifications += 1
+                            continue
+                        delivered += 1
                         received_at = datetime.now(timezone.utc)
                         self.notifications_received += 1
                         self.last_event_at = received_at.isoformat()
@@ -724,6 +783,13 @@ class OnvifEventListener:
                                 message,
                                 received_at,
                             )
+                    if (
+                        not delivered
+                        and _monotonic() - pull_started < POLL_PROMPT_ANSWER_SECONDS
+                    ):
+                        self.prompt_empty_poll_pauses += 1
+                        if stop_event.wait(POLL_REPEAT_PAUSE_SECONDS):
+                            return
                 except Exception as exc:
                     if stop_event.is_set() or not self._generation_matches(generation):
                         return
@@ -744,6 +810,62 @@ class OnvifEventListener:
                             MAX_POLL_FAILURES,
                             error_text[:200],
                         )
+                    elif self._is_dropped_connection_error(exc):
+                        drops += 1
+                        self.poll_errors += 1
+                        self.poll_connection_drops += 1
+                        stalled_for = _monotonic() - last_pull_ok
+                        if stalled_for >= POLL_DROP_RESUBSCRIBE_SECONDS:
+                            self.connected = False
+                            self.retry_attempts += 1
+                            self.last_error = (
+                                f"no successful poll for {stalled_for:.0f}s; "
+                                f"re-subscribing: {error_text[:200]}"
+                            )
+                            LOGGER.warning(
+                                "re-subscribing to ONVIF events for %s after %.0f s "
+                                "without a successful poll (%s dropped connections): %s",
+                                self.camera.id,
+                                stalled_for,
+                                drops,
+                                error_text[:200],
+                            )
+                            break
+                        if (
+                            drops % POLL_DROP_RENEW_CHECK_EVERY == 0
+                            and self._has_subscription_manager(generation)
+                            and not self._renew_subscription_with_retries(
+                                generation, stop_event
+                            )
+                        ):
+                            if stop_event.is_set() or not self._generation_matches(generation):
+                                return
+                            self.connected = False
+                            self.retry_attempts += 1
+                            self.last_error = (
+                                f"subscription failed its renew check after {drops} "
+                                f"dropped polls; re-subscribing: {error_text[:200]}"
+                            )
+                            LOGGER.warning(
+                                "re-subscribing to ONVIF events for %s: the subscription "
+                                "failed its renew check after %s dropped polls",
+                                self.camera.id,
+                                drops,
+                            )
+                            break
+                        self.connected = True
+                        self.last_error = (
+                            "poll connection dropped; retrying on the same "
+                            f"subscription ({drops}): {error_text[:200]}"
+                        )
+                        self._log_dropped_poll(drops, error_text)
+                        if stop_event.wait(
+                            POLL_DROP_RETRY_SECONDS[
+                                min(drops, len(POLL_DROP_RETRY_SECONDS)) - 1
+                            ]
+                        ):
+                            return
+                        continue
                     else:
                         self.poll_errors += 1
                         self.connected = False
@@ -901,6 +1023,38 @@ class OnvifEventListener:
             max(SUBSCRIPTION_RENEW_MIN_MARGIN_SECONDS, granted * 0.2),
         )
         return remaining <= margin
+
+    def _is_repeated_notification(
+        self, topic: str, message: str, event_at: datetime | None
+    ) -> bool:
+        """True for a re-sent copy of a recent timestamped notification.
+
+        Only timestamped messages are compared: without the camera's time,
+        identical payloads can be distinct events (a repeated button press).
+        """
+        if event_at is None:
+            return False
+        now = _monotonic()
+        recent = self._recent_notifications
+        while recent:
+            oldest_key, seen_at = next(iter(recent.items()))
+            if now - seen_at <= NOTIFICATION_REPEAT_WINDOW_SECONDS and len(
+                recent
+            ) <= NOTIFICATION_REPEAT_MEMORY:
+                break
+            del recent[oldest_key]
+        key = (topic, message)
+        if key in recent:
+            return True
+        recent[key] = now
+        return False
+
+    def _has_subscription_manager(self, generation: int) -> bool:
+        with self._lifecycle_lock:
+            return (
+                self._subscription_manager is not None
+                and self._subscription_generation in {None, generation}
+            )
 
     def _renew_subscription(
         self,
@@ -1272,6 +1426,54 @@ class OnvifEventListener:
             text += " " + " ".join(item.__name__.lower() for item in type(current).__mro__)
             current = current.__cause__ or current.__context__
         return any(word in text for word in UNREACHABLE_WORDS)
+
+    @classmethod
+    def _is_dropped_connection_error(cls, exc: Exception) -> bool:
+        """The camera closed or reset an established pull connection.
+
+        Not a SOAP fault (the subscription may be gone: resubscribe) and not
+        an endpoint that refuses connections (handled as unreachable).
+        python-onvif wraps the transport error in ONVIFError as __context__.
+        """
+        if cls._is_unreachable_error(exc):
+            return False
+        text = f"{type(exc).__name__} {exc}".lower()
+        current: BaseException | None = exc
+        for _ in range(8):
+            if current is None:
+                break
+            names = [item.__name__.lower() for item in type(current).__mro__]
+            if "fault" in names:
+                return False
+            text += f" {' '.join(names)} {current}".lower()
+            current = current.__cause__ or current.__context__
+        return any(word in text for word in DROPPED_CONNECTION_WORDS)
+
+    def _log_dropped_poll(self, drops: int, error_text: str) -> None:
+        """One WARNING per camera per interval; each retry is DEBUG."""
+        now = _monotonic()
+        self._drops_since_log += 1
+        if (
+            self._drop_log_at is not None
+            and now - self._drop_log_at < POLL_DROP_LOG_INTERVAL_SECONDS
+        ):
+            LOGGER.debug(
+                "ONVIF pull connection dropped by %s; retry %s on the same subscription: %s",
+                self.camera.id,
+                drops,
+                error_text[:200],
+            )
+            return
+        LOGGER.warning(
+            "ONVIF camera %s dropped %s event pull connection(s) since the last report; "
+            "retrying on the same subscription (%s drop streaks recovered so far): %s",
+            self.camera.id,
+            self._drops_since_log,
+            self.poll_drops_recovered,
+            error_text[:200],
+        )
+        self._drop_log_at = now
+        self._drops_since_log = 0
 
     def _is_timeout_error(self, exc: Exception) -> bool:
         text = str(exc).lower()
