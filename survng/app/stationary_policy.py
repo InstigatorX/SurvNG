@@ -6,6 +6,35 @@ from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
 
+# How long a remembered subject must have been known, at the event's own
+# time, before any rule may class a sighting of it as scene context. A
+# sighting is one event key, and several events can occur within seconds of
+# each other: on a live host two cars became scene context about a minute
+# after they stopped, each after two prior sightings 30-60 s apart, and a
+# returning car within 50 s of arriving. Counting sightings alone therefore
+# ignored a drop-off before it left.
+#
+# The minimum is a few minutes: long enough that a drop-off, a pickup or a
+# parcel delivery (typically one to four minutes at the kerb) leaves before
+# it is ignored, short enough that a car parked for the evening stops raising
+# incidents soon. Until then the subject is treated exactly as an unknown one
+# (indeterminate, admitted), so a newly parked vehicle raises on every
+# trigger for this long. "low" tolerates the least stillness, so it waits
+# longest and also covers a longer service visit; "high" is quickest to
+# ignore and still covers a drop-off.
+SCENE_MEMORY_MIN_KNOWN_SECONDS_LOW = 10 * 60.0
+SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED = 5 * 60.0
+SCENE_MEMORY_MIN_KNOWN_SECONDS_HIGH = 3 * 60.0
+# Establishment assigns a role to an unstamped box from the memory without
+# knowing the camera's tolerance (its policy snapshot does not record it). It
+# uses the longest minimum, so it is never quicker than live attribution.
+ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS = max(
+    SCENE_MEMORY_MIN_KNOWN_SECONDS_LOW,
+    SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED,
+    SCENE_MEMORY_MIN_KNOWN_SECONDS_HIGH,
+)
+
+
 class _MovementThresholds(Protocol):
     @property
     def movement_threshold(self) -> float: ...
@@ -43,6 +72,7 @@ class StationaryObjectPolicy:
     scene_memory_ttl_seconds: float = 2 * 60 * 60
     scene_memory_min_iou: float = 0.72
     scene_memory_min_prior_sightings: int = 2
+    scene_memory_min_known_seconds: float = SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -71,14 +101,17 @@ _POLICIES = {
     "low": StationaryObjectPolicy(
         "low", 12.0, 0.03, 0.006, 0.015, 0.012, 0.18, 0.035, 0.0015, 0.004,
         0.25, 0.5,
+        scene_memory_min_known_seconds=SCENE_MEMORY_MIN_KNOWN_SECONDS_LOW,
     ),
     "balanced": StationaryObjectPolicy(
         "balanced", 8.0, 0.05, 0.01, 0.025, 0.025, 0.32, 0.065, 0.0025, 0.006,
         0.45, 0.7,
+        scene_memory_min_known_seconds=SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED,
     ),
     "high": StationaryObjectPolicy(
         "high", 5.0, 0.08, 0.02, 0.05, 0.045, 0.45, 0.12, 0.004, 0.01,
         0.6, 0.8,
+        scene_memory_min_known_seconds=SCENE_MEMORY_MIN_KNOWN_SECONDS_HIGH,
     ),
 }
 

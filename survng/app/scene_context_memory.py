@@ -14,7 +14,10 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Iterable, Iterator, Mapping, Protocol
+from typing import Any, Iterable, Iterator, Mapping, Protocol, Sequence
+
+from .object_motion import MINIMUM_TRACKING_MATCH_IOU
+from .stationary_policy import SCENE_MEMORY_MIN_KNOWN_SECONDS_HIGH
 
 
 # Detectors routinely flip one vehicle between these classes from one incident
@@ -28,6 +31,52 @@ INTERCHANGEABLE_SUBJECT_LABELS = frozenset({"car", "truck", "bus"})
 # match it, while a subject that has genuinely settled into a slightly
 # different box is followed within a handful of sightings.
 REFERENCE_BOX_WEIGHT = 0.2
+
+Box = tuple[float, float, float, float]
+# Another detection in the same frame: its label and normalized box.
+Occluder = tuple[str, Box]
+
+# A remembered subject partly hidden, such as a parked car with people
+# walking in front of it, is detected with a smaller box that falls below the
+# memory match. Such a sighting is recognised as that subject only when the
+# subject's hiding is explained, never by overlap alone:
+#
+# Only rigid subjects. The test below assumes that the visible part of a
+# remembered box is itself a box sharing its unhidden edges. A vehicle keeps
+# its shape; a person's box changes with posture, so a smaller person box
+# inside a remembered one is as likely another person or a change of pose.
+OCCLUSION_SUBJECT_LABELS = INTERCHANGEABLE_SUBJECT_LABELS
+# At least half of the remembered box must still be in view. For a box held
+# inside the reference, IoU is exactly the visible fraction of its area, and
+# 0.5 is the tracker's own test that two boxes are one object.
+OCCLUSION_MIN_VISIBLE_IOU = MINIMUM_TRACKING_MATCH_IOU
+# The observed box must lie within the reference and share three of its
+# edges within the footprint bound of round 3 for the reference box (see
+# occlusion_edge_tolerance); exactly one side is drawn in by more than that.
+# One hidden side is how a vehicle is cut by someone or something in front of
+# it; a box drawn in on two opposite sides is a smaller object in the middle,
+# and on two adjacent sides it could be either.
+#
+# The hiding must also be shown by another detection in the same frame that
+# explains it. It must reach the cut, the edge where the visible part starts,
+# and cover at least half of the reference's extent across that edge: a
+# detector keeps a side that is mostly in view. And the detections that do so
+# must together cover at least half of the hidden strip between that edge and
+# the reference's own; the rest is a visible fragment the detector dropped
+# beside the occluder. A narrower vehicle standing in a wide bay leaves a
+# wide empty strip, which a person beside it rarely covers.
+OCCLUDER_MIN_CROSS_FRACTION = 0.5
+OCCLUDER_MIN_STRIP_FRACTION = 0.5
+# The remembered vehicle must itself have been seen whole and still at most
+# this long before the event. An occluded sighting never creates a subject,
+# so a vehicle that replaced the remembered one unseen and was only ever
+# seen beside someone would otherwise inherit its sightings and known time,
+# and each claim would keep it from expiring. Within this window a vehicle
+# would have had to leave unseen, be replaced and settle; it is the shortest
+# minimum known time, so the window is never longer than the time any
+# tolerance gives a new vehicle before ignoring it. A claim refresh is not
+# a whole sighting, so claims cannot extend it.
+OCCLUSION_MAX_WHOLE_SIGHTING_AGE_SECONDS = SCENE_MEMORY_MIN_KNOWN_SECONDS_HIGH
 
 
 def same_subject_label(stored: str, observed: str) -> bool:
@@ -175,6 +224,39 @@ def subject_visible(
     return bool(event_key) and event_key in subject.stable_event_keys
 
 
+def known_since(subject: SceneContextSubject, observed_at_epoch: float) -> float | None:
+    """When the subject became known to an event at this time, or None.
+
+    That is its earliest sighting at or before the event, which is its first
+    sighting: every sighting is dated at or after ``first_seen_epoch`` (a
+    recovered legacy time is held within the subject's lifetime). The first
+    sighting is kept even when the sixteen-sighting cap has trimmed it, since
+    a trimmed sighting is always the oldest; dating the subject from its
+    oldest kept sighting instead would make a car parked through a burst of
+    events look newly arrived again. A merge keeps the earliest first
+    sighting across the merged subjects, and a revoked sighting moves it to
+    the first one that remains (see revoke_sighting).
+
+    An event before the first sighting does not know the subject yet, even
+    when it records one of its sightings (a later frame analysed first); a
+    later sighting never dates the subject for an earlier event.
+    """
+    if subject.first_seen_epoch <= observed_at_epoch:
+        return subject.first_seen_epoch
+    return None
+
+
+def known_seconds(subject: SceneContextSubject, observed_at_epoch: float) -> float | None:
+    """How long the subject had been known at the event's own time, or None."""
+    since = known_since(subject, observed_at_epoch)
+    return None if since is None else observed_at_epoch - since
+
+
+def known_long_enough(seconds: float | None, minimum: float) -> bool:
+    """Whether a subject known for ``seconds`` meets the minimum known time."""
+    return seconds is not None and seconds >= minimum
+
+
 def revoke_sighting(subject: SceneContextSubject, event_key: str) -> bool:
     """Remove one event's sighting; True when the subject recorded it.
 
@@ -295,29 +377,29 @@ class SceneContextSnapshot:
         min_iou: float,
         ttl_seconds: float,
     ) -> tuple[bool, int, float | None]:
+        return match_result(self.lookup(
+            camera_id=camera_id, label=label, box=box, event_key=event_key,
+            observed_at_epoch=observed_at_epoch, min_iou=min_iou, ttl_seconds=ttl_seconds,
+        ))
+
+    def lookup(
+        self,
+        *,
+        camera_id: str,
+        label: str,
+        box: tuple[float, float, float, float],
+        event_key: str,
+        observed_at_epoch: float,
+        min_iou: float,
+        ttl_seconds: float,
+        occluders: Sequence[Occluder] = (),
+    ) -> KnownSubject | None:
         del camera_id
         cutoff = observed_at_epoch - ttl_seconds
-        matches = [
-            subject
-            for subject in self._subjects
-            if same_subject_label(subject.label, label)
-            and subject.last_seen_epoch >= cutoff
-            and subject_visible(subject, event_key, observed_at_epoch)
-            and box_iou(subject.box, box) >= min_iou
-        ]
-        if not matches:
-            return False, 0, None
-        found = max(
-            matches,
-            key=lambda subject: (
-                prior_sightings(subject, event_key, observed_at_epoch),
-                box_iou(subject.box, box),
-            ),
-        )
-        return (
-            True,
-            prior_sightings(found, event_key, observed_at_epoch),
-            max(0.0, observed_at_epoch - found.last_seen_epoch),
+        return best_known_subject(
+            (subject for subject in self._subjects if subject.last_seen_epoch >= cutoff),
+            label=label, box=box, event_key=event_key,
+            observed_at_epoch=observed_at_epoch, min_iou=min_iou, occluders=occluders,
         )
 
     def known_subjects(
@@ -353,13 +435,259 @@ def box_iou(
     return intersection / union if union > 0.0 else 0.0
 
 
+def occlusion_edge_tolerance(reference: Box) -> float:
+    """How far an unhidden edge may sit from the reference edge.
+
+    The footprint centre bound of round 3 for the reference box: the jitter
+    allowance and at most 6% of its diagonal (_footprint_offset_bound). One
+    edge erring by that bound alone is the error the footprint's size test
+    already accepts. It is measured on the reference, since the observed
+    box is smaller when part of it is hidden.
+    """
+    from .object_activity import _footprint_offset_bound, known_subject_jitter_allowance
+    from .object_motion import _movement_threshold
+
+    return _footprint_offset_bound(
+        reference, known_subject_jitter_allowance(_movement_threshold(reference)),
+    )
+
+
+def hidden_side(reference: Box, box: Box) -> int | None:
+    """The one side of ``reference`` that ``box`` could be hiding, or None.
+
+    Sides are numbered as box coordinates: 0 left, 1 top, 2 right, 3 bottom.
+    """
+    tolerance = occlusion_edge_tolerance(reference)
+    if (
+        box[0] < reference[0] - tolerance
+        or box[1] < reference[1] - tolerance
+        or box[2] > reference[2] + tolerance
+        or box[3] > reference[3] + tolerance
+    ):
+        return None
+    inward = (
+        box[0] - reference[0],
+        box[1] - reference[1],
+        reference[2] - box[2],
+        reference[3] - box[3],
+    )
+    hidden = [side for side, depth in enumerate(inward) if depth > tolerance]
+    if len(hidden) != 1 or box_iou(reference, box) < OCCLUSION_MIN_VISIBLE_IOU:
+        return None
+    return hidden[0]
+
+
+def _within(reference: Box, box: Box, tolerance: float) -> bool:
+    return (
+        box[0] >= reference[0] - tolerance
+        and box[1] >= reference[1] - tolerance
+        and box[2] <= reference[2] + tolerance
+        and box[3] <= reference[3] + tolerance
+    )
+
+
+def occlusion_explained(
+    reference: Box,
+    label: str,
+    box: Box,
+    occluders: Sequence[Occluder],
+) -> bool:
+    """Whether ``box`` is ``reference`` with one side hidden by ``occluders``.
+
+    An occluder of the subject's own kind lying within the reference is
+    another view of that place, not something in front of it, so it never
+    explains the hiding.
+    """
+    side = hidden_side(reference, box)
+    if side is None:
+        return False
+    tolerance = occlusion_edge_tolerance(reference)
+    axis = side % 2
+    cut = box[side]
+    strip = (reference[side], cut) if side < 2 else (cut, reference[side])
+    across = (reference[1 - axis], reference[3 - axis])
+    covered: list[tuple[float, float]] = []
+    reaches_cut = False
+    for occluder_label, occluder in occluders:
+        if same_subject_label(label, occluder_label) and _within(reference, occluder, tolerance):
+            continue
+        crossing = (
+            min(occluder[3 - axis], across[1]) - max(occluder[1 - axis], across[0])
+        ) / (across[1] - across[0])
+        if crossing < OCCLUDER_MIN_CROSS_FRACTION:
+            continue
+        low, high = occluder[axis], occluder[axis + 2]
+        if high <= strip[0] or low >= strip[1]:
+            continue
+        covered.append((max(low, strip[0]), min(high, strip[1])))
+        reaches_cut = reaches_cut or (low <= cut + tolerance and high >= cut - tolerance)
+    if not reaches_cut:
+        return False
+    length = 0.0
+    end = -math.inf
+    for low, high in sorted(covered):
+        if high > end:
+            length += high - max(low, end)
+            end = high
+    return length >= OCCLUDER_MIN_STRIP_FRACTION * (strip[1] - strip[0])
+
+
+def leaves_occluded_view(subject: SceneContextSubject, label: str, box: Box) -> bool:
+    """Whether movement that leaves a place, with this box, also leaves ``subject``.
+
+    Forgetting is symmetric with claiming: a vehicle box that could be
+    claimed as the subject partly hidden, when still, forgets it when it
+    moves out of or into that place, as a box matching the memory does. A
+    vehicle arriving into part of a remembered footprint after the
+    remembered one left unseen thus removes it instead of inheriting it.
+    This only ever forgets, so it fails open.
+    """
+    return bool(
+        label in OCCLUSION_SUBJECT_LABELS
+        and same_subject_label(subject.label, label)
+        and hidden_side(subject.box, box) is not None
+    )
+
+
+def _seen_until(subject: SceneContextSubject, observed_at_epoch: float) -> float:
+    """The subject's latest still sighting at or before the event.
+
+    Only sightings with a recorded time count: an untimed legacy sighting is
+    dated from the last sighting time, which a claim refresh moves.
+    """
+    return max(
+        [subject.first_seen_epoch]
+        + [
+            when
+            for key in subject.stable_event_keys
+            if (when := subject.sighting_epochs.get(key)) is not None
+            and when <= observed_at_epoch
+        ]
+    )
+
+
+def occluded_subjects(
+    subjects: Iterable[SceneContextSubject],
+    *,
+    label: str,
+    box: Box,
+    occluders: Sequence[Occluder],
+    event_key: str,
+    observed_at_epoch: float,
+    min_iou: float,
+) -> list[SceneContextSubject]:
+    """Visible subjects that ``box`` is, partly hidden by ``occluders``.
+
+    A subject seen whole in the same frame (another detection of its kind
+    matches it) is not hidden, so the box is something else. A subject not
+    seen whole and still within OCCLUSION_MAX_WHOLE_SIGHTING_AGE_SECONDS
+    before the event may have left. And a subject is not claimed when the
+    box also matches another subject, learned in an earlier event, first
+    seen after the claimed one's latest still sighting: the remembered
+    vehicle may have left unseen and a smaller one parked in its place, which
+    is that other subject. A duplicate made from partial boxes while the
+    whole vehicle went on being seen, or only in this event (a frame where
+    the occluder was not detected), does not prevent the claim.
+    """
+    if label not in OCCLUSION_SUBJECT_LABELS or not occluders:
+        return []
+    visible = [
+        subject
+        for subject in subjects
+        if same_subject_label(subject.label, label)
+        and subject_visible(subject, event_key, observed_at_epoch)
+    ]
+    plain = [subject for subject in visible if box_iou(subject.box, box) >= min_iou]
+    claimed = []
+    for subject in visible:
+        if any(
+            same_subject_label(subject.label, other_label)
+            and box_iou(subject.box, other) >= min_iou
+            for other_label, other in occluders
+        ):
+            continue
+        if not occlusion_explained(subject.box, label, box, occluders):
+            continue
+        seen_until = _seen_until(subject, observed_at_epoch)
+        if observed_at_epoch - seen_until > OCCLUSION_MAX_WHOLE_SIGHTING_AGE_SECONDS:
+            continue
+        if any(
+            other is not subject
+            and other.first_seen_epoch > seen_until
+            and any(key != event_key for key in other.stable_event_keys)
+            for other in plain
+        ):
+            continue
+        claimed.append(subject)
+    return claimed
+
+
+def _best_occluded(
+    subjects: Iterable[SceneContextSubject],
+    *,
+    label: str,
+    box: Box,
+    occluders: Sequence[Occluder],
+    event_key: str,
+    observed_at_epoch: float,
+    min_iou: float,
+) -> SceneContextSubject | None:
+    claimed = occluded_subjects(
+        subjects, label=label, box=box, occluders=occluders, event_key=event_key,
+        observed_at_epoch=observed_at_epoch, min_iou=min_iou,
+    )
+    if not claimed:
+        return None
+    return max(
+        claimed,
+        key=lambda subject: (
+            prior_sightings(subject, event_key, observed_at_epoch),
+            box_iou(subject.box, box),
+        ),
+    )
+
+
+def occluded_duplicates(
+    subjects: Iterable[SceneContextSubject],
+    claimed: SceneContextSubject,
+    *,
+    label: str,
+    box: Box,
+    event_key: str,
+    observed_at_epoch: float,
+    min_iou: float,
+) -> list[SceneContextSubject]:
+    """Subjects learned from partial boxes of the claimed one, to collapse.
+
+    Each matches the occluded box itself and its reference box is the claimed
+    reference with one side hidden. Collapsing deletes them; their partial
+    sightings are not added to the claimed subject.
+    """
+    return [
+        subject
+        for subject in subjects
+        if subject is not claimed
+        and same_subject_label(subject.label, label)
+        and subject_visible(subject, event_key, observed_at_epoch)
+        and box_iou(subject.box, box) >= min_iou
+        and hidden_side(claimed.box, subject.box) is not None
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class KnownSubject:
-    """A remembered subject as one event sees it: its reference box and priors."""
+    """A remembered subject as one event sees it: its reference box and priors.
+
+    ``known_seconds`` is how long it had been known at the event's own time
+    (see known_since); None when the event precedes its first sighting.
+    """
 
     box: tuple[float, float, float, float]
     prior_sightings: int
     age_seconds: float
+    known_seconds: float | None = None
+    # Matched as the subject partly hidden (see occluded_subjects).
+    occluded: bool = False
 
 
 def known_subjects(
@@ -377,12 +705,61 @@ def known_subjects(
             box=subject.box,
             prior_sightings=prior_sightings(subject, event_key, observed_at_epoch),
             age_seconds=max(0.0, observed_at_epoch - subject.last_seen_epoch),
+            known_seconds=known_seconds(subject, observed_at_epoch),
         )
         for subject in subjects
         if same_subject_label(subject.label, label)
         and subject_visible(subject, event_key, observed_at_epoch)
         and box_iou(subject.box, box) >= min_iou
     ]
+
+
+def best_known_subject(
+    subjects: Iterable[SceneContextSubject],
+    *,
+    label: str,
+    box: tuple[float, float, float, float],
+    event_key: str,
+    observed_at_epoch: float,
+    min_iou: float,
+    occluders: Sequence[Occluder] = (),
+) -> KnownSubject | None:
+    """The subject the memory match chooses: the most prior sightings, then the best overlap.
+
+    A subject the box is, partly hidden by detections in the same frame,
+    takes precedence: the sighting is attributed to it, and to nothing it
+    overlaps by chance.
+    """
+    subjects = list(subjects)
+    occluded = _best_occluded(
+        subjects, label=label, box=box, occluders=occluders, event_key=event_key,
+        observed_at_epoch=observed_at_epoch, min_iou=min_iou,
+    )
+    if occluded is not None:
+        return KnownSubject(
+            box=occluded.box,
+            prior_sightings=prior_sightings(occluded, event_key, observed_at_epoch),
+            age_seconds=max(0.0, observed_at_epoch - occluded.last_seen_epoch),
+            known_seconds=known_seconds(occluded, observed_at_epoch),
+            occluded=True,
+        )
+    candidates = known_subjects(
+        subjects, label=label, box=box, event_key=event_key,
+        observed_at_epoch=observed_at_epoch, min_iou=min_iou,
+    )
+    if not candidates:
+        return None
+    return max(
+        candidates,
+        key=lambda subject: (subject.prior_sightings, box_iou(subject.box, box)),
+    )
+
+
+def match_result(found: KnownSubject | None) -> tuple[bool, int, float | None]:
+    """The match, its prior sightings, and its age since last seen."""
+    if found is None:
+        return False, 0, None
+    return True, found.prior_sightings, found.age_seconds
 
 
 @dataclass(slots=True)
@@ -434,6 +811,41 @@ def refresh_subject(subject: SceneContextSubject, event_key: str, observed_at_ep
     return True
 
 
+def attach_occluded_sighting(
+    subjects: list[SceneContextSubject],
+    *,
+    label: str,
+    box: Box,
+    occluders: Sequence[Occluder],
+    event_key: str,
+    observed_at_epoch: float,
+    min_iou: float,
+    refreshed: Any = None,
+) -> tuple[SceneContextSubject | None, list[SceneContextSubject]]:
+    """Attach a partly hidden sighting to the subject it is.
+
+    The sighting never reshapes the memory: it adds no sighting, blends no
+    box and creates no subject. It only keeps the claimed subject alive, at
+    most once per event (refresh_subject), and returns the subjects learned
+    earlier from partial boxes of it, for the caller to delete, so that
+    duplicates of one vehicle collapse instead of multiplying. ``refreshed``
+    is called with the claimed subject when its refresh changed it.
+    """
+    claimed = _best_occluded(
+        subjects, label=label, box=box, occluders=occluders, event_key=event_key,
+        observed_at_epoch=observed_at_epoch, min_iou=min_iou,
+    )
+    if claimed is None:
+        return None, []
+    duplicates = occluded_duplicates(
+        subjects, claimed, label=label, box=box, event_key=event_key,
+        observed_at_epoch=observed_at_epoch, min_iou=min_iou,
+    )
+    if refresh_subject(claimed, event_key, observed_at_epoch) and refreshed is not None:
+        refreshed(claimed)
+    return claimed, duplicates
+
+
 class SceneContextMemory(Protocol):
     writes: int
 
@@ -450,6 +862,19 @@ class SceneContextMemory(Protocol):
         min_iou: float,
         ttl_seconds: float,
     ) -> tuple[bool, int, float | None]: ...
+
+    def lookup(
+        self,
+        *,
+        camera_id: str,
+        label: str,
+        box: tuple[float, float, float, float],
+        event_key: str,
+        observed_at_epoch: float,
+        min_iou: float,
+        ttl_seconds: float,
+        occluders: Sequence[Occluder] = (),
+    ) -> KnownSubject | None: ...
 
     def known_subjects(
         self,
@@ -485,6 +910,19 @@ class SceneContextMemory(Protocol):
         reference_box: tuple[float, float, float, float],
         event_key: str,
         observed_at_epoch: float,
+        ttl_seconds: float,
+    ) -> None: ...
+
+    def attach_occluded(
+        self,
+        *,
+        camera_id: str,
+        label: str,
+        box: tuple[float, float, float, float],
+        occluders: Sequence[Occluder],
+        event_key: str,
+        observed_at_epoch: float,
+        min_iou: float,
         ttl_seconds: float,
     ) -> None: ...
 
@@ -528,29 +966,29 @@ class InMemorySceneContextMemory:
         min_iou: float,
         ttl_seconds: float,
     ) -> tuple[bool, int, float | None]:
+        return match_result(self.lookup(
+            camera_id=camera_id, label=label, box=box, event_key=event_key,
+            observed_at_epoch=observed_at_epoch, min_iou=min_iou, ttl_seconds=ttl_seconds,
+        ))
+
+    def lookup(
+        self,
+        *,
+        camera_id: str,
+        label: str,
+        box: tuple[float, float, float, float],
+        event_key: str,
+        observed_at_epoch: float,
+        min_iou: float,
+        ttl_seconds: float,
+        occluders: Sequence[Occluder] = (),
+    ) -> KnownSubject | None:
         with self._lock:
             self._prune(camera_id, observed_at_epoch, ttl_seconds)
-            matches = [
-                subject
-                for stored_camera, subject in self._subjects
-                if stored_camera == camera_id
-                and same_subject_label(subject.label, label)
-                and subject_visible(subject, event_key, observed_at_epoch)
-                and box_iou(subject.box, box) >= min_iou
-            ]
-            if not matches:
-                return False, 0, None
-            match = max(
-                matches,
-                key=lambda subject: (
-                    prior_sightings(subject, event_key, observed_at_epoch),
-                    box_iou(subject.box, box),
-                ),
-            )
-            return (
-                True,
-                prior_sightings(match, event_key, observed_at_epoch),
-                max(0.0, observed_at_epoch - match.last_seen_epoch),
+            return best_known_subject(
+                (subject for stored, subject in self._subjects if stored == camera_id),
+                label=label, box=box, event_key=event_key,
+                observed_at_epoch=observed_at_epoch, min_iou=min_iou, occluders=occluders,
             )
 
     def known_subjects(
@@ -648,6 +1086,31 @@ class InMemorySceneContextMemory:
                 ):
                     refresh_subject(subject, event_key, observed_at_epoch)
 
+    def attach_occluded(
+        self,
+        *,
+        camera_id: str,
+        label: str,
+        box: tuple[float, float, float, float],
+        occluders: Sequence[Occluder],
+        event_key: str,
+        observed_at_epoch: float,
+        min_iou: float,
+        ttl_seconds: float,
+    ) -> None:
+        """Attach a partly hidden sighting to its subject (see attach_occluded_sighting)."""
+        with self._lock:
+            self._prune(camera_id, observed_at_epoch, ttl_seconds)
+            subjects = [subject for stored, subject in self._subjects if stored == camera_id]
+            claimed, duplicates = attach_occluded_sighting(
+                subjects, label=label, box=box, occluders=occluders, event_key=event_key,
+                observed_at_epoch=observed_at_epoch, min_iou=min_iou,
+            )
+            if claimed is None:
+                return
+            drop = {id(subject) for subject in duplicates}
+            self._subjects = [item for item in self._subjects if id(item[1]) not in drop]
+
     def forget(
         self,
         *,
@@ -666,7 +1129,9 @@ class InMemorySceneContextMemory:
                     and same_subject_label(subject.label, label)
                     and box_iou(subject.box, box) >= min_iou
                 )
-                if matches and invalidate_location:
+                if invalidate_location and stored_camera == camera_id and (
+                    matches or leaves_occluded_view(subject, label, box)
+                ):
                     continue
                 if matches:
                     revoke_sighting(subject, event_key)
@@ -739,30 +1204,30 @@ class DurableSceneContextMemory:
         min_iou: float,
         ttl_seconds: float,
     ) -> tuple[bool, int, float | None]:
+        return match_result(self.lookup(
+            camera_id=camera_id, label=label, box=box, event_key=event_key,
+            observed_at_epoch=observed_at_epoch, min_iou=min_iou, ttl_seconds=ttl_seconds,
+        ))
+
+    def lookup(
+        self,
+        *,
+        camera_id: str,
+        label: str,
+        box: tuple[float, float, float, float],
+        event_key: str,
+        observed_at_epoch: float,
+        min_iou: float,
+        ttl_seconds: float,
+        occluders: Sequence[Occluder] = (),
+    ) -> KnownSubject | None:
         if camera_id != self.camera_id:
-            return False, 0, None
+            return None
         with self._lock:
             self._prune(observed_at_epoch, ttl_seconds)
-            matches = [
-                subject
-                for subject in self._subjects
-                if same_subject_label(subject.label, label)
-                and subject_visible(subject, event_key, observed_at_epoch)
-                and box_iou(subject.box, box) >= min_iou
-            ]
-            if not matches:
-                return False, 0, None
-            match = max(
-                matches,
-                key=lambda subject: (
-                    prior_sightings(subject, event_key, observed_at_epoch),
-                    box_iou(subject.box, box),
-                ),
-            )
-            return (
-                True,
-                prior_sightings(match, event_key, observed_at_epoch),
-                max(0.0, observed_at_epoch - match.last_seen_epoch),
+            return best_known_subject(
+                self._subjects, label=label, box=box, event_key=event_key,
+                observed_at_epoch=observed_at_epoch, min_iou=min_iou, occluders=occluders,
             )
 
     def known_subjects(
@@ -860,6 +1325,36 @@ class DurableSceneContextMemory:
                 ):
                     self._persist(subject)
 
+    def attach_occluded(
+        self,
+        *,
+        camera_id: str,
+        label: str,
+        box: tuple[float, float, float, float],
+        occluders: Sequence[Occluder],
+        event_key: str,
+        observed_at_epoch: float,
+        min_iou: float,
+        ttl_seconds: float,
+    ) -> None:
+        """Attach a partly hidden sighting to its subject (see attach_occluded_sighting)."""
+        if camera_id != self.camera_id:
+            return
+        with self._lock:
+            self._prune(observed_at_epoch, ttl_seconds)
+            before = self._subjects[:]
+            claimed, duplicates = attach_occluded_sighting(
+                before, label=label, box=box, occluders=occluders, event_key=event_key,
+                observed_at_epoch=observed_at_epoch, min_iou=min_iou,
+                refreshed=lambda subject: self._persist(subject),
+            )
+            if claimed is None:
+                return
+            for duplicate in duplicates:
+                self._delete(duplicate)
+            drop = {id(subject) for subject in duplicates}
+            self._subjects = [subject for subject in self._subjects if id(subject) not in drop]
+
     def forget(
         self,
         *,
@@ -879,7 +1374,7 @@ class DurableSceneContextMemory:
                     same_subject_label(subject.label, label)
                     and box_iou(subject.box, box) >= min_iou
                 )
-                if matches and invalidate_location:
+                if invalidate_location and (matches or leaves_occluded_view(subject, label, box)):
                     subject.last_moved_epoch = subject.last_seen_epoch
                     self._delete(subject)
                     continue

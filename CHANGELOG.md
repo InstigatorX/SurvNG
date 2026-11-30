@@ -5,6 +5,34 @@
 - **Incident player: the close button shows in the light theme.** It took
   the page's dark text colour over its dark backing, so it only appeared on
   hover. It is now light on dark in every theme.
+- **Parked and fixed objects: a subject must be known for a few minutes
+  before it is ignored.** A vehicle seen still at the same place in two
+  earlier incidents used to become scene context at once, even when those
+  incidents were seconds apart, so a car that stopped for a drop-off could be
+  ignored about a minute after it stopped. Every scene-context rule, and
+  establishment's role for an unstamped box, now also requires the subject to
+  have been known at that place for 3 minutes at the `high` stationary object
+  tolerance, 5 at `balanced` and 10 at `low`, measured at each event's own
+  time. Until then it is admitted like an unknown subject, and its sightings
+  still count toward learning it. A newly parked vehicle therefore raises on
+  every trigger for that long. Stored evidence records
+  `scene_context_memory_known_seconds` and `scene_context_min_known_seconds`.
+- **Parked and fixed objects: a remembered vehicle partly hidden stays the
+  remembered one.** When people walked in front of a parked car, its smaller
+  box no longer matched the memory, so the car was admitted again and learned
+  a second time. A vehicle box is now recognised as a remembered vehicle
+  partly hidden when it lies within the remembered box, shares three of its
+  edges, still shows at least half of it, another detection in the same
+  frame covers the hidden part, and the remembered vehicle was seen whole
+  and still within the last 3 minutes. Such a sighting is judged with the remembered
+  vehicle's sightings and known time and keeps every movement, zone-entry
+  and new-appearance guard, but it never adds a sighting, moves the
+  remembered box or creates a subject. Duplicates learned earlier from
+  partial boxes of one vehicle collapse, and a vehicle that moves out of or
+  into part of a remembered vehicle's place forgets it. Recognition depends
+  on a recent unobstructed sighting: a vehicle not seen whole for longer is
+  judged as before. Stored evidence records `scene_context_occlusion_match`.
+
 - **Fisheye cameras: flattened picture in Live and Timeline.** A camera that
   sends a round 180° picture (for example the Tapo D260) can be marked
   **Round fisheye** under the camera's **Live view framing → Lens**. Live

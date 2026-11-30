@@ -38,3 +38,33 @@ def test_growing_clip_uses_new_frozen_recording_revision(tmp_path):
     assert runtime._ensure_event_clip(event, before=0, after=120) == first
     offline.clear()
     assert runtime._ensure_event_clip(event, before=0, after=120) == second
+
+
+def test_deferred_clip_builds_from_what_was_resolved_under_the_lease(tmp_path):
+    from survng.app.recording_routes import PendingEventClip
+
+    rows = [{"path": "first.mp4", "start_epoch": 120, "end_epoch": 150,
+             "duration_seconds": 30, "size_bytes": 50, "modified_at": 1}]
+    planning = SimpleNamespace(recorder=SimpleNamespace(recording_rows_between=lambda *a, **k: rows),
+                               media_sessions=None)
+    current = {"manager": planning}
+    runtime = RecordingMediaRuntime(SimpleNamespace(get_manager=lambda: current["manager"]))
+    runtime._event_clip_path = lambda *args, **kwargs: tmp_path / "clip.mp4"
+    runtime._recording_storage_path = lambda value, **kwargs: Path(value)
+    built_with = []
+
+    def build(event, **kwargs):
+        built_with.append(kwargs["active_manager"])
+        kwargs["output_path"].write_bytes(b"generated")
+
+    runtime._build_event_clip = build
+    event = {"id": 120, "camera_id": "gate", "created_at": "1970-01-01T00:02:00+00:00"}
+    pending = runtime._ensure_event_clip(event, before=0, after=120, active_manager=planning, defer_build=True)
+    assert isinstance(pending, PendingEventClip) and built_with == []
+    # A configuration save replaced the generation before the transcode ran.
+    current["manager"] = SimpleNamespace(recorder=None, media_sessions=None)
+    path = pending.build()
+    assert path == pending.path and path.read_bytes() == b"generated"
+    assert built_with == [planning]
+    # A clip that already exists is returned directly, with nothing deferred.
+    assert runtime._ensure_event_clip(event, before=0, after=120, active_manager=planning, defer_build=True) == path

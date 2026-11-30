@@ -16,7 +16,14 @@ from .object_motion import (
     estimate_object_motion,
     temporal_object_motion_evidence,
 )
-from .scene_context_memory import InMemorySceneContextMemory, SceneContextMemory, normalized_box
+from .scene_context_memory import (
+    InMemorySceneContextMemory,
+    KnownSubject,
+    Occluder,
+    SceneContextMemory,
+    known_long_enough,
+    normalized_box,
+)
 from .stationary_policy import (
     ESTABLISHED_SCENE_CONTEXT_REASON,
     SPARSE_JITTER_SCENE_CONTEXT_REASON,
@@ -110,7 +117,8 @@ KNOWN_SUBJECT_JITTER_INVALIDATION_FRACTION = 0.6
 # A sighting that matches a remembered subject seen still at this place in at
 # least KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS earlier events, and shows no
 # credible movement, no zone entry and no robust new appearance, is scene
-# context whatever its sample count. It closes the band between "still" and
+# context whatever its sample count, once it has been known for the minimum
+# known time that every scene-context rule requires. It closes the band between "still" and
 # "credibly moving", which otherwise stays indeterminate and admitted, for
 # well-established subjects only: the bar is the same strong evidence the
 # jitter rule asks for, three times the plain two prior sightings. Neither
@@ -204,6 +212,39 @@ def _sides_within(
     return True
 
 
+def _frame_time(item: Mapping[str, Any]) -> float | None:
+    """The capture time of the frame a detection came from, when it is known."""
+    for key in ("frame_captured_at_epoch", "captured_at_epoch"):
+        value = item.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            return round(float(value), 6)
+    return None
+
+
+def frame_siblings(items: list[dict[str, Any]]) -> list[tuple[Occluder, ...]]:
+    """For each detection, the other labelled detections from the same frame.
+
+    Only these can show that part of a remembered subject is hidden. Two
+    detections are from one frame when both record the same capture time; a
+    detection without one has none.
+    """
+    entries = [
+        (_frame_time(item), str(item.get("label") or "").strip().lower(), normalized_box(item))
+        for item in items
+    ]
+    siblings: list[tuple[Occluder, ...]] = []
+    for index, (frame, _label, _box) in enumerate(entries):
+        if frame is None:
+            siblings.append(())
+            continue
+        siblings.append(tuple(
+            (label, box)
+            for other, (other_frame, label, box) in enumerate(entries)
+            if other != index and other_frame == frame and label and box is not None
+        ))
+    return siblings
+
+
 class ObjectActivityRole(StrEnum):
     ACTIVE = "active"
     SCENE_CONTEXT = "scene_context"
@@ -236,6 +277,14 @@ class ObjectActivityEvidence:
     scene_context_jitter_raw_displacement_ratio: float | None = None
     scene_context_jitter_isolated_points_rejected: int | None = None
     scene_context_footprint_center_offset_ratio: float | None = None
+    # How long the matched subject had been known at the event's own time,
+    # and the minimum known time every scene-context rule requires.
+    scene_context_memory_known_seconds: float | None = None
+    scene_context_min_known_seconds: float = 0.0
+    scene_context_footprint_known_seconds: float | None = None
+    # The memory matched the subject partly hidden by another detection in
+    # the same frame (see scene_context_memory.occluded_subjects).
+    scene_context_occlusion_match: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -280,7 +329,19 @@ class ObjectActivityEvidence:
                 if self.scene_context_footprint_center_offset_ratio is not None
                 else None
             ),
+            "scene_context_memory_known_seconds": _rounded_seconds(
+                self.scene_context_memory_known_seconds
+            ),
+            "scene_context_min_known_seconds": round(self.scene_context_min_known_seconds, 3),
+            "scene_context_footprint_known_seconds": _rounded_seconds(
+                self.scene_context_footprint_known_seconds
+            ),
+            "scene_context_occlusion_match": self.scene_context_occlusion_match,
         }
+
+
+def _rounded_seconds(value: float | None) -> float | None:
+    return round(value, 3) if value is not None else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -489,10 +550,13 @@ class ObjectActivityAttributor:
     ) -> tuple[ObjectActivityAttribution, ...]:
         now = float(observed_at_epoch if observed_at_epoch is not None else time.time())
         key = event_key or f"runtime:{now:.6f}"
+        items = [item for item in objects if isinstance(item, dict)]
+        siblings = frame_siblings(items)
         attributed = tuple(
-            self._attribute_one(item, qualification, event_key=key, observed_at_epoch=now)
-            for item in objects
-            if isinstance(item, dict)
+            self._attribute_one(
+                item, qualification, event_key=key, observed_at_epoch=now, siblings=siblings[index],
+            )
+            for index, item in enumerate(items)
         )
         self._record(attributed)
         return attributed
@@ -586,14 +650,15 @@ class ObjectActivityAttributor:
         """
         if self.mode == "off":
             return
-        for item in observations:
-            if not isinstance(item, dict) or not item.get("label"):
-                continue
+        items = [item for item in observations if isinstance(item, dict) and item.get("label")]
+        siblings = frame_siblings(items)
+        for index, item in enumerate(items):
             result = self._attribute_one(
                 item,
                 {},
                 event_key=event_key,
                 observed_at_epoch=observed_at_epoch,
+                siblings=siblings[index],
             )
             item["activity_role"] = result.role.value
             item["activity_confidence"] = round(result.confidence, 4)
@@ -606,6 +671,7 @@ class ObjectActivityAttributor:
         *,
         event_key: str,
         observed_at_epoch: float,
+        siblings: tuple[Occluder, ...] = (),
     ) -> ObjectActivityAttribution:
         if not observation.get("label"):
             return self._result(
@@ -656,6 +722,7 @@ class ObjectActivityAttributor:
                 consistent_track=consistent_track,
                 event_key=event_key,
                 observed_at_epoch=observed_at_epoch,
+                siblings=siblings,
             )
 
     @staticmethod
@@ -689,16 +756,41 @@ class ObjectActivityAttributor:
         consistent_track: bool,
         event_key: str,
         observed_at_epoch: float,
+        siblings: tuple[Occluder, ...] = (),
     ) -> ObjectActivityAttribution:
-        memory_match, memory_sightings, memory_age = self._context_memory_evidence(
+        raw_displacement, rejected_points = self._estimate_support(observation)
+        # Another detection in the same frame may show that this box is a
+        # remembered subject partly hidden. That never makes suppression
+        # easier than a whole sighting: a sighting with credible movement
+        # (including on its raw samples), a zone entry or a new appearance
+        # is judged exactly as before, without its siblings.
+        occluders = siblings if (
+            siblings
+            and not motion.credible_movement
+            and not motion.zone_entry
+            and not motion.robust_new_appearance
+            and not (motion.newly_appeared and not motion.temporal_evidence_available)
+            and not self._raw_movement(observation, motion, raw_displacement)
+        ) else ()
+        found = self._context_memory_evidence(
             observation,
             event_key=event_key,
             observed_at_epoch=observed_at_epoch,
+            occluders=occluders,
         )
+        occluded = found is not None and found.occluded
+        memory_match = found is not None
+        memory_sightings = found.prior_sightings if found is not None else 0
+        memory_age = found.age_seconds if found is not None else None
+        memory_known = found.known_seconds if found is not None else None
+        # Every rule below that classes a sighting as scene context requires
+        # the subject to have been known this long at the event's own time.
+        # Before then the subject is treated as unknown: fail-open.
+        min_known = self.stationary_policy.scene_memory_min_known_seconds
+        known_enough = known_long_enough(memory_known, min_known)
         ema_overlap = self._ema_overlap(observation, qualification)
         jitter_allowance = known_subject_jitter_allowance(motion.movement_threshold)
-        raw_displacement, rejected_points = self._estimate_support(observation)
-        footprint_match, footprint_sightings, footprint_offset, footprint_box = self._known_footprint_evidence(
+        footprint_match, footprint_sightings, footprint_offset, footprint_box, footprint_known = self._known_footprint_evidence(
             observation,
             motion,
             jitter_allowance=jitter_allowance,
@@ -740,6 +832,7 @@ class ObjectActivityAttributor:
             stable_observation
             and memory_match
             and memory_sightings >= self.stationary_policy.scene_memory_min_prior_sightings
+            and known_enough
         ):
             role = ObjectActivityRole.SCENE_CONTEXT
             confidence = self._bounded(0.86 + min(0.1, memory_sightings * 0.02))
@@ -747,6 +840,7 @@ class ObjectActivityAttributor:
         elif (
             memory_match
             and memory_sightings >= KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS
+            and known_enough
             and not motion.robust_new_appearance
             and not (motion.newly_appeared and not motion.temporal_evidence_available)
             and not self._raw_movement(observation, motion, raw_displacement)
@@ -754,9 +848,7 @@ class ObjectActivityAttributor:
             role = ObjectActivityRole.SCENE_CONTEXT
             confidence = 0.8
             reasons = (ESTABLISHED_SCENE_CONTEXT_REASON,)
-            refresh_box = self._matched_reference(
-                observation, event_key=event_key, observed_at_epoch=observed_at_epoch,
-            )
+            refresh_box = found.box if found is not None else None
         else:
             role = ObjectActivityRole.INDETERMINATE
             confidence = 0.35 if motion.track_observations >= 2 else 0.15
@@ -784,8 +876,28 @@ class ObjectActivityAttributor:
             jitter_raw_displacement=raw_displacement,
             jitter_rejected_points=rejected_points,
             footprint_offset=footprint_offset,
+            memory_known=memory_known,
+            footprint_known=footprint_known,
+            occluded=occluded,
         )
-        if stable_observation and role is not ObjectActivityRole.ACTIVE:
+        observed_box = self._normalized_box(observation)
+        if occluded and observed_box is not None and role is not ObjectActivityRole.ACTIVE and (
+            stable_observation or refresh_box is not None
+        ):
+            # A partial box never builds or reshapes the memory: it is
+            # attached to its subject, keeping it alive, and duplicates
+            # learned from earlier partial boxes collapse.
+            self.memory.attach_occluded(
+                camera_id=self.camera_id,
+                label=str(observation.get("label") or "").strip().lower(),
+                box=observed_box,
+                occluders=occluders,
+                event_key=event_key,
+                observed_at_epoch=observed_at_epoch,
+                min_iou=self.stationary_policy.scene_memory_min_iou,
+                ttl_seconds=self.stationary_policy.scene_memory_ttl_seconds,
+            )
+        elif stable_observation and role is not ObjectActivityRole.ACTIVE:
             self._remember_scene_context(
                 observation,
                 event_key=event_key,
@@ -836,34 +948,6 @@ class ObjectActivityAttributor:
             legacy = 0.0
         return max(raw_displacement or 0.0, legacy) >= motion.movement_threshold
 
-    def _matched_reference(
-        self,
-        observation: Mapping[str, Any],
-        *,
-        event_key: str,
-        observed_at_epoch: float,
-    ) -> tuple[float, float, float, float] | None:
-        """Reference box of the subject the plain memory match chose."""
-        label = str(observation.get("label") or "").strip().lower()
-        box = self._normalized_box(observation)
-        if not label or box is None:
-            return None
-        candidates = self.memory.known_subjects(
-            camera_id=self.camera_id,
-            label=label,
-            box=box,
-            event_key=event_key,
-            observed_at_epoch=observed_at_epoch,
-            min_iou=self.stationary_policy.scene_memory_min_iou,
-            ttl_seconds=self.stationary_policy.scene_memory_ttl_seconds,
-        )
-        if not candidates:
-            return None
-        return max(
-            candidates,
-            key=lambda subject: (subject.prior_sightings, self._box_iou(subject.box, box)),
-        ).box
-
     def _known_footprint_evidence(
         self,
         observation: Mapping[str, Any],
@@ -876,7 +960,9 @@ class ObjectActivityAttributor:
         consistent_track: bool,
         event_key: str,
         observed_at_epoch: float,
-    ) -> tuple[bool, int, float | None, tuple[float, float, float, float] | None]:
+    ) -> tuple[
+        bool, int, float | None, tuple[float, float, float, float] | None, float | None
+    ]:
         """Whether a jittering sighting sits on a well-established footprint.
 
         Only a sighting that fails stillness by its displacement or excursion
@@ -886,8 +972,10 @@ class ObjectActivityAttributor:
 
         Returns the match, the matched subject's prior sightings, the
         distance of the box centre from the matched reference centre (or the
-        nearest well-established one when none matched), and the matched
-        reference box.
+        nearest well-established one when none matched), the matched
+        reference box, and how long the matched subject had been known.
+        A subject not yet known for the minimum known time is not
+        well-established, whatever its sightings.
         """
         if not (
             not stable_observation
@@ -903,11 +991,11 @@ class ObjectActivityAttributor:
             and raw_displacement is not None
             and raw_displacement <= jitter_allowance
         ):
-            return False, 0, None, None
+            return False, 0, None, None, None
         label = str(observation.get("label") or "").strip().lower()
         box = self._normalized_box(observation)
         if not label or box is None:
-            return False, 0, None, None
+            return False, 0, None, None, None
         candidates = [
             subject
             for subject in self.memory.known_subjects(
@@ -920,9 +1008,12 @@ class ObjectActivityAttributor:
                 ttl_seconds=self.stationary_policy.scene_memory_ttl_seconds,
             )
             if subject.prior_sightings >= KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS
+            and known_long_enough(
+                subject.known_seconds, self.stationary_policy.scene_memory_min_known_seconds,
+            )
         ]
         if not candidates:
-            return False, 0, None, None
+            return False, 0, None, None, None
         matched = [
             subject
             for subject in candidates
@@ -933,12 +1024,12 @@ class ObjectActivityAttributor:
             )
         ]
         if not matched:
-            return False, 0, min(_center_offset(subject.box, box) for subject in candidates), None
+            return False, 0, min(_center_offset(subject.box, box) for subject in candidates), None, None
         best = max(
             matched,
             key=lambda subject: (subject.prior_sightings, -_center_offset(subject.box, box)),
         )
-        return True, best.prior_sightings, _center_offset(best.box, box), best.box
+        return True, best.prior_sightings, _center_offset(best.box, box), best.box, best.known_seconds
 
     @staticmethod
     def _estimate_support(observation: Mapping[str, Any]) -> tuple[float | None, int | None]:
@@ -976,6 +1067,9 @@ class ObjectActivityAttributor:
         jitter_raw_displacement: float | None = None,
         jitter_rejected_points: int | None = None,
         footprint_offset: float | None = None,
+        memory_known: float | None = None,
+        footprint_known: float | None = None,
+        occluded: bool = False,
     ) -> ObjectActivityAttribution:
         motion = motion or temporal_object_motion_evidence(observation)
         overlap = self._ema_overlap(observation, qualification) if ema_overlap is None else ema_overlap
@@ -1014,6 +1108,12 @@ class ObjectActivityAttributor:
                 scene_context_jitter_raw_displacement_ratio=jitter_raw_displacement,
                 scene_context_jitter_isolated_points_rejected=jitter_rejected_points,
                 scene_context_footprint_center_offset_ratio=footprint_offset,
+                scene_context_memory_known_seconds=memory_known,
+                scene_context_min_known_seconds=(
+                    self.stationary_policy.scene_memory_min_known_seconds
+                ),
+                scene_context_footprint_known_seconds=footprint_known,
+                scene_context_occlusion_match=occluded,
             ),
         )
 
@@ -1023,12 +1123,13 @@ class ObjectActivityAttributor:
         *,
         event_key: str,
         observed_at_epoch: float,
-    ) -> tuple[bool, int, float | None]:
+        occluders: tuple[Occluder, ...] = (),
+    ) -> KnownSubject | None:
         label = str(observation.get("label") or "").strip().lower()
         box = self._normalized_box(observation)
         if not label or box is None:
-            return False, 0, None
-        return self.memory.match(
+            return None
+        return self.memory.lookup(
             camera_id=self.camera_id,
             label=label,
             box=box,
@@ -1036,6 +1137,7 @@ class ObjectActivityAttributor:
             observed_at_epoch=observed_at_epoch,
             min_iou=self.stationary_policy.scene_memory_min_iou,
             ttl_seconds=self.stationary_policy.scene_memory_ttl_seconds,
+            occluders=occluders,
         )
 
     def _remember_scene_context(
