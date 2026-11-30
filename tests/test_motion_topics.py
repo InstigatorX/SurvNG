@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from survng.app.camera_semantics import camera_semantic_reports
 from survng.app.config import CameraConfig, MotionQualificationConfig
 from survng.app.motion_decisions import MotionDecisionOrchestrator, priority_motion_topic
 from survng.app.motion_events import MotionEventCoordinator, MotionTrigger, MotionTriggerBatch
@@ -184,3 +185,107 @@ def test_evidence_priority_reason_matches_the_decision_predicate() -> None:
         priority_keywords=("person",),
     )
     assert cleared["priority"] is False
+
+
+def _tapo_notice(name: str, value: str, prefix: str = "tt") -> str:
+    """A Tapo D260 RuleEngine notice, shaped as the camera sends it."""
+    return (
+        f'<{prefix}:Message PropertyOperation="Changed" UtcTime="2026-11-30T19:00:00Z">'
+        f'<{prefix}:Source><{prefix}:SimpleItem Value="vsconf" Name="VideoSourceConfigurationToken"/>'
+        f'<{prefix}:SimpleItem Value="VideoAnalyticsToken" Name="VideoAnalyticsConfigurationToken"/>'
+        f'<{prefix}:SimpleItem Value="MyRule" Name="Rule"/></{prefix}:Source>'
+        f'<{prefix}:Data><{prefix}:SimpleItem Value="{value}" Name="{name}"/></{prefix}:Data>'
+        f'</{prefix}:Message>'
+    )
+
+
+def _tapo_listener() -> OnvifEventListener:
+    return OnvifEventListener(
+        CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid"),
+        Mock(),
+    )
+
+
+@pytest.mark.parametrize("prefix", ["tt", "ns1"])
+def test_tapo_people_cleared_is_an_end_not_a_person_start(prefix: str) -> None:
+    from survng.app.camera_semantics import camera_notice_admission, reported_notice_state
+
+    topic = "tns1:RuleEngine/PeopleDetector/People"
+    listener = _tapo_listener()
+    present = _tapo_notice("IsPeople", "true", prefix)
+    gone = _tapo_notice("IsPeople", "false", prefix)
+
+    assert listener._motion_event_state(topic, present) is True
+    assert camera_notice_admission(topic, present, ["person"])["kind"] == "semantic"
+    assert reported_notice_state(present) is True
+
+    assert listener._motion_event_state(topic, gone) is False
+    assert camera_semantic_reports(topic, gone, ["person"]) == []
+    assert camera_notice_admission(topic, gone, ["person"]) == {
+        "version": 1, "kind": "generic", "reason": "state_not_affirmative",
+    }
+    assert reported_notice_state(gone) is False
+
+
+def test_tapo_people_cleared_zeep_repr_is_an_end() -> None:
+    message = "{'Data': {'SimpleItem': [{'Name': 'IsPeople', 'Value': 'false'}]}}"
+    assert _tapo_listener()._motion_event_state(
+        "tns1:RuleEngine/PeopleDetector/People", message
+    ) is False
+
+
+@pytest.mark.parametrize("topic,field", [
+    ("tns1:RuleEngine/TPSmartEventDetector/TPSmartEvent", "IsTPSmartEvent"),
+    ("tns1:RuleEngine/IntrusionDetector/Intrusion", "IsIntrusion"),
+    ("tns1:RuleEngine/LineCrossDetector/LineCross", "IsLineCross"),
+    ("tns1:RuleEngine/TamperDetector/Tamper", "IsTamper"),
+])
+def test_tapo_unclassified_detectors_are_motion_of_unknown_class(topic: str, field: str) -> None:
+    from survng.app.camera_semantics import camera_notice_admission
+
+    listener = _tapo_listener()
+    started = _tapo_notice(field, "true")
+    cleared = _tapo_notice(field, "false")
+
+    assert listener._motion_event_state(topic, started) is True
+    assert listener._motion_event_state(topic, cleared) is False
+    # No class is claimed: ordinary validation decides, never the fast path.
+    assert semantic_motion_kind(topic) is None
+    assert camera_semantic_reports(topic, started, ["person", "car"]) == []
+    assert camera_notice_admission(topic, started, ["person"])["kind"] == "generic"
+    assert not priority_motion_topic(topic)
+    # Without an explicit state the notice is not a start.
+    assert listener._motion_event_state(topic, "<tt:Message/>") is None
+
+
+def test_unclassified_detector_match_is_exact() -> None:
+    from survng.app.motion_topics import is_unclassified_detector_topic
+
+    assert is_unclassified_detector_topic("tns1:RuleEngine/tns2:TamperDetector/Tamper")
+    assert not is_unclassified_detector_topic("tns1:RuleEngine/TamperDetector/Other")
+    assert _tapo_listener()._motion_event_state(
+        "tns1:RuleEngine/VendorDetector/Tamper", _tapo_notice("IsTamper", "true")
+    ) is None
+
+
+def test_unclassified_detector_never_claims_a_payload_class() -> None:
+    from survng.app.camera_semantics import camera_notice_admission
+
+    topic = "tns1:RuleEngine/TPSmartEventDetector/TPSmartEvent"
+    message = (
+        '<tt:Data><tt:SimpleItem Name="IsTPSmartEvent" Value="true"/>'
+        '<tt:SimpleItem Name="ObjectType" Value="Human"/></tt:Data>'
+    )
+    assert camera_semantic_reports(topic, message, ["person"]) == []
+    assert camera_notice_admission(topic, message, ["person"])["kind"] == "generic"
+    assert _tapo_listener()._motion_event_state(topic, message) is True
+
+
+@pytest.mark.parametrize("rule", ["MotionZone", "IVS-1"])
+def test_listener_field_detector_does_not_depend_on_rule_name(rule: str) -> None:
+    topic = "tns1:RuleEngine/FieldDetector/ObjectsInside"
+    message = (
+        f'<tt:Source><tt:SimpleItem Name="Rule" Value="{rule}"/></tt:Source>'
+        '<tt:Data><tt:SimpleItem Name="IsInside" Value="true"/></tt:Data>'
+    )
+    assert _tapo_listener()._motion_event_state(topic, message) is None
