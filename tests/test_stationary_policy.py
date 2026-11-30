@@ -24,7 +24,7 @@ def test_object_activity_reports_the_effective_shared_policy() -> None:
 
 
 def _sightings(tolerance, displacements, *, box=None):
-    from tests.test_object_activity import observation
+    from tests.test_object_activity import KNOWN_LONG_ENOUGH, observation
 
     attributor = ObjectActivityAttributor("enforce", stationary_tolerance=tolerance)
     values = {} if box is None else {"box": box}
@@ -37,7 +37,8 @@ def _sightings(tolerance, displacements, *, box=None):
             )],
             {},
             event_key=f"event-{index}",
-            observed_at_epoch=1000.0 + index * 60.0,
+            # Far enough apart that the third is past the minimum known time.
+            observed_at_epoch=1000.0 + index * KNOWN_LONG_ENOUGH / 2,
         )[0].attribution
         for index, displacement in enumerate(displacements)
     ]
