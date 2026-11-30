@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Fisheye cameras: flattened picture in Live and Timeline.** A camera that
+  sends a round 180° picture (for example the Tapo D260) can be marked
+  **Round fisheye** under the camera's **Live view framing → Lens**. Live
+  tiles, the enlarged live view, Timeline playback and the all-cameras grid
+  then show a flattened picture, drawn in the browser.
+  - In the enlarged live view and the Timeline player, drag to look around,
+    scroll or pinch to zoom and double-click to reset. The view is remembered
+    per camera in the browser. **Flat / Round** switches back to the picture as
+    the camera sends it.
+  - Recordings, snapshots, thumbnails, exports and detection keep the round
+    picture, and so do the incident player, frame stepping and scrub previews.
+    The Timeline AI overlay shows the round picture so its boxes line up.
+  - New setting `cameras[].live_view.lens` (`projection`, `fov_degrees`,
+    `center_x`, `center_y`, `radius`); saving it does not restart the camera.
 - **Incident page: cross-camera trace, technical details, snapshot download,
   Ask assistant and click-a-box Find similar.** These were the remaining
   incident viewer tools, which until now could not be reached anywhere. Each

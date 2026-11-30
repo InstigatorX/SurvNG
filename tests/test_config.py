@@ -504,6 +504,30 @@ class AppConfigTest(unittest.TestCase):
                     live_view=invalid,
                 )
 
+    def test_camera_lens_defaults_to_standard_and_bounds_a_fisheye(self) -> None:
+        def camera(lens: dict | None = None) -> CameraConfig:
+            return CameraConfig(
+                id="door",
+                name="Door",
+                stream_url="rtsp://camera/main",
+                live_view={"lens": lens} if lens is not None else {},
+            )
+
+        self.assertEqual(camera().live_view.lens.model_dump(), {
+            "projection": "standard", "fov_degrees": 180.0, "center_x": 50.0, "center_y": 50.0, "radius": 50.0,
+        })
+        fisheye = camera({"projection": "fisheye", "fov_degrees": 190, "radius": 48.5}).live_view.lens
+        self.assertEqual((fisheye.projection, fisheye.fov_degrees, fisheye.radius), ("fisheye", 190, 48.5))
+        for invalid in (
+            {"projection": "panoramic"},
+            {"fov_degrees": 60},
+            {"fov_degrees": 300},
+            {"center_x": 101},
+            {"radius": 5},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                camera(invalid)
+
     def test_duplicate_camera_ids_are_rejected(self) -> None:
         camera = {
             "id": "gate",
