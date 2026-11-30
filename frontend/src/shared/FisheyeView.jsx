@@ -46,11 +46,17 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
   const [flat, setFlat] = useState(true);
   const [drawn, setDrawn] = useState(false);
   const [failed, setFailed] = useState(false);
-  if (!viewRef.current) viewRef.current = storedFisheyeView(browserStorage(), cameraId, lens);
+  // Only a view that can be dragged keeps where it was left. Tiles always
+  // look straight ahead, so a dashboard shows every camera's middle.
+  const startingView = () => interactive
+    ? storedFisheyeView(browserStorage(), cameraId, lens)
+    : clampFisheyeView(DEFAULT_FISHEYE_VIEW, lens);
+  if (!viewRef.current) viewRef.current = startingView();
 
   useEffect(() => {
-    viewRef.current = storedFisheyeView(browserStorage(), cameraId, lens);
+    viewRef.current = startingView();
     redrawRef.current = true;
+    if (!interactive) return undefined;
     // Every view of this camera on the page follows the one being dragged.
     const follow = (event) => {
       if (event.detail?.cameraId !== cameraId || event.detail.origin === canvasRef.current) return;
@@ -59,7 +65,7 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
     };
     window.addEventListener(VIEW_EVENT, follow);
     return () => window.removeEventListener(VIEW_EVENT, follow);
-  }, [cameraId, lens]);
+  }, [cameraId, lens, interactive]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
