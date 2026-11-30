@@ -20,6 +20,10 @@ assert.equal(
   "semantic_search › backfill_batch_size: Input should be greater than or equal to 1; cameras › 2 › name: Field required",
 );
 
+// Handler-raised details that are not plain strings.
+assert.equal(apiErrorDetail({ detail: ["Review is already running"] }, fallback), "Review is already running");
+assert.equal(apiErrorDetail({ detail: { message: "events belong to multiple incidents", incident_ids: [3, 4] } }, fallback), "events belong to multiple incidents");
+
 assert.equal(apiErrorDetail({}, fallback), fallback);
 assert.equal(apiErrorDetail(null, fallback), fallback);
 assert.equal(apiErrorDetail({ detail: [{}] }, fallback), fallback);

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Activity, Cpu, Gauge, X } from "lucide-react";
 import { appUrl, fetch } from "../shared/api.js";
 import { modelEvaluationCoverage } from "../modelEvaluation.mjs";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 function normalizeDetectorModelPath(value) {
   return String(value || "").replaceAll("\\", "/").replace(/\/+/g, "/");
@@ -126,7 +127,7 @@ export function ModelsAndHardwarePanel({ config, updateConfig, detectorModels = 
         body: JSON.stringify(modelEvaluationDraft),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to start model evaluation.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Unable to start model evaluation."));
       setModelEvaluation(payload);
     } catch (error) {
       setModelEvaluationError(error.message || "Unable to start model evaluation.");
@@ -137,7 +138,7 @@ export function ModelsAndHardwarePanel({ config, updateConfig, detectorModels = 
     const response = await fetch("/api/detector/model-evaluation", { method: "DELETE" });
     const payload = await response.json().catch(() => ({}));
     if (response.ok) setModelEvaluation(payload);
-    else setModelEvaluationError(payload.detail || "Unable to cancel model evaluation.");
+    else setModelEvaluationError(apiErrorDetail(payload, "Unable to cancel model evaluation."));
   }
 
   return (

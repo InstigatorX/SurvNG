@@ -20,6 +20,7 @@ import { useAppEvents } from "../shared/events.js";
 import { usePollingData, useIncidentDetails } from "../shared/polling.js";
 import { IncidentListItem, IncidentObjectIcon, EventOverlay } from "../shared/evidence.jsx";
 import "./mobile-incidents.css";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 // A link to one incident (?incident_id=… or ?event_ids=…) opens the gallery on
 // that incident's day with its preview open, as selecting its picture does.
@@ -488,7 +489,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         })),
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "Semantic incident search failed");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Semantic incident search failed"));
       const hits = Array.isArray(payload.results) ? payload.results : [];
       const hydrated = await mapWithConcurrency(hits, 6, async (hit) => {
         const eventId = Number(hit?.event?.id);

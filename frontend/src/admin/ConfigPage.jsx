@@ -1395,7 +1395,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
-      setTelemetryError(payload.detail || `Unable to start diagnostics (${response.status})`);
+      setTelemetryError(apiErrorDetail(payload, `Unable to start diagnostics (${response.status})`));
       return;
     }
     await loadTelemetry();
@@ -1440,7 +1440,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
       });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        throw new Error(payload.detail || `Maintenance could not start (${response.status})`);
+        throw new Error(apiErrorDetail(payload, `Maintenance could not start (${response.status})`));
       }
       setMaintenance(await response.json());
     } catch (error) {
@@ -1453,7 +1453,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
       const response = await fetch("/api/maintenance/storage", { method: "DELETE" });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        throw new Error(payload.detail || `Maintenance could not be cancelled (${response.status})`);
+        throw new Error(apiErrorDetail(payload, `Maintenance could not be cancelled (${response.status})`));
       }
       setMaintenance(await response.json());
     } catch (error) {
@@ -3893,7 +3893,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     try {
       const response = await fetch("/api/system/restart", { method: "POST" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to restart SurvNG.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Unable to restart SurvNG."));
       const previousInstance = String(payload.instance_id || "");
       setServerRestart({ state: "waiting", text: "Restarting SurvNG..." });
       const deadline = Date.now() + 90_000;
@@ -3926,7 +3926,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
       if (selectedBranch) params.set("branch", selectedBranch);
       const response = await fetch(`/api/system/update?${params.toString()}`, { cache: "no-store" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to load update status.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Unable to load update status."));
       setProductUpdate(payload);
       const nextBranch = String(payload.target_branch || payload.branch || selectedBranch || "").trim();
       if (nextBranch && nextBranch !== productUpdateBranch) {
@@ -3983,7 +3983,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         body: JSON.stringify(targetBranch ? { branch: targetBranch } : {}),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to start product update.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Unable to start product update."));
       setProductUpdate(payload);
       const deadline = Date.now() + 900_000;
       while (Date.now() < deadline) {
@@ -4046,7 +4046,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Could not create API token");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not create API token"));
       commitImmediateConfig(["api_auth", "tokens"], [
         ...(config.api_auth?.tokens || []),
         { ...payload.credential, token_hash: "__SURVNG_SECRET_SET__" },
@@ -4068,7 +4068,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     try {
       const response = await fetch(`/api/config/api-tokens/${encodeURIComponent(tokenId)}`, { method: "DELETE" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Could not delete API token");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not delete API token"));
       commitImmediateConfig(["api_auth", "tokens"], (config.api_auth?.tokens || []).filter((token) => token.id !== tokenId));
       if (!payload.enabled) commitImmediateConfig(["api_auth", "enabled"], false);
       setApiTokenSecret("");

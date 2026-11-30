@@ -6,7 +6,8 @@ export function apiErrorDetail(payload, fallback) {
   if (typeof detail === "string" && detail.trim()) return detail;
   if (Array.isArray(detail)) {
     const messages = detail.map((item) => {
-      const message = String(item?.msg || item?.message || "").replace(/^Value error, /, "").trim();
+      const text = typeof item === "string" ? item : item?.msg || item?.message || "";
+      const message = String(text).replace(/^Value error, /, "").trim();
       if (!message) return "";
       // "body" is where FastAPI found the payload, not a field the person set.
       const location = (Array.isArray(item?.loc) ? item.loc : [])

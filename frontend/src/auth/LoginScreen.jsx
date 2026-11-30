@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Eye, EyeOff, Lock, ShieldCheck } from "lucide-react";
 
 import { appUrl, fetch } from "../shared/api.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 export function LoginScreen({ session, onSignedIn }) {
   const bootstrap = Boolean(session?.bootstrap_required && !session?.user);
@@ -45,7 +46,7 @@ export function LoginScreen({ session, onSignedIn }) {
             return;
           }
         }
-        throw new Error(payload.detail || "Could not sign in");
+        throw new Error(apiErrorDetail(payload, "Could not sign in"));
       }
       onSignedIn(payload);
     } catch (caught) {

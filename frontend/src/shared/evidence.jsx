@@ -41,6 +41,7 @@ import { RetryingImage } from "./RetryingImage.jsx";
 import { FisheyeView } from "./FisheyeView.jsx";
 import { useRuntimeState } from "./runtimeState.jsx";
 import { AI_DETECTION_SAMPLE_MS, advanceDebugDetectionTracks, debugDetectionIou, updateDebugDetectionTracks } from "../debugDetectionTracks.mjs";
+import { apiErrorDetail } from "./apiErrors.mjs";
 
 export function eventObjects(event) {
   return event.objects || [];
@@ -1281,7 +1282,7 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
     try {
       const response = await fetch(`/api/events/${manualEventId}/detect?confidence=${safeManualConfidence.toFixed(2)}`, { method: "POST" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Manual detection failed");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Manual detection failed"));
       setManualDetection(payload);
       if (onRefresh) onRefresh();
       setVideoActive(false);

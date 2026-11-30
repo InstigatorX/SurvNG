@@ -82,6 +82,7 @@ import { DebugDetectionOverlay } from "../shared/evidence.jsx";
 import { MobileCameraSelect } from "../shared/MobileCameraSelect.jsx";
 import { usePollingData } from "../shared/polling.js";
 import { useAppEvents } from "../shared/events.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 
 export function mergeRecordingEvents(current, updates) {
@@ -545,7 +546,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
         signal: controller.signal,
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "Smart Search failed.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Smart Search failed."));
       const nextResults = payload.results || [];
       setResults(nextResults);
       setSubmittedQuery(searchQuery);
@@ -2457,7 +2458,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
-        throw new Error(payload.detail || `Frame search failed (${response.status})`);
+        throw new Error(apiErrorDetail(payload, `Frame search failed (${response.status})`));
       }
       const results = Array.isArray(payload.results) ? payload.results : [];
       const eventIds = results
@@ -2748,7 +2749,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
         }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Export failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Export failed (${response.status})`));
       cacheExportJobs([payload]);
       setExportJob(payload);
     } catch (error) {
@@ -2763,7 +2764,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     try {
       const response = await fetch(appUrl(`/api/exports/${exportJob.id}`), { method: "DELETE" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Cancel failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Cancel failed (${response.status})`));
       if (!payload.deleted) cacheExportJobs([payload]);
       setExportJob(payload.deleted ? null : payload);
     } catch (error) {
@@ -3467,7 +3468,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
     const listRequest = fetch(`/api/exports?${params.toString()}`, { signal })
       .then(async (response) => {
         const payload = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(payload.detail || `Export list failed (${response.status})`);
+        if (!response.ok) throw new Error(apiErrorDetail(payload, `Export list failed (${response.status})`));
         return payload;
       });
     const summaryRequest = fetch("/api/exports/summary", { signal })
@@ -3535,7 +3536,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
         body: JSON.stringify({ protected: nextProtected }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Protection update failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Protection update failed (${response.status})`));
       cacheExportJobs([payload]);
       setExportsList((current) => current.map((candidate) => candidate.id === payload.id ? payload : candidate));
       setRevision((current) => current + 1);
@@ -3557,7 +3558,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
         body: JSON.stringify({ label: editLabel.trim() }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Rename failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Rename failed (${response.status})`));
       cacheExportJobs([payload]);
       setExportsList((current) => current.map((candidate) => candidate.id === payload.id ? payload : candidate));
     } catch (actionError) {
@@ -3585,7 +3586,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
         body: JSON.stringify({ ids: selectedIds, action }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Batch action failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Batch action failed (${response.status})`));
       if (payload.errors?.length) {
         setError(`${payload.errors.length} export${payload.errors.length === 1 ? "" : "s"} could not be updated`);
       }
@@ -3615,7 +3616,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
       const force = item.protected && !active ? "?force=true" : "";
       const response = await fetch(`/api/exports/${encodeURIComponent(item.id)}${force}`, { method: "DELETE" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Delete failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Delete failed (${response.status})`));
       if (payload.deleted) {
         removeCachedExportJobs([item.id]);
         setExportsList((current) => current.filter((candidate) => candidate.id !== item.id));

@@ -1,14 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { CircleAlert, History, Pause, Play, RefreshCcw, ScanFace, X } from "lucide-react";
 import { fetch } from "../shared/api.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 const STATUS_REFRESH_MS = 5000;
 const DAY_MS = 24 * 60 * 60 * 1000;
-
-function apiDetail(payload, fallback) {
-  const detail = payload?.detail;
-  return typeof detail === "string" && detail ? detail : fallback;
-}
 
 // datetime-local works in the browser's local time without a zone.
 function localInputValue(date) {
@@ -38,7 +34,7 @@ function useFaceCaptureStatus() {
     try {
       const response = await fetch("/api/face-capture/status");
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiDetail(payload, "Face capture status is unavailable."));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Face capture status is unavailable."));
       setStatus(payload);
       setError("");
     } catch (reason) {
@@ -156,7 +152,7 @@ export function FaceCaptureSettings({ config, updateConfig }) {
         body: body ? JSON.stringify(body) : undefined,
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiDetail(payload, "The request failed."));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "The request failed."));
       await reload();
     } catch (reason) {
       setActionError(reason.message);
