@@ -18,8 +18,13 @@ from .config import CameraConfig
 from .security import redact_secret_text
 from .onvif_inspector import ONVIF_INSPECTOR
 from .onvif_transport import CancellableSession
-from .motion_topics import normalize_motion_topic, semantic_motion_kind
+from .motion_topics import (
+    is_unclassified_detector_topic,
+    normalize_motion_topic,
+    semantic_motion_kind,
+)
 from .camera_semantics import (
+    LISTENER_STATE_FIELDS,
     active_camera_semantic_kind,
     doorbell_press,
     doorbell_topic_matches,
@@ -1722,6 +1727,7 @@ class OnvifEventListener:
         if (
             semantic_motion_kind(topic) is None
             and active_camera_semantic_kind(topic, message) is None
+            and not is_unclassified_detector_topic(topic)
             and not any(
             word in searchable for word in MOTION_WORDS
             )
@@ -1741,7 +1747,7 @@ class OnvifEventListener:
                     flags=re.IGNORECASE,
                 )
             }
-            if attributes.get("name") not in {"ismotion", "motion", "state"}:
+            if attributes.get("name") not in LISTENER_STATE_FIELDS:
                 continue
             value = attributes.get("value", "")
             if value in {"true", "1", "on", "active"}:
@@ -1766,7 +1772,8 @@ class OnvifEventListener:
             return True
         if explicit_false:
             return False
-        # Semantic camera notices remain starts; bare topic/keyword matches do not.
+        # Semantic camera notices remain starts; bare topic/keyword matches and
+        # unclassified detector topics without a state do not.
         if active_camera_semantic_kind(topic, message) is not None:
             return True
         return None

@@ -89,6 +89,23 @@ def normalize_motion_topic(topic: str) -> str:
     )
 
 
+# Detector topics whose notices name no object class. A Tapo D260 (fw 1.7.2)
+# advertises these with an explicit Is<Name> state (IsTPSmartEvent,
+# IsIntrusion, IsLineCross, IsTamper). They are camera motion of unknown
+# class: SurvNG's own detector decides what, if anything, is there. Matched
+# on the whole normalized topic so other vendors' look-alikes stay unknown.
+UNCLASSIFIED_DETECTOR_TOPICS = frozenset({
+    "ruleengine/tpsmarteventdetector/tpsmartevent",
+    "ruleengine/intrusiondetector/intrusion",
+    "ruleengine/linecrossdetector/linecross",
+    "ruleengine/tamperdetector/tamper",
+})
+
+
+def is_unclassified_detector_topic(topic: str) -> bool:
+    return normalize_motion_topic(topic) in UNCLASSIFIED_DETECTOR_TOPICS
+
+
 def semantic_motion_kind(topic: str) -> str | None:
     """Classify known semantic notices without inferring classes from XML data.
 

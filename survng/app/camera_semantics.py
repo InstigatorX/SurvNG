@@ -6,7 +6,11 @@ import re
 from typing import Iterable
 from xml.etree import ElementTree
 
-from .motion_topics import normalize_motion_topic, semantic_motion_kind
+from .motion_topics import (
+    is_unclassified_detector_topic,
+    normalize_motion_topic,
+    semantic_motion_kind,
+)
 
 _CATEGORY_LABELS = {
     "person": {"person", "people", "human", "pedestrian"},
@@ -16,7 +20,17 @@ _CATEGORY_LABELS = {
 }
 _VALUE_FIELDS = {"class", "classification", "objectclass", "objecttype"}
 # IsInside is the state of an ONVIF FieldDetector (Dahua IVS intrusion) rule.
-_STATE_FIELDS = {"state", "ismotion", "motion", "isinside"}
+# The Is<Name> fields after it are the states of Tapo RuleEngine detectors
+# (PeopleDetector/People carries IsPeople, and so on).
+CAMERA_STATE_FIELDS = frozenset({
+    "state", "ismotion", "motion", "isinside",
+    "ispeople", "istpsmartevent", "isintrusion", "islinecross", "istamper",
+})
+_STATE_FIELDS = CAMERA_STATE_FIELDS
+# The ONVIF listener's start/stop fields. IsInside stays out: the listener has
+# no FieldDetector topic, so admitting it would hinge on incidental payload
+# words such as a rule named "MotionZone".
+LISTENER_STATE_FIELDS = CAMERA_STATE_FIELDS - {"isinside"}
 _INACTIVE = {"false", "0", "off", "inactive"}
 _ACTIVE = {"true", "1", "on", "active"}
 _BROAD_CLASSES = {"people", "human"}
@@ -79,6 +93,9 @@ def _explicit_items(message: str) -> list[tuple[str, str]]:
 
 def camera_semantic_reports(topic: str, message: str, configured_labels: Iterable[object] = ()) -> list[dict[str, object]]:
     """Return camera claims as provenance, never as detector observations."""
+    if is_unclassified_detector_topic(topic):
+        # Unknown class by definition, whatever the payload names.
+        return []
     topic_category = _topic_category(topic)
     items = _explicit_items(message)
     states = [value.strip().lower() for name, value in items if _key(name) in _STATE_FIELDS]
