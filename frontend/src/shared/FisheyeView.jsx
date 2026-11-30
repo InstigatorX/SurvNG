@@ -1,8 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   cameraFisheyeLens,
-  clampFisheyeView,
-  DEFAULT_FISHEYE_VIEW,
+  defaultFisheyeView,
   panFisheyeView,
   zoomFisheyeView,
 } from "../fisheyeView.mjs";
@@ -48,10 +47,10 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
   const [failed, setFailed] = useState(false);
   // The view lasts only while this camera stays on show here: it starts
   // straight ahead and returns there when the camera changes or the view closes.
-  if (!viewRef.current) viewRef.current = clampFisheyeView(DEFAULT_FISHEYE_VIEW, lens);
+  if (!viewRef.current) viewRef.current = defaultFisheyeView(lens);
 
   useEffect(() => {
-    viewRef.current = clampFisheyeView(DEFAULT_FISHEYE_VIEW, lens);
+    viewRef.current = defaultFisheyeView(lens);
     redrawRef.current = true;
   }, [cameraId, lens]);
 
@@ -219,7 +218,7 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
     },
     onDoubleClick: (event) => {
       event.stopPropagation();
-      applyView(clampFisheyeView(DEFAULT_FISHEYE_VIEW, lens));
+      applyView(defaultFisheyeView(lens));
     },
   } : {};
 
@@ -253,7 +252,7 @@ export function FisheyeView({ camera, interactive = false, sources = "video, img
   const settings = camera?.live_view?.lens;
   const lens = useMemo(
     () => cameraFisheyeLens(camera),
-    [settings?.projection, settings?.fov_degrees, settings?.center_x, settings?.center_y, settings?.radius],
+    [settings?.projection, settings?.fov_degrees, settings?.center_x, settings?.center_y, settings?.radius, settings?.vertical_fov_degrees],
   );
   if (!lens || disabled || !camera?.id) return null;
   return <FisheyeCanvas cameraId={camera.id} lens={lens} interactive={interactive} sources={sources} />;

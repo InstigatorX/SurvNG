@@ -1,6 +1,6 @@
 // WebGL drawing of a flattened fisheye picture. The mapping in the fragment
 // shader mirrors fisheyeSourcePoint() in ../fisheyeView.mjs.
-import { fisheyeViewRotation, fisheyeViewScale } from "../fisheyeView.mjs";
+import { fisheyeViewRotation, fisheyeViewScale, panoramaVerticalFov } from "../fisheyeView.mjs";
 
 const VERTEX_SHADER = `
 attribute vec2 aPosition;
@@ -18,6 +18,8 @@ uniform mat3 uRotation;
 uniform vec2 uCenter;
 uniform vec2 uRadius;
 uniform float uHalfFov;
+uniform float uPanorama;
+uniform vec2 uSpan;
 varying vec2 vView;
 void main() {
   vec2 p = vView * uScale;
@@ -29,6 +31,10 @@ void main() {
   float planar = length(lens.xy);
   vec2 unit = planar > 1e-6 ? lens.xy / planar : vec2(0.0);
   vec2 uv = uCenter + vec2(unit.x, -unit.y) * fromCentre * uRadius;
+  if (uPanorama > 0.5) {
+    fromCentre = 0.0;
+    uv = uCenter + vec2(atan(lens.x, lens.z) / uSpan.x, -asin(clamp(lens.y, -1.0, 1.0)) / uSpan.y);
+  }
   if (fromCentre > 1.0 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
     gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
   } else {
@@ -82,7 +88,7 @@ export function createFisheyeRenderer(canvas) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    uniforms = Object.fromEntries(["uFrame", "uScale", "uRotation", "uCenter", "uRadius", "uHalfFov"]
+    uniforms = Object.fromEntries(["uFrame", "uScale", "uRotation", "uCenter", "uRadius", "uHalfFov", "uPanorama", "uSpan"]
       .map((name) => [name, gl.getUniformLocation(program, name)]));
     gl.uniform1i(uniforms.uFrame, 0);
     frameWidth = 0;
@@ -114,6 +120,8 @@ export function createFisheyeRenderer(canvas) {
       gl.uniform2f(uniforms.uCenter, lens.centerX, lens.centerY);
       gl.uniform2f(uniforms.uRadius, lens.radius, lens.radius * (frameWidth / frameHeight));
       gl.uniform1f(uniforms.uHalfFov, (lens.fov / 2) * (Math.PI / 180));
+      gl.uniform1f(uniforms.uPanorama, lens.panorama ? 1 : 0);
+      gl.uniform2f(uniforms.uSpan, lens.fov * (Math.PI / 180), panoramaVerticalFov(lens, frameWidth / frameHeight) * (Math.PI / 180));
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     },
     dispose() {
