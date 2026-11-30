@@ -70,7 +70,13 @@ class _Go2RtcFrameRequest:
     go2rtc: Any
     camera: Any
     source: str
-    fallback_source: str
+
+
+def _decoded_fallback_source(camera: Any, source: str) -> str:
+    """Main falls back to the live decode when both are the same stream."""
+    if source == "main" and camera.source_url("main") == camera.source_url("live"):
+        return "live"
+    return source
 
 
 def _plan_live_jpeg(
@@ -94,17 +100,16 @@ def _plan_live_jpeg(
         return image
     if stale or not running:
         return None
-    fallback = (
-        "live"
-        if source == "main" and camera.source_url("main") == camera.source_url("live")
-        else source
-    )
-    return _Go2RtcFrameRequest(manager.go2rtc, camera, source, fallback)
+    return _Go2RtcFrameRequest(manager.go2rtc, camera, source)
 
 
 def _current_worker_frame(manager: AppManager, camera_id: str, source: str) -> bytes | None:
+    """The decoded frame of the generation current now (a reload may have run)."""
     worker = manager.workers.get(camera_id)
-    return worker.snapshot(source) if worker is not None else None
+    camera = manager.camera(camera_id)
+    if worker is None or camera is None:
+        return None
+    return worker.snapshot(_decoded_fallback_source(camera, source))
 
 
 def fetch_live_camera_jpeg(
@@ -135,7 +140,7 @@ def fetch_live_camera_jpeg(
     except Go2RtcError:
         # The decoded frame belongs to whichever generation is current now.
         return with_lease(
-            lambda manager: _current_worker_frame(manager, camera_id, plan.fallback_source)
+            lambda manager: _current_worker_frame(manager, camera_id, plan.source)
         )
 
 

@@ -231,3 +231,25 @@ def test_live_snapshot_errors_are_unchanged() -> None:
     with pytest.raises(HTTPException) as zone:
         powered_off["zone_snapshot"]("gate", "live")
     assert zone.value.detail == "no camera or event snapshot available"
+
+
+def test_live_snapshot_fallback_follows_the_configuration_current_after_a_reload() -> None:
+    from survng.app.config import CameraConfig
+
+    go2rtc = _SlowGo2Rtc(image=None)
+    handlers, manager, worker, access = _snapshot_routes(go2rtc)
+    # While go2rtc was fetching, a save gave the camera its own main stream.
+    replaced = SimpleNamespace(status=lambda: {"running": True}, snapshot=Mock(return_value=b"\xff\xd8new"))
+    separate = CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main",
+                            live_stream_url="rtsp://camera/sub")
+    result: dict = {}
+    thread = threading.Thread(target=lambda: result.update(response=handlers["snapshot"]("gate", "main")))
+    thread.start()
+    assert go2rtc.entered.wait(2.0)
+    manager.workers = {"gate": replaced}
+    manager.camera = lambda camera_id: separate if camera_id == "gate" else None
+    go2rtc.release.set()
+    thread.join(5.0)
+    assert result["response"].body == b"\xff\xd8new"
+    replaced.snapshot.assert_called_once_with("main")
+    worker.snapshot.assert_not_called()
