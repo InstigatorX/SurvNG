@@ -245,3 +245,190 @@ def test_session_cover_promotion_and_satisfied_requirement_remain_non_alerting(t
     notification.assert_not_called()
     assert subscriber.get_nowait().type == "incident"
     assert store.scene_pending_notifications() == []
+
+
+# --- Analysis requested after the fact never notifies -----------------------
+# An incident recorded live (not historical) that did not meet its alert
+# criteria is analysed on demand hours later. The analysis may flip its alert
+# decision (the incident page then shows "Met alert criteria"), but no later
+# revision of that incident may carry it to a notification channel.
+
+def alert_person(epoch, *, alert, zones=()):
+    return {**person(epoch), "alert_eligible": alert, "zones": list(zones)}
+
+
+def old_live_incident(tmp_path, *, live_alert=False, zone_alert_rules=None):
+    """A delivered live incident whose deferred analysis the viewer requests."""
+    from survng.app.incident_lifecycle import IncidentLifecycle
+
+    store = EventStore(tmp_path, zone_alert_rules=zone_alert_rules)
+    event = store.add_event("gate", "motion",
+                            created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(),
+                            objects_json=json.dumps([alert_person(1000, alert=live_alert)]))
+    store.enqueue_scene_tracking(event["id"], 1000, 1045, deferred=True)
+    store.settle_scene_incidents()
+    IncidentLifecycle(store, lambda _payload: None).run_once()
+    assert store.scene_pending_notifications() == []
+    with store._connect() as conn:
+        conn.execute("update scene_analysis_jobs set admission='demand',state='queued',"
+                     "requested_until=?,request_end_epoch=1045", (time.time() + 3600,))
+    job = store.claim_scene_tracking("gate", "worker", demand_only=True)
+    assert job["admission"] == "demand"
+    incident_id = store.list_scene_incidents()[0]["incident_id"]
+    assert not store.scene_incident(incident_id=incident_id)["historical"]
+    return store, event, {"episode_id": job["episode_id"], "lease_owner": "worker"}, incident_id
+
+
+def analyse(store, event, identity, *, zones=()):
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": identity, "state": "complete",
+        "window_end_epoch": 1045, "scene_cursor_epoch": 1045,
+        "scene_observations": [alert_person(1020, alert=True, zones=zones)],
+    })
+
+
+def notifying_manager():
+    from tests.test_manager_lifecycle import manager_with_mocks
+
+    manager = manager_with_mocks()
+    manager.config.mqtt.enabled = True
+    manager.config.mqtt.incident_events_enabled = True
+    manager.mqtt.publish.return_value = True
+    return manager
+
+
+def delivered(manager, store):
+    """Run the lifecycle outbox into the manager's real publication path."""
+    from survng.app.incident_lifecycle import IncidentLifecycle
+
+    IncidentLifecycle(store, manager._publish_incident_notification).run_once()
+    return [call.args[1] for call in manager.state_events.publish.call_args_list
+            if call.args[0] == "incident_lifecycle"]
+
+
+def meets_alert_criteria(incident):
+    return any(decision.get("eligible") for decision in incident["alert_decisions"])
+
+
+def later_revision(kind, store, event, incident_id):
+    if kind == "correction":
+        current = store.scene_incident(incident_id=incident_id)
+        store.correct_scene_incident(incident_id, current["revision"], {
+            "operation": "label", "object_id": current["scene_objects"][0]["id"], "label": "person"})
+    elif kind == "identity":
+        store.update_scene_identities(event["id"], [{"status": "confirmed", "identity_id": 5,
+                                                     "person_id": 5, "name": "A"}])
+    elif kind == "snapshot_expiry":
+        with store._lock, store._connect() as conn:
+            conn.execute("begin immediate")
+            store._clear_snapshot_references(conn, ["snapshots/old.jpg"])
+
+
+@pytest.mark.parametrize("kind", ["correction", "identity", "snapshot_expiry"])
+def test_demand_analysis_of_an_old_incident_never_notifies_later(tmp_path, kind):
+    store, event, identity, incident_id = old_live_incident(tmp_path)
+    with store._connect() as conn:
+        conn.execute("update events set snapshot_path='snapshots/old.jpg' where id=?", (event["id"],))
+    analyse(store, event, identity)
+    # The stored incident and the page show the revised decision.
+    assert meets_alert_criteria(store.scene_incident(incident_id=incident_id))
+    assert store.scene_pending_notifications() == []
+
+    later_revision(kind, store, event, incident_id)
+    manager = notifying_manager()
+    published = delivered(manager, store)
+    assert published, "the later revision is still published to the browser stream"
+    assert all(payload["notifications_enabled"] is False for payload in published)
+    assert meets_alert_criteria(published[-1])
+    manager.mqtt.publish.assert_not_called()
+
+
+def test_demand_analysis_is_not_offered_by_the_reconnect_recovery_snapshot(tmp_path):
+    from survng.app.incident_lifecycle import IncidentLifecycle
+
+    store, event, identity, _incident_id = old_live_incident(tmp_path)
+    analyse(store, event, identity)
+    manager = notifying_manager()
+    recovered = IncidentLifecycle(store, lambda _payload: None).snapshot()
+    assert recovered and meets_alert_criteria(recovered[0])
+    assert not any(manager.incident_notification_allowed(manager.incident_notification_payload(item))
+                   for item in recovered)
+
+
+def test_demand_analysis_records_no_zone_alert(tmp_path):
+    store, event, identity, incident_id = old_live_incident(
+        tmp_path, zone_alert_rules=lambda _camera_id: {"Grass": True})
+    analyse(store, event, identity, zones=["Grass"])
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from scene_zone_alerts").fetchone()[0] == 0
+    later_revision("correction", store, event, incident_id)
+    [entry] = store.scene_pending_notifications()
+    assert not entry["payload"].get("zone_alerts")
+
+
+def test_demand_tracking_reaches_neither_homekit_nor_zone_occupancy():
+    from tests.test_manager_lifecycle import manager_with_mocks
+
+    manager = manager_with_mocks()
+    manager.homekit = Mock()
+    manager.events = Mock()
+    manager.publish_event("object_tracking", {
+        "camera_id": "gate", "event_id": 41, "state": "complete",
+        "scene_analysis_job": {"admission": "demand"},
+        "objects": [alert_person(1020, alert=True)]})
+    manager.homekit.observe_objects.assert_not_called()
+    manager.mqtt.publish.assert_not_called()
+    # A demand job always reviews a recorded window; occupancy is live-only.
+    session = object.__new__(ObjectTrackingSession)
+    session.publisher = Mock()
+    session._recorded_window = (1000, 1045)
+    session._publish_zone_occupancy(Mock(), 1020.0, True)
+    session.publisher.assert_not_called()
+
+
+def test_live_refinement_that_completes_late_still_notifies(tmp_path):
+    # Same incident, but the analysis is the live automatic job, not demand.
+    store, event, identity = prepared(tmp_path, demand=False)
+    with store._connect() as conn:
+        conn.execute("update events set objects_json=?", (json.dumps([alert_person(1000, alert=False)]),))
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": identity, "state": "complete",
+        "window_end_epoch": 1045, "scene_cursor_epoch": 1045,
+        "scene_observations": [alert_person(1020, alert=True)],
+    })
+    assert store.scene_pending_notifications()
+    manager = notifying_manager()
+    published = delivered(manager, store)
+    assert published[-1]["notifications_enabled"] is True
+    manager.mqtt.publish.assert_called()
+
+
+def test_demand_analysis_keeps_a_live_alert_decision_notifying(tmp_path):
+    store, event, identity, incident_id = old_live_incident(tmp_path, live_alert=True)
+    analyse(store, event, identity)
+    later_revision("correction", store, event, incident_id)
+    published = delivered(notifying_manager(), store)
+    assert published[-1]["notifications_enabled"] is True
+
+
+def test_new_live_evidence_after_demand_analysis_still_notifies(tmp_path):
+    store, event, identity, incident_id = old_live_incident(tmp_path)
+    analyse(store, event, identity)
+    # Live work later finds its own eligible person (new evidence, not the
+    # retrospective decision re-projected): that is a live alert.
+    with store._connect() as conn:
+        conn.execute("update scene_analysis_jobs set admission='automatic',state='queued'")
+    job = store.claim_scene_tracking("gate", "live-worker")
+    assert job["admission"] == "automatic"
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": {"episode_id": job["episode_id"], "lease_owner": "live-worker"},
+        "state": "complete",
+        "window_end_epoch": 1045, "scene_cursor_epoch": 1045,
+        "scene_observations": [{**alert_person(1030, alert=True), "track_id": 9,
+                                "box": {"x1": 200, "y1": 10, "x2": 240, "y2": 90}}],
+    })
+    published = delivered(notifying_manager(), store)
+    assert published and published[-1]["notifications_enabled"] is True
+    retrospective = [subject for decision in published[-1]["alert_decisions"]
+                     for subject in decision["objects"] if subject.get("retrospective")]
+    assert retrospective, "the demand-only outcome stays marked"

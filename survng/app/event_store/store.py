@@ -1197,7 +1197,7 @@ class EventStore(
                     )
                     updated = self._finish_evidence_commit(conn, event_id, row, reason="tracking_cover",
                         cover_satisfied=bool(cover_metrics.get("recorded_cover_requirement_satisfied")),
-                        notify=not demand, activity=not demand)
+                        notify=not demand, activity=not demand, retrospective=demand)
         if updated is None:
             self._delete_snapshot_if_unreferenced(portable_snapshot)
             return None

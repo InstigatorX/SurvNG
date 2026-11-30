@@ -349,6 +349,13 @@ class EventStoreSceneMixin:
                     source text not null, payload_json text not null
                 );
                 create index if not exists scene_decision_observation on scene_observation_decisions(observation_id);
+                -- Decisions first recorded by analysis the viewer requested after
+                -- the fact (a demand scene-analysis job). They update the incident
+                -- and its page but never make it notify. A later live commit that
+                -- re-projects the same evidence does not clear the mark.
+                create table if not exists scene_retrospective_decisions (
+                    decision_id text primary key references scene_observation_decisions(id) on delete cascade
+                );
                 create table if not exists scene_alert_entries (
                     event_id integer not null references events(id) on delete cascade,
                     object_id text not null, outcome text not null, explicit integer not null,
@@ -648,8 +655,13 @@ class EventStoreSceneMixin:
             else:
                 seen[row["source_id"]]=object_id
 
-    def _scene_record_decision(self, conn, observation_id, item, *, legacy=False):
-        """Append policy interpretation without rewriting acquired evidence."""
+    def _scene_record_decision(self, conn, observation_id, item, *, legacy=False, retrospective=False):
+        """Append policy interpretation without rewriting acquired evidence.
+
+        ``retrospective``: the decision comes from analysis requested after the
+        fact; only a decision this call inserts is marked, so one live work
+        already recorded keeps notifying.
+        """
         explicit = "alert_eligible" in item
         if not explicit and not (legacy and "incident_eligible" in item):
             return False
@@ -660,8 +672,11 @@ class EventStoreSceneMixin:
         payload = _json(decision)
         source = "explicit" if explicit else "legacy"
         decision_id = hashlib.sha256(_json([observation_id, source, decision]).encode()).hexdigest()
-        return bool(conn.execute("insert or ignore into scene_observation_decisions values(?,?,?,?)",
-                                 (decision_id, observation_id, source, payload)).rowcount)
+        inserted = bool(conn.execute("insert or ignore into scene_observation_decisions values(?,?,?,?)",
+                                     (decision_id, observation_id, source, payload)).rowcount)
+        if inserted and retrospective:
+            conn.execute("insert or ignore into scene_retrospective_decisions values(?)", (decision_id,))
+        return inserted
 
     @staticmethod
     def _scene_candidates(row, objects=None):
@@ -719,11 +734,27 @@ class EventStoreSceneMixin:
         """
         if conn.execute("insert or ignore into scene_alert_state values(?)", (event_id,)).rowcount:
             self._scene_rebuild_alert_entries(conn, event_id)
-        rows = conn.execute("select e.last_observation,e.object_id,e.payload_json from scene_alert_entries e "
+        rows = conn.execute("select e.event_id,e.last_observation,e.object_id,e.outcome,e.explicit,e.payload_json "
+                            "from scene_alert_entries e "
                             "join scene_observation_decisions d on d.id=e.first_decision where e.event_id=? "
                             "order by e.first_epoch,e.first_index,e.first_observation,d.rowid", (event_id,)).fetchall()
         alerts = [{**json.loads(o["payload_json"]), "object_id":o["object_id"], "observation_id":o["last_observation"]}
                   for o in rows]
+        # An outcome only analysis requested after the fact reached is marked:
+        # the page shows it, notifications ignore it. Events without such
+        # decisions keep their payload byte for byte.
+        if conn.execute("select 1 from scene_retrospective_decisions r join scene_observation_decisions d on d.id=r.decision_id "
+                        "join scene_observations o on o.id=d.observation_id where o.event_id=? limit 1", (event_id,)).fetchone():
+            for alert, entry in zip(alerts, rows):
+                live = conn.execute(
+                    "select 1 from scene_observation_decisions d join scene_observations o on o.id=d.observation_id "
+                    "where o.event_id=? and o.object_id=? and (d.source='explicit')=? "
+                    "and json_remove(d.payload_json,'$.label')=? "
+                    "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id) limit 1",
+                    (entry["event_id"], entry["object_id"], int(entry["explicit"]), entry["outcome"]),
+                ).fetchone()
+                if live is None:
+                    alert["retrospective"] = True
         alert_payload = _json({"event_id":event_id,"objects":alerts,"eligible":any(o["eligible"] for o in alerts)})
         old_alert = conn.execute("select payload_json from scene_alert_decisions where event_id=?",(event_id,)).fetchone()
         conn.execute("insert into scene_alert_decisions values(?,?) on conflict(event_id) do update set payload_json=excluded.payload_json",
@@ -755,7 +786,7 @@ class EventStoreSceneMixin:
             from kept f join kept l on l.object_id=f.object_id and l.outcome=f.outcome and l.latest=1
             where f.earliest=1""", (event_id,))
 
-    def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True):
+    def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True, retrospective=False):
         row = dict(row)
         at = _epoch(row["created_at"])
         event_id, camera_id = int(row["id"]), str(row["camera_id"])
@@ -829,7 +860,8 @@ class EventStoreSceneMixin:
                                   "from scene_observations o join scene_objects s on s.id=o.object_id where o.id=?", (observation_id,)).fetchone()
             if existing:
                 self._record_observation_zones(conn, observation_id, episode_id, item)
-                changed = self._scene_record_decision(conn, observation_id, item, legacy=index is not None) or changed
+                changed = self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
+                                                      retrospective=retrospective) or changed
                 if track_key:
                     prior_track=conn.execute("select object_id from scene_track_aliases where episode_id=? and track_key=?",(episode_id,track_key)).fetchone()
                     if prior_track and prior_track[0]!=existing["object_id"]:
@@ -900,7 +932,8 @@ class EventStoreSceneMixin:
                          (observation_id,event_id,episode_id,object_id,camera_id,captured,track_key,index,_json(item),snapshot,recording,source_observation_id))
             self._note_scene_zones(conn, item)
             self._record_observation_zones(conn, observation_id, episode_id, item)
-            self._scene_record_decision(conn, observation_id, item, legacy=index is not None)
+            self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
+                                        retrospective=retrospective)
             changed = True
         for index, cover in presentation:
             supporting_id = cover_observations.get(index)
@@ -914,7 +947,8 @@ class EventStoreSceneMixin:
                 if len(matches)==1:
                     supporting_id=matches[0]["id"]
             if supporting_id is not None:
-                changed = self._scene_record_decision(conn, supporting_id, cover, legacy=True) or changed
+                changed = self._scene_record_decision(conn, supporting_id, cover, legacy=True,
+                                                      retrospective=retrospective) or changed
         # Historical observations may predate the decision table. Only explicit
         # policy annotations qualify; raw confidence/zone metadata is not policy.
         # Later observations record their own decision when inserted above.
