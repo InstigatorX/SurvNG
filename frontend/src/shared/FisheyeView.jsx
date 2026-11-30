@@ -189,10 +189,11 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!interactive || fit || !flat || failed || !canvas) return undefined;
+    if (!interactive || !flat || failed || !canvas) return undefined;
     const wheel = (event) => {
       event.preventDefault();
-      applyView(zoomFisheyeView(viewRef.current, lens, Math.exp(-event.deltaY * 0.0015)));
+      event.stopPropagation();
+      if (!fit) applyView(zoomFisheyeView(viewRef.current, lens, Math.exp(-event.deltaY * 0.0015)));
     };
     canvas.addEventListener("wheel", wheel, { passive: false });
     return () => canvas.removeEventListener("wheel", wheel);
@@ -204,8 +205,24 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
     const [a, b] = [...pointers.values()];
     return Math.hypot(a.x - b.x, a.y - b.y);
   };
-  const handlers = interactive && !fit ? {
+  // Gestures on the flattened picture stay here, so a player's own zoom and
+  // pan (the incident preview's) do not also act. A plain click still
+  // reaches the player, which may start playback.
+  const keep = (event) => event.stopPropagation();
+  const handlers = interactive && fit ? {
+    onPointerDown: keep,
+    onPointerMove: keep,
+    onPointerUp: keep,
+    onTouchStart: keep,
+    onTouchMove: keep,
+    onTouchEnd: keep,
+    onDoubleClick: keep,
+  } : interactive ? {
+    onTouchStart: keep,
+    onTouchMove: keep,
+    onTouchEnd: keep,
     onPointerDown: (event) => {
+      event.stopPropagation();
       const gesture = gestureRef.current;
       if (!gesture.pointers.size) gesture.moved = false;
       gesture.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -213,6 +230,7 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
       event.currentTarget.setPointerCapture?.(event.pointerId);
     },
     onPointerMove: (event) => {
+      event.stopPropagation();
       const gesture = gestureRef.current;
       const previous = gesture.pointers.get(event.pointerId);
       if (!previous) return;
@@ -231,6 +249,7 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
       }
     },
     onPointerUp: (event) => {
+      event.stopPropagation();
       gestureRef.current.pointers.delete(event.pointerId);
     },
     onPointerCancel: (event) => gestureRef.current.pointers.delete(event.pointerId),
@@ -257,7 +276,7 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
   return <>
     {flat ? <canvas
       ref={canvasRef}
-      className={`fisheye-view${drawn ? " drawn" : ""}${interactive && !fit ? " interactive" : ""}`}
+      className={`fisheye-view${drawn ? " drawn" : ""}${interactive ? " interactive" : ""}${fit ? " fit" : ""}`}
       aria-label={!interactive ? undefined
         : fit ? "Flattened camera picture, whole view fitted to the player."
         : "Flattened camera picture. Drag to look around, scroll or pinch to zoom, double-click to reset."}

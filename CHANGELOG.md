@@ -18,6 +18,11 @@
     their shape, with black bars where it does not fill the player. **Pan**
     is the drag-to-look-around view. The choice is remembered in the browser
     and applies to every fisheye and panorama camera; tiles always pan.
+  - The incident preview flattens too: the still and the recording can be
+    dragged and zoomed, a click on the still still plays the recording, and
+    **Fit / Pan** and **Flat / Round** sit beside the player's close button.
+    Detection boxes, tracks and the AI overlay show the round picture so they
+    line up.
   - While a live picture refreshes or reconnects, the last flattened frame
     stays on screen instead of the round picture showing through.
   - **Wide panorama strip** is a second lens choice, for cameras that send a

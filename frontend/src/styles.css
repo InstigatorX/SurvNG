@@ -13919,6 +13919,19 @@ video.recording-startup-pending {
   cursor: grabbing;
 }
 
+.fisheye-view.interactive.fit,
+.fisheye-view.interactive.fit:active {
+  cursor: inherit;
+}
+
+/* The incident player's own controls run along the bottom; its close button
+   is at the top right. */
+.incident-video-layer .fisheye-view-controls {
+  top: 12px;
+  right: 62px;
+  bottom: auto;
+}
+
 .fisheye-view-controls {
   position: absolute;
   z-index: 4;

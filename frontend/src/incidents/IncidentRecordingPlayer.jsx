@@ -16,6 +16,7 @@ import { fetch } from "../shared/api.js";
 import { preferredStreamSource } from "../shared/cameras.js";
 import { formatTimeOnly } from "../shared/format.js";
 import { recordingDayHlsUrl, recordingSegmentUrl, recordingWindowUrl } from "../shared/mediaUrls.js";
+import { FisheyeView } from "../shared/FisheyeView.jsx";
 import { NativeRecordingVideo } from "../shared/NativeRecordingVideo.jsx";
 import { RecordingHlsVideo } from "../shared/RecordingHlsVideo.jsx";
 import { DebugDetectionOverlay, StoredTrackVideoOverlay } from "../shared/evidence.jsx";
@@ -112,6 +113,9 @@ export function IncidentRecordingPlayer({
   onPlayhead = null,
   // Optional: told once when this window has no recording, so a caller can move on.
   onUnavailable = null,
+  // Optional: the camera's settings. A fisheye or panorama camera's video is
+  // flattened while it plays without analysis drawn over it.
+  camera = null,
 }) {
   const videoRef = useRef(null);
   const [selectedSource, setSelectedSource] = useState(() => source || preferredStreamSource());
@@ -448,6 +452,7 @@ export function IncidentRecordingPlayer({
           onPause={() => { if (!scrubbingRef.current && performance.now() >= ignorePauseRef.current) setPlaying(false); }}
         />
       ) : null}
+      <FisheyeView camera={camera} interactive sources=":scope > video" disabled={analysisMode !== "clean"} />
       {showTracks ? (
         <StoredTrackVideoOverlay
           videoRef={videoRef}
