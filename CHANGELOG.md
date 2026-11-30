@@ -20,6 +20,9 @@
     same flattened, draggable view, in which things at the edges keep their
     shape. `live_view.lens.projection` accepts `panorama`, with an optional
     `vertical_fov_degrees` (worked out from the frame shape when not set).
+    A panorama view always stays inside the strip, so no empty band shows: it
+    opens as wide as the strip's height allows for the shape of the tile or
+    player, and drags stop at the strip's edges.
   - Recordings, snapshots, thumbnails, exports and detection keep the round
     picture, and so do the incident player, frame stepping and scrub previews.
     The Timeline AI overlay shows the round picture so its boxes line up.

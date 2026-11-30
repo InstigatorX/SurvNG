@@ -15,8 +15,8 @@ const RADIANS = Math.PI / 180;
 
 export const FISHEYE_VIEW_LIMITS = Object.freeze({ minFov: 30, maxFov: 170 });
 export const DEFAULT_FISHEYE_VIEW = Object.freeze({ yaw: 0, pitch: 0, fov: 140 });
-// A panorama strip is wide and short, so a wider view still fills its tile.
-export const DEFAULT_PANORAMA_VIEW = Object.freeze({ yaw: 0, pitch: 0, fov: 150 });
+// A panorama starts as wide as its strip allows (see clampPanoramaView).
+export const DEFAULT_PANORAMA_VIEW = Object.freeze({ yaw: 0, pitch: 0, fov: 170 });
 
 /** The straight-ahead view a lens starts from and resets to. */
 export function defaultFisheyeView(lens) {
@@ -51,8 +51,68 @@ export function cameraFisheyeLens(camera) {
   };
 }
 
-/** Keep a look direction and zoom inside what the lens can show. */
-export function clampFisheyeView(view, lens) {
+/**
+ * Keep a panorama view wholly inside the strip, so no empty band shows.
+ *
+ * A strip is much wider than it is tall, and a view that keeps shapes true
+ * cannot show more height than the strip has. The widest allowed view is the
+ * one whose middle just reaches the top and bottom of the strip.
+ */
+function clampPanoramaView(view, lens, fit) {
+  const aspect = fit.viewAspect > 0 ? fit.viewAspect : 1;
+  const height = panoramaVerticalFov(lens, fit.frameAspect);
+  const tallest = aspect >= 1 ? 4 * Math.atan(aspect * Math.tan((height * RADIANS) / 4)) / RADIANS : height;
+  const widest = aspect >= 1 ? lens.fov : 4 * Math.atan(Math.tan((lens.fov * RADIANS) / 4) / aspect) / RADIANS;
+  const fov = bounded(view?.fov, FISHEYE_VIEW_LIMITS.minFov,
+    Math.max(FISHEYE_VIEW_LIMITS.minFov, Math.min(FISHEYE_VIEW_LIMITS.maxFov, tallest, widest)), DEFAULT_PANORAMA_VIEW.fov);
+  const scale = fisheyeViewScale(fov, aspect);
+  // How far up, down and to the side the edge of the view reaches when it is
+  // tilted by a pitch. Turning (yaw) only shifts the sideways reach.
+  const extent = (pitch) => {
+    const cp = Math.cos(pitch * RADIANS), sp = Math.sin(pitch * RADIANS);
+    let up = -90, down = 90, side = 0;
+    for (let step = -4; step <= 4; step += 1) {
+      for (const [x, y] of [[step / 4, 1], [step / 4, -1], [1, step / 4]]) {
+        const px = x * scale.x, py = y * scale.y;
+        const spread = 1 + (px * px + py * py) / 4;
+        const dx = px / spread, dy = py / spread, dz = (2 - spread) / spread;
+        const latitude = Math.asin(Math.max(-1, Math.min(1, dy * cp + dz * sp))) / RADIANS;
+        up = Math.max(up, latitude);
+        down = Math.min(down, latitude);
+        side = Math.max(side, Math.abs(Math.atan2(dx, dz * cp - dy * sp)) / RADIANS);
+      }
+    }
+    return { up, down, side };
+  };
+  const fits = (pitch) => {
+    const reached = extent(pitch);
+    return reached.up <= height / 2 && reached.down >= -height / 2;
+  };
+  let lift = 0;
+  if (fits(0)) {
+    let beyond = height / 2;
+    for (let pass = 0; pass < 24; pass += 1) {
+      const middle = (lift + beyond) / 2;
+      if (fits(middle)) lift = middle; else beyond = middle;
+    }
+  }
+  const pitch = bounded(view?.pitch, -lift, lift, 0);
+  const reach = Math.max(0, lens.fov / 2 - extent(pitch).side);
+  return {
+    yaw: bounded(view?.yaw, -reach, reach, 0),
+    pitch,
+    fov,
+  };
+}
+
+/**
+ * Keep a look direction and zoom inside what the lens can show.
+ *
+ * fit ({ viewAspect, frameAspect }) is known once a frame is on screen; with
+ * it a panorama view is held inside the strip.
+ */
+export function clampFisheyeView(view, lens, fit = null) {
+  if (lens?.panorama && fit) return clampPanoramaView(view, lens, fit);
   const fov = bounded(view?.fov, FISHEYE_VIEW_LIMITS.minFov, FISHEYE_VIEW_LIMITS.maxFov, DEFAULT_FISHEYE_VIEW.fov);
   // The centre of the view may travel until about half the view is past the
   // edge of the picture.

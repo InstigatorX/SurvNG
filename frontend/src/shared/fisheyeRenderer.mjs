@@ -100,6 +100,7 @@ export function createFisheyeRenderer(canvas) {
     /** Rebuild GPU state after the browser restored a lost context. */
     restore: setup,
     hasFrame: () => frameWidth > 0 && frameHeight > 0,
+    frameAspect: () => (frameHeight > 0 ? frameWidth / frameHeight : 0),
     upload(media) {
       const width = media.videoWidth || media.naturalWidth || 0;
       const height = media.videoHeight || media.naturalHeight || 0;

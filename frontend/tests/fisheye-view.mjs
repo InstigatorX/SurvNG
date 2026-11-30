@@ -80,7 +80,30 @@ near(stripTurned.v, 0.25, "panorama pitch v");
 assert.equal(fisheyeSourcePoint({ yaw: 0, pitch: 0, fov: 60 }, strip, 0, 1, 0.3, stripAspect) === null, false);
 assert.equal(fisheyeSourcePoint({ yaw: 0, pitch: 45, fov: 60 }, strip, 0, 0, 1, stripAspect), null);
 // A panorama starts wider, and its view cannot be lifted off the short strip.
-assert.deepEqual(defaultFisheyeView(strip), { yaw: 0, pitch: 0, fov: 150 });
+assert.deepEqual(defaultFisheyeView(strip), { yaw: 0, pitch: 0, fov: 170 });
+
+// Once the frame and view shapes are known, a panorama view is held inside
+// the strip: no point of the view falls outside the picture.
+const shortStrip = { ...strip, vfov: 48 };
+const insideStrip = (view, viewAspect) => [-1, -0.5, 0, 0.5, 1].every((x) => [-1, 0, 1].every((y) =>
+  fisheyeSourcePoint({ ...view, yaw: view.yaw * 0.9999, pitch: view.pitch * 0.9999, fov: view.fov * 0.9999 }, shortStrip, x, y, viewAspect, stripAspect) !== null));
+for (const viewAspect of [2.28, 16 / 9, 1, 0.6]) {
+  const fit = { viewAspect, frameAspect: stripAspect };
+  const widest = clampFisheyeView({ yaw: 0, pitch: 0, fov: 170 }, shortStrip, fit);
+  assert.ok(insideStrip(widest, viewAspect), `widest view fills at aspect ${viewAspect}`);
+  assert.equal(widest.pitch, 0);
+  for (const corner of [{ yaw: 500, pitch: 500 }, { yaw: -500, pitch: -500 }]) {
+    for (const fov of [170, 60, 30]) {
+      const held = clampFisheyeView({ ...corner, fov }, shortStrip, fit);
+      assert.ok(insideStrip(held, viewAspect), `view held in strip at aspect ${viewAspect}, fov ${fov}`);
+    }
+  }
+}
+// A 48-degree strip in a 2.28:1 view allows about 104 degrees across.
+near(clampFisheyeView({ fov: 170 }, shortStrip, { viewAspect: 2.28, frameAspect: stripAspect }).fov,
+  4 * Math.atan(2.28 * Math.tan(12 * Math.PI / 180)) * 180 / Math.PI, "widest view of a short strip");
+// Zoomed in, the view can travel almost to the ends of the strip.
+assert.ok(clampFisheyeView({ yaw: 500, fov: 30 }, shortStrip, { viewAspect: 2.28, frameAspect: stripAspect }).yaw > 70);
 assert.deepEqual(defaultFisheyeView(lens), DEFAULT_FISHEYE_VIEW);
 assert.deepEqual(clampFisheyeView({ yaw: 500, pitch: 500, fov: 80 }, strip), { yaw: 70, pitch: 30, fov: 80 });
 
