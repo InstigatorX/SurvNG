@@ -38,6 +38,8 @@ import { formatDateTime, formatHudDateTime, formatTimeOnly } from "./format.js";
 import { useStoredState, useModalFocus } from "./hooks.js";
 import { eventSnapshotUrl, eventThumbnailUrl, eventClipUrl } from "./mediaUrls.js";
 import { RetryingImage } from "./RetryingImage.jsx";
+import { FisheyeView } from "./FisheyeView.jsx";
+import { useRuntimeState } from "./runtimeState.jsx";
 import { AI_DETECTION_SAMPLE_MS, advanceDebugDetectionTracks, debugDetectionIou, updateDebugDetectionTracks } from "../debugDetectionTracks.mjs";
 
 export function eventObjects(event) {
@@ -954,6 +956,8 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
   const [correctedScene, setCorrectedScene] = useState(null);
   const event = correctedScene?.id === sourceEvent.id && Number(correctedScene.revision) >= Number(sourceEvent.revision || 0) ? correctedScene : sourceEvent;
   const scenePlayback = useIncidentPlayback(event);
+  const configuredCameras = useRuntimeState()?.appConfig?.cameras;
+  const cameraSettings = (cameraId) => (configuredCameras || []).find((camera) => camera?.id === cameraId) || null;
   const modalRef = useModalFocus(onClose);
   const mediaRef = useRef(null);
   const gestureRef = useRef({ mode: null, pointerId: null, startX: 0, startY: 0, panX: 0, panY: 0, moved: false, pinchDistance: 0, scale: 1 });
@@ -1498,6 +1502,13 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
             showTracking={trackingVisible && !manualDetection}
             onImageSize={setMediaSize}
           />
+          {/* Boxes and tracks are drawn on the round picture; flattening would hide them. */}
+          <FisheyeView
+            camera={cameraSettings(poster?.camera_id || event.camera_id)}
+            interactive
+            sources="img"
+            disabled={recordingActive || trackingVisible || !livePreview || previewAnnotations || Boolean(manualDetection)}
+          />
           {recordingActive ? (
             <IncidentRecordingPlayer
               key={`${activeBounds.cameraId}:${activeBounds.startEpoch}:${activeBounds.endEpoch}`}
@@ -1520,6 +1531,7 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
               onUnavailable={livePreview ? previewRecordingUnavailable : undefined}
               onEnded={finishEventPlayback}
               onClose={stopEventPlayback}
+              camera={cameraSettings(activeBounds.cameraId)}
             />
           ) : null}
           {recordingActive && detectionDebug && detectionDebugStats ? (

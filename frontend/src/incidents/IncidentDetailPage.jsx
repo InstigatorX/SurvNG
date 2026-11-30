@@ -731,7 +731,8 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
               {playback && segment ? <IncidentRecordingPlayer key={playback.key} cameraId={segment.cameraId} startEpoch={segment.start} endEpoch={segment.end}
                 initialEpoch={playback.initialEpoch} timeZone={zone} autoPlay onPlayhead={setCursor} onEnded={playbackEnded} onClose={stopPlayback}
                 analysisMode={replayMode} depthLayer={depthLayer} trackingEvent={replayTracking} onAnalysisStats={setAnalysisStats}
-                onUnavailable={() => { if (playback.index + 1 < playback.segments.length) playbackEnded(true); }} />
+                onUnavailable={() => { if (playback.index + 1 < playback.segments.length) playbackEnded(true); }}
+                camera={(appConfig?.cameras || []).find((camera) => camera.id === segment.cameraId) || null} />
                 : <StillFrame still={still} anchor={anchor} boxes={boxes} selectedId={focusId} legacyBoxes={legacyBoxes}
                   label={`Incident at ${cameraName(frameCamera)}`} cameraId={String(frameCamera || "")} onCover={!isCover ? () => selectObject(null) : null}
                   zones={zonesVisible ? frameZones : null} onBoxSelect={findSimilarFromBox} onImageSize={setImageSize} />}

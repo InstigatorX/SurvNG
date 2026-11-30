@@ -13,6 +13,19 @@
     and the Timeline player keeps its view while you scrub and resets when you
     pick another camera or leave the page. **Flat / Round** switches back to the picture as
     the camera sends it.
+  - **Fit / Pan** in the enlarged live view and the Timeline player: **Fit**
+    shows the whole flattened picture at once, unrolled so the sides keep
+    their shape, with black bars where it does not fill the player. **Pan**
+    is the drag-to-look-around view. The choice is remembered in the browser
+    and applies to every fisheye and panorama camera; tiles always pan.
+  - The incident preview flattens too: the still and the recording can be
+    dragged and zoomed, a click on the still still plays the recording, and
+    **Fit / Pan** and **Flat / Round** sit beside the player's close button.
+    The incident page's player is flattened the same way while it plays; the
+    incident page's still keeps the round picture, since its boxes are drawn
+    and selected on it.
+    Detection boxes, tracks and the AI overlay show the round picture so they
+    line up.
   - While a live picture refreshes or reconnects, the last flattened frame
     stays on screen instead of the round picture showing through.
   - **Wide panorama strip** is a second lens choice, for cameras that send a
