@@ -15,16 +15,27 @@ function shown(element) {
   return element.checkVisibility ? element.checkVisibility({ visibilityProperty: true }) : true;
 }
 
-/** The picture currently on show in a container: its video, else its still. */
+/**
+ * The picture currently on show in a container: its video, else its still.
+ *
+ * media is null while the picture is only loading (a reconnecting stream, a
+ * still being refreshed); present says whether any picture element is on show.
+ */
 function pickMedia(root, canvas, selector) {
   let image = null;
   let video = null;
+  let present = false;
   for (const element of root.querySelectorAll(selector)) {
     if (element === canvas || !shown(element)) continue;
-    if (element.tagName === "VIDEO" && element.videoWidth > 0) video = element;
-    else if (element.tagName === "IMG" && element.complete && element.naturalWidth > 0) image = element;
+    if (element.tagName === "VIDEO") {
+      present = true;
+      if (element.videoWidth > 0) video = element;
+    } else if (element.tagName === "IMG") {
+      present = true;
+      if (element.complete && element.naturalWidth > 0) image = element;
+    }
   }
-  return video || image;
+  return { media: video || image, present };
 }
 
 function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
@@ -102,12 +113,15 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
       animation = window.requestAnimationFrame(tick);
       if (lost) return;
       frame += 1;
-      if (!media || !media.isConnected || frame % 15 === 0) media = pickMedia(canvas.parentElement, canvas, sources);
-      if (!media) {
-        // Nothing to flatten (connecting, offline, a gap): show what is underneath.
-        if (visible) { visible = false; uploadedMedia = null; setDrawn(false); }
-        return;
+      if (!media || !media.isConnected || frame % 15 === 0) {
+        const picked = pickMedia(canvas.parentElement, canvas, sources);
+        media = picked.media;
+        // No picture element at all: show what is underneath. While one is
+        // only loading, keep the last flattened frame so the round picture
+        // does not flash through on every refresh or reconnect.
+        if (!picked.present && visible) { visible = false; uploadedMedia = null; setDrawn(false); }
       }
+      if (!media) return;
       try {
         const isVideo = media.tagName === "VIDEO";
         const streamed = !isVideo && /\.mjpe?g(\?|$)/.test(media.currentSrc || media.src || "");

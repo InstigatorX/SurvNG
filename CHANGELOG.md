@@ -13,6 +13,8 @@
     and the Timeline player keeps its view while you scrub and resets when you
     pick another camera or leave the page. **Flat / Round** switches back to the picture as
     the camera sends it.
+  - While a live picture refreshes or reconnects, the last flattened frame
+    stays on screen instead of the round picture showing through.
   - Recordings, snapshots, thumbnails, exports and detection keep the round
     picture, and so do the incident player, frame stepping and scrub previews.
     The Timeline AI overlay shows the round picture so its boxes line up.
