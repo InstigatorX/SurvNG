@@ -202,9 +202,10 @@ class ManagerGenerationLifecycle:
                 if not previous_stop_attempted:
                     if prewarmer_was_running:
                         self._hooks.start_prewarmer()
-                    if isinstance(reload_error, ManagerReloadBusy):
+                    if isinstance(reload_error, ManagerReloadBusy) and not self._stopping.is_set():
                         # The replacement is closed and the prewarmer runs
                         # again: everything is as before, so a retry is safe.
+                        # Not while SurvNG began to stop: a retry cannot work.
                         raise reload_error
                     raise RuntimeError(
                         "configuration reload failed before the active manager was stopped"

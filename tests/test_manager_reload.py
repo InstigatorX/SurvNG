@@ -139,6 +139,26 @@ class ManagerGenerationLifecycleTest(unittest.TestCase):
         hooks.request_supervisor_restart.assert_not_called()
         self.assertFalse(lifecycle._stopping.is_set())
 
+    def test_a_drain_timeout_while_surviving_a_stop_is_not_offered_as_a_retry(self) -> None:
+        previous = Mock()
+        previous.runtime_preferences.return_value = {}
+        stopping = threading.Event()
+
+        def stop_begins_while_waiting(_manager) -> bool:
+            stopping.set()
+            return False
+
+        hooks = replace(self.hooks(), wait_for_manager_idle=stop_begins_while_waiting)
+        lifecycle = ManagerGenerationLifecycle(
+            lock=threading.RLock(), stopping=stopping,
+            manager_factory=Mock(return_value=Mock()), hooks=hooks,
+        )
+        with self.assertRaisesRegex(RuntimeError, "before the active manager was stopped") as raised:
+            lifecycle.reload(AppConfig(), previous, AppConfig(base_path="/new"), persist=True)
+        self.assertNotIsInstance(raised.exception, ManagerReloadBusy)
+        previous.stop_all_with_runtime_preferences.assert_not_called()
+        hooks.save_config.assert_not_called()
+
     def test_a_drain_timeout_that_leaves_damage_is_not_reported_as_retryable(self) -> None:
         previous = Mock()
         previous.runtime_preferences.return_value = {}
