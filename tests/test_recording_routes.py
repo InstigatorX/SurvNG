@@ -711,12 +711,14 @@ def _run_transcode(route, args, kwargs, *, fail=False):
 
     thread = threading.Thread(target=call, daemon=True)
     thread.start()
-    assert entered.wait(2.0)
-    # A configuration reload waiting for this generation is not held up.
-    leases, idle = access.active_leases(manager), access.wait_idle(manager, 0.0)
-    released_while_building = list(released)
-    release.set()
-    thread.join(5.0)
+    try:
+        assert entered.wait(2.0)
+        # A configuration reload waiting for this generation is not held up.
+        leases, idle = access.active_leases(manager), access.wait_idle(manager, 0.0)
+        released_while_building = list(released)
+    finally:
+        release.set()
+        thread.join(5.0)
     assert not thread.is_alive()
     return leases, idle, result, prepared, released, released_while_building
 

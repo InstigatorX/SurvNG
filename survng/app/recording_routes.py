@@ -988,7 +988,8 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             epoch,
             recording_source(source),
         )
-        path: Path | PendingEventClip = getattr(leased, "path", leased)
+        path: Path = getattr(leased, "path", leased)
+        clip: Path | PendingEventClip = path
         lease_token = getattr(leased, "lease_token", None)
         release = getattr(active_manager.recorder, "release_recording_playback", None)
         try:
@@ -1002,7 +1003,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
                 if row is None:
                     raise HTTPException(status_code=404, detail="recording segment metadata is unavailable")
                 start = float(row["start_epoch"])
-                path = deps.ensure_event_clip(
+                clip = deps.ensure_event_clip(
                     active_manager,
                     {"id": int(start * 1000), "camera_id": camera_id,
                      "created_at": datetime.fromtimestamp(start, timezone.utc).isoformat(),
@@ -1014,7 +1015,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             if callable(release) and lease_token:
                 release(lease_token)
             raise
-        return path, lease_token, release
+        return clip, lease_token, release
 
 
     @router.get("/api/cameras/{camera_id}/recordings/preview.jpg")
