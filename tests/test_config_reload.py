@@ -790,6 +790,71 @@ class ConfigReloadTest(unittest.TestCase):
         self.assertEqual(snapshot["response"].status_code, 200)
         self.assertEqual(snapshot["response"].content, b"\xff\xd8frame")
 
+    def test_camera_save_succeeds_while_an_event_clip_transcodes(self) -> None:
+        """An ffmpeg clip build (up to 600 s) no longer holds the manager."""
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            segment = root / "segment.mp4"
+            segment.write_bytes(b"recorded")
+            clip = root / "clip.mp4"
+            current = AppConfig(cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")])
+            building, release = threading.Event(), threading.Event()
+
+            def slow_transcode(_event, *, output_path, **_kwargs):
+                building.set()
+                assert release.wait(5.0)
+                output_path.write_bytes(b"transcoded")
+
+            active = Mock()
+            active.config = current
+            active.runtime_preferences.return_value = {"camera_enabled": {}}
+            active.media_sessions = None
+            active.events.get.return_value = {
+                "id": 7, "camera_id": "gate", "created_at": "1970-01-01T00:02:30+00:00", "objects_json": "[]"}
+            active.recorder.recording_rows_between.return_value = [{
+                "path": str(segment), "start_epoch": 140.0, "end_epoch": 170.0, "duration_seconds": 30.0}]
+            replacement = Mock()
+            main.config = current
+            main.manager = active
+            runtime = main._recording_media_runtime
+            update = {"cameras": [{"id": "gate", "name": "Gate", "stream_url": "rtsp://camera/replacement"}]}
+            fetched: dict = {}
+            with (
+                patch("survng.app.main.AppManager", return_value=replacement),
+                patch.object(main, "save_config"),
+                patch.object(main, "MANAGER_ACCESS_DRAIN_SECONDS", 0.5),
+                patch.object(main, "prepare_bootstrap_token"),
+                patch.object(main, "_active_storage_tasks", return_value=[]),
+                patch.object(main, "_active_ai_operations", return_value={}),
+                patch.object(main, "_start_face_observation_sync"),
+                patch.object(runtime, "prewarmer_running", return_value=False),
+                patch.object(runtime, "_stop_recording_prewarmer"),
+                patch.object(runtime, "rebind_media_exports"),
+                patch.object(runtime, "clear_runtime_caches"),
+                patch.object(runtime, "_event_clip_path", return_value=clip),
+                patch.object(runtime, "_build_event_clip", side_effect=slow_transcode),
+            ):
+                client = TestClient(main.app, raise_server_exceptions=False)
+                viewer = threading.Thread(
+                    target=lambda: fetched.update(response=client.get("/api/events/7/clip.mp4")),
+                    daemon=True,
+                )
+                viewer.start()
+                try:
+                    self.assertTrue(building.wait(2.0))
+                    saved = client.put("/api/config/cameras", json=update)
+                finally:
+                    release.set()
+                    viewer.join(5.0)
+
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertIs(main.manager, replacement)
+            self.assertFalse(viewer.is_alive())
+            self.assertEqual(fetched["response"].status_code, 200, fetched["response"].text)
+            self.assertEqual(fetched["response"].content, b"transcoded")
+
     def test_camera_save_that_needs_a_restart_still_reports_restart_pending(self) -> None:
         from fastapi.testclient import TestClient
 
