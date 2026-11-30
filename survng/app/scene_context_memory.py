@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Iterator, Mapping, Protocol, Sequence
 
 from .object_motion import MINIMUM_TRACKING_MATCH_IOU
+from .stationary_policy import SCENE_MEMORY_MIN_KNOWN_SECONDS_HIGH
 
 
 # Detectors routinely flip one vehicle between these classes from one incident
@@ -66,6 +67,16 @@ OCCLUSION_MIN_VISIBLE_IOU = MINIMUM_TRACKING_MATCH_IOU
 # wide empty strip, which a person beside it rarely covers.
 OCCLUDER_MIN_CROSS_FRACTION = 0.5
 OCCLUDER_MIN_STRIP_FRACTION = 0.5
+# The remembered vehicle must itself have been seen whole and still at most
+# this long before the event. An occluded sighting never creates a subject,
+# so a vehicle that replaced the remembered one unseen and was only ever
+# seen beside someone would otherwise inherit its sightings and known time,
+# and each claim would keep it from expiring. Within this window a vehicle
+# would have had to leave unseen, be replaced and settle; it is the shortest
+# minimum known time, so the window is never longer than the time any
+# tolerance gives a new vehicle before ignoring it. A claim refresh is not
+# a whole sighting, so claims cannot extend it.
+OCCLUSION_MAX_WHOLE_SIGHTING_AGE_SECONDS = SCENE_MEMORY_MIN_KNOWN_SECONDS_HIGH
 
 
 def same_subject_label(stored: str, observed: str) -> bool:
@@ -522,13 +533,18 @@ def occlusion_explained(
 
 
 def _seen_until(subject: SceneContextSubject, observed_at_epoch: float) -> float:
-    """The subject's latest still sighting at or before the event."""
+    """The subject's latest still sighting at or before the event.
+
+    Only sightings with a recorded time count: an untimed legacy sighting is
+    dated from the last sighting time, which a claim refresh moves.
+    """
     return max(
         [subject.first_seen_epoch]
         + [
             when
-            for when in (sighting_epoch(subject, key) for key in subject.stable_event_keys)
-            if when <= observed_at_epoch
+            for key in subject.stable_event_keys
+            if (when := subject.sighting_epochs.get(key)) is not None
+            and when <= observed_at_epoch
         ]
     )
 
@@ -546,12 +562,15 @@ def occluded_subjects(
     """Visible subjects that ``box`` is, partly hidden by ``occluders``.
 
     A subject seen whole in the same frame (another detection of its kind
-    matches it) is not hidden, so the box is something else. And a subject
-    is not claimed when the box also matches another subject first seen
-    after the claimed one's latest still sighting: the remembered vehicle
-    may have left unseen and a smaller one parked in its place, which is that
-    other subject. A duplicate made from partial boxes while the whole
-    vehicle went on being seen does not prevent the claim.
+    matches it) is not hidden, so the box is something else. A subject not
+    seen whole and still within OCCLUSION_MAX_WHOLE_SIGHTING_AGE_SECONDS
+    before the event may have left. And a subject is not claimed when the
+    box also matches another subject, learned in an earlier event, first
+    seen after the claimed one's latest still sighting: the remembered
+    vehicle may have left unseen and a smaller one parked in its place, which
+    is that other subject. A duplicate made from partial boxes while the
+    whole vehicle went on being seen, or only in this event (a frame where
+    the occluder was not detected), does not prevent the claim.
     """
     if label not in OCCLUSION_SUBJECT_LABELS or not occluders:
         return []
@@ -573,8 +592,12 @@ def occluded_subjects(
         if not occlusion_explained(subject.box, label, box, occluders):
             continue
         seen_until = _seen_until(subject, observed_at_epoch)
+        if observed_at_epoch - seen_until > OCCLUSION_MAX_WHOLE_SIGHTING_AGE_SECONDS:
+            continue
         if any(
-            other is not subject and other.first_seen_epoch > seen_until
+            other is not subject
+            and other.first_seen_epoch > seen_until
+            and any(key != event_key for key in other.stable_event_keys)
             for other in plain
         ):
             continue

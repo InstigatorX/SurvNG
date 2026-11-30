@@ -1437,13 +1437,14 @@ def in_frame(at: float, *items: dict[str, object]) -> list[dict[str, object]]:
 
 
 def parked_big_car(
-    tolerance: str = "balanced", sightings: int = 8, *, memory=None,
+    tolerance: str = "balanced", sightings: int = 8, *, memory=None, last: float = 1940.0,
 ) -> ObjectActivityAttributor:
+    """Seen whole and still once a minute, the last time at ``last``."""
     attributor = ObjectActivityAttributor("enforce", tolerance, memory=memory)
     for index in range(sightings):
         attributor.admit(
             [observation(box=dict(BIG_CAR))], {}, event_key=f"parked-{index}",
-            observed_at_epoch=1000.0 + index * 60.0,
+            observed_at_epoch=last - (sightings - 1 - index) * 60.0,
         )
     return attributor
 
@@ -1570,16 +1571,15 @@ def test_an_occluded_sighting_keeps_the_raw_displacement_guard() -> None:
 
 
 @pytest.mark.parametrize(
-    ("sightings", "known"),
-    [(1, True), (2, False)],
+    ("sightings", "at"),
+    [(1, 1100.0), (2, 1090.0)],
     ids=["one_prior_sighting", "not_known_long_enough"],
 )
-def test_an_occluded_sighting_needs_the_same_priors_and_known_time(sightings, known) -> None:
+def test_an_occluded_sighting_needs_the_same_priors_and_known_time(sightings, at) -> None:
     attributor = ObjectActivityAttributor("enforce")
     for index in range(sightings):
         attributor.admit([observation(box=dict(BIG_CAR))], {}, event_key=f"seen-{index}",
                          observed_at_epoch=1000.0 + index * 30.0)
-    at = 1000.0 + (KNOWN_LONG_ENOUGH if known else 90.0)
 
     admission = attributor.admit(
         in_frame(at, car_cut_at(450), person_between(300, 460)), {}, event_key="hidden",
@@ -1758,3 +1758,87 @@ def test_a_person_standing_inside_a_remembered_person_is_not_absorbed() -> None:
     assert admission.attribution.evidence.as_dict()["scene_context_occlusion_match"] is False
     assert admission.attribution.role is ObjectActivityRole.INDETERMINATE
     assert admission.admitted is True
+
+
+# Review of the occlusion commit: the remembered vehicle must itself have been
+# seen whole and still shortly before, or a vehicle that replaced it unseen,
+# never learned because it was only ever seen beside a person, would inherit
+# its sightings and known time.
+
+def test_a_car_arriving_after_the_remembered_one_left_unseen_is_not_claimed() -> None:
+    attributor = parked_big_car()
+    # The van left unseen. A smaller car drives into the bay, stops, and its
+    # driver stands in the empty part of the bay.
+    arrival = attributor.admit(
+        [car_cut_at(450, temporal_center_displacement_ratio=0.05, temporal_center_path_ratio=0.08)],
+        {}, event_key="arrival", observed_at_epoch=3000.0,
+    )[0]
+    stopped = [
+        attributor.admit(
+            in_frame(at, car_cut_at(450), person_between(250, 460)), {},
+            event_key=f"dropoff-{index}", observed_at_epoch=at,
+        )[0]
+        for index, at in enumerate((3030.0, 3060.0, 3090.0))
+    ]
+
+    assert arrival.admitted is True
+    for admission in stopped:
+        assert admission.attribution.evidence.as_dict()["scene_context_occlusion_match"] is False
+        assert admission.attribution.role is ObjectActivityRole.INDETERMINATE
+        assert admission.admitted is True
+
+
+def test_a_parked_motorcycle_in_the_empty_bay_does_not_keep_a_departed_van() -> None:
+    attributor = parked_big_car()
+    motorcycle = observation(label="motorcycle", box={"x1": 220, "y1": 420, "x2": 460, "y2": 820})
+
+    results = [
+        attributor.admit(
+            in_frame(at, car_cut_at(450), dict(motorcycle)), {}, event_key=f"small-{index}",
+            observed_at_epoch=at,
+        )[0]
+        for index, at in enumerate((3000.0, 9200.0))
+    ]
+
+    for admission in results:
+        assert admission.attribution.evidence.as_dict()["scene_context_occlusion_match"] is False
+        assert admission.admitted is True
+    # Nothing kept the van alive past two hours after it was last seen whole.
+    assert all(subject.box != (0.2, 0.3, 0.9, 0.8) for _, subject in attributor.memory._subjects)
+
+
+@pytest.mark.parametrize(("age", "claimed"), [(180.0, True), (181.0, False)])
+def test_a_claim_needs_a_whole_sighting_within_three_minutes(age, claimed) -> None:
+    from survng.app.scene_context_memory import OCCLUSION_MAX_WHOLE_SIGHTING_AGE_SECONDS
+
+    assert OCCLUSION_MAX_WHOLE_SIGHTING_AGE_SECONDS == 180.0
+    attributor = parked_big_car(last=2000.0 - age)
+
+    admission = attributor.admit(
+        in_frame(2000.0, car_cut_at(450), person_between(300, 460)), {}, event_key="people",
+        observed_at_epoch=2000.0,
+    )[0]
+
+    assert admission.attribution.evidence.as_dict()["scene_context_occlusion_match"] is claimed
+    assert (admission.attribution.role is ObjectActivityRole.SCENE_CONTEXT) is claimed
+
+
+def test_one_frame_without_the_occluder_does_not_switch_occlusion_off() -> None:
+    attributor = parked_big_car()
+    before = memory_state(attributor)
+    seen = []
+    for frame, with_person in enumerate([True, False, True, True]):
+        at = 2000.0 + frame
+        car = car_cut_at(450, captured_at_epoch=at)
+        items = [car]
+        if with_person:
+            person = person_between(300, 460)
+            person["captured_at_epoch"] = at
+            items.append(person)
+        attributor.stamp_recorded(items, event_key="walkers", observed_at_epoch=at)
+        seen.append((car["activity_evidence"]["scene_context_occlusion_match"], attributor.memory.count()))
+
+    # The unexplained frame learns a partial subject, as before; the next
+    # explained frame claims the car again and that duplicate collapses.
+    assert seen == [(True, 1), (False, 2), (True, 1), (True, 1)]
+    assert memory_state(attributor) == before

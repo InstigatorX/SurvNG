@@ -1616,13 +1616,13 @@ def test_establishment_assigns_a_role_from_memory_only_after_the_minimum(source,
 
 # Occlusion: a remembered car partly hidden is attached to that subject on
 # every path, and never reshapes the memory.
-def _big_car_attributor(memory, sightings=8):
+def _big_car_attributor(memory, sightings=8, last=1940.0):
     from tests.test_object_activity import BIG_CAR
 
     attributor = ObjectActivityAttributor("enforce", memory=memory, camera_id="gate")
     for index in range(sightings):
         attributor.admit([observation(box=dict(BIG_CAR))], {}, event_key=f"parked-{index}",
-                         observed_at_epoch=1000.0 + index * 60.0)
+                         observed_at_epoch=last - (sightings - 1 - index) * 60.0)
     return attributor
 
 
@@ -1695,7 +1695,7 @@ def test_an_existing_duplicate_of_a_partly_hidden_car_collapses(kind, tmp_path):
     from tests.test_object_activity import BIG_CAR, car_cut_at, in_frame, person_between
 
     memory = _memory(kind, tmp_path)
-    attributor = _big_car_attributor(memory)
+    attributor = _big_car_attributor(memory, last=1400.0)
     # Before occlusion was recognised, partial boxes became a second subject.
     for index in range(2):
         attributor.admit([car_cut_at(450)], {}, event_key=f"partial-{index}",
@@ -1703,7 +1703,7 @@ def test_an_existing_duplicate_of_a_partly_hidden_car_collapses(kind, tmp_path):
     assert memory.count("gate") == 2
     # The whole car is seen again after the duplicate appeared.
     attributor.admit([observation(box=dict(BIG_CAR))], {}, event_key="whole",
-                     observed_at_epoch=1600.0)
+                     observed_at_epoch=1950.0)
     whole = max(
         (s for s in (memory._subjects if kind == "durable" else [s for _, s in memory._subjects])),
         key=lambda s: len(s.stable_event_keys),
@@ -1750,7 +1750,8 @@ def test_establishment_knows_an_unstamped_car_partly_hidden(source, hidden_by_pe
     attributor = ObjectActivityAttributor("enforce", memory=store.scene_context_memory("gate"),
                                           camera_id="gate")
     parked = {"x1": 90, "y1": 20, "x2": 150, "y2": 80}
-    for key, epoch in (("one", 1000.0), ("two", 1060.0)):
+    # Seen whole shortly before the event, and first seen long enough before.
+    for key, epoch in (("one", 1000.0), ("two", 1500.0)):
         attributor.admit(
             [observation(box=dict(parked), detection_frame_width=160, detection_frame_height=100)],
             {}, event_key=key, observed_at_epoch=epoch,
@@ -1773,3 +1774,28 @@ def test_establishment_knows_an_unstamped_car_partly_hidden(source, hidden_by_pe
     car = sample["observations"][0]
     assert car.get("activity_role") == ("scene_context" if hidden_by_person else None)
     assert store.scene_context_memory("gate").count("gate") == 1
+
+
+@pytest.mark.parametrize("source", ["durable", "snapshot"])
+def test_establishment_does_not_claim_for_a_vehicle_not_seen_whole_lately(source, tmp_path):
+    store = EventStore(tmp_path)
+    attributor = ObjectActivityAttributor("enforce", memory=store.scene_context_memory("gate"),
+                                          camera_id="gate")
+    parked = {"x1": 90, "y1": 20, "x2": 150, "y2": 80}
+    for key, epoch in (("one", 1000.0), ("two", 1060.0)):
+        attributor.admit(
+            [observation(box=dict(parked), detection_frame_width=160, detection_frame_height=100)],
+            {}, event_key=key, observed_at_epoch=epoch,
+        )
+    samples = physical(["car", "person"], [{**parked, "x1": 115}, {"x1": 100, "y1": 10, "x2": 118, "y2": 95}])
+    sample = samples[0]
+    sample["observations"] = [item for each in samples for item in each["observations"]]
+    sample["metadata"]["activity_witnesses"] = []
+    memory = _snapshot(store) if source == "snapshot" else store.scene_context_memory("gate")
+
+    evaluate_scene_establishment(
+        [sample], policy=_enforcing(), notice={"source": "motion", "epoch": 2000},
+        scene_context_memory=memory, event_key="later", observed_at_epoch=2000.0,
+    )
+
+    assert sample["observations"][0].get("activity_role") is None

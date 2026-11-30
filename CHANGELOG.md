@@ -19,8 +19,9 @@
   box no longer matched the memory, so the car was admitted again and learned
   a second time. A vehicle box is now recognised as a remembered vehicle
   partly hidden when it lies within the remembered box, shares three of its
-  edges, still shows at least half of it, and another detection in the same
-  frame covers the hidden part. Such a sighting is judged with the remembered
+  edges, still shows at least half of it, another detection in the same
+  frame covers the hidden part, and the remembered vehicle was seen whole
+  and still within the last 3 minutes. Such a sighting is judged with the remembered
   vehicle's sightings and known time and keeps every movement, zone-entry
   and new-appearance guard, but it never adds a sighting, moves the
   remembered box or creates a subject. Duplicates learned earlier from
