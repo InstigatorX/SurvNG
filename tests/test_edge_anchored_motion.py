@@ -84,7 +84,7 @@ def snow_cut_car(centre: float, edge: float | None, **values):
     if edge is not None:
         sighting["temporal_edge_motion"] = {
             "version": 2, "displacement_ratio": edge, "excursion_ratio": edge,
-            "raw_displacement_ratio": edge, "filtered_path_ratio": edge,
+            "raw_displacement_ratio": edge, "raw_path_ratio": edge, "filtered_path_ratio": edge,
             "samples": 7, "isolated_points_rejected": 0,
         }
     return sighting
@@ -143,7 +143,7 @@ def test_the_edges_never_make_a_car_look_more_still_than_it_moved_elsewhere():
 
 @pytest.mark.parametrize("payload", [None, [], {"version": 1}, {"version": 2, "displacement_ratio": "x"},
                                      {"version": 2, "displacement_ratio": -1, "excursion_ratio": 0,
-                                      "raw_displacement_ratio": 0, "filtered_path_ratio": 0,
+                                      "raw_displacement_ratio": 0, "raw_path_ratio": 0, "filtered_path_ratio": 0,
                                       "samples": 7, "isolated_points_rejected": 0}])
 def test_a_malformed_edge_estimate_is_ignored(payload):
     sighting = night_car(0.03, samples=7)
@@ -167,3 +167,48 @@ def test_recorded_refinement_measures_each_track_on_its_frames():
     measured = _temporal_edge_motion(track, samples)
     expected = edge_anchored_motion(normalized(SNOW_TRACK))
     assert measured == expected
+
+
+# Independent review: a box that grows or shrinks steadily with one edge fixed
+# is a vehicle arriving, pivoting or leaving, not a cut.
+def _history(boxes):
+    return [[t, x1 * 1000, y1 * 1000, x2 * 1000, y2 * 1000] for t, x1, y1, x2, y2 in boxes]
+
+
+def test_a_car_arriving_from_behind_something_onto_the_known_place_is_moving():
+    # Its right edge stays at a hedge while the car comes out to the left.
+    arriving = [(t, 0.40 + 0.025 * (6 - t), 0.600, 0.579, 0.651) for t in range(7)]
+    assert edge_anchored_motion(arriving) is None
+    sighting = night_car(0.0, samples=7)
+    annotate_box_history_motion(sighting, _history(arriving), width=1000, height=1000)
+    admission = judge(parked_overnight(), sighting)
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.attribution.evidence.edge_anchored_motion is False
+
+
+def test_a_known_car_pivoting_out_of_its_bay_is_moving():
+    # Rear and top stay; the front swings out: 12% wider and 18% taller.
+    pivot = [(t, 0.400, 0.600, 0.579 + 0.0035 * t, 0.651 + 0.0015 * t) for t in range(7)]
+    assert edge_anchored_motion(pivot) is None
+    sighting = night_car(0.0, samples=7)
+    annotate_box_history_motion(sighting, _history(pivot), width=1000, height=1000)
+    assert judge(parked_overnight(), sighting).attribution.role is ObjectActivityRole.ACTIVE
+
+
+def test_a_sighting_judged_on_its_edges_never_teaches_or_moves_the_memory():
+    attributor = parked_overnight()
+    before = [(subject.box, list(subject.stable_event_keys)) for _, subject in attributor.memory._subjects]
+    admission = judge(attributor, snow_cut_car(0.03, 0.001))
+    after = [(subject.box, list(subject.stable_event_keys)) for _, subject in attributor.memory._subjects]
+    assert admission.attribution.evidence.edge_anchored_motion is True
+    assert after == before
+
+
+def test_a_known_car_that_leaves_forgets_its_place_by_its_centre():
+    # Its edges still read movement (active) but less than the bound at which
+    # a place is forgotten; its centre is past it.
+    attributor = parked_overnight()
+    admission = judge(attributor, snow_cut_car(0.05, 0.012))
+    assert admission.attribution.role is ObjectActivityRole.ACTIVE
+    assert admission.attribution.evidence.edge_anchored_motion is True
+    assert attributor.memory.count(attributor.camera_id) == 0

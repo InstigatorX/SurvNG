@@ -741,7 +741,7 @@ class ObjectActivityAttributor:
                     edge.excursion_ratio if motion.excursion_ratio is None
                     else min(motion.excursion_ratio, edge.excursion_ratio)
                 ),
-                path_ratio=min(motion.path_ratio, edge.filtered_path_ratio),
+                path_ratio=min(motion.path_ratio, edge.raw_path_ratio),
             )
             raw = support[0]
             support = (
@@ -956,6 +956,12 @@ class ObjectActivityAttributor:
             centre_motion=centre_motion,
         )
         observed_box = self._normalized_box(observation)
+        edge_judged = centre_motion is not None
+        if edge_judged and role is not ObjectActivityRole.ACTIVE and refresh_box is None and found is not None:
+            # Judged on its edges, a sighting only keeps its remembered subject
+            # alive: it never adds a still sighting or moves the reference box,
+            # so a vehicle that creeps between events cannot drag its place.
+            refresh_box = found.box
         if occluded and observed_box is not None and role is not ObjectActivityRole.ACTIVE and (
             stable_observation or refresh_box is not None
         ):
@@ -972,7 +978,7 @@ class ObjectActivityAttributor:
                 min_iou=self.stationary_policy.scene_memory_min_iou,
                 ttl_seconds=self.stationary_policy.scene_memory_ttl_seconds,
             )
-        elif stable_observation and role is not ObjectActivityRole.ACTIVE:
+        elif stable_observation and role is not ObjectActivityRole.ACTIVE and not edge_judged:
             self._remember_scene_context(
                 observation,
                 event_key=event_key,
@@ -982,13 +988,16 @@ class ObjectActivityAttributor:
             displacement_bound, extent_bound = location_invalidation_bounds(
                 motion.movement_threshold
             )
+            # Forgetting the place reads the centre: the edges only ever
+            # limit suppression, never what a vehicle that left leaves behind.
+            moved = centre_motion if centre_motion is not None else motion
             self._forget_scene_context_observation(
                 observation,
                 event_key=event_key,
                 invalidate_location=bool(
                     motion.zone_entry
-                    or motion.displacement_ratio >= displacement_bound
-                    or motion.movement_extent_ratio >= extent_bound
+                    or moved.displacement_ratio >= displacement_bound
+                    or moved.movement_extent_ratio >= extent_bound
                 ),
             )
         elif refresh_box is not None:
@@ -1059,7 +1068,7 @@ class ObjectActivityAttributor:
             values = {
                 key: float(payload[key])
                 for key in ("displacement_ratio", "excursion_ratio", "raw_displacement_ratio",
-                            "filtered_path_ratio")
+                            "raw_path_ratio", "filtered_path_ratio")
             }
             rejected = int(payload["isolated_points_rejected"])
             samples = int(payload["samples"])
@@ -1089,6 +1098,7 @@ class ObjectActivityAttributor:
             displacement_ratio=values["displacement_ratio"],
             excursion_ratio=values["excursion_ratio"],
             raw_displacement_ratio=values["raw_displacement_ratio"],
+            raw_path_ratio=values["raw_path_ratio"],
             filtered_path_ratio=values["filtered_path_ratio"],
             samples=samples,
             isolated_points_rejected=rejected,

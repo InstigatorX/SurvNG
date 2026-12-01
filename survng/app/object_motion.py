@@ -139,10 +139,15 @@ def estimate_object_motion(
     )
 
 
-# A track whose last box is narrower or shorter than this part of its median
-# extent may be leaving behind something or out of the frame, which cuts its
-# box exactly as snow at the lens does. Its edges are then not trusted.
-EDGE_ANCHOR_MIN_FINAL_EXTENT = 0.9
+# The edges are trusted only when the last box has the track's usual size and
+# most boxes share it: cut frames are then a minority. A track whose last box
+# is narrower or shorter than its median may be leaving behind something or
+# out of the frame; one whose last box is wider or taller may be arriving
+# from behind something, or pivoting out of its bay with one corner fixed.
+# Each keeps one edge where it was, exactly as a cut by snow at the lens does,
+# but changes size steadily, so its first box differs from its last; cuts by
+# snow come and go.
+EDGE_ANCHOR_EXTENT_TOLERANCE = 0.1
 
 
 def edge_anchored_motion(
@@ -155,8 +160,10 @@ def edge_anchored_motion(
     or a light change, cuts one, which moves the box centre without the
     subject moving. On each axis the shift is the smaller of the two edge
     shifts from the track's last box, and the estimate then runs on those
-    points as on centres. None when there are fewer than two boxes or the
-    track ends on a cut box.
+    points as on centres. None when there are fewer than two boxes, when the
+    last box's width or height differs from the track's median by more than
+    a tenth, when no more than half of the boxes are within a tenth of the
+    last box's width and height, or when the first box is not.
     """
     parsed: list[tuple[float, float, float, float, float]] = []
     for entry in boxes:
@@ -173,12 +180,25 @@ def edge_anchored_motion(
         return None
     parsed.sort(key=lambda item: item[0])
     _, rx1, ry1, rx2, ry2 = parsed[-1]
+    width, height = rx2 - rx1, ry2 - ry1
+
+    def similar(value: float, reference: float) -> bool:
+        return abs(value - reference) <= EDGE_ANCHOR_EXTENT_TOLERANCE * reference
+
     median_width = statistics.median(item[3] - item[1] for item in parsed)
     median_height = statistics.median(item[4] - item[2] for item in parsed)
-    if (
-        rx2 - rx1 < EDGE_ANCHOR_MIN_FINAL_EXTENT * median_width
-        or ry2 - ry1 < EDGE_ANCHOR_MIN_FINAL_EXTENT * median_height
-    ):
+    if not (similar(width, median_width) and similar(height, median_height)):
+        return None
+    matching = sum(
+        similar(item[3] - item[1], width) and similar(item[4] - item[2], height)
+        for item in parsed
+    )
+    if 2 * matching <= len(parsed):
+        return None
+    _, fx1, fy1, fx2, fy2 = parsed[0]
+    if not (similar(fx2 - fx1, width) and similar(fy2 - fy1, height)):
+        # A vehicle that pivots out of its bay, arrives from behind something
+        # or leaves changes size steadily; cuts by snow come and go.
         return None
 
     def shift(first: float, second: float) -> float:
