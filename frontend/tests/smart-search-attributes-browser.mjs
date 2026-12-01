@@ -169,7 +169,7 @@ try {
     await page.getByRole("button", { name: "Remove hat filter" }).waitFor();
     if (action === "remove-chip") await page.getByRole("button", { name: "Remove hat filter" }).click();
     if (action === "reset") await page.getByRole("button", { name: "Reset" }).click();
-    if (action === "camera") await page.getByRole("button", { name: "All cameras" }).click();
+    if (action === "camera") await page.getByRole("button", { name: "All cameras", exact: true }).click();
     await page.getByRole("checkbox", { name: "Hat" }).waitFor({ timeout: 12000 });
     await page.waitForTimeout(500);
     if (action === "camera") {
@@ -220,6 +220,34 @@ try {
     await page.getByText("different Smart Search model").first().waitFor();
     await page.getByRole("checkbox", { name: "Hat" }).waitFor({ state: "detached" });
     assert.equal(harness.statusReads, 2, "one load, one re-check after the refusal");
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
+  // A refused search left with nothing to search (its filter is not offered
+  // after all, or its last chip is removed) gives way to the search on screen.
+  for (const ending of ["not-offered", "remove-chip"]) {
+    const harness = await openPage();
+    const { page, requests } = harness;
+    await page.addInitScript(() => localStorage.setItem("survng.semanticSearchHistory.v1", JSON.stringify([
+      { query: "", cameraId: "gate", attributes: ["hat"], searchedAt: "" },
+    ])));
+    harness.statuses = ["waiting", "nohat"];
+    await page.goto(base);
+    await page.getByLabel("Describe what to find").fill("red car");
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.getByText("1 visual matches for “red car”").waitFor();
+    await page.getByRole("button", { name: "hat Front Gate" }).click();
+    await page.getByRole("button", { name: "Remove hat filter" }).waitFor();
+    if (ending === "remove-chip") await page.getByRole("button", { name: "Remove hat filter" }).click();
+    await page.getByRole("checkbox", { name: "Male", exact: true }).waitFor({ timeout: 12000 });
+    await page.waitForTimeout(300);
+    assert.equal(await page.getByLabel("Describe what to find").inputValue(), "red car", ending);
+    assert.equal(await page.getByRole("button", { name: "All cameras", exact: true }).getAttribute("aria-pressed"), "true", ending);
+    assert.equal(await page.locator(".semantic-search-error").count(), 0, ending);
+    assert.equal(await page.locator(".semantic-search-results article").count(), 1, ending);
+    assert.equal(search(page.url()), "?q=red+car", ending);
+    assert.equal(requests.length, 2, `${ending}: nothing else is searched`);
     assert.deepEqual(harness.errors, []);
     await page.close();
   }

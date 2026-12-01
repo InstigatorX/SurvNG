@@ -491,8 +491,6 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   // The latest committed filters, for reverting after a failed search
   // without a stale closure.
   const submittedAttributesRef = useRef(initialAttributes);
-  // A search refused because attributes were not yet offered; replayed
-  // once they settle. Cleared by any newer search.
   // Set when a search was refused because attributes were not offered yet:
   // once they settle, search again with whatever the inputs then show (so
   // later edits, Reset or a removed chip are respected). Any newer search,
@@ -558,7 +556,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       const retryQuery = String(query || "").trim();
       const retryAttributes = availableSemanticAttributes(attributeGroups, attributes);
       if (retryQuery || retryAttributes.length) void runSearch(null, retryQuery, cameraId, retryAttributes);
-      else setError("");
+      else abandonRefusedSearch(availableSemanticAttributes(attributeGroups, submittedAttributes));
       return;
     }
     const usable = availableSemanticAttributes(attributeGroups, submittedAttributes);
@@ -596,8 +594,6 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       if (request === statusRequestRef.current) setStatus(semanticStatus);
     } catch (reason) {
       setSetupError(reason.message || "Could not load Smart Search.");
-      // Keep any unsettled-status checks going after a failed retry.
-      if (request === statusRequestRef.current) setStatus((current) => (current ? { ...current } : current));
     }
     try {
       const speechResponse = await fetch("/api/speech/status");
@@ -811,7 +807,18 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     const committedQuery = String((retryWhenSettledRef.current ? query : submittedQuery || query) || "").trim();
     // Filters apply at once, like the camera list, when there is a search to refine.
     if (committedQuery || nextAttributes.length) void runSearch(null, committedQuery, cameraId, nextAttributes);
+    else if (retryWhenSettledRef.current) abandonRefusedSearch(submittedAttributesRef.current);
     else clearSearchResults();
+  }
+
+  // A refused search left with nothing to search: give it up and show the
+  // inputs of the search on screen again (its query, camera and filters).
+  function abandonRefusedSearch(committedAttributes) {
+    retryWhenSettledRef.current = false;
+    setError("");
+    setQuery(submittedQuery);
+    setCameraId(resultsCameraId);
+    setAttributes(committedAttributes);
   }
 
   return <main className="search-page">
