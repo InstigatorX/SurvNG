@@ -498,7 +498,8 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   // later edits, Reset or a removed chip are respected). Any newer search,
   // Reset or clearing turns it off.
   const retryWhenSettledRef = useRef(false);
-  const [retryWhenSettledVersion, setRetryWhenSettledVersion] = useState(0);
+  // Bumped when a search ends, so the reconcile effect sees its outcome.
+  const [reconcileVersion, setReconcileVersion] = useState(0);
   // Status responses can overlap (poll, tab shown, Retry); only the newest applies.
   const statusRequestRef = useRef(0);
   const statusRetryCountRef = useRef(0);
@@ -569,7 +570,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     if (!restoredSearch && !results.length) return;
     if (submittedQuery || usable.length) void runSearch(null, submittedQuery, resultsCameraId, usable);
     else clearSearchResults();
-  }, [attributeGroups, attributesSettled, mode, retryWhenSettledVersion, submittedAttributes]);
+  }, [attributeGroups, attributesSettled, mode, reconcileVersion, submittedAttributes]);
 
   async function refreshSearchStatus() {
     const request = ++statusRequestRef.current;
@@ -595,6 +596,8 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       if (request === statusRequestRef.current) setStatus(semanticStatus);
     } catch (reason) {
       setSetupError(reason.message || "Could not load Smart Search.");
+      // Keep any unsettled-status checks going after a failed retry.
+      if (request === statusRequestRef.current) setStatus((current) => (current ? { ...current } : current));
     }
     try {
       const speechResponse = await fetch("/api/speech/status");
@@ -710,10 +713,13 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
           setCameraId(searchCameraId);
           setAttributes(searchAttributes);
           retryWhenSettledRef.current = true;
-          setRetryWhenSettledVersion((version) => version + 1);
         } else {
           setCameraId(resultsCameraId);
           setAttributes(submittedAttributesRef.current);
+          // Attributes the page thought were offered were refused: the
+          // server changed (calibration replaced, restart). Check once so
+          // the settled-state rules can update the filters.
+          if (searchAttributes.length && [400, 503].includes(reason?.status)) void refreshSearchStatus();
         }
         setError(reason.message || "Smart Search failed.");
       }
@@ -721,6 +727,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       if (searchRequestRef.current === controller) {
         searchRequestRef.current = null;
         setLoading(false);
+        setReconcileVersion((version) => version + 1);
       }
     }
   }
@@ -790,14 +797,18 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     setCameraId(selectedCameraId);
     // Speech results follow the camera selection on their own.
     if (mode === "speech") return;
-    const committedQuery = String(submittedQuery || query || "").trim();
-    if (committedQuery || submittedAttributes.length) void runSearch(null, committedQuery, selectedCameraId, submittedAttributes);
+    // A refused search waiting to retry is refined from its inputs, not
+    // from the last search that succeeded.
+    const retrying = retryWhenSettledRef.current;
+    const committedQuery = String((retrying ? query : submittedQuery || query) || "").trim();
+    const committedAttributes = retrying ? attributes : submittedAttributes;
+    if (committedQuery || committedAttributes.length) void runSearch(null, committedQuery, selectedCameraId, committedAttributes);
   }
 
   function toggleAttribute(key) {
     if (loading) return;
     const nextAttributes = toggleSemanticAttribute(attributes, key);
-    const committedQuery = String(submittedQuery || query || "").trim();
+    const committedQuery = String((retryWhenSettledRef.current ? query : submittedQuery || query) || "").trim();
     // Filters apply at once, like the camera list, when there is a search to refine.
     if (committedQuery || nextAttributes.length) void runSearch(null, committedQuery, cameraId, nextAttributes);
     else clearSearchResults();

@@ -37,7 +37,7 @@ const STATES = {
 async function openPage() {
   const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
   page.setDefaultTimeout(10000);
-  const harness = { page, statuses: ["ready"], current: "ready", requests: [], errors: [], emptyWithAttributes: false };
+  const harness = { page, statuses: ["ready"], current: "ready", requests: [], errors: [], emptyWithAttributes: false, refuseAttributes: false, statusReads: 0 };
   page.on("pageerror", (error) => harness.errors.push(error.message));
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -48,6 +48,7 @@ async function openPage() {
       // Each status read takes the next queued state; the last one repeats.
       const state = harness.statuses.length > 1 ? harness.statuses.shift() : harness.statuses[0];
       harness.current = state;
+      harness.statusReads += 1;
       return route.fulfill({ json: { enabled: true, state: "ready", event_count: 3, attributes: STATES[state] } });
     }
     if (path.endsWith("/api/semantic-search") && route.request().method() === "POST") {
@@ -57,6 +58,7 @@ async function openPage() {
       // are offered (400 while starting, 503 during a prompt-encode backoff).
       if (body.attributes.length && harness.current === "waiting") return route.fulfill({ status: 400, json: { detail: "Smart Search is not ready." } });
       if (body.attributes.length && harness.current === "error") return route.fulfill({ status: 503, json: { detail: "Person attributes are temporarily unavailable." } });
+      if (body.attributes.length && harness.refuseAttributes) return route.fulfill({ status: 400, json: { detail: "The attribute calibration is for a different Smart Search model." } });
       const results = harness.emptyWithAttributes && body.attributes.length ? [] : [{
         score: 0.3, match_strength: "visual_similarity", attributes: { hat: 0.81, male: 0.92 },
         event: { id: 7, camera_id: "gate", created_at: "2026-11-30T15:00:00Z" },
@@ -178,6 +180,46 @@ try {
       assert.equal(await page.getByRole("checkbox", { name: "Hat" }).isChecked(), false);
       assert.equal(await page.locator(".semantic-search-results article").count(), 0);
     }
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
+  // A camera picked after a refusal refines the refused search, not the last
+  // search that succeeded.
+  {
+    const harness = await openPage();
+    const { page, requests } = harness;
+    await page.addInitScript(() => localStorage.setItem("survng.semanticSearchHistory.v1", JSON.stringify([
+      { query: "man", cameraId: "", attributes: ["hat"], searchedAt: "" },
+    ])));
+    harness.statuses = ["waiting", "ready"];
+    await page.goto(base);
+    await page.getByLabel("Describe what to find").fill("red car");
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.getByText("1 visual matches for “red car”").waitFor();
+    await page.getByRole("button", { name: /man.*hat/ }).click();
+    await page.getByRole("button", { name: "Remove hat filter" }).waitFor();
+    await page.getByRole("button", { name: "Front Gate", exact: true }).click();
+    await page.getByText("1 visual matches for “man” · Hat").waitFor({ timeout: 12000 });
+    assert.deepEqual(requests[2], { query: "man", camera_ids: ["gate"], attributes: ["hat"], limit: 100 });
+    assert.deepEqual(requests.at(-1), { query: "man", camera_ids: ["gate"], attributes: ["hat"], limit: 100 });
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
+  // Attributes the page thought were offered are refused (the server changed):
+  // the page checks status again and stops offering them.
+  {
+    const harness = await openPage();
+    const { page } = harness;
+    await page.goto(base);
+    await page.getByRole("checkbox", { name: "Hat" }).waitFor();
+    harness.refuseAttributes = true;
+    harness.statuses = ["mismatch"];
+    await page.getByRole("checkbox", { name: "Hat" }).check();
+    await page.getByText("different Smart Search model").first().waitFor();
+    await page.getByRole("checkbox", { name: "Hat" }).waitFor({ state: "detached" });
+    assert.equal(harness.statusReads, 2, "one load, one re-check after the refusal");
     assert.deepEqual(harness.errors, []);
     await page.close();
   }
