@@ -653,7 +653,13 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     const usableAttributes = semanticAttributesSettled(status)
       ? availableSemanticAttributes(semanticAttributeGroups(status), initialAttributes)
       : initialAttributes;
-    if (initialMode !== "visual" || initialSearchRunRef.current || restoredSearch || (!initialQueryText.trim() && !usableAttributes.length) || !status) return;
+    if (initialMode !== "visual" || initialSearchRunRef.current || restoredSearch || !status) return;
+    if (!initialQueryText.trim() && !usableAttributes.length) {
+      // Nothing usable in the URL once settled: the first search is done, so
+      // a later recalibration cannot revive the stale URL search.
+      if (semanticAttributesSettled(status)) initialSearchRunRef.current = true;
+      return;
+    }
     initialSearchRunRef.current = true;
     void runSearch(null, initialQueryText, initialCameraId, usableAttributes);
   }, [status]);

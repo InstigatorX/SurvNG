@@ -113,14 +113,14 @@
   padding-inline: 12px;
 }
 
-/* With person attributes, the column holds cameras, attributes and recent
-   searches. Rather than any of them shrinking (and starving another), the
+/* With person attributes (or their calibration notice), the column holds
+   cameras, attributes and recent searches. Rather than any of them shrinking (and starving another), the
    whole column scrolls and each section keeps its natural height. */
-.search-scope-panel:has(.search-attribute-panel) {
+.search-scope-panel:has(.search-attribute-panel, .search-attribute-notice) {
   overflow-y: auto;
 }
 
-.search-scope-panel:has(.search-attribute-panel)>* {
+.search-scope-panel:has(.search-attribute-panel, .search-attribute-notice)>* {
   flex-shrink: 0;
 }
 

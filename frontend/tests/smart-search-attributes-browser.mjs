@@ -331,6 +331,27 @@ try {
     await page.close();
   }
 
+  // With only a calibration notice (after a model upgrade) the column also
+  // scrolls as a whole instead of squeezing cameras and recent searches.
+  {
+    const harness = await openPage({ width: 844, height: 390 });
+    const { page } = harness;
+    harness.statuses = ["mismatch"];
+    harness.extraCameras = ["yard", "drive", "porch"].map((id) => ({ id, name: id, running: true }));
+    await page.addInitScript(() => localStorage.setItem("survng.semanticSearchHistory.v1", JSON.stringify(
+      ["red car", "man", "van", "dog", "bike"].map((query) => ({ query, cameraId: "", attributes: [], searchedAt: "" })),
+    )));
+    await page.goto(base);
+    await page.getByText("different Smart Search model").waitFor();
+    const whole = await page.evaluate(() => [".search-camera-list", ".search-history-panel"].map((selector) => {
+      const element = document.querySelector(selector);
+      return element.clientHeight >= element.scrollHeight - 1;
+    }));
+    assert.deepEqual(whole, [true, true]);
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
   // After unticking the last attribute, a failed search keeps the camera.
   {
     const harness = await openPage();
