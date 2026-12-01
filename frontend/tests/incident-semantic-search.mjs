@@ -16,6 +16,18 @@ assert.deepEqual(semanticIncidentRequest({
   limit: 60,
 });
 
+// Person attributes travel with the request; an attribute-only search has no query.
+assert.deepEqual(semanticIncidentRequest({ query: "", attributes: ["hat", " hat ", "", "male"], startAt: "s", endAt: "e" }), {
+  query: "",
+  camera_ids: [],
+  object_labels: [],
+  start_at: "s",
+  end_at: "e",
+  limit: 60,
+  attributes: ["hat", "male"],
+});
+assert.equal("attributes" in semanticIncidentRequest({ query: "truck", attributes: [] }), false);
+
 const ranked = rankSemanticIncidentDetails([
   { id: "a", zones: ["Road"], semantic_search: { score: 0.9, rank_score: 0.4 } },
   { id: "b", zones: ["Road"], semantic_search: { score: 0.8, rank_score: 0.8 } },

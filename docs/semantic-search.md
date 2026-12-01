@@ -255,6 +255,11 @@ the Smart Search page, ticks within a group widen the results (hat *or*
 helmet) and ticks in different groups narrow them (hat *and* shorts). A search
 may use attributes without a description.
 
+The same filters appear in the Incidents filter pane as a **Person
+attributes** section. There they apply at once, like the other filter checks,
+to the selected day and filters, and matching incident pictures carry the
+same attribute chips. Clear filters, Reset and switching to Motion clear them.
+
 Attributes are offered only after calibration against your own cameras, because
 accuracy depends on camera angle, resolution and the model generation:
 
