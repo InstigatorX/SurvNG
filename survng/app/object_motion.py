@@ -139,6 +139,58 @@ def estimate_object_motion(
     )
 
 
+# A track whose last box is narrower or shorter than this part of its median
+# extent may be leaving behind something or out of the frame, which cuts its
+# box exactly as snow at the lens does. Its edges are then not trusted.
+EDGE_ANCHOR_MIN_FINAL_EXTENT = 0.9
+
+
+def edge_anchored_motion(
+    boxes: Sequence[Sequence[float]],
+) -> ObjectMotionEstimate | None:
+    """Motion of a track measured on the edges that agree with its last box.
+
+    Each entry is (time, x1, y1, x2, y2) in normalized frame units. A box
+    that moves shifts both of its edges on an axis; snow or rain at the lens,
+    or a light change, cuts one, which moves the box centre without the
+    subject moving. On each axis the shift is the smaller of the two edge
+    shifts from the track's last box, and the estimate then runs on those
+    points as on centres. None when there are fewer than two boxes or the
+    track ends on a cut box.
+    """
+    parsed: list[tuple[float, float, float, float, float]] = []
+    for entry in boxes:
+        if len(entry) < 5:
+            continue
+        try:
+            values = tuple(float(value) for value in entry[:5])
+        except (TypeError, ValueError):
+            continue
+        timestamp, x1, y1, x2, y2 = values
+        if all(math.isfinite(value) for value in values) and x2 > x1 and y2 > y1:
+            parsed.append((timestamp, x1, y1, x2, y2))
+    if len(parsed) < 2:
+        return None
+    parsed.sort(key=lambda item: item[0])
+    _, rx1, ry1, rx2, ry2 = parsed[-1]
+    median_width = statistics.median(item[3] - item[1] for item in parsed)
+    median_height = statistics.median(item[4] - item[2] for item in parsed)
+    if (
+        rx2 - rx1 < EDGE_ANCHOR_MIN_FINAL_EXTENT * median_width
+        or ry2 - ry1 < EDGE_ANCHOR_MIN_FINAL_EXTENT * median_height
+    ):
+        return None
+
+    def shift(first: float, second: float) -> float:
+        return first if abs(first) <= abs(second) else second
+
+    center_x, center_y = (rx1 + rx2) / 2.0, (ry1 + ry2) / 2.0
+    return estimate_object_motion([
+        (timestamp, center_x + shift(x1 - rx1, x2 - rx2), center_y + shift(y1 - ry1, y2 - ry2))
+        for timestamp, x1, y1, x2, y2 in parsed
+    ])
+
+
 @dataclass(frozen=True, slots=True)
 class TemporalObjectMotionEvidence:
     """Resolution-independent evidence, without an admission decision."""

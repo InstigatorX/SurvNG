@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from statistics import median
 from typing import Any
 
-from ..object_motion import ObjectMotionEstimate, estimate_object_motion
+from ..object_motion import ObjectMotionEstimate, edge_anchored_motion, estimate_object_motion
 from ..visual_quality import VisualQuality, image_quality
 from .context import Frame
 
@@ -295,6 +295,27 @@ def _temporal_motion_metrics(
             (y1 + y2) / (2.0 * height),
         ))
     return estimate_object_motion(centers)
+
+
+def _temporal_edge_motion(
+    track: _TemporalDetectionEvidence,
+    samples: list[_RecordedDetectionSample],
+) -> ObjectMotionEstimate | None:
+    """The track's motion measured on its edges (object_motion.edge_anchored_motion)."""
+    boxes: list[tuple[float, float, float, float, float]] = []
+    for sample_index, detected in sorted(track.observations.items()):
+        box = _box(detected)
+        if box is None or sample_index >= len(samples):
+            continue
+        frame = samples[sample_index].frame
+        if frame is None:
+            continue
+        height, width = frame.shape[:2]
+        if width <= 0 or height <= 0:
+            continue
+        x1, y1, x2, y2 = box
+        boxes.append((samples[sample_index].offset, x1 / width, y1 / height, x2 / width, y2 / height))
+    return edge_anchored_motion(boxes)
 
 
 def _normalized_box_metrics(
@@ -893,6 +914,9 @@ def _temporal_consensus(
         enriched["temporal_center_displacement_ratio"] = round(motion.raw_displacement_ratio, 5)
         enriched["temporal_center_path_ratio"] = round(motion.raw_path_ratio, 5)
         enriched["temporal_motion"] = motion.as_dict()
+        edge_motion = _temporal_edge_motion(track, samples)
+        if edge_motion is not None:
+            enriched["temporal_edge_motion"] = edge_motion.as_dict()
         if confirmed:
             enriched["confidence"] = round(track.aggregate_confidence, 4)
         if not snapshot_visible:

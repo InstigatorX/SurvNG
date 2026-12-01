@@ -5,14 +5,16 @@ from __future__ import annotations
 import math
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, Iterable, Literal, Mapping
 
 from .object_motion import (
     MINIMUM_TRACKING_MATCH_IOU,
     MOVEMENT_BOX_SCALE,
+    ObjectMotionEstimate,
     TemporalObjectMotionEvidence,
+    edge_anchored_motion,
     estimate_object_motion,
     temporal_object_motion_evidence,
 )
@@ -285,6 +287,11 @@ class ObjectActivityEvidence:
     # The memory matched the subject partly hidden by another detection in
     # the same frame (see scene_context_memory.occluded_subjects).
     scene_context_occlusion_match: bool = False
+    # A well-established remembered subject judged on its edges: the centre
+    # displacement and excursion it would otherwise have been judged on.
+    edge_anchored_motion: bool = False
+    centre_displacement_ratio: float | None = None
+    centre_excursion_ratio: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -337,6 +344,15 @@ class ObjectActivityEvidence:
                 self.scene_context_footprint_known_seconds
             ),
             "scene_context_occlusion_match": self.scene_context_occlusion_match,
+            "edge_anchored_motion": self.edge_anchored_motion,
+            "centre_displacement_ratio": (
+                round(self.centre_displacement_ratio, 5)
+                if self.centre_displacement_ratio is not None else None
+            ),
+            "centre_excursion_ratio": (
+                round(self.centre_excursion_ratio, 5)
+                if self.centre_excursion_ratio is not None else None
+            ),
         }
 
 
@@ -466,6 +482,7 @@ def annotate_box_history_motion(
     if width <= 0 or height <= 0 or not isinstance(box_history, list):
         return
     centers: list[tuple[float, float, float]] = []
+    boxes: list[tuple[float, float, float, float, float]] = []
     for sample in box_history:
         if not isinstance(sample, (list, tuple)) or len(sample) < 5:
             continue
@@ -476,7 +493,13 @@ def annotate_box_history_motion(
         if not all(math.isfinite(value) for value in (timestamp, x1, y1, x2, y2)):
             continue
         centers.append((timestamp, (x1 + x2) / (2.0 * width), (y1 + y2) / (2.0 * height)))
+        boxes.append((timestamp, x1 / width, y1 / height, x2 / width, y2 / height))
     estimate = estimate_object_motion(centers)
+    edge_motion = edge_anchored_motion(boxes)
+    if edge_motion is not None:
+        observation["temporal_edge_motion"] = edge_motion.as_dict()
+    else:
+        observation.pop("temporal_edge_motion", None)
     observation["temporal_track_observations"] = estimate.samples
     observation["temporal_consensus"] = estimate.samples >= 2
     observation["temporal_pretrigger_observations"] = 1 if estimate.samples >= 2 else 0
@@ -681,7 +704,51 @@ class ObjectActivityAttributor:
                 qualification,
                 reasons=("not_object_detection",),
             )
+        with self.memory.hold():
+            return self._attribute_measured(
+                observation,
+                qualification,
+                event_key=event_key,
+                observed_at_epoch=observed_at_epoch,
+                siblings=siblings,
+            )
+
+    def _attribute_measured(
+        self,
+        observation: dict[str, Any],
+        qualification: Mapping[str, Any],
+        *,
+        event_key: str,
+        observed_at_epoch: float,
+        siblings: tuple[Occluder, ...] = (),
+    ) -> ObjectActivityAttribution:
         motion = temporal_object_motion_evidence(observation)
+        support = self._estimate_support(observation)
+        legacy = self._legacy_displacement(observation)
+        centre_motion = None
+        edge = self._known_subject_edge_motion(
+            observation, motion, event_key=event_key, observed_at_epoch=observed_at_epoch,
+        )
+        if edge is not None:
+            # A well-established remembered subject: judge it on the edges
+            # that agree with its last box, never as moving more than its
+            # centre showed. Every other guard is unchanged.
+            centre_motion = motion
+            motion = replace(
+                motion,
+                displacement_ratio=min(motion.displacement_ratio, edge.displacement_ratio),
+                excursion_ratio=(
+                    edge.excursion_ratio if motion.excursion_ratio is None
+                    else min(motion.excursion_ratio, edge.excursion_ratio)
+                ),
+                path_ratio=min(motion.path_ratio, edge.filtered_path_ratio),
+            )
+            raw = support[0]
+            support = (
+                edge.raw_displacement_ratio if raw is None else min(raw, edge.raw_displacement_ratio),
+                edge.isolated_points_rejected,
+            )
+            legacy = min(legacy, edge.raw_displacement_ratio)
         stable_displacement, stable_extent = self.stationary_policy.scene_stable_limits(motion)
         # Without a box the limits would fall back to the largest movement
         # threshold; such a sighting cannot be placed, so it is never still.
@@ -690,9 +757,7 @@ class ObjectActivityAttributor:
         # and a track that is still until its last sample shows a departure.
         can_be_still = bool(
             motion.normalized_box is not None
-            and not self._raw_movement(
-                observation, motion, self._estimate_support(observation)[0]
-            )
+            and not self._raw_movement(observation, motion, support[0], legacy=legacy)
         )
         consistent_track = self._consistent_track(observation)
         stable = bool(
@@ -712,18 +777,20 @@ class ObjectActivityAttributor:
             and motion.movement_extent_ratio <= stable_extent
             and not motion.zone_entry
         )
-        with self.memory.hold():
-            return self._attribute_stable(
-                observation,
-                qualification,
-                motion=motion,
-                stable=stable,
-                stable_observation=stable_observation,
-                consistent_track=consistent_track,
-                event_key=event_key,
-                observed_at_epoch=observed_at_epoch,
-                siblings=siblings,
-            )
+        return self._attribute_stable(
+            observation,
+            qualification,
+            motion=motion,
+            stable=stable,
+            stable_observation=stable_observation,
+            consistent_track=consistent_track,
+            event_key=event_key,
+            observed_at_epoch=observed_at_epoch,
+            siblings=siblings,
+            support=support,
+            legacy=legacy,
+            centre_motion=centre_motion,
+        )
 
     @staticmethod
     def _consistent_track(observation: Mapping[str, Any]) -> bool:
@@ -757,8 +824,15 @@ class ObjectActivityAttributor:
         event_key: str,
         observed_at_epoch: float,
         siblings: tuple[Occluder, ...] = (),
+        support: tuple[float | None, int | None] | None = None,
+        legacy: float | None = None,
+        centre_motion: TemporalObjectMotionEvidence | None = None,
     ) -> ObjectActivityAttribution:
-        raw_displacement, rejected_points = self._estimate_support(observation)
+        raw_displacement, rejected_points = (
+            self._estimate_support(observation) if support is None else support
+        )
+        if legacy is None:
+            legacy = self._legacy_displacement(observation)
         # Another detection in the same frame may show that this box is a
         # remembered subject partly hidden. That never makes suppression
         # easier than a whole sighting: a sighting with credible movement
@@ -770,7 +844,7 @@ class ObjectActivityAttributor:
             and not motion.zone_entry
             and not motion.robust_new_appearance
             and not (motion.newly_appeared and not motion.temporal_evidence_available)
-            and not self._raw_movement(observation, motion, raw_displacement)
+            and not self._raw_movement(observation, motion, raw_displacement, legacy=legacy)
         ) else ()
         found = self._context_memory_evidence(
             observation,
@@ -843,7 +917,7 @@ class ObjectActivityAttributor:
             and known_enough
             and not motion.robust_new_appearance
             and not (motion.newly_appeared and not motion.temporal_evidence_available)
-            and not self._raw_movement(observation, motion, raw_displacement)
+            and not self._raw_movement(observation, motion, raw_displacement, legacy=legacy)
         ):
             role = ObjectActivityRole.SCENE_CONTEXT
             confidence = 0.8
@@ -879,6 +953,7 @@ class ObjectActivityAttributor:
             memory_known=memory_known,
             footprint_known=footprint_known,
             occluded=occluded,
+            centre_motion=centre_motion,
         )
         observed_box = self._normalized_box(observation)
         if occluded and observed_box is not None and role is not ObjectActivityRole.ACTIVE and (
@@ -932,6 +1007,8 @@ class ObjectActivityAttributor:
         observation: Mapping[str, Any],
         motion: TemporalObjectMotionEvidence,
         raw_displacement: float | None,
+        *,
+        legacy: float | None = None,
     ) -> bool:
         """Credible displacement on every sample, before any is rejected.
 
@@ -940,13 +1017,82 @@ class ObjectActivityAttributor:
         up. The established rule therefore also checks the raw displacement,
         and the legacy centre displacement, against the movement threshold.
         """
+        if legacy is None:
+            legacy = ObjectActivityAttributor._legacy_displacement(observation)
+        return max(raw_displacement or 0.0, legacy) >= motion.movement_threshold
+
+    @staticmethod
+    def _legacy_displacement(observation: Mapping[str, Any]) -> float:
         try:
             legacy = float(observation.get("temporal_center_displacement_ratio") or 0.0)
         except (TypeError, ValueError):
-            legacy = 0.0
-        if not math.isfinite(legacy):
-            legacy = 0.0
-        return max(raw_displacement or 0.0, legacy) >= motion.movement_threshold
+            return 0.0
+        return legacy if math.isfinite(legacy) else 0.0
+
+    def _known_subject_edge_motion(
+        self,
+        observation: Mapping[str, Any],
+        motion: TemporalObjectMotionEvidence,
+        *,
+        event_key: str,
+        observed_at_epoch: float,
+    ) -> ObjectMotionEstimate | None:
+        """The edge-anchored estimate, for a well-established remembered subject only.
+
+        Snow or rain at the lens, or a light change, cuts one side of a parked
+        vehicle's box in some frames; its centre then moves although the
+        vehicle does not, enough to read as credible movement. The edges that
+        agree with the track's last box do not move. The estimate is recorded
+        on every track (object_motion.edge_anchored_motion, None when the track
+        ends on a cut box, as one leaving behind something does); it is used
+        only where the memory places a subject seen still at this place in at
+        least KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS earlier events and known
+        for the minimum known time, and never for a zone entry or a robust new
+        appearance. Anything else is judged on its centre, as before.
+        """
+        payload = observation.get("temporal_edge_motion")
+        if not isinstance(payload, Mapping) or payload.get("version") != 2:
+            return None
+        if motion.zone_entry or motion.robust_new_appearance or motion.normalized_box is None:
+            return None
+        try:
+            values = {
+                key: float(payload[key])
+                for key in ("displacement_ratio", "excursion_ratio", "raw_displacement_ratio",
+                            "filtered_path_ratio")
+            }
+            rejected = int(payload["isolated_points_rejected"])
+            samples = int(payload["samples"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not all(math.isfinite(value) and value >= 0.0 for value in values.values()) or rejected < 0:
+            return None
+        label = str(observation.get("label") or "").strip().lower()
+        if not label:
+            return None
+        known = any(
+            subject.prior_sightings >= KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS
+            and known_long_enough(subject.known_seconds, self.stationary_policy.scene_memory_min_known_seconds)
+            for subject in self.memory.known_subjects(
+                camera_id=self.camera_id,
+                label=label,
+                box=motion.normalized_box,
+                event_key=event_key,
+                observed_at_epoch=observed_at_epoch,
+                min_iou=KNOWN_SUBJECT_FOOTPRINT_MIN_IOU,
+                ttl_seconds=self.stationary_policy.scene_memory_ttl_seconds,
+            )
+        )
+        if not known:
+            return None
+        return ObjectMotionEstimate(
+            displacement_ratio=values["displacement_ratio"],
+            excursion_ratio=values["excursion_ratio"],
+            raw_displacement_ratio=values["raw_displacement_ratio"],
+            filtered_path_ratio=values["filtered_path_ratio"],
+            samples=samples,
+            isolated_points_rejected=rejected,
+        )
 
     def _known_footprint_evidence(
         self,
@@ -1070,6 +1216,7 @@ class ObjectActivityAttributor:
         memory_known: float | None = None,
         footprint_known: float | None = None,
         occluded: bool = False,
+        centre_motion: TemporalObjectMotionEvidence | None = None,
     ) -> ObjectActivityAttribution:
         motion = motion or temporal_object_motion_evidence(observation)
         overlap = self._ema_overlap(observation, qualification) if ema_overlap is None else ema_overlap
@@ -1114,6 +1261,13 @@ class ObjectActivityAttributor:
                 ),
                 scene_context_footprint_known_seconds=footprint_known,
                 scene_context_occlusion_match=occluded,
+                edge_anchored_motion=centre_motion is not None,
+                centre_displacement_ratio=(
+                    centre_motion.displacement_ratio if centre_motion is not None else None
+                ),
+                centre_excursion_ratio=(
+                    centre_motion.excursion_ratio if centre_motion is not None else None
+                ),
             ),
         )
 
