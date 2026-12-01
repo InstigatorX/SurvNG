@@ -1310,8 +1310,10 @@ class SemanticIndex:
                 attributes is not None
                 and str(row["source_kind"]) == "object_crop"
                 and str(row["search_object_label"]).strip().lower() == "person"
-                and bbox is not None
-                and bbox[3] - bbox[1] >= attributes.min_crop_height
+                and (
+                    attributes.min_crop_height <= 0
+                    or (bbox is not None and bbox[3] - bbox[1] >= attributes.min_crop_height)
+                )
             ):
                 tag_rows.append((len(hits), int(row["id"])))
             hits.append(SemanticSearchHit(
@@ -1364,7 +1366,9 @@ class SemanticIndex:
         present = [(position, row_id) for position, row_id in tag_rows if row_id in vectors]
         if not present:
             return hits
-        matrix = normalized_matrix(np.stack([vectors[row_id] for _position, row_id in present]))
+        # Stored vectors are used as-is, exactly as the filter and the
+        # calibration script score them, so a hit and its tags agree.
+        matrix = np.stack([vectors[row_id] for _position, row_id in present])
         scores = gated_probabilities(bank, class_probabilities(bank, matrix @ bank.prototypes.T))
         tagged = list(hits)
         for index, (position, _row_id) in enumerate(present):
@@ -3154,7 +3158,7 @@ class SemanticSearchService(DisabledSemanticSearch):
         self._attribute_bank: AttributeBank | None = None
         self._attribute_bank_key: tuple[Any, ...] | None = None
         self._attribute_bank_retry_at = 0.0
-        self._attribute_bank_error = ""
+        self._attribute_bank_failed_key: tuple[Any, ...] | None = None
 
     def start(self, event_store: Any, storage_dir: Path, media_storage: MediaStorageRegistry | None = None) -> None:
         with self._lifecycle_lock:
@@ -4242,11 +4246,11 @@ class SemanticSearchService(DisabledSemanticSearch):
             raise SemanticAttributeError(
                 "Unknown or uncalibrated person attribute: " + ", ".join(unknown)
             )
-        key = (identity.generation, calibration.temperature, tuple(sorted(thresholds.items())))
+        key = self._attribute_bank_cache_key(identity, calibration, thresholds)
         bank = self._attribute_bank if self._attribute_bank_key == key else None
         if bank is None:
             now = time.monotonic()
-            if now < self._attribute_bank_retry_at:
+            if self._attribute_bank_failing(key, now):
                 return self._attribute_bank_unavailable(requested)
             try:
                 bank = build_attribute_bank(
@@ -4260,7 +4264,7 @@ class SemanticSearchService(DisabledSemanticSearch):
                 # must not fail plain searches, and is retried with backoff
                 # rather than on every search while holding the encoder lock.
                 self._attribute_bank_retry_at = now + self.ATTRIBUTE_BANK_RETRY_SECONDS
-                self._attribute_bank_error = type(exc).__name__
+                self._attribute_bank_failed_key = key
                 LOGGER.warning(
                     "person attribute prompts could not be encoded (%s); retrying in %.0f s",
                     type(exc).__name__, self.ATTRIBUTE_BANK_RETRY_SECONDS,
@@ -4268,8 +4272,24 @@ class SemanticSearchService(DisabledSemanticSearch):
                 return self._attribute_bank_unavailable(requested)
             self._attribute_bank = bank
             self._attribute_bank_key = key
-            self._attribute_bank_error = ""
+            self._attribute_bank_failed_key = None
         return SemanticAttributeQuery(bank, tuple(requested), calibration.min_crop_height)
+
+    @staticmethod
+    def _attribute_bank_cache_key(
+        identity: SemanticModelIdentity,
+        calibration: AttributeCalibration,
+        thresholds: Mapping[str, float],
+    ) -> tuple[Any, ...]:
+        return (identity.generation, calibration.temperature, tuple(sorted(thresholds.items())))
+
+    def _attribute_bank_failing(self, key: tuple[Any, ...], now: float) -> bool:
+        """Whether this exact bank failed to build and is still backing off.
+
+        A changed calibration (another key) is tried at once, and a working
+        cached bank is never reported as failing because a different key did.
+        """
+        return key == self._attribute_bank_failed_key and now < self._attribute_bank_retry_at
 
     def _attribute_bank_unavailable(self, requested: Sequence[str]) -> None:
         if requested:
@@ -4277,8 +4297,13 @@ class SemanticSearchService(DisabledSemanticSearch):
         return None
 
     def _attribute_status(self, identity: SemanticModelIdentity | None) -> dict[str, Any]:
-        state, detail, _calibration, thresholds, stale = self._attribute_thresholds(identity)
-        if state == "ready" and time.monotonic() < self._attribute_bank_retry_at:
+        state, detail, calibration, thresholds, stale = self._attribute_thresholds(identity)
+        if (
+            state == "ready" and identity is not None and calibration is not None
+            and self._attribute_bank_failing(
+                self._attribute_bank_cache_key(identity, calibration, thresholds), time.monotonic(),
+            )
+        ):
             state, detail, thresholds = "error", "Person attribute prompts could not be encoded; retrying shortly.", {}
         return {
             "state": state,

@@ -453,3 +453,36 @@ def test_merge_requires_one_minimum_crop_height():
     with pytest.raises(SystemExit, match="minimum crop height"):
         calibration.merge_reports([("a", first), ("b", second)])
     assert calibration.merge_reports([("a", first), ("b", {**second, "min_crop_height": 48})])["min_crop_height"] == 48
+
+
+def test_load_person_crops_matches_search_label_rules(database):
+    index = SemanticIndex(database)
+    identity = SemanticModelIdentity("test", "model-a", "prep-a", DIMENSIONS)
+    rng = np.random.default_rng(2)
+    evidence = [
+        SemanticEvidence(1, "gate", "2026-01-01T00:00:00+00:00", "object_crop", "scene:a", "a.jpg", "dog",
+                         (0, 0, 40, 120), observation_id="obs-a"),
+    ]
+    index.upsert(evidence, np.stack([unit(rng)]), identity)
+    with sqlite3.connect(database) as connection:
+        connection.execute("create table scene_objects (id integer primary key, label_override text)")
+        connection.execute("create table scene_observations (id text primary key, object_id integer, snapshot_path text)")
+        connection.execute("insert into scene_objects values (1, ' Person ')")
+        connection.execute("insert into scene_observations values ('obs-a', 1, '')")
+    connection = sqlite3.connect(database)
+    try:
+        crops = calibration.load_person_crops(connection, identity)
+    finally:
+        connection.close()
+    assert [crop.event_id for crop in crops] == [1]
+
+
+def test_report_thresholds_are_not_rounded_across_the_boundary():
+    scores, labels = {}, {}
+    for number in range(40):
+        sid = str(number)
+        scores[sid] = {"backpack": 0.951234567 - number * 0.02, "hat": 0.5, "helmet": 0.1}
+        labels[sid] = {"bag": "backpack" if number < 20 else "no_bag", "headwear": "unknown"}
+    report = calibration.attribute_report(_sample_with(scores), labels, target_precision=0.9, minimum_support=15)
+    # The threshold is exactly a labelled crop's score, not a rounded value.
+    assert report["thresholds"]["backpack"] in {item["backpack"] for item in scores.values()}

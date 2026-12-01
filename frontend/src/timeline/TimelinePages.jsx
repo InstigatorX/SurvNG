@@ -505,11 +505,33 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     ? status.attributes.detail || "Person attributes need a new calibration."
     : "";
   const submittedSummary = semanticSearchSummary(submittedQuery, submittedAttributes, attributeLabels);
+  // Recent searches as they can run now: attributes the server no longer
+  // offers are dropped, and entries left with nothing to search are hidden.
+  const visibleHistory = useMemo(() => {
+    if (!status) return searchHistory;
+    const seen = new Set();
+    return searchHistory
+      .map((item) => ({ ...item, attributes: availableSemanticAttributes(attributeGroups, item.attributes) }))
+      .filter((item) => {
+        const identity = `${item.query.toLocaleLowerCase()}\u0000${item.cameraId}\u0000${item.attributes.join(",")}`;
+        if ((!item.query && !item.attributes.length) || seen.has(identity)) return false;
+        seen.add(identity);
+        return true;
+      });
+  }, [attributeGroups, searchHistory, status]);
   useEffect(() => {
     // Once status is known, drop selections the server no longer offers.
     if (!status) return;
     setAttributes((current) => availableSemanticAttributes(attributeGroups, current));
-    setSubmittedAttributes((current) => availableSemanticAttributes(attributeGroups, current));
+    const usable = availableSemanticAttributes(attributeGroups, submittedAttributes);
+    if (usable.length === submittedAttributes.length) return;
+    setSubmittedAttributes(usable);
+    // Shown results (restored from this tab's session) used the dropped
+    // filters; refresh them so heading, URL and results agree. Without shown
+    // results the initial search below runs with the usable filters itself.
+    if (!results.length) return;
+    if (submittedQuery || usable.length) void runSearch(null, submittedQuery, resultsCameraId, usable);
+    else clearSearchResults();
   }, [attributeGroups, status]);
 
   async function loadSearchSetup() {
@@ -618,6 +640,22 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     window.history.replaceState(null, "", appUrl("/search"));
   }
 
+  // Clear the results and filters but keep the camera choice.
+  function clearSearchResults() {
+    searchRequestRef.current?.abort();
+    searchRequestRef.current = null;
+    setLoading(false);
+    setSubmittedQuery("");
+    setAttributes([]);
+    setSubmittedAttributes([]);
+    setResults([]);
+    setError("");
+    clearSemanticSearchSession(sessionStorage);
+    const params = new URLSearchParams();
+    if (cameraId) params.set("camera", cameraId);
+    window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
+  }
+
   function selectMode(nextMode) {
     if (loading || nextMode === mode) return;
     searchRequestRef.current?.abort();
@@ -648,7 +686,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     const committedQuery = String(submittedQuery || query || "").trim();
     // Filters apply at once, like the camera list, when there is a search to refine.
     if (committedQuery || nextAttributes.length) void runSearch(null, committedQuery, cameraId, nextAttributes);
-    else resetSearch();
+    else clearSearchResults();
   }
 
   return <main className="search-page">
@@ -682,9 +720,9 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
           {group.attributes.map((item) => <label key={item.key}><input type="checkbox" checked={attributes.includes(item.key)} onChange={() => toggleAttribute(item.key)} disabled={loading} /><span>{item.label}</span></label>)}
         </div>)}
       </section> : mode === "visual" && attributeNotice ? <p className="search-attribute-notice"><CircleAlert size={14} />{attributeNotice}</p> : null}
-      {mode === "visual" && searchHistory.length ? <section className="search-history-panel" aria-labelledby="search-history-title">
+      {mode === "visual" && visibleHistory.length ? <section className="search-history-panel" aria-labelledby="search-history-title">
         <div id="search-history-title"><Clock3 size={15} /><strong>Recent searches</strong></div>
-        {searchHistory.map((item) => {
+        {visibleHistory.map((item) => {
           const cameraName = item.cameraId ? cameras.find((camera) => camera.id === item.cameraId)?.name || item.cameraId : "All cameras";
           return <button type="button" key={`${item.query.toLocaleLowerCase()}-${item.cameraId}-${(item.attributes || []).join(",")}`} onClick={() => void runSearch(null, item.query, item.cameraId, item.attributes || [])} disabled={loading} title={`Search ${cameraName}`}><strong>{semanticSearchSummary(item.query, item.attributes, attributeLabels).replace(/^“(.*)”$/, "$1")}</strong><small>{cameraName}</small></button>;
         })}

@@ -380,3 +380,46 @@ def test_request_needs_a_query_or_attributes():
     with pytest.raises(ValidationError):
         SemanticSearchRequest(query="", attributes=["  "])
     assert SemanticSearchRequest(attributes=["hat"]).query == ""
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_matched_crops_without_a_box_are_still_tagged_when_no_height_applies(index, bank, cached):
+    index.upsert([
+        SemanticEvidence(6, "gate", "2026-01-01T00:00:06+00:00", "object_crop", "person:1", "6.jpg", "person"),
+    ], np.stack([crop("hat", "shorts")]), IDENTITY)
+    hits = {hit.event_id: hit for hit in run(index, bank, ["hat"], cached=cached)}
+    assert set(hits) == {1, 5, 6}
+    assert "hat" in hits[6].attributes, "every hit returned for a filter carries that filter's tag"
+
+
+def test_retry_backoff_belongs_to_the_bank_that_failed(index, tmp_path):
+    service = make_service(index, tmp_path)
+    path = tmp_path / "attrs.json"
+    write_calibration(path, thresholds={"hat": 0.6})
+    assert {hit.event_id for hit in service.search_text("", attributes=["hat"])} == {1, 5}
+
+    original = service.encoder.encode_text
+
+    def failing_encode(texts):
+        if len(texts) > 10:
+            raise RuntimeError("encoder worker crashed")
+        return original(texts)
+
+    def touch(thresholds):
+        write_calibration(path, thresholds=thresholds)
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+
+    service.encoder.encode_text = failing_encode
+    touch({"hat": 0.6, "shorts": 0.6})  # a new bank that fails to build
+    with pytest.raises(RuntimeError):
+        service.search_text("", attributes=["shorts"])
+    assert service._attribute_status(IDENTITY)["state"] == "error"
+
+    touch({"hat": 0.6})  # back to the cached, working bank
+    assert service._attribute_status(IDENTITY)["state"] == "ready"
+    assert {hit.event_id for hit in service.search_text("", attributes=["hat"])} == {1, 5}
+
+    service.encoder.encode_text = original
+    touch({"hat": 0.6, "trousers": 0.6})  # a different new bank is tried at once
+    assert {hit.event_id for hit in service.search_text("", attributes=["trousers"])} == {5}

@@ -123,7 +123,7 @@ def load_person_crops(
         "preprocessing_fingerprint = ?",
         "source_kind = 'object_crop'",
         "bbox_json <> ''",
-        f"lower({label}) = 'person'",
+        f"lower(trim({label})) = 'person'",
     ]
     parameters: list[Any] = [identity.model_fingerprint, identity.preprocessing_fingerprint]
     if camera_ids:
@@ -588,7 +588,9 @@ def attribute_report(
             }
             attributes[name] = entry
             if threshold is not None:
-                thresholds[name] = round(threshold, 4)
+                # Unrounded: rounding could move the cut past the boundary
+                # crop the precision was measured at.
+                thresholds[name] = float(threshold)
     return {
         "schema_version": SCHEMA_VERSION,
         "rule": ATTRIBUTE_RULE,
