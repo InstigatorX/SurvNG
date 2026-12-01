@@ -148,6 +148,15 @@ def estimate_object_motion(
 # but changes size over several frames, so its first boxes differ from its
 # last; a cut by snow is a single frame that comes and goes.
 EDGE_ANCHOR_EXTENT_TOLERANCE = 0.1
+# Nor more than this, in movement thresholds of the last box. A box that
+# grows or shrinks about a fixed corner moves its centre by half the change
+# on each axis, so a change the edges ignore hides at most 1.5 movement
+# thresholds of centre movement: the jitter already absorbed for a known
+# subject (object_activity.KNOWN_SUBJECT_JITTER_MOVEMENT_FACTOR). For a
+# large, close vehicle the movement threshold is capped well below a tenth
+# of its size, and a pivot of a tenth would otherwise hide credible movement.
+# The night's snow track needed 2.05.
+EDGE_ANCHOR_EXTENT_MOVEMENT_FACTOR = 2.0 * 1.5 / math.sqrt(2.0)
 
 
 def edge_anchored_motion(
@@ -162,8 +171,9 @@ def edge_anchored_motion(
     shifts from the track's last box, and the estimate then runs on those
     points as on centres. None when there are fewer than two boxes, when the
     last box's width or height differs from the track's median by more than
-    a tenth, when no more than half of the boxes are within a tenth of the
-    last box's width and height, or when neither of the first two is.
+    a tenth (or 2.1 movement thresholds, if less), when no more than half of
+    the boxes are that close to the last box's width and height, or when
+    neither of the first two is.
     """
     parsed: list[tuple[float, float, float, float, float]] = []
     for entry in boxes:
@@ -181,9 +191,10 @@ def edge_anchored_motion(
     parsed.sort(key=lambda item: item[0])
     _, rx1, ry1, rx2, ry2 = parsed[-1]
     width, height = rx2 - rx1, ry2 - ry1
+    largest_change = EDGE_ANCHOR_EXTENT_MOVEMENT_FACTOR * _movement_threshold((rx1, ry1, rx2, ry2))
 
     def similar(value: float, reference: float) -> bool:
-        return abs(value - reference) <= EDGE_ANCHOR_EXTENT_TOLERANCE * reference
+        return abs(value - reference) <= min(EDGE_ANCHOR_EXTENT_TOLERANCE * reference, largest_change)
 
     median_width = statistics.median(item[3] - item[1] for item in parsed)
     median_height = statistics.median(item[4] - item[2] for item in parsed)

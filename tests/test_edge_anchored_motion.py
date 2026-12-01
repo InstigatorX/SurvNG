@@ -235,3 +235,11 @@ def test_one_odd_frame_at_the_start_of_a_snow_track_still_leaves_it_still(track)
 def test_a_snow_track_that_ends_on_a_cut_box_keeps_its_centre_measure():
     # 09:49Z: indistinguishable from a car leaving behind something.
     assert edge_anchored_motion(normalized(SNOW_CUT_LAST)) is None
+
+
+def test_a_large_close_vehicle_pivoting_less_than_a_tenth_is_judged_on_its_centre():
+    # Box 0.6 x 0.4: its movement threshold is capped at 0.02, so growing 9.5%
+    # about a fixed corner moves its centre by 1.7 thresholds. The size change
+    # the edges may ignore is bounded by movement thresholds too.
+    pivot = [(t, 0.200, 0.400, 0.800 + 0.057 * t / 6, 0.800 + 0.038 * t / 6) for t in range(7)]
+    assert edge_anchored_motion(pivot) is None
