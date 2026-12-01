@@ -277,3 +277,79 @@ def test_a_robust_new_appearance_at_the_place_keeps_its_role():
         witness_at=4, kind="localized_arrival",
     )
     assert evaluate_scene_establishment(samples, policy=front_door_policy())["status"] == "supported"
+
+
+TRUCK = {"x1": 800.0, "y1": 1100.0, "x2": 1400.0, "y2": 1450.0}
+CAR_BEFORE_TRUCK = {"x1": 900.0, "y1": 1200.0, "x2": 1350.0, "y2": 1445.0}
+
+
+def test_a_car_stopping_in_front_of_a_parked_truck_still_establishes():
+    # Inside the truck's box and a large part of it, but sharing only its
+    # bottom edge: another vehicle, not a part of the truck.
+    for with_truck in (True, False):
+        def truck(index):
+            return car(index, TRUCK, "scene_context", STILL, label="truck")
+        samples = frames(
+            (0, [truck(0)]),
+            (3, [second(3, CAR_BEFORE_TRUCK)] + ([truck(30)] if with_truck else [])),
+            (5, [second(5, CAR_BEFORE_TRUCK)] + ([truck(50)] if with_truck else [])),
+            (7, [truck(7)]),
+            witness_at=3, kind="localized_arrival", witness_ids=["second-3"],
+        )
+        decision = evaluate_scene_establishment(samples, policy=front_door_policy())
+        assert decision["status"] == "supported", with_truck
+        assert "still_place_observation_ids" not in decision["diagnostics"]
+
+
+def test_a_car_that_has_left_its_place_by_the_later_frame_still_establishes():
+    # The later scene-context box is not at the place the car held before.
+    def shifted(box, fraction):
+        dx = (box["x2"] - box["x1"]) * fraction
+        return {**box, "x1": box["x1"] + dx, "x2": box["x2"] + dx}
+    samples = frames(
+        (0, [car(0, CAR, "scene_context", STILL)]),
+        (2, [car(2, shifted(CAR, 0.1), "indeterminate", DEPARTURE_GUARD)]),
+        (3, [car(3, shifted(CAR, 0.2), "indeterminate", DEPARTURE_GUARD)]),
+        (6, [car(6, shifted(CAR, 0.3), "scene_context", STILL)]),
+        witness_at=3, kind="localized_movement", displacement=0.02,
+    )
+    decision = evaluate_scene_establishment(samples, policy=front_door_policy())
+    assert decision["status"] == "supported"
+    # Nor is a box with no earlier sighting of the subject at its place.
+    late = frames(
+        (2, [car(2, SNOW_CROP, "indeterminate", UNMATCHED)]),
+        (3, [car(3, SNOW_CROP, "indeterminate", UNMATCHED)]),
+        (6, [car(6, CAR, "scene_context", STILL)]),
+        witness_at=3, kind="localized_movement", displacement=0.02,
+    )
+    assert evaluate_scene_establishment(late, policy=front_door_policy())["status"] == "supported"
+
+
+def test_wrapped_observations_are_promoted_without_changing_what_is_stored():
+    import copy
+    samples = frames(
+        (0, [car(0, CAR, "scene_context", STILL)]),
+        (4, [car(4, SNOW_CROP, "indeterminate", UNMATCHED)]),
+        (9, [car(9, CAR, "scene_context", STILL)]),
+        witness_at=4, kind="localized_movement", displacement=0.021,
+    )
+    for sample in samples:
+        sample["observations"] = [{"id": item["id"], "payload": item} for item in sample["observations"]]
+    before = copy.deepcopy(samples)
+    decision = evaluate_scene_establishment(samples, policy=front_door_policy())
+    assert decision["status"] != "supported"
+    assert decision["diagnostics"]["still_place_observation_ids"] == ["observation-4"]
+    assert samples == before
+
+
+def test_shadow_mode_records_the_counterfactual_and_keeps_the_incident():
+    samples = frames(
+        (0, [car(0, CAR, "scene_context", STILL)]),
+        (4, [car(4, SNOW_CROP, "indeterminate", UNMATCHED)]),
+        (9, [car(9, CAR, "scene_context", STILL)]),
+        witness_at=4, kind="localized_movement", displacement=0.021,
+    )
+    decision = evaluate_scene_establishment(samples, policy=front_door_policy(object_activity_attribution="shadow"))
+    assert decision["status"] == "supported"
+    assert decision["diagnostics"]["still_place_observation_ids"] == ["observation-4"]
+    assert decision["diagnostics"]["stationary_scene_context_counterfactual"] is True

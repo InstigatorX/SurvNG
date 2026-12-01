@@ -613,6 +613,15 @@ def _assign_known_stationary_roles(
 # closer to the camera, so its box is larger and reaches outside the place.
 STILL_PLACE_MIN_CONTAINED = 0.9
 STILL_PLACE_MIN_AREA_FRACTION = 0.4
+# A part of the vehicle also keeps at least three of its box's edges, each
+# within a tenth of the box's width or height: snow or a light change cuts
+# one side. A smaller vehicle in front of a large parked one (a car before a
+# truck) shares at most its bottom edge.
+STILL_PLACE_MIN_SHARED_EDGES = 3
+STILL_PLACE_EDGE_TOLERANCE = 0.1
+# The parked subject must be at the same place before the box and after it,
+# by the memory's own match: a vehicle leaving in steps is not.
+STILL_PLACE_SAME_PLACE_IOU = 0.72
 STILL_PLACE_ROLE_SOURCE = "later_still_subject_at_place"
 
 
@@ -639,7 +648,26 @@ def _on_place(box: tuple[float, float, float, float], place: tuple[float, float,
     overlap = width * height
     area = (box[2] - box[0]) * (box[3] - box[1])
     place_area = (place[2] - place[0]) * (place[3] - place[1])
+    place_width, place_height = place[2] - place[0], place[3] - place[1]
+    shared = sum((
+        abs(box[0] - place[0]) <= STILL_PLACE_EDGE_TOLERANCE * place_width,
+        abs(box[2] - place[2]) <= STILL_PLACE_EDGE_TOLERANCE * place_width,
+        abs(box[1] - place[1]) <= STILL_PLACE_EDGE_TOLERANCE * place_height,
+        abs(box[3] - place[3]) <= STILL_PLACE_EDGE_TOLERANCE * place_height,
+    ))
+    if shared < STILL_PLACE_MIN_SHARED_EDGES:
+        return False
     return overlap / area >= STILL_PLACE_MIN_CONTAINED and area / place_area >= STILL_PLACE_MIN_AREA_FRACTION
+
+
+def _iou(box: tuple[float, float, float, float], other: tuple[float, float, float, float]) -> float:
+    width = min(box[2], other[2]) - max(box[0], other[0])
+    height = min(box[3], other[3]) - max(box[1], other[1])
+    if width <= 0 or height <= 0:
+        return 0.0
+    overlap = width * height
+    union = (box[2] - box[0]) * (box[3] - box[1]) + (other[2] - other[0]) * (other[3] - other[1]) - overlap
+    return overlap / union if union > 0 else 0.0
 
 
 def _overlaps(box: tuple[float, float, float, float], place: tuple[float, float, float, float]) -> bool:
@@ -688,8 +716,9 @@ def _with_still_place_roles(samples, policy: dict[str, Any] | None):
     then keeps the short track undecided (the departure guard); snow at the
     lens shortens its box until the memory no longer matches it. Either box
     is the remembered subject when the same subject is seen still, as scene
-    context, at that place in a later frame of the same decision: a subject
-    that was leaving could not be.
+    context, at the same place in an earlier and a later frame of the same
+    decision: a subject that was leaving could not be. The box must lie
+    inside the subject's and keep at least three of its edges.
 
     A box keeps its own role when it moves credibly, enters a zone or appears
     robustly as new; when, in its own frame, it overlaps a scene-context
@@ -735,9 +764,15 @@ def _with_still_place_roles(samples, policy: dict[str, Any] | None):
             result.append(sample)
             continue
         captured = _number(sample.get("captured_epoch"))
+        camera_places = places.get(str(sample.get("camera_id") or ""), [])
+        # A later sighting of the subject still at the place it held before.
         later = [
-            item for item in places.get(str(sample.get("camera_id") or ""), [])
-            if captured is not None and item[0] > captured
+            item for item in camera_places
+            if captured is not None and item[0] > captured and any(
+                earlier[0] < captured and same_subject_label(earlier[1], item[1])
+                and _iou(earlier[3], item[3]) >= STILL_PLACE_SAME_PLACE_IOU
+                for earlier in camera_places
+            )
         ]
         if not later:
             result.append(sample)
