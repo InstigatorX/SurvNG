@@ -165,11 +165,18 @@ def test_filter_uses_operator_corrected_labels_case_insensitively(index, bank, c
                          (0, 0, 10, 40), observation_id="obs-b"),
     ], np.stack([crop("hat", "trousers")]), IDENTITY)
     # A dog corrected to "Person" becomes searchable; a person corrected to "Dog" does not.
-    add_scene_tables(index, {"obs-a": " Person", "obs-b": "Dog"})
+    add_scene_tables(index, {"obs-a": " Person", "obs-b": "Dog", "obs-c": "person\t"})
+    index.upsert([
+        SemanticEvidence(3, "gate", "2026-01-01T00:00:03+00:00", "object_crop", "scene:c", "3c.jpg", "person",
+                         (0, 0, 10, 40), observation_id="obs-c"),
+    ], np.stack([crop("hat")]), IDENTITY)
     hits = run(index, bank, ["hat"], cached=cached)
     assert {hit.event_id for hit in hits} == {1, 5, 6}
     tagged = {hit.event_id: hit for hit in run(index, bank, [], cached=cached)}
     assert set(tagged[6].attributes) >= {"hat", "shorts"}
+    # Filter and tags agree on odd operator input: "person\t" is neither.
+    odd = [hit for hit in run(index, bank, [], cached=cached) if hit.observation_id == "obs-c"]
+    assert len(odd) == 1 and odd[0].attributes is None
 
 
 def test_mismatched_prototypes_are_rejected(index):

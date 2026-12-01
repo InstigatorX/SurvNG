@@ -1284,7 +1284,8 @@ class SemanticIndex:
             if (
                 attributes is not None
                 and str(row["source_kind"]) == "object_crop"
-                and str(row["search_object_label"]).strip().lower() == "person"
+                # Same normalization as the SQL filter: trim() strips spaces only.
+                and str(row["search_object_label"]).strip(" ").lower() == "person"
                 and (
                     attributes.min_crop_height <= 0
                     or (bbox is not None and bbox[3] - bbox[1] >= attributes.min_crop_height)

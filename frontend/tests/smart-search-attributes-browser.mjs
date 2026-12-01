@@ -131,6 +131,50 @@ try {
     assert.deepEqual(harness.errors, []);
     await page.close();
   }
+  // A recent search clicked while unsettled is refused, keeps its filter as a
+  // chip, and is replayed exactly (camera and attributes) once settled.
+  {
+    const harness = await openPage();
+    const { page, requests } = harness;
+    await page.addInitScript(() => localStorage.setItem("survng.semanticSearchHistory.v1", JSON.stringify([
+      { query: "", cameraId: "gate", attributes: ["hat"], searchedAt: "" },
+    ])));
+    harness.statuses = ["waiting", "ready"];
+    await page.goto(base);
+    await page.getByRole("button", { name: "hat Front Gate" }).click();
+    await page.getByRole("button", { name: "Remove hat filter" }).waitFor();
+    await page.getByText("1 visual matches for Hat").waitFor({ timeout: 12000 });
+    assert.deepEqual(requests, [
+      { query: "", camera_ids: ["gate"], attributes: ["hat"], limit: 100 },
+      { query: "", camera_ids: ["gate"], attributes: ["hat"], limit: 100 },
+    ]);
+    assert.equal(await page.locator(".semantic-search-error").count(), 0);
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
+  // With restored results on screen, a refused camera change is replayed too.
+  {
+    const harness = await openPage();
+    const { page, requests } = harness;
+    await page.goto(base);
+    await page.getByLabel("Describe what to find").fill("man");
+    await page.getByRole("checkbox", { name: "Hat" }).check();
+    await page.getByText("1 visual matches for “man” · Hat").waitFor();
+    harness.statuses = ["waiting", "ready"];
+    requests.length = 0;
+    await page.reload();
+    await page.getByText("1 visual matches for “man” · hat").waitFor();
+    await page.getByRole("button", { name: "Front Gate", exact: true }).click();
+    await page.getByText("Smart Search is not ready.").first().waitFor();
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("camera") === "gate", null, { timeout: 12000 });
+    assert.deepEqual(requests.at(-1), { query: "man", camera_ids: ["gate"], attributes: ["hat"], limit: 100 });
+    assert.equal(requests.length, 2);
+    assert.equal(await page.locator(".semantic-search-error").count(), 0);
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
   {
     const harness = await openPage();
     const { page, requests } = harness;
