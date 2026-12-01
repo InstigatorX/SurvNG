@@ -15,9 +15,6 @@ from a separate checkout of a candidate branch:
     # why one event comes out as it does:
     ... --event 174133
 
-    # each track's movement in those events, by its centre and by its edges:
-    ... --event 174347 --tracks
-
 Limits:
 - Boxes without a stamped role are matched against the scene memory as it
   is stored now. Its sightings are dated, so an earlier event counts only
@@ -115,8 +112,6 @@ def _evaluate(code: Path, args: argparse.Namespace) -> list[dict]:
             "supported": decision["status"] == "supported",
             "still_place": (decision.get("diagnostics") or {}).get("still_place_observation_ids") or [],
         }
-        if args.tracks:
-            item["tracks"] = _track_motion(samples)
         if args.event:
             item["supporting"] = decision.get("supporting_observation_ids") or []
             item["witnesses"] = decision.get("witnesses") or []
@@ -135,50 +130,7 @@ def _evaluate(code: Path, args: argparse.Namespace) -> list[dict]:
     return results
 
 
-def _track_motion(samples: list[dict]) -> list[dict]:
-    """Each track's movement from its stored boxes, by its centre and by its edges."""
-    from survng.app.object_motion import (
-        MINIMUM_PATH_RATIO,
-        PATH_MOVEMENT_SCALE,
-        _movement_threshold,
-        edge_anchored_motion,
-        estimate_object_motion,
-    )
-
-    tracks: dict[str, dict[float, tuple]] = {}
-    for sample in samples:
-        metadata = sample.get("metadata") or {}
-        for o in sample.get("observations") or []:
-            box, key = o.get("box"), o.get("scene_track_key")
-            width = o.get("detection_frame_width") or metadata.get("frame_width")
-            height = o.get("detection_frame_height") or metadata.get("frame_height")
-            try:
-                values = (float(box["x1"]) / float(width), float(box["y1"]) / float(height),
-                          float(box["x2"]) / float(width), float(box["y2"]) / float(height))
-            except (KeyError, TypeError, ValueError, ZeroDivisionError):
-                continue
-            if key:
-                tracks.setdefault(str(key), {})[float(sample["captured_epoch"])] = values
-    result = []
-    for key, by_time in sorted(tracks.items()):
-        boxes = [(t, *by_time[t]) for t in sorted(by_time)]
-        centre = estimate_object_motion([(t, (x1 + x2) / 2, (y1 + y2) / 2) for t, x1, y1, x2, y2 in boxes])
-        edge = edge_anchored_motion(boxes)
-        threshold = _movement_threshold(boxes[-1][1:])
-        path = max(MINIMUM_PATH_RATIO, threshold * PATH_MOVEMENT_SCALE)
-
-        def moving(m):
-            return m.displacement_ratio >= threshold or m.excursion_ratio >= path
-
-        result.append({
-            "track": key, "frames": len(boxes), "threshold": threshold, "path_threshold": path,
-            "centre": [centre.displacement_ratio, centre.excursion_ratio, moving(centre)],
-            "edge": None if edge is None else [edge.displacement_ratio, edge.excursion_ratio, moving(edge)],
-        })
-    return result
-
-
-def _run(code: Path, args: argparse.Namespace, *, tracks: bool = False) -> list[dict]:
+def _run(code: Path, args: argparse.Namespace) -> list[dict]:
     """Evaluate in a fresh interpreter, so two checkouts never share imports."""
     command = [sys.executable, str(Path(__file__).resolve()), "--emit-json", "--code", str(code),
                "--db", args.db, "--start", args.start, "--end", args.end]
@@ -188,9 +140,6 @@ def _run(code: Path, args: argparse.Namespace, *, tracks: bool = False) -> list[
         command += ["--assume-infrared", camera]
     for event in args.event:
         command += ["--event", str(event)]
-    if tracks:
-        # Measured with this checkout only: a baseline may predate the edges.
-        command.append("--tracks")
     done = subprocess.run(command, capture_output=True, text=True, check=False)
     if done.returncode != 0:
         sys.stderr.write(done.stderr)
@@ -208,8 +157,6 @@ def main() -> int:
     parser.add_argument("--baseline", help="another checkout to compare with (e.g. the running one)")
     parser.add_argument("--event", action="append", type=int, default=[], help="explain one event; repeatable")
     parser.add_argument("--all", action="store_true", help="print unchanged events too")
-    parser.add_argument("--tracks", action="store_true",
-                        help="with --event: each track's movement by its centre and by its edges")
     parser.add_argument("--emit-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--code", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -217,7 +164,7 @@ def main() -> int:
         json.dump(_evaluate(Path(args.code), args), sys.stdout)
         return 0
 
-    candidate = _run(HERE, args, tracks=args.tracks)
+    candidate = _run(HERE, args)
     baseline = {item["event_id"]: item for item in _run(Path(args.baseline).resolve(), args)} if args.baseline else {}
     label = "baseline" if args.baseline else "stored"
     if args.event:
@@ -228,13 +175,6 @@ def main() -> int:
             if before:
                 print(f"  baseline:  {before['replayed']}")
             print(f"  candidate: {item['replayed']}  supporting={item['supporting']}  still_place={item['still_place']}")
-            for track in item.get("tracks") or []:
-                edge = track["edge"]
-                print(f"  track {track['track']} frames={track['frames']} threshold={track['threshold']:.4f} "
-                      f"path={track['path_threshold']:.4f}  centre disp={track['centre'][0]:.4f} "
-                      f"exc={track['centre'][1]:.4f} moving={track['centre'][2]}  edges "
-                      + ("n/a (ends on a cut box)" if edge is None else
-                         f"disp={edge[0]:.4f} exc={edge[1]:.4f} moving={edge[2]}"))
             for sample in item["samples"]:
                 print(f"  sample {_iso(sample['at'])} {sample['status']} monochrome={sample['monochrome']}")
                 for witness in sample["witnesses"]:

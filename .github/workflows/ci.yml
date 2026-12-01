@@ -142,7 +142,6 @@ jobs:
             tests/test_object_motion.py \
             tests/test_stationary_policy.py \
             tests/test_still_place_establishment.py \
-            tests/test_edge_anchored_motion.py \
             tests/test_config.py \
             tests/test_current_only.py \
             tests/test_zones.py \
