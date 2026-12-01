@@ -11,6 +11,27 @@ from .scene_identity import observation_identity
 from .scene_activity import LOCALIZED_CHANGE_POLICY_VERSION, localized_change_supported
 
 
+# Mean spread between colour channels, on 0-255, below which a frame carries
+# no colour. A camera in infrared night mode sends grey frames whose channels
+# differ only by compression noise (about 1); a dim colour scene still
+# differs by several levels.
+MONOCHROME_CHANNEL_SPREAD = 3.0
+
+
+def frame_is_monochrome(frame) -> bool:
+    """Whether a decoded frame is grey, as a camera's infrared night view is."""
+    if frame is None:
+        return False
+    if frame.ndim == 2 or (frame.ndim == 3 and frame.shape[2] == 1):
+        return True
+    if frame.ndim != 3 or frame.shape[2] < 3:
+        return False
+    channels = frame[..., :3].astype(np.int16)
+    spread = (np.abs(channels[..., 0] - channels[..., 1])
+              + np.abs(channels[..., 1] - channels[..., 2])) / 2.0
+    return bool(float(np.mean(spread)) < MONOCHROME_CHANNEL_SPREAD)
+
+
 def scene_sample_records(samples, observations, event_epoch, camera_id, confirmation_offsets=None, *, source="recorded_main"):
     """Describe native acquisition and measure localized physical change.
 
@@ -42,6 +63,7 @@ def scene_sample_records(samples, observations, event_epoch, camera_id, confirma
         if good:
             scaled_width=min(320,width)
             small=cv2.resize(sample.frame,(scaled_width,max(1,round(height*scaled_width/width))))
+            record["metadata"]["frame_monochrome"]=frame_is_monochrome(small)
             gray=cv2.cvtColor(small,cv2.COLOR_BGR2GRAY) if small.ndim==3 else small
             gray=cv2.GaussianBlur(gray,(3,3),0).astype(np.float32)
             available.append((record,gray))

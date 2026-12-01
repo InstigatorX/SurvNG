@@ -40,6 +40,22 @@ def localized_change_supported(local, background) -> bool:
     )
 
 
+def unconfirmed_single_sighting(payload) -> bool:
+    """SurvNG's own tracker saw this undecided subject in one sample only.
+
+    Only an explicit record counts: an observation without track fields
+    (a raw per-sample detection, a legacy record) is not judged by this.
+    """
+    if not isinstance(payload, dict) or payload.get("temporal_consensus") is True:
+        return False
+    if str(payload.get("activity_role") or "") == "active":
+        return False
+    observed = payload.get("temporal_track_observations")
+    if isinstance(observed, bool) or not isinstance(observed, (int, float)):
+        return False
+    return observed < 2
+
+
 def evaluate_scene_activity(samples, *, policy_version=1, ignore_stationary_scene_context=False,
                             stationary_exempt_labels=frozenset()) -> dict[str, Any]:
     if policy_version != 1:
@@ -111,6 +127,13 @@ def evaluate_scene_activity(samples, *, policy_version=1, ignore_stationary_scen
                 if not localized_change_supported(local, background):
                     continue
                 ids = [str(key) for key in witness.get("observation_ids", []) if str(key) in observations]
+                if metadata.get("frame_monochrome") is True:
+                    # In an infrared frame an insect or a snowflake at the
+                    # lens is a bright, sudden, local change that the
+                    # detector can name once. A subject the tracker saw in
+                    # one sample only is not a witness there. In colour a
+                    # brief one-frame arrival still is.
+                    ids = [key for key in ids if not unconfirmed_single_sighting(observations[key])]
                 if not ids:
                     continue
                 if witness["kind"] == "localized_movement":

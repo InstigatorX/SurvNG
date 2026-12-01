@@ -262,3 +262,55 @@ def test_empty_live_discovery_look_is_labelled_no_observations_but_stays_a_look(
 
     finished = evaluate_scene_activity([_discovery_sample("s4", finished=True)])
     assert (finished["status"], finished["reason"]) == ("incomplete", "insufficient_distinct_frames")
+
+
+def colour_frame(x=None):
+    result=frame(x)
+    result[...,2]=np.clip(result[...,2].astype(int)+40,0,255).astype(np.uint8)
+    return result
+
+
+def tracked_once(**extra):
+    # The tracker's enriched record of a subject it saw in one sample only,
+    # as on back-middle at night: an insect at the infrared lens named
+    # "person", undecided, never confirmed.
+    return detection(temporal_track_observations=1,temporal_consensus=False,
+                     activity_role="indeterminate",confidence=.777,**extra)
+
+
+def test_monochrome_frames_are_told_from_colour_ones():
+    from survng.app.scene_activity_evidence import frame_is_monochrome
+    assert frame_is_monochrome(frame(20)) is True
+    assert frame_is_monochrome(frame(20)[...,0]) is True
+    assert frame_is_monochrome(colour_frame(20)) is False
+    samples=records([frame(),colour_frame()],[[],[]])
+    assert [s["metadata"]["frame_monochrome"] for s in samples]==[True,False]
+
+
+def test_a_one_sample_undecided_subject_in_infrared_is_not_a_witness():
+    samples=records([frame(),frame(20),frame()],[[],[tracked_once()],[]])
+    assert any(s["metadata"]["activity_witnesses"] for s in samples)
+    decision=evaluate_scene_activity(samples)
+    assert decision["status"]=="unsupported"
+    assert decision["supporting_observation_ids"]==[]
+
+
+def test_the_same_one_sample_arrival_in_colour_is_still_activity():
+    samples=records([colour_frame(),colour_frame(20),colour_frame()],[[],[tracked_once()],[]])
+    assert evaluate_scene_activity(samples)["status"]=="supported"
+
+
+def test_an_infrared_subject_the_tracker_saw_twice_or_confirmed_is_a_witness():
+    for extra in ({"temporal_track_observations":2},
+                  {"temporal_consensus":True},
+                  {"activity_role":"active"}):
+        subject={**tracked_once(),**extra}
+        samples=records([frame(),frame(20),frame()],[[],[subject],[]])
+        assert evaluate_scene_activity(samples)["status"]=="supported",extra
+
+
+def test_an_infrared_witness_persisted_before_the_frame_colour_was_recorded_is_unchanged():
+    samples=records([frame(),frame(20),frame()],[[],[tracked_once()],[]])
+    for sample in samples:
+        sample["metadata"].pop("frame_monochrome",None)
+    assert evaluate_scene_activity(samples)["status"]=="supported"
