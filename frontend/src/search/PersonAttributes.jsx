@@ -8,14 +8,14 @@ function attributeLabel(labels, key) {
 
 // Selected keys the server does not offer right now stay listed so they can
 // be cleared, the way the Incidents pane keeps a camera chosen on another day.
-export function personAttributeGroupsWithSelection(groups, selected) {
+export function personAttributeGroupsWithSelection(groups, selected, labels = null) {
   const offered = new Set((groups || []).flatMap((group) => group.attributes.map((item) => item.key)));
   const missing = (selected || []).filter((key) => !offered.has(key));
   if (!missing.length) return groups || [];
   return [...(groups || []), {
     key: "unavailable",
     label: "Not offered now",
-    attributes: missing.map((key) => ({ key, label: attributeLabel(null, key) })),
+    attributes: missing.map((key) => ({ key, label: attributeLabel(labels, key) })),
   }];
 }
 

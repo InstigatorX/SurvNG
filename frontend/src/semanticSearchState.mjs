@@ -47,6 +47,18 @@ export function semanticAttributesSettled(status) {
   return Boolean(status) && !["waiting", "error"].includes(status?.attributes?.state);
 }
 
+// Display names seen so far, updated with the current groups. A ticked
+// attribute that is not offered for a while (Smart Search restarting) keeps
+// its name instead of falling back to its key. Unchanged input keeps the
+// same Map, so memoized consumers do not re-render.
+export function mergeSemanticAttributeLabels(previous, groups) {
+  const current = semanticAttributeLabels(groups);
+  if ([...current].every(([key, label]) => previous?.get?.(key) === label)) return previous || current;
+  const merged = new Map(previous || []);
+  for (const [key, label] of current) merged.set(key, label);
+  return merged;
+}
+
 export function semanticAttributeLabels(groups) {
   const labels = new Map();
   for (const group of groups || []) {

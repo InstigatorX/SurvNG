@@ -34,6 +34,10 @@ const incidents = Array.from({ length: 8 }, (_, index) => {
 const GROUPS = [
   { key: "gender", label: "Gender", attributes: [{ key: "male", label: "Male" }, { key: "female", label: "Female" }] },
   { key: "headwear", label: "Headwear", attributes: [{ key: "hat", label: "Hat" }] },
+  { key: "bag", label: "Bag", attributes: [{ key: "backpack", label: "Backpack" }] },
+  { key: "glasses", label: "Glasses", attributes: [{ key: "glasses", label: "Glasses" }] },
+  { key: "upper_clothing", label: "Upper clothing", attributes: [{ key: "long_sleeves", label: "Long sleeves" }] },
+  { key: "lower_clothing", label: "Lower clothing", attributes: [{ key: "trousers", label: "Trousers" }] },
 ];
 const STATES = {
   ready: { state: "ready", detail: "", groups: GROUPS },
@@ -44,7 +48,7 @@ const STATES = {
 async function openPage(viewport = { width: 1440, height: 900 }) {
   const page = await browser.newPage({ viewport });
   page.setDefaultTimeout(10000);
-  const harness = { page, statuses: ["ready"], posts: [], statusReads: 0, refuse: 0, errors: [] };
+  const harness = { page, statuses: ["ready"], posts: [], statusReads: 0, refuse: 0, errors: [], tags: { male: .9, hat: .8 } };
   page.on("pageerror", (error) => harness.errors.push(error.message));
   await page.route("**/api/**", (route) => {
     const url = new URL(route.request().url());
@@ -60,7 +64,7 @@ async function openPage(viewport = { width: 1440, height: 900 }) {
       const body = route.request().postDataJSON();
       harness.posts.push(body);
       if (harness.refuse) return route.fulfill({ status: harness.refuse, json: { detail: "Person attributes are temporarily unavailable." } });
-      return route.fulfill({ json: { results: [1000, 1001].map((id, rank) => ({ event: { id }, score: .9 - rank / 10, attributes: { male: .9, hat: .8 } })) } });
+      return route.fulfill({ json: { results: [1000, 1001].map((id, rank) => ({ event: { id }, score: .9 - rank / 10, attributes: harness.tags })) } });
     }
     if (path.includes("/incidents/by-event/")) return route.fulfill({ json: incidents[Number(path.split("/").pop()) - 1000] });
     if (path.endsWith("/incidents/search")) {
@@ -172,6 +176,8 @@ try {
     await page.getByRole("checkbox", { name: "Hat" }).check();
     await page.getByText("Person attributes are temporarily unavailable.").first().waitFor();
     await page.getByText("Not offered now").waitFor();
+    // It keeps its name while not offered.
+    assert.equal(await section(page).locator(".person-attribute-check span").last().textContent(), "Hat");
     assert.equal(harness.statusReads, 2, "one load, one re-check after the refusal");
     harness.refuse = 0;
     // Unticking it clears the search; with nothing offered the section goes too.
@@ -183,6 +189,31 @@ try {
     assert.deepEqual(harness.errors, []);
     await page.close();
   }
+  // A tile with more tags than fit shows only whole chips, filtered ones first.
+  {
+    const harness = await openPage({ width: 1280, height: 800 });
+    const { page } = harness;
+    harness.tags = { male: .9, backpack: .8, glasses: .8, hat: .8, long_sleeves: .8, trousers: .8 };
+    await page.goto(`${origin}/survng/incidents`);
+    await tiles(page).first().waitFor();
+    await openSection(page);
+    await page.getByRole("checkbox", { name: "Hat" }).check();
+    await shown(page, "2 matches").waitFor();
+    const chips = await tiles(page).first().locator(".person-attribute-chips").evaluate((row) => {
+      const box = row.getBoundingClientRect();
+      return [...row.children].map((chip) => {
+        const rect = chip.getBoundingClientRect();
+        return { text: chip.textContent, visible: rect.top < box.bottom, whole: rect.right <= box.right + 0.5 };
+      });
+    });
+    const visible = chips.filter((chip) => chip.visible);
+    assert.equal(visible[0].text, "Hat");
+    assert.ok(visible.length < chips.length, "some chips are hidden at this width");
+    assert.ok(visible.every((chip) => chip.whole), JSON.stringify(chips));
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
   // Ticking refines what is typed but not yet searched, and leaves it in the box.
   {
     const harness = await openPage();

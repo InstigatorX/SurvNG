@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   addSemanticSearchHistory,
+  mergeSemanticAttributeLabels,
   availableSemanticAttributes,
   semanticAttributesSettled,
   clearSemanticSearchSession,
@@ -96,5 +97,16 @@ const labels = semanticAttributeLabels(semanticAttributeGroups(readyStatus));
 assert.equal(semanticSearchSummary("red jacket", ["female"], labels), "“red jacket” · Female");
 assert.equal(semanticSearchSummary("", ["female", "male"], labels), "Female, Male");
 assert.equal(semanticSearchSummary("", ["long_sleeves"], labels), "long sleeves");
+
+// Names stay known while an attribute is not offered; unchanged input keeps the Map.
+const knownLabels = mergeSemanticAttributeLabels(new Map(), semanticAttributeGroups(readyStatus));
+assert.equal(knownLabels.get("female"), "Female");
+assert.equal(mergeSemanticAttributeLabels(knownLabels, semanticAttributeGroups(readyStatus)), knownLabels);
+const afterRestart = mergeSemanticAttributeLabels(knownLabels, []);
+assert.equal(afterRestart, knownLabels);
+assert.equal(afterRestart.get("male"), "Male");
+const renamed = mergeSemanticAttributeLabels(knownLabels, [{ key: "gender", label: "Gender", attributes: [{ key: "male", label: "Man" }] }]);
+assert.notEqual(renamed, knownLabels);
+assert.deepEqual([renamed.get("male"), renamed.get("female")], ["Man", "Female"]);
 
 console.log("semantic search state tests passed");

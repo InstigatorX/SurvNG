@@ -205,10 +205,14 @@
   padding: 0 8px 8px;
 }
 
-/* On an incident picture: one line, like the object badges beside it. */
+/* On an incident picture: one line, like the object badges beside it. Chips
+   that do not fit wrap to a hidden second line, so none is cut mid-word; the
+   tooltip and the tile's label list them all. */
 .person-attribute-chips.hud {
-  flex-wrap: nowrap;
+  flex: 1 1 auto;
+  align-content: flex-start;
   min-width: 0;
+  max-height: calc(var(--text-xs) * 1.5 + 4px);
   overflow: hidden;
 }
 

@@ -20,7 +20,7 @@ import { useAppEvents } from "../shared/events.js";
 import { usePollingData, useIncidentDetails } from "../shared/polling.js";
 import { IncidentListItem, IncidentObjectIcon, EventOverlay } from "../shared/evidence.jsx";
 import { PersonAttributeChips, PersonAttributeGroups, personAttributeChipKeys, personAttributeChipText, personAttributeGroupsWithSelection } from "../search/PersonAttributes.jsx";
-import { availableSemanticAttributes, normalizeSemanticAttributes, semanticAttributeGroups, semanticAttributeLabels, semanticAttributesSettled, semanticSearchSummary, toggleSemanticAttribute } from "../semanticSearchState.mjs";
+import { availableSemanticAttributes, mergeSemanticAttributeLabels, normalizeSemanticAttributes, semanticAttributeGroups, semanticAttributeLabels, semanticAttributesSettled, semanticSearchSummary, toggleSemanticAttribute } from "../semanticSearchState.mjs";
 import "./mobile-incidents.css";
 
 // A link to one incident (?incident_id=… or ?event_ids=…) opens the gallery on
@@ -179,8 +179,18 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const incidentObjectOptions = incidentFacets.labels || [];
   const incidentZoneOptions = incidentFacets.zones || [];
   const semanticIncidentActive = Boolean(semanticIncidentActiveQuery) || incidentAttributes.length > 0;
-  const attributeGroups = useMemo(() => semanticAttributeGroups(semanticStatus), [semanticStatus]);
-  const attributeLabels = useMemo(() => semanticAttributeLabels(attributeGroups), [attributeGroups]);
+  // Groups change identity only when their content does, so a new status
+  // object (polling, resync) does not rebuild chips or re-render tiles.
+  const attributeGroupsJson = JSON.stringify(semanticAttributeGroups(semanticStatus));
+  const attributeGroups = useMemo(() => JSON.parse(attributeGroupsJson), [attributeGroupsJson]);
+  // What is offered now (for hiding stale tags) and the names to show (kept
+  // for attributes not offered for a while).
+  const offeredAttributeLabels = useMemo(() => semanticAttributeLabels(attributeGroups), [attributeGroups]);
+  const knownAttributeLabelsRef = useRef(new Map());
+  const attributeLabels = useMemo(() => {
+    knownAttributeLabelsRef.current = mergeSemanticAttributeLabels(knownAttributeLabelsRef.current, attributeGroups);
+    return knownAttributeLabelsRef.current;
+  }, [attributeGroups]);
   const attributesSettled = semanticAttributesSettled(semanticStatus);
   const confidenceApplies = eventFilter !== "motion";
   const activeIncidentFilterCount = [incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter].filter((value) => value !== "all").length
@@ -932,7 +942,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const attributeChipsById = useMemo(() => {
     const chips = new Map();
     if (!semanticIncidentActive) return chips;
-    const offered = attributesSettled ? attributeLabels : null;
+    const offered = attributesSettled ? offeredAttributeLabels : null;
     for (const incident of semanticIncidentResults) {
       const attributes = incident?.semantic_search?.attributes;
       const keys = personAttributeChipKeys(attributes, { offered, first: incidentAttributes });
@@ -943,7 +953,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       });
     }
     return chips;
-  }, [semanticIncidentActive, semanticIncidentResults, attributeLabels, attributesSettled, incidentAttributes]);
+  }, [semanticIncidentActive, semanticIncidentResults, attributeLabels, offeredAttributeLabels, attributesSettled, incidentAttributes]);
 
   function renderTile(incident) {
     const chips = attributeChipsById.get(incident.id);
@@ -1031,7 +1041,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     </section>
   );
   // Offered attributes, plus any ticked one not offered now so it can be cleared.
-  const attributeSectionGroups = personAttributeGroupsWithSelection(attributeGroups, incidentAttributes);
+  const attributeSectionGroups = personAttributeGroupsWithSelection(attributeGroups, incidentAttributes, attributeLabels);
   const filterLists = (
     <>
       <IncidentFilterChecks title="Cameras" filter={incidentCameraFilter} onChange={setIncidentCameraFilter}
