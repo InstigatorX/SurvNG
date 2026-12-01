@@ -289,3 +289,89 @@ def test_listener_field_detector_does_not_depend_on_rule_name(rule: str) -> None
         '<tt:Data><tt:SimpleItem Name="IsInside" Value="true"/></tt:Data>'
     )
     assert _tapo_listener()._motion_event_state(topic, message) is None
+
+
+@pytest.mark.parametrize("topic", [
+    "tns1:RuleEngine/TPSmartEventDetector/TPSmartEvent",
+    "tns1:RuleEngine/CellMotionDetector/TpSmartEvent",
+])
+@pytest.mark.parametrize("field,category", [
+    ("IsVehicle", "vehicle"),
+    ("IsPet", "animal"),
+    ("IsPeople", "person"),
+])
+def test_tapo_smart_event_fields_name_a_class_as_provenance_only(
+    topic: str, field: str, category: str
+) -> None:
+    from survng.app.camera_semantics import (
+        DETECTOR_FIELD_BASIS,
+        camera_notice_admission,
+        reported_notice_category,
+    )
+
+    listener = _tapo_listener()
+    started = _tapo_notice(field, "true")
+    cleared = _tapo_notice(field, "false")
+
+    assert listener._motion_event_state(topic, started) is True
+    assert listener._motion_event_state(topic, cleared) is False
+    reports = camera_semantic_reports(topic, started, ["person", "car", "dog"])
+    assert [report["category"] for report in reports] == [category]
+    assert reports[0]["basis"] == DETECTOR_FIELD_BASIS
+    assert "reported_class" not in reports[0]
+    assert camera_semantic_reports(topic, cleared, ["person"]) == []
+    assert reported_notice_category(topic, cleared) == category
+    # Unconfirmed on a real camera: ordinary validation, never the fast path.
+    assert camera_notice_admission(topic, started, ["person", "car", "dog"])["kind"] == "generic"
+    assert not priority_motion_topic(topic, started)
+
+
+def test_tapo_affirmed_field_names_the_class_over_a_cleared_one() -> None:
+    from survng.app.camera_semantics import reported_notice_category
+
+    topic = "tns1:RuleEngine/TPSmartEventDetector/TPSmartEvent"
+    message = (
+        '<tt:Message UtcTime="2026-11-30T19:00:00Z"><tt:Data>'
+        '<tt:SimpleItem Name="IsPeople" Value="false"/>'
+        '<tt:SimpleItem Name="IsVehicle" Value="true"/>'
+        '</tt:Data></tt:Message>'
+    )
+    assert reported_notice_category(topic, message) == "vehicle"
+    assert [r["category"] for r in camera_semantic_reports(topic, message, ["car"])] == ["vehicle"]
+
+
+@pytest.mark.parametrize("topic", [
+    "tns1:RuleEngine/TPSmartEventDetector/TPSmartEvent",
+    "tns1:RuleEngine/CellMotionDetector/TpSmartEvent",
+])
+@pytest.mark.parametrize("field", ["IsPackageDeliver", "IsPackagePickup"])
+def test_tapo_package_fields_are_motion_of_unknown_class(topic: str, field: str) -> None:
+    listener = _tapo_listener()
+
+    assert listener._motion_event_state(topic, _tapo_notice(field, "true")) is True
+    assert listener._motion_event_state(topic, _tapo_notice(field, "false")) is False
+    assert camera_semantic_reports(topic, _tapo_notice(field, "true"), ["person"]) == []
+
+
+def test_detector_fields_name_no_class_on_other_topics() -> None:
+    # IsVehicle on a generic motion topic is a state, not a class claim.
+    topic = "tns1:RuleEngine/CellMotionDetector/Motion"
+    message = _tapo_notice("IsVehicle", "true")
+    assert camera_semantic_reports(topic, message, ["car"]) == []
+    assert _tapo_listener()._motion_event_state(topic, message) is True
+
+
+@pytest.mark.parametrize("raw,normalized", [
+    ("tns1:RuleEngine/TPSmartEventDetector/TPSmartEvent//.", "ruleengine/tpsmarteventdetector/tpsmartevent"),
+    ("tns1:RuleEngine/PeopleDetector/People/.", "ruleengine/peopledetector/people"),
+    ("tns1:RuleEngine/CellMotionDetector/Motion/", "ruleengine/cellmotiondetector/motion"),
+])
+def test_trailing_dot_segments_are_dropped(raw: str, normalized: str) -> None:
+    assert normalize_motion_topic(raw) == normalized
+
+
+def test_trailing_dot_topics_keep_their_meaning() -> None:
+    from survng.app.motion_topics import is_unclassified_detector_topic
+
+    assert semantic_motion_kind("tns1:RuleEngine/PeopleDetector/People/.") == "person"
+    assert is_unclassified_detector_topic("tns1:RuleEngine/TPSmartEventDetector/TPSmartEvent//.")
