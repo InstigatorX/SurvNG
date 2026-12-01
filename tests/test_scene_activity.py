@@ -314,3 +314,27 @@ def test_an_infrared_witness_persisted_before_the_frame_colour_was_recorded_is_u
     for sample in samples:
         sample["metadata"].pop("frame_monochrome",None)
     assert evaluate_scene_activity(samples)["status"]=="supported"
+
+
+def test_a_tracked_subject_seen_again_in_a_later_frame_is_a_witness_in_infrared():
+    # Live tracking stamps a new track's first frame with a count of one;
+    # the same track key in a later frame of the decision confirms it.
+    track={"scene_track_key":"tracking:1:run:7"}
+    first={**tracked_once(),**track}
+    later={**detection(20),**track,"temporal_track_observations":2,"temporal_consensus":True}
+    samples=records([frame(),frame(20),frame(20)],[[],[first],[later]])
+    witnessed=[s for s in samples if s["metadata"]["activity_witnesses"]]
+    assert witnessed and witnessed[0]["observations"][0]["temporal_track_observations"]==1
+    assert evaluate_scene_activity(samples)["status"]=="supported"
+    alone=records([frame(),frame(20),frame()],[[],[first],[]])
+    assert evaluate_scene_activity(alone)["status"]=="unsupported"
+
+
+def test_a_dim_colour_frame_with_a_small_lit_area_is_not_infrared():
+    from survng.app.scene_activity_evidence import frame_is_monochrome
+    rng=np.random.default_rng(1)
+    dark=np.clip(rng.normal(12,2,(200,320,3)),0,255).astype(np.uint8)
+    dark[:10]=(50,90,120)  # a warm porch-lit band, 5% of the frame
+    assert frame_is_monochrome(dark) is False
+    grey=np.repeat(np.clip(rng.normal(60,20,(200,320,1)),0,255).astype(np.uint8),3,axis=2)
+    assert frame_is_monochrome(grey) is True

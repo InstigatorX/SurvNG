@@ -91,6 +91,18 @@ def evaluate_scene_activity(samples, *, policy_version=1, ignore_stationary_scen
               "start_epoch": min(epochs) if epochs else None}
     supported = []
     witnesses = []
+    # Distinct frames in which each tracked subject was observed. Live
+    # tracking stamps a track's count as it stood at that frame, so its first
+    # frame reads one even when later frames of this decision show it again.
+    track_frames: dict[str, set[float]] = {}
+    for (_camera, captured), variants in complete.items():
+        for sample in variants:
+            for observation in sample.get("observations", []):
+                if isinstance(observation, dict):
+                    payload = observation.get("payload", observation)
+                    track = payload.get("scene_track_key") if isinstance(payload, dict) else None
+                    if track:
+                        track_frames.setdefault(str(track), set()).add(captured)
     for variants in complete.values():
         for sample in variants:
             metadata = sample.get("metadata") or {}
@@ -133,7 +145,11 @@ def evaluate_scene_activity(samples, *, policy_version=1, ignore_stationary_scen
                     # detector can name once. A subject the tracker saw in
                     # one sample only is not a witness there. In colour a
                     # brief one-frame arrival still is.
-                    ids = [key for key in ids if not unconfirmed_single_sighting(observations[key])]
+                    ids = [
+                        key for key in ids
+                        if not unconfirmed_single_sighting(observations[key])
+                        or len(track_frames.get(str(observations[key].get("scene_track_key") or ""), ())) >= 2
+                    ]
                 if not ids:
                     continue
                 if witness["kind"] == "localized_movement":

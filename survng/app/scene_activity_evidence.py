@@ -11,11 +11,13 @@ from .scene_identity import observation_identity
 from .scene_activity import LOCALIZED_CHANGE_POLICY_VERSION, localized_change_supported
 
 
-# Mean spread between colour channels, on 0-255, below which a frame carries
-# no colour. A camera in infrared night mode sends grey frames whose channels
-# differ only by compression noise (about 1); a dim colour scene still
-# differs by several levels.
-MONOCHROME_CHANNEL_SPREAD = 3.0
+# A camera in infrared night view sends grey frames whose colour channels
+# differ only by compression noise (about 1 level on 0-255). A frame counts
+# as coloured once at least 2% of its pixels differ between channels by more
+# than 6 levels: a porch-lit band of a few percent in an otherwise dark
+# colour frame is enough, where a whole-frame mean would average it away.
+COLOUR_PIXEL_SPREAD = 6.0
+COLOUR_PIXEL_FRACTION = 0.02
 
 
 def frame_is_monochrome(frame) -> bool:
@@ -29,7 +31,7 @@ def frame_is_monochrome(frame) -> bool:
     channels = frame[..., :3].astype(np.int16)
     spread = (np.abs(channels[..., 0] - channels[..., 1])
               + np.abs(channels[..., 1] - channels[..., 2])) / 2.0
-    return bool(float(np.mean(spread)) < MONOCHROME_CHANNEL_SPREAD)
+    return bool(float(np.mean(spread > COLOUR_PIXEL_SPREAD)) < COLOUR_PIXEL_FRACTION)
 
 
 def scene_sample_records(samples, observations, event_epoch, camera_id, confirmation_offsets=None, *, source="recorded_main"):
