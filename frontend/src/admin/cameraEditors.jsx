@@ -29,6 +29,7 @@ export function defaultCamera(cameras, seed = {}) {
     object_activity_attribution: seed.object_activity_attribution || "inherit",
     stationary_subject_presence: seed.stationary_subject_presence || "inherit",
     stationary_person_suppression: seed.stationary_person_suppression || "inherit",
+    parked_double_check_seconds: seed.parked_double_check_seconds ?? "inherit",
     motion_qualification: {
       ...defaultCameraMotionQualification(),
       mode: seed.motion_qualification?.mode || "inherit",

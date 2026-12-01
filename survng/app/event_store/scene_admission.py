@@ -11,7 +11,12 @@ import time
 from .scenes import _display_confidence, _epoch, _json, _objects
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
 from ..scene_identity import analysis_observation_ids, observation_identity
-from ..scene_zone_admission import evaluate_scene_establishment
+from ..scene_zone_admission import (
+    PARKED_DOUBLE_CHECK_WITHDRAWN,
+    evaluate_scene_establishment,
+    resolve_provisional_support,
+    withdrawn_provisional_result,
+)
 
 
 def _identity(value):
@@ -51,6 +56,18 @@ class EventStoreSceneAdmissionMixin:
                 published integer not null default 0,
                 primary key(episode_id, zone, label)
             );
+            -- Supported decisions that rest only on a remembered parked
+            -- subject looking different: held until a later look settles them
+            -- or their deadline passes (see _settle_provisional_establishments).
+            create table if not exists scene_provisional_establishments (
+                decision_id text primary key references scene_activity_decisions(id) on delete cascade,
+                event_id integer not null references events(id) on delete cascade,
+                deadline_epoch real not null
+            );
+            create index if not exists scene_provisional_establishments_deadline
+                on scene_provisional_establishments(deadline_epoch);
+            create index if not exists scene_provisional_establishments_event
+                on scene_provisional_establishments(event_id);
             create table if not exists scene_context_projection_jobs (
                 episode_id text primary key references scene_episodes(id) on delete cascade,
                 anchor_event_id integer not null references events(id) on delete cascade,
@@ -338,6 +355,39 @@ class EventStoreSceneAdmissionMixin:
             )
         newer_activity = assessment["status"] == "supported" and (
             decision is None or decision["verdict"] != "supported" or (assessment.get("activity_epoch") or 0) > (decision.get("activity_epoch") or 0))
+        # A provisional decision still waiting for a clearer look, and one a
+        # clearer look already withdrew. The same shaky look again does not
+        # bring a withdrawn decision back: only support beyond its hold does.
+        # On first ingest the held decision may be the qualification's own.
+        held_source = previous if previous is not None else decision
+        held = None if historical or not activity else self._held_provisional(held_source)
+        withdrawn = (decision or {}).get("evidence", {}).get("provisional") if (
+            decision is not None and decision["verdict"] != "supported"
+            and decision.get("reason") == PARKED_DOUBLE_CHECK_WITHDRAWN) else None
+        provisional = assessment.get("provisional") if isinstance(assessment.get("provisional"), dict) else None
+        # A look at the subject leaving, seen in this pass's own frames.
+        departed = provisional is not None and provisional.get("resolution") == "confirmed"
+        if held is None and provisional is not None and not departed and decision is not None and decision["verdict"] == "supported":
+            # A shaky look never replaces a decision already established
+            # without one (nor one already confirmed); it adds no activity.
+            newer_activity = False
+        if held is not None:
+            if isinstance(assessment.get("provisional"), dict):
+                # More shaky looks at the same parked subject settle the held
+                # decision below; they do not restart its hold.
+                newer_activity = False
+            elif assessment["status"] == "supported":
+                # Real activity replaces the hold at once.
+                newer_activity = True
+            if not newer_activity:
+                # The held decision stays the event's decision until settled.
+                decision = held_source
+        if newer_activity and isinstance(withdrawn, dict) and provisional is not None and not departed:
+            try:
+                ended = float(withdrawn["support_epoch"]) + float(withdrawn["hold_seconds"])
+                newer_activity = float(assessment["provisional"]["support_epoch"]) > ended
+            except (KeyError, TypeError, ValueError):
+                pass
         # Speech waits while refinement runs. A finished pass, including one
         # that attributes the speech to an ignored person, replaces that wait.
         # A supported decision is never replaced by a later rejection.
@@ -355,6 +405,24 @@ class EventStoreSceneAdmissionMixin:
                 activity_epoch=assessment.get("activity_epoch"), reason=assessment["reason"],
                 policy_version=assessment.get("policy_version", 1), evidence=assessment,
             )
+        elif held is not None:
+            # A later pass of the same event: settle the held decision from
+            # the frames after its support. This is the one case where a
+            # supported decision is replaced by a rejection.
+            # This pass's own frames may already show the subject leaving.
+            outcome = "confirm" if departed else resolve_provisional_support(held, samples)
+            if outcome == "withdraw":
+                evidence = withdrawn_provisional_result(decision["evidence"], held)
+                decision = self._record_scene_activity_decision(
+                    conn, decision_id="activity-event-" + _identity([row["id"], evidence, sample_ids]),
+                    sample_ids=sample_ids, verdict="unsupported", activity_epoch=None,
+                    reason=PARKED_DOUBLE_CHECK_WITHDRAWN, policy_version=decision["policy_version"], evidence=evidence,
+                )
+            elif outcome == "confirm":
+                decision = self._confirm_provisional(conn, decision, resolved_by="later_pass")
+        decision_id = decision["id"]
+        if not historical:
+            self._track_provisional(conn, row["id"], decision)
         if decision["camera_id"] != row["camera_id"]:
             raise ValueError("activity decision belongs to another camera")
         candidate = None
@@ -425,7 +493,27 @@ class EventStoreSceneAdmissionMixin:
         if zone_alert_objects and supported and activity and notify and not historical and not qualification.get("historical"):
             evidence = assessment if assessment["status"] == "supported" else decision["evidence"]
             zone_alerts_added = self._record_scene_zone_alerts(conn, row, episode["id"], zone_alert_objects, evidence)
+        state_before = conn.execute("select state from scene_incidents where id=?", (incident_id,)).fetchone()
         self._refresh_scene_establishment(conn, incident_id)
+        if (
+            isinstance(withdrawn, dict) and state_before is not None and state_before[0] == "unconfirmed"
+            and supported and activity and not historical
+            and (decision.get("activity_epoch") or 0) >= time.time() - 45
+        ):
+            # Fresh activity re-established an incident only the double-check
+            # had made unconfirmed (it was held, never published): it is
+            # ongoing, as _scene_project reopens a settled one. Other
+            # unconfirmed incidents are restored only to complete.
+            conn.execute("update scene_incidents set state='active',historical=0 where id=? and state='complete'",
+                         (incident_id,))
+        if decision["verdict"] != "supported" and decision.get("reason") == PARKED_DOUBLE_CHECK_WITHDRAWN:
+            # Nothing else established the incident: the alerts the shaky look
+            # recorded were never sent and must not be sent with later activity.
+            state = conn.execute("select state from scene_incidents where id=?", (incident_id,)).fetchone()
+            if state is not None and state[0] == "unconfirmed":
+                conn.execute(
+                    "delete from scene_zone_alerts where published=0 and episode_id in "
+                    "(select id from scene_episodes where incident_id=?)", (incident_id,))
         revision = conn.execute("select revision from scene_incidents where id=?", (incident_id,)).fetchone()[0]
         if zone_alerts_added or revision != previous_revision:
             self._scene_changed(conn, incident_id, notify=notify and supported)
@@ -544,6 +632,74 @@ class EventStoreSceneAdmissionMixin:
                         if revision != before:
                             updates[episode["incident_id"]] = {"incident_id":episode["incident_id"], "revision":revision, "event_id":anchor["id"], "camera_id":sample["camera_id"]}
         return list(updates.values())
+
+    @staticmethod
+    def _held_provisional(decision):
+        """The provisional part of a supported decision still waiting to be settled."""
+        if decision is None or decision.get("verdict") != "supported":
+            return None
+        provisional = (decision.get("evidence") or {}).get("provisional")
+        if isinstance(provisional, dict) and not provisional.get("resolution"):
+            return provisional
+        return None
+
+    def _track_provisional(self, conn, event_id, decision):
+        """Keep the held-decision index in step with the event's current decision."""
+        conn.execute("delete from scene_provisional_establishments where event_id=?", (event_id,))
+        held = self._held_provisional(decision)
+        if held is not None:
+            conn.execute(
+                "insert or replace into scene_provisional_establishments(decision_id,event_id,deadline_epoch) values(?,?,?)",
+                (decision["id"], event_id, float(held.get("deadline_epoch") or 0.0)),
+            )
+
+    def _confirm_provisional(self, conn, decision, *, resolved_by):
+        """The held decision stands: no clearer look showed the subject still in its place."""
+        evidence = dict(decision.get("evidence") or {})
+        evidence["provisional"] = {**(evidence.get("provisional") or {}), "resolution": "confirmed", "resolved_by": resolved_by}
+        conn.execute("update scene_activity_decisions set evidence_json=? where id=?", (_json(evidence), decision["id"]))
+        conn.execute("delete from scene_provisional_establishments where decision_id=?", (decision["id"],))
+        return self._activity_payload(conn.execute("select * from scene_activity_decisions where id=?", (decision["id"],)).fetchone())
+
+    def _settle_provisional_establishments(self, conn, now):
+        """Confirm held decisions whose deadline passed with no clearer look.
+
+        Their incidents were kept from publishing (_scene_establishment_held);
+        a new revision lets them notify now.
+        """
+        rows = conn.execute(
+            "select decision_id, event_id from scene_provisional_establishments where deadline_epoch<=? order by deadline_epoch",
+            (now,),
+        ).fetchall()
+        for decision_id, event_id in rows:
+            decision = self._activity_payload(
+                conn.execute("select * from scene_activity_decisions where id=?", (decision_id,)).fetchone())
+            if decision is None:
+                conn.execute("delete from scene_provisional_establishments where decision_id=?", (decision_id,))
+                continue
+            self._confirm_provisional(conn, decision, resolved_by="deadline")
+            incident = conn.execute(
+                "select p.incident_id from scene_event_membership m join scene_episodes p on p.id=m.episode_id "
+                "where m.event_id=?", (event_id,)).fetchone()
+            if incident is not None:
+                self._scene_changed(conn, incident[0], notify=True)
+        return len(rows)
+
+    @staticmethod
+    def _scene_establishment_held(conn, incident_id):
+        """An incident established only by decisions still waiting for a clearer look."""
+        return conn.execute(
+            "select 1 from scene_provisional_establishments v "
+            "join scene_event_membership m on m.event_id=v.event_id "
+            "join scene_episodes p on p.id=m.episode_id where p.incident_id=? "
+            "and not exists(select 1 from scene_event_establishment x "
+            "join scene_event_membership m2 on m2.event_id=x.event_id "
+            "join scene_episodes p2 on p2.id=m2.episode_id "
+            "join scene_activity_decisions d on d.id=x.decision_id "
+            "where p2.incident_id=? and d.verdict='supported' "
+            "and not exists(select 1 from scene_provisional_establishments w where w.decision_id=d.id)) limit 1",
+            (incident_id, incident_id),
+        ).fetchone() is not None
 
     def _refresh_scene_establishment(self, conn, incident_id):
         supported = conn.execute("select 1 from scene_event_establishment x join scene_event_membership m on m.event_id=x.event_id "

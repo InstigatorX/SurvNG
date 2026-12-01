@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Double-check a parked car before alerting.** In falling snow, or when a
+  porch light switched off, a car SurvNG already knew was parked could read
+  as undecided activity and raise an incident and a zone alert on its own.
+  When the only support for an incident is such a car at its own place, the
+  incident now waits for a clearer look before anything is published: a later
+  frame showing the car still in its place drops it (the incident is marked
+  unconfirmed and its unpublished zone alerts are removed), a frame showing it
+  leaving publishes at once, and with no clearer look it is published when
+  the time runs out. The new **Double-check a parked car before alerting**
+  setting (`detector.parked_double_check_seconds`: 0 (Off), 3, 5, 10 or 30,
+  default 5; per camera `inherit` or one of those) sets the wait and applies
+  without a restart. People, new arrivals, anything seen moving, and incidents
+  with any other support are never held. It applies only while "Parked and
+  fixed objects" is Enforce and "When a learned object is just sitting there"
+  is "Ignore it until it moves". HomeKit motion still triggers at once, and an
+  incident already published is never taken back. Each decision records the
+  value it used; decisions recorded before the setting are not held.
 - **Timeline player controls on one row.** **Find similar** follows the date
   controls, and Previous, Next, Nearby, Export and Main/Sub sit on the same
   row, pushed to the right; a narrow player wraps them to a second row,

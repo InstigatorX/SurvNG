@@ -131,6 +131,7 @@
       "robot_lawnmower": 0.75
     },
     "stationary_person_suppression": "exempt",
+    "parked_double_check_seconds": 5,
     "labels": [],
     "depth": {
       "enabled": false,

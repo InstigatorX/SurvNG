@@ -830,6 +830,9 @@ class CameraConfig(BaseModel):
     stationary_subject_presence: Literal["inherit", "ignore", "activity"] = "inherit"
     # Whether a still person is suppressed like other stationary subjects.
     stationary_person_suppression: Literal["inherit", "suppress", "exempt"] = "inherit"
+    # Seconds of footage to wait for a clearer look when the only sign of
+    # activity is a remembered parked vehicle looking different; 0 is off.
+    parked_double_check_seconds: Literal["inherit", 0, 3, 5, 10, 30] = "inherit"
     motion_qualification: CameraMotionQualificationConfig = Field(default_factory=CameraMotionQualificationConfig)
     onvif: OnvifConfig = Field(default_factory=OnvifConfig)
     speech: CameraSpeechConfig = Field(default_factory=CameraSpeechConfig)
@@ -1163,6 +1166,11 @@ class DetectorConfig(BaseModel):
     # "exempt": a person proven stationary still establishes incidents and
     # alerts; "suppress": it is suppressed like any other stationary subject.
     stationary_person_suppression: Literal["suppress", "exempt"] = "exempt"
+    # A decision resting only on a remembered parked vehicle looking different
+    # (snow, rain, a light switching) waits this many seconds of footage for
+    # a clearer look; if the vehicle is still in its place, nothing is raised.
+    # People, arrivals and vehicles driving away are never delayed. 0 is off.
+    parked_double_check_seconds: Literal[0, 3, 5, 10, 30] = 5
     require_incident_zone: bool = True
     labels: list[str] = Field(default_factory=list)
     depth: DepthConfig = Field(default_factory=DepthConfig)

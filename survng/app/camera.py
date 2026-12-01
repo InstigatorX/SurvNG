@@ -986,6 +986,7 @@ class CameraWorker:
         self.camera.object_activity_attribution = camera.object_activity_attribution
         self.camera.stationary_subject_presence = camera.stationary_subject_presence
         self.camera.stationary_person_suppression = camera.stationary_person_suppression
+        self.camera.parked_double_check_seconds = camera.parked_double_check_seconds
         mode = (
             detector.object_activity_attribution
             if camera.object_activity_attribution == "inherit"

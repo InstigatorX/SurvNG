@@ -22,6 +22,11 @@ Limits:
 - Samples stored before frame colour was recorded have no infrared flag.
   --assume-infrared CAMERA marks them infrared for that camera (use it only
   for night windows, when the camera was in infrared).
+- Policies stored before the parked-car double-check have no
+  parked_double_check_seconds and are never held. --parked-double-check
+  SECONDS assumes that value for them. A decision still held after its own
+  samples is then settled on the event's later frames (as a later pass
+  would), or confirmed at its deadline when none settles it.
 """
 from __future__ import annotations
 
@@ -68,6 +73,10 @@ def _evaluate(code: Path, args: argparse.Namespace) -> list[dict]:
     from survng.app.event_store.scene_acquisition import EventStoreSceneAcquisitionMixin
     from survng.app.event_store.scene_context import EventStoreSceneContextMixin
     from survng.app.scene_zone_admission import evaluate_scene_establishment
+    try:
+        from survng.app.scene_zone_admission import resolve_provisional_support, withdrawn_provisional_result
+    except ImportError:  # a checkout without the parked-car double-check
+        resolve_provisional_support = withdrawn_provisional_result = None
 
     conn = sqlite3.connect(f"file:{Path(args.db).resolve()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
@@ -94,6 +103,9 @@ def _evaluate(code: Path, args: argparse.Namespace) -> list[dict]:
         qualification = next((o.get("motion_qualification", {}) for o in objects
                               if o.get("status") == "motion_qualification"), {})
         policy = qualification.get("establishment_zone_policy")
+        if args.parked_double_check is not None and isinstance(policy, dict):
+            policy = {**policy}
+            policy.setdefault("parked_double_check_seconds", args.parked_double_check)
         samples = EventStoreSceneAcquisitionMixin._sample_payloads(conn, json.loads(row["sample_ids_json"] or "[]"))
         if camera in infrared:
             for sample in samples:
@@ -105,12 +117,31 @@ def _evaluate(code: Path, args: argparse.Namespace) -> list[dict]:
             event_key=created.isoformat() if hasattr(created, "isoformat") else str(created or ""),
             observed_at_epoch=at,
         )
+        held = decision.get("provisional") if isinstance(decision.get("provisional"), dict) else None
+        settled = held.get("resolution") if held else None
+        if held and not settled and resolve_provisional_support is not None:
+            used = {str(sample.get("id")) for sample in samples}
+            later = [str(r[0]) for r in conn.execute(
+                "select s.id from acquired_sample_events x join acquired_samples s on s.id = x.sample_id "
+                "where x.event_id = ? and s.captured_epoch > ? and s.captured_epoch <= ? order by s.captured_epoch",
+                (row["id"], float(held["support_epoch"]), float(held["support_epoch"]) + float(held["hold_seconds"])),
+            ) if str(r[0]) not in used]
+            later_samples = EventStoreSceneAcquisitionMixin._sample_payloads(conn, later)
+            outcome = resolve_provisional_support(held, samples + later_samples)
+            if outcome == "withdraw":
+                decision = withdrawn_provisional_result(decision, held)
+                settled = "withdrawn by a later frame"
+            else:
+                settled = "confirmed by a later frame" if outcome == "confirm" else "confirmed at the deadline"
+        elif settled:
+            settled = f"{settled} by its own frames"
         item = {
             "event_id": row["id"], "camera_id": camera, "at": at,
             "stored": f"{row['verdict']}/{row['reason']}", "stored_supported": row["verdict"] == "supported",
             "replayed": f"{decision['status']}/{decision['reason']}",
             "supported": decision["status"] == "supported",
             "still_place": (decision.get("diagnostics") or {}).get("still_place_observation_ids") or [],
+            "held": settled,
         }
         if args.event:
             item["supporting"] = decision.get("supporting_observation_ids") or []
@@ -140,6 +171,8 @@ def _run(code: Path, args: argparse.Namespace) -> list[dict]:
         command += ["--assume-infrared", camera]
     for event in args.event:
         command += ["--event", str(event)]
+    if args.parked_double_check is not None:
+        command += ["--parked-double-check", str(args.parked_double_check)]
     done = subprocess.run(command, capture_output=True, text=True, check=False)
     if done.returncode != 0:
         sys.stderr.write(done.stderr)
@@ -157,6 +190,8 @@ def main() -> int:
     parser.add_argument("--baseline", help="another checkout to compare with (e.g. the running one)")
     parser.add_argument("--event", action="append", type=int, default=[], help="explain one event; repeatable")
     parser.add_argument("--all", action="store_true", help="print unchanged events too")
+    parser.add_argument("--parked-double-check", type=int, choices=(0, 3, 5, 10, 30), metavar="SECONDS",
+                        help="assume this double-check time for policies stored without one")
     parser.add_argument("--emit-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--code", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -175,6 +210,8 @@ def main() -> int:
             if before:
                 print(f"  baseline:  {before['replayed']}")
             print(f"  candidate: {item['replayed']}  supporting={item['supporting']}  still_place={item['still_place']}")
+            if item.get("held"):
+                print(f"  double-check: held, {item['held']}")
             for sample in item["samples"]:
                 print(f"  sample {_iso(sample['at'])} {sample['status']} monochrome={sample['monochrome']}")
                 for witness in sample["witnesses"]:
@@ -186,19 +223,27 @@ def main() -> int:
         return 0
 
     counts: Counter = Counter()
+    held: Counter = Counter()
     for item in candidate:
         before = baseline.get(item["event_id"])
         was = before["supported"] if before else item["stored_supported"]
         was_text = before["replayed"] if before else item["stored"]
         changed = was != item["supported"]
         counts[(item["camera_id"], changed)] += 1
+        if item.get("held"):
+            held[(item["camera_id"], item["held"])] += 1
         if changed or args.all:
             print(f"{_iso(item['at'])}  {item['camera_id']:<16} event {item['event_id']:<8} "
                   f"{label} {was_text:<45} -> {item['replayed']}"
-                  + (f"  still_place={len(item['still_place'])}" if item["still_place"] else ""))
+                  + (f"  still_place={len(item['still_place'])}" if item["still_place"] else "")
+                  + (f"  held: {item['held']}" if item.get("held") else ""))
     print(f"\nevents replayed: {len(candidate)} (compared with the {label} outcome)")
     for camera in sorted({camera for camera, _ in counts}):
         print(f"  {camera:<16} changed {counts[(camera, True)]:>4} of {counts[(camera, True)] + counts[(camera, False)]}")
+    if held:
+        print("held by the parked-car double-check:")
+        for (camera, how), count in sorted(held.items()):
+            print(f"  {camera:<16} {count:>4} {how}")
     return 0
 
 

@@ -34,6 +34,17 @@ ESTABLISHMENT_ZONE_POLICY_VERSION_V2 = "establishment_zones_v2"
 NOTICE_VERIFICATION_SECONDS = 10.0
 # Motion the qualifier located, with no detector class that explains it.
 MOTION_REGION_EVIDENCE_KIND = "zone_located_motion"
+# Double-check of a parked vehicle: seconds of footage after the shaky look
+# that may still show the vehicle in its place. 0 turns the check off.
+PARKED_DOUBLE_CHECK_CHOICES = (0, 3, 5, 10, 30)
+DEFAULT_PARKED_DOUBLE_CHECK_SECONDS = 5
+# Time allowed beyond that footage for its later pass to be analysed. When it
+# has passed with no clear look, the incident stands.
+PARKED_DOUBLE_CHECK_ANALYSIS_GRACE_SECONDS = 3.0
+PARKED_DOUBLE_CHECK_WITHDRAWN = "parked_subject_still_at_place"
+# Overlap with the remembered box at which a cut box is considered at all;
+# the place geometry (_at_place) then decides.
+PARKED_DOUBLE_CHECK_MIN_IOU = 0.3
 
 
 def effective_stationary_presence(camera: CameraConfig, detector_config: Any | None = None) -> str:
@@ -55,6 +66,29 @@ def effective_stationary_person_suppression(camera: CameraConfig, detector_confi
 def _stationary_suppressible(payload: dict[str, Any], policy: dict[str, Any] | None) -> bool:
     """A scene-context box this snapshot may suppress; an exempt person is not."""
     return not stationary_suppression_exempt(payload.get("label"), policy_person_suppression(policy))
+
+
+def effective_parked_double_check_seconds(camera: CameraConfig, detector_config: Any | None = None) -> int:
+    """Resolve a camera inherit to the detector's double-check time."""
+    value = getattr(camera, "parked_double_check_seconds", "inherit")
+    if value == "inherit":
+        value = getattr(detector_config, "parked_double_check_seconds", DEFAULT_PARKED_DOUBLE_CHECK_SECONDS)
+    return _double_check_seconds(value, DEFAULT_PARKED_DOUBLE_CHECK_SECONDS)
+
+
+def _double_check_seconds(value: Any, default: int) -> int:
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return default
+    return seconds if seconds in PARKED_DOUBLE_CHECK_CHOICES and seconds == value else default
+
+
+def policy_parked_double_check_seconds(policy: dict[str, Any] | None) -> int:
+    """The double-check time a snapshot recorded; a snapshot without one has none."""
+    if not isinstance(policy, dict) or "parked_double_check_seconds" not in policy:
+        return 0
+    return _double_check_seconds(policy.get("parked_double_check_seconds"), 0)
 
 
 def effective_activity_attribution(camera: CameraConfig, detector_config: Any | None = None) -> str:
@@ -121,6 +155,7 @@ def establishment_zone_policy(
     policy["stationary_subject_presence"] = effective_stationary_presence(camera, detector_config)
     policy["object_activity_attribution"] = effective_activity_attribution(camera, detector_config)
     policy["stationary_person_suppression"] = effective_stationary_person_suppression(camera, detector_config)
+    policy["parked_double_check_seconds"] = effective_parked_double_check_seconds(camera, detector_config)
     return policy
 
 
@@ -1006,7 +1041,190 @@ def _doorbell_establishment(result, zone, interpretations, samples, notice):
     return result
 
 
+def _complete_observations(samples):
+    """Each observation of a complete sample with its frame time and identifier."""
+    for sample in samples or []:
+        if not isinstance(sample, dict) or sample.get("status") != "complete":
+            continue
+        captured = _number(sample.get("captured_epoch"))
+        for observation in sample.get("observations") or []:
+            payload = observation.get("payload", observation) if isinstance(observation, dict) else None
+            if not isinstance(payload, dict):
+                continue
+            identifier = str(observation.get("id") or payload.get("id") or payload.get("observation_key") or "")
+            yield sample, captured, identifier, payload
+
+
+def _at_place(box: tuple[float, float, float, float], place: tuple[float, float, float, float]) -> bool:
+    """The box is the subject at its place: part of it (still-place geometry) or the same box."""
+    return _on_place(box, place) or _iou(box, place) >= STILL_PLACE_SAME_PLACE_IOU
+
+
+def provisional_parked_support(
+    result: dict[str, Any],
+    samples,
+    *,
+    policy: dict[str, Any] | None,
+    memory,
+    event_key: str,
+    observed_at_epoch: float | None,
+) -> dict[str, Any] | None:
+    """Whether a supported decision rests only on a remembered parked subject's place.
+
+    Every supporting observation must be an undecided box (not active, not a
+    person, not moving on its own) of a subject the scene memory knows as
+    parked, long enough and with enough prior sightings, lying at that
+    subject's place. Such a decision is a shaky look at the parked subject:
+    snow or rain at the lens, or a light switching, can make it look as if it
+    moved. Anything else (a person, a new arrival, motion with no box, a box
+    that moves credibly) is never provisional.
+    """
+    hold = policy_parked_double_check_seconds(policy)
+    supporting = set(str(item) for item in result.get("supporting_observation_ids") or [])
+    if (
+        result.get("status") != "supported" or hold <= 0 or memory is None
+        or not supporting or not stationary_presence_enforced(policy)
+    ):
+        return None
+    thresholds = stationary_object_policy("balanced")
+    places: dict[tuple, dict[str, Any]] = {}
+    found_ids: set[str] = set()
+    support_epoch: float | None = None
+    for sample, captured, identifier, payload in _complete_observations(samples):
+        if identifier not in supporting:
+            continue
+        label = str(payload.get("label") or "").strip().lower()
+        box = normalized_box(payload)
+        if (
+            not label or label in STATIONARY_EXEMPTABLE_LABELS or box is None or captured is None
+            or str(payload.get("activity_role") or "") not in {"", "indeterminate"}
+            or _moves_on_its_own(payload)
+            or not _stationary_suppressible({**payload, "activity_role": "scene_context"}, policy)
+        ):
+            return None
+        epoch = captured if observed_at_epoch is None else max(float(observed_at_epoch), captured)
+        # A box cut by snow overlaps the remembered box less than the memory's
+        # own match needs, so look wider and then require the place geometry.
+        query = dict(camera_id=str(sample.get("camera_id") or ""), label=label, box=box, event_key=event_key,
+                     observed_at_epoch=epoch, ttl_seconds=thresholds.scene_memory_ttl_seconds)
+        if callable(getattr(memory, "known_subjects", None)):
+            candidates = memory.known_subjects(**query, min_iou=PARKED_DOUBLE_CHECK_MIN_IOU)
+        else:
+            candidates = [memory.lookup(**query, min_iou=thresholds.scene_memory_min_iou)]
+        candidates = [
+            found for found in candidates
+            if found is not None
+            and found.prior_sightings >= thresholds.scene_memory_min_prior_sightings
+            and known_long_enough(found.known_seconds, ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS)
+            and _at_place(box, tuple(found.box))
+        ]
+        if not candidates:
+            return None
+        found = max(candidates, key=lambda subject: (subject.prior_sightings, _iou(box, tuple(subject.box))))
+        places[(label, tuple(round(value, 6) for value in found.box))] = {"label": label, "box": [float(v) for v in found.box]}
+        found_ids.add(identifier)
+        # The hold runs from the first shaky look.
+        support_epoch = captured if support_epoch is None else min(support_epoch, captured)
+    if found_ids != supporting or support_epoch is None:
+        return None
+    return {
+        "hold_seconds": hold,
+        "support_epoch": support_epoch,
+        "deadline_epoch": support_epoch + hold + PARKED_DOUBLE_CHECK_ANALYSIS_GRACE_SECONDS,
+        "places": sorted(places.values(), key=lambda item: (item["label"], item["box"])),
+        "observation_ids": sorted(found_ids),
+    }
+
+
+def resolve_provisional_support(provisional: dict[str, Any], samples) -> str | None:
+    """Settle a provisional decision from frames after its first shaky look, within its hold.
+
+    ``"confirm"`` when a later frame shows the subject leaving its place:
+    active, moving on its own, or a box of it overlapping the place without
+    being at it. ``"withdraw"`` when a later frame shows it still at its place,
+    as scene context or undecided (another shaky look at the same place), and
+    none shows it leaving. ``None`` while no later frame has been seen. A
+    departure in any frame wins over a still one.
+    """
+    try:
+        start = float(provisional["support_epoch"])
+        end = start + float(provisional["hold_seconds"])
+        places = [(str(item["label"]), tuple(float(v) for v in item["box"])) for item in provisional["places"]]
+    except (KeyError, TypeError, ValueError):
+        return None
+    still = departed = False
+    for _sample, captured, _identifier, payload in _complete_observations(samples):
+        if captured is None or not start < captured <= end:
+            continue
+        label = str(payload.get("label") or "").strip().lower()
+        box = normalized_box(payload)
+        if not label or box is None:
+            continue
+        for place_label, place in places:
+            if not same_subject_label(place_label, label) or not _overlaps(box, place):
+                continue
+            if str(payload.get("activity_role") or "") == "active" or _moves_on_its_own(payload) or not _at_place(box, place):
+                departed = True
+            else:
+                still = True
+    if departed:
+        return "confirm"
+    return "withdraw" if still else None
+
+
+def withdrawn_provisional_result(result: dict[str, Any], provisional: dict[str, Any]) -> dict[str, Any]:
+    """The decision once a later frame showed the parked subject still at its place."""
+    withdrawn = dict(result)
+    zone = dict(result.get("zone_interpretation") or {})
+    zone.update(establishment_eligible=False, reason=PARKED_DOUBLE_CHECK_WITHDRAWN)
+    withdrawn.update(
+        status="unsupported",
+        reason=PARKED_DOUBLE_CHECK_WITHDRAWN,
+        summary="A parked vehicle SurvNG knows looked different for a moment; a later look showed it still in its place.",
+        activity_epoch=None,
+        supporting_observation_ids=[],
+        evidence_kind="none",
+        zone_interpretation=zone,
+        provisional={**provisional, "resolution": "withdrawn"},
+    )
+    return withdrawn
+
+
 def evaluate_scene_establishment(
+    samples,
+    *,
+    policy: dict[str, Any] | None = None,
+    notice: dict[str, Any] | None = None,
+    scene_context_memory=None,
+    event_key: str = "",
+    observed_at_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Establish from evidence; a parked subject's shaky look waits for a clearer one.
+
+    A supported decision that rests only on a remembered parked subject's
+    place (provisional_parked_support) carries ``provisional``. When frames
+    within its hold already settle it, it is withdrawn or confirmed here;
+    otherwise the store settles it from a later pass or at its deadline.
+    """
+    result = _evaluate_scene_establishment(
+        samples, policy=policy, notice=notice, scene_context_memory=scene_context_memory,
+        event_key=event_key, observed_at_epoch=observed_at_epoch,
+    )
+    provisional = provisional_parked_support(
+        result, samples, policy=policy if isinstance(policy, dict) else None, memory=scene_context_memory,
+        event_key=event_key, observed_at_epoch=observed_at_epoch,
+    )
+    if provisional is None:
+        return result
+    outcome = resolve_provisional_support(provisional, samples)
+    if outcome == "withdraw":
+        return withdrawn_provisional_result(result, provisional)
+    if outcome == "confirm":
+        provisional = {**provisional, "resolution": "confirmed", "resolved_by": "later_frame"}
+    return {**result, "provisional": provisional}
+
+
+def _evaluate_scene_establishment(
     samples,
     *,
     policy: dict[str, Any] | None = None,

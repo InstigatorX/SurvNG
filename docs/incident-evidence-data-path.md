@@ -80,6 +80,23 @@ its recorded meaning. Cross-camera association uses the
 same rule: the camera being admitted needs its own zone-eligible activity.
 Decisions recorded before this policy remain as recorded.
 
+A supported decision whose every supporting box is an undecided (or unstamped)
+non-person box at the place of a parked subject the scene memory has known long
+enough is provisional when the snapshot's `parked_double_check_seconds` is above
+zero and stationary presence is enforced. The decision carries `provisional`
+(`support_epoch` = the first such look, `hold_seconds`, `deadline_epoch` = support
++ hold + 3 s of analysis grace, and the places). Frames of the same label at the
+place within the hold settle it: one showing the subject active, moving on its own,
+or off its place confirms it; otherwise one showing it still at the place withdraws
+it (`unsupported` / `parked_subject_still_at_place`). A held decision is tracked in
+`scene_provisional_establishments`; while an incident has no other supported
+decision, `scene_pending_notifications` keeps it queued. A later pass resolves it,
+or `settle_scene_incidents` confirms it at the deadline. Withdrawal marks the
+incident unconfirmed and removes its unpublished zone alerts. Withdrawal is an
+exception to the rule that a later rejection never replaces a supported decision;
+it never applies to a decision that was not provisional, and a published incident
+is never retracted. The same shaky look again does not reopen a withdrawn decision.
+
 Live detection stores the snapshot on the event. Tracking supplies the camera's
 current snapshot only when the event does not already have one, and does not
 keep that snapshot inside the tracking blob. A later ignore-only measurement
