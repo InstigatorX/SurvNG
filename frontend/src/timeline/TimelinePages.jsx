@@ -461,6 +461,7 @@ function SearchResultImage({ result, alt, objectFocus, objectFocusZoom }) {
 // How often an unsettled attribute status (starting, or a brief prompt
 // encoding failure) is checked again.
 const SEMANTIC_STATUS_RETRY_MS = 5000;
+const SEMANTIC_STATUS_RETRY_MAX_MS = 60000;
 
 export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   const initialQuery = useMemo(() => new URLSearchParams(window.location.search), []);
@@ -490,6 +491,8 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   // The latest committed filters, for reverting after a failed search
   // without a stale closure.
   const submittedAttributesRef = useRef(initialAttributes);
+  const awaitingSettledStatusRef = useRef(false);
+  const statusRetryCountRef = useRef(0);
   useEffect(() => { submittedAttributesRef.current = submittedAttributes; }, [submittedAttributes]);
   const [resultsCameraId, setResultsCameraId] = useState(initialCameraId);
   const [results, setResults] = useState(() => restoredSearch?.results || []);
@@ -533,8 +536,23 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   useEffect(() => {
     // Once the offered attributes are settled, drop selections the server
     // no longer offers.
-    if (!attributesSettled) return;
+    if (!attributesSettled) {
+      // Remember that a loaded status was unsettled, so settling can retry.
+      if (status) awaitingSettledStatusRef.current = true;
+      return;
+    }
+    const justSettled = awaitingSettledStatusRef.current;
+    awaitingSettledStatusRef.current = false;
     setAttributes((current) => availableSemanticAttributes(attributeGroups, current));
+    if (justSettled && error && !results.length) {
+      // A search attempted while unsettled was refused (attributes not yet
+      // available); run it again now, with the filters that are offered.
+      const pendingQuery = String(query || "").trim();
+      const pendingAttributes = availableSemanticAttributes(attributeGroups, attributes);
+      if (pendingQuery || pendingAttributes.length) void runSearch(null, pendingQuery, cameraId, pendingAttributes);
+      else setError("");
+      return;
+    }
     const usable = availableSemanticAttributes(attributeGroups, submittedAttributes);
     if (usable.length === submittedAttributes.length) return;
     setSubmittedAttributes(usable);
@@ -579,10 +597,23 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   useEffect(() => {
     // While attributes are not settled (Smart Search starting, or prompt
     // encoding briefly failing), check again so filters settle on their own.
-    if (!status || semanticAttributesSettled(status)) return undefined;
-    const timer = window.setTimeout(() => { void refreshSearchStatus(); }, SEMANTIC_STATUS_RETRY_MS);
+    // Checks back off to once a minute and wait while the tab is hidden or
+    // on speech search, which does not use attributes.
+    if (!status || semanticAttributesSettled(status)) {
+      statusRetryCountRef.current = 0;
+      return undefined;
+    }
+    const delay = Math.min(SEMANTIC_STATUS_RETRY_MS * 2 ** statusRetryCountRef.current, SEMANTIC_STATUS_RETRY_MAX_MS);
+    const timer = window.setTimeout(() => {
+      if (document.hidden || mode !== "visual") {
+        setStatus((current) => (current ? { ...current } : current));
+        return;
+      }
+      statusRetryCountRef.current += 1;
+      void refreshSearchStatus();
+    }, delay);
     return () => window.clearTimeout(timer);
-  }, [status]);
+  }, [mode, status]);
   useEffect(() => {
     const usableAttributes = semanticAttributesSettled(status)
       ? availableSemanticAttributes(semanticAttributeGroups(status), initialAttributes)

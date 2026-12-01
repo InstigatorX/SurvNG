@@ -37,7 +37,7 @@ const STATES = {
 async function openPage() {
   const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
   page.setDefaultTimeout(10000);
-  const harness = { page, statuses: ["ready"], requests: [], errors: [], emptyWithAttributes: false };
+  const harness = { page, statuses: ["ready"], current: "ready", requests: [], errors: [], emptyWithAttributes: false };
   page.on("pageerror", (error) => harness.errors.push(error.message));
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -47,11 +47,16 @@ async function openPage() {
     if (path.endsWith("/api/semantic-search/status")) {
       // Each status read takes the next queued state; the last one repeats.
       const state = harness.statuses.length > 1 ? harness.statuses.shift() : harness.statuses[0];
+      harness.current = state;
       return route.fulfill({ json: { enabled: true, state: "ready", event_count: 3, attributes: STATES[state] } });
     }
     if (path.endsWith("/api/semantic-search") && route.request().method() === "POST") {
       const body = JSON.parse(route.request().postData());
       harness.requests.push(body);
+      // Like the server: attribute requests are refused until attributes
+      // are offered (400 while starting, 503 during a prompt-encode backoff).
+      if (body.attributes.length && harness.current === "waiting") return route.fulfill({ status: 400, json: { detail: "Smart Search is not ready." } });
+      if (body.attributes.length && harness.current === "error") return route.fulfill({ status: 503, json: { detail: "Person attributes are temporarily unavailable." } });
       const results = harness.emptyWithAttributes && body.attributes.length ? [] : [{
         score: 0.3, match_strength: "visual_similarity", attributes: { hat: 0.81, male: 0.92 },
         event: { id: 7, camera_id: "gate", created_at: "2026-11-30T15:00:00Z" },
@@ -108,18 +113,21 @@ try {
     await page.close();
   }
 
-  // While the status is unsettled nothing is dropped: the filter stays removable,
-  // and the page checks again until attributes are offered.
+  // While the status is unsettled nothing is dropped: the refused search keeps
+  // its filter as a removable chip, the page checks again, and once attributes
+  // are offered the search runs again by itself.
   {
     const harness = await openPage();
     const { page, requests } = harness;
     harness.statuses = ["waiting", "ready"];
     await page.goto(`${base}?q=man&attr=hat`);
+    await page.getByText("Smart Search is not ready.").first().waitFor();
     await page.getByRole("button", { name: "Remove hat filter" }).waitFor();
-    await page.getByText("1 visual matches for “man” · hat").waitFor();
-    assert.deepEqual(requests[0].attributes, ["hat"]);
-    await page.getByRole("checkbox", { name: "Hat" }).waitFor({ timeout: 12000 });
+    assert.deepEqual(requests, [{ query: "man", camera_ids: [], attributes: ["hat"], limit: 100 }]);
+    await page.getByText("1 visual matches for “man” · Hat").waitFor({ timeout: 12000 });
     assert.equal(await page.getByRole("checkbox", { name: "Hat" }).isChecked(), true, "the filter survives until offered");
+    assert.deepEqual(requests.at(-1), { query: "man", camera_ids: [], attributes: ["hat"], limit: 100 });
+    assert.equal(await page.locator(".semantic-search-error").count(), 0, "the refusal is cleared by the re-run");
     assert.deepEqual(harness.errors, []);
     await page.close();
   }
