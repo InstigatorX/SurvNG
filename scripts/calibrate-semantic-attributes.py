@@ -61,7 +61,6 @@ from survng.app.semantic_attributes import (  # noqa: E402
     DEFAULT_PERSON_ATTRIBUTES,
     AttributeBank,
     build_attribute_bank,
-    calibrate_threshold,
     score_attributes,
 )
 
@@ -70,9 +69,14 @@ DEFAULT_BINS = (0.0, 0.3, 0.5, 0.7, 0.85, 1.0000001)
 # Precision is decided above the threshold, so upper bins get more labels;
 # lower bins still need some so recall and missed positives are visible.
 DEFAULT_BIN_SHARES = (1, 1, 2, 3, 3)
-# A threshold whose precision barely beats the base rate selects almost
-# everyone and adds no information, even if it nominally meets the target.
-MINIMUM_LIFT = 1.2
+# A usable threshold must also reject most crops without the attribute
+# (otherwise a common attribute "meets" precision by selecting everyone) and
+# find a useful share of crops with it (otherwise it is precise but empty).
+DEFAULT_MINIMUM_SPECIFICITY = 0.5
+DEFAULT_MINIMUM_RECALL = 0.1
+# Youden's J (recall + specificity - 1) is 0 for a threshold that ignores the
+# image, whatever the prevalence or precision target.
+MINIMUM_INFORMEDNESS = 0.25
 UNKNOWN_LABEL = "unknown"
 REJECT_LABEL = "reject"
 
@@ -470,8 +474,10 @@ def attribute_report(
     *,
     target_precision: float,
     minimum_support: int,
+    minimum_recall: float = DEFAULT_MINIMUM_RECALL,
+    minimum_specificity: float = DEFAULT_MINIMUM_SPECIFICITY,
 ) -> dict[str, Any]:
-    """Weighted per-attribute precision/recall and a calibrated threshold."""
+    """Weighted per-attribute operating points and a calibrated threshold."""
     by_id = {str(item["sample_id"]): item for item in sample["samples"]}
     attributes: dict[str, Any] = {}
     thresholds: dict[str, float] = {}
@@ -489,20 +495,12 @@ def attribute_report(
             weights = np.asarray([weight for weight, _ in rows], dtype=np.float64)
             scores = np.asarray([by_id[sid]["probabilities"][name] for _, sid in rows], dtype=np.float64)
             truth = np.asarray([labels[sid][group["key"]] == name for _, sid in rows], dtype=bool)
-            threshold = calibrate_threshold(
-                scores, truth, target_precision=target_precision,
-                minimum_support=minimum_support, weights=weights,
+            threshold, reason = choose_threshold(
+                scores, truth, weights,
+                target_precision=target_precision, minimum_support=minimum_support,
+                minimum_recall=minimum_recall, minimum_specificity=minimum_specificity,
             )
             prevalence = float((weights * truth).sum() / weights.sum()) if rows else None
-            at_calibrated = (
-                _operating_point(scores, truth, weights, threshold) if threshold is not None else None
-            )
-            lift = (
-                at_calibrated["precision"] / prevalence
-                if at_calibrated and at_calibrated["precision"] is not None and prevalence else None
-            )
-            if lift is not None and lift < MINIMUM_LIFT and at_calibrated["precision"] < 0.98:
-                threshold = None
             entry: dict[str, Any] = {
                 "group": group["key"],
                 "sensitive": bool(group["sensitive"]),
@@ -512,9 +510,11 @@ def attribute_report(
                 "default_threshold": group["default_threshold"],
                 "at_default": _operating_point(scores, truth, weights, float(group["default_threshold"])),
                 "calibrated_threshold": round(threshold, 4) if threshold is not None else None,
-                "at_calibrated": at_calibrated,
-                "lift": round(lift, 3) if lift is not None else None,
+                "at_calibrated": (
+                    _operating_point(scores, truth, weights, threshold) if threshold is not None else None
+                ),
                 "recommendation": "enable" if threshold is not None else "hide",
+                "reason": reason,
             }
             attributes[name] = entry
             if threshold is not None:
@@ -525,6 +525,8 @@ def attribute_report(
         "temperature": sample["temperature"],
         "target_precision": target_precision,
         "minimum_support": minimum_support,
+        "minimum_recall": minimum_recall,
+        "minimum_specificity": minimum_specificity,
         "labelled_crops": sum(1 for sid in labels if str(sid) in by_id),
         "rejected_crops": sum(1 for sid, own in labels.items() if str(sid) in by_id and own.get(REJECT_LABEL) is True),
         "attributes": attributes,
@@ -532,15 +534,57 @@ def attribute_report(
     }
 
 
+def choose_threshold(
+    scores: np.ndarray,
+    truth: np.ndarray,
+    weights: np.ndarray,
+    *,
+    target_precision: float,
+    minimum_support: int,
+    minimum_recall: float,
+    minimum_specificity: float,
+) -> tuple[float | None, str]:
+    """Lowest threshold meeting precision, specificity and recall together.
+
+    The threshold must also beat chance (``MINIMUM_INFORMEDNESS``). Recall
+    only falls and specificity only rises as the threshold rises, so
+    an ascending scan can stop once recall drops below its floor. Returns the
+    threshold, or ``None`` with the constraint that blocked it.
+    """
+    positives = int(truth.sum())
+    if positives < minimum_support:
+        return None, f"{positives} positives < {minimum_support}"
+    reason = f"precision < {target_precision:.0%}"
+    for threshold in np.unique(scores):
+        point = _operating_point(scores, truth, weights, float(threshold))
+        if point["recall"] is None or point["recall"] < minimum_recall:
+            if reason.startswith(("specificity", "no better")):
+                return None, reason
+            return None, f"recall < {minimum_recall:.0%} at {target_precision:.0%} precision"
+        if point["precision"] is None or point["precision"] < target_precision:
+            continue
+        if point["specificity"] is None or point["specificity"] < minimum_specificity:
+            reason = f"specificity < {minimum_specificity:.0%}"
+            continue
+        if point["recall"] + point["specificity"] - 1 < MINIMUM_INFORMEDNESS:
+            reason = "no better than chance"
+            continue
+        return float(threshold), ""
+    return None, reason
+
+
 def _operating_point(scores: np.ndarray, truth: np.ndarray, weights: np.ndarray, threshold: float) -> dict[str, Any]:
     chosen = scores >= threshold
     positive_weight = float((weights * truth).sum())
+    negative_weight = float((weights * ~truth).sum())
     selected_weight = float(weights[chosen].sum())
     hits = float((weights * (chosen & truth)).sum())
+    rejected_negatives = float((weights * (~chosen & ~truth)).sum())
     return {
         "threshold": round(float(threshold), 4),
         "precision": round(hits / selected_weight, 4) if selected_weight else None,
         "recall": round(hits / positive_weight, 4) if positive_weight else None,
+        "specificity": round(rejected_negatives / negative_weight, 4) if negative_weight else None,
         "selected": int(chosen.sum()),
     }
 
@@ -550,15 +594,18 @@ def format_report(report: Mapping[str, Any]) -> str:
         f"generation {report['generation']}  target precision {report['target_precision']:.0%}",
         f"labelled crops {report['labelled_crops']} (rejected {report['rejected_crops']})",
         "",
-        f"{'attribute':<16}{'pos':>5}{'prev':>7}  {'default p/r':>13}  {'calibrated':>10}  {'p/r':>11}"
-        f"{'lift':>6}  action",
+        f"{'attribute':<16}{'pos':>5}{'prev':>7}  {'default p/r':>13}  {'calibrated':>10}  {'p/r/spec':>14}"
+        "  action",
     ]
 
-    def pair(point: Mapping[str, Any] | None) -> str:
+    def number(value: float | None) -> str:
+        return f"{value:.2f}" if value is not None else "-"
+
+    def pair(point: Mapping[str, Any] | None, *, specificity: bool = False) -> str:
         if not point or point["precision"] is None:
             return "-"
-        recall = point["recall"]
-        return f"{point['precision']:.2f}/{recall:.2f}" if recall is not None else f"{point['precision']:.2f}/-"
+        text = f"{number(point['precision'])}/{number(point['recall'])}"
+        return f"{text}/{number(point['specificity'])}" if specificity else text
 
     for name, entry in report["attributes"].items():
         prevalence = entry["estimated_prevalence"]
@@ -568,12 +615,16 @@ def format_report(report: Mapping[str, Any]) -> str:
             f"{(f'{prevalence:.1%}' if prevalence is not None else '-'):>7}  "
             f"{pair(entry['at_default']):>13}  "
             f"{(f'{calibrated:.3f}' if calibrated is not None else '-'):>10}  "
-            f"{pair(entry['at_calibrated']):>11}"
-            f"{(format(entry['lift'], '.1f') if entry['lift'] is not None else '-'):>6}  {entry['recommendation']}"
+            f"{pair(entry['at_calibrated'], specificity=True):>14}  {entry['recommendation']}"
+            f"{(' (' + entry['reason'] + ')') if entry['reason'] else ''}"
         )
     lines.append("")
     lines.append("* sensitive (perceived) attribute; p/r are weighted population estimates")
-    lines.append(f"hide = no threshold meets the target with >= {MINIMUM_LIFT}x lift over prevalence")
+    lines.append(
+        f"enable = precision >= {report['target_precision']:.0%}, recall >= {report['minimum_recall']:.0%} "
+        f"and specificity >= {report['minimum_specificity']:.0%} at one threshold, "
+        f"with recall + specificity - 1 >= {MINIMUM_INFORMEDNESS}"
+    )
     return "\n".join(lines)
 
 
@@ -665,6 +716,7 @@ def _report_command(args: argparse.Namespace) -> int:
     report = attribute_report(
         sample, payload.get("labels") or {},
         target_precision=args.target_precision, minimum_support=args.min_support,
+        minimum_recall=args.min_recall, minimum_specificity=args.min_specificity,
     )
     print(format_report(report))
     if args.output:
@@ -706,6 +758,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     report.add_argument("labels", type=Path)
     report.add_argument("--target-precision", type=float, default=0.9)
     report.add_argument("--min-support", type=int, default=15)
+    report.add_argument("--min-recall", type=float, default=DEFAULT_MINIMUM_RECALL)
+    report.add_argument("--min-specificity", type=float, default=DEFAULT_MINIMUM_SPECIFICITY)
     report.add_argument("--output", type=Path)
     report.set_defaults(handler=_report_command)
 

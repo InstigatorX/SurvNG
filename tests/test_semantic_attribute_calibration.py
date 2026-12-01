@@ -218,9 +218,60 @@ def test_report_hides_threshold_that_selects_nearly_everyone():
     )
 
     backpack = report["attributes"]["backpack"]
-    assert backpack["lift"] is not None and backpack["lift"] < calibration.MINIMUM_LIFT
     assert backpack["recommendation"] == "hide"
+    assert backpack["reason"]
     assert "backpack" not in report["thresholds"]
+
+
+def test_report_enables_common_attribute_that_separates_well():
+    # 78% prevalence (like "male" on many cameras): precision 90% is barely
+    # above the base rate, but the threshold still rejects most negatives.
+    scores, labels = {}, {}
+    for number in range(100):
+        sid = str(number)
+        positive = number < 78
+        score = 0.6 + number * 0.004 if positive else 0.1 + number * 0.004
+        if number in (80, 81):  # a couple of confident mistakes
+            score = 0.9
+        scores[sid] = {"backpack": score, "hat": 0.5, "helmet": 0.1}
+        labels[sid] = {"bag": "backpack" if positive else "no_bag", "headwear": "unknown"}
+
+    report = calibration.attribute_report(
+        _sample_with(scores), labels, target_precision=0.9, minimum_support=15,
+    )
+
+    backpack = report["attributes"]["backpack"]
+    assert backpack["recommendation"] == "enable", backpack
+    point = backpack["at_calibrated"]
+    assert point["precision"] >= 0.9 and point["recall"] >= 0.9 and point["specificity"] >= 0.5
+
+
+def test_report_hides_precise_but_nearly_empty_threshold():
+    # Only the single most confident crop is right ("vest"-like): precision is
+    # perfect there but recall is far below the floor.
+    scores, labels = {}, {}
+    for number in range(60):
+        sid = str(number)
+        positive = number < 20
+        score = 0.99 if number == 0 else 0.5 + (number % 7) * 0.01
+        scores[sid] = {"backpack": score, "hat": 0.5, "helmet": 0.1}
+        labels[sid] = {"bag": "backpack" if positive else "no_bag", "headwear": "unknown"}
+
+    report = calibration.attribute_report(
+        _sample_with(scores), labels, target_precision=0.9, minimum_support=15,
+    )
+
+    backpack = report["attributes"]["backpack"]
+    assert backpack["recommendation"] == "hide"
+    assert backpack["reason"].startswith("recall")
+
+
+def test_choose_threshold_reports_thin_support():
+    threshold, reason = calibration.choose_threshold(
+        np.linspace(0, 1, 10), np.arange(10) > 7, np.ones(10),
+        target_precision=0.9, minimum_support=15, minimum_recall=0.1, minimum_specificity=0.5,
+    )
+    assert threshold is None and reason == "2 positives < 15"
 
 
 def test_media_resolver_reads_every_location_and_refuses_outside(tmp_path):
