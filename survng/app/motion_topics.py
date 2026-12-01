@@ -82,11 +82,13 @@ def is_manual_topic(topic: str) -> bool:
 
 
 def normalize_motion_topic(topic: str) -> str:
-    return "/".join(
+    # Some cameras end topics with "/." or "//." (Motion//.); a "." segment
+    # names nothing, so it is dropped with the empty ones.
+    segments = (
         segment.rsplit(":", 1)[-1].strip().lower()
         for segment in str(topic or "").strip().split("/")
-        if segment.strip()
     )
+    return "/".join(segment for segment in segments if segment and segment != ".")
 
 
 # Detector topics whose notices name no object class. A Tapo D260 (fw 1.7.2)
@@ -94,11 +96,16 @@ def normalize_motion_topic(topic: str) -> str:
 # IsIntrusion, IsLineCross, IsTamper). They are camera motion of unknown
 # class: SurvNG's own detector decides what, if anything, is there. Matched
 # on the whole normalized topic so other vendors' look-alikes stay unknown.
+# Other Tapo firmware sends the same detectors under CellMotionDetector.
 UNCLASSIFIED_DETECTOR_TOPICS = frozenset({
     "ruleengine/tpsmarteventdetector/tpsmartevent",
     "ruleengine/intrusiondetector/intrusion",
     "ruleengine/linecrossdetector/linecross",
     "ruleengine/tamperdetector/tamper",
+    "ruleengine/cellmotiondetector/tpsmartevent",
+    "ruleengine/cellmotiondetector/intrusion",
+    "ruleengine/cellmotiondetector/linecross",
+    "ruleengine/cellmotiondetector/tamper",
 })
 
 
