@@ -113,8 +113,15 @@
   padding-inline: 12px;
 }
 
+/* With person attributes in the column, the camera list keeps its height
+   (up to 40% of the column, then it scrolls) and the attribute panel takes
+   the rest, scrolling on short screens. */
+.search-scope-panel:has(.search-attribute-panel) .search-camera-list {
+  flex: 0 0 auto;
+  max-height: 40%;
+}
+
 .search-attribute-panel {
-  /* Shares the column with the camera list; scrolls on short screens. */
   flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;

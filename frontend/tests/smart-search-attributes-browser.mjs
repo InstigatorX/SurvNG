@@ -26,7 +26,16 @@ const GROUPS = [
   { key: "gender", label: "Gender", attributes: [{ key: "male", label: "Male" }, { key: "female", label: "Female" }] },
   { key: "headwear", label: "Headwear", attributes: [{ key: "hat", label: "Hat" }] },
 ];
+const ALL_GROUPS = [
+  ...GROUPS,
+  { key: "bag", label: "Bag", attributes: [{ key: "handbag", label: "Handbag" }] },
+  { key: "glasses", label: "Glasses", attributes: [{ key: "glasses", label: "Glasses" }] },
+  { key: "face_covering", label: "Face covering", attributes: [{ key: "mask", label: "Mask" }] },
+  { key: "upper_clothing", label: "Upper clothing", attributes: [{ key: "short_sleeves", label: "Short sleeves" }, { key: "long_sleeves", label: "Long sleeves" }] },
+  { key: "lower_clothing", label: "Lower clothing", attributes: [{ key: "trousers", label: "Trousers" }, { key: "shorts", label: "Shorts" }, { key: "skirt_dress", label: "Skirt or dress" }] },
+];
 const STATES = {
+  full: { state: "ready", detail: "", groups: ALL_GROUPS },
   ready: { state: "ready", detail: "", groups: GROUPS },
   nohat: { state: "ready", detail: "", groups: [GROUPS[0]] },
   mismatch: { state: "model_mismatch", detail: "The attribute calibration is for a different Smart Search model.", groups: [] },
@@ -34,15 +43,15 @@ const STATES = {
   error: { state: "error", detail: "Person attribute prompts could not be encoded; retrying shortly.", groups: [] },
 };
 
-async function openPage() {
-  const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
+async function openPage(viewport = { width: 1360, height: 900 }) {
+  const page = await browser.newPage({ viewport });
   page.setDefaultTimeout(10000);
-  const harness = { page, statuses: ["ready"], current: "ready", requests: [], errors: [], emptyWithAttributes: false, refuseAttributes: false, statusReads: 0 };
+  const harness = { page, statuses: ["ready"], current: "ready", requests: [], errors: [], emptyWithAttributes: false, refuseAttributes: false, statusReads: 0, extraCameras: [] };
   page.on("pageerror", (error) => harness.errors.push(error.message));
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
-    if (path.endsWith("/api/cameras")) return route.fulfill({ json: [{ id: "gate", name: "Front Gate", running: true }] });
+    if (path.endsWith("/api/cameras")) return route.fulfill({ json: [{ id: "gate", name: "Front Gate", running: true }, ...harness.extraCameras] });
     if (path.endsWith("/api/speech/status")) return route.fulfill({ json: { enabled: false } });
     if (path.endsWith("/api/semantic-search/status")) {
       // Each status read takes the next queued state; the last one repeats.
@@ -286,6 +295,49 @@ try {
     await page.waitForFunction(() => !new URL(location.href).searchParams.has("attr"));
     assert.equal(search(page.url()), "?camera=gate");
     assert.equal(requests.length, 0);
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
+  // On a laptop screen, every attribute group does not squeeze the camera
+  // list: its cameras stay visible and the attribute panel scrolls instead.
+  {
+    const harness = await openPage({ width: 1280, height: 720 });
+    const { page } = harness;
+    harness.statuses = ["full"];
+    harness.extraCameras = [{ id: "yard", name: "Back Yard", running: true }];
+    await page.addInitScript(() => localStorage.setItem("survng.semanticSearchHistory.v1", JSON.stringify([
+      { query: "red car", cameraId: "", attributes: [], searchedAt: "" },
+      { query: "man", cameraId: "", attributes: [], searchedAt: "" },
+    ])));
+    await page.goto(base);
+    await page.getByRole("checkbox", { name: "Skirt or dress" }).waitFor({ state: "attached" });
+    const layout = await page.evaluate(() => {
+      const list = document.querySelector(".search-camera-list");
+      const panel = document.querySelector(".search-attribute-panel");
+      return { list: [list.clientHeight, list.scrollHeight], panelScrolls: getComputedStyle(panel).overflowY };
+    });
+    assert.ok(layout.list[0] >= layout.list[1] - 1, `camera list fully visible: ${layout.list}`);
+    assert.equal(layout.panelScrolls, "auto");
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
+  // A committed search with no results that loses a filter is refreshed too,
+  // so the dead filter leaves the URL.
+  {
+    const harness = await openPage();
+    const { page, requests } = harness;
+    harness.emptyWithAttributes = true;
+    await page.goto(base);
+    await page.getByLabel("Describe what to find").fill("red car");
+    await page.getByRole("checkbox", { name: "Hat" }).check();
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("attr") === "hat");
+    harness.refuseAttributes = true;
+    harness.statuses = ["nohat"];
+    await page.getByRole("checkbox", { name: "Male", exact: true }).check();
+    await page.waitForFunction(() => new URL(location.href).search === "?q=red+car");
+    assert.deepEqual(requests.at(-1), { query: "red car", camera_ids: [], attributes: [], limit: 100 });
     assert.deepEqual(harness.errors, []);
     await page.close();
   }

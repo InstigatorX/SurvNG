@@ -270,8 +270,8 @@ accuracy depends on camera angle, resolution and the model generation:
 
 To label rare attributes in a second run (for example `--groups bag
 --per-share 6`), write each run's report to its own file and combine them with
-`merge`, which takes each attribute from the run with the most labelled
-positives:
+`merge`, which takes each attribute from a run whose prompts are still
+current, preferring the run with the most labelled positives:
 
 ```bash
 .venv/bin/python scripts/calibrate-semantic-attributes.py merge \

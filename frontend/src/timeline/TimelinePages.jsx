@@ -496,6 +496,9 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   // later edits, Reset or a removed chip are respected). Any newer search,
   // Reset or clearing turns it off.
   const retryWhenSettledRef = useRef(false);
+  // Whether a search is committed (succeeded, or restored from the session),
+  // as opposed to only seeded from the URL; reset by Reset and clearing.
+  const committedSearchRef = useRef(Boolean(restoredSearch));
   // Bumped when a search ends, so the reconcile effect sees its outcome.
   const [reconcileVersion, setReconcileVersion] = useState(0);
   // Status responses can overlap (poll, tab shown, Retry); only the newest applies.
@@ -571,7 +574,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     // used the dropped filters; refresh it so heading, URL and results
     // agree. Otherwise the initial search below runs with usable filters,
     // and when nothing is left to search, the URL drops the dead filters.
-    if (!restoredSearch && !results.length) {
+    if (!committedSearchRef.current) {
       if (!String(submittedQuery || "").trim() && !usable.length) {
         const params = new URLSearchParams();
         if (cameraId) params.set("camera", cameraId);
@@ -694,6 +697,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       setResults(nextResults);
       setSubmittedQuery(searchQuery);
       setSubmittedAttributes(searchAttributes);
+      committedSearchRef.current = true;
       setResultsCameraId(searchCameraId);
       writeSemanticSearchSession(sessionStorage, { query: searchQuery, cameraId: searchCameraId, attributes: searchAttributes, results: nextResults });
       setSearchHistory((current) => {
@@ -743,6 +747,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
 
   function resetSearch() {
     retryWhenSettledRef.current = false;
+    committedSearchRef.current = false;
     searchRequestRef.current?.abort();
     searchRequestRef.current = null;
     setLoading(false);
@@ -768,6 +773,8 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   // Clear the results and filters but keep the camera choice.
   function clearSearchResults() {
     retryWhenSettledRef.current = false;
+    committedSearchRef.current = false;
+    setResultsCameraId("");
     searchRequestRef.current?.abort();
     searchRequestRef.current = null;
     setLoading(false);
