@@ -96,6 +96,7 @@
 
   .search-attribute-panel {
     max-height: 40vh;
+    overflow-y: auto;
   }
 
   .search-scope-panel:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) {

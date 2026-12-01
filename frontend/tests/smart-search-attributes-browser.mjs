@@ -46,7 +46,7 @@ const STATES = {
 async function openPage(viewport = { width: 1360, height: 900 }) {
   const page = await browser.newPage({ viewport });
   page.setDefaultTimeout(10000);
-  const harness = { page, statuses: ["ready"], current: "ready", requests: [], errors: [], emptyWithAttributes: false, refuseAttributes: false, statusReads: 0, extraCameras: [] };
+  const harness = { page, statuses: ["ready"], current: "ready", requests: [], errors: [], emptyWithAttributes: false, refuseAttributes: false, failWith503: false, statusReads: 0, extraCameras: [] };
   page.on("pageerror", (error) => harness.errors.push(error.message));
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -67,6 +67,7 @@ async function openPage(viewport = { width: 1360, height: 900 }) {
       // are offered (400 while starting, 503 during a prompt-encode backoff).
       if (body.attributes.length && harness.current === "waiting") return route.fulfill({ status: 400, json: { detail: "Smart Search is not ready." } });
       if (body.attributes.length && harness.current === "error") return route.fulfill({ status: 503, json: { detail: "Person attributes are temporarily unavailable." } });
+      if (harness.failWith503) return route.fulfill({ status: 503, json: { detail: "Smart Search is busy." } });
       if (body.attributes.length && harness.refuseAttributes) return route.fulfill({ status: 400, json: { detail: "The attribute calibration is for a different Smart Search model." } });
       const results = harness.emptyWithAttributes && body.attributes.length ? [] : [{
         score: 0.3, match_strength: "visual_similarity", attributes: { hat: 0.81, male: 0.92 },
@@ -299,26 +300,51 @@ try {
     await page.close();
   }
 
-  // On a laptop screen, every attribute group does not squeeze the camera
-  // list: its cameras stay visible and the attribute panel scrolls instead.
-  {
-    const harness = await openPage({ width: 1280, height: 720 });
+  // Cameras, every attribute group and a full recent-search list all stay
+  // whole on laptop and landscape screens: the side column scrolls instead of
+  // squeezing any of them.
+  for (const viewport of [{ width: 1280, height: 720 }, { width: 844, height: 390 }]) {
+    const harness = await openPage(viewport);
     const { page } = harness;
     harness.statuses = ["full"];
-    harness.extraCameras = [{ id: "yard", name: "Back Yard", running: true }];
-    await page.addInitScript(() => localStorage.setItem("survng.semanticSearchHistory.v1", JSON.stringify([
-      { query: "red car", cameraId: "", attributes: [], searchedAt: "" },
-      { query: "man", cameraId: "", attributes: [], searchedAt: "" },
-    ])));
+    harness.extraCameras = ["yard", "drive", "porch", "garage", "side"].map((id) => ({ id, name: id, running: true }));
+    await page.addInitScript(() => localStorage.setItem("survng.semanticSearchHistory.v1", JSON.stringify(
+      ["red car", "man", "van", "dog", "bike"].map((query) => ({ query, cameraId: "", attributes: [], searchedAt: "" })),
+    )));
     await page.goto(base);
     await page.getByRole("checkbox", { name: "Skirt or dress" }).waitFor({ state: "attached" });
     const layout = await page.evaluate(() => {
-      const list = document.querySelector(".search-camera-list");
-      const panel = document.querySelector(".search-attribute-panel");
-      return { list: [list.clientHeight, list.scrollHeight], panelScrolls: getComputedStyle(panel).overflowY };
+      const whole = (selector) => {
+        const element = document.querySelector(selector);
+        return element ? element.clientHeight >= element.scrollHeight - 1 : null;
+      };
+      const column = document.querySelector(".search-scope-panel");
+      return {
+        cameras: whole(".search-camera-list"),
+        attributes: whole(".search-attribute-panel"),
+        history: whole(".search-history-panel"),
+        columnScrolls: getComputedStyle(column).overflowY,
+      };
     });
-    assert.ok(layout.list[0] >= layout.list[1] - 1, `camera list fully visible: ${layout.list}`);
-    assert.equal(layout.panelScrolls, "auto");
+    assert.deepEqual(layout, { cameras: true, attributes: true, history: true, columnScrolls: "auto" }, JSON.stringify(viewport));
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
+  // After unticking the last attribute, a failed search keeps the camera.
+  {
+    const harness = await openPage();
+    const { page } = harness;
+    await page.goto(base);
+    await page.getByRole("button", { name: "Front Gate", exact: true }).click();
+    await page.getByRole("checkbox", { name: "Hat" }).check();
+    await page.getByText("1 visual matches for Hat").waitFor();
+    await page.getByRole("checkbox", { name: "Hat" }).uncheck();
+    await page.waitForFunction(() => new URL(location.href).search === "?camera=gate");
+    harness.failWith503 = true;
+    await page.getByRole("checkbox", { name: "Hat" }).check();
+    await page.locator(".semantic-search-error").waitFor();
+    assert.equal(await page.getByRole("button", { name: "Front Gate", exact: true }).getAttribute("aria-pressed"), "true");
     assert.deepEqual(harness.errors, []);
     await page.close();
   }

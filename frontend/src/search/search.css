@@ -113,18 +113,18 @@
   padding-inline: 12px;
 }
 
-/* With person attributes in the column, the camera list keeps its height
-   (up to 40% of the column, then it scrolls) and the attribute panel takes
-   the rest, scrolling on short screens. */
-.search-scope-panel:has(.search-attribute-panel) .search-camera-list {
-  flex: 0 0 auto;
-  max-height: 40%;
+/* With person attributes, the column holds cameras, attributes and recent
+   searches. Rather than any of them shrinking (and starving another), the
+   whole column scrolls and each section keeps its natural height. */
+.search-scope-panel:has(.search-attribute-panel) {
+  overflow-y: auto;
+}
+
+.search-scope-panel:has(.search-attribute-panel)>* {
+  flex-shrink: 0;
 }
 
 .search-attribute-panel {
-  flex: 0 1 auto;
-  min-height: 0;
-  overflow-y: auto;
   border-top: 1px solid var(--line);
   padding-bottom: 6px;
 }

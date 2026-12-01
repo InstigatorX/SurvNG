@@ -575,11 +575,13 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     // agree. Otherwise the initial search below runs with usable filters,
     // and when nothing is left to search, the URL drops the dead filters.
     if (!committedSearchRef.current) {
-      if (!String(submittedQuery || "").trim() && !usable.length) {
-        const params = new URLSearchParams();
-        if (cameraId) params.set("camera", cameraId);
-        window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
-      }
+      // Not searched yet (only seeded from the URL): drop the dead filters
+      // from the URL now; the initial search runs with what is left.
+      const params = new URLSearchParams();
+      if (String(submittedQuery || "").trim()) params.set("q", String(submittedQuery).trim());
+      if (cameraId) params.set("camera", cameraId);
+      if (usable.length) params.set("attr", usable.join(","));
+      window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
       return;
     }
     if (submittedQuery || usable.length) void runSearch(null, submittedQuery, resultsCameraId, usable);
@@ -774,7 +776,8 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   function clearSearchResults() {
     retryWhenSettledRef.current = false;
     committedSearchRef.current = false;
-    setResultsCameraId("");
+    // The kept camera is now what a failed later search reverts to.
+    setResultsCameraId(cameraId);
     searchRequestRef.current?.abort();
     searchRequestRef.current = null;
     setLoading(false);
