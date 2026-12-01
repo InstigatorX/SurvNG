@@ -98,13 +98,14 @@ def bank():
     return build_attribute_bank(encode_text, IDENTITY.generation, thresholds=THRESHOLDS)
 
 
-def run(index, bank, required, *, cached=True, plan_text="person"):
+def run(index, bank, required, *, cached=True, plan_text="person", min_crop_height=0):
     if not cached:
         index._vector_cache_disabled_until = time.monotonic() + 3600
     plan = semantic_query_plan(plan_text)
     return index.search(
         encode_text(list(plan.prompts.values())), IDENTITY,
-        query_plan=plan, attributes=SemanticAttributeQuery(bank, tuple(required)),
+        query_plan=plan,
+        attributes=SemanticAttributeQuery(bank, tuple(required), min_crop_height),
     )
 
 
@@ -128,15 +129,47 @@ def test_hits_are_tagged_only_for_person_crops(index, bank, cached):
     assert all(not name.startswith("attribute:") for name in hits[1].component_scores)
 
 
-def test_composed_query_path_applies_attribute_filter(index, bank):
-    hits = run(index, bank, ["trousers"], plan_text="white delivery truck")
+@pytest.mark.parametrize("cached", [True, False])
+def test_composed_query_path_applies_attribute_filter(index, bank, cached):
+    hits = run(index, bank, ["trousers"], plan_text="white delivery truck", cached=cached)
     assert {hit.event_id for hit in hits} == {5}
 
 
-def test_attribute_filter_respects_operator_label_corrections(index, bank):
+@pytest.mark.parametrize("cached", [True, False])
+def test_crops_below_the_calibrated_height_are_neither_matched_nor_tagged(index, bank, cached):
+    # Person boxes in the fixture are 40 px tall.
+    assert run(index, bank, ["hat"], cached=cached, min_crop_height=41) == []
+    assert {hit.event_id for hit in run(index, bank, ["hat"], cached=cached, min_crop_height=40)} == {1, 5}
+    hits = {hit.event_id: hit for hit in run(index, bank, [], cached=cached, min_crop_height=41)}
+    assert hits[1].attributes is None and hits[5].attributes is None
+
+
+def add_scene_tables(index, overrides):
+    """Minimal scene tables so the effective-label rewrite actually runs."""
     with sqlite3.connect(index.database_path) as connection:
-        connection.execute("update semantic_embeddings set object_label='dog' where event_id=1")
-    assert {hit.event_id for hit in run(index, bank, ["hat"])} == {5}
+        connection.execute("create table scene_objects (id integer primary key, label_override text)")
+        connection.execute("create table scene_observations (id text primary key, object_id integer, snapshot_path text)")
+        for number, (observation_id, label) in enumerate(overrides.items(), start=1):
+            connection.execute("insert into scene_objects values (?, ?)", (number, label))
+            connection.execute("insert into scene_observations values (?, ?, '')", (observation_id, number))
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_filter_uses_operator_corrected_labels_case_insensitively(index, bank, cached):
+    index.upsert([
+        SemanticEvidence(6, "gate", "2026-01-01T00:00:06+00:00", "object_crop", "scene:a", "6.jpg", "dog",
+                         (0, 0, 10, 40), observation_id="obs-a"),
+    ], np.stack([crop("hat", "shorts")]), IDENTITY)
+    index.upsert([
+        SemanticEvidence(2, "gate", "2026-01-01T00:00:02+00:00", "object_crop", "scene:b", "2b.jpg", "person",
+                         (0, 0, 10, 40), observation_id="obs-b"),
+    ], np.stack([crop("hat", "trousers")]), IDENTITY)
+    # A dog corrected to "Person" becomes searchable; a person corrected to "Dog" does not.
+    add_scene_tables(index, {"obs-a": " Person", "obs-b": "Dog"})
+    hits = run(index, bank, ["hat"], cached=cached)
+    assert {hit.event_id for hit in hits} == {1, 5, 6}
+    tagged = {hit.event_id: hit for hit in run(index, bank, [], cached=cached)}
+    assert set(tagged[6].attributes) >= {"hat", "shorts"}
 
 
 def test_mismatched_prototypes_are_rejected(index):
@@ -252,6 +285,38 @@ def test_default_calibration_path_sits_beside_the_database(index, tmp_path):
     assert service._attribute_calibration_path() == index.database_path.parent / "semantic-attributes.json"
 
 
+def test_bank_failure_keeps_plain_search_working_and_backs_off(index, tmp_path):
+    service = make_service(index, tmp_path)
+    write_calibration(tmp_path / "attrs.json")
+    attempts = []
+
+    def failing_encode(texts):
+        if len(texts) > 10:
+            attempts.append(len(texts))
+            raise RuntimeError("encoder worker crashed")
+        return encode_text(texts)
+
+    service.encoder.encode_text = failing_encode
+    hits = service.search_text("person")
+    assert hits and all(hit.attributes is None for hit in hits)
+    service.search_text("person")
+    assert len(attempts) == 1, "a failed prompt encode is not retried on every search"
+    assert service._attribute_status(IDENTITY)["state"] == "error"
+    with pytest.raises(RuntimeError, match="temporarily unavailable"):
+        service.search_text("", attributes=["hat"])
+
+
+def test_service_applies_the_calibrated_minimum_crop_height(index, tmp_path):
+    service = make_service(index, tmp_path)
+    path = tmp_path / "attrs.json"
+    write_calibration(path)
+    payload = json.loads(path.read_text())
+    payload["min_crop_height"] = 48
+    path.write_text(json.dumps(payload))
+    assert service.search_text("", attributes=["hat"]) == []
+    assert all(hit.attributes is None for hit in service.search_text("person"))
+
+
 def test_status_includes_attribute_state(index, tmp_path):
     service = make_service(index, tmp_path)
     write_calibration(tmp_path / "attrs.json")
@@ -289,9 +354,9 @@ def hit(**overrides):
 def test_route_passes_attributes_and_returns_tags():
     search_text = Mock(return_value=[hit()])
     handler = make_text_handler(search_text)
-    payload = handler(SemanticSearchRequest(query="", attributes=["hat", "hat"]))
-    assert search_text.call_args.kwargs["attributes"] == ["hat", "hat"]
-    assert payload["attributes"] == ["hat"]
+    payload = handler(SemanticSearchRequest(query="", attributes=["hat", " hat ", "shorts"]))
+    assert search_text.call_args.kwargs["attributes"] == ["hat", "shorts"]
+    assert payload["attributes"] == ["hat", "shorts"]
     assert payload["results"][0]["attributes"] == {"hat": 0.81}
 
 
@@ -312,4 +377,6 @@ def test_route_maps_attribute_errors_to_bad_request():
 def test_request_needs_a_query_or_attributes():
     with pytest.raises(ValidationError):
         SemanticSearchRequest(query="   ")
+    with pytest.raises(ValidationError):
+        SemanticSearchRequest(query="", attributes=["  "])
     assert SemanticSearchRequest(attributes=["hat"]).query == ""

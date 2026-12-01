@@ -286,8 +286,22 @@ report from `semantic-attributes.json` beside the database, or from
 file without a restart. The file is tied to one model generation and to each
 group's prompts: after changing the Smart Search model, calibrate again. The
 `attributes` section of `GET /api/semantic-search/status` reports `ready`,
-`missing`, `invalid`, `model_mismatch`, `uncalibrated`, `waiting` or `off`, with
+`missing`, `invalid`, `model_mismatch`, `uncalibrated`, `waiting`, `error` or `off`, with
 the calibrated attributes grouped for display.
+
+What calibration covers, and therefore what the precision figures describe:
+
+- Person boxes shorter than `--min-crop-height` (48 px by default) are left
+  out of the sample. The report records that height and search applies it:
+  smaller people are neither matched nor tagged. Every merged run must use
+  the same height.
+- Crops labelled "can't tell" or "not a person" are left out of the precision
+  estimate, so expect lower precision on crops a person could not judge, and
+  on detector false positives labelled `person`.
+- `--camera` limits the sample, but thresholds apply to every camera; sample
+  all cameras that should use attribute search.
+- The threshold is chosen and its precision estimated on the same labels, so
+  the reported precision is somewhat optimistic for small samples.
 
 Use **Person attribute filters** in the same settings card to turn the feature
 off. Like all Smart Search results, attribute matches are a visual estimate,

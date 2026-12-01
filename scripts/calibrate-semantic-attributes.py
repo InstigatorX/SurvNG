@@ -600,10 +600,13 @@ def attribute_report(
         "minimum_specificity": minimum_specificity,
         "labelled_crops": sum(1 for sid in labels if str(sid) in by_id),
         "rejected_crops": sum(1 for sid, own in labels.items() if str(sid) in by_id and own.get(REJECT_LABEL) is True),
+        "min_crop_height": int(sample.get("min_crop_height") or 0),
         "attributes": attributes,
         "thresholds": thresholds,
+        # Every evaluated attribute, so merge can tell current prompts from
+        # stale ones even for attributes this run hid.
         "attribute_fingerprints": {
-            name: value for name, value in sample_fingerprints(sample).items() if name in thresholds
+            name: value for name, value in sample_fingerprints(sample).items() if name in attributes
         },
     }
 
@@ -708,7 +711,9 @@ def merge_reports(reports: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str,
     Each attribute comes from the run with the most labelled positives for
     it (a later run wins a tie), whether or not that run enabled it. Picking
     whichever run happens to enable an attribute would favour lucky samples
-    and overstate its precision.
+    and overstate its precision. Runs whose prompts for that attribute are
+    still current are preferred over runs with changed prompts, whose
+    thresholds SurvNG would discard anyway.
     """
     if not reports:
         raise SystemExit("merge needs at least one report")
@@ -720,12 +725,21 @@ def merge_reports(reports: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str,
             raise SystemExit(f"{name} is for a different Smart Search model generation")
         if float(report.get("temperature") or 0) != float(first.get("temperature") or 0):
             raise SystemExit(f"{name} used a different temperature")
+        if int(report.get("min_crop_height") or 0) != int(first.get("min_crop_height") or 0):
+            raise SystemExit(
+                f"{name} used a different minimum crop height; sample every run with the same --min-crop-height"
+            )
+    expected = attribute_fingerprints(DEFAULT_PERSON_ATTRIBUTES, float(first.get("temperature") or 0))
+
+    def rank(report: Mapping[str, Any], attribute: str) -> tuple[bool, int]:
+        current = (report.get("attribute_fingerprints") or {}).get(attribute) == expected.get(attribute)
+        return current, int(report["attributes"][attribute].get("positives") or 0)
+
     chosen: dict[str, tuple[int, str, Mapping[str, Any]]] = {}
     for position, (name, report) in enumerate(reports):
-        for attribute, entry in (report.get("attributes") or {}).items():
+        for attribute in report.get("attributes") or {}:
             current = chosen.get(attribute)
-            positives = int(entry.get("positives") or 0)
-            if current is None or positives >= int(current[2]["attributes"][attribute].get("positives") or 0):
+            if current is None or rank(report, attribute) >= rank(current[2], attribute):
                 chosen[attribute] = (position, name, report)
     attributes: dict[str, Any] = {}
     thresholds: dict[str, float] = {}
@@ -742,6 +756,7 @@ def merge_reports(reports: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str,
         "rule": ATTRIBUTE_RULE,
         "generation": first["generation"],
         "temperature": first["temperature"],
+        "min_crop_height": int(first.get("min_crop_height") or 0),
         "sources": [name for name, _report in reports],
         "attributes": attributes,
         "thresholds": thresholds,

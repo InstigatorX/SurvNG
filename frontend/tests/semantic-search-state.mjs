@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   addSemanticSearchHistory,
+  availableSemanticAttributes,
   clearSemanticSearchSession,
   normalizeSemanticAttributes,
   semanticAttributeGroups,
@@ -80,6 +81,10 @@ const readyStatus = { attributes: { state: "ready", groups: [
 assert.deepEqual(semanticAttributeGroups(readyStatus).map((group) => group.key), ["gender"]);
 assert.deepEqual(semanticAttributeGroups({ attributes: { state: "missing", groups: readyStatus.attributes.groups } }), []);
 assert.deepEqual(semanticAttributeGroups(null), []);
+// Remembered or bookmarked filters the server no longer offers are dropped.
+assert.deepEqual(availableSemanticAttributes(semanticAttributeGroups(readyStatus), ["hat", "female", "male"]), ["female", "male"]);
+assert.deepEqual(availableSemanticAttributes(semanticAttributeGroups({ attributes: { state: "model_mismatch" } }), ["female"]), []);
+assert.deepEqual(availableSemanticAttributes([], ["female"]), []);
 const labels = semanticAttributeLabels(semanticAttributeGroups(readyStatus));
 assert.equal(semanticSearchSummary("red jacket", ["female"], labels), "“red jacket” · Female");
 assert.equal(semanticSearchSummary("", ["female", "male"], labels), "Female, Male");

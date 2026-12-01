@@ -342,6 +342,10 @@
     display: none;
   }
 
+  .search-attribute-panel>.search-attribute-heading {
+    display: grid;
+  }
+
   .search-history-panel {
     display: grid;
     grid-auto-flow: column;

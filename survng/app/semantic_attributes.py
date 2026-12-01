@@ -217,6 +217,35 @@ class AttributeBank:
         """Reported attributes that have a calibrated threshold."""
         return tuple(name for name in self.reported if name in self.thresholds)
 
+    def restricted(self, attributes: Sequence[str]) -> "AttributeBank":
+        """A bank holding only the groups of ``attributes``.
+
+        Groups are scored independently, so a filter needs only its own
+        groups' prototypes; this keeps the full-generation multiply small.
+        """
+        wanted = {self.group_for(name).key for name in attributes}
+        groups = tuple(group for group in self.groups if group.key in wanted)
+        rows: list[int] = []
+        columns: list[tuple[str, str]] = []
+        group_slices: dict[str, slice] = {}
+        for group in groups:
+            source = self.group_slices[group.key]
+            group_slices[group.key] = slice(len(columns), len(columns) + (source.stop - source.start))
+            rows.extend(range(source.start, source.stop))
+            columns.extend(self.columns[source])
+        return AttributeBank(
+            generation=self.generation,
+            groups=groups,
+            columns=tuple(columns),
+            prototypes=self.prototypes[rows],
+            group_slices=group_slices,
+            temperature=self.temperature,
+            thresholds={
+                name: value for name, value in self.thresholds.items()
+                if any(name in group.reported for group in groups)
+            },
+        )
+
 
 def _normalize_rows(value: np.ndarray) -> np.ndarray:
     matrix = np.asarray(value, dtype=np.float32)
@@ -380,6 +409,9 @@ class AttributeCalibration:
     temperature: float
     thresholds: Mapping[str, float]
     fingerprints: Mapping[str, str]
+    # Person boxes shorter than this (pixels, snapshot coordinates) were not
+    # calibrated, so search neither filters nor tags them.
+    min_crop_height: int = 0
 
     def current_thresholds(self, groups: Sequence[AttributeGroup]) -> tuple[dict[str, float], list[str]]:
         """Thresholds whose prompts still match ``groups``, and stale names."""
@@ -428,7 +460,10 @@ def parse_attribute_calibration(payload: object) -> AttributeCalibration:
             raise AttributeCalibrationError(f"threshold for {name} is invalid")
         thresholds[str(name)] = number
     fingerprints = {str(name): str(value) for name, value in raw_fingerprints.items()}
-    return AttributeCalibration(generation, temperature, thresholds, fingerprints)
+    raw_height = payload.get("min_crop_height", 0)
+    if isinstance(raw_height, bool) or not isinstance(raw_height, int) or raw_height < 0:
+        raise AttributeCalibrationError("calibration minimum crop height is invalid")
+    return AttributeCalibration(generation, temperature, thresholds, fingerprints, raw_height)
 
 
 def load_attribute_calibration(path: Path) -> AttributeCalibration:

@@ -12,7 +12,7 @@ import itertools
 import multiprocessing
 import time
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Callable
@@ -129,15 +129,18 @@ class SemanticSearchHit:
 
 @dataclass(frozen=True)
 class SemanticAttributeQuery:
-    """Person attributes to score (and optionally require) during a search.
+    """Person attributes to require during a search and to tag hits with.
 
-    The bank's prototypes join the query matrix, so attribute similarities
-    come from the same multiply as the prompt scores. ``required`` restricts
-    results to person crops carrying every requested attribute group.
+    For ``required`` attributes, only their groups' prototypes join the query
+    matrix, so the filter comes from the same multiply as the prompt scores.
+    Returned person hits are tagged from their own vectors afterwards. Person
+    boxes shorter than ``min_crop_height`` were outside the calibration and
+    are neither matched nor tagged.
     """
 
     bank: AttributeBank
     required: tuple[str, ...] = ()
+    min_crop_height: int = 0
 
 
 @dataclass(frozen=True)
@@ -981,9 +984,15 @@ class SemanticIndex:
             raise ValueError("semantic query dimensions do not match the model")
         attribute_offset = len(component_names)
         if attributes is not None:
-            prototypes = np.asarray(attributes.bank.prototypes, dtype=np.float32)
-            if prototypes.ndim != 2 or prototypes.shape[1] != identity.dimensions:
+            full_prototypes = np.asarray(attributes.bank.prototypes, dtype=np.float32)
+            if full_prototypes.ndim != 2 or full_prototypes.shape[1] != identity.dimensions:
                 raise ValueError("attribute prototypes do not match the model")
+        filter_bank = (
+            attributes.bank.restricted(attributes.required)
+            if attributes is not None and attributes.required else None
+        )
+        if filter_bank is not None:
+            prototypes = np.asarray(filter_bank.prototypes, dtype=np.float32)
             query = np.vstack((query, prototypes))
             component_names = component_names + tuple(
                 f"attribute:{index}" for index in range(prototypes.shape[0])
@@ -1027,13 +1036,17 @@ class SemanticIndex:
         if end_at:
             clauses.append("captured_at <= ?")
             parameters.append(str(end_at))
-        required_attributes = attributes.required if attributes is not None else ()
-        if required_attributes:
-            # Attributes describe a person crop; the label clause below is
-            # rewritten to the effective (operator-corrected) label.
+        if filter_bank is not None and attributes is not None:
+            # Attributes describe a calibrated person crop. The person-label
+            # clause is added below, once the effective label is known.
             clauses.append("source_kind = 'object_crop'")
-            clauses.append("object_label in (?)")
-            parameters.append("person")
+            if attributes.min_crop_height > 0:
+                clauses.append(
+                    "(case when json_valid(bbox_json) then "
+                    "json_extract(bbox_json, '$[3]') - json_extract(bbox_json, '$[1]') "
+                    "else -1 end) >= ?"
+                )
+                parameters.append(int(attributes.min_crop_height))
         with self._cache_lock, self._connect() as connection:
             connection.execute("begin")
             columns = {row[1] for row in connection.execute("pragma table_info(events)")}
@@ -1064,6 +1077,11 @@ class SemanticIndex:
                 retained = ("(observation_id<>'' and exists(select 1 from scene_observations o "
                             "where o.id=semantic_embeddings.observation_id and o.snapshot_path=semantic_embeddings.image_path))")
                 clauses.append(f"({current} or {retained})" if has_scene_observations else current)
+            if filter_bank is not None:
+                # Operator corrections are free text; compare like tagging does.
+                # Appended last so its parameter stays last.
+                clauses.append(f"lower(trim({effective_label})) = ?")
+                parameters.append("person")
             selected_columns = (
                 "id,event_id,camera_id,captured_at,source_kind,source_key,"
                 "image_path,bbox_json,observation_id,"
@@ -1096,10 +1114,12 @@ class SemanticIndex:
                     all_components = np.concatenate((
                         all_components, np.stack(extra_components),
                     ))
-                if required_attributes:
+                if filter_bank is not None:
                     # Drop rows without the requested attributes before the
                     # ranked walk, so the top-k is taken among matches only.
-                    keep = self._attribute_rows(attributes, all_components[:, attribute_offset:])
+                    keep = self._attribute_rows(
+                        filter_bank, attributes.required, all_components[:, attribute_offset:],
+                    )
                     scored_ids = scored_ids[keep]
                     all_components = all_components[keep]
                 marks["score"] = time.perf_counter()
@@ -1207,8 +1227,10 @@ class SemanticIndex:
                     if component_batches
                     else np.empty((0, len(component_names)), dtype=np.float32)
                 )
-                if required_attributes and len(candidates):
-                    keep = self._attribute_rows(attributes, component_matrix[:, attribute_offset:])
+                if filter_bank is not None and len(candidates):
+                    keep = self._attribute_rows(
+                        filter_bank, attributes.required, component_matrix[:, attribute_offset:],
+                    )
                     candidates = [row for row, kept in zip(candidates, keep.tolist(), strict=True) if kept]
                     component_matrix = component_matrix[keep]
             marks["database"] = time.perf_counter()
@@ -1221,12 +1243,6 @@ class SemanticIndex:
             })
         if not candidates:
             return []
-        person_attribute_scores: dict[str, np.ndarray] | None = None
-        if attributes is not None:
-            person_attribute_scores = gated_probabilities(
-                attributes.bank,
-                class_probabilities(attributes.bank, component_matrix[:, attribute_offset:]),
-            )
         component_indexes = {name: index for index, name in enumerate(component_names)}
         full_scores = component_matrix[:, component_indexes["full"]]
         if plan.composed:
@@ -1259,6 +1275,7 @@ class SemanticIndex:
             best_rank = float(rank_scores.max())
         ordered = np.argsort(rank_scores)[::-1]
         hits: list[SemanticSearchHit] = []
+        tag_rows: list[tuple[int, int]] = []
         seen_event_ids: set[int] = set()
         for candidate_index in ordered:
             if not bool(eligible[candidate_index]):
@@ -1289,15 +1306,14 @@ class SemanticIndex:
                 for name, index in component_indexes.items()
                 if name == "full" or name in plan.required
             }
-            hit_attributes: dict[str, float] | None = None
             if (
-                person_attribute_scores is not None
+                attributes is not None
                 and str(row["source_kind"]) == "object_crop"
                 and str(row["search_object_label"]).strip().lower() == "person"
+                and bbox is not None
+                and bbox[3] - bbox[1] >= attributes.min_crop_height
             ):
-                hit_attributes = attribute_tags(
-                    attributes.bank, person_attribute_scores, int(candidate_index),
-                )
+                tag_rows.append((len(hits), int(row["id"])))
             hits.append(SemanticSearchHit(
                 event_id=event_id, camera_id=str(row["camera_id"]),
                 captured_at=str(row["captured_at"]), source_kind=str(row["source_kind"]),
@@ -1307,14 +1323,53 @@ class SemanticIndex:
                 match_strength=match_strength,
                 component_scores=component_scores,
                 observation_id=str(row["observation_id"]),
-                attributes=hit_attributes,
             ))
             seen_event_ids.add(event_id)
             if len(hits) >= max(1, min(int(limit), 500)):
                 break
+        if attributes is not None and tag_rows:
+            hits = self._tag_person_hits(hits, tag_rows, attributes.bank, identity)
         if timing is not None:
             timing["rank_ms"] = (time.perf_counter() - marks["database"]) * 1000.0
         return hits
+
+    def _tag_person_hits(
+        self,
+        hits: list[SemanticSearchHit],
+        tag_rows: Sequence[tuple[int, int]],
+        bank: AttributeBank,
+        identity: SemanticModelIdentity,
+    ) -> list[SemanticSearchHit]:
+        """Tag returned person hits from their own stored vectors.
+
+        Only the (at most a few hundred) returned rows are scored, so a plain
+        search pays nothing for attributes over the rest of the generation.
+        """
+        row_ids = [row_id for _position, row_id in tag_rows]
+        with self._connect() as connection:
+            rows = connection.execute(
+                "select id, embedding_size, embedding_blob from semantic_embeddings "
+                f"where id in ({','.join('?' for _ in row_ids)})",
+                row_ids,
+            ).fetchall()
+        vectors: dict[int, np.ndarray] = {}
+        for row in rows:
+            raw = row["embedding_blob"]
+            size = int(row["embedding_size"] or 0)
+            if size != identity.dimensions or not isinstance(raw, bytes) or len(raw) != size * 2:
+                continue
+            vector = np.frombuffer(raw, dtype=np.float16).astype(np.float32)
+            if np.all(np.isfinite(vector)):
+                vectors[int(row["id"])] = vector
+        present = [(position, row_id) for position, row_id in tag_rows if row_id in vectors]
+        if not present:
+            return hits
+        matrix = normalized_matrix(np.stack([vectors[row_id] for _position, row_id in present]))
+        scores = gated_probabilities(bank, class_probabilities(bank, matrix @ bank.prototypes.T))
+        tagged = list(hits)
+        for index, (position, _row_id) in enumerate(present):
+            tagged[position] = replace(tagged[position], attributes=attribute_tags(bank, scores, index))
+        return tagged
 
     def _validation_batches(self, total: int, first: int) -> Iterator[tuple[int, int]]:
         """Grow validation batches from what the caller needs to the bulk size.
@@ -1331,14 +1386,14 @@ class SemanticIndex:
             size = min(self.VECTOR_LOAD_BATCH_ROWS, size * 4)
 
     @staticmethod
-    def _attribute_rows(attributes: SemanticAttributeQuery, similarities: np.ndarray) -> np.ndarray:
+    def _attribute_rows(
+        bank: AttributeBank, required: Sequence[str], similarities: np.ndarray,
+    ) -> np.ndarray:
         """Boolean mask of rows carrying every required attribute group."""
         if len(similarities) == 0:
             return np.zeros(0, dtype=bool)
-        scores = gated_probabilities(
-            attributes.bank, class_probabilities(attributes.bank, similarities),
-        )
-        return attribute_mask(attributes.bank, scores, attributes.required)
+        scores = gated_probabilities(bank, class_probabilities(bank, similarities))
+        return attribute_mask(bank, scores, required)
 
     def _composed_candidates(
         self,
@@ -3059,6 +3114,8 @@ class SemanticMediaUnavailable(RuntimeError):
 class SemanticSearchService(DisabledSemanticSearch):
     """Low-priority asynchronous incident indexer and text search service."""
 
+    ATTRIBUTE_BANK_RETRY_SECONDS = 60.0
+
     def __init__(self, config: SemanticSearchConfig, index: SemanticIndex, model_dir: Path, manifest: dict[str, Any]) -> None:
         super().__init__(config, index)
         self.model_dir = model_dir
@@ -3096,6 +3153,8 @@ class SemanticSearchService(DisabledSemanticSearch):
         self._attribute_calibration_error = ""
         self._attribute_bank: AttributeBank | None = None
         self._attribute_bank_key: tuple[Any, ...] | None = None
+        self._attribute_bank_retry_at = 0.0
+        self._attribute_bank_error = ""
 
     def start(self, event_store: Any, storage_dir: Path, media_storage: MediaStorageRegistry | None = None) -> None:
         with self._lifecycle_lock:
@@ -4186,18 +4245,41 @@ class SemanticSearchService(DisabledSemanticSearch):
         key = (identity.generation, calibration.temperature, tuple(sorted(thresholds.items())))
         bank = self._attribute_bank if self._attribute_bank_key == key else None
         if bank is None:
-            bank = build_attribute_bank(
-                encoder.encode_text,
-                identity.generation,
-                temperature=calibration.temperature,
-                thresholds=thresholds,
-            )
+            now = time.monotonic()
+            if now < self._attribute_bank_retry_at:
+                return self._attribute_bank_unavailable(requested)
+            try:
+                bank = build_attribute_bank(
+                    encoder.encode_text,
+                    identity.generation,
+                    temperature=calibration.temperature,
+                    thresholds=thresholds,
+                )
+            except Exception as exc:
+                # Attribute prompts are an addition to search: a failure here
+                # must not fail plain searches, and is retried with backoff
+                # rather than on every search while holding the encoder lock.
+                self._attribute_bank_retry_at = now + self.ATTRIBUTE_BANK_RETRY_SECONDS
+                self._attribute_bank_error = type(exc).__name__
+                LOGGER.warning(
+                    "person attribute prompts could not be encoded (%s); retrying in %.0f s",
+                    type(exc).__name__, self.ATTRIBUTE_BANK_RETRY_SECONDS,
+                )
+                return self._attribute_bank_unavailable(requested)
             self._attribute_bank = bank
             self._attribute_bank_key = key
-        return SemanticAttributeQuery(bank, tuple(requested))
+            self._attribute_bank_error = ""
+        return SemanticAttributeQuery(bank, tuple(requested), calibration.min_crop_height)
+
+    def _attribute_bank_unavailable(self, requested: Sequence[str]) -> None:
+        if requested:
+            raise RuntimeError("Person attributes are temporarily unavailable.")
+        return None
 
     def _attribute_status(self, identity: SemanticModelIdentity | None) -> dict[str, Any]:
         state, detail, _calibration, thresholds, stale = self._attribute_thresholds(identity)
+        if state == "ready" and time.monotonic() < self._attribute_bank_retry_at:
+            state, detail, thresholds = "error", "Person attribute prompts could not be encoded; retrying shortly.", {}
         return {
             "state": state,
             "detail": detail,

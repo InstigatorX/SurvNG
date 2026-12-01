@@ -33,6 +33,9 @@ class SemanticSearchRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_query_or_attributes(self) -> "SemanticSearchRequest":
+        self.attributes = list(dict.fromkeys(
+            value.strip() for value in self.attributes if value.strip()
+        ))
         if not self.query.strip() and not self.attributes:
             raise ValueError("describe what to find or choose a person attribute")
         return self
@@ -295,7 +298,7 @@ def create_semantic_router(deps: SemanticRouteDependencies) -> SemanticRouteBund
             results = hydrate_results(active_manager, hits, maximum)
             return {
                 "query": request.query.strip(),
-                "attributes": list(dict.fromkeys(request.attributes)),
+                "attributes": request.attributes,
                 "count": len(results),
                 "results": results,
             }

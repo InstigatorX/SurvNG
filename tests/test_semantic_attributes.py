@@ -227,3 +227,25 @@ def test_calibration_finds_precision_threshold():
 def test_calibration_refuses_thin_or_unreachable_targets():
     assert calibrate_threshold(np.ones(10), np.ones(10, dtype=bool)) is None
     assert calibrate_threshold(np.linspace(1, 0, 50), np.arange(50) % 2 == 1, target_precision=0.99) is None
+
+
+def test_restricted_bank_scores_like_the_full_bank(bank):
+    vectors = np.stack([crop("hat", "shorts"), crop("helmet", "trousers"), crop("bare_head", "shorts")])
+    small = bank.restricted(["hat", "shorts"])
+    assert [group.key for group in small.groups] == ["headwear", "lower_clothing"]
+    assert small.prototypes.shape[0] == 7
+    assert set(small.thresholds) == {"hat", "helmet", "hood", "trousers", "shorts", "skirt_dress"}
+    full_mask = attribute_mask(bank, score_attributes(bank, vectors), ["hat", "shorts"])
+    small_mask = attribute_mask(small, score_attributes(small, vectors), ["hat", "shorts"])
+    assert full_mask.tolist() == small_mask.tolist() == [True, False, False]
+
+
+@pytest.mark.parametrize("height", [-1, "48", 4.5, True])
+def test_invalid_minimum_crop_height_is_rejected(height):
+    with pytest.raises(AttributeCalibrationError, match="crop height"):
+        parse_attribute_calibration(calibration_payload(min_crop_height=height))
+
+
+def test_minimum_crop_height_defaults_to_zero():
+    assert parse_attribute_calibration(calibration_payload()).min_crop_height == 0
+    assert parse_attribute_calibration(calibration_payload(min_crop_height=48)).min_crop_height == 48

@@ -32,6 +32,13 @@ export function semanticAttributeGroups(status) {
     .filter((group) => group.key && group.attributes.length);
 }
 
+// Keep only attributes the server currently offers, so a bookmarked or
+// remembered filter cannot be sent once its calibration is gone.
+export function availableSemanticAttributes(groups, selected) {
+  const offered = new Set((groups || []).flatMap((group) => (group.attributes || []).map((item) => item.key)));
+  return normalizeSemanticAttributes(selected).filter((key) => offered.has(key));
+}
+
 export function semanticAttributeLabels(groups) {
   const labels = new Map();
   for (const group of groups || []) {

@@ -350,7 +350,7 @@ def test_group_winner_scores_refuse_ambiguous_old_samples():
         calibration.group_winner_scores(group, {"probabilities": {"a": 0.5}})
 
 
-def test_report_emits_rule_and_fingerprints_for_enabled_attributes():
+def test_report_emits_rule_fingerprints_and_crop_height():
     scores = {}
     labels = {}
     for number in range(40):
@@ -365,7 +365,10 @@ def test_report_emits_rule_and_fingerprints_for_enabled_attributes():
     from survng.app.semantic_attributes import ATTRIBUTE_RULE, parse_attribute_calibration
 
     assert report["rule"] == ATTRIBUTE_RULE
-    assert report["attribute_fingerprints"] == {"backpack": "fp-bag"}
+    # Every evaluated attribute keeps its fingerprint, enabled or not.
+    assert report["attribute_fingerprints"] == {"backpack": "fp-bag", "hat": "fp-head", "helmet": "fp-head"}
+    assert report["thresholds"].keys() == {"backpack"}
+    assert report["min_crop_height"] == 0
     parsed = parse_attribute_calibration(report)
     assert parsed.thresholds == report["thresholds"]
 
@@ -430,3 +433,23 @@ def test_merge_refuses_incompatible_reports(other, message):
     report = _report(hat=(42, 0.5))
     with pytest.raises(SystemExit, match=message):
         calibration.merge_reports([("a", report), ("b", {**report, **other})])
+
+
+def test_merge_prefers_runs_whose_prompts_are_current():
+    from survng.app.semantic_attributes import DEFAULT_PERSON_ATTRIBUTES, attribute_fingerprints
+
+    current = attribute_fingerprints(DEFAULT_PERSON_ATTRIBUTES, 50.0)["hat"]
+    stale_run = _report(hat=(40, 0.5))  # more positives, but old prompts
+    current_run = _report(hat=(25, 0.6))
+    current_run["attribute_fingerprints"]["hat"] = current
+    merged = calibration.merge_reports([("stale", stale_run), ("current", current_run)])
+    assert merged["attributes"]["hat"]["source"] == "current"
+    assert merged["thresholds"] == {"hat": 0.6}
+
+
+def test_merge_requires_one_minimum_crop_height():
+    first = {**_report(hat=(40, 0.5)), "min_crop_height": 48}
+    second = {**_report(hat=(25, 0.6)), "min_crop_height": 32}
+    with pytest.raises(SystemExit, match="minimum crop height"):
+        calibration.merge_reports([("a", first), ("b", second)])
+    assert calibration.merge_reports([("a", first), ("b", {**second, "min_crop_height": 48})])["min_crop_height"] == 48

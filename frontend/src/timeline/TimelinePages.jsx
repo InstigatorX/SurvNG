@@ -50,7 +50,7 @@ import { AllCamerasGrid } from "./AllCamerasGrid.jsx";
 import { expectedTimelineCameras, filteredTimelineCameras, invalidateTimelineIdentityCache, mergeTimelineIncidentIdentity, normalizedTimelinePlaybackRate, parseTimelineView, resolveTimelineHeroCameraId, timelineEventMatchesFilter, timelineEvidenceWindow, timelineIdentityDetailEventId, timelineIncidentIncludesEvent, timelineNearbyRadiusSeconds, timelinePlayheadInComfortZone, timelineViewport, TIMELINE_PLAYBACK_RATES } from "../timelineWorkspace.mjs";
 import { SpeechSearchWorkspace } from "../search/SpeechSearchResults.jsx";
 import { speechSearchMode } from "../speechSettings.mjs";
-import { addSemanticSearchHistory, clearSemanticSearchSession, normalizeSemanticAttributes, readSemanticSearchHistory, readSemanticSearchSession, semanticAttributeGroups, semanticAttributeLabels, semanticSearchResultsForCamera, semanticSearchSummary, toggleSemanticAttribute, writeSemanticSearchHistory, writeSemanticSearchSession } from "../semanticSearchState.mjs";
+import { addSemanticSearchHistory, availableSemanticAttributes, clearSemanticSearchSession, normalizeSemanticAttributes, readSemanticSearchHistory, readSemanticSearchSession, semanticAttributeGroups, semanticAttributeLabels, semanticSearchResultsForCamera, semanticSearchSummary, toggleSemanticAttribute, writeSemanticSearchHistory, writeSemanticSearchSession } from "../semanticSearchState.mjs";
 import {
   clearVisualSearchTrail,
   readVisualSearchTrail,
@@ -501,10 +501,16 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   );
   const attributeGroups = useMemo(() => semanticAttributeGroups(status), [status]);
   const attributeLabels = useMemo(() => semanticAttributeLabels(attributeGroups), [attributeGroups]);
-  const attributeNotice = ["invalid", "model_mismatch", "uncalibrated"].includes(status?.attributes?.state)
+  const attributeNotice = ["invalid", "model_mismatch", "uncalibrated", "error"].includes(status?.attributes?.state)
     ? status.attributes.detail || "Person attributes need a new calibration."
     : "";
   const submittedSummary = semanticSearchSummary(submittedQuery, submittedAttributes, attributeLabels);
+  useEffect(() => {
+    // Once status is known, drop selections the server no longer offers.
+    if (!status) return;
+    setAttributes((current) => availableSemanticAttributes(attributeGroups, current));
+    setSubmittedAttributes((current) => availableSemanticAttributes(attributeGroups, current));
+  }, [attributeGroups, status]);
 
   async function loadSearchSetup() {
     setSetupError("");
@@ -526,13 +532,14 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   }
   useEffect(() => { void loadSearchSetup(); }, []);
   useEffect(() => {
-    if (initialMode !== "visual" || initialSearchRunRef.current || restoredSearch || (!initialQueryText.trim() && !initialAttributes.length) || !status) return;
+    const usableAttributes = availableSemanticAttributes(semanticAttributeGroups(status), initialAttributes);
+    if (initialMode !== "visual" || initialSearchRunRef.current || restoredSearch || (!initialQueryText.trim() && !usableAttributes.length) || !status) return;
     initialSearchRunRef.current = true;
-    void runSearch(null, initialQueryText, initialCameraId, initialAttributes);
+    void runSearch(null, initialQueryText, initialCameraId, usableAttributes);
   }, [status]);
   useEffect(() => {
-    onAssistantContextChange?.({ page: "search", camera_id: cameraId, filters: { semantic_query: submittedQuery, semantic_attributes: submittedAttributes } });
-  }, [cameraId, onAssistantContextChange, submittedAttributes, submittedQuery]);
+    onAssistantContextChange?.({ page: "search", camera_id: cameraId, filters: { semantic_query: submittedQuery, semantic_attributes: semanticSearchSummary("", submittedAttributes, attributeLabels) } });
+  }, [attributeLabels, cameraId, onAssistantContextChange, submittedAttributes, submittedQuery]);
   useEffect(() => () => {
     const activeRequest = searchRequestRef.current;
     searchRequestRef.current = null;
@@ -543,7 +550,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     event?.preventDefault();
     const searchQuery = String(requestedQuery || "").trim();
     const searchCameraId = String(requestedCameraId || "");
-    const searchAttributes = normalizeSemanticAttributes(requestedAttributes);
+    const searchAttributes = availableSemanticAttributes(attributeGroups, requestedAttributes);
     if (!searchQuery && !searchAttributes.length) return;
     searchRequestRef.current?.abort();
     const controller = new AbortController();
@@ -669,7 +676,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
         {cameras.map((camera) => <button type="button" key={camera.id} className={cameraId === camera.id ? "active" : ""} onClick={() => selectCamera(camera.id)} disabled={loading} aria-pressed={cameraId === camera.id}><Camera size={16} /><span>{camera.name}</span><i className={camera.running ? "online" : ""} /></button>)}
       </div>
       {mode === "visual" && attributeGroups.length ? <section className="search-attribute-panel" aria-labelledby="search-attribute-title">
-        <div id="search-attribute-title" className="search-scope-heading"><strong>Person attributes</strong><small>Ticks in a group widen; groups narrow</small></div>
+        <div id="search-attribute-title" className="search-scope-heading search-attribute-heading"><strong>Person attributes</strong><small>Ticks in a group widen; groups narrow</small></div>
         {attributeGroups.map((group) => <div key={group.key} className="search-attribute-group" role="group" aria-labelledby={`search-attribute-${group.key}`}>
           <span id={`search-attribute-${group.key}`}>{group.label}</span>
           {group.attributes.map((item) => <label key={item.key}><input type="checkbox" checked={attributes.includes(item.key)} onChange={() => toggleAttribute(item.key)} disabled={loading} /><span>{item.label}</span></label>)}
