@@ -569,8 +569,16 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     setSubmittedAttributes(usable);
     // A search restored from this tab's session (even one with no results)
     // used the dropped filters; refresh it so heading, URL and results
-    // agree. Otherwise the initial search below runs with usable filters.
-    if (!restoredSearch && !results.length) return;
+    // agree. Otherwise the initial search below runs with usable filters,
+    // and when nothing is left to search, the URL drops the dead filters.
+    if (!restoredSearch && !results.length) {
+      if (!String(submittedQuery || "").trim() && !usable.length) {
+        const params = new URLSearchParams();
+        if (cameraId) params.set("camera", cameraId);
+        window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
+      }
+      return;
+    }
     if (submittedQuery || usable.length) void runSearch(null, submittedQuery, resultsCameraId, usable);
     else clearSearchResults();
   }, [attributeGroups, attributesSettled, mode, reconcileVersion, submittedAttributes]);

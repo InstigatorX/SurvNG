@@ -275,6 +275,21 @@ try {
     await page.close();
   }
 
+  // A URL filter that is not offered when the page loads is dropped from the
+  // URL too (the camera stays), and nothing is searched.
+  {
+    const harness = await openPage();
+    const { page, requests } = harness;
+    harness.statuses = ["nohat"];
+    await page.goto(`${base}?attr=hat&camera=gate`);
+    await page.getByRole("checkbox", { name: "Male", exact: true }).waitFor();
+    await page.waitForFunction(() => !new URL(location.href).searchParams.has("attr"));
+    assert.equal(search(page.url()), "?camera=gate");
+    assert.equal(requests.length, 0);
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
   // With restored results on screen, a refused camera change is replayed too.
   {
     const harness = await openPage();
