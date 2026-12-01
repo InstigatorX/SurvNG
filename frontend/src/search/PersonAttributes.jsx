@@ -31,11 +31,31 @@ export function PersonAttributeGroups({ groups, selected, onToggle, disabled = f
   </div>;
 }
 
-// Chips for the calibrated attributes a match carries. ``offered`` (a Set or
-// Map of keys) hides tags from an earlier calibration; omit it to show all.
-export function PersonAttributeChips({ attributes, labels, offered = null, variant = "card" }) {
+// The chip keys for a match, in display order: the attributes being filtered
+// on first (so a clipped row still shows them), then the rest. ``offered`` (a
+// Set or Map of keys) hides tags from an earlier calibration.
+export function personAttributeChipKeys(attributes, { offered = null, first = [] } = {}) {
   const keys = Object.keys(attributes || {}).filter((key) => !offered || offered.has(key));
+  const leading = first.filter((key) => keys.includes(key));
+  return [...leading, ...keys.filter((key) => !leading.includes(key))];
+}
+
+export function personAttributeChipText(keys, labels) {
+  return keys.map((key) => attributeLabel(labels, key)).join(", ");
+}
+
+// Chips for the calibrated attributes a match carries. The "card" variant is
+// a list under a result; the "hud" variant sits on a picture inside a button,
+// so it is plain inline text hidden from assistive technology (the button's
+// own label names the attributes instead) with the full list as a tooltip.
+export function PersonAttributeChips({ attributes, labels, offered = null, first = [], variant = "card" }) {
+  const keys = personAttributeChipKeys(attributes, { offered, first });
   if (!keys.length) return null;
+  if (variant === "hud") {
+    return <span className="person-attribute-chips hud" aria-hidden="true" title={personAttributeChipText(keys, labels)}>
+      {keys.map((key) => <span key={key}>{attributeLabel(labels, key)}</span>)}
+    </span>;
+  }
   return <ul className={`person-attribute-chips ${variant}`} aria-label="Person attributes">
     {keys.map((key) => <li key={key}>{attributeLabel(labels, key)}</li>)}
   </ul>;

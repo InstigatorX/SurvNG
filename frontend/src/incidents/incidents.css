@@ -1088,7 +1088,10 @@
 /* In the narrow pane the search box gives way to Reset and Search, and the
    line naming the active search (query and person attributes) wraps. */
 .incident-filter-pane .incident-semantic-search form {
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  /* Columns only for the buttons shown (Reset hides below 1220 px). */
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-auto-columns: auto;
+  grid-auto-flow: column;
 }
 
 .incident-filter-pane .incident-semantic-search>small {

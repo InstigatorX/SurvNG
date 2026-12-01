@@ -191,7 +191,7 @@
   list-style: none;
 }
 
-.person-attribute-chips li {
+.person-attribute-chips>* {
   border: 1px solid var(--line);
   border-radius: 999px;
   padding: 1px 7px;
@@ -212,7 +212,7 @@
   overflow: hidden;
 }
 
-.person-attribute-chips.hud li {
+.person-attribute-chips.hud>* {
   border-color: transparent;
   background: rgba(3, 4, 5, .42);
   color: #fff;

@@ -41,8 +41,8 @@ const STATES = {
   error: { state: "error", detail: "Person attribute prompts could not be encoded; retrying shortly.", groups: [] },
 };
 
-async function openPage() {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+async function openPage(viewport = { width: 1440, height: 900 }) {
+  const page = await browser.newPage({ viewport });
   page.setDefaultTimeout(10000);
   const harness = { page, statuses: ["ready"], posts: [], statusReads: 0, refuse: 0, errors: [] };
   page.on("pageerror", (error) => harness.errors.push(error.message));
@@ -72,6 +72,14 @@ async function openPage() {
   return harness;
 }
 
+// Poll a condition on the test side (requests seen by the mock).
+async function until(condition, message, timeout = 10000) {
+  const deadline = Date.now() + timeout;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out: ${message}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
 const shown = (page, text) => page.locator(".shown-bubble", { hasText: text });
 const tiles = (page) => page.locator("#incident-results .live-activity-item");
 const section = (page) => page.locator(".incident-filter-attributes");
@@ -107,13 +115,16 @@ try {
     assert.equal(posts[0].query, "");
     assert.deepEqual(posts[0].attributes, ["hat"]);
     assert.equal(await tiles(page).count(), 2);
-    assert.deepEqual(await tiles(page).first().locator(".person-attribute-chips li").allTextContents(), ["Male", "Hat"]);
+    // The attribute filtered on comes first, so a clipped row still shows it.
+    assert.deepEqual(await tiles(page).first().locator(".person-attribute-chips > span").allTextContents(), ["Hat", "Male"]);
+    assert.equal(await tiles(page).first().locator(".person-attribute-chips").getAttribute("title"), "Hat, Male");
+    assert.match(await tiles(page).first().locator(".live-activity-select").getAttribute("aria-label"), /person attributes Hat, Male$/);
     assert.match(await page.locator(".incident-semantic-search > small").textContent(), /visual matches for Hat using/);
     assert.equal(await section(page).locator(".incident-filter-count").textContent(), "1 selected");
     assert.equal(await page.getByRole("button", { name: /Clear filters/ }).textContent(), "Clear filters (1)");
     // Same group widens, another group narrows: both sent together.
     await page.getByRole("checkbox", { name: "Male", exact: true }).check();
-    await page.waitForTimeout(300);
+    await until(() => posts.length === 2, "second search");
     assert.deepEqual(posts.at(-1).attributes, ["hat", "male"]);
     // Unticking everything returns to the day's list.
     await page.getByRole("checkbox", { name: "Male", exact: true }).uncheck();
@@ -169,6 +180,63 @@ try {
     assert.equal(await section(page).count(), 0);
     assert.equal(await page.locator(".incident-semantic-search.error").count(), 0);
     assert.equal(posts.length, 1);
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+  // Ticking refines what is typed but not yet searched, and leaves it in the box.
+  {
+    const harness = await openPage();
+    const { page, posts } = harness;
+    await page.goto(`${origin}/survng/incidents`);
+    await tiles(page).first().waitFor();
+    await page.getByLabel("Describe incidents to find").fill("red jacket");
+    await openSection(page);
+    await page.getByRole("checkbox", { name: "Hat" }).check();
+    await shown(page, "2 matches").waitFor();
+    assert.deepEqual([posts[0].query, posts[0].attributes], ["red jacket", ["hat"]]);
+    assert.equal(await page.getByLabel("Describe incidents to find").inputValue(), "red jacket");
+    // Reset clears the search and the attributes.
+    await page.getByRole("button", { name: "Reset semantic incident search" }).click();
+    await shown(page, "8 shown").waitFor();
+    assert.equal(await page.getByRole("checkbox", { name: "Hat" }).isChecked(), false);
+    assert.equal(await page.getByLabel("Describe incidents to find").inputValue(), "");
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
+  // A search refused while Smart Search is not ready runs again once it is.
+  {
+    const harness = await openPage();
+    const { page, posts } = harness;
+    await page.goto(`${origin}/survng/incidents`);
+    await tiles(page).first().waitFor();
+    await openSection(page);
+    harness.refuse = 503;
+    harness.statuses = ["error", "ready"];
+    await page.getByRole("checkbox", { name: "Hat" }).check();
+    await page.getByText("Person attributes are temporarily unavailable.").first().waitFor();
+    harness.refuse = 0;
+    await shown(page, "2 matches").waitFor({ timeout: 12000 });
+    assert.equal(posts.length, 2);
+    assert.deepEqual(posts[1].attributes, ["hat"]);
+    assert.equal(await page.locator(".incident-semantic-search.error").count(), 0);
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
+  // The mobile filter sheet has the same section and applies ticks at once.
+  {
+    const harness = await openPage({ width: 390, height: 844 });
+    const { page, posts } = harness;
+    await page.goto(`${origin}/survng/incidents`);
+    await tiles(page).first().waitFor();
+    await page.getByRole("button", { name: /Filters/ }).click();
+    await openSection(page);
+    await page.getByRole("checkbox", { name: "Hat" }).check();
+    await until(() => posts.length === 1, "mobile search");
+    assert.deepEqual(posts[0].attributes, ["hat"]);
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    assert.ok(overflow <= 0, `no horizontal scroll (${overflow})`);
     assert.deepEqual(harness.errors, []);
     await page.close();
   }
