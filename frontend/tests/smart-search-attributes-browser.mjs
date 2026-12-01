@@ -153,6 +153,35 @@ try {
     await page.close();
   }
 
+  // After a refusal the user's own changes win: a removed chip or Reset is not
+  // undone by the retry, and a camera picked meanwhile is the one searched.
+  for (const action of ["remove-chip", "reset", "camera"]) {
+    const harness = await openPage();
+    const { page, requests } = harness;
+    await page.addInitScript(() => localStorage.setItem("survng.semanticSearchHistory.v1", JSON.stringify([
+      { query: "", cameraId: "gate", attributes: ["hat"], searchedAt: "" },
+    ])));
+    harness.statuses = ["waiting", "ready"];
+    await page.goto(base);
+    await page.getByRole("button", { name: "hat Front Gate" }).click();
+    await page.getByRole("button", { name: "Remove hat filter" }).waitFor();
+    if (action === "remove-chip") await page.getByRole("button", { name: "Remove hat filter" }).click();
+    if (action === "reset") await page.getByRole("button", { name: "Reset" }).click();
+    if (action === "camera") await page.getByRole("button", { name: "All cameras" }).click();
+    await page.getByRole("checkbox", { name: "Hat" }).waitFor({ timeout: 12000 });
+    await page.waitForTimeout(500);
+    if (action === "camera") {
+      assert.deepEqual(requests.at(-1), { query: "", camera_ids: [], attributes: ["hat"], limit: 100 });
+      assert.equal(await page.getByRole("checkbox", { name: "Hat" }).isChecked(), true);
+    } else {
+      assert.equal(requests.length, 1, `${action}: the discarded search is not retried`);
+      assert.equal(await page.getByRole("checkbox", { name: "Hat" }).isChecked(), false);
+      assert.equal(await page.locator(".semantic-search-results article").count(), 0);
+    }
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
   // With restored results on screen, a refused camera change is replayed too.
   {
     const harness = await openPage();

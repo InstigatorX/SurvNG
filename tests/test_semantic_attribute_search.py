@@ -390,13 +390,17 @@ def test_request_needs_a_query_or_attributes():
 
 
 @pytest.mark.parametrize("cached", [True, False])
-def test_matched_crops_without_a_box_are_still_tagged_when_no_height_applies(index, bank, cached):
+def test_crops_without_a_usable_box_are_neither_matched_nor_tagged(index, bank, cached):
+    # Calibration can only label crops it can cut out, so search uses the same population.
     index.upsert([
         SemanticEvidence(6, "gate", "2026-01-01T00:00:06+00:00", "object_crop", "person:1", "6.jpg", "person"),
-    ], np.stack([crop("hat", "shorts")]), IDENTITY)
-    hits = {hit.event_id: hit for hit in run(index, bank, ["hat"], cached=cached)}
-    assert set(hits) == {1, 5, 6}
-    assert "hat" in hits[6].attributes, "every hit returned for a filter carries that filter's tag"
+        SemanticEvidence(6, "gate", "2026-01-01T00:00:06+00:00", "object_crop", "person:2", "6.jpg", "person",
+                         (5, 0, 5, 40)),
+    ], np.stack([crop("hat", "shorts"), crop("hat", "shorts")]), IDENTITY)
+    hits = run(index, bank, ["hat"], cached=cached)
+    assert {hit.event_id for hit in hits} == {1, 5}
+    tagged = [hit for hit in run(index, bank, [], cached=cached) if hit.event_id == 6]
+    assert len(tagged) == 2 and all(hit.attributes is None for hit in tagged)
 
 
 def test_retry_backoff_belongs_to_the_bank_that_failed(index, tmp_path):

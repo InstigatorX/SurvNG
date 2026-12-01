@@ -293,8 +293,8 @@ What calibration covers, and therefore what the precision figures describe:
 
 - Person boxes shorter than `--min-crop-height` (48 px by default) are left
   out of the sample. The report records that height and search applies it:
-  smaller people are neither matched nor tagged. Every merged run must use
-  the same height.
+  smaller people, and crops without a usable box, are neither matched nor
+  tagged. Every merged run must use the same height.
 - Crops labelled "can't tell" or "not a person" are left out of the precision
   estimate, so expect lower precision on crops a person could not judge, and
   on detector false positives labelled `person`.

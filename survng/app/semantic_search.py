@@ -133,9 +133,9 @@ class SemanticAttributeQuery:
 
     For ``required`` attributes, only their groups' prototypes join the query
     matrix, so the filter comes from the same multiply as the prompt scores.
-    Returned person hits are tagged from their own vectors afterwards. Person
-    boxes shorter than ``min_crop_height`` were outside the calibration and
-    are neither matched nor tagged.
+    Returned person hits are tagged from their own vectors afterwards. Only
+    crops with a usable box at least ``min_crop_height`` tall (and at least
+    1 px) are matched or tagged: the population calibration can label.
     """
 
     bank: AttributeBank
@@ -1040,13 +1040,15 @@ class SemanticIndex:
             # Attributes describe a calibrated person crop. The person-label
             # clause is added below, once the effective label is known.
             clauses.append("source_kind = 'object_crop'")
-            if attributes.min_crop_height > 0:
-                clauses.append(
-                    "(case when json_valid(bbox_json) then "
-                    "json_extract(bbox_json, '$[3]') - json_extract(bbox_json, '$[1]') "
-                    "else -1 end) >= ?"
-                )
-                parameters.append(int(attributes.min_crop_height))
+            # A usable box at least the calibrated height: the crops the
+            # calibration script could cut out and label.
+            clauses.append(
+                "(case when json_valid(bbox_json) "
+                "and json_extract(bbox_json, '$[2]') > json_extract(bbox_json, '$[0]') then "
+                "json_extract(bbox_json, '$[3]') - json_extract(bbox_json, '$[1]') "
+                "else -1 end) >= ?"
+            )
+            parameters.append(max(1, int(attributes.min_crop_height)))
         with self._cache_lock, self._connect() as connection:
             connection.execute("begin")
             effective_label, scope_clauses = self.evidence_scope(connection)
@@ -1286,10 +1288,9 @@ class SemanticIndex:
                 and str(row["source_kind"]) == "object_crop"
                 # Same normalization as the SQL filter: trim() strips spaces only.
                 and str(row["search_object_label"]).strip(" ").lower() == "person"
-                and (
-                    attributes.min_crop_height <= 0
-                    or (bbox is not None and bbox[3] - bbox[1] >= attributes.min_crop_height)
-                )
+                and bbox is not None
+                and bbox[2] > bbox[0]
+                and bbox[3] - bbox[1] >= max(1, attributes.min_crop_height)
             ):
                 tag_rows.append((len(hits), int(row["id"])))
             hits.append(SemanticSearchHit(

@@ -493,8 +493,14 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   const submittedAttributesRef = useRef(initialAttributes);
   // A search refused because attributes were not yet offered; replayed
   // once they settle. Cleared by any newer search.
-  const pendingSearchRef = useRef(null);
-  const [pendingSearchVersion, setPendingSearchVersion] = useState(0);
+  // Set when a search was refused because attributes were not offered yet:
+  // once they settle, search again with whatever the inputs then show (so
+  // later edits, Reset or a removed chip are respected). Any newer search,
+  // Reset or clearing turns it off.
+  const retryWhenSettledRef = useRef(false);
+  const [retryWhenSettledVersion, setRetryWhenSettledVersion] = useState(0);
+  // Status responses can overlap (poll, tab shown, Retry); only the newest applies.
+  const statusRequestRef = useRef(0);
   const statusRetryCountRef = useRef(0);
   useEffect(() => { submittedAttributesRef.current = submittedAttributes; }, [submittedAttributes]);
   const [resultsCameraId, setResultsCameraId] = useState(initialCameraId);
@@ -538,18 +544,19 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   }, [attributeGroups, attributesSettled, searchHistory]);
   useEffect(() => {
     // The single place where settled attributes reconcile the page: drop
-    // selections the server no longer offers, replay a refused search, and
-    // refresh a restored search that used dropped filters.
-    if (!attributesSettled) return;
+    // selections the server no longer offers, retry a refused search, and
+    // refresh a restored search that used dropped filters. Visual search
+    // only; speech search reconciles when the user comes back.
+    if (!attributesSettled || mode !== "visual") return;
     setAttributes((current) => availableSemanticAttributes(attributeGroups, current));
     // A running search was started by the user and wins; when it finishes,
     // this effect runs again (its result or refusal changes the inputs).
     if (searchRequestRef.current) return;
-    const pending = pendingSearchRef.current;
-    if (pending) {
-      pendingSearchRef.current = null;
-      const pendingAttributes = availableSemanticAttributes(attributeGroups, pending.attributes);
-      if (pending.query || pendingAttributes.length) void runSearch(null, pending.query, pending.cameraId, pendingAttributes);
+    if (retryWhenSettledRef.current) {
+      retryWhenSettledRef.current = false;
+      const retryQuery = String(query || "").trim();
+      const retryAttributes = availableSemanticAttributes(attributeGroups, attributes);
+      if (retryQuery || retryAttributes.length) void runSearch(null, retryQuery, cameraId, retryAttributes);
       else setError("");
       return;
     }
@@ -562,27 +569,30 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     if (!restoredSearch && !results.length) return;
     if (submittedQuery || usable.length) void runSearch(null, submittedQuery, resultsCameraId, usable);
     else clearSearchResults();
-  }, [attributeGroups, attributesSettled, pendingSearchVersion, submittedAttributes]);
+  }, [attributeGroups, attributesSettled, mode, retryWhenSettledVersion, submittedAttributes]);
 
   async function refreshSearchStatus() {
+    const request = ++statusRequestRef.current;
     try {
       const response = await fetch("/api/semantic-search/status");
       if (!response.ok) throw new Error("Search status is unavailable.");
-      setStatus(await response.json());
+      const next = await response.json();
+      if (request === statusRequestRef.current) setStatus(next);
     } catch {
       // Keep the last status; a fresh object schedules the next check.
-      setStatus((current) => (current ? { ...current } : current));
+      if (request === statusRequestRef.current) setStatus((current) => (current ? { ...current } : current));
     }
   }
 
   async function loadSearchSetup() {
     setSetupError("");
+    const request = ++statusRequestRef.current;
     try {
       const [cameraResponse, statusResponse] = await Promise.all([fetch("/api/cameras"), fetch("/api/semantic-search/status")]);
       if (!cameraResponse.ok || !statusResponse.ok) throw new Error("Search status is unavailable.");
       const [cameraRows, semanticStatus] = await Promise.all([cameraResponse.json(), statusResponse.json()]);
       setCameras(cameraRows || []);
-      setStatus(semanticStatus);
+      if (request === statusRequestRef.current) setStatus(semanticStatus);
     } catch (reason) {
       setSetupError(reason.message || "Could not load Smart Search.");
     }
@@ -648,7 +658,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       : normalizeSemanticAttributes(requestedAttributes);
     if (!searchQuery && !searchAttributes.length) return;
     const requestedWhileUnsettled = !attributesSettled;
-    pendingSearchRef.current = null;
+    retryWhenSettledRef.current = false;
     searchRequestRef.current?.abort();
     const controller = new AbortController();
     searchRequestRef.current = controller;
@@ -691,16 +701,18 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       window.history.replaceState(null, "", appUrl(`/search?${params.toString()}`));
     } catch (reason) {
       if (reason?.name !== "AbortError") {
-        setCameraId(resultsCameraId);
         const refusedForAttributes = requestedWhileUnsettled && searchAttributes.length && [400, 503].includes(reason?.status);
         if (refusedForAttributes) {
-          // Attributes were not offered yet: keep the request (and its
-          // filters as removable chips) to replay once they settle. Only
-          // requests made while unsettled are kept, so a replay cannot loop.
-          pendingSearchRef.current = { query: searchQuery, cameraId: searchCameraId, attributes: searchAttributes };
+          // Attributes were not offered yet: leave the inputs as requested
+          // (filters as removable chips, the requested camera) and search
+          // again with them once attributes settle. Only searches made while
+          // unsettled ask for this, so a retry cannot loop.
+          setCameraId(searchCameraId);
           setAttributes(searchAttributes);
-          setPendingSearchVersion((version) => version + 1);
+          retryWhenSettledRef.current = true;
+          setRetryWhenSettledVersion((version) => version + 1);
         } else {
+          setCameraId(resultsCameraId);
           setAttributes(submittedAttributesRef.current);
         }
         setError(reason.message || "Smart Search failed.");
@@ -714,6 +726,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   }
 
   function resetSearch() {
+    retryWhenSettledRef.current = false;
     searchRequestRef.current?.abort();
     searchRequestRef.current = null;
     setLoading(false);
@@ -738,6 +751,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
 
   // Clear the results and filters but keep the camera choice.
   function clearSearchResults() {
+    retryWhenSettledRef.current = false;
     searchRequestRef.current?.abort();
     searchRequestRef.current = null;
     setLoading(false);
