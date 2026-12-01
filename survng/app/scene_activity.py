@@ -156,9 +156,14 @@ def evaluate_scene_activity(samples, *, policy_version=1, ignore_stationary_scen
                     displacement = _number(witness.get("normalized_displacement"))
                     if displacement is None or displacement < .01:
                         continue
+                # Whatever the frame-to-frame kind. The kind compares a box
+                # only with the nearest detection in the previous frame: when
+                # snow hides a parked car there it reads as an arrival, and a
+                # snow-shortened box there reads as movement. The track-level
+                # role already weighs arrival and departure, and a subject that
+                # moves credibly is active, not scene context.
                 if (
                     ignore_stationary_scene_context
-                    and witness["kind"] == "localized_motion"
                     and all(
                         str(observations[key].get("activity_role") or "") == "scene_context"
                         and str(observations[key].get("label") or "").strip().lower()
@@ -166,8 +171,8 @@ def evaluate_scene_activity(samples, *, policy_version=1, ignore_stationary_scen
                         for key in ids
                     )
                 ):
-                    # In-place pixel change on a known stationary subject is
-                    # retained on the sample, but it is not activity. An
+                    # Pixel change on a known stationary subject is retained
+                    # on the sample, but it is not activity. An
                     # exempt label (a still person, when so configured) is.
                     continue
                 supported.append((after, ids, "video_verified_activity"))

@@ -15,7 +15,7 @@ from .camera_semantics import semantic_label_compatible
 from .config import CameraConfig, DetectionZone
 from .motion_correlation import _aligned_motion_regions, assess_motion_objects
 from .scene_activity import _number, evaluate_scene_activity
-from .scene_context_memory import known_long_enough, normalized_box
+from .scene_context_memory import known_long_enough, normalized_box, same_subject_label
 from .stationary_policy import (
     DEFAULT_PERSON_SUPPRESSION,
     ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS,
@@ -606,6 +606,141 @@ def _assign_known_stationary_roles(
                 payload["activity_role"] = "scene_context"
 
 
+# A box that overlaps a scene-context subject this much is on its place,
+# as the memory's own match (scene_memory_min_iou) is.
+STILL_PLACE_MIN_IOU = 0.72
+# Or a box that lies this much inside the subject's box and is at least this
+# large a part of it: a part of the same parked vehicle, its box shortened by
+# snow or rain at the lens, or cut at a light change. A small vehicle cannot
+# hide inside a larger one's box and still be this large a part of it.
+STILL_PLACE_MIN_CONTAINED = 0.9
+STILL_PLACE_MIN_AREA_FRACTION = 0.4
+STILL_PLACE_ROLE_SOURCE = "later_still_subject_at_place"
+
+
+def _sample_box(payload: dict[str, Any], sample: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    width, height = _frame_size(payload, sample)
+    box = payload.get("box")
+    try:
+        if not isinstance(box, dict) or float(width) <= 0 or float(height) <= 0:
+            return None
+        values = (float(box["x1"]) / float(width), float(box["y1"]) / float(height),
+                  float(box["x2"]) / float(width), float(box["y2"]) / float(height))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(value) for value in values) or values[2] <= values[0] or values[3] <= values[1]:
+        return None
+    return values
+
+
+def _on_place(box: tuple[float, float, float, float], place: tuple[float, float, float, float]) -> bool:
+    width = min(box[2], place[2]) - max(box[0], place[0])
+    height = min(box[3], place[3]) - max(box[1], place[1])
+    if width <= 0 or height <= 0:
+        return False
+    overlap = width * height
+    area = (box[2] - box[0]) * (box[3] - box[1])
+    place_area = (place[2] - place[0]) * (place[3] - place[1])
+    if overlap / (area + place_area - overlap) >= STILL_PLACE_MIN_IOU:
+        return True
+    return overlap / area >= STILL_PLACE_MIN_CONTAINED and area / place_area >= STILL_PLACE_MIN_AREA_FRACTION
+
+
+def _moves_on_its_own(payload: dict[str, Any]) -> bool:
+    evidence = payload.get("activity_evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    return bool(
+        evidence.get("credible_movement") is True
+        or evidence.get("zone_entry") is True
+        or payload.get("temporal_zone_entry") is True
+    )
+
+
+def _still_subject_places(samples, policy: dict[str, Any] | None) -> dict[str, list[tuple[float, str, str, tuple]]]:
+    """Places of suppressible scene-context subjects, by camera, with their times."""
+    places: dict[str, list[tuple[float, str, str, tuple]]] = {}
+    for sample in samples or []:
+        if not isinstance(sample, dict) or sample.get("status") != "complete":
+            continue
+        captured = _number(sample.get("captured_epoch"))
+        if captured is None:
+            continue
+        for observation in sample.get("observations") or []:
+            payload = observation.get("payload", observation) if isinstance(observation, dict) else None
+            if not isinstance(payload, dict) or str(payload.get("activity_role") or "") != "scene_context":
+                continue
+            if not _stationary_suppressible(payload, policy) or _moves_on_its_own(payload):
+                continue
+            box = _sample_box(payload, sample)
+            label = str(payload.get("label") or "").strip().lower()
+            if box is not None and label:
+                places.setdefault(str(sample.get("camera_id") or ""), []).append(
+                    (captured, label, str(observation.get("id") or payload.get("id") or ""), box))
+    return places
+
+
+def _with_still_place_roles(samples, policy: dict[str, Any] | None):
+    """Treat an undecided box on a parked subject's place as that subject.
+
+    A light change can split a parked car's track, and one jumping end frame
+    then keeps the short track undecided (the departure guard); snow at the
+    lens shortens its box until the memory no longer matches it. Either box
+    is the remembered subject when the same subject is seen still, as scene
+    context, at that place in a later frame of the same decision: a subject
+    that was leaving could not be. A box that moves credibly on its own, or
+    enters a zone, keeps its own role.
+
+    Returns copies of the samples, so stored observations keep the role they
+    were stamped with, and the identifiers whose role was taken from the place.
+    """
+    places = _still_subject_places(samples, policy)
+    if not places:
+        return samples, []
+    promoted: list[str] = []
+    result = []
+    for sample in samples or []:
+        if not isinstance(sample, dict) or sample.get("status") != "complete":
+            result.append(sample)
+            continue
+        captured = _number(sample.get("captured_epoch"))
+        later = [
+            item for item in places.get(str(sample.get("camera_id") or ""), [])
+            if captured is not None and item[0] > captured
+        ]
+        if not later:
+            result.append(sample)
+            continue
+        observations = []
+        changed = False
+        for observation in sample.get("observations") or []:
+            payload = observation.get("payload", observation) if isinstance(observation, dict) else None
+            label = str(payload.get("label") or "").strip().lower() if isinstance(payload, dict) else ""
+            if (
+                not isinstance(payload, dict)
+                or not label
+                or str(payload.get("activity_role") or "") not in {"", "indeterminate"}
+                or not _stationary_suppressible({**payload, "activity_role": "scene_context"}, policy)
+                or _moves_on_its_own(payload)
+            ):
+                observations.append(observation)
+                continue
+            box = _sample_box(payload, sample)
+            if box is None or not any(
+                same_subject_label(place_label, label) and _on_place(box, place)
+                for _, place_label, _, place in later
+            ):
+                observations.append(observation)
+                continue
+            updated = {**payload, "activity_role": "scene_context", "activity_role_source": STILL_PLACE_ROLE_SOURCE}
+            observations.append({**observation, "payload": updated} if "payload" in observation else updated)
+            identifier = str(observation.get("id") or payload.get("id") or payload.get("observation_key") or "")
+            if identifier:
+                promoted.append(identifier)
+            changed = True
+        result.append({**sample, "observations": observations} if changed else sample)
+    return result, sorted(set(promoted))
+
+
 def _notice_activity_assessment(samples, notice):
     """Replay the alert path's physical assessment, never its notification rules.
 
@@ -816,6 +951,9 @@ def evaluate_scene_establishment(
             event_key=event_key,
             observed_at_epoch=observed_at_epoch,
         )
+    still_place_ids: list[str] = []
+    if isinstance(policy, dict) and "stationary_subject_presence" in policy and policy.get("object_activity_attribution") != "off":
+        samples, still_place_ids = _with_still_place_roles(samples, policy)
     activity = evaluate_scene_activity(
         samples,
         ignore_stationary_scene_context=stationary_presence_enforced(policy),
@@ -865,6 +1003,11 @@ def evaluate_scene_establishment(
         "zone_interpretation": zone,
         "witnesses": activity.get("witnesses") or [],
     }
+    if still_place_ids:
+        result["diagnostics"] = {
+            **(result.get("diagnostics") or {}),
+            "still_place_observation_ids": still_place_ids,
+        }
     if any(item.get("stationary_counterfactual") for item in interpretations):
         result["diagnostics"] = {
             **(result.get("diagnostics") or {}),
