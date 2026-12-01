@@ -555,9 +555,14 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       retryWhenSettledRef.current = false;
       const retryQuery = String(query || "").trim();
       const retryAttributes = availableSemanticAttributes(attributeGroups, attributes);
-      if (retryQuery || retryAttributes.length) void runSearch(null, retryQuery, cameraId, retryAttributes);
-      else abandonRefusedSearch(availableSemanticAttributes(attributeGroups, submittedAttributes));
-      return;
+      if (retryQuery || retryAttributes.length) {
+        void runSearch(null, retryQuery, cameraId, retryAttributes);
+        return;
+      }
+      // Nothing left to search: give the refused search up, then reconcile
+      // the search on screen like any other below.
+      abandonRefusedSearch(availableSemanticAttributes(attributeGroups, submittedAttributes));
+      if (!results.length) return;
     }
     const usable = availableSemanticAttributes(attributeGroups, submittedAttributes);
     if (usable.length === submittedAttributes.length) return;
@@ -811,10 +816,17 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     else clearSearchResults();
   }
 
-  // A refused search left with nothing to search: give it up and show the
-  // inputs of the search on screen again (its query, camera and filters).
+  // A refused search left with nothing to search: give it up. With results
+  // on screen, show that search's inputs again (query, camera, filters);
+  // with none, there is no search to go back to (the submitted state may
+  // only be seeded from the URL), so clear it and keep the camera.
   function abandonRefusedSearch(committedAttributes) {
     retryWhenSettledRef.current = false;
+    if (!results.length) {
+      setQuery("");
+      clearSearchResults();
+      return;
+    }
     setError("");
     setQuery(submittedQuery);
     setCameraId(resultsCameraId);

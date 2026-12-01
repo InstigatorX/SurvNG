@@ -252,6 +252,29 @@ try {
     await page.close();
   }
 
+  // A refused search from the URL with nothing on screen to go back to is
+  // cleared when given up: by removing its chip, or because its filter is not
+  // offered once settled. No URL filter or stale heading is left behind.
+  for (const ending of ["remove-chip", "not-offered"]) {
+    const harness = await openPage();
+    const { page, requests } = harness;
+    harness.statuses = ["waiting", "nohat"];
+    await page.goto(`${base}?attr=hat`);
+    await page.getByRole("button", { name: "Remove hat filter" }).waitFor();
+    if (ending === "remove-chip") {
+      await page.getByRole("button", { name: "Remove hat filter" }).click();
+      await page.getByRole("button", { name: "Remove hat filter" }).waitFor({ state: "detached" });
+    }
+    await page.getByRole("checkbox", { name: "Male", exact: true }).waitFor({ timeout: 12000 });
+    await page.waitForTimeout(300);
+    assert.equal(search(page.url()), "", ending);
+    assert.equal(await page.locator(".search-results-heading strong").textContent(), "Visual matches", ending);
+    assert.equal(await page.locator(".semantic-search-error").count(), 0, ending);
+    assert.equal(requests.length, 1, `${ending}: nothing else is searched`);
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
   // With restored results on screen, a refused camera change is replayed too.
   {
     const harness = await openPage();
