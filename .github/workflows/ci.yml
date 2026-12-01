@@ -105,6 +105,7 @@ jobs:
             tests/test_semantic_coverage_plan.py \
             tests/test_semantic_attributes.py \
             tests/test_semantic_attribute_calibration.py \
+            tests/test_semantic_attribute_search.py \
             tests/test_startup_recovery_once.py \
             tests/test_process_logging.py \
             tests/test_async_manager_lock.py \

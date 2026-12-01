@@ -37,7 +37,11 @@ Example::
     .venv/bin/python scripts/calibrate-semantic-attributes.py report \\
         /tmp/attribute-calibration/sample.json \\
         /tmp/attribute-calibration/labels.json \\
-        --output /tmp/attribute-calibration/thresholds.json
+        --output runtime/database/semantic-attributes.json
+
+SurvNG reads ``semantic-attributes.json`` beside its database (or the path in
+Admin -> Detection -> Smart Search -> Attribute calibration) and offers only
+the attributes the report enabled. See docs/semantic-search.md.
 """
 
 from __future__ import annotations
@@ -58,10 +62,14 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from survng.app.semantic_attributes import (  # noqa: E402
+    ATTRIBUTE_RULE,
     DEFAULT_PERSON_ATTRIBUTES,
     AttributeBank,
+    attribute_fingerprints,
     build_attribute_bank,
-    score_attributes,
+    class_probabilities,
+    group_fingerprint,
+    similarities_for,
 )
 
 SCHEMA_VERSION = 1
@@ -292,10 +300,12 @@ def group_definitions(bank: AttributeBank) -> list[dict[str, Any]]:
     return [
         {
             "key": group.key,
+            "label": group.label or group.key.replace("_", " "),
             "classes": [item.key for item in group.classes],
+            "class_labels": {item.key: item.label or item.key.replace("_", " ") for item in group.classes},
             "reported": list(group.reported),
-            "sensitive": group.sensitive,
             "default_threshold": group.default_threshold,
+            "fingerprint": group_fingerprint(group, bank.temperature),
         }
         for group in bank.groups
     ]
@@ -314,7 +324,11 @@ def build_sample(
 ) -> dict[str, Any]:
     if not crops:
         raise SystemExit("no indexed person crops match this generation and filter")
-    probabilities = score_attributes(bank, np.stack([crop.vector for crop in crops]))
+    classes = class_probabilities(bank, similarities_for(bank, np.stack([crop.vector for crop in crops])))
+    class_keys = [key for _group, key in bank.columns]
+    # Strata use each reported class's own probability; the report applies
+    # the group-winner rule when it scores the labels.
+    probabilities = {name: classes[:, class_keys.index(name)] for name in bank.reported}
     rng = np.random.default_rng(seed)
     positions, inclusion = stratified_sample(probabilities, per_share=per_share, uniform=uniform, rng=rng)
     crops_dir = output_dir / "crops"
@@ -345,6 +359,9 @@ def build_sample(
             "source_height": source_height,
             "inclusion_probability": round(pi, 8),
             "probabilities": {name: round(float(values[position]), 5) for name, values in probabilities.items()},
+            "class_probabilities": {
+                key: round(float(classes[position, column]), 5) for column, key in enumerate(class_keys)
+            },
         })
     order = rng.permutation(len(samples))
     return {
@@ -357,6 +374,7 @@ def build_sample(
         "outside_media": outside,
         "seed": seed,
         "groups": group_definitions(bank),
+        "attribute_fingerprints": attribute_fingerprints(bank.groups, bank.temperature),
         "samples": [samples[index] for index in order],
     }
 
@@ -407,7 +425,7 @@ function render() {
     for (const group of sample.groups) {
       const fs = document.createElement('fieldset');
       const lg = document.createElement('legend');
-      lg.textContent = pretty(group.key) + (group.sensitive && !group.key.includes('perceived') ? ' (perceived)' : '');
+      lg.textContent = group.label || pretty(group.key);
       fs.append(lg);
       for (const value of [...group.classes, 'unknown']) {
         const l = document.createElement('label');
@@ -468,6 +486,58 @@ def render_label_page(sample: Mapping[str, Any]) -> str:
     return LABEL_PAGE.replace("__SAMPLE__", embedded)
 
 
+def group_winner_scores(group: Mapping[str, Any], item: Mapping[str, Any]) -> dict[str, float]:
+    """Score each reported class under the group-winner rule.
+
+    A class keeps its probability only when it is the most probable class in
+    its group (ties go to the first class, as in search). Samples written
+    before class probabilities were stored are reconstructed from the
+    reported probabilities when at most one class was unreported, since its
+    probability is the remainder of the group's softmax.
+    """
+    classes = list(group["classes"])
+    stored = item.get("class_probabilities")
+    if isinstance(stored, Mapping) and all(key in stored for key in classes):
+        block = [float(stored[key]) for key in classes]
+    else:
+        reported = item["probabilities"]
+        missing = [key for key in classes if key not in reported]
+        if len(missing) > 1:
+            raise SystemExit(
+                f"sample predates stored class probabilities and group {group['key']} has "
+                "several unreported classes; draw a new sample"
+            )
+        remainder = max(0.0, 1.0 - sum(float(reported[key]) for key in classes if key in reported))
+        block = [float(reported[key]) if key in reported else remainder for key in classes]
+    winner = int(np.argmax(block))
+    return {
+        name: (block[classes.index(name)] if classes.index(name) == winner else 0.0)
+        for name in group["reported"]
+    }
+
+
+def sample_fingerprints(sample: Mapping[str, Any]) -> dict[str, str]:
+    """Prompt fingerprints for every reported attribute in a sample.
+
+    Older samples did not record them; their groups are matched to the
+    current prompt set by class keys, which is valid only while those
+    prompts are unchanged, so unmatched groups are left out (and their
+    thresholds are then treated as stale by SurvNG).
+    """
+    recorded = sample.get("attribute_fingerprints")
+    if isinstance(recorded, Mapping):
+        return {str(name): str(value) for name, value in recorded.items()}
+    fingerprints: dict[str, str] = {}
+    by_classes = {tuple(item.key for item in group.classes): group for group in DEFAULT_PERSON_ATTRIBUTES}
+    for group in sample["groups"]:
+        current = by_classes.get(tuple(group["classes"]))
+        if current is None:
+            continue
+        for name in group["reported"]:
+            fingerprints[name] = group_fingerprint(current, float(sample["temperature"]))
+    return fingerprints
+
+
 def attribute_report(
     sample: Mapping[str, Any],
     labels: Mapping[str, Mapping[str, Any]],
@@ -482,6 +552,7 @@ def attribute_report(
     attributes: dict[str, Any] = {}
     thresholds: dict[str, float] = {}
     for group in sample["groups"]:
+        winners = {str(item["sample_id"]): group_winner_scores(group, item) for item in sample["samples"]}
         rows: list[tuple[float, str]] = []
         for sample_id, own in labels.items():
             item = by_id.get(str(sample_id))
@@ -493,7 +564,7 @@ def attribute_report(
             rows.append((1.0 / float(item["inclusion_probability"]), str(sample_id)))
         for name in group["reported"]:
             weights = np.asarray([weight for weight, _ in rows], dtype=np.float64)
-            scores = np.asarray([by_id[sid]["probabilities"][name] for _, sid in rows], dtype=np.float64)
+            scores = np.asarray([winners[sid][name] for _, sid in rows], dtype=np.float64)
             truth = np.asarray([labels[sid][group["key"]] == name for _, sid in rows], dtype=bool)
             threshold, reason = choose_threshold(
                 scores, truth, weights,
@@ -503,7 +574,6 @@ def attribute_report(
             prevalence = float((weights * truth).sum() / weights.sum()) if rows else None
             entry: dict[str, Any] = {
                 "group": group["key"],
-                "sensitive": bool(group["sensitive"]),
                 "labelled": len(rows),
                 "positives": int(truth.sum()),
                 "estimated_prevalence": round(prevalence, 4) if prevalence is not None else None,
@@ -521,6 +591,7 @@ def attribute_report(
                 thresholds[name] = round(threshold, 4)
     return {
         "schema_version": SCHEMA_VERSION,
+        "rule": ATTRIBUTE_RULE,
         "generation": sample["generation"],
         "temperature": sample["temperature"],
         "target_precision": target_precision,
@@ -531,6 +602,9 @@ def attribute_report(
         "rejected_crops": sum(1 for sid, own in labels.items() if str(sid) in by_id and own.get(REJECT_LABEL) is True),
         "attributes": attributes,
         "thresholds": thresholds,
+        "attribute_fingerprints": {
+            name: value for name, value in sample_fingerprints(sample).items() if name in thresholds
+        },
     }
 
 
@@ -611,7 +685,7 @@ def format_report(report: Mapping[str, Any]) -> str:
         prevalence = entry["estimated_prevalence"]
         calibrated = entry["calibrated_threshold"]
         lines.append(
-            f"{name + ('*' if entry['sensitive'] else ''):<16}{entry['positives']:>5}"
+            f"{name:<16}{entry['positives']:>5}"
             f"{(f'{prevalence:.1%}' if prevalence is not None else '-'):>7}  "
             f"{pair(entry['at_default']):>13}  "
             f"{(f'{calibrated:.3f}' if calibrated is not None else '-'):>10}  "
@@ -619,13 +693,79 @@ def format_report(report: Mapping[str, Any]) -> str:
             f"{(' (' + entry['reason'] + ')') if entry['reason'] else ''}"
         )
     lines.append("")
-    lines.append("* sensitive (perceived) attribute; p/r are weighted population estimates")
+    lines.append("p/r/spec are weighted population estimates under the group-winner rule")
     lines.append(
         f"enable = precision >= {report['target_precision']:.0%}, recall >= {report['minimum_recall']:.0%} "
         f"and specificity >= {report['minimum_specificity']:.0%} at one threshold, "
         f"with recall + specificity - 1 >= {MINIMUM_INFORMEDNESS}"
     )
     return "\n".join(lines)
+
+
+def merge_reports(reports: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, Any]:
+    """Combine reports from separate labelling runs into one calibration.
+
+    Each attribute comes from the run with the most labelled positives for
+    it (a later run wins a tie), whether or not that run enabled it. Picking
+    whichever run happens to enable an attribute would favour lucky samples
+    and overstate its precision.
+    """
+    if not reports:
+        raise SystemExit("merge needs at least one report")
+    first = reports[0][1]
+    for name, report in reports:
+        if report.get("rule") != ATTRIBUTE_RULE:
+            raise SystemExit(f"{name} predates the group-winner rule; re-run its report")
+        if report.get("generation") != first.get("generation"):
+            raise SystemExit(f"{name} is for a different Smart Search model generation")
+        if float(report.get("temperature") or 0) != float(first.get("temperature") or 0):
+            raise SystemExit(f"{name} used a different temperature")
+    chosen: dict[str, tuple[int, str, Mapping[str, Any]]] = {}
+    for position, (name, report) in enumerate(reports):
+        for attribute, entry in (report.get("attributes") or {}).items():
+            current = chosen.get(attribute)
+            positives = int(entry.get("positives") or 0)
+            if current is None or positives >= int(current[2]["attributes"][attribute].get("positives") or 0):
+                chosen[attribute] = (position, name, report)
+    attributes: dict[str, Any] = {}
+    thresholds: dict[str, float] = {}
+    fingerprints: dict[str, str] = {}
+    for attribute, (_position, name, report) in chosen.items():
+        attributes[attribute] = {**report["attributes"][attribute], "source": name}
+        threshold = (report.get("thresholds") or {}).get(attribute)
+        fingerprint = (report.get("attribute_fingerprints") or {}).get(attribute)
+        if threshold is not None and fingerprint:
+            thresholds[attribute] = float(threshold)
+            fingerprints[attribute] = str(fingerprint)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "rule": ATTRIBUTE_RULE,
+        "generation": first["generation"],
+        "temperature": first["temperature"],
+        "sources": [name for name, _report in reports],
+        "attributes": attributes,
+        "thresholds": thresholds,
+        "attribute_fingerprints": fingerprints,
+    }
+
+
+def format_merge(merged: Mapping[str, Any]) -> str:
+    lines = [f"generation {merged['generation']}", "", f"{'attribute':<16}{'pos':>5}  {'threshold':>9}  source"]
+    for name, entry in merged["attributes"].items():
+        threshold = merged["thresholds"].get(name)
+        lines.append(
+            f"{name:<16}{int(entry.get('positives') or 0):>5}  "
+            f"{(f'{threshold:.3f}' if threshold is not None else 'hide'):>9}  {entry['source']}"
+        )
+    return "\n".join(lines)
+
+
+def _merge_command(args: argparse.Namespace) -> int:
+    reports = [(str(path), json.loads(path.read_text(encoding="utf-8"))) for path in args.reports]
+    merged = merge_reports(reports)
+    args.output.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    print(format_merge(merged))
+    return 0
 
 
 def _sample_command(args: argparse.Namespace) -> int:
@@ -718,9 +858,9 @@ def _report_command(args: argparse.Namespace) -> int:
         target_precision=args.target_precision, minimum_support=args.min_support,
         minimum_recall=args.min_recall, minimum_specificity=args.min_specificity,
     )
-    print(format_report(report))
     if args.output:
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(format_report(report))
     return 0
 
 
@@ -762,6 +902,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     report.add_argument("--min-specificity", type=float, default=DEFAULT_MINIMUM_SPECIFICITY)
     report.add_argument("--output", type=Path)
     report.set_defaults(handler=_report_command)
+
+    merge = commands.add_parser("merge", help="combine reports from several labelling runs")
+    merge.add_argument("reports", type=Path, nargs="+", help="report --output files, oldest first")
+    merge.add_argument("--output", type=Path, required=True)
+    merge.set_defaults(handler=_merge_command)
 
     args = parser.parse_args(argv)
     return int(args.handler(args))

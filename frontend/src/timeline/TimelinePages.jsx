@@ -50,7 +50,7 @@ import { AllCamerasGrid } from "./AllCamerasGrid.jsx";
 import { expectedTimelineCameras, filteredTimelineCameras, invalidateTimelineIdentityCache, mergeTimelineIncidentIdentity, normalizedTimelinePlaybackRate, parseTimelineView, resolveTimelineHeroCameraId, timelineEventMatchesFilter, timelineEvidenceWindow, timelineIdentityDetailEventId, timelineIncidentIncludesEvent, timelineNearbyRadiusSeconds, timelinePlayheadInComfortZone, timelineViewport, TIMELINE_PLAYBACK_RATES } from "../timelineWorkspace.mjs";
 import { SpeechSearchWorkspace } from "../search/SpeechSearchResults.jsx";
 import { speechSearchMode } from "../speechSettings.mjs";
-import { addSemanticSearchHistory, clearSemanticSearchSession, readSemanticSearchHistory, readSemanticSearchSession, semanticSearchResultsForCamera, writeSemanticSearchHistory, writeSemanticSearchSession } from "../semanticSearchState.mjs";
+import { addSemanticSearchHistory, clearSemanticSearchSession, normalizeSemanticAttributes, readSemanticSearchHistory, readSemanticSearchSession, semanticAttributeGroups, semanticAttributeLabels, semanticSearchResultsForCamera, semanticSearchSummary, toggleSemanticAttribute, writeSemanticSearchHistory, writeSemanticSearchSession } from "../semanticSearchState.mjs";
 import {
   clearVisualSearchTrail,
   readVisualSearchTrail,
@@ -466,10 +466,14 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   }, []);
   const initialQueryText = initialQuery.get("q") || "";
   const initialCameraId = initialQuery.get("camera") || "";
+  const initialAttributes = useMemo(
+    () => normalizeSemanticAttributes(String(initialQuery.get("attr") || "").split(",")),
+    [initialQuery],
+  );
   const initialMode = speechSearchMode(initialQuery.get("mode"));
   const restoredSearch = useMemo(
-    () => (initialMode === "visual" ? readSemanticSearchSession(sessionStorage, initialQueryText, initialCameraId) : null),
-    [initialCameraId, initialMode, initialQueryText, sessionStorage],
+    () => (initialMode === "visual" ? readSemanticSearchSession(sessionStorage, initialQueryText, initialCameraId, initialAttributes) : null),
+    [initialAttributes, initialCameraId, initialMode, initialQueryText, sessionStorage],
   );
   const [mode, setMode] = useState(initialMode);
   const [speechStatus, setSpeechStatus] = useState(null);
@@ -477,6 +481,8 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   const [cameraId, setCameraId] = useState(initialCameraId);
   const [query, setQuery] = useState(initialQueryText);
   const [submittedQuery, setSubmittedQuery] = useState(initialQueryText);
+  const [attributes, setAttributes] = useState(initialAttributes);
+  const [submittedAttributes, setSubmittedAttributes] = useState(initialAttributes);
   const [resultsCameraId, setResultsCameraId] = useState(initialCameraId);
   const [results, setResults] = useState(() => restoredSearch?.results || []);
   const [searchHistory, setSearchHistory] = useState(() => readSemanticSearchHistory(localStorage));
@@ -493,6 +499,12 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     () => semanticSearchResultsForCamera(results, resultsCameraId),
     [results, resultsCameraId],
   );
+  const attributeGroups = useMemo(() => semanticAttributeGroups(status), [status]);
+  const attributeLabels = useMemo(() => semanticAttributeLabels(attributeGroups), [attributeGroups]);
+  const attributeNotice = ["invalid", "model_mismatch", "uncalibrated"].includes(status?.attributes?.state)
+    ? status.attributes.detail || "Person attributes need a new calibration."
+    : "";
+  const submittedSummary = semanticSearchSummary(submittedQuery, submittedAttributes, attributeLabels);
 
   async function loadSearchSetup() {
     setSetupError("");
@@ -514,58 +526,65 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   }
   useEffect(() => { void loadSearchSetup(); }, []);
   useEffect(() => {
-    if (initialMode !== "visual" || initialSearchRunRef.current || restoredSearch || !initialQueryText.trim() || !status) return;
+    if (initialMode !== "visual" || initialSearchRunRef.current || restoredSearch || (!initialQueryText.trim() && !initialAttributes.length) || !status) return;
     initialSearchRunRef.current = true;
-    void runSearch(null, initialQueryText, initialCameraId);
+    void runSearch(null, initialQueryText, initialCameraId, initialAttributes);
   }, [status]);
   useEffect(() => {
-    onAssistantContextChange?.({ page: "search", camera_id: cameraId, filters: { semantic_query: submittedQuery } });
-  }, [cameraId, onAssistantContextChange, submittedQuery]);
+    onAssistantContextChange?.({ page: "search", camera_id: cameraId, filters: { semantic_query: submittedQuery, semantic_attributes: submittedAttributes } });
+  }, [cameraId, onAssistantContextChange, submittedAttributes, submittedQuery]);
   useEffect(() => () => {
     const activeRequest = searchRequestRef.current;
     searchRequestRef.current = null;
     activeRequest?.abort();
   }, []);
 
-  async function runSearch(event, requestedQuery = query, requestedCameraId = cameraId) {
+  async function runSearch(event, requestedQuery = query, requestedCameraId = cameraId, requestedAttributes = attributes) {
     event?.preventDefault();
     const searchQuery = String(requestedQuery || "").trim();
     const searchCameraId = String(requestedCameraId || "");
-    if (!searchQuery) return;
+    const searchAttributes = normalizeSemanticAttributes(requestedAttributes);
+    if (!searchQuery && !searchAttributes.length) return;
     searchRequestRef.current?.abort();
     const controller = new AbortController();
     searchRequestRef.current = controller;
     setQuery(searchQuery);
     setCameraId(searchCameraId);
+    setAttributes(searchAttributes);
     setLoading(true); setError("");
     try {
       const response = await fetch("/api/semantic-search", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: searchQuery, camera_ids: searchCameraId ? [searchCameraId] : [], limit: 100 }),
+        body: JSON.stringify({ query: searchQuery, camera_ids: searchCameraId ? [searchCameraId] : [], attributes: searchAttributes, limit: 100 }),
         signal: controller.signal,
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "Smart Search failed.");
+      if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "Smart Search failed.");
       const nextResults = payload.results || [];
       setResults(nextResults);
       setSubmittedQuery(searchQuery);
+      setSubmittedAttributes(searchAttributes);
       setResultsCameraId(searchCameraId);
-      writeSemanticSearchSession(sessionStorage, { query: searchQuery, cameraId: searchCameraId, results: nextResults });
+      writeSemanticSearchSession(sessionStorage, { query: searchQuery, cameraId: searchCameraId, attributes: searchAttributes, results: nextResults });
       setSearchHistory((current) => {
         const next = addSemanticSearchHistory(current, {
           query: searchQuery,
           cameraId: searchCameraId,
+          attributes: searchAttributes,
           searchedAt: new Date().toISOString(),
         });
         writeSemanticSearchHistory(localStorage, next);
         return next;
       });
-      const params = new URLSearchParams({ q: searchQuery });
+      const params = new URLSearchParams();
+      if (searchQuery) params.set("q", searchQuery);
       if (searchCameraId) params.set("camera", searchCameraId);
+      if (searchAttributes.length) params.set("attr", searchAttributes.join(","));
       window.history.replaceState(null, "", appUrl(`/search?${params.toString()}`));
     } catch (reason) {
       if (reason?.name !== "AbortError") {
         setCameraId(resultsCameraId);
+        setAttributes(submittedAttributes);
         setError(reason.message || "Smart Search failed.");
       }
     } finally {
@@ -582,6 +601,8 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     setLoading(false);
     setQuery("");
     setSubmittedQuery("");
+    setAttributes([]);
+    setSubmittedAttributes([]);
     setCameraId("");
     setResultsCameraId("");
     setResults([]);
@@ -599,6 +620,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       const params = new URLSearchParams();
       if (submittedQuery) params.set("q", submittedQuery);
       if (cameraId) params.set("camera", cameraId);
+      if (submittedAttributes.length) params.set("attr", submittedAttributes.join(","));
       window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
     }
   }
@@ -610,7 +632,16 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     // Speech results follow the camera selection on their own.
     if (mode === "speech") return;
     const committedQuery = String(submittedQuery || query || "").trim();
-    if (committedQuery) void runSearch(null, committedQuery, selectedCameraId);
+    if (committedQuery || submittedAttributes.length) void runSearch(null, committedQuery, selectedCameraId, submittedAttributes);
+  }
+
+  function toggleAttribute(key) {
+    if (loading) return;
+    const nextAttributes = toggleSemanticAttribute(attributes, key);
+    const committedQuery = String(submittedQuery || query || "").trim();
+    // Filters apply at once, like the camera list, when there is a search to refine.
+    if (committedQuery || nextAttributes.length) void runSearch(null, committedQuery, cameraId, nextAttributes);
+    else resetSearch();
   }
 
   return <main className="search-page">
@@ -637,11 +668,18 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
         <button type="button" className={!cameraId ? "active" : ""} onClick={() => selectCamera("")} disabled={loading} aria-pressed={!cameraId}><Search size={16} /><span>All cameras</span><i /></button>
         {cameras.map((camera) => <button type="button" key={camera.id} className={cameraId === camera.id ? "active" : ""} onClick={() => selectCamera(camera.id)} disabled={loading} aria-pressed={cameraId === camera.id}><Camera size={16} /><span>{camera.name}</span><i className={camera.running ? "online" : ""} /></button>)}
       </div>
+      {mode === "visual" && attributeGroups.length ? <section className="search-attribute-panel" aria-labelledby="search-attribute-title">
+        <div id="search-attribute-title" className="search-scope-heading"><strong>Person attributes</strong><small>Ticks in a group widen; groups narrow</small></div>
+        {attributeGroups.map((group) => <div key={group.key} className="search-attribute-group" role="group" aria-labelledby={`search-attribute-${group.key}`}>
+          <span id={`search-attribute-${group.key}`}>{group.label}</span>
+          {group.attributes.map((item) => <label key={item.key}><input type="checkbox" checked={attributes.includes(item.key)} onChange={() => toggleAttribute(item.key)} disabled={loading} /><span>{item.label}</span></label>)}
+        </div>)}
+      </section> : mode === "visual" && attributeNotice ? <p className="search-attribute-notice"><CircleAlert size={14} />{attributeNotice}</p> : null}
       {mode === "visual" && searchHistory.length ? <section className="search-history-panel" aria-labelledby="search-history-title">
         <div id="search-history-title"><Clock3 size={15} /><strong>Recent searches</strong></div>
         {searchHistory.map((item) => {
           const cameraName = item.cameraId ? cameras.find((camera) => camera.id === item.cameraId)?.name || item.cameraId : "All cameras";
-          return <button type="button" key={`${item.query.toLocaleLowerCase()}-${item.cameraId}`} onClick={() => void runSearch(null, item.query, item.cameraId)} disabled={loading} title={`Search ${cameraName}`}><strong>{item.query}</strong><small>{cameraName}</small></button>;
+          return <button type="button" key={`${item.query.toLocaleLowerCase()}-${item.cameraId}-${(item.attributes || []).join(",")}`} onClick={() => void runSearch(null, item.query, item.cameraId, item.attributes || [])} disabled={loading} title={`Search ${cameraName}`}><strong>{semanticSearchSummary(item.query, item.attributes, attributeLabels).replace(/^“(.*)”$/, "$1")}</strong><small>{cameraName}</small></button>;
         })}
       </section> : null}
     </aside>
@@ -652,8 +690,8 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       initialQuery={initialMode === "speech" ? initialQueryText : ""}
       disabledReason={speechStatus && !speechStatus.enabled ? "Speech detection is turned off. Past transcripts remain searchable until retention removes them." : ""}
     /> : <section className="semantic-search-workspace">
-      <form onSubmit={runSearch} className="semantic-search-form"><Search size={20} /><input value={query} onChange={(event) => setQuery(event.target.value)} disabled={loading} placeholder='Try “person in a red jacket” or “white delivery truck”' aria-label="Describe what to find" autoFocus /><div className="semantic-search-actions"><button type="button" className="secondary" onClick={resetSearch} disabled={!query && !cameraId && !results.length && !error}>Reset</button><button type="submit" disabled={loading || !query.trim()}>{loading ? "Searching…" : "Search"}</button></div></form>
-      <div className="search-results-heading" aria-live="polite"><strong>{loading ? "Searching…" : results.length ? `${visibleResults.length} visual matches${submittedQuery ? ` for “${submittedQuery}”` : ""}` : "Visual matches"}</strong>{resultsCameraId ? <small>{cameras.find((camera) => camera.id === resultsCameraId)?.name || resultsCameraId}</small> : submittedQuery ? <small>All cameras</small> : null}</div>
+      <form onSubmit={runSearch} className="semantic-search-form"><Search size={20} /><input value={query} onChange={(event) => setQuery(event.target.value)} disabled={loading} placeholder='Try “person in a red jacket” or “white delivery truck”' aria-label="Describe what to find" autoFocus /><div className="semantic-search-actions"><button type="button" className="secondary" onClick={resetSearch} disabled={!query && !cameraId && !attributes.length && !results.length && !error}>Reset</button><button type="submit" disabled={loading || (!query.trim() && !attributes.length)}>{loading ? "Searching…" : "Search"}</button></div></form>
+      <div className="search-results-heading" aria-live="polite"><strong>{loading ? "Searching…" : results.length ? `${visibleResults.length} visual matches${submittedSummary ? ` for ${submittedSummary}` : ""}` : "Visual matches"}</strong>{resultsCameraId ? <small>{cameras.find((camera) => camera.id === resultsCameraId)?.name || resultsCameraId}</small> : submittedSummary ? <small>All cameras</small> : null}</div>
       {error ? <div className="semantic-search-error"><CircleAlert size={17} />{error}</div> : null}
       <div className="semantic-search-results">
         {visibleResults.map((result) => {
@@ -662,7 +700,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
           const matchLabel = ({ strong_match: "Strong match", possible_match: "Possible match" })[result.match_strength] || "Visually similar";
           const cameraName = cameras.find((camera) => camera.id === item.camera_id)?.name || item.camera_id;
           const observedAt = formatDateTime(new Date(item.created_at).getTime() / 1000, timeZone);
-          return <article key={item.id} aria-label={`${matchLabel} at ${cameraName}, ${observedAt}`}><div className="semantic-result-image"><SearchResultImage result={result} alt={`${cameraName} search result`} objectFocus={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} /><span title={`Raw visual similarity ${Number(result.score || 0).toFixed(3)}`}>{matchLabel}</span></div><footer><div><strong>{cameraName}</strong><small>{observedAt}</small><IdentityChip item={item} className="semantic-result-identity" /></div><nav aria-label={`Actions for ${cameraName} result`}><a href={appUrl(incidentOpenedFromHref(item.id, `${appPathname()}${window.location.search}${window.location.hash}`))}>Open incident</a><a href={recordingsHref(context)}><Play size={14} />Timeline</a></nav></footer></article>;
+          return <article key={item.id} aria-label={`${matchLabel} at ${cameraName}, ${observedAt}`}><div className="semantic-result-image"><SearchResultImage result={result} alt={`${cameraName} search result`} objectFocus={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} /><span title={`Raw visual similarity ${Number(result.score || 0).toFixed(3)}`}>{matchLabel}</span></div><footer><div><strong>{cameraName}</strong><small>{observedAt}</small><IdentityChip item={item} className="semantic-result-identity" /></div><nav aria-label={`Actions for ${cameraName} result`}><a href={appUrl(incidentOpenedFromHref(item.id, `${appPathname()}${window.location.search}${window.location.hash}`))}>Open incident</a><a href={recordingsHref(context)}><Play size={14} />Timeline</a></nav></footer>{Object.keys(result.attributes || {}).length ? <ul className="semantic-result-attributes" aria-label="Person attributes">{Object.keys(result.attributes).map((key) => <li key={key}>{attributeLabels.get(key) || key.replaceAll("_", " ")}</li>)}</ul> : null}</article>;
         })}
         {!loading && !error && !visibleResults.length ? <div className="semantic-search-empty"><Search size={28} /><strong>{results.length && cameraId ? "No matching results from this camera" : "Search indexed incidents by appearance"}</strong><span>{results.length && cameraId ? "Choose All cameras or another camera to widen the current results." : "Results link to the exact incident and recording time."}</span></div> : null}
       </div>

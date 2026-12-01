@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import cv2
 from fastapi import APIRouter, HTTPException
@@ -15,17 +15,27 @@ from pydantic import BaseModel, Field, model_validator
 
 from .manager_access import ManagerAccessCoordinator, manager_generation_lease
 from .identity_projection import apply_event_identity
-from .semantic_search import semantic_event_objects
+from .semantic_search import SemanticAttributeError, semantic_event_objects
 
 
 class SemanticSearchRequest(BaseModel):
-    query: str = Field(min_length=1, max_length=500)
+    # Empty only when person attributes are given (an attribute-only search).
+    query: str = Field(default="", max_length=500)
     camera_ids: list[str] = Field(default_factory=list, max_length=100)
     object_labels: list[str] = Field(default_factory=list, max_length=100)
+    attributes: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        default_factory=list, max_length=32,
+    )
     start_at: str = Field(default="", max_length=64)
     end_at: str = Field(default="", max_length=64)
     limit: int = Field(default=50, ge=1, le=500)
     minimum_score: float = Field(default=-1.0, ge=-1.0, le=1.0)
+
+    @model_validator(mode="after")
+    def validate_query_or_attributes(self) -> "SemanticSearchRequest":
+        if not self.query.strip() and not self.attributes:
+            raise ValueError("describe what to find or choose a person attribute")
+        return self
 
 
 class SemanticVisualSearchRequest(BaseModel):
@@ -236,6 +246,7 @@ def create_semantic_router(deps: SemanticRouteDependencies) -> SemanticRouteBund
                 ),
                 "match_strength": hit.match_strength,
                 "component_scores": dict(hit.component_scores or {}),
+                "attributes": dict(getattr(hit, "attributes", None) or {}),
                 "evidence": {
                     "source_kind": hit.source_kind,
                     "source_key": hit.source_key,
@@ -264,6 +275,9 @@ def create_semantic_router(deps: SemanticRouteDependencies) -> SemanticRouteBund
             maximum = min(request.limit, active_manager.config.semantic_search.max_results)
             semantic_service = active_manager.semantic_search
             try:
+                search_filters: dict[str, Any] = {}
+                if request.attributes:
+                    search_filters["attributes"] = request.attributes
                 hits = semantic_service.search_text(
                     request.query,
                     camera_ids=request.camera_ids,
@@ -272,11 +286,19 @@ def create_semantic_router(deps: SemanticRouteDependencies) -> SemanticRouteBund
                     end_at=request.end_at,
                     limit=maximum * 4,
                     minimum_score=request.minimum_score,
+                    **search_filters,
                 )
+            except SemanticAttributeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             except (RuntimeError, ValueError) as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             results = hydrate_results(active_manager, hits, maximum)
-            return {"query": request.query.strip(), "count": len(results), "results": results}
+            return {
+                "query": request.query.strip(),
+                "attributes": list(dict.fromkeys(request.attributes)),
+                "count": len(results),
+                "results": results,
+            }
 
     @router.post("/api/semantic-search/visual")
     def semantic_visual_search(

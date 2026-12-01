@@ -313,7 +313,7 @@
     padding: 8px;
   }
 
-  .search-page:not(:has(.search-history-panel)) {
+  .search-page:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) {
     grid-template-rows: auto minmax(0, 1fr);
   }
 
@@ -362,7 +362,7 @@
     padding: 8px;
   }
 
-  .search-page:not(:has(.search-history-panel)) .semantic-search-workspace {
+  .search-page:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) .semantic-search-workspace {
     grid-row: 2;
   }
 

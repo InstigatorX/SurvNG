@@ -325,3 +325,108 @@ def test_parse_path_map_requires_absolute_source():
     assert calibration.parse_path_map("/media/disk2=/mnt/disk2") == ("/media/disk2", "/mnt/disk2")
     with pytest.raises(calibration.argparse.ArgumentTypeError):
         calibration.parse_path_map("media=/mnt")
+
+
+def test_group_winner_scores_use_stored_class_probabilities():
+    group = {"key": "lower", "classes": ["trousers", "shorts", "skirt"], "reported": ["trousers", "shorts", "skirt"]}
+    item = {"probabilities": {}, "class_probabilities": {"trousers": 0.40, "shorts": 0.45, "skirt": 0.15}}
+    assert calibration.group_winner_scores(group, item) == {"trousers": 0.0, "shorts": 0.45, "skirt": 0.0}
+
+
+def test_group_winner_scores_rebuild_one_unreported_class_for_old_samples():
+    group = {"key": "bag", "classes": ["backpack", "handbag", "no_bag"], "reported": ["backpack", "handbag"]}
+    # no_bag holds the remaining 0.5, so neither reported class wins.
+    assert calibration.group_winner_scores(group, {"probabilities": {"backpack": 0.3, "handbag": 0.2}}) == {
+        "backpack": 0.0, "handbag": 0.0,
+    }
+    assert calibration.group_winner_scores(group, {"probabilities": {"backpack": 0.6, "handbag": 0.1}}) == {
+        "backpack": 0.6, "handbag": 0.0,
+    }
+
+
+def test_group_winner_scores_refuse_ambiguous_old_samples():
+    group = {"key": "g", "classes": ["a", "b", "c"], "reported": ["a"]}
+    with pytest.raises(SystemExit, match="new sample"):
+        calibration.group_winner_scores(group, {"probabilities": {"a": 0.5}})
+
+
+def test_report_emits_rule_and_fingerprints_for_enabled_attributes():
+    scores = {}
+    labels = {}
+    for number in range(40):
+        sid = str(number)
+        scores[sid] = {"backpack": 0.95 - number * 0.02, "hat": 0.5, "helmet": 0.1}
+        labels[sid] = {"bag": "backpack" if number < 20 else "no_bag", "headwear": "unknown"}
+    sample = _sample_with(scores)
+    sample["attribute_fingerprints"] = {"backpack": "fp-bag", "hat": "fp-head", "helmet": "fp-head"}
+
+    report = calibration.attribute_report(sample, labels, target_precision=0.9, minimum_support=15)
+
+    from survng.app.semantic_attributes import ATTRIBUTE_RULE, parse_attribute_calibration
+
+    assert report["rule"] == ATTRIBUTE_RULE
+    assert report["attribute_fingerprints"] == {"backpack": "fp-bag"}
+    parsed = parse_attribute_calibration(report)
+    assert parsed.thresholds == report["thresholds"]
+
+
+def test_old_samples_get_fingerprints_from_matching_prompt_groups():
+    from survng.app.semantic_attributes import DEFAULT_PERSON_ATTRIBUTES, attribute_fingerprints
+
+    legacy = {
+        "temperature": 50.0,
+        "groups": [
+            {"key": "perceived_gender", "classes": ["male", "female"], "reported": ["male", "female"]},
+            {"key": "custom", "classes": ["x", "y"], "reported": ["x"]},
+        ],
+    }
+    expected = attribute_fingerprints(DEFAULT_PERSON_ATTRIBUTES, 50.0)
+    assert calibration.sample_fingerprints(legacy) == {"male": expected["male"], "female": expected["female"]}
+
+
+def _report(generation="g", temperature=50.0, **attributes):
+    from survng.app.semantic_attributes import ATTRIBUTE_RULE
+
+    return {
+        "rule": ATTRIBUTE_RULE, "generation": generation, "temperature": temperature,
+        "attributes": {name: {"positives": positives} for name, (positives, _threshold) in attributes.items()},
+        "thresholds": {name: threshold for name, (_positives, threshold) in attributes.items() if threshold is not None},
+        "attribute_fingerprints": {name: f"fp-{name}" for name, (_p, threshold) in attributes.items() if threshold is not None},
+    }
+
+
+def test_merge_takes_each_attribute_from_the_run_with_most_positives():
+    first = _report(hat=(42, 0.537), shorts=(64, 0.478), handbag=(10, None))
+    second = _report(shorts=(116, 0.476), handbag=(22, 0.63), jacket=(20, None))
+    merged = calibration.merge_reports([("run1", first), ("run2", second)])
+    assert merged["thresholds"] == {"hat": 0.537, "shorts": 0.476, "handbag": 0.63}
+    assert merged["attributes"]["shorts"]["source"] == "run2"
+    assert merged["attributes"]["hat"]["source"] == "run1"
+    assert "jacket" not in merged["thresholds"]
+
+    from survng.app.semantic_attributes import parse_attribute_calibration
+
+    assert parse_attribute_calibration(merged).thresholds == merged["thresholds"]
+
+
+def test_merge_does_not_pick_the_run_that_happens_to_enable_an_attribute():
+    # The bigger run hid backpack; the smaller run's threshold must not win.
+    small = _report(backpack=(15, 0.7))
+    large = _report(backpack=(29, None))
+    merged = calibration.merge_reports([("small", small), ("large", large)])
+    assert "backpack" not in merged["thresholds"]
+    assert merged["attributes"]["backpack"]["source"] == "large"
+
+
+@pytest.mark.parametrize(
+    ("other", "message"),
+    [
+        ({"generation": "other"}, "different Smart Search model"),
+        ({"temperature": 30.0}, "different temperature"),
+        ({"rule": None}, "re-run"),
+    ],
+)
+def test_merge_refuses_incompatible_reports(other, message):
+    report = _report(hat=(42, 0.5))
+    with pytest.raises(SystemExit, match=message):
+        calibration.merge_reports([("a", report), ("b", {**report, **other})])

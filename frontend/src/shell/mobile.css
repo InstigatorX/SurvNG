@@ -86,7 +86,7 @@
     display: none !important;
   }
 
-  .search-scope-panel:not(:has(.search-history-panel)) {
+  .search-scope-panel:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) {
     display: none !important;
   }
 
@@ -107,11 +107,11 @@
     grid-row: 2 !important;
   }
 
-  .search-page:not(:has(.search-history-panel)) {
+  .search-page:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) {
     grid-template-rows: minmax(0, 1fr) !important;
   }
 
-  .search-page:not(:has(.search-history-panel)) .semantic-search-workspace {
+  .search-page:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) .semantic-search-workspace {
     grid-row: 1 !important;
   }
 

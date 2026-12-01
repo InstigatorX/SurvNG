@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import {
   addSemanticSearchHistory,
   clearSemanticSearchSession,
+  normalizeSemanticAttributes,
+  semanticAttributeGroups,
+  semanticAttributeLabels,
+  semanticSearchSummary,
+  toggleSemanticAttribute,
   readSemanticSearchHistory,
   readSemanticSearchSession,
   SEMANTIC_SEARCH_HISTORY_KEY,
@@ -50,5 +55,34 @@ storage.setItem(SEMANTIC_SEARCH_HISTORY_KEY, "invalid");
 storage.setItem(SEMANTIC_SEARCH_SESSION_KEY, "invalid");
 assert.deepEqual(readSemanticSearchHistory(storage), []);
 assert.equal(readSemanticSearchSession(storage, "anything", ""), null);
+
+// Person attributes: order-independent identity, attribute-only searches.
+assert.deepEqual(normalizeSemanticAttributes([" shorts", "hat", "hat", "", null]), ["hat", "shorts"]);
+assert.deepEqual(toggleSemanticAttribute(["hat"], "shorts"), ["hat", "shorts"]);
+assert.deepEqual(toggleSemanticAttribute(["hat", "shorts"], "hat"), ["shorts"]);
+let attributeHistory = addSemanticSearchHistory([], { query: "", cameraId: "", attributes: ["shorts", "hat"] });
+attributeHistory = addSemanticSearchHistory(attributeHistory, { query: "", cameraId: "", attributes: ["hat", "shorts"] });
+assert.equal(attributeHistory.length, 1, "same attributes in another order are one search");
+attributeHistory = addSemanticSearchHistory(attributeHistory, { query: "", cameraId: "", attributes: ["hat"] });
+assert.equal(attributeHistory.length, 2);
+assert.deepEqual(addSemanticSearchHistory([], { query: "", attributes: [] }), []);
+assert.equal(writeSemanticSearchSession(storage, { query: "", cameraId: "", attributes: ["shorts", "hat"], results }), true);
+assert.deepEqual(readSemanticSearchSession(storage, "", "", ["hat", "shorts"])?.results, results);
+assert.equal(readSemanticSearchSession(storage, "", "", ["hat"]), null);
+assert.equal(readSemanticSearchSession(storage, "", "", []), null);
+storage.setItem(SEMANTIC_SEARCH_HISTORY_KEY, JSON.stringify([{ query: "old entry", cameraId: "" }]));
+assert.deepEqual(readSemanticSearchHistory(storage)[0].attributes, [], "entries saved before attributes still load");
+
+const readyStatus = { attributes: { state: "ready", groups: [
+  { key: "gender", label: "Gender", attributes: [{ key: "male", label: "Male" }, { key: "female", label: "Female" }] },
+  { key: "empty", label: "Empty", attributes: [] },
+] } };
+assert.deepEqual(semanticAttributeGroups(readyStatus).map((group) => group.key), ["gender"]);
+assert.deepEqual(semanticAttributeGroups({ attributes: { state: "missing", groups: readyStatus.attributes.groups } }), []);
+assert.deepEqual(semanticAttributeGroups(null), []);
+const labels = semanticAttributeLabels(semanticAttributeGroups(readyStatus));
+assert.equal(semanticSearchSummary("red jacket", ["female"], labels), "“red jacket” · Female");
+assert.equal(semanticSearchSummary("", ["female", "male"], labels), "Female, Male");
+assert.equal(semanticSearchSummary("", ["long_sleeves"], labels), "long sleeves");
 
 console.log("semantic search state tests passed");

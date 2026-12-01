@@ -237,3 +237,58 @@ during migration.
 
 Semantic similarity is a ranking signal, not a probability or identity proof.
 Confirm important results from the linked incident or recording.
+
+## Person attributes
+
+Smart Search can filter people by attributes such as gender, hat, short or long
+sleeves, trousers or shorts. No extra model runs: each attribute is a small set
+of text prompts scored against the person-crop embeddings already in the index,
+in the same matrix multiply as the search query. Only `object_crop` evidence
+whose effective label is `person` is scored, so whole-frame snapshots and other
+objects never receive attribute tags.
+
+Within a group (for example gender, or lower clothing) the classes compete in a
+softmax. A crop has an attribute only when that class wins its group **and**
+clears the attribute's calibrated threshold, so one person is never tagged both
+`shorts` and `trousers`, and an uncertain crop gets no tag rather than two. On
+the Smart Search page, ticks within a group widen the results (hat *or*
+helmet) and ticks in different groups narrow them (hat *and* shorts). A search
+may use attributes without a description.
+
+Attributes are offered only after calibration against your own cameras, because
+accuracy depends on camera angle, resolution and the model generation:
+
+```bash
+.venv/bin/python scripts/calibrate-semantic-attributes.py sample --implementation siglip2 \
+  --config config.json --database runtime/database/survng.sqlite3 \
+  --model-dir /path/to/siglip2-base-patch16-224 --output-dir /tmp/attr-cal
+# label /tmp/attr-cal/labels.html, then Download labels.json into /tmp/attr-cal
+.venv/bin/python scripts/calibrate-semantic-attributes.py report \
+  /tmp/attr-cal/sample.json /tmp/attr-cal/labels.json \
+  --output runtime/database/semantic-attributes.json
+```
+
+To label rare attributes in a second run (for example `--groups bag
+--per-share 6`), write each run's report to its own file and combine them with
+`merge`, which takes each attribute from the run with the most labelled
+positives:
+
+```bash
+.venv/bin/python scripts/calibrate-semantic-attributes.py merge \
+  /tmp/attr-cal/report.json /tmp/attr-cal-2/report.json \
+  --output runtime/database/semantic-attributes.json
+```
+
+`report` keeps an attribute only when one threshold reaches the target precision
+(90% by default) with at least 10% recall and 50% specificity. SurvNG reads the
+report from `semantic-attributes.json` beside the database, or from
+**Admin → Detection → Smart Search → Attribute calibration**, and picks up a new
+file without a restart. The file is tied to one model generation and to each
+group's prompts: after changing the Smart Search model, calibrate again. The
+`attributes` section of `GET /api/semantic-search/status` reports `ready`,
+`missing`, `invalid`, `model_mismatch`, `uncalibrated`, `waiting` or `off`, with
+the calibrated attributes grouped for display.
+
+Use **Person attribute filters** in the same settings card to turn the feature
+off. Like all Smart Search results, attribute matches are a visual estimate,
+not a fact about a person.
