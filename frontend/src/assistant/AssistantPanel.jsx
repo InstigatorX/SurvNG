@@ -34,6 +34,7 @@ import { appUrl, fetch } from "../shared/api.js";
 import { formatDateTime } from "../shared/format.js";
 import { useStoredState, useViewportQuery } from "../shared/hooks.js";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 export const ASSISTANT_STORAGE_KEY = "survng.assistantConversation.v1";
 
@@ -77,12 +78,6 @@ export function readAssistantMessages() {
 
 function AssistantMessageText({ content }) {
   return <div className="assistant-message-text">{stripAssistantCitationMarkers(content)}</div>;
-}
-
-function apiErrorDetail(payload, fallback) {
-  const detail = payload?.detail;
-  if (typeof detail === "string" && detail.trim()) return detail;
-  return fallback;
 }
 
 export function AssistantPanel({ pageContext, timeZone, askRequest = null, onAskRequestHandled = null }) {
@@ -562,7 +557,7 @@ export function AssistantPanel({ pageContext, timeZone, askRequest = null, onAsk
         }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Assistant failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Assistant failed (${response.status})`));
       setStatus((current) => current ? { ...current, configured: true } : current);
       setMessages((current) => [...current, {
         id: `assistant-${Date.now()}`,
@@ -607,7 +602,7 @@ export function AssistantPanel({ pageContext, timeZone, askRequest = null, onAsk
         }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to apply the reviewed settings");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Unable to apply the reviewed settings"));
       setMessages((current) => {
         const next = current.map((message) => message.id !== messageId ? message : {
           ...message,

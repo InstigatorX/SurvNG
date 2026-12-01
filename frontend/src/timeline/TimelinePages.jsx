@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
   Crop,
@@ -83,6 +83,7 @@ import { DebugDetectionOverlay } from "../shared/evidence.jsx";
 import { MobileCameraSelect } from "../shared/MobileCameraSelect.jsx";
 import { usePollingData } from "../shared/polling.js";
 import { useAppEvents } from "../shared/events.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 
 export function mergeRecordingEvents(current, updates) {
@@ -705,7 +706,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       });
       const payload = await response.json();
       if (!response.ok) {
-        const failure = new Error(typeof payload.detail === "string" ? payload.detail : "Smart Search failed.");
+        const failure = new Error(apiErrorDetail(payload, "Smart Search failed."));
         failure.status = response.status;
         throw failure;
       }
@@ -951,6 +952,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   const growingRowsRef = useRef({ at: 0, inFlight: false });
   const [showPlaybackDiagnostics] = useState(() => playbackDiagnosticsEnabled(transportOverride));
   const heroMediaRef = useRef(null);
+  const heroControlsRef = useRef(null);
   const [playbackTransport, setPlaybackTransport] = useState(null);
   const playbackTransportRef = useRef(null);
   const playbackRequestRef = useRef(0);
@@ -1050,6 +1052,25 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   // All cameras is a desktop and tablet view; a phone opens the first camera.
   const phoneTimeline = useViewportQuery("(max-width: 760px)");
   const isAllCameras = cameraId === ALL_RECORDING_CAMERAS_ID && !phoneTimeline;
+  const heroControlsShown = !isAllCameras && !Number.isFinite(frameSearchEpoch);
+  // The control bar lies over the bottom of the picture; anything else drawn
+  // at the bottom of the picture (the fisheye controls) sits above it. The bar
+  // wraps on narrow players, so follow its real height.
+  useLayoutEffect(() => {
+    const controls = heroControlsRef.current;
+    const media = heroMediaRef.current;
+    if (!controls || !media) return undefined;
+    const update = () => {
+      const overlaid = getComputedStyle(controls).position === "absolute";
+      const covered = overlaid ? Math.max(0, media.getBoundingClientRect().bottom - controls.getBoundingClientRect().top) : 0;
+      media.style.setProperty("--timeline-controls-cover", `${Math.round(covered)}px`);
+    };
+    const observer = new ResizeObserver(update);
+    observer.observe(controls);
+    observer.observe(media);
+    update();
+    return () => observer.disconnect();
+  }, [heroControlsShown]);
   // Its layout follows Live: Automatic (density and pages), Focus, and Custom
   // (here, a chosen set of cameras); Focus and Custom need desktop width.
   const gridLayoutsAvailable = useViewportQuery("(min-width: 1051px)");
@@ -2694,7 +2715,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
-        throw new Error(payload.detail || `Frame search failed (${response.status})`);
+        throw new Error(apiErrorDetail(payload, `Frame search failed (${response.status})`));
       }
       const results = Array.isArray(payload.results) ? payload.results : [];
       const eventIds = results
@@ -2985,7 +3006,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
         }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Export failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Export failed (${response.status})`));
       cacheExportJobs([payload]);
       setExportJob(payload);
     } catch (error) {
@@ -3000,7 +3021,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     try {
       const response = await fetch(appUrl(`/api/exports/${exportJob.id}`), { method: "DELETE" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Cancel failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Cancel failed (${response.status})`));
       if (!payload.deleted) cacheExportJobs([payload]);
       setExportJob(payload.deleted ? null : payload);
     } catch (error) {
@@ -3446,7 +3467,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
             </button>
           ) : null}
           {!isAllCameras && !Number.isFinite(frameSearchEpoch) ? (
-            <div className="recording-grid-controls recording-hero-controls">
+            <div ref={heroControlsRef} className="recording-grid-controls recording-hero-controls">
               {Number.isFinite(playhead) && hasPlaybackMedia && !playbackError ? <>
               <button type="button" onClick={() => skipPlayback(-10)} aria-label="Back 10 seconds"><SkipBack size={16} /></button>
               <button type="button" className="primary" onClick={toggleHeroPlayback}>
@@ -3474,7 +3495,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
               </button>
               </> : null}
               {hudPlayExtras()}
-              <>{hudDayControls()}<span className="timeline-hud-break" aria-hidden="true" /></>
+              {hudDayControls()}
               {Number.isFinite(playhead) && hasPlaybackMedia && !playbackError ? <>
               <button
                 type="button"
@@ -3704,7 +3725,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
     const listRequest = fetch(`/api/exports?${params.toString()}`, { signal })
       .then(async (response) => {
         const payload = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(payload.detail || `Export list failed (${response.status})`);
+        if (!response.ok) throw new Error(apiErrorDetail(payload, `Export list failed (${response.status})`));
         return payload;
       });
     const summaryRequest = fetch("/api/exports/summary", { signal })
@@ -3772,7 +3793,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
         body: JSON.stringify({ protected: nextProtected }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Protection update failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Protection update failed (${response.status})`));
       cacheExportJobs([payload]);
       setExportsList((current) => current.map((candidate) => candidate.id === payload.id ? payload : candidate));
       setRevision((current) => current + 1);
@@ -3794,7 +3815,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
         body: JSON.stringify({ label: editLabel.trim() }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Rename failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Rename failed (${response.status})`));
       cacheExportJobs([payload]);
       setExportsList((current) => current.map((candidate) => candidate.id === payload.id ? payload : candidate));
     } catch (actionError) {
@@ -3822,7 +3843,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
         body: JSON.stringify({ ids: selectedIds, action }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Batch action failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Batch action failed (${response.status})`));
       if (payload.errors?.length) {
         setError(`${payload.errors.length} export${payload.errors.length === 1 ? "" : "s"} could not be updated`);
       }
@@ -3852,7 +3873,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
       const force = item.protected && !active ? "?force=true" : "";
       const response = await fetch(`/api/exports/${encodeURIComponent(item.id)}${force}`, { method: "DELETE" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Delete failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Delete failed (${response.status})`));
       if (payload.deleted) {
         removeCachedExportJobs([item.id]);
         setExportsList((current) => current.filter((candidate) => candidate.id !== item.id));

@@ -2,23 +2,13 @@ import React, { useEffect, useState } from "react";
 import { KeyRound, MonitorSmartphone, Network, Plus, RefreshCcw, ShieldCheck, Trash2, Upload } from "lucide-react";
 
 import { fetch } from "../shared/api.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 function userLabel(user) {
   const display = String(user.display_name || "").trim();
   const username = String(user.username || "").trim();
   if (display && display.toLowerCase() !== username.toLowerCase()) return display;
   return username;
-}
-
-function apiDetail(payload, fallback) {
-  const detail = payload?.detail;
-  if (typeof detail === "string" && detail.trim()) return detail;
-  if (Array.isArray(detail)) {
-    const messages = detail.map((item) => item?.msg || item?.message).filter(Boolean);
-    if (messages.length) return messages.join("; ");
-  }
-  if (detail && typeof detail === "object" && typeof detail.message === "string") return detail.message;
-  return fallback;
 }
 
 function formatTrustedProxies(value) {
@@ -106,7 +96,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
         body: JSON.stringify(draft),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiDetail(payload, "Could not create user"));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not create user"));
       const next = [...users, payload.user];
       setUsers(next);
       syncUsers(next);
@@ -128,7 +118,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
         body: JSON.stringify({ role }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiDetail(payload, "Could not update user"));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not update user"));
       const next = users.map((user) => (user.id === userId ? payload.user : user));
       setUsers(next);
       syncUsers(next);
@@ -154,7 +144,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
         body: JSON.stringify({ password }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiDetail(payload, "Could not update password"));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not update password"));
       setPasswordEdits((current) => ({ ...current, [user.id]: "" }));
     } catch (caught) {
       setError(caught.message);
@@ -178,7 +168,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
     try {
       const response = await fetch(`/api/auth/users/${encodeURIComponent(user.id)}`, { method: "DELETE" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiDetail(payload, "Could not delete user"));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not delete user"));
       setUsers(payload.users || []);
       syncUsers(payload.users || []);
       if (Boolean(payload.enabled) !== enabled) {
@@ -200,7 +190,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
     try {
       const response = await fetch(`/api/auth/sessions/${encodeURIComponent(session.id)}`, { method: "DELETE" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiDetail(payload, "Could not terminate session"));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not terminate session"));
       setSessions((current) => current.filter((item) => item.id !== session.id));
     } catch (caught) {
       setError(caught.message);
@@ -223,7 +213,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
         }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiDetail(payload, "Could not update HTTPS"));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not update HTTPS"));
       setTls(payload);
       commitImmediateConfig(["tls"], {
         enabled: payload.enabled,
@@ -233,7 +223,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
       if (restart) {
         const applied = await fetch("/api/tls/apply", { method: "POST" });
         const result = await applied.json().catch(() => ({}));
-        if (!applied.ok) throw new Error(apiDetail(result, "Could not restart SurvNG"));
+        if (!applied.ok) throw new Error(apiErrorDetail(result, "Could not restart SurvNG"));
       }
     } catch (caught) {
       setError(caught.message);
@@ -252,7 +242,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
         body: JSON.stringify({ hostname: tlsHostname }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiDetail(payload, "Could not generate certificate"));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not generate certificate"));
       setTls(payload);
     } catch (caught) {
       setError(caught.message);
@@ -290,7 +280,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
         throw new Error("Choose a certificate and private key file, or paste both PEM blocks.");
       }
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiDetail(payload, "Could not store certificate"));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not store certificate"));
       setTls(payload);
       form.reset();
     } catch (caught) {

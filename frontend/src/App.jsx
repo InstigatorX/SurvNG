@@ -34,6 +34,7 @@ import { registerSurvngServiceWorker } from "./registerServiceWorker.mjs";
 import { applyBrowserAppearance } from "./browserAppearance.mjs";
 import { applyTextSize, TEXT_SIZE_STORAGE_KEY } from "./textSize.mjs";
 import { applyInterfaceFont, INTERFACE_FONT_STORAGE_KEY } from "./interfaceFont.mjs";
+import { apiErrorDetail } from "./shared/apiErrors.mjs";
 
 function lazyExport(importer, exportName) {
   return lazy(() => importer().then((module) => ({ default: module[exportName] })));
@@ -103,7 +104,7 @@ function App() {
     try {
       const response = await fetch("/api/auth/session");
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Could not read session");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not read session"));
       setSession(payload);
     } catch {
       setSession({ enabled: false, bootstrap_required: false, user: null });

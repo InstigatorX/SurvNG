@@ -22,6 +22,7 @@ import { IncidentListItem, IncidentObjectIcon, EventOverlay } from "../shared/ev
 import { PersonAttributeChips, PersonAttributeGroups, personAttributeChipKeys, personAttributeChipText, personAttributeGroupsWithSelection } from "../search/PersonAttributes.jsx";
 import { availableSemanticAttributes, mergeSemanticAttributeLabels, normalizeSemanticAttributes, semanticAttributeGroups, semanticAttributeLabels, semanticAttributesSettled, semanticSearchSummary, toggleSemanticAttribute } from "../semanticSearchState.mjs";
 import "./mobile-incidents.css";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 // A link to one incident (?incident_id=… or ?event_ids=…) opens the gallery on
 // that incident's day with its preview open, as selecting its picture does.
@@ -539,7 +540,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         // Attributes the page thought were offered were refused: check what
         // the server offers now, so the filter list follows it.
         if (attributes.length && [400, 503].includes(response.status)) void loadSemanticStatus();
-        throw new Error(typeof payload.detail === "string" ? payload.detail : "Semantic incident search failed");
+        throw new Error(apiErrorDetail(payload, "Semantic incident search failed"));
       }
       const hits = Array.isArray(payload.results) ? payload.results : [];
       const hydrated = await mapWithConcurrency(hits, 6, async (hit) => {

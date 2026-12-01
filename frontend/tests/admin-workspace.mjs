@@ -172,8 +172,9 @@ assert.doesNotMatch(saveAllBlock[0], /if \(cameraOrderDirty\)/);
   assert.equal(await saveFailureMessage(refused, "Unable to save camera settings."), busy);
   // Other bodies keep what the page showed before; an empty one says the status.
   assert.equal(await saveFailureMessage(new Response("Internal Server Error", { status: 500 }), "Unable to save."), "Internal Server Error");
-  const invalid = JSON.stringify({ detail: [{ msg: "Field required" }] });
-  assert.equal(await saveFailureMessage(new Response(invalid, { status: 422 }), "Unable to save."), invalid);
+  // A validation failure names the field instead of showing the raw body.
+  const invalid = JSON.stringify({ detail: [{ loc: ["body", "cameras", 0, "name"], msg: "Field required" }] });
+  assert.equal(await saveFailureMessage(new Response(invalid, { status: 422 }), "Unable to save."), "cameras › 0 › name: Field required");
   assert.equal(await saveFailureMessage(new Response("", { status: 503 }), "Unable to save camera settings."), "Unable to save camera settings. (HTTP 503)");
 
   const saveCamerasBlock = configPageSource.match(/async function saveCameras\(cameras\) \{[\s\S]*?\n  \}\n/);
