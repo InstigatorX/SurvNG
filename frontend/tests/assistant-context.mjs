@@ -20,6 +20,8 @@ assert.equal(assistantContextLabel(incident), "Incidents · Front Door · Event 
 assert.deepEqual(assistantContextPrompts(incident).slice(0, 2), ["Analyze this incident", "Trace this incident across cameras"]);
 
 assert.equal(assistantContextLabel({ page: "search", filters: { query: "white truck" } }), "Search · “white truck”");
+assert.equal(assistantContextLabel({ page: "search", filters: { semantic_query: "", semantic_attributes: "Hat, Shorts" } }), "Search · Hat, Shorts");
+assert.equal(assistantContextLabel({ page: "search", filters: { semantic_query: "red jacket", semantic_attributes: "Hat" } }), "Search · “red jacket”");
 assert.match(assistantContextPrompts({ page: "admin" })[0], /settings/i);
 assert.match(assistantContextPrompts({ page: "people" })[0], /person activity/i);
 assert.equal(canonicalAssistantPage("property"), "property");

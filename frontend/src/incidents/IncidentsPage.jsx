@@ -19,6 +19,8 @@ import { clearLegacyIncidentFilterStorage } from "../shared/cameras.js";
 import { useAppEvents } from "../shared/events.js";
 import { usePollingData, useIncidentDetails } from "../shared/polling.js";
 import { IncidentListItem, IncidentObjectIcon, EventOverlay } from "../shared/evidence.jsx";
+import { PersonAttributeChips, PersonAttributeGroups, personAttributeChipKeys, personAttributeChipText, personAttributeGroupsWithSelection } from "../search/PersonAttributes.jsx";
+import { availableSemanticAttributes, mergeSemanticAttributeLabels, normalizeSemanticAttributes, semanticAttributeGroups, semanticAttributeLabels, semanticAttributesSettled, semanticSearchSummary, toggleSemanticAttribute } from "../semanticSearchState.mjs";
 import "./mobile-incidents.css";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
@@ -64,6 +66,25 @@ function IncidentFilterChecks({ title, options, filter, onChange, columns = fals
   );
 }
 
+// Person attributes in the filter pane: the same groups, checks and hint as
+// Smart Search, inside the pane's own collapsible section.
+function IncidentAttributeFilter({ groups, selected, onToggle }) {
+  // Like the other lists, it starts collapsed but opens when it narrows the results.
+  const [open, setOpen] = useState(() => selected.length > 0);
+  useEffect(() => { if (selected.length) setOpen(true); }, [selected.length]);
+  return (
+    <details className="incident-filter-section incident-filter-group incident-filter-attributes" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary><h3>Person attributes</h3><span className="incident-filter-count">{selected.length ? `${selected.length} selected` : "All"}</span></summary>
+      <PersonAttributeGroups groups={groups} selected={selected} onToggle={onToggle} idPrefix="incident-attribute" />
+    </details>
+  );
+}
+
+// Status re-checks while attributes are unsettled or the status is unreachable:
+// 5 s, doubling to once a minute, as on Smart Search.
+const SEMANTIC_STATUS_RETRY_MS = 5000;
+const SEMANTIC_STATUS_RETRY_MAX_MS = 60000;
+
 export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordingContextChange, onAssistantContextChange, onAskAssistant = null }) {
   const { cameras, appConfig, refresh: refreshBase } = usePollingData();
   const thumbnailAnnotations = appConfig?.incident_thumbnail_annotations ?? false;
@@ -98,6 +119,16 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const [semanticIncidentLoading, setSemanticIncidentLoading] = useState(false);
   const [semanticIncidentError, setSemanticIncidentError] = useState("");
   const semanticIncidentRequestRef = useRef(null);
+  // Person attribute filters apply at once, like the other filter checks; any
+  // ticked attribute makes the list a semantic search of person crops.
+  const [incidentAttributes, setIncidentAttributes] = useState([]);
+  const [semanticStatus, setSemanticStatus] = useState(null);
+  const semanticStatusRetryRef = useRef(null);
+  const semanticStatusRetryCountRef = useRef(0);
+  const nextStatusRetryDelay = () => Math.min(SEMANTIC_STATUS_RETRY_MS * 2 ** semanticStatusRetryCountRef.current++, SEMANTIC_STATUS_RETRY_MAX_MS);
+  // Whether the offered attributes were settled at the last check, so a
+  // search refused while they were not can run again once they are.
+  const attributesWereSettledRef = useRef(false);
   const incidentEventRefreshTimer = useRef(null);
   const incidentEvidenceRefreshSequence = useRef(0);
   const {
@@ -120,7 +151,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   // the same render as the filter change, so a change costs one search and not
   // a first one for the old count followed by a second for the reset.
   const galleryScope = [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter,
-    incidentMinConfidence, reviewFilter, incidentDay, semanticIncidentActiveQuery].join("\u0001");
+    incidentMinConfidence, reviewFilter, incidentDay, semanticIncidentActiveQuery, incidentAttributes.join(",")].join("\u0001");
   const [galleryWantedState, setGalleryWantedState] = useState({ scope: galleryScope, count: INCIDENT_GALLERY_CHUNK });
   const galleryWanted = galleryWantedState.scope === galleryScope ? galleryWantedState.count : INCIDENT_GALLERY_CHUNK;
   // Listeners made in an earlier render call this too, so it reads the scope
@@ -148,10 +179,23 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const incidentCameraOptions = incidentFacets.camera_ids || [];
   const incidentObjectOptions = incidentFacets.labels || [];
   const incidentZoneOptions = incidentFacets.zones || [];
-  const semanticIncidentActive = Boolean(semanticIncidentActiveQuery);
+  const semanticIncidentActive = Boolean(semanticIncidentActiveQuery) || incidentAttributes.length > 0;
+  // Groups change identity only when their content does, so a new status
+  // object (polling, resync) does not rebuild chips or re-render tiles.
+  const attributeGroupsJson = JSON.stringify(semanticAttributeGroups(semanticStatus));
+  const attributeGroups = useMemo(() => JSON.parse(attributeGroupsJson), [attributeGroupsJson]);
+  // What is offered now (for hiding stale tags) and the names to show (kept
+  // for attributes not offered for a while).
+  const offeredAttributeLabels = useMemo(() => semanticAttributeLabels(attributeGroups), [attributeGroups]);
+  const knownAttributeLabelsRef = useRef(new Map());
+  const attributeLabels = useMemo(() => {
+    knownAttributeLabelsRef.current = mergeSemanticAttributeLabels(knownAttributeLabelsRef.current, attributeGroups);
+    return knownAttributeLabelsRef.current;
+  }, [attributeGroups]);
+  const attributesSettled = semanticAttributesSettled(semanticStatus);
   const confidenceApplies = eventFilter !== "motion";
   const activeIncidentFilterCount = [incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter].filter((value) => value !== "all").length
-    + (confidenceApplies && incidentMinConfidence > 0 ? 1 : 0);
+    + (confidenceApplies && incidentMinConfidence > 0 ? 1 : 0) + (incidentAttributes.length ? 1 : 0);
   const incidentResultSource = semanticIncidentActive ? semanticIncidentResults : incidents;
   const displayedIncidentTotal = semanticIncidentActive ? semanticIncidentResults.length : incidentTotal;
   const displayedIncidentLoading = semanticIncidentActive ? semanticIncidentLoading : incidentLoading;
@@ -459,14 +503,16 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     }
   }
 
-  async function runSemanticIncidentSearch(event, requestedQuery = semanticIncidentQuery) {
+  async function runSemanticIncidentSearch(event, requestedQuery = semanticIncidentQuery, requestedAttributes = incidentAttributes) {
     event?.preventDefault();
     const queryText = String(requestedQuery || "").trim();
-    if (!queryText) return;
+    const attributes = normalizeSemanticAttributes(requestedAttributes);
+    if (!queryText && !attributes.length) return;
     semanticIncidentRequestRef.current?.abort();
     const controller = new AbortController();
     semanticIncidentRequestRef.current = controller;
-    setSemanticIncidentQuery(queryText);
+    // Only a submit writes the box; a filter change must not erase what is typed.
+    if (event) setSemanticIncidentQuery(queryText);
     setSemanticIncidentActiveQuery(queryText);
     setSemanticIncidentResults([]);
     setSemanticIncidentLoading(true);
@@ -486,10 +532,16 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           objectFilter: incidentObjectFilter,
           startAt: new Date(startEpoch * 1000).toISOString(),
           endAt: new Date(endEpoch * 1000).toISOString(),
+          attributes,
         })),
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(apiErrorDetail(payload, "Semantic incident search failed"));
+      if (!response.ok) {
+        // Attributes the page thought were offered were refused: check what
+        // the server offers now, so the filter list follows it.
+        if (attributes.length && [400, 503].includes(response.status)) void loadSemanticStatus();
+        throw new Error(apiErrorDetail(payload, "Semantic incident search failed"));
+      }
       const hits = Array.isArray(payload.results) ? payload.results : [];
       const hydrated = await mapWithConcurrency(hits, 6, async (hit) => {
         const eventId = Number(hit?.event?.id);
@@ -506,6 +558,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
             match_strength: hit.match_strength || "visual_similarity",
             component_scores: hit.component_scores || null,
             evidence: hit.evidence || null,
+            attributes: hit.attributes || null,
             event_id: eventId,
           },
         };
@@ -542,16 +595,43 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   }
 
   function resetSemanticIncidentSearch() {
-    semanticIncidentRequestRef.current?.abort();
-    semanticIncidentRequestRef.current = null;
     setSemanticIncidentQuery("");
     setSemanticIncidentActiveQuery("");
+    setIncidentAttributes([]);
+    clearSemanticIncidentResults();
+  }
+
+  // Back to the plain list, keeping what is typed in the search box.
+  function clearSemanticIncidentResults() {
+    semanticIncidentRequestRef.current?.abort();
+    semanticIncidentRequestRef.current = null;
     setSemanticIncidentResults([]);
     setSemanticIncidentLoading(false);
     setSemanticIncidentError("");
   }
 
+  async function loadSemanticStatus() {
+    window.clearTimeout(semanticStatusRetryRef.current);
+    try {
+      const response = await fetch("/api/semantic-search/status");
+      if (!response.ok) throw new Error("Search status is unavailable.");
+      setSemanticStatus(await response.json());
+    } catch {
+      // The server may be restarting: keep the last status (plain searches
+      // still work) and try again, so the attribute section can appear.
+      semanticStatusRetryRef.current = window.setTimeout(() => void loadSemanticStatus(), nextStatusRetryDelay());
+    }
+  }
+
+  function toggleIncidentAttribute(key) {
+    // Like Smart Search, ticking refines what is typed when nothing was searched yet.
+    const typed = semanticIncidentQuery.trim();
+    if (!semanticIncidentActiveQuery && typed) setSemanticIncidentActiveQuery(typed);
+    setIncidentAttributes((current) => toggleSemanticAttribute(current, key));
+  }
+
   function clearIncidentFilters() {
+    setIncidentAttributes([]);
     setIncidentCameraFilter("all");
     setIncidentObjectFilter("all");
     setIncidentZoneFilter("all");
@@ -563,11 +643,49 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   useEffect(() => () => semanticIncidentRequestRef.current?.abort(), []);
 
   useEffect(() => {
-    if (!semanticIncidentActiveQuery) return;
-    runSemanticIncidentSearch(null, semanticIncidentActiveQuery);
-  }, [incidentCameraFilter, incidentDay, incidentObjectFilter, incidentZoneFilter, incidentMinConfidence, incidentPersonFilter, reviewFilter]);
+    if (semanticIncidentActiveQuery || incidentAttributes.length) {
+      runSemanticIncidentSearch(null, semanticIncidentActiveQuery, incidentAttributes);
+      return;
+    }
+    // The last attribute was unticked with nothing typed: back to the list.
+    if (semanticIncidentRequestRef.current || semanticIncidentResults.length || semanticIncidentError) clearSemanticIncidentResults();
+  }, [incidentAttributes, incidentCameraFilter, incidentDay, incidentObjectFilter, incidentZoneFilter, incidentMinConfidence, incidentPersonFilter, reviewFilter]);
+
+  useEffect(() => {
+    void loadSemanticStatus();
+    return () => window.clearTimeout(semanticStatusRetryRef.current);
+  }, []);
+  useEffect(() => {
+    // Smart Search starting, or briefly failing to encode attribute prompts:
+    // check again until the offered attributes are settled.
+    if (attributesSettled) semanticStatusRetryCountRef.current = 0;
+    if (!semanticStatus || attributesSettled) return undefined;
+    const timer = window.setTimeout(() => {
+      if (document.hidden) setSemanticStatus((current) => (current ? { ...current } : current));
+      else void loadSemanticStatus();
+    }, nextStatusRetryDelay());
+    return () => window.clearTimeout(timer);
+  }, [semanticStatus, attributesSettled]);
+  useEffect(() => {
+    // Once settled, drop attributes the server no longer offers. A search
+    // refused while they were not settled runs again (a changed attribute
+    // list re-runs it through the filter effect above).
+    const justSettled = attributesSettled && !attributesWereSettledRef.current;
+    attributesWereSettledRef.current = attributesSettled;
+    if (!attributesSettled) return;
+    const usable = availableSemanticAttributes(attributeGroups, incidentAttributes);
+    if (usable.length !== incidentAttributes.length) {
+      setIncidentAttributes(usable);
+      return;
+    }
+    if (justSettled && semanticIncidentError && !semanticIncidentRequestRef.current && (semanticIncidentActiveQuery || usable.length)) {
+      runSemanticIncidentSearch(null, semanticIncidentActiveQuery, usable);
+    }
+  }, [attributeGroups, attributesSettled]);
 
   useAppEvents(({ type, data }) => {
+    // After a reconnect the offered attributes may have changed (restart, recalibration).
+    if (type === "resync") void loadSemanticStatus();
     if (document.hidden || (type !== "incident" && type !== "resync")) return;
     const affectedId = Number(data?.event_id);
     const affectedIncidentId = data?.incident_id;
@@ -814,18 +932,38 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         <Search size={15} aria-hidden="true" />
         <input value={semanticIncidentQuery} onChange={(event) => setSemanticIncidentQuery(event.target.value)} aria-label="Describe incidents to find" disabled={semanticIncidentLoading} />
         {semanticIncidentActive ? <button type="button" className="secondary" onClick={resetSemanticIncidentSearch} aria-label="Reset semantic incident search">Reset</button> : null}
-        <button type="submit" disabled={semanticIncidentLoading || !semanticIncidentQuery.trim()}>{semanticIncidentLoading ? "Searching…" : "Search"}</button>
+        <button type="submit" disabled={semanticIncidentLoading || (!semanticIncidentQuery.trim() && !incidentAttributes.length)}>{semanticIncidentLoading ? "Searching…" : "Search"}</button>
       </form>
-      {semanticIncidentError ? <small>{semanticIncidentError}</small> : semanticIncidentActive ? <small>Showing visual matches for “{semanticIncidentActiveQuery}” using the selected day and filters.</small> : null}
+      {semanticIncidentError ? <small>{semanticIncidentError}</small> : semanticIncidentActive ? <small>Showing visual matches for {semanticSearchSummary(semanticIncidentActiveQuery, incidentAttributes, attributeLabels)} using the selected day and filters.</small> : null}
     </div>
   );
 
+  // Chips for each semantic match, built once per result set so the
+  // memoized tiles are not re-rendered by unrelated page updates.
+  const attributeChipsById = useMemo(() => {
+    const chips = new Map();
+    if (!semanticIncidentActive) return chips;
+    const offered = attributesSettled ? offeredAttributeLabels : null;
+    for (const incident of semanticIncidentResults) {
+      const attributes = incident?.semantic_search?.attributes;
+      const keys = personAttributeChipKeys(attributes, { offered, first: incidentAttributes });
+      if (!keys.length) continue;
+      chips.set(incident.id, {
+        element: <PersonAttributeChips attributes={attributes} labels={attributeLabels} offered={offered} first={incidentAttributes} variant="hud" />,
+        label: `person attributes ${personAttributeChipText(keys, attributeLabels)}`,
+      });
+    }
+    return chips;
+  }, [semanticIncidentActive, semanticIncidentResults, attributeLabels, offeredAttributeLabels, attributesSettled, incidentAttributes]);
+
   function renderTile(incident) {
+    const chips = attributeChipsById.get(incident.id);
     return <IncidentTile key={incident.id} incident={incident} cameraName={cameraNameById.get(incident.camera_id) || incident.camera_id} timeZone={timeZone}
       thumbnailAnnotations={thumbnailAnnotations} thumbnailObjectFocus={thumbnailObjectFocus}
       thumbnailObjectFocusZoom={thumbnailObjectFocusZoom} thumbnailWidth={tileThumbnailWidth} hud
       reviewed={isReviewed(incident)} reviewDisabled={!canCorrectIncident} onReviewChange={reviewTile}
-      onSelect={selectTile} onOpenOverlay={previewTile} />;
+      onSelect={selectTile} onOpenOverlay={previewTile}
+      hudBadges={chips?.element || null} hudBadgesLabel={chips?.label || ""} />;
   }
   // The list covers one day. Its end offers the day before, one step away.
   const earlierDay = addDaysToDateKey(incidentDay || today, -1);
@@ -903,6 +1041,8 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       {!confidenceApplies ? <small>Motion-only incidents have no detection confidence.</small> : null}
     </section>
   );
+  // Offered attributes, plus any ticked one not offered now so it can be cleared.
+  const attributeSectionGroups = personAttributeGroupsWithSelection(attributeGroups, incidentAttributes, attributeLabels);
   const filterLists = (
     <>
       <IncidentFilterChecks title="Cameras" filter={incidentCameraFilter} onChange={setIncidentCameraFilter}
@@ -914,6 +1054,9 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         options={incidentZoneOptions.map((zone) => ({ value: zone, label: zone }))} empty="No zones on this day." />
       <IncidentFilterChecks title="People" collapsed filter={incidentPersonFilter} onChange={setIncidentPersonFilter}
         options={incidentPeople.map((person) => ({ value: String(person.id), label: person.name }))} empty="No named people yet." />
+      {eventFilter === "object" && attributeSectionGroups.length
+        ? <IncidentAttributeFilter groups={attributeSectionGroups} selected={incidentAttributes} onToggle={toggleIncidentAttribute} />
+        : null}
     </>
   );
 

@@ -659,7 +659,7 @@ function liveActivityLabel(incident) {
   return text.charAt(0).toUpperCase() + text.slice(1) + (labels.length > names.length ? ` +${labels.length - names.length}` : "");
 }
 
-export function IncidentListItem({ incident, cameraName, timeZone, selected, thumbnailAnnotations, thumbnailObjectFocus = "off", thumbnailObjectFocusZoom = 1, onSelect, onOpenOverlay, livePreview = false, hud = false, thumbnailWidth = null, reviewed = null, reviewDisabled = false, onReviewChange = null }) {
+export function IncidentListItem({ incident, cameraName, timeZone, selected, thumbnailAnnotations, thumbnailObjectFocus = "off", thumbnailObjectFocusZoom = 1, onSelect, onOpenOverlay, livePreview = false, hud = false, thumbnailWidth = null, reviewed = null, reviewDisabled = false, onReviewChange = null, hudBadges = null, hudBadgesLabel = "" }) {
   const labels = incidentLabels(incident);
   const trigger = incidentTriggerLabel(incident);
   const eventId = liveActivityEventId(incident);
@@ -669,11 +669,11 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
   return (
     <article className={`live-activity-item${livePreview ? " live-preview-row" : ""}${hud ? " with-hud" : ""}${hud && reviewed ? " is-reviewed" : ""}${selected ? " selected" : ""}`} aria-current={selected ? "true" : undefined}>
       <button type="button" className="live-activity-select" onClick={() => onSelect(incident)} aria-label={livePreview
-        ? `Preview ${liveActivityLabel(incident)} in ${cameraName} at ${fullTime}` : `Open ${cameraName} activity at ${fullTime}`}>
+        ? `Preview ${liveActivityLabel(incident)} in ${cameraName} at ${fullTime}` : `Open ${cameraName} activity at ${fullTime}${hudBadgesLabel ? `, ${hudBadgesLabel}` : ""}`}>
         <span className="live-activity-thumb"><SnapshotImage event={incident} alt="" className="live-activity-snapshot" thumbnail thumbnailWidth={thumbnailWidth} objectFocusMode={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} objectFocusControls={false} showAnnotations={thumbnailAnnotations} showTracking={false} />
           {hud ? <>
             <span className="incident-hud incident-hud-where"><b>{cameraName}</b><time dateTime={time} title={fullTime}>{formatHudDateTime(time, timeZone)}</time></span>
-            <span className="incident-hud incident-hud-objects"><IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} /></span>
+            <span className="incident-hud incident-hud-objects"><IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}</span>
           </> : null}
         </span>
         {hud ? <span className="sr-only">{activityLabel}</span> : <span className="live-activity-copy">

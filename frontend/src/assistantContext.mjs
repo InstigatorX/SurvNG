@@ -56,6 +56,7 @@ export function assistantContextLabel(value = {}, formatter = null) {
     const formatted = typeof formatter === "function" ? formatter(context.recording_epoch) : "Selected time";
     pieces.push(formatted || "Selected time");
   } else if (context.page === "search" && (context.filters.query || context.filters.semantic_query)) pieces.push(`“${context.filters.query || context.filters.semantic_query}”`);
+  else if (context.page === "search" && context.filters.semantic_attributes) pieces.push(context.filters.semantic_attributes);
   else if (context.page === "admin" && context.filters.section) pieces.push(context.filters.section.replaceAll("-", " "));
   return pieces.filter(Boolean).join(" · ");
 }

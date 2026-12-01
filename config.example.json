@@ -104,6 +104,8 @@
     "siglip2_model_dir": "",
     "index_full_frame": true,
     "index_object_crops": true,
+    "person_attributes": true,
+    "attribute_calibration_path": "",
     "max_object_crops_per_event": 24,
     "max_results": 100,
     "backfill_batch_size": 25,

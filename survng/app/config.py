@@ -266,13 +266,20 @@ class SemanticSearchConfig(BaseModel):
     ollama_timeout_seconds: float = Field(default=60.0, ge=5.0, le=180.0)
     index_full_frame: bool = True
     index_object_crops: bool = True
+    # Zero-shot person attribute filters over indexed person crops. Offered
+    # only for attributes with a calibration for the active model generation.
+    person_attributes: bool = True
+    # Calibration from scripts/calibrate-semantic-attributes.py report. Empty
+    # reads semantic-attributes.json beside the database; a relative path is
+    # read from the SurvNG folder.
+    attribute_calibration_path: str = Field(default="", max_length=4096)
     max_object_crops_per_event: int = Field(default=24, ge=1, le=100)
     max_results: int = Field(default=100, ge=10, le=500)
     backfill_batch_size: int = Field(default=25, ge=1, le=250)
     backfill_pause_seconds: float = Field(default=0.25, ge=0.01, le=5.0)
     worker_queue_size: int = Field(default=256, ge=16, le=4096)
 
-    @field_validator("model_dir", "siglip2_model_dir", mode="before")
+    @field_validator("model_dir", "siglip2_model_dir", "attribute_calibration_path", mode="before")
     @classmethod
     def normalize_model_dir(cls, value: object) -> str:
         return str(value or "").strip()
