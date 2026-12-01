@@ -145,8 +145,8 @@ def estimate_object_motion(
 # out of the frame; one whose last box is wider or taller may be arriving
 # from behind something, or pivoting out of its bay with one corner fixed.
 # Each keeps one edge where it was, exactly as a cut by snow at the lens does,
-# but changes size steadily, so its first box differs from its last; cuts by
-# snow come and go.
+# but changes size over several frames, so its first boxes differ from its
+# last; a cut by snow is a single frame that comes and goes.
 EDGE_ANCHOR_EXTENT_TOLERANCE = 0.1
 
 
@@ -163,7 +163,7 @@ def edge_anchored_motion(
     points as on centres. None when there are fewer than two boxes, when the
     last box's width or height differs from the track's median by more than
     a tenth, when no more than half of the boxes are within a tenth of the
-    last box's width and height, or when the first box is not.
+    last box's width and height, or when neither of the first two is.
     """
     parsed: list[tuple[float, float, float, float, float]] = []
     for entry in boxes:
@@ -195,10 +195,13 @@ def edge_anchored_motion(
     )
     if 2 * matching <= len(parsed):
         return None
-    _, fx1, fy1, fx2, fy2 = parsed[0]
-    if not (similar(fx2 - fx1, width) and similar(fy2 - fy1, height)):
-        # A vehicle that pivots out of its bay, arrives from behind something
-        # or leaves changes size steadily; cuts by snow come and go.
+    if not any(
+        similar(x2 - x1, width) and similar(y2 - y1, height)
+        for _, x1, y1, x2, y2 in parsed[:2]
+    ):
+        # A vehicle that pivots out of its bay or arrives from behind
+        # something changes size over several frames; a cut by snow is one
+        # frame and comes and goes.
         return None
 
     def shift(first: float, second: float) -> float:

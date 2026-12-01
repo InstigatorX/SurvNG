@@ -212,3 +212,26 @@ def test_a_known_car_that_leaves_forgets_its_place_by_its_centre():
     assert admission.attribution.role is ObjectActivityRole.ACTIVE
     assert admission.attribution.evidence.edge_anchored_motion is True
     assert attributor.memory.count(attributor.camera_id) == 0
+
+
+# Other snow tracks of the parked car on 2026-12-01.
+SNOW_CUT_FIRST = [(34.59, 907, 1319, 1079, 1433), (47.39, 905, 1315, 1256, 1456), (48.24, 907, 1301, 1260, 1444),
+                  (48.74, 908, 1303, 1241, 1445), (49.24, 907, 1304, 1259, 1443), (53.74, 907, 1303, 1252, 1444)]
+SNOW_WIDE_FIRST = [(11.69, 905, 1304, 1264, 1449), (18.09, 908, 1301, 1239, 1445), (18.94, 907, 1311, 1245, 1447),
+                   (19.44, 907, 1305, 1240, 1444), (19.94, 905, 1307, 1253, 1445), (24.44, 908, 1301, 1233, 1448)]
+SNOW_CUT_LAST = [(5.89, 907, 1311, 1251, 1440), (12.19, 908, 1316, 1244, 1444), (18.49, 905, 1304, 1257, 1444),
+                 (24.79, 907, 1304, 1245, 1445), (25.59, 905, 1308, 1249, 1447), (26.09, 908, 1301, 1264, 1447),
+                 (26.59, 909, 1309, 1211, 1448)]
+
+
+@pytest.mark.parametrize("track", [SNOW_CUT_FIRST, SNOW_WIDE_FIRST], ids=["cut-first-09:51", "wide-first-09:52"])
+def test_one_odd_frame_at_the_start_of_a_snow_track_still_leaves_it_still(track):
+    boxes = normalized(track)
+    edge = edge_anchored_motion(boxes)
+    assert edge is not None
+    assert edge.displacement_ratio < _movement_threshold(boxes[-1][1:])
+
+
+def test_a_snow_track_that_ends_on_a_cut_box_keeps_its_centre_measure():
+    # 09:49Z: indistinguishable from a car leaving behind something.
+    assert edge_anchored_motion(normalized(SNOW_CUT_LAST)) is None
