@@ -183,3 +183,97 @@ def test_without_enforced_presence_the_place_changes_nothing():
     for values in ({"stationary_subject_presence": "activity"}, {"object_activity_attribution": "off"}):
         decision = evaluate_scene_establishment(samples, policy=front_door_policy(**values))
         assert decision["status"] == "supported", values
+        assert "still_place_observation_ids" not in decision["diagnostics"], values
+
+
+# Independent review: a second vehicle at the parked car's place.
+def _scaled(box, factor, *, dy=0.0):
+    cx, cy = (box["x1"] + box["x2"]) / 2, (box["y1"] + box["y2"]) / 2 + dy
+    w, h = (box["x2"] - box["x1"]) * factor, (box["y2"] - box["y1"]) * factor
+    return {"x1": cx - w / 2, "y1": cy - h / 2, "x2": cx + w / 2, "y2": cy + h / 2}
+
+
+def second(index, box, *, label="car", **evidence):
+    item = car(index, box, "indeterminate", {**UNMATCHED, **evidence}, label=label)
+    item["id"] = f"second-{index}"
+    item["scene_track_key"] = "tracking:e:r:99"
+    item["temporal_newly_appeared"] = True
+    return item
+
+
+def test_a_second_car_stopping_in_front_of_the_parked_one_still_establishes():
+    # Closer to the camera, so its box is larger and reaches outside the place.
+    front = _scaled(CAR, 1.15)
+    samples = frames(
+        (0, [car(0, CAR, "scene_context", STILL)]),
+        (3, [second(3, front), car(30, CAR, "scene_context", STILL)]),
+        (5, [second(5, front), car(50, CAR, "scene_context", STILL)]),
+        (7, [car(7, CAR, "scene_context", STILL), second(70, front)]),
+        witness_at=3, kind="localized_arrival", witness_ids=["second-3"],
+    )
+    for notice in (None, generic_camera_notice()):
+        decision = evaluate_scene_establishment(samples, policy=front_door_policy(), notice=notice)
+        assert decision["status"] == "supported", notice
+        assert "still_place_observation_ids" not in decision["diagnostics"]
+
+
+def test_a_van_that_stops_in_front_hiding_the_parked_car_and_leaves_still_establishes():
+    van = _scaled(CAR, 1.3, dy=20.0)
+    samples = frames(
+        (0, [car(0, CAR, "scene_context", STILL)]),
+        (3, [second(3, van, label="truck")]),
+        (5, [second(5, van, label="truck")]),
+        (9, [car(9, CAR, "scene_context", STILL)]),
+        witness_at=3, kind="localized_arrival", witness_ids=["second-3"],
+    )
+    assert evaluate_scene_establishment(samples, policy=front_door_policy())["status"] == "supported"
+
+
+def test_a_track_seen_beside_the_parked_car_is_another_vehicle_in_every_frame():
+    # Inside the place in one frame, but beside the parked car (overlapping,
+    # not inside it) in another: the same track is a second vehicle.
+    inside = {"x1": 950.0, "y1": 1330.0, "x2": 1200.0, "y2": 1440.0}
+    beside = {"x1": 1150.0, "y1": 1320.0, "x2": 1450.0, "y2": 1444.0}
+    samples = frames(
+        (0, [car(0, CAR, "scene_context", STILL)]),
+        (3, [second(3, inside)]),
+        (5, [second(5, beside), car(50, CAR, "scene_context", STILL)]),
+        (9, [car(9, CAR, "scene_context", STILL)]),
+        witness_at=3, kind="localized_arrival", witness_ids=["second-3"],
+    )
+    assert evaluate_scene_establishment(samples, policy=front_door_policy())["status"] == "supported"
+
+
+def test_a_duplicate_box_nested_in_the_parked_car_in_the_same_frame_is_that_car():
+    # 09:48:05Z: the detector boxed the snowed-on car twice in one frame.
+    samples = frames(
+        (0, [car(0, CAR, "scene_context", STILL)]),
+        (4, [car(4, SNOW_CROP, "indeterminate", UNMATCHED), car(40, CAR, "scene_context", STILL)]),
+        (9, [car(9, CAR, "scene_context", STILL)]),
+        witness_at=4, kind="localized_movement", displacement=0.013,
+    )
+    decision = evaluate_scene_establishment(samples, policy=front_door_policy())
+    assert decision["status"] != "supported"
+    assert decision["diagnostics"]["still_place_observation_ids"] == ["observation-4"]
+
+
+def test_the_light_change_box_that_reaches_past_the_car_is_still_part_of_it():
+    # 04:00:57Z: right edge 1280 against the car's 1262; 91.5% inside.
+    split = {"x1": 908.0, "y1": 1320.0, "x2": 1280.0, "y2": 1449.3}
+    samples = frames(
+        (0, [car(0, CAR, "scene_context", STILL)]),
+        (2, [car(2, split, "indeterminate", DEPARTURE_GUARD)]),
+        (7, [car(7, CAR, "scene_context", STILL)]),
+        witness_at=2, kind="localized_motion", displacement=0.0076,
+    )
+    assert evaluate_scene_establishment(samples, policy=front_door_policy())["status"] != "supported"
+
+
+def test_a_robust_new_appearance_at_the_place_keeps_its_role():
+    samples = frames(
+        (0, [car(0, CAR, "scene_context", STILL)]),
+        (4, [car(4, SNOW_CROP, "indeterminate", {**UNMATCHED, "robust_new_appearance": True})]),
+        (9, [car(9, CAR, "scene_context", STILL)]),
+        witness_at=4, kind="localized_arrival",
+    )
+    assert evaluate_scene_establishment(samples, policy=front_door_policy())["status"] == "supported"

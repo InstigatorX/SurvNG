@@ -606,13 +606,11 @@ def _assign_known_stationary_roles(
                 payload["activity_role"] = "scene_context"
 
 
-# A box that overlaps a scene-context subject this much is on its place,
-# as the memory's own match (scene_memory_min_iou) is.
-STILL_PLACE_MIN_IOU = 0.72
-# Or a box that lies this much inside the subject's box and is at least this
-# large a part of it: a part of the same parked vehicle, its box shortened by
-# snow or rain at the lens, or cut at a light change. A small vehicle cannot
-# hide inside a larger one's box and still be this large a part of it.
+# A box that lies this much inside a scene-context subject's box and is at
+# least this large a part of it is a part of that parked vehicle: its box
+# shortened by snow or rain at the lens, or cut at a light change. Overlap
+# alone is not enough: a vehicle that stops in front of a parked one is
+# closer to the camera, so its box is larger and reaches outside the place.
 STILL_PLACE_MIN_CONTAINED = 0.9
 STILL_PLACE_MIN_AREA_FRACTION = 0.4
 STILL_PLACE_ROLE_SOURCE = "later_still_subject_at_place"
@@ -641,9 +639,11 @@ def _on_place(box: tuple[float, float, float, float], place: tuple[float, float,
     overlap = width * height
     area = (box[2] - box[0]) * (box[3] - box[1])
     place_area = (place[2] - place[0]) * (place[3] - place[1])
-    if overlap / (area + place_area - overlap) >= STILL_PLACE_MIN_IOU:
-        return True
     return overlap / area >= STILL_PLACE_MIN_CONTAINED and area / place_area >= STILL_PLACE_MIN_AREA_FRACTION
+
+
+def _overlaps(box: tuple[float, float, float, float], place: tuple[float, float, float, float]) -> bool:
+    return min(box[2], place[2]) > max(box[0], place[0]) and min(box[3], place[3]) > max(box[1], place[1])
 
 
 def _moves_on_its_own(payload: dict[str, Any]) -> bool:
@@ -653,6 +653,8 @@ def _moves_on_its_own(payload: dict[str, Any]) -> bool:
         evidence.get("credible_movement") is True
         or evidence.get("zone_entry") is True
         or payload.get("temporal_zone_entry") is True
+        or evidence.get("robust_new_appearance") is True
+        or payload.get("temporal_robust_new_appearance") is True
     )
 
 
@@ -680,15 +682,20 @@ def _still_subject_places(samples, policy: dict[str, Any] | None) -> dict[str, l
 
 
 def _with_still_place_roles(samples, policy: dict[str, Any] | None):
-    """Treat an undecided box on a parked subject's place as that subject.
+    """Treat an undecided box that is part of a parked subject as that subject.
 
     A light change can split a parked car's track, and one jumping end frame
     then keeps the short track undecided (the departure guard); snow at the
     lens shortens its box until the memory no longer matches it. Either box
     is the remembered subject when the same subject is seen still, as scene
     context, at that place in a later frame of the same decision: a subject
-    that was leaving could not be. A box that moves credibly on its own, or
-    enters a zone, keeps its own role.
+    that was leaving could not be.
+
+    A box keeps its own role when it moves credibly, enters a zone or appears
+    robustly as new; when, in its own frame, it overlaps a scene-context
+    subject without lying inside it (another vehicle beside or in front of
+    the parked one; a box nested inside is the detector boxing the same
+    vehicle twice); or when its track is seen so in any frame of the decision.
 
     Returns copies of the samples, so stored observations keep the role they
     were stamped with, and the identifiers whose role was taken from the place.
@@ -696,6 +703,31 @@ def _with_still_place_roles(samples, policy: dict[str, Any] | None):
     places = _still_subject_places(samples, policy)
     if not places:
         return samples, []
+
+    def beside_place(sample, box, label, own_id) -> bool:
+        captured = _number(sample.get("captured_epoch"))
+        return any(
+            when == captured and place_id != own_id
+            and same_subject_label(place_label, label)
+            and _overlaps(box, place) and not _on_place(box, place)
+            for when, place_label, place_id, place in places.get(str(sample.get("camera_id") or ""), [])
+        )
+
+    # Tracks seen overlapping a scene-context subject without lying inside it.
+    beside_tracks: set[str] = set()
+    for sample in samples or []:
+        if not isinstance(sample, dict) or sample.get("status") != "complete":
+            continue
+        for observation in sample.get("observations") or []:
+            payload = observation.get("payload", observation) if isinstance(observation, dict) else None
+            if not isinstance(payload, dict) or not payload.get("scene_track_key"):
+                continue
+            box = _sample_box(payload, sample)
+            label = str(payload.get("label") or "").strip().lower()
+            own_id = str(observation.get("id") or payload.get("id") or "")
+            if box is not None and label and str(payload.get("activity_role") or "") != "scene_context" \
+                    and beside_place(sample, box, label, own_id):
+                beside_tracks.add(str(payload["scene_track_key"]))
     promoted: list[str] = []
     result = []
     for sample in samples or []:
@@ -725,7 +757,12 @@ def _with_still_place_roles(samples, policy: dict[str, Any] | None):
                 observations.append(observation)
                 continue
             box = _sample_box(payload, sample)
-            if box is None or not any(
+            own_id = str(observation.get("id") or payload.get("id") or "")
+            if (
+                box is None
+                or str(payload.get("scene_track_key") or "") in beside_tracks
+                or beside_place(sample, box, label, own_id)
+            ) or not any(
                 same_subject_label(place_label, label) and _on_place(box, place)
                 for _, place_label, _, place in later
             ):
@@ -952,7 +989,11 @@ def evaluate_scene_establishment(
             observed_at_epoch=observed_at_epoch,
         )
     still_place_ids: list[str] = []
-    if isinstance(policy, dict) and "stationary_subject_presence" in policy and policy.get("object_activity_attribution") != "off":
+    if (
+        isinstance(policy, dict) and "stationary_subject_presence" in policy
+        and policy.get("object_activity_attribution") != "off"
+        and (stationary_presence_enforced(policy) or stationary_presence_shadow(policy))
+    ):
         samples, still_place_ids = _with_still_place_roles(samples, policy)
     activity = evaluate_scene_activity(
         samples,
