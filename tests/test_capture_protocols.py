@@ -4,7 +4,7 @@ import sys
 import threading
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree
@@ -402,7 +402,7 @@ class CaptureProtocolTest(unittest.TestCase):
             listener.request_stop()
             self.assertTrue(listener.wait_stopped(1.0))
 
-        manager.Renew.assert_called_once_with(TerminationTime="PT1H")
+        manager.Renew.assert_called_once_with(TerminationTime="PT10M")
         manager.Unsubscribe.assert_called_once_with()
         transport.session.close.assert_called_once_with()
         pullpoint.PullMessages.assert_not_called()
@@ -649,7 +649,7 @@ class CaptureProtocolTest(unittest.TestCase):
         self.assertTrue(listener._subscription_renewal_due())
         self.assertTrue(listener._renew_subscription())
 
-        manager.Renew.assert_called_once_with(TerminationTime="PT1H")
+        manager.Renew.assert_called_once_with(TerminationTime="PT10M")
         self.assertEqual(listener.renewal_attempts, 1)
         self.assertEqual(listener.renewals, 1)
         self.assertEqual(listener.renewal_errors, 0)
@@ -794,6 +794,19 @@ class CaptureProtocolTest(unittest.TestCase):
 
         self.assertEqual(listener._subscription_expires_monotonic, deadline)
         self.assertEqual(listener.subscription_lifetime_seconds, 3600)
+
+    def test_onvif_skewed_camera_clock_without_current_time_still_pulls(self) -> None:
+        # Without CurrentTime, a camera clock far behind (or ahead of) ours
+        # must not read as an expired (or hours-long) subscription.
+        listener = OnvifEventListener(camera(onvif=True), Mock())
+        now = datetime.now(timezone.utc)
+        for termination in (now - timedelta(minutes=30), now + timedelta(hours=3)):
+            listener._subscription_granted_lifetime_seconds = None
+            listener._record_subscription_times(SimpleNamespace(
+                TerminationTime=termination.isoformat().replace("+00:00", "Z"),
+            ))
+            self.assertEqual(listener.subscription_lifetime_seconds, 600.0)
+            self.assertFalse(listener._subscription_renewal_due())
 
     def test_onvif_subscription_address_accepts_plain_string(self) -> None:
         subscription = SimpleNamespace(

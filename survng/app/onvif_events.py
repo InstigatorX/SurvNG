@@ -88,7 +88,11 @@ DROPPED_CONNECTION_WORDS = (
 TIMEOUT_WORDS = ("timed out", "timeout", "read timed out", "operation timed out")
 PULLPOINT_NAMESPACE = "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription"
 SUBSCRIPTION_MANAGER_BINDING = "{http://www.onvif.org/ver10/events/wsdl}SubscriptionManagerBinding"
-SUBSCRIPTION_DURATION = "PT1H"
+# ONVIF cannot list subscriptions, so one left behind by a crash or a failed
+# Unsubscribe holds a camera slot (scarce on Dahua) until it expires. A short
+# lifetime, renewed ahead of expiry, bounds that to about ten minutes.
+SUBSCRIPTION_DURATION = "PT10M"
+SUBSCRIPTION_DURATION_SECONDS = 600.0
 SUBSCRIPTION_RENEW_MAX_MARGIN_SECONDS = 300.0
 SUBSCRIPTION_RENEW_MIN_MARGIN_SECONDS = 5.0
 SUBSCRIPTION_RENEW_RETRY_ATTEMPTS = 3
@@ -1014,10 +1018,18 @@ class OnvifEventListener:
         if termination is not None:
             self.subscription_termination_time = termination.isoformat()
         if termination is not None:
-            lifetime_reference = current or datetime.now(timezone.utc)
-            self.subscription_lifetime_seconds = max(
-                0.0, (termination - lifetime_reference).total_seconds()
-            )
+            if current is not None:
+                lifetime = max(0.0, (termination - current).total_seconds())
+            else:
+                # Without CurrentTime the camera's clock offset is unknown. A
+                # camera clock behind ours would give no lifetime at all and
+                # renew in a loop instead of pulling; one ahead would delay
+                # renewal past expiry. Outside what was asked for, assume the
+                # requested lifetime.
+                lifetime = (termination - datetime.now(timezone.utc)).total_seconds()
+                if not 0.0 < lifetime <= SUBSCRIPTION_DURATION_SECONDS:
+                    lifetime = SUBSCRIPTION_DURATION_SECONDS
+            self.subscription_lifetime_seconds = lifetime
             self._subscription_expires_monotonic = (
                 time.monotonic() + self.subscription_lifetime_seconds
             )

@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .camera_semantics import semantic_label_compatible
+from .camera_semantics import DETECTOR_FIELD_BASIS, semantic_label_compatible
 from .config import CameraConfig, DetectionZone
 from .motion_correlation import _aligned_motion_regions, assess_motion_objects
 from .scene_activity import _number, evaluate_scene_activity
@@ -381,10 +381,14 @@ def _notice_motion_regions(notice, policy: dict[str, Any] | None) -> dict[str, A
     }
 
 
-def _notice_camera_claim(notice) -> dict[str, Any] | None:
+def _notice_camera_claim(notice, *, semantic_only: bool = False) -> dict[str, Any] | None:
+    """The camera's class claim on a notice. ``semantic_only`` skips claims
+    read from detector fields, which never make a notice semantic."""
     semantics = notice.get("camera_semantics") if isinstance(notice, dict) else None
     reports = semantics.get("reports") if isinstance(semantics, dict) else None
     for report in reports or []:
+        if semantic_only and isinstance(report, dict) and report.get("basis") == DETECTOR_FIELD_BASIS:
+            continue
         if isinstance(report, dict) and report.get("category"):
             claim = {"category": str(report["category"])}
             if report.get("reported_class"):
@@ -910,7 +914,7 @@ def evaluate_scene_establishment(
                 supporting_observation_ids=admitted_ids,
                 evidence_kind="camera_semantic_confirmed_object" if semantic else "temporally_confirmed_object",
             )
-            claim = _notice_camera_claim(notice)
+            claim = _notice_camera_claim(notice, semantic_only=True)
             if semantic and claim:
                 result["camera_claim"] = claim
             return True
