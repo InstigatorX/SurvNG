@@ -39,7 +39,12 @@ const GROUPS = [
   { key: "upper_clothing", label: "Upper clothing", attributes: [{ key: "long_sleeves", label: "Long sleeves" }] },
   { key: "lower_clothing", label: "Lower clothing", attributes: [{ key: "trousers", label: "Trousers" }] },
 ];
+const LONG_GROUPS = [
+  { key: "headwear", label: "Headwear", attributes: [{ key: "hat", label: "Hat with an unusually long descriptive calibration label" }] },
+  GROUPS[0],
+];
 const STATES = {
+  long: { state: "ready", detail: "", groups: LONG_GROUPS },
   ready: { state: "ready", detail: "", groups: GROUPS },
   missing: { state: "missing", detail: "no calibration file", groups: [] },
   error: { state: "error", detail: "Person attribute prompts could not be encoded; retrying shortly.", groups: [] },
@@ -210,6 +215,26 @@ try {
     assert.equal(visible[0].text, "Hat");
     assert.ok(visible.length < chips.length, "some chips are hidden at this width");
     assert.ok(visible.every((chip) => chip.whole), JSON.stringify(chips));
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
+  // A first chip longer than the row stays inside it (ending in an ellipsis).
+  {
+    const harness = await openPage({ width: 1280, height: 800 });
+    const { page } = harness;
+    harness.statuses = ["long"];
+    await page.goto(`${origin}/survng/incidents`);
+    await tiles(page).first().waitFor();
+    await openSection(page);
+    await page.getByRole("checkbox", { name: /Hat/ }).check();
+    await shown(page, "2 matches").waitFor();
+    const fit = await tiles(page).first().locator(".person-attribute-chips").evaluate((row) => {
+      const chip = row.firstElementChild;
+      const box = row.getBoundingClientRect(), rect = chip.getBoundingClientRect();
+      return { inside: rect.right <= box.right + 0.5, ellipsis: getComputedStyle(chip).textOverflow, truncated: chip.scrollWidth > chip.clientWidth };
+    });
+    assert.deepEqual(fit, { inside: true, ellipsis: "ellipsis", truncated: true });
     assert.deepEqual(harness.errors, []);
     await page.close();
   }

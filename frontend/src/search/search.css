@@ -212,11 +212,18 @@
   flex: 1 1 auto;
   align-content: flex-start;
   min-width: 0;
-  max-height: calc(var(--text-xs) * 1.5 + 4px);
+  /* One chip high, in the chips' own font size (so zoom or a minimum font
+     size cannot clip them): 1.5 line height plus 1px padding and border. */
+  font-size: var(--text-xs);
+  max-height: calc(1.5em + 4px);
   overflow: hidden;
 }
 
 .person-attribute-chips.hud>* {
+  /* A single chip longer than the row ends in an ellipsis inside it. */
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border-color: transparent;
   background: rgba(3, 4, 5, .42);
   color: #fff;
