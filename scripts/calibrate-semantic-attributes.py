@@ -357,8 +357,8 @@ def build_sample(
             "crop_file": f"crops/{crop_name}",
             "source_height": source_height,
             "inclusion_probability": round(pi, 8),
-            # Unrounded, so a threshold taken from these scores is exactly
-            # what search compares against.
+            # Unrounded, so a threshold taken from these scores matches what
+            # search computes (up to float32 rounding in a different multiply).
             "probabilities": {name: float(values[position]) for name, values in probabilities.items()},
             "class_probabilities": {
                 key: float(classes[position, column]) for column, key in enumerate(class_keys)

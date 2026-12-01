@@ -152,6 +152,28 @@
   accent-color: var(--accent);
 }
 
+.search-attribute-selected {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 12px 4px;
+  list-style: none;
+}
+
+.search-attribute-selected button {
+  display: inline-flex;
+  min-height: 28px;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  padding: 2px 8px 2px 10px;
+  color: var(--text);
+  font-size: var(--text-xs);
+}
+
 .search-attribute-notice {
   display: flex;
   gap: 6px;

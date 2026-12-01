@@ -1,0 +1,141 @@
+// Smart Search person attribute filters against mocked APIs: attribute-only
+// search, chips, camera retention, refreshing a restored search whose filter
+// is no longer offered, and keeping filters while the status is unsettled.
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { chromium } from "playwright";
+
+const root = process.env.SURVNG_FRONTEND_BUILD ? new URL(`file://${process.env.SURVNG_FRONTEND_BUILD.replace(/\/$/, "")}/`) : new URL("../../survng/static/", import.meta.url);
+const server = createServer(async (req, res) => {
+  try {
+    const path = new URL(req.url, "http://localhost").pathname;
+    if (path.startsWith("/static/")) { res.writeHead(404); res.end(); return; }
+    const file = path.startsWith("/survng/static/") ? path.slice(15) : "index.html";
+    let body = await readFile(new URL(file, root));
+    if (file === "index.html") body = Buffer.from(body.toString().replaceAll('="/static/', '="/survng/static/').replace("<head>", '<head><script>window.__SURVNG_BASE_PATH__="/survng"</script>'));
+    res.setHeader("Content-Type", file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : file.endsWith(".woff2") ? "font/woff2" : "text/html");
+    res.end(body);
+  } catch { res.writeHead(404); res.end(); }
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const base = `http://127.0.0.1:${server.address().port}/survng/search`;
+const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+
+const GROUPS = [
+  { key: "gender", label: "Gender", attributes: [{ key: "male", label: "Male" }, { key: "female", label: "Female" }] },
+  { key: "headwear", label: "Headwear", attributes: [{ key: "hat", label: "Hat" }] },
+];
+const STATES = {
+  ready: { state: "ready", detail: "", groups: GROUPS },
+  nohat: { state: "ready", detail: "", groups: [GROUPS[0]] },
+  mismatch: { state: "model_mismatch", detail: "The attribute calibration is for a different Smart Search model.", groups: [] },
+  waiting: { state: "waiting", detail: "Smart Search is not ready.", groups: [] },
+  error: { state: "error", detail: "Person attribute prompts could not be encoded; retrying shortly.", groups: [] },
+};
+
+async function openPage() {
+  const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
+  page.setDefaultTimeout(10000);
+  const harness = { page, statuses: ["ready"], requests: [], errors: [], emptyWithAttributes: false };
+  page.on("pageerror", (error) => harness.errors.push(error.message));
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
+    if (path.endsWith("/api/cameras")) return route.fulfill({ json: [{ id: "gate", name: "Front Gate", running: true }] });
+    if (path.endsWith("/api/speech/status")) return route.fulfill({ json: { enabled: false } });
+    if (path.endsWith("/api/semantic-search/status")) {
+      // Each status read takes the next queued state; the last one repeats.
+      const state = harness.statuses.length > 1 ? harness.statuses.shift() : harness.statuses[0];
+      return route.fulfill({ json: { enabled: true, state: "ready", event_count: 3, attributes: STATES[state] } });
+    }
+    if (path.endsWith("/api/semantic-search") && route.request().method() === "POST") {
+      const body = JSON.parse(route.request().postData());
+      harness.requests.push(body);
+      const results = harness.emptyWithAttributes && body.attributes.length ? [] : [{
+        score: 0.3, match_strength: "visual_similarity", attributes: { hat: 0.81, male: 0.92 },
+        event: { id: 7, camera_id: "gate", created_at: "2026-11-30T15:00:00Z" },
+      }];
+      return route.fulfill({ json: { query: body.query, attributes: body.attributes, count: results.length, results } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  return harness;
+}
+
+const search = (url) => new URL(url).search;
+const chips = (page) => page.locator(".semantic-result-attributes li").allTextContents();
+
+try {
+  // Attribute-only search, chips and URL; unticking the last attribute keeps the camera.
+  {
+    const { page, requests, errors } = await openPage();
+    await page.goto(base);
+    await page.getByRole("button", { name: "Front Gate", exact: true }).click();
+    await page.getByRole("checkbox", { name: "Hat" }).check();
+    await page.getByText("1 visual matches for Hat").waitFor();
+    assert.deepEqual(requests.at(-1), { query: "", camera_ids: ["gate"], attributes: ["hat"], limit: 100 });
+    assert.equal(search(page.url()), "?camera=gate&attr=hat");
+    assert.deepEqual(await chips(page), ["Hat", "Male"]);
+    await page.getByRole("checkbox", { name: "Hat" }).uncheck();
+    await page.waitForFunction(() => !document.querySelector(".semantic-search-results article"));
+    assert.equal(search(page.url()), "?camera=gate");
+    assert.equal(await page.getByRole("button", { name: "Front Gate", exact: true }).getAttribute("aria-pressed"), "true");
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+
+  // A restored search whose filter is no longer offered is refreshed without it,
+  // including one that had no results; stale chips are hidden.
+  for (const emptyWithAttributes of [false, true]) {
+    const harness = await openPage();
+    const { page, requests } = harness;
+    harness.emptyWithAttributes = emptyWithAttributes;
+    await page.goto(base);
+    await page.getByLabel("Describe what to find").fill("red car");
+    await page.getByRole("checkbox", { name: "Hat" }).check();
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("attr") === "hat");
+    harness.statuses = ["mismatch"];
+    harness.emptyWithAttributes = false;
+    requests.length = 0;
+    await page.reload();
+    await page.getByText("different Smart Search model").waitFor();
+    await page.getByText("1 visual matches for “red car”").waitFor();
+    assert.deepEqual(requests, [{ query: "red car", camera_ids: [], attributes: [], limit: 100 }]);
+    assert.equal(search(page.url()), "?q=red+car");
+    assert.deepEqual(await chips(page), [], "no chips for attributes that are not offered");
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+
+  // While the status is unsettled nothing is dropped: the filter stays removable,
+  // and the page checks again until attributes are offered.
+  {
+    const harness = await openPage();
+    const { page, requests } = harness;
+    harness.statuses = ["waiting", "ready"];
+    await page.goto(`${base}?q=man&attr=hat`);
+    await page.getByRole("button", { name: "Remove hat filter" }).waitFor();
+    await page.getByText("1 visual matches for “man” · hat").waitFor();
+    assert.deepEqual(requests[0].attributes, ["hat"]);
+    await page.getByRole("checkbox", { name: "Hat" }).waitFor({ timeout: 12000 });
+    assert.equal(await page.getByRole("checkbox", { name: "Hat" }).isChecked(), true, "the filter survives until offered");
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+  {
+    const harness = await openPage();
+    const { page, requests } = harness;
+    harness.statuses = ["error"];
+    await page.goto(`${base}?q=man&attr=hat`);
+    await page.getByRole("button", { name: "Remove hat filter" }).click();
+    await page.waitForFunction(() => !new URL(location.href).searchParams.has("attr"));
+    assert.deepEqual(requests.at(-1), { query: "man", camera_ids: [], attributes: [], limit: 100 });
+    assert.deepEqual(harness.errors, []);
+    await page.close();
+  }
+} finally {
+  await browser.close();
+  server.close();
+}
+console.log("smart search attribute browser tests passed");

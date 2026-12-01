@@ -458,6 +458,10 @@ function SearchResultImage({ result, alt, objectFocus, objectFocusZoom }) {
   </>;
 }
 
+// How often an unsettled attribute status (starting, or a brief prompt
+// encoding failure) is checked again.
+const SEMANTIC_STATUS_RETRY_MS = 5000;
+
 export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   const initialQuery = useMemo(() => new URLSearchParams(window.location.search), []);
   const localStorage = useMemo(() => browserStorage(window), []);
@@ -542,6 +546,17 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     else clearSearchResults();
   }, [attributeGroups, attributesSettled]);
 
+  async function refreshSearchStatus() {
+    try {
+      const response = await fetch("/api/semantic-search/status");
+      if (!response.ok) throw new Error("Search status is unavailable.");
+      setStatus(await response.json());
+    } catch {
+      // Keep the last status; a fresh object schedules the next check.
+      setStatus((current) => (current ? { ...current } : current));
+    }
+  }
+
   async function loadSearchSetup() {
     setSetupError("");
     try {
@@ -561,6 +576,13 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     }
   }
   useEffect(() => { void loadSearchSetup(); }, []);
+  useEffect(() => {
+    // While attributes are not settled (Smart Search starting, or prompt
+    // encoding briefly failing), check again so filters settle on their own.
+    if (!status || semanticAttributesSettled(status)) return undefined;
+    const timer = window.setTimeout(() => { void refreshSearchStatus(); }, SEMANTIC_STATUS_RETRY_MS);
+    return () => window.clearTimeout(timer);
+  }, [status]);
   useEffect(() => {
     const usableAttributes = semanticAttributesSettled(status)
       ? availableSemanticAttributes(semanticAttributeGroups(status), initialAttributes)
@@ -738,6 +760,14 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
           <span id={`search-attribute-${group.key}`}>{group.label}</span>
           {group.attributes.map((item) => <label key={item.key}><input type="checkbox" checked={attributes.includes(item.key)} onChange={() => toggleAttribute(item.key)} disabled={loading} /><span>{item.label}</span></label>)}
         </div>)}
+      </section> : mode === "visual" && !attributesSettled && attributes.length ? <section className="search-attribute-panel" aria-labelledby="search-attribute-pending-title">
+        {/* Selected filters the server cannot confirm yet stay removable. */}
+        <div id="search-attribute-pending-title" className="search-scope-heading search-attribute-heading"><strong>Person attributes</strong><small>{status ? "Waiting for Smart Search to offer these" : "Search status is unavailable"}</small></div>
+        <ul className="search-attribute-selected">{attributes.map((key) => {
+          const label = attributeLabels.get(key) || key.replaceAll("_", " ");
+          return <li key={key}><button type="button" onClick={() => toggleAttribute(key)} disabled={loading} aria-label={`Remove ${label} filter`}>{label}<X size={12} aria-hidden="true" /></button></li>;
+        })}</ul>
+        {attributeNotice ? <p className="search-attribute-notice"><CircleAlert size={14} />{attributeNotice}</p> : null}
       </section> : mode === "visual" && attributeNotice ? <p className="search-attribute-notice"><CircleAlert size={14} />{attributeNotice}</p> : null}
       {mode === "visual" && visibleHistory.length ? <section className="search-history-panel" aria-labelledby="search-history-title">
         <div id="search-history-title"><Clock3 size={15} /><strong>Recent searches</strong></div>

@@ -456,7 +456,9 @@ def parse_attribute_calibration(payload: object) -> AttributeCalibration:
             number = float(value)
         except (TypeError, ValueError) as exc:
             raise AttributeCalibrationError(f"threshold for {name} is invalid") from exc
-        if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+        # Losing classes score exactly 0, so a 0 threshold would match every
+        # crop and break the group-winner rule; a winner is always >= 1/k.
+        if not math.isfinite(number) or not 0.0 < number <= 1.0:
             raise AttributeCalibrationError(f"threshold for {name} is invalid")
         thresholds[str(name)] = number
     fingerprints = {str(name): str(value) for name, value in raw_fingerprints.items()}

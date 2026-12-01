@@ -509,3 +509,30 @@ def test_load_person_crops_uses_search_evidence_scope(database):
     finally:
         connection.close()
     assert len(crops) == 1
+
+
+def test_load_person_crops_skips_replaced_evidence_revisions(tmp_path):
+    path = tmp_path / "revisions.db"
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "create table events (id integer primary key, evidence_revision integer not null default 0, "
+            "snapshot_path text not null default '')"
+        )
+        connection.execute("insert into events values (1, 2, 'current.jpg')")
+    index = SemanticIndex(path)
+    identity = SemanticModelIdentity("test", "model-a", "prep-a", DIMENSIONS)
+    rng = np.random.default_rng(4)
+    index.upsert([
+        SemanticEvidence(1, "gate", "2026-01-01T00:00:00+00:00", "object_crop", "person:0", "old.jpg", "person",
+                         (0, 0, 40, 120), evidence_revision=1),
+    ], np.stack([unit(rng)]), identity)
+    index.upsert([
+        SemanticEvidence(1, "gate", "2026-01-01T00:00:00+00:00", "object_crop", "person:1", "current.jpg", "person",
+                         (0, 0, 40, 120), evidence_revision=2),
+    ], np.stack([unit(rng)]), identity)
+    connection = sqlite3.connect(path)
+    try:
+        crops = calibration.load_person_crops(connection, identity)
+    finally:
+        connection.close()
+    assert [crop.image_path for crop in crops] == ["current.jpg"]

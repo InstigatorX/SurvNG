@@ -196,6 +196,7 @@ def test_temperature_is_part_of_the_fingerprint():
         ({"temperature": 0}, "temperature"),
         ({"temperature": "warm"}, "temperature"),
         ({"thresholds": {"hat": 1.5}}, "hat"),
+        ({"thresholds": {"hat": 0.0}}, "hat"),
         ({"thresholds": None}, "thresholds"),
     ],
 )
