@@ -50,6 +50,7 @@ import { AllCamerasGrid } from "./AllCamerasGrid.jsx";
 import { expectedTimelineCameras, filteredTimelineCameras, invalidateTimelineIdentityCache, mergeTimelineIncidentIdentity, normalizedTimelinePlaybackRate, parseTimelineView, resolveTimelineHeroCameraId, timelineEventMatchesFilter, timelineEvidenceWindow, timelineIdentityDetailEventId, timelineIncidentIncludesEvent, timelineNearbyRadiusSeconds, timelinePlayheadInComfortZone, timelineViewport, TIMELINE_PLAYBACK_RATES } from "../timelineWorkspace.mjs";
 import { SpeechSearchWorkspace } from "../search/SpeechSearchResults.jsx";
 import { speechSearchMode } from "../speechSettings.mjs";
+import { PersonAttributeChips, PersonAttributeGroups } from "../search/PersonAttributes.jsx";
 import { addSemanticSearchHistory, availableSemanticAttributes, semanticAttributesSettled, clearSemanticSearchSession, normalizeSemanticAttributes, readSemanticSearchHistory, readSemanticSearchSession, semanticAttributeGroups, semanticAttributeLabels, semanticSearchResultsForCamera, semanticSearchSummary, toggleSemanticAttribute, writeSemanticSearchHistory, writeSemanticSearchSession } from "../semanticSearchState.mjs";
 import {
   clearVisualSearchTrail,
@@ -771,13 +772,6 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     window.history.replaceState(null, "", appUrl("/search"));
   }
 
-  // Chips only for attributes the server currently offers (restored results
-  // may carry tags from an earlier calibration).
-  function resultAttributeKeys(result) {
-    const keys = Object.keys(result?.attributes || {});
-    return attributesSettled ? keys.filter((key) => attributeLabels.has(key)) : keys;
-  }
-
   // Clear the results and filters but keep the camera choice.
   function clearSearchResults() {
     retryWhenSettledRef.current = false;
@@ -883,10 +877,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       </div>
       {mode === "visual" && attributeGroups.length ? <section className="search-attribute-panel" aria-labelledby="search-attribute-title">
         <div id="search-attribute-title" className="search-scope-heading search-attribute-heading"><strong>Person attributes</strong><small>Ticks in a group widen; groups narrow</small></div>
-        {attributeGroups.map((group) => <div key={group.key} className="search-attribute-group" role="group" aria-labelledby={`search-attribute-${group.key}`}>
-          <span id={`search-attribute-${group.key}`}>{group.label}</span>
-          {group.attributes.map((item) => <label key={item.key}><input type="checkbox" checked={attributes.includes(item.key)} onChange={() => toggleAttribute(item.key)} disabled={loading} /><span>{item.label}</span></label>)}
-        </div>)}
+        <PersonAttributeGroups groups={attributeGroups} selected={attributes} onToggle={toggleAttribute} disabled={loading} idPrefix="search-attribute" />
       </section> : mode === "visual" && !attributesSettled && attributes.length ? <section className="search-attribute-panel" aria-labelledby="search-attribute-pending-title">
         {/* Selected filters the server cannot confirm yet stay removable. */}
         <div id="search-attribute-pending-title" className="search-scope-heading search-attribute-heading"><strong>Person attributes</strong><small>{status ? "Waiting for Smart Search to offer these" : "Search status is unavailable"}</small></div>
@@ -921,7 +912,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
           const matchLabel = ({ strong_match: "Strong match", possible_match: "Possible match" })[result.match_strength] || "Visually similar";
           const cameraName = cameras.find((camera) => camera.id === item.camera_id)?.name || item.camera_id;
           const observedAt = formatDateTime(new Date(item.created_at).getTime() / 1000, timeZone);
-          return <article key={item.id} aria-label={`${matchLabel} at ${cameraName}, ${observedAt}`}><div className="semantic-result-image"><SearchResultImage result={result} alt={`${cameraName} search result`} objectFocus={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} /><span title={`Raw visual similarity ${Number(result.score || 0).toFixed(3)}`}>{matchLabel}</span></div><footer><div><strong>{cameraName}</strong><small>{observedAt}</small><IdentityChip item={item} className="semantic-result-identity" /></div><nav aria-label={`Actions for ${cameraName} result`}><a href={appUrl(incidentOpenedFromHref(item.id, `${appPathname()}${window.location.search}${window.location.hash}`))}>Open incident</a><a href={recordingsHref(context)}><Play size={14} />Timeline</a></nav></footer>{resultAttributeKeys(result).length ? <ul className="semantic-result-attributes" aria-label="Person attributes">{resultAttributeKeys(result).map((key) => <li key={key}>{attributeLabels.get(key) || key.replaceAll("_", " ")}</li>)}</ul> : null}</article>;
+          return <article key={item.id} aria-label={`${matchLabel} at ${cameraName}, ${observedAt}`}><div className="semantic-result-image"><SearchResultImage result={result} alt={`${cameraName} search result`} objectFocus={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} /><span title={`Raw visual similarity ${Number(result.score || 0).toFixed(3)}`}>{matchLabel}</span></div><footer><div><strong>{cameraName}</strong><small>{observedAt}</small><IdentityChip item={item} className="semantic-result-identity" /></div><nav aria-label={`Actions for ${cameraName} result`}><a href={appUrl(incidentOpenedFromHref(item.id, `${appPathname()}${window.location.search}${window.location.hash}`))}>Open incident</a><a href={recordingsHref(context)}><Play size={14} />Timeline</a></nav></footer><PersonAttributeChips attributes={result.attributes} labels={attributeLabels} offered={attributesSettled ? attributeLabels : null} /></article>;
         })}
         {!loading && !error && !visibleResults.length ? <div className="semantic-search-empty"><Search size={28} /><strong>{results.length && cameraId ? "No matching results from this camera" : "Search indexed incidents by appearance"}</strong><span>{results.length && cameraId ? "Choose All cameras or another camera to widen the current results." : "Results link to the exact incident and recording time."}</span></div> : null}
       </div>

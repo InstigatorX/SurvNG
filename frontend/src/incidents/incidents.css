@@ -1005,7 +1005,8 @@
   border-top: 1px solid var(--line);
 }
 
-.mobile-incidents .mobile-filter-lists .incident-filter-check {
+.mobile-incidents .mobile-filter-lists .incident-filter-check,
+.mobile-incidents .mobile-filter-lists .person-attribute-check {
   min-height: 44px;
 }
 
@@ -1076,11 +1077,22 @@
 /* Filter pane type a step larger, the day centred, and larger object icons. */
 .incident-filter-pane .incident-filter-section h3,
 .incident-filter-pane .incident-filter-check,
+.incident-filter-pane .person-attribute-check,
 .incident-filter-pane .incident-filter-section select,
 .incident-filter-pane .incident-filter-segments button,
 .incident-filter-pane .incident-semantic-search input,
 .incident-filter-pane .incident-day-stepper input[type="date"] {
   font-size: var(--text-md);
+}
+
+/* In the narrow pane the search box gives way to Reset and Search, and the
+   line naming the active search (query and person attributes) wraps. */
+.incident-filter-pane .incident-semantic-search form {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+}
+
+.incident-filter-pane .incident-semantic-search>small {
+  white-space: normal;
 }
 
 .incident-filter-pane .incident-filter-count,

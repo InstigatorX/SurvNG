@@ -81,7 +81,7 @@ async function openPage(viewport = { width: 1360, height: 900 }) {
 }
 
 const search = (url) => new URL(url).search;
-const chips = (page) => page.locator(".semantic-result-attributes li").allTextContents();
+const chips = (page) => page.locator(".person-attribute-chips li").allTextContents();
 
 try {
   // Attribute-only search, chips and URL; unticking the last attribute keeps the camera.
