@@ -743,6 +743,10 @@ def _with_still_place_roles(samples, policy: dict[str, Any] | None):
         )
 
     # Tracks seen overlapping a scene-context subject without lying inside it.
+    # "Inside" is _on_place, edges included, so a box nested in the subject
+    # that keeps fewer than three of its edges (snow cutting a corner, the
+    # detector boxing half the vehicle) also counts as another vehicle here,
+    # with its whole track. That errs towards raising an incident.
     beside_tracks: set[str] = set()
     for sample in samples or []:
         if not isinstance(sample, dict) or sample.get("status") != "complete":
