@@ -19,7 +19,7 @@ import { clearLegacyIncidentFilterStorage } from "../shared/cameras.js";
 import { useAppEvents } from "../shared/events.js";
 import { usePollingData, useIncidentDetails } from "../shared/polling.js";
 import { IncidentListItem, IncidentObjectIcon, EventOverlay } from "../shared/evidence.jsx";
-import { PERSON_ATTRIBUTE_HINT, PersonAttributeChips, PersonAttributeGroups, personAttributeGroupsWithSelection } from "../search/PersonAttributes.jsx";
+import { PersonAttributeChips, PersonAttributeGroups, personAttributeGroupsWithSelection } from "../search/PersonAttributes.jsx";
 import { availableSemanticAttributes, normalizeSemanticAttributes, semanticAttributeGroups, semanticAttributeLabels, semanticAttributesSettled, semanticSearchSummary, toggleSemanticAttribute } from "../semanticSearchState.mjs";
 import "./mobile-incidents.css";
 
@@ -74,7 +74,6 @@ function IncidentAttributeFilter({ groups, selected, onToggle }) {
   return (
     <details className="incident-filter-section incident-filter-group incident-filter-attributes" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary><h3>Person attributes</h3><span className="incident-filter-count">{selected.length ? `${selected.length} selected` : "All"}</span></summary>
-      <small>{PERSON_ATTRIBUTE_HINT}</small>
       <PersonAttributeGroups groups={groups} selected={selected} onToggle={onToggle} idPrefix="incident-attribute" />
     </details>
   );

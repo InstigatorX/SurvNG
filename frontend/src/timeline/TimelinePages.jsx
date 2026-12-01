@@ -876,7 +876,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
         {cameras.map((camera) => <button type="button" key={camera.id} className={cameraId === camera.id ? "active" : ""} onClick={() => selectCamera(camera.id)} disabled={loading} aria-pressed={cameraId === camera.id}><Camera size={16} /><span>{camera.name}</span><i className={camera.running ? "online" : ""} /></button>)}
       </div>
       {mode === "visual" && attributeGroups.length ? <section className="search-attribute-panel" aria-labelledby="search-attribute-title">
-        <div id="search-attribute-title" className="search-scope-heading search-attribute-heading"><strong>Person attributes</strong><small>Ticks in a group widen; groups narrow</small></div>
+        <div id="search-attribute-title" className="search-scope-heading search-attribute-heading"><strong>Person attributes</strong></div>
         <PersonAttributeGroups groups={attributeGroups} selected={attributes} onToggle={toggleAttribute} disabled={loading} idPrefix="search-attribute" />
       </section> : mode === "visual" && !attributesSettled && attributes.length ? <section className="search-attribute-panel" aria-labelledby="search-attribute-pending-title">
         {/* Selected filters the server cannot confirm yet stay removable. */}

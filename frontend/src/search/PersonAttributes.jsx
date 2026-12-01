@@ -2,8 +2,6 @@
 // Incidents filter pane so both look and behave the same. Groups come from
 // semanticAttributeGroups(status); keys are calibrated attribute keys.
 
-export const PERSON_ATTRIBUTE_HINT = "Ticks in a group widen; groups narrow";
-
 function attributeLabel(labels, key) {
   return labels?.get?.(key) || String(key).replaceAll("_", " ");
 }
