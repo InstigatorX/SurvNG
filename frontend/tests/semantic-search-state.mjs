@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   addSemanticSearchHistory,
   availableSemanticAttributes,
+  semanticAttributesSettled,
   clearSemanticSearchSession,
   normalizeSemanticAttributes,
   semanticAttributeGroups,
@@ -85,6 +86,12 @@ assert.deepEqual(semanticAttributeGroups(null), []);
 assert.deepEqual(availableSemanticAttributes(semanticAttributeGroups(readyStatus), ["hat", "female", "male"]), ["female", "male"]);
 assert.deepEqual(availableSemanticAttributes(semanticAttributeGroups({ attributes: { state: "model_mismatch" } }), ["female"]), []);
 assert.deepEqual(availableSemanticAttributes([], ["female"]), []);
+assert.equal(semanticAttributesSettled(null), false);
+assert.equal(semanticAttributesSettled({ attributes: { state: "error" } }), false);
+assert.equal(semanticAttributesSettled({ attributes: { state: "waiting" } }), false);
+assert.equal(semanticAttributesSettled(readyStatus), true);
+assert.equal(semanticAttributesSettled({ attributes: { state: "model_mismatch" } }), true);
+assert.equal(semanticAttributesSettled({ state: "disabled" }), true, "no attributes section: nothing is offered");
 const labels = semanticAttributeLabels(semanticAttributeGroups(readyStatus));
 assert.equal(semanticSearchSummary("red jacket", ["female"], labels), "“red jacket” · Female");
 assert.equal(semanticSearchSummary("", ["female", "male"], labels), "Female, Male");

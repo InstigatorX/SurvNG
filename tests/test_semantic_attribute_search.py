@@ -423,3 +423,17 @@ def test_retry_backoff_belongs_to_the_bank_that_failed(index, tmp_path):
     service.encoder.encode_text = original
     touch({"hat": 0.6, "trousers": 0.6})  # a different new bank is tried at once
     assert {hit.event_id for hit in service.search_text("", attributes=["trousers"])} == {5}
+
+
+def test_calibration_reload_notices_a_same_size_atomic_replacement(index, tmp_path):
+    service = make_service(index, tmp_path)
+    path = tmp_path / "attrs.json"
+    write_calibration(path, thresholds={"hat": 0.6})
+    assert [g["key"] for g in service._attribute_status(IDENTITY)["groups"]] == ["headwear"]
+    stat = path.stat()
+    replacement = tmp_path / "attrs.json.new"
+    write_calibration(replacement, thresholds={"hat": 0.7})  # same size, new inode
+    os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    os.replace(replacement, path)
+    calibration, _error = service._current_attribute_calibration()
+    assert calibration.thresholds == {"hat": 0.7}

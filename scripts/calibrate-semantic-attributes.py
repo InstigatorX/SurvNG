@@ -107,23 +107,22 @@ def load_person_crops(
     camera_ids: Sequence[str] = (),
     minimum_height: int = 0,
 ) -> list[PersonCrop]:
-    """Person object crops for one generation, honouring scene label overrides."""
-    has_scene = connection.execute(
-        "select 1 from sqlite_master where type='table' and name='scene_observations'"
-    ).fetchone() is not None
-    label = "object_label"
-    if has_scene:
-        label = (
-            "coalesce((select s.label_override from scene_observations o "
-            "join scene_objects s on s.id=o.object_id "
-            "where o.id=semantic_embeddings.observation_id),object_label)"
-        )
+    """Person object crops for one generation, as search sees them.
+
+    Uses search's own evidence scope (label corrections, superseded cover
+    crops, replaced revisions), so the calibration population matches the
+    rows attribute search filters.
+    """
+    from survng.app.semantic_search import SemanticIndex
+
+    label, scope = SemanticIndex.evidence_scope(connection)
     clauses = [
         "model_fingerprint = ?",
         "preprocessing_fingerprint = ?",
         "source_kind = 'object_crop'",
         "bbox_json <> ''",
         f"lower(trim({label})) = 'person'",
+        *scope,
     ]
     parameters: list[Any] = [identity.model_fingerprint, identity.preprocessing_fingerprint]
     if camera_ids:
@@ -358,9 +357,11 @@ def build_sample(
             "crop_file": f"crops/{crop_name}",
             "source_height": source_height,
             "inclusion_probability": round(pi, 8),
-            "probabilities": {name: round(float(values[position]), 5) for name, values in probabilities.items()},
+            # Unrounded, so a threshold taken from these scores is exactly
+            # what search compares against.
+            "probabilities": {name: float(values[position]) for name, values in probabilities.items()},
             "class_probabilities": {
-                key: round(float(classes[position, column]), 5) for column, key in enumerate(class_keys)
+                key: float(classes[position, column]) for column, key in enumerate(class_keys)
             },
         })
     order = rng.permutation(len(samples))
@@ -589,7 +590,8 @@ def attribute_report(
             attributes[name] = entry
             if threshold is not None:
                 # Unrounded: rounding could move the cut past the boundary
-                # crop the precision was measured at.
+                # crop the precision was measured at. (Samples drawn before
+                # scores were stored unrounded hold 5-decimal values.)
                 thresholds[name] = float(threshold)
     return {
         "schema_version": SCHEMA_VERSION,

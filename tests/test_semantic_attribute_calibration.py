@@ -486,3 +486,26 @@ def test_report_thresholds_are_not_rounded_across_the_boundary():
     report = calibration.attribute_report(_sample_with(scores), labels, target_precision=0.9, minimum_support=15)
     # The threshold is exactly a labelled crop's score, not a rounded value.
     assert report["thresholds"]["backpack"] in {item["backpack"] for item in scores.values()}
+
+
+def test_load_person_crops_uses_search_evidence_scope(database):
+    """A cover crop superseded by a retained observation is not sampled twice."""
+    index = SemanticIndex(database)
+    identity = SemanticModelIdentity("test", "model-a", "prep-a", DIMENSIONS)
+    rng = np.random.default_rng(3)
+    cover = SemanticEvidence(1, "gate", "2026-01-01T00:00:00+00:00", "object_crop", "person:0", "a.jpg", "person",
+                             (0, 0, 40, 120))
+    retained = SemanticEvidence(1, "gate", "2026-01-01T00:00:00+00:00", "object_crop", "scene:x", "a.jpg", "person",
+                                (0, 0, 40, 120), observation_id="obs-x")
+    index.upsert([cover, retained], np.stack([unit(rng), unit(rng)]), identity)
+    with sqlite3.connect(database) as connection:
+        connection.execute("create table scene_objects (id integer primary key, label_override text)")
+        connection.execute("create table scene_observations (id text primary key, object_id integer, snapshot_path text)")
+        connection.execute("insert into scene_objects values (1, null)")
+        connection.execute("insert into scene_observations values ('obs-x', 1, 'a.jpg')")
+    connection = sqlite3.connect(database)
+    try:
+        crops = calibration.load_person_crops(connection, identity)
+    finally:
+        connection.close()
+    assert len(crops) == 1

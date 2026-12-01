@@ -1049,34 +1049,9 @@ class SemanticIndex:
                 parameters.append(int(attributes.min_crop_height))
         with self._cache_lock, self._connect() as connection:
             connection.execute("begin")
-            columns = {row[1] for row in connection.execute("pragma table_info(events)")}
-            has_scene_observations = connection.execute(
-                "select 1 from sqlite_master where type='table' and name='scene_observations'"
-            ).fetchone() is not None
-            effective_label = "object_label"
-            if has_scene_observations:
-                effective_label = ("coalesce((select s.label_override from scene_observations o "
-                                   "join scene_objects s on s.id=o.object_id where "
-                                   "o.id=semantic_embeddings.observation_id),object_label)")
-                clauses = [clause.replace("object_label in", f"{effective_label} in") for clause in clauses]
-                # A retained observation supersedes the identical cover crop,
-                # including its corrected label, without duplicating a hit.
-                clauses.append("not(observation_id='' and source_kind='object_crop' and exists("
-                               "select 1 from semantic_embeddings observed where observed.observation_id<>'' "
-                               "and observed.event_id=semantic_embeddings.event_id "
-                               "and observed.image_path=semantic_embeddings.image_path "
-                               "and observed.bbox_json=semantic_embeddings.bbox_json "
-                               "and observed.model_fingerprint=semantic_embeddings.model_fingerprint "
-                               "and observed.preprocessing_fingerprint=semantic_embeddings.preprocessing_fingerprint))")
-            if "evidence_revision" in columns and "snapshot_path" in columns:
-                # Retain prior embeddings until replacement succeeds, but never
-                # present their scores/crops as evidence for the current image.
-                current = ("(observation_id='' and exists(select 1 from events e where e.id=semantic_embeddings.event_id "
-                           "and e.evidence_revision=semantic_embeddings.evidence_revision "
-                           "and e.snapshot_path=semantic_embeddings.image_path))")
-                retained = ("(observation_id<>'' and exists(select 1 from scene_observations o "
-                            "where o.id=semantic_embeddings.observation_id and o.snapshot_path=semantic_embeddings.image_path))")
-                clauses.append(f"({current} or {retained})" if has_scene_observations else current)
+            effective_label, scope_clauses = self.evidence_scope(connection)
+            clauses = [clause.replace("object_label in", f"{effective_label} in") for clause in clauses]
+            clauses.extend(scope_clauses)
             if filter_bank is not None:
                 # Operator corrections are free text; compare like tagging does.
                 # Appended last so its parameter stays last.
@@ -1388,6 +1363,45 @@ class SemanticIndex:
             yield start, min(total, start + size)
             start += size
             size = min(self.VECTOR_LOAD_BATCH_ROWS, size * 4)
+
+    @staticmethod
+    def evidence_scope(connection: sqlite3.Connection) -> tuple[str, list[str]]:
+        """The effective label expression and the clauses for current evidence.
+
+        Shared by search and attribute calibration so both see the same
+        rows: operator label corrections apply, a retained observation
+        supersedes its identical cover crop, and embeddings of replaced
+        evidence revisions are excluded. The clauses take no parameters.
+        """
+        columns = {row[1] for row in connection.execute("pragma table_info(events)")}
+        has_scene_observations = connection.execute(
+            "select 1 from sqlite_master where type='table' and name='scene_observations'"
+        ).fetchone() is not None
+        effective_label = "object_label"
+        clauses: list[str] = []
+        if has_scene_observations:
+            effective_label = ("coalesce((select s.label_override from scene_observations o "
+                               "join scene_objects s on s.id=o.object_id where "
+                               "o.id=semantic_embeddings.observation_id),object_label)")
+            # A retained observation supersedes the identical cover crop,
+            # including its corrected label, without duplicating a hit.
+            clauses.append("not(observation_id='' and source_kind='object_crop' and exists("
+                           "select 1 from semantic_embeddings observed where observed.observation_id<>'' "
+                           "and observed.event_id=semantic_embeddings.event_id "
+                           "and observed.image_path=semantic_embeddings.image_path "
+                           "and observed.bbox_json=semantic_embeddings.bbox_json "
+                           "and observed.model_fingerprint=semantic_embeddings.model_fingerprint "
+                           "and observed.preprocessing_fingerprint=semantic_embeddings.preprocessing_fingerprint))")
+        if "evidence_revision" in columns and "snapshot_path" in columns:
+            # Retain prior embeddings until replacement succeeds, but never
+            # present their scores/crops as evidence for the current image.
+            current = ("(observation_id='' and exists(select 1 from events e where e.id=semantic_embeddings.event_id "
+                       "and e.evidence_revision=semantic_embeddings.evidence_revision "
+                       "and e.snapshot_path=semantic_embeddings.image_path))")
+            retained = ("(observation_id<>'' and exists(select 1 from scene_observations o "
+                        "where o.id=semantic_embeddings.observation_id and o.snapshot_path=semantic_embeddings.image_path))")
+            clauses.append(f"({current} or {retained})" if has_scene_observations else current)
+        return effective_label, clauses
 
     @staticmethod
     def _attribute_rows(
@@ -3152,7 +3166,7 @@ class SemanticSearchService(DisabledSemanticSearch):
         self._event_revisions: weakref.WeakValueDictionary[int, _SemanticEventRevision] = weakref.WeakValueDictionary()
         self._event_store: Any = None
         self._attribute_lock = threading.Lock()
-        self._attribute_calibration_key: tuple[str, int, int] | None = None
+        self._attribute_calibration_key: tuple[Any, ...] | None = None
         self._attribute_calibration: AttributeCalibration | None = None
         self._attribute_calibration_error = ""
         self._attribute_bank: AttributeBank | None = None
@@ -4183,11 +4197,15 @@ class SemanticSearchService(DisabledSemanticSearch):
         path = self._attribute_calibration_path()
         try:
             stat = path.stat()
-            key: tuple[str, int, int] | None = (str(path), stat.st_mtime_ns, stat.st_size)
+            # ctime and inode also change on chmod and on atomic replacement.
+            key: tuple[Any, ...] | None = (
+                str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_size,
+            )
         except FileNotFoundError:
             key = None
         except OSError:
-            key = (str(path), -1, -1)
+            # Not cached: an inaccessible path is checked again next time.
+            return None, "calibration file is unreadable"
         with self._attribute_lock:
             if key is not None and key == self._attribute_calibration_key:
                 return self._attribute_calibration, self._attribute_calibration_error

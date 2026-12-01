@@ -39,6 +39,14 @@ export function availableSemanticAttributes(groups, selected) {
   return normalizeSemanticAttributes(selected).filter((key) => offered.has(key));
 }
 
+// The status says which attributes are offered for good: not while the
+// status is still loading, Smart Search is starting ("waiting"), or prompt
+// encoding is briefly failing ("error"). Only a settled answer may drop a
+// user's selected filters.
+export function semanticAttributesSettled(status) {
+  return Boolean(status) && !["waiting", "error"].includes(status?.attributes?.state);
+}
+
 export function semanticAttributeLabels(groups) {
   const labels = new Map();
   for (const group of groups || []) {
