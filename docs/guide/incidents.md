@@ -206,6 +206,15 @@ does not keep an otherwise finished incident open. Missing video or
 busy inference capacity means the result is unresolved. Low-confidence detections
 remain available here and in any incident whose scene contains them.
 
+A parked car SurvNG already knows does not become an incident because snow,
+rain or a light switching on or off makes it look different, and something seen
+for a single frame in the infrared night view (often an insect) is not activity.
+When such a car is the only sign of activity, **Double-check a parked car before
+alerting** holds the incident briefly and drops it if the car is still in its
+spot (see `docs/adaptive-motion.md`). A doorbell press is the exception to the
+zone rules: on a camera marked as a doorbell it always opens an incident (see
+`docs/guide/cameras.md`).
+
 Some historical records have no retained evidence that establishes activity.
 Their old links still open the preserved record with that limitation explained;
 they are no longer listed as established incidents.

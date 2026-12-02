@@ -33,6 +33,42 @@ Many Reolink cameras expose RTSP and ONVIF after you enable them in the cameraâ€
 
 If ONVIF notices are missing or flaky, set that cameraâ€™s motion behavior to **EMA only**.
 
+## Doorbell cameras
+
+On a camera with ONVIF enabled, tick **This camera is a doorbell** to have a
+button press open an incident and notify, even when nobody is detected (the
+visitor often stands too close for the detector, and the press counts whatever
+your zones cover). It is off by default: many cameras send doorbell events
+without having a button, so turn it on only for a real doorbell.
+
+- **Doorbell notifications**: **Always notify** (default), **Follow motion-only
+  rules**, or **Only when an object qualifies**. The camera's own notification
+  switch still wins.
+- The button is recognized from Reolink's `RuleEngine/MyRuleDetector/Visitor`
+  topic by default. For another brand, list its topic in
+  `cameras[].doorbell.topics` (up to 8).
+- A press is the button changing to pressed; the camera's report on subscribe
+  and a held press are not new presses. A 30-second cooldown
+  (`cooldown_seconds`) and at most 5 presses in 5 minutes (`max_per_5m`) bound
+  a stuck or noisy button.
+
+The incident shows a **Doorbell** trigger, people seen near the door are listed
+as supporting evidence, and the ONVIF inspector marks presses.
+
+## Tapo cameras
+
+Tapo cameras (seen on the D260) are supported with these behaviours:
+
+- A person, vehicle, pet or package report in a Tapo smart event starts and
+  ends motion like other camera reports; "person left" ends motion instead of
+  starting a new detection.
+- The Tapo smart-event, intrusion, line-crossing and tamper detectors count as
+  camera motion of unknown class. They start object detection but never claim
+  a class or skip verification on their own.
+- Tapo cameras drop event connections often and repeat the newest event for
+  about a second. SurvNG keeps the same subscription through dropped
+  connections and skips the repeats.
+
 ## Main vs live streams
 
 - Record the **main** stream for history.
