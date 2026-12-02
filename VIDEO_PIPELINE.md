@@ -234,6 +234,44 @@ Each enabled camera has a long-running ONVIF PullPoint listener. It creates and
 renews subscriptions, polls in bounded batches, retries failed subscriptions
 with backoff, and reconnects after repeated polling failures.
 
+Subscriptions request a 10-minute lifetime (`PT10M`) and are renewed ahead of
+expiry. ONVIF cannot list subscriptions, so one left behind by a crash or a
+failed Unsubscribe holds a camera slot for at most about 10 minutes. The camera's
+clock offset is kept from any response carrying `CurrentTime` and used to read a
+`TerminationTime` sent without one, so a skewed camera clock cannot cause a
+renew loop or a missed renewal.
+
+Some cameras (Tapo) close PullMessages connections without answering, in bursts,
+while the subscription stays valid. A dropped connection is retried on the same
+subscription (0.25, 0.5, 1 and 2 s), because resubscribing discards the events
+the camera has queued. Every 10 drops in a row the subscription is checked with
+Renew; a streak longer than 30 s reports the camera as disconnected, and the
+listener resubscribes after 60 s without a successful pull. Faults and
+unreachable cameras keep the resubscribe path. Drop warnings are limited to one
+per camera per 5 minutes.
+
+The same cameras do not consume pulled messages: for about a second every pull
+returns the newest message again. A copy of the last notification on a topic
+carrying the same camera `UtcTime` within 30 s is skipped, and a pull answered at
+once with nothing new pauses briefly instead of looping. Topics ending in `/.`
+or `//.` are normalized by dropping `.` segments, so they keep exact matches.
+
+Camera state fields include the Tapo `Is<Name>` fields (`IsPeople`, `IsVehicle`,
+`IsPet`, package fields), so `IsPeople=false` ends a person report instead of
+starting one. The unclassified Tapo detectors (`TPSmartEvent`, `Intrusion`,
+`LineCross`, `Tamper`, also under `RuleEngine/CellMotionDetector/`) are camera
+motion of unknown class: an explicit true starts, false ends, and a message
+without state is not a start. They never claim a class or open the semantic
+fast path; a person/vehicle/animal field on them is kept as provenance only.
+
+A camera marked as a doorbell (`cameras[].doorbell`) has its configured button
+topics examined among notices that are not motion. A press (the state changing
+to true with `PropertyOperation="Changed"`) goes straight to the camera's
+durable decision queue as `survng/doorbell`, so every accepted press gets its
+own decision (reason `doorbell_trigger`) in every motion mode; object detection
+still runs for labels. See `docs/incident-evidence-data-path.md` for how a press
+establishes an incident.
+
 Topics or messages containing configured motion terms enter the camera's
 `MotionRuntimeService` through `CameraWorker.handle_motion_event`. The ingress
 path is intentionally lightweight:

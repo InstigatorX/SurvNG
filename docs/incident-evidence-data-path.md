@@ -72,13 +72,46 @@ eligible zone (`verified_camera_notice`). A notice with no such box, and measure
 motion that names no observation, cannot satisfy the restriction
 (`insufficient_spatial_evidence`). A notice also cannot override a physical
 witness that was measured and found ineligible. A box already known as stationary
-scene context does not verify a notice or count as in-place `localized_motion`
+scene context does not verify a notice, and a pixel-change witness on it is not
+activity whatever its frame-to-frame kind (in place, movement or arrival; its
+track-level role weighs arrival and departure),
 when the snapshotted policy ignores stationary presence and enforcement is on
-(`stationary_scene_context`), unless it is a person and the snapshot exempts still people (`stationary_person_suppression: exempt`, the default). Movement and arrival still count. A snapshot
+(`stationary_scene_context`), unless it is a person and the snapshot exempts still people (`stationary_person_suppression: exempt`, the default). A snapshot
 without that policy, or with presence set to activity, shadow, or off, keeps
 its recorded meaning. Cross-camera association uses the
 same rule: the camera being admitted needs its own zone-eligible activity.
 Decisions recorded before this policy remain as recorded.
+
+A parked subject can be broken up by a light switching off or by snow at the
+lens, so the detector draws a shorter or second box for it. While stationary
+presence is enforced or in shadow, an undecided box of the same subject class
+counts as that scene-context subject for establishment, on the pixel-change and
+notice routes, when it is part of the subject's place and the subject is seen
+still at that place (IoU at least 0.72) in a frame before the box and in one
+after it within the same decision. A box is part of the place when at least 90%
+of it lies inside the subject's box, it covers at least 40% of that box's area,
+and it keeps at least three of the box's edges, each within a tenth of the box's
+width or height. A box that moves credibly or enters a zone, a robust new
+appearance, an exempt person, and a box that in its own frame overlaps the
+subject without lying inside it (another vehicle in front) keep their own role.
+Stored observations keep their stamped role; the decision lists the boxes it
+treated this way in `still_place_observation_ids`.
+
+In a monochrome frame (the camera's infrared night view), a pixel-change witness
+does not count an observation the tracker saw in one sample only: undecided,
+without temporal consensus, not active, and with no other frame of the same
+decision showing its track key. This keeps a one-frame insect crossing the
+infrared lens from establishing an incident. A frame counts as colour once 2% of
+its pixels differ between colour channels by more than 6 levels. Colour frames
+keep the rule that a brief one-frame arrival is activity, and samples persisted
+before this rule evaluate as before.
+
+A press of a camera's doorbell button (see `docs/guide/cameras.md`) establishes
+activity on its own (`admitted_doorbell_press`, evidence kind `doorbell_press`).
+It is the one route where neither a detection nor zones decide: the visitor
+often stands where a doorbell camera cannot detect them, and the button is at
+the door whatever the zones cover. People in eligible zones are recorded as
+supporting evidence only.
 
 A supported decision whose every supporting box is an undecided (or unstamped)
 non-person box at the place of a parked subject the scene memory has known long

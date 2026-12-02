@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- **No incidents from a one-frame insect at night or a parked car broken up by
+  light or snow.** In the camera's black-and-white infrared view, something
+  seen in only one frame (an insect crossing the lens) no longer counts as
+  activity; colour frames are unchanged. A parked car SurvNG already knows no
+  longer raises incidents when a light switching off or snow at the lens
+  splits or shortens its box: a box lying on the car's place is treated as the
+  car when the car is still there before and after it, and a change on a known
+  parked car never counts as activity by itself. A second vehicle stopping in
+  front of a parked one still counts. Decisions list such boxes in
+  `still_place_observation_ids`; stored observations are unchanged. See
+  `docs/incident-evidence-data-path.md`.
+- **Tapo cameras.** "Person left" ends motion instead of starting a new
+  detection and an episode that never closed. The Tapo smart-event,
+  intrusion, line-crossing and tamper detectors, previously ignored, are
+  camera motion of unknown class, and Tapo vehicle, pet and package fields
+  start and stop. Dropped event connections are retried on the same
+  subscription instead of resubscribing about 75 times in 10 minutes, and
+  repeated copies of the same event are skipped. Event topics ending in `/.`
+  match again. Event subscriptions now last 10 minutes instead of an hour and
+  renew on time on cameras with a skewed clock. See `docs/guide/cameras.md`.
+- **Doorbell presses open an incident and notify.** Tick **This camera is a
+  doorbell** on a camera with ONVIF (off by default; many cameras send
+  doorbell events without a button). A press opens an incident even when
+  nobody is detected and whatever the zones cover, in every motion mode.
+  **Doorbell notifications** (`cameras[].doorbell.notify`: `always` by
+  default, `motion`, or `never`) chooses whether it alerts; the camera's
+  notification switch still wins. Reolink's Visitor topic is recognized by
+  default and other topics can be listed in `cameras[].doorbell.topics`. A
+  30-second cooldown and at most 5 presses in 5 minutes bound a stuck
+  button. Incidents show a Doorbell trigger. See `docs/guide/cameras.md`.
+- **Generic camera motion no longer opens an incident on its own.** Only a
+  camera report naming a person, vehicle, animal or face, a manual test or
+  speech skips verification. A plain motion notice (for example rain on a
+  CellMotionDetector) now needs a detection confirmed across frames, so one
+  unconfirmed detection can no longer turn rain into an incident. See
+  `docs/adaptive-motion.md`.
+- **Incident snapshots show the whole path** of each tracked object, drawn as
+  a smooth trail.
 - **Double-check a parked car before alerting.** In falling snow, or when a
   porch light switched off, a car SurvNG already knew was parked could read
   as undecided activity and raise an incident and a zone alert on its own.
