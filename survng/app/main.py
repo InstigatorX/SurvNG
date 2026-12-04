@@ -105,6 +105,8 @@ from .tls_routes import TlsRouteDependencies, create_tls_router
 from .speech_routes import SpeechRouteDependencies, create_speech_router
 from .face_capture.routes import FaceCaptureRouteDependencies, create_face_capture_router
 from .training_routes import TrainingRouteDependencies, create_training_router
+from .adaptive_classification.routes import create_classification_router
+from .adaptive_classification.service import ClassificationService, classification_root, incident_crop_from_observation
 from .proxy import apply_trusted_proxy_headers, request_is_secure, scope_header
 from .security import (
     authenticate_api_token,
@@ -155,16 +157,27 @@ INCIDENT_QUERIES = IncidentQueryService()
 STORAGE_MAINTENANCE = StorageMaintenanceRunner()
 
 
-def get_manager() -> AppManager:
-    current = globals().get("manager")
-    if current is not None:
-        return current
+def _build_manager(app_config: AppConfig) -> AppManager:
     created = AppManager(
-        config,
+        app_config,
         database_write_lock=MAIN_DATABASE_WRITE_LOCK,
         media_sessions=MEDIA_SESSIONS,
         motion_pipeline_registry=MOTION_PIPELINE_REGISTRY,
     )
+    service = globals().get("CLASSIFICATION_SERVICE")
+    if service is not None:
+        created.classification = service
+    return created
+
+
+def get_manager() -> AppManager:
+    current = globals().get("manager")
+    if current is not None:
+        service = globals().get("CLASSIFICATION_SERVICE")
+        if service is not None:
+            current.classification = service
+        return current
+    created = _build_manager(config)
     globals()["manager"] = created
     return created
 
@@ -838,12 +851,7 @@ def reload_manager(
     lifecycle = ManagerGenerationLifecycle(
         lock=MANAGER_RELOAD_LOCK,
         stopping=APPLICATION_STOPPING,
-        manager_factory=lambda app_config: AppManager(
-            app_config,
-            database_write_lock=MAIN_DATABASE_WRITE_LOCK,
-            media_sessions=MEDIA_SESSIONS,
-            motion_pipeline_registry=MOTION_PIPELINE_REGISTRY,
-        ),
+        manager_factory=_build_manager,
         hooks=ManagerReloadHooks(
             active_storage_tasks=_active_storage_tasks,
             active_ai_operations=_active_ai_operations,
@@ -1507,6 +1515,29 @@ _appearance_route_bundle = create_appearance_router(
 app.include_router(_appearance_route_bundle.router)
 
 
+CLASSIFICATION_SERVICE = ClassificationService(
+    classification_root(config.classification.data_dir),
+    enabled=config.classification.enabled,
+    extractor=config.classification.extractor,
+)
+
+
+def _resolve_incident_crop(observation_id: str) -> dict[str, object]:
+    """Read one scene observation and its snapshot. The observation is not written."""
+
+    from .incident_utils import event_snapshot_path
+
+    active = get_manager()
+    row = active.events.scene_observation(observation_id)
+    if row is None or not row.get("snapshot_path"):
+        raise FileNotFoundError(observation_id)
+    image_path = event_snapshot_path(active.storage_dir, row, active.media_storage)
+    return incident_crop_from_observation(row, image_path)
+
+
+app.include_router(
+    create_classification_router(CLASSIFICATION_SERVICE, resolve_incident_crop=_resolve_incident_crop)
+)
 app.include_router(
     create_training_router(
         TrainingRouteDependencies(

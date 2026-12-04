@@ -87,6 +87,17 @@ assert.equal(cameraSpeechDirty([{ id: "gate", speech: { enabled: true } }], [{ i
 assert.equal(cameraSpeechDirty([{ id: "gate", speech: { enabled: false }, name: "Renamed" }], [{ id: "gate", speech: { enabled: false }, name: "Gate" }]), false);
 assert.equal(cameraSpeechDirty([], []), false);
 assert.match(configPageSource, /\["speech", "Speech", Mic\]/);
+assert.match(configPageSource, /\["classification", "Classification", Tags\]/);
+assert.match(configPageSource, /detectionSection === "classification"/);
+assert.match(configPageSource, /Classification enabled/);
+assert.match(configPageSource, /updateConfig\(\["classification", "data_dir"\]/);
+assert.match(configPageSource, /updateConfig\(\["classification", "extractor"\]/);
+assert.match(configPageSource, /aria-label="Classification status"/);
+assert.match(configPageSource, /Classification is enabled/);
+assert.match(configPageSource, /\/api\/classification\/shadow/);
+assert.match(configPageSource, /\["Scored", classificationStatus\?\.shadow\?\.scores\]/);
+assert.match(configPageSource, /\/api\/classification\/models\/\$\{encodeURIComponent\(model\.model_id\)\}\/activate/);
+assert.match(configPageSource, /"Activate"/);
 // The best-cover switch sits with the tracking analysis setting, off by default.
 const trackingBlock = configPageSource.match(/detectionSection === "tracking" \? <section[\s\S]*?<\/section> : null\}/);
 assert.ok(trackingBlock, "tracking settings block exists");

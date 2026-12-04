@@ -12,7 +12,7 @@ from .motion_pipeline.configuration import resolve_motion_pipeline_graphs
 
 LOGGER = logging.getLogger(__name__)
 
-HOT_CONFIG_FIELDS = frozenset({"homekit", "weather", "property", "base_path", "event_clip_before_seconds", "event_clip_after_seconds", "incident_thumbnail_annotations", "incident_thumbnail_object_focus", "incident_thumbnail_object_focus_zoom", "image_storage", "recording_cache_max_gb", "recording_cache_max_days", "recording_cache_prewarm", "api_auth", "web_auth", "tls", "proxy", "audit_ai", "system_review", "integration_notifications", "mqtt", "retention", "database_retention", "semantic_search"})
+HOT_CONFIG_FIELDS = frozenset({"homekit", "weather", "property", "base_path", "event_clip_before_seconds", "event_clip_after_seconds", "incident_thumbnail_annotations", "incident_thumbnail_object_focus", "incident_thumbnail_object_focus_zoom", "image_storage", "recording_cache_max_gb", "recording_cache_max_days", "recording_cache_prewarm", "api_auth", "web_auth", "tls", "proxy", "audit_ai", "system_review", "integration_notifications", "mqtt", "retention", "database_retention", "semantic_search", "classification"})
 # The configured FFmpeg binary also owns live capture and reloads the manager.
 # Acceleration remains recorder/refinement-only and can be applied in place.
 RECORDER_CONFIG_FIELDS = frozenset({"hardware_acceleration", "recording_segment_seconds"})
@@ -40,6 +40,7 @@ class ConfigurableRuntime(Protocol):
     def reconfigure_database_retention(self, config: AppConfig) -> None: ...
     def reconfigure_image_storage(self, config: Any) -> None: ...
     def reconfigure_semantic_search(self, config: Any) -> None: ...
+    def reconfigure_classification(self, config: Any) -> None: ...
     def reconfigure_inference(self, config: Any, roles: set[str], *, refresh_tracking: bool) -> None: ...
     def reconfigure_object_tracking(self, config: Any) -> None: ...
     def reconfigure_detector_policy(self, config: AppConfig) -> None: ...
@@ -219,6 +220,7 @@ class TargetedConfigApplication:
             database_retention_changed = "database_retention" in changes
             image_changed = "image_storage" in changes
             semantic_changed = "semantic_search" in changes
+            classification_changed = "classification" in changes
             speech_changed = speech_config_changed(current, incoming)
             policy_changed = any(getattr(current.detector, f) != getattr(incoming.detector, f) for f in DETECTOR_HOT_POLICY_FIELDS)
             policy_changed = policy_changed or any(
@@ -288,6 +290,7 @@ class TargetedConfigApplication:
                     (database_retention_changed, "database_retention", runtime.reconfigure_database_retention, runtime.reconfigure_database_retention),
                     (image_changed, "image_storage", lambda c: runtime.reconfigure_image_storage(c.image_storage), lambda c: runtime.reconfigure_image_storage(c.image_storage)),
                     (semantic_changed, "semantic_search", lambda c: runtime.reconfigure_semantic_search(c.semantic_search), lambda c: runtime.reconfigure_semantic_search(c.semantic_search)),
+                    (classification_changed, "classification", lambda c: runtime.reconfigure_classification(c.classification), lambda c: runtime.reconfigure_classification(c.classification)),
                     (speech_changed, "speech", runtime.reconfigure_speech, runtime.reconfigure_speech),
                     (bool(roles), "inference", lambda c: runtime.reconfigure_inference(c.detector, roles, refresh_tracking=refresh), lambda c: runtime.reconfigure_inference(c.detector, roles, refresh_tracking=refresh)),
                     (tracking_changed and not refresh, "tracking", lambda c: runtime.reconfigure_object_tracking(c.detector), lambda c: runtime.reconfigure_object_tracking(c.detector)),

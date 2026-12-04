@@ -38,6 +38,7 @@ from .config import (
     DetectionZone,
     ImageStorageConfig,
     MqttConfig,
+    ClassificationConfig,
     SemanticSearchConfig,
 )
 from .events import EventStore
@@ -1130,6 +1131,10 @@ class AppManager:
                 errors.append((label, exc))
                 LOGGER.exception("SurvNG shutdown step failed: %s", label)
 
+        classification = getattr(self, "classification", None)
+        if classification is not None:
+            attempt("classification shadow", classification.close_shadow)
+
         started = time.monotonic()
         if getattr(self, "homekit", None) is not None:
             # Retain this generation and its dependencies if an owned worker
@@ -1707,6 +1712,13 @@ class AppManager:
                 raise RuntimeError("application manager is stopping")
             self.inference.reconfigure_semantic_search(config)
 
+    def reconfigure_classification(self, config: ClassificationConfig) -> None:
+        """Point the classification workspace at a new directory without reloading cameras."""
+        service = getattr(self, "classification", None)
+        if service is None:
+            return
+        service.reconfigure(config)
+
     def semantic_search_status(self) -> dict:
         return self.inference.semantic_search.status()
 
@@ -2207,6 +2219,7 @@ class AppManager:
                     self.faces.ingest_events([event])
                     self.semantic_search.queue_event(event)
                     self.appearance_backfill.enqueue(int(event_id), camera_id)
+                    self._note_classification(int(event_id))
             payload = {
                 **payload,
                 "classes": sorted({str(item.get("label")) for item in alert_objects if item.get("label")}),
@@ -2237,6 +2250,48 @@ class AppManager:
                     self._zone_notification_targets(camera),
                     {**payload, "objects": alert_objects},
                 )
+
+    def _note_classification(self, event_id: int) -> None:
+        """Queue a read-only copy of this event's observations. Failures stay here."""
+
+        service = getattr(self, "classification", None)
+        if service is None or not getattr(service, "enabled", False):
+            return
+        try:
+            rows = self.events.scene_search_observations(int(event_id), limit=100)
+        except Exception:
+            LOGGER.exception(
+                "classification shadow could not read observations for event=%s",
+                event_id,
+            )
+            return
+        from .incident_utils import event_snapshot_path
+
+        prepared: list[dict[str, object]] = []
+        for row in rows:
+            try:
+                image = event_snapshot_path(self.storage_dir, row, self.media_storage)
+            except (FileNotFoundError, PermissionError):
+                continue
+            except Exception:
+                LOGGER.exception(
+                    "classification shadow skipped an observation image for event=%s",
+                    event_id,
+                )
+                continue
+            prepared.append({
+                "id": row.get("id"),
+                "object_id": row.get("object_id"),
+                "payload_json": row.get("payload_json"),
+                "image_path": str(image),
+            })
+        try:
+            service.note_observations(prepared)
+        except Exception:
+            LOGGER.exception(
+                "classification shadow could not queue event=%s",
+                event_id,
+            )
 
     def mqtt_status(self) -> dict:
         return self.mqtt.status()

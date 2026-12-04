@@ -43,6 +43,7 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
+  Tags,
   Trash2,
   Undo2,
   Wrench,
@@ -1658,7 +1659,11 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     setConfig((current) => {
       const next = structuredClone(current);
       let target = next;
-      for (let index = 0; index < path.length - 1; index += 1) target = target[path[index]];
+      for (let index = 0; index < path.length - 1; index += 1) {
+        const key = path[index];
+        if (target[key] == null || typeof target[key] !== "object") target[key] = {};
+        target = target[key];
+      }
       target[path[path.length - 1]] = value;
       return next;
     });
@@ -1668,7 +1673,11 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     const applyValue = (targetConfig) => {
       const next = structuredClone(targetConfig);
       let target = next;
-      for (let index = 0; index < path.length - 1; index += 1) target = target[path[index]];
+      for (let index = 0; index < path.length - 1; index += 1) {
+        const key = path[index];
+        if (target[key] == null || typeof target[key] !== "object") target[key] = {};
+        target = target[key];
+      }
       target[path[path.length - 1]] = value;
       return next;
     };
@@ -3769,6 +3778,10 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
   const [apiTokenSecret, setApiTokenSecret] = useState("");
   const [apiTokenBusy, setApiTokenBusy] = useState(false);
   const [apiTokenError, setApiTokenError] = useState("");
+  const [classificationStatus, setClassificationStatus] = useState(null);
+  const [classificationStatusError, setClassificationStatusError] = useState("");
+  const [classificationRefresh, setClassificationRefresh] = useState(0);
+  const [classificationAction, setClassificationAction] = useState("");
   const activeModelPath = config.detector?.model_path || config.detector?.model_xml || "";
   const setDetectionSection = onDetectionSectionChange || (() => {});
   const [serverPreferencesSection, setServerPreferencesSection] = useState("general");
@@ -4019,6 +4032,54 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     });
     return () => { cancelled = true; };
   }, [section]);
+
+  useEffect(() => {
+    if (section !== "detection" || detectionSection !== "classification") return undefined;
+    let cancelled = false;
+    async function loadClassificationStatus() {
+      try {
+        const [modelsResponse, shadowResponse] = await Promise.all([
+          fetch("/api/classification/models"),
+          fetch("/api/classification/shadow"),
+        ]);
+        const models = modelsResponse.ok ? await modelsResponse.json() : null;
+        const shadow = shadowResponse.ok ? await shadowResponse.json() : null;
+        if (cancelled) return;
+        if (!models && !shadow) {
+          setClassificationStatus(null);
+          setClassificationStatusError(modelsResponse.status === 404 || shadowResponse.status === 404
+            ? "Status appears after SurvNG restarts onto this version."
+            : "Classification status could not be loaded.");
+          return;
+        }
+        setClassificationStatus({ models, shadow });
+        setClassificationStatusError("");
+      } catch (error) {
+        if (!cancelled) setClassificationStatusError(error.message || "Classification status could not be loaded.");
+      }
+    }
+    void loadClassificationStatus();
+    const timer = window.setInterval(() => { void loadClassificationStatus(); }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [section, detectionSection, classificationRefresh]);
+
+  async function changeClassificationHead(path, fallback) {
+    setClassificationAction(path);
+    setClassificationStatusError("");
+    try {
+      const response = await fetch(path, { method: "POST" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, fallback));
+      setClassificationRefresh((current) => current + 1);
+    } catch (error) {
+      setClassificationStatusError(error.message || fallback);
+    } finally {
+      setClassificationAction("");
+    }
+  }
 
   function toggleApiTokenScope(scope) {
     setApiTokenDraft((current) => ({
@@ -4436,7 +4497,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
       {section === "detection" ? (
         <div className="detection-settings subsection-workspace">
           <nav className="admin-section-tabs camera-section-tabs detection-subsection-tabs" aria-label="Intelligence and detection settings">
-            {[["object", "Object Detection", Cpu], ["tracking", "Tracking & ReID", Activity], ["depth", "Depth Estimation", Layers], ["search", "Smart Search", Search], ["motion", "Motion Validation", Gauge], ["faces", "Faces", ScanFace], ["speech", "Speech", Mic]].map(([value, label, Icon]) => <button type="button" className={detectionSection === value ? "active" : ""} aria-pressed={detectionSection === value} onClick={() => setDetectionSection(value)} key={value}><Icon size={15} />{label}</button>)}
+            {[["object", "Object Detection", Cpu], ["tracking", "Tracking & ReID", Activity], ["depth", "Depth Estimation", Layers], ["search", "Smart Search", Search], ["classification", "Classification", Tags], ["motion", "Motion Validation", Gauge], ["faces", "Faces", ScanFace], ["speech", "Speech", Mic]].map(([value, label, Icon]) => <button type="button" className={detectionSection === value ? "active" : ""} aria-pressed={detectionSection === value} onClick={() => setDetectionSection(value)} key={value}><Icon size={15} />{label}</button>)}
           </nav>
           <div className="detection-settings-content">
           {detectionSection === "speech" ? <SpeechSettings config={config} updateConfig={updateConfig} /> : null}
@@ -4631,6 +4692,52 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                 ) : <div className="probe-result"><strong>Vehicle appearance matching is not active yet</strong><span>Save the configuration and restart SurvNG to start the model.</span></div>
               ) : null}
             </details>
+          </section> : null}
+
+          {detectionSection === "classification" ? <details className="detection-settings-card detection-feature-card wide-card" open>
+            <summary><span className="detection-settings-card-icon"><Tags size={18} /></span><span><strong>Classification</strong><small>Score stored detections with a local head. The detector label, incidents, and alerts stay as they are.</small></span></summary>
+            <div className="detection-feature-body detection-field-grid">
+              <label className="compact-toggle"><input type="checkbox" checked={config.classification?.enabled ?? false} onChange={(event) => updateConfig(["classification", "enabled"], event.target.checked)} /><span>Classification enabled</span></label>
+              <label>Workspace directory<input value={config.classification?.data_dir ?? ""} onChange={(event) => updateConfig(["classification", "data_dir"], event.target.value)} placeholder="/root/SurvNG/classification" /><small>Imported crops and trained heads live here. Leave this empty to use the service default. Saving does not restart the cameras.</small></label>
+              <label>Feature extractor<input value={config.classification?.extractor ?? ""} onChange={(event) => updateConfig(["classification", "extractor"], event.target.value)} placeholder="/root/SurvNG/models/extractors/mobilenetv3-small" /><small>OpenVINO package used when a training job does not name one. The saved head is not the object detector.</small></label>
+            </div>
+          </details> : null}
+          {detectionSection === "classification" ? <section className="detection-settings-card wide-card" aria-label="Classification status">
+            <header className="detection-settings-card-head">
+              <div className="detection-settings-card-icon"><Tags size={18} /></div>
+              <div><h3>Status</h3><p>The switch above applies when you save. These counts come from the running classifier and do not change incident labels.</p></div>
+            </header>
+            <div className={`probe-result ${(config.classification?.enabled && classificationStatus?.models?.active_model_id) ? "ok" : ""}`}>
+              <strong>{config.classification?.enabled ? "Classification is enabled" : "Classification is off"}</strong>
+              <span>{classificationStatus?.models?.active_model_id ? `Active head ${classificationStatus.models.active_model_id}` : "No head is active. Scoring waits until a saved candidate is activated."}</span>
+              {classificationStatus?.models?.previous_model_id ? <span>Previous head {classificationStatus.models.previous_model_id}</span> : null}
+            </div>
+            {classificationStatusError ? <p className="settings-help">{classificationStatusError}</p> : null}
+            <div className="classification-status-grid">
+              {[
+                ["Scored", classificationStatus?.shadow?.scores],
+                ["Accepted", classificationStatus?.shadow?.accepted],
+                ["Rejected", classificationStatus?.shadow?.rejected],
+                ["Advisory", classificationStatus?.shadow?.advisory],
+                ["Too small", classificationStatus?.shadow?.skipped_small],
+                ["Paused", classificationStatus?.shadow?.skipped_stable],
+                ["Errors", classificationStatus?.shadow?.errors],
+                ["Dropped", classificationStatus?.shadow?.dropped],
+              ].map(([label, value]) => <div key={label}><strong>{label}</strong><span>{Number(value || 0).toLocaleString()}</span></div>)}
+            </div>
+            <p className="settings-help">Accepted scores name dog or cat. Rejected and advisory scores keep the detector label. Paused means three accepted scores already agreed for that scene object. Mean score time {Math.round(Number(classificationStatus?.shadow?.mean_elapsed_ms || 0))} ms.</p>
+            <div className="classification-model-list">
+              {(classificationStatus?.models?.models || []).length
+                ? classificationStatus.models.models.map((model) => <div key={model.model_id}>
+                  <strong>{model.model_id}</strong>
+                  <span>{model.state}</span>
+                  {model.model_id === classificationStatus.models.active_model_id
+                    ? <span>In use</span>
+                    : <button type="button" onClick={() => changeClassificationHead(`/api/classification/models/${encodeURIComponent(model.model_id)}/activate`, "The head could not be activated.")} disabled={classificationAction !== ""}>{classificationAction.endsWith(`/${encodeURIComponent(model.model_id)}/activate`) ? "Activating…" : "Activate"}</button>}
+                </div>)
+                : <p className="settings-help">No saved heads in this workspace.</p>}
+            </div>
+            {classificationStatus?.models?.previous_model_id ? <button type="button" onClick={() => changeClassificationHead("/api/classification/models/animal/rollback", "The previous head could not be restored.")} disabled={classificationAction !== ""}>{classificationAction.endsWith("/rollback") ? "Restoring…" : "Restore previous head"}</button> : null}
           </section> : null}
 
           {detectionSection === "search" ? <details className="detection-settings-card detection-feature-card wide-card" open>

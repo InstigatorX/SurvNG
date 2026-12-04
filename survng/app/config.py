@@ -250,6 +250,23 @@ class AuditAiConfig(BaseModel):
     incident_titles_enabled: bool = False
 
 
+class ClassificationConfig(BaseModel):
+    """Local adaptive-classification workspace. Disabled until an admin enables it.
+
+    Changing this setting is applied in place. It does not reload the recorder
+    or the object detector.
+    """
+
+    enabled: bool = False
+    data_dir: str = Field(default="", max_length=4096)
+    extractor: str = Field(default="", max_length=4096)
+
+    @field_validator("data_dir", "extractor", mode="before")
+    @classmethod
+    def normalize_path(cls, value: object) -> str:
+        return str(value or "").strip()
+
+
 class SemanticSearchConfig(BaseModel):
     """Optional local vision-language search runtime and indexing policy."""
 
@@ -1473,6 +1490,7 @@ class AppConfig(BaseModel):
     audit_ai: AuditAiConfig = Field(default_factory=AuditAiConfig)
     system_review: SystemReviewConfig = Field(default_factory=SystemReviewConfig)
     semantic_search: SemanticSearchConfig = Field(default_factory=SemanticSearchConfig)
+    classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
     integration_notifications: IntegrationNotificationConfig = Field(default_factory=IntegrationNotificationConfig)
     mqtt: MqttConfig = Field(default_factory=MqttConfig)
     speech: SpeechConfig = Field(default_factory=SpeechConfig)

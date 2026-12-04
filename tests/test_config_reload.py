@@ -1518,6 +1518,29 @@ class ConfigReloadTest(unittest.TestCase):
         self.assertEqual(result["subsystems_restarted"], ["mqtt"])
         self.assertFalse(result["camera_workers_restarted"])
 
+    def test_classification_change_does_not_reload_the_manager(self) -> None:
+        active = Mock()
+        current = AppConfig()
+        active.config = current
+        main.config = current
+        main.manager = active
+        incoming = current.model_copy(deep=True)
+        incoming.classification.enabled = True
+        incoming.classification.data_dir = "/var/lib/survng/classification"
+
+        with (
+            patch("survng.app.main.reload_manager") as reload,
+            patch("survng.app.main.save_config"),
+        ):
+            _effective, result = main.apply_config_update(incoming)
+
+        reload.assert_not_called()
+        active.reconfigure_classification.assert_called_once_with(incoming.classification)
+        self.assertFalse(result["camera_workers_restarted"])
+        self.assertNotIn("manager", result["subsystems_restarted"])
+        self.assertEqual(result["apply_mode"], "hot")
+        self.assertIn("classification", result["hot_updated"])
+
     def test_semantic_search_change_restarts_only_semantic_search(self) -> None:
         active = Mock()
         current = AppConfig()

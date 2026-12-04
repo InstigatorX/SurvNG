@@ -5557,6 +5557,46 @@ section.detection-settings-card {
   padding: 9px;
 }
 
+.classification-status-grid,
+.classification-model-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.classification-status-grid div,
+.classification-model-list div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--subtle);
+}
+
+.classification-status-grid strong,
+.classification-model-list strong {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.classification-model-list span {
+  overflow-wrap: anywhere;
+}
+
+.classification-model-list div {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.classification-model-list div strong {
+  flex: 1 1 auto;
+}
+
 @media (max-width: 900px) {
   .detection-settings {
     grid-template-columns: 1fr;
