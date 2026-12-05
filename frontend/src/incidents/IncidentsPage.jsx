@@ -1129,10 +1129,10 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     </div>
   );
   // Objects and motion work as the review toggles do: both pressed lists both.
-  // Visual search finds objects, so motion alone ends it.
+  // Visual search finds objects only, so showing motion as well ends it.
   function toggleEventFilter(value) {
     const next = togglePairedFilter(eventFilter, value, ["object", "motion"]);
-    if (next === "motion") resetSemanticIncidentSearch();
+    if (next !== "object") resetSemanticIncidentSearch();
     setEventFilter(next);
   }
   // Two toggles; both pressed shows everything. One always stays pressed:
@@ -1283,7 +1283,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         </div>
         {mobileFiltersOpen ? <div id="mobile-incident-filters" className="event-filter incident-filter-panel" aria-label="Incident filters">
           <div className="incident-filter-selects">
-            <label><span>Activity</span><select value={eventFilter} aria-label="Incident type" onChange={(event) => { if (event.target.value === "motion") resetSemanticIncidentSearch(); setEventFilter(event.target.value); }}><option value="object">Objects</option><option value="motion">Motion</option><option value="all">Objects and motion</option></select></label>
+            <label><span>Activity</span><select value={eventFilter} aria-label="Incident type" onChange={(event) => { if (event.target.value !== "object") resetSemanticIncidentSearch(); setEventFilter(event.target.value); }}><option value="object">Objects</option><option value="motion">Motion</option><option value="all">Objects and motion</option></select></label>
             {incidentDayControl()}
           </div>
           {reviewFilterControl}

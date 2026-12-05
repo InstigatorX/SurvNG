@@ -15,8 +15,10 @@
 - **Incidents: Objects and Motion together.** Objects and Motion are two
   toggles, like Reviewed and Unreviewed: press both to list both kinds. With
   both shown, a confidence threshold applies to incidents with detections and
-  leaves motion-only incidents, which have no confidence, in the list. On a
-  phone the Activity list has **Objects and motion**.
+  leaves motion-only incidents, which have no confidence, in the list. A
+  visual search finds objects only, so showing motion as well ends it, as
+  switching to Motion did. On a phone the Activity list has **Objects and
+  motion**.
 - **Incidents: Zones and People follow the chosen cameras and objects.**
   Zones lists the zones of the chosen cameras, in incidents with the chosen
   objects; People lists the named people seen in those incidents (new
