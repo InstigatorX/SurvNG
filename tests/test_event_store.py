@@ -2123,6 +2123,165 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(active[0]["skipped"], 1)
             self.assertEqual(active[0]["wait_seconds_average"], 2.5)
 
+    @staticmethod
+    def _insert_raw_events(store: EventStore, rows: list[tuple[str, str, str]]) -> None:
+        # Raw inserts keep malformed or non-canonical objects_json as written.
+        conn = sqlite3.connect(store.db_path)
+        try:
+            conn.executemany(
+                "insert into events(camera_id, kind, objects_json, created_at) "
+                "values (?, 'object', ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_telemetry_activity_keeps_counting_rules_for_every_row_shape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            now = datetime.fromisoformat("2026-07-28T12:30:00+00:00")
+            self._insert_raw_events(store, [
+                ("gate", json.dumps([
+                    {"label": "person"},
+                    {"label": "car", "incident_eligible": False},
+                    {"label": "dog", "status": "object_tracking"},
+                    {"label": ""},
+                    {"label": 0},
+                    {"label": None},
+                    {"incident_eligible": True},
+                    {"label": 7},
+                    {"label": True},
+                    {"label": ["a"]},
+                    {"label": "cat", "incident_eligible": 0},
+                    {"label": "cat", "status": ""},
+                    {"label": "cat", "status": {}},
+                    {"label": "fox", "status": []},
+                    "not an object",
+                    None,
+                ]), "2026-07-28T12:10:00+00:00"),
+                ("gate", "{not json", "2026-07-28T11:05:00+00:00"),
+                # Python accepts NaN, which SQLite's strict JSON check rejects.
+                ("yard", '[{"label": "car", "score": NaN}, {"label": "car", "status": "x"}]',
+                 "2026-07-28T11:20:00+00:00"),
+                # More items than SQLite reads in place.
+                ("yard", json.dumps([{"label": "bird"}] * 40), "2026-07-28T10:00:00Z"),
+                ("yard", json.dumps({"label": "car"}), "2026-07-28T09:00:00+00:00"),
+                ("yard", "", "2026-07-28T09:10:00+00:00"),
+                ("gate", json.dumps([{"label": "person"}]), "not a time"),
+                ("gate", json.dumps([{"label": "person"}]), "2026-07-28T12:20:00"),
+                ("gate", json.dumps([{"label": "person"}]), "2026-07-27T12:59:00+00:00"),
+            ])
+
+            summary = store.telemetry_activity(hours=24, now=now)
+
+            recent_labels = {
+                "person": 2, "7": 1, "True": 1, "['a']": 1, "cat": 3, "fox": 1,
+            }
+            self.assertEqual(summary["last_hour"], {
+                "events": 2, "object_incidents": 2, "objects": 9,
+                "labels": recent_labels,
+            })
+            self.assertEqual(summary["last_24h"], {
+                "events": 7, "object_incidents": 4, "objects": 50,
+                "labels": {**recent_labels, "car": 1, "bird": 40},
+            })
+            hourly = {item["started_at"]: item for item in summary["hourly"]}
+            self.assertEqual(
+                [hourly[f"2026-07-28T{hour}:00:00+00:00"]["events"] for hour in ("09", "10", "11", "12")],
+                [2, 1, 2, 2],
+            )
+            self.assertEqual(
+                [hourly[f"2026-07-28T{hour}:00:00+00:00"]["objects"] for hour in ("09", "10", "11", "12")],
+                [0, 40, 1, 9],
+            )
+            gate = summary["by_camera"]["gate"]
+            yard = summary["by_camera"]["yard"]
+            self.assertEqual(
+                (gate["last_24h"]["events"], gate["last_24h"]["objects"]), (3, 9)
+            )
+            self.assertEqual(gate["last_hour"]["labels"], recent_labels)
+            self.assertEqual(
+                (yard["last_24h"]["events"], yard["last_24h"]["object_incidents"]), (4, 2)
+            )
+            self.assertEqual(yard["last_24h"]["labels"], {"car": 1, "bird": 40})
+            self.assertEqual(yard["hourly"][21]["labels"], {"bird": 40})
+            self.assertEqual(yard["last_hour"]["events"], 0)
+
+    def test_telemetry_activity_survives_rows_python_cannot_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            now = datetime.fromisoformat("2026-07-28T12:30:00+00:00")
+            self._insert_raw_events(store, [
+                ("gate", '[{"label": ' + "1" * 5000 + "}]", "2026-07-28T12:10:00+00:00"),
+                ("gate", json.dumps([{"label": "car"}]), "2026-07-28T12:11:00+00:00"),
+            ])
+            conn = sqlite3.connect(store.db_path)
+            try:
+                conn.execute(
+                    "insert into events(camera_id, kind, objects_json, created_at) "
+                    "values ('gate', 'object', ?, '2026-07-28T12:12:00+00:00')",
+                    (json.dumps([{"label": "dog"}]).encode(),),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            summary = store.telemetry_activity(hours=24, now=now)
+
+            # Both oddities count as events without objects, as before.
+            self.assertEqual(summary["last_hour"], {
+                "events": 3, "object_incidents": 1, "objects": 1, "labels": {"car": 1},
+            })
+
+    def test_tracking_capacity_history_keeps_first_tracking_status_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            now = datetime.fromisoformat("2026-08-02T12:30:00+00:00")
+            self._insert_raw_events(store, [
+                # Only the first tracking status counts, even when it is empty.
+                ("gate", json.dumps([
+                    {"status": "object_tracking", "object_tracking": {}},
+                    {"status": "object_tracking", "object_tracking": {"capacity_wait_seconds": 9}},
+                ]), "2026-08-02T12:01:00+00:00"),
+                ("gate", json.dumps([
+                    {"status": "other", "object_tracking": {"capacity_wait_seconds": 9}},
+                    {"status": "object_tracking", "object_tracking": "not a dict"},
+                    {"status": "object_tracking", "object_tracking": {
+                        "state": "skipped_capacity", "capacity_wait_seconds": "1.5",
+                    }},
+                ]), "2026-08-02T12:02:00+00:00"),
+                ("gate", '[{"status": "object_tracking", "object_tracking": '
+                 '{"capacity_wait_seconds": 0.5}, "score": NaN}]', "2026-08-02T12:03:00Z"),
+                ("gate", '{"object_tracking" broken', "2026-08-02T12:04:00+00:00"),
+                ("gate", json.dumps([{"label": "car"}] * 35 + [
+                    {"status": "object_tracking", "object_tracking": {"state": "complete"}},
+                ]), "2026-08-02T12:05:00+00:00"),
+                ("gate", json.dumps([
+                    {"status": "object_tracking", "object_tracking": {"capacity_wait_seconds": 4}},
+                ]), "not a time"),
+                ("yard", json.dumps([
+                    {"status": "object_tracking", "object_tracking": {"capacity_wait_seconds": 3}},
+                ]), "2026-08-02T12:06:00+00:00"),
+            ])
+
+            def active(camera_id: str) -> list[dict]:
+                history = store.tracking_capacity_activity(
+                    hours=1, bucket_minutes=60, camera_id=camera_id, now=now,
+                )
+                return [point for point in history if point["attempts"]]
+
+            self.assertEqual(active("gate"), [{
+                "sampled_at": "2026-08-02T12:00:00+00:00",
+                "attempts": 3, "waited": 2, "skipped": 1,
+                "wait_seconds_average": 1.0, "wait_seconds_max": 1.5,
+            }])
+            self.assertEqual(active(""), [{
+                "sampled_at": "2026-08-02T12:00:00+00:00",
+                "attempts": 4, "waited": 3, "skipped": 1,
+                "wait_seconds_average": 1.667, "wait_seconds_max": 3.0,
+            }])
+
     def test_motion_effectiveness_counts_visual_filters_and_rescues(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))

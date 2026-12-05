@@ -60,6 +60,98 @@ FACE_SNAPSHOT_REFERENCE_SQL = (
     "select 1 from face_observations where snapshot_path = ? limit 1"
 )
 
+# Telemetry summaries read a few fields of each event's objects_json (about
+# 30 KB). SQLite parses each document once in C and caches the parse, so
+# lookups at constant paths such as '$[3].label' are cheap; json_each() or
+# per-item json_extract() would parse every document again. Only text that is
+# canonical RFC 8259 JSON with a top-level array of at most
+# _TELEMETRY_JSON_SLOTS items is read this way; every other row (malformed
+# text, BLOBs, empty strings, NaN/Infinity, longer arrays) returns its raw text
+# and is parsed in Python with the original rules. Known differences, which
+# json.dumps() never produces: SQLite reads the first of duplicated object
+# keys where Python keeps the last, and accepts integers longer than Python's
+# 4300-digit limit (a label like that falls back to the original parse).
+_TELEMETRY_JSON_SLOTS = 32
+_TELEMETRY_SLOTTED_SQL = (
+    "case when typeof(objects_json) = 'text' and json_valid(objects_json) "
+    "and json_type(objects_json) = 'array' "
+    f"then json_array_length(objects_json) <= {_TELEMETRY_JSON_SLOTS} else 0 end"
+)
+
+
+def _json_truthy_sql(path: str) -> str:
+    """SQL for Python truthiness of the objects_json value at ``path``."""
+    value = f"json_extract(objects_json, '{path}')"
+    return (
+        f"(case json_type(objects_json, '{path}')"
+        " when 'true' then 1"
+        f" when 'integer' then {value} != 0"
+        f" when 'real' then {value} != 0"
+        f" when 'text' then {value} != ''"
+        f" when 'array' then json_array_length(objects_json, '{path}') > 0"
+        f" when 'object' then json({value}) != '{{}}'"
+        " else 0 end)"
+    )
+
+
+def _countable_label_slot_sql(index: int) -> str:
+    """The JSON label of item ``index`` when the activity summary counts it."""
+    item = f"$[{index}]"
+    return (
+        f"case when json_type(objects_json, '{item}') = 'object'"
+        f" and {_json_truthy_sql(item + '.label')}"
+        f" and coalesce(json_type(objects_json, '{item}.incident_eligible'), '') != 'false'"
+        f" and not {_json_truthy_sql(item + '.status')}"
+        f" then objects_json -> '{item}.label' end"
+    )
+
+
+def _tracking_slot_sql(index: int) -> str:
+    """Item ``index``'s object_tracking JSON when it is a tracking status."""
+    item = f"$[{index}]"
+    return (
+        f"case when json_type(objects_json, '{item}.status') = 'text'"
+        f" and json_extract(objects_json, '{item}.status') = 'object_tracking'"
+        f" and json_type(objects_json, '{item}.object_tracking') = 'object'"
+        f" then objects_json -> '{item}.object_tracking' end"
+    )
+
+
+# One JSON array per event: each counted item's label, null for the others.
+_COUNTABLE_LABELS_SQL = "json_array({})".format(
+    ", ".join(_countable_label_slot_sql(index) for index in range(_TELEMETRY_JSON_SLOTS))
+)
+# coalesce() stops at the first matching item, as the Python rule does.
+_FIRST_TRACKING_SQL = "coalesce({})".format(
+    ", ".join(_tracking_slot_sql(index) for index in range(_TELEMETRY_JSON_SLOTS))
+)
+
+
+def _countable_object_labels(objects: Any) -> list[str]:
+    """Labels of objects the activity summary counts (the original rule)."""
+    if not isinstance(objects, list):
+        return []
+    return [
+        str(item.get("label") or "unknown")
+        for item in objects
+        if isinstance(item, dict)
+        and item.get("label")
+        and item.get("incident_eligible") is not False
+        and not item.get("status")
+    ]
+
+
+def _first_object_tracking(objects: Any) -> Any:
+    if not isinstance(objects, list):
+        return None
+    return next((
+        item.get("object_tracking")
+        for item in objects
+        if isinstance(item, dict)
+        and item.get("status") == "object_tracking"
+        and isinstance(item.get("object_tracking"), dict)
+    ), None)
+
 
 class EventStore(
     EventStoreGalleryMixin,
@@ -521,10 +613,16 @@ class EventStore(
         one_hour_ago = current - timedelta(hours=1)
         with self._connect() as conn:
             rows = conn.execute(
-                """
-                select camera_id, created_at, objects_json
-                from events
-                where created_at >= ?
+                f"""
+                select id, camera_id, created_at,
+                       case when slotted then {_COUNTABLE_LABELS_SQL} end as labels,
+                       case when slotted then null else objects_json end as raw_objects
+                from (
+                    select id, camera_id, created_at, objects_json,
+                           {_TELEMETRY_SLOTTED_SQL} as slotted
+                    from events
+                    where created_at >= ?
+                )
                 order by created_at, id
                 """,
                 (first_hour.isoformat(),),
@@ -533,14 +631,13 @@ class EventStore(
         def empty_counts() -> dict[str, Any]:
             return {"events": 0, "object_incidents": 0, "objects": 0, "labels": {}}
 
-        def add_counts(target: dict[str, Any], detected: list[dict[str, Any]]) -> None:
+        def add_counts(target: dict[str, Any], detected: list[str]) -> None:
             target["events"] += 1
             if detected:
                 target["object_incidents"] += 1
             target["objects"] += len(detected)
             labels = target["labels"]
-            for item in detected:
-                label = str(item.get("label") or "unknown")
+            for label in detected:
                 labels[label] = int(labels.get(label, 0)) + 1
 
         hourly = [
@@ -568,17 +665,29 @@ class EventStore(
             bucket_index = int((created_at.replace(minute=0, second=0, microsecond=0) - first_hour).total_seconds() // 3600)
             if bucket_index < 0 or bucket_index >= bounded_hours:
                 continue
-            try:
-                objects = json.loads(str(row["objects_json"] or "[]"))
-            except (TypeError, ValueError):
-                objects = []
-            detected = [
-                item for item in objects
-                if isinstance(item, dict)
-                and item.get("label")
-                and item.get("incident_eligible") is not False
-                and not item.get("status")
-            ] if isinstance(objects, list) else []
+            detected: list[str] | None = None
+            raw_objects = row["raw_objects"]
+            if row["labels"] is not None:
+                try:
+                    detected = [
+                        str(label or "unknown")
+                        for label in json.loads(row["labels"])
+                        if label is not None
+                    ]
+                except ValueError:
+                    # A label Python cannot load (an integer past its digit
+                    # limit): count this event exactly as the original parse.
+                    with self._connect() as conn:
+                        raw_row = conn.execute(
+                            "select objects_json from events where id = ?", (row["id"],)
+                        ).fetchone()
+                    raw_objects = raw_row["objects_json"] if raw_row is not None else None
+            if detected is None:
+                try:
+                    objects = json.loads(str(raw_objects or "[]"))
+                except (TypeError, ValueError):
+                    objects = []
+                detected = _countable_object_labels(objects)
             camera_id = str(row["camera_id"])
             camera = cameras.setdefault(
                 camera_id,
@@ -622,34 +731,42 @@ class EventStore(
         # Few events carry tracking; matching the key's text in SQLite skips
         # building and parsing a week of other events' JSON (about 30 KB each).
         # Every row the loop below keeps contains it.
-        query = (
-            "select camera_id, created_at, objects_json from events where created_at >= ? "
-            "and instr(objects_json, '\"object_tracking\"') > 0"
-        )
+        # SQLite returns only the first tracking status, not the document.
+        camera_filter = " and camera_id = ?" if camera_id else ""
+        query = f"""
+            select camera_id, created_at, slotted,
+                   case when slotted then {_FIRST_TRACKING_SQL} end as tracking_json,
+                   case when slotted then null else objects_json end as raw_objects
+            from (
+                select id, camera_id, created_at, objects_json,
+                       {_TELEMETRY_SLOTTED_SQL} as slotted
+                from events
+                where created_at >= ?
+                and instr(objects_json, '"object_tracking"') > 0{camera_filter}
+            )
+            order by created_at, id
+        """
         parameters: list[Any] = [start.isoformat()]
         if camera_id:
-            query += " and camera_id = ?"
             parameters.append(camera_id)
-        query += " order by created_at, id"
         with self._connect() as conn:
             rows = conn.execute(query, parameters).fetchall()
         buckets: dict[int, dict[str, Any]] = {}
         for row in rows:
             try:
                 created = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
-                objects = json.loads(str(row["objects_json"] or "[]"))
+                if row["slotted"]:
+                    tracking_json = row["tracking_json"]
+                    tracking = json.loads(tracking_json) if tracking_json else None
+                else:
+                    tracking = _first_object_tracking(
+                        json.loads(str(row["raw_objects"] or "[]"))
+                    )
             except (TypeError, ValueError, json.JSONDecodeError):
                 continue
             if created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
             created = created.astimezone(timezone.utc)
-            tracking = next((
-                item.get("object_tracking")
-                for item in objects
-                if isinstance(item, dict)
-                and item.get("status") == "object_tracking"
-                and isinstance(item.get("object_tracking"), dict)
-            ), None) if isinstance(objects, list) else None
             if not tracking:
                 continue
             bucket_epoch = int(created.timestamp() // bucket_seconds) * bucket_seconds

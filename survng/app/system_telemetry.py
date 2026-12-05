@@ -3,14 +3,14 @@ from __future__ import annotations
 import logging
 import os
 import secrets
-import shutil
 import threading
 import time
+import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Hashable
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -42,6 +42,196 @@ class SystemTelemetryDependencies:
     get_config: Callable[[], AppConfig]
 
 
+class StaleWhileRefreshCache:
+    """Per-key values that are rebuilt in the background once they are due.
+
+    A cold key is built in the caller's thread; concurrent callers for the
+    same key wait for that build instead of repeating it. Once a key has a
+    value, callers receive the last value immediately and at most one daemon
+    thread per key refreshes it. A value older than ``max_stale_seconds``
+    (nobody asked for it for a while) is rebuilt like a cold key instead of
+    being shown, so a page opened after a pause never starts with an old
+    summary. All entries are discarded when any of
+    the ``sources`` objects is replaced. Replacement only moves forward: a
+    late caller still holding a replaced source builds its own uncached
+    value, and a build started for a replaced source never stores its
+    result. ``close()`` stops new refreshes; a refresh already running
+    finishes its read, then discards it. ``reopen()`` undoes ``close()``.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        ttl_seconds: float,
+        max_stale_seconds: float = 300.0,
+        max_entries: int = 32,
+    ) -> None:
+        self._name = name
+        self._ttl_seconds = float(ttl_seconds)
+        self._max_stale_seconds = max(self._ttl_seconds, float(max_stale_seconds))
+        self._max_entries = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        self._sources: tuple[object, ...] = ()
+        # key -> (monotonic time built, time due for refresh, value)
+        self._entries: dict[Hashable, tuple[float, float, Any]] = {}
+        self._building: dict[Hashable, threading.Event] = {}
+        # id -> weak reference of each source object that was replaced; the
+        # few that cannot be weakly referenced are held in a short deque.
+        self._retired: dict[int, weakref.ref[object]] = {}
+        self._retired_strong: deque[object] = deque(maxlen=8)
+        self._closed = False
+
+    def get(
+        self, sources: tuple[object, ...], key: Hashable, build: Callable[[], Any]
+    ) -> Any:
+        while True:
+            refresh: threading.Event | None = None
+            with self._lock:
+                if not self._adopt_sources(sources):
+                    retired = True
+                    break
+                retired = False
+                entry = self._entries.get(key)
+                in_progress = self._building.get(key)
+                now = time.monotonic()
+                if entry is not None and now - entry[0] >= self._max_stale_seconds:
+                    entry = None
+                if entry is None and in_progress is None:
+                    marker = self._building[key] = threading.Event()
+                    break
+                if (
+                    entry is not None
+                    and in_progress is None
+                    and not self._closed
+                    and now >= entry[1]
+                ):
+                    refresh = self._building[key] = threading.Event()
+            if entry is not None:
+                if refresh is not None:
+                    self._start_refresh(sources, key, build, refresh)
+                return entry[2]
+            if in_progress is not None:
+                # Another build of this key is running; use its result, or
+                # build here if it failed.
+                in_progress.wait()
+        if retired:
+            return build()
+        try:
+            value = build()
+            self._store(sources, key, value)
+            return value
+        finally:
+            self._finish(key, marker)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+
+    def reopen(self) -> None:
+        with self._lock:
+            self._closed = False
+
+    def _adopt_sources(self, sources: tuple[object, ...]) -> bool:
+        """Make ``sources`` current unless any of them was already replaced."""
+        if self._sources_current(sources):
+            return True
+        if any(self._is_retired(source) for source in sources):
+            return False
+        for previous in self._sources:
+            if not any(previous is source for source in sources):
+                self._retire(previous)
+        self._sources = sources
+        self._entries.clear()
+        # Builds for the old sources finish on their own and cannot store.
+        self._building.clear()
+        return True
+
+    def _retire(self, source: object) -> None:
+        identity = id(source)
+        retired = self._retired
+
+        def forget(_reference: weakref.ref[object]) -> None:
+            retired.pop(identity, None)
+
+        try:
+            retired[identity] = weakref.ref(source, forget)
+        except TypeError:
+            self._retired_strong.append(source)
+
+    def _is_retired(self, source: object) -> bool:
+        reference = self._retired.get(id(source))
+        if reference is not None and reference() is source:
+            return True
+        return any(item is source for item in self._retired_strong)
+
+    def _sources_current(self, sources: tuple[object, ...]) -> bool:
+        return len(sources) == len(self._sources) and all(
+            current is previous for current, previous in zip(sources, self._sources)
+        )
+
+    def _store(self, sources: tuple[object, ...], key: Hashable, value: Any) -> None:
+        with self._lock:
+            if self._closed or not self._sources_current(sources):
+                return
+            if key not in self._entries and len(self._entries) >= self._max_entries:
+                oldest = min(self._entries, key=lambda item: self._entries[item][0])
+                del self._entries[oldest]
+            now = time.monotonic()
+            self._entries[key] = (now, now + self._ttl_seconds, value)
+
+    def _finish(self, key: Hashable, marker: threading.Event) -> None:
+        with self._lock:
+            if self._building.get(key) is marker:
+                del self._building[key]
+        marker.set()
+
+    def _start_refresh(
+        self,
+        sources: tuple[object, ...],
+        key: Hashable,
+        build: Callable[[], Any],
+        marker: threading.Event,
+    ) -> None:
+        try:
+            threading.Thread(
+                target=self._refresh,
+                args=(sources, key, build, marker),
+                name=f"survng-{self._name}-refresh",
+                daemon=True,
+            ).start()
+        except BaseException:
+            self._finish(key, marker)
+            raise
+
+    def _refresh(
+        self,
+        sources: tuple[object, ...],
+        key: Hashable,
+        build: Callable[[], Any],
+        marker: threading.Event,
+    ) -> None:
+        try:
+            value = build()
+        except Exception:
+            # Keep serving the previous value; retry once it is due again so
+            # a persistent failure logs at most once per interval and key.
+            LOGGER.exception(
+                "could not refresh %s for %r; serving the previous value",
+                self._name,
+                key,
+            )
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None and self._sources_current(sources):
+                    retry_at = time.monotonic() + self._ttl_seconds
+                    self._entries[key] = (entry[0], retry_at, entry[2])
+        else:
+            self._store(sources, key, value)
+        finally:
+            self._finish(key, marker)
+
+
 @dataclass(slots=True)
 class SystemTelemetryService:
     """Own system sampling state independently of camera-manager generations."""
@@ -57,9 +247,30 @@ class SystemTelemetryService:
         default_factory=lambda: deque(maxlen=360), init=False
     )
     _last_history_sample_at: float = field(default=0.0, init=False)
-    _persisted_cache_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
-    _persisted_source: object | None = field(default=None, init=False)
-    _persisted_cache: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
+    # A 10-second Health poll must not rescan a week of events. Both caches
+    # serve the last value while one background refresh rebuilds it.
+    _persisted_cache: StaleWhileRefreshCache = field(
+        default_factory=lambda: StaleWhileRefreshCache(
+            "persisted telemetry history", ttl_seconds=55.0
+        ),
+        init=False,
+    )
+    _activity_cache: StaleWhileRefreshCache = field(
+        default_factory=lambda: StaleWhileRefreshCache(
+            "event activity telemetry", ttl_seconds=30.0
+        ),
+        init=False,
+    )
+
+    def close(self) -> None:
+        """Stop background telemetry refreshes; called at application shutdown."""
+        self._persisted_cache.close()
+        self._activity_cache.close()
+
+    def reopen(self) -> None:
+        """Allow background refreshes again; called at application startup."""
+        self._persisted_cache.reopen()
+        self._activity_cache.reopen()
 
     def system_status(
         self, manager: AppManager, *, include_runtime_details: bool = True,
@@ -406,14 +617,16 @@ class SystemTelemetryService:
     def persisted_history(self, manager: AppManager, camera_id: str) -> dict[str, Any]:
         event_store = manager.events
         telemetry_store = manager.telemetry
-        now = time.monotonic()
-        with self._persisted_cache_lock:
-            if self._persisted_source is not telemetry_store:
-                self._persisted_source = telemetry_store
-                self._persisted_cache.clear()
-            cached = self._persisted_cache.get(camera_id)
-            if cached is not None and now - float(cached["at"]) < 55.0:
-                return cached["value"]
+        return self._persisted_cache.get(
+            (event_store, telemetry_store),
+            camera_id,
+            lambda: self._build_persisted_history(event_store, telemetry_store, camera_id),
+        )
+
+    @staticmethod
+    def _build_persisted_history(
+        event_store: Any, telemetry_store: Any, camera_id: str
+    ) -> dict[str, Any]:
         interruptions: list[dict[str, Any]] = []
         if not camera_id:
             try:
@@ -456,12 +669,17 @@ class SystemTelemetryService:
             "interruptions": interruptions,
             "interruption_summary": summarize_interruptions(interruptions, hours=24),
         }
-        with self._persisted_cache_lock:
-            if self._persisted_source is telemetry_store:
-                if len(self._persisted_cache) >= 32:
-                    self._persisted_cache.clear()
-                self._persisted_cache[camera_id] = {"at": now, "value": value}
         return value
+
+    def event_activity(self, manager: AppManager, *, hours: int) -> dict[str, Any]:
+        """Hourly event/object counts, refreshed at most every 30 seconds."""
+        event_store = manager.events
+        bounded_hours = max(1, min(int(hours), 168))
+        return self._activity_cache.get(
+            (event_store,),
+            bounded_hours,
+            lambda: event_store.telemetry_activity(hours=bounded_hours),
+        )
 
     @staticmethod
     def _camera_payload(
@@ -651,8 +869,6 @@ class SystemTelemetryService:
         self, manager: AppManager, config: AppConfig, *, hours: int, camera_id: str
     ) -> dict[str, Any]:
         storage_path = manager.storage_dir
-        storage_path.mkdir(parents=True, exist_ok=True)
-        usage = shutil.disk_usage(storage_path)
         camera_statuses = manager.statuses()
         detector = manager.detector_status()
         semantic_search = manager.semantic_search_status()
@@ -668,7 +884,7 @@ class SystemTelemetryService:
                 LOGGER.exception("could not collect face-recognition telemetry")
                 face_recognition = {"error": "Face telemetry is temporarily unavailable."}
         gpu = self.gpu_status(detector)
-        activity = manager.events.telemetry_activity(hours=hours)
+        activity = self.event_activity(manager, hours=hours)
         selected_camera_id = str(camera_id or "").strip()[:128]
         persisted = self.persisted_history(manager, selected_camera_id)
         per_camera_activity = activity.get("by_camera", {})
@@ -686,6 +902,18 @@ class SystemTelemetryService:
             for row in storage_rows
             if isinstance(row, dict)
         }
+        # Like system_status(), never stat the recording store from a request:
+        # it may be a stalled NFS mount. The retention planner samples it in
+        # the background; before its first plan the totals read as zero.
+        plan_storage = (
+            retention_plan.get("storage") if isinstance(retention_plan, dict) else None
+        )
+        plan_storage = plan_storage if isinstance(plan_storage, dict) else {}
+        storage_total = int(plan_storage.get("total_bytes") or 0)
+        storage_free = int(plan_storage.get("free_bytes") or 0)
+        storage_used = max(
+            0, int(plan_storage.get("used_bytes") or storage_total - storage_free)
+        )
         load_1m, load_5m, load_15m = os.getloadavg()
         memory = self.linux_memory_status()
         process_memory = process_memory_status()
@@ -721,8 +949,8 @@ class SystemTelemetryService:
                 "sampled_at": generated_at,
                 "cpu_load_percent": round(min(100.0, (load_1m / cpu_count) * 100.0), 2),
                 "memory_used_percent": float(memory.get("used_percent") or 0.0),
-                "storage_used_percent": round((usage.used / usage.total) * 100.0, 3)
-                if usage.total
+                "storage_used_percent": round((storage_used / storage_total) * 100.0, 3)
+                if storage_total
                 else 0.0,
                 "process_rss_bytes": process_rss_bytes,
                 "service_application_bytes": service_memory["application_bytes"],
@@ -757,11 +985,11 @@ class SystemTelemetryService:
                 "service_memory": service_memory,
                 "storage": {
                     "path": str(storage_path),
-                    "total_bytes": usage.total,
-                    "used_bytes": usage.used,
-                    "free_bytes": usage.free,
-                    "used_percent": round((usage.used / usage.total) * 100, 1)
-                    if usage.total
+                    "total_bytes": storage_total,
+                    "used_bytes": storage_used,
+                    "free_bytes": storage_free,
+                    "used_percent": round((storage_used / storage_total) * 100, 1)
+                    if storage_total
                     else 0.0,
                 },
                 "database": {

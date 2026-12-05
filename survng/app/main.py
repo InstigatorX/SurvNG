@@ -1026,6 +1026,7 @@ def _record_process_lifecycle(kind: str) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     APPLICATION_STOPPING.clear()
+    SYSTEM_TELEMETRY.reopen()
     RESTART_REQUIRED.clear()
     loop = asyncio.get_running_loop()
     early_onvif_thread: threading.Thread | None = None
@@ -1101,6 +1102,7 @@ async def lifespan(app: FastAPI):
     finally:
         _record_process_lifecycle("shutdown_requested")
         APPLICATION_STOPPING.set()
+        SYSTEM_TELEMETRY.close()
         if local_observability is not None:
             try:
                 await local_observability.stop()

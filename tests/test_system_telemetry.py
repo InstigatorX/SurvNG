@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from fastapi.responses import StreamingResponse
 
+from survng.app.config import AppConfig
 from survng.app.system_telemetry import (
     DiagnosticSessionRequest,
     SystemTelemetryDependencies,
@@ -172,7 +176,7 @@ class SystemTelemetryRouterTest(unittest.TestCase):
             patch("survng.app.system_telemetry.os.cpu_count", return_value=8),
             patch("survng.app.system_telemetry.os.getloadavg", return_value=(2.0, 1.0, 0.5)),
             patch(
-                "survng.app.system_telemetry.shutil.disk_usage",
+                "shutil.disk_usage",
                 side_effect=AssertionError("system status must not touch storage"),
             ),
         ):
@@ -233,3 +237,251 @@ class SystemTelemetryRouterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _Clock:
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class PersistedHistoryCacheTest(unittest.TestCase):
+    """The Health page polls every 10 seconds; history rebuilds stay off it."""
+
+    def setUp(self) -> None:
+        self.clock = _Clock()
+        patcher = patch("survng.app.system_telemetry.time.monotonic", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.service = SystemTelemetryService()
+        self.addCleanup(self.service.close)
+        self.generation = 1
+        self.block_builds = threading.Event()
+        self.release = threading.Event()
+        self.build_started = threading.Event()
+        self.manager = self._manager()
+
+    def _manager(self) -> SimpleNamespace:
+        def tracking(**_kwargs):
+            if self.block_builds.is_set():
+                self.build_started.set()
+                self.assertTrue(self.release.wait(5.0))
+            return []
+
+        return SimpleNamespace(
+            events=SimpleNamespace(tracking_capacity_activity=Mock(side_effect=tracking)),
+            telemetry=SimpleNamespace(
+                operational_history=Mock(
+                    side_effect=lambda **_kwargs: [{"generation": self.generation}]
+                ),
+                memory_history=Mock(return_value=[]),
+                sample_times=Mock(return_value=[]),
+                lifecycle_events=Mock(return_value=[]),
+            ),
+        )
+
+    def _history(self, manager: SimpleNamespace | None = None) -> int:
+        value = self.service.persisted_history(manager or self.manager, "gate")
+        return value["runtime"]["short"][0]["generation"]
+
+    def _builds(self, manager: SimpleNamespace | None = None) -> int:
+        # Each history build reads the runtime history twice.
+        return (manager or self.manager).telemetry.operational_history.call_count // 2
+
+    def _wait_for_refresh(self) -> None:
+        deadline = time.perf_counter() + 5.0  # time.monotonic is patched
+        while any(
+            thread.name.endswith("-refresh") and thread.is_alive()
+            for thread in threading.enumerate()
+        ):
+            self.assertLess(time.perf_counter(), deadline)
+            time.sleep(0.01)
+
+    def test_due_history_is_served_while_one_background_refresh_runs(self) -> None:
+        self.assertEqual(self._history(), 1)
+        self.clock.now += 60.0
+        self.generation = 2
+        self.block_builds.set()
+
+        # Every poll returns the last value at once and starts no second refresh.
+        self.assertEqual(self._history(), 1)
+        self.assertTrue(self.build_started.wait(5.0))
+        self.assertEqual(self._history(), 1)
+        self.assertEqual(self._history(), 1)
+        self.release.set()
+        self._wait_for_refresh()
+
+        self.assertEqual(self._history(), 2)
+        self.assertEqual(self._builds(), 2)
+
+    def test_history_left_idle_is_rebuilt_before_it_is_shown(self) -> None:
+        self.assertEqual(self._history(), 1)
+        self.clock.now += 600.0
+        self.generation = 2
+
+        self.assertEqual(self._history(), 2)
+        self.assertEqual(self._builds(), 2)
+
+    def test_concurrent_cold_requests_share_one_build(self) -> None:
+        self.block_builds.set()
+        results: list[int] = []
+        first = threading.Thread(target=lambda: results.append(self._history()))
+        first.start()
+        self.assertTrue(self.build_started.wait(5.0))
+        second = threading.Thread(target=lambda: results.append(self._history()))
+        second.start()
+        second.join(0.2)
+        self.assertTrue(second.is_alive())
+        self.release.set()
+        first.join(5.0)
+        second.join(5.0)
+
+        self.assertEqual(results, [1, 1])
+        self.assertEqual(self._builds(), 1)
+
+    def test_refresh_failure_is_logged_and_keeps_serving_previous_history(self) -> None:
+        self.assertEqual(self._history(), 1)
+        self.clock.now += 60.0
+        self.manager.events.tracking_capacity_activity.side_effect = RuntimeError(
+            "database busy"
+        )
+
+        with self.assertLogs("survng.app.system_telemetry", "ERROR") as logs:
+            self.assertEqual(self._history(), 1)
+            self._wait_for_refresh()
+        self.assertIn("could not refresh persisted telemetry history", logs.output[0])
+
+        # A failed refresh waits a full interval before trying again.
+        self.assertEqual(self._history(), 1)
+        self._wait_for_refresh()
+        # Two reads for the first build, then the one that failed.
+        self.assertEqual(self.manager.events.tracking_capacity_activity.call_count, 3)
+
+    def test_refresh_for_replaced_store_never_replaces_new_history(self) -> None:
+        self.assertEqual(self._history(), 1)
+        self.clock.now += 60.0
+        self.generation = 2
+        self.block_builds.set()
+        self.assertEqual(self._history(), 1)
+        self.assertTrue(self.build_started.wait(5.0))
+
+        self.block_builds.clear()
+        self.generation = 3
+        replacement = self._manager()
+        self.assertEqual(self._history(replacement), 3)
+        self.release.set()
+        self._wait_for_refresh()
+
+        self.assertEqual(self._history(replacement), 3)
+        self.assertEqual(self._builds(replacement), 1)
+
+    def test_late_request_for_replaced_store_does_not_reset_new_history(self) -> None:
+        self.assertEqual(self._history(), 1)
+        self.generation = 2
+        replacement = self._manager()
+        self.assertEqual(self._history(replacement), 2)
+
+        # A request that picked up the old manager before the reload.
+        self.generation = 3
+        self.assertEqual(self._history(), 3)
+        self.assertEqual(self._history(replacement), 2)
+        self.assertEqual(self._builds(replacement), 1)
+
+    def test_closed_service_starts_no_background_refresh(self) -> None:
+        self.assertEqual(self._history(), 1)
+        self.service.close()
+        self.clock.now += 60.0
+        self.generation = 2
+
+        self.assertEqual(self._history(), 1)
+        self._wait_for_refresh()
+        self.assertEqual(self._builds(), 1)
+
+    def test_cache_is_bounded(self) -> None:
+        for index in range(40):
+            self.service.persisted_history(self.manager, f"camera-{index}")
+        self.assertLessEqual(len(self.service._persisted_cache._entries), 32)
+
+    def test_event_activity_is_reused_between_polls(self) -> None:
+        events = SimpleNamespace(telemetry_activity=Mock(return_value={"hours": 24}))
+        manager = SimpleNamespace(events=events)
+
+        self.assertEqual(self.service.event_activity(manager, hours=24), {"hours": 24})
+        self.clock.now += 10.0
+        self.assertEqual(self.service.event_activity(manager, hours=24), {"hours": 24})
+        self.service.event_activity(manager, hours=999)
+
+        self.assertEqual(
+            events.telemetry_activity.call_args_list,
+            [call(hours=24), call(hours=168)],
+        )
+
+
+class TelemetryStorageTest(unittest.TestCase):
+    @staticmethod
+    def _manager(storage_dir: Path, retention: dict) -> SimpleNamespace:
+        return SimpleNamespace(
+            storage_dir=storage_dir,
+            database_dir=storage_dir.parent,
+            statuses=Mock(return_value=[]),
+            detector_status=Mock(return_value={}),
+            semantic_search_status=Mock(return_value={}),
+            recorder=SimpleNamespace(retention_status=Mock(return_value=retention)),
+            runtime_monitor=SimpleNamespace(diagnostic_status=Mock(return_value={})),
+            events=SimpleNamespace(
+                telemetry_activity=Mock(return_value={"by_camera": {}}),
+                tracking_capacity_activity=Mock(return_value=[]),
+            ),
+            telemetry=SimpleNamespace(
+                operational_history=Mock(return_value=[]),
+                memory_history=Mock(return_value=[]),
+                sample_times=Mock(return_value=[]),
+                lifecycle_events=Mock(return_value=[]),
+                operational_event_history=Mock(return_value=[]),
+            ),
+        )
+
+    def _telemetry(self, retention: dict) -> tuple[dict, Path]:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage_dir = Path(tmpdir) / "recordings"
+            service = SystemTelemetryService()
+            self.addCleanup(service.close)
+            with patch(
+                "shutil.disk_usage", side_effect=AssertionError("recording volume stat")
+            ):
+                payload = service.telemetry(
+                    self._manager(storage_dir, retention),
+                    AppConfig(),
+                    hours=24,
+                    camera_id="",
+                )
+            self.assertFalse(storage_dir.exists())
+        return payload, storage_dir
+
+    def test_storage_totals_come_from_retention_plan_without_touching_volume(self) -> None:
+        payload, storage_dir = self._telemetry({
+            "plan": {"storage": {"total_bytes": 1000, "used_bytes": 750, "free_bytes": 250}},
+        })
+
+        self.assertEqual(payload["system"]["storage"], {
+            "path": str(storage_dir),
+            "total_bytes": 1000,
+            "used_bytes": 750,
+            "free_bytes": 250,
+            "used_percent": 75.0,
+        })
+        self.assertEqual(payload["history"][-1]["storage_used_percent"], 75.0)
+
+    def test_storage_reads_zero_before_first_retention_plan(self) -> None:
+        payload, storage_dir = self._telemetry({"plan": None})
+
+        self.assertEqual(payload["system"]["storage"], {
+            "path": str(storage_dir),
+            "total_bytes": 0,
+            "used_bytes": 0,
+            "free_bytes": 0,
+            "used_percent": 0.0,
+        })
+        self.assertEqual(payload["history"][-1]["storage_used_percent"], 0.0)
