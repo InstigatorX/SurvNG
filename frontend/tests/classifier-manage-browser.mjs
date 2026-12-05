@@ -174,6 +174,7 @@ try {
     await page.getByRole("button", { name: /^Next/ }).click();
     assert.match(await page.locator(".classifier-steps li.done").textContent(), /Delivery vehicle · car/);
     const card = page.locator(".classifier-draft-class").first();
+    assert.equal(await page.locator(".classifier-new-aside h3").first().textContent(), "What this class finds", "no quotes before it has a name");
     await card.getByLabel("Class name").fill("FedEx");
     await card.getByLabel(/Text prompts/).pressSequentially("a FedEx truck", { delay: 20 });
     await page.locator(".classifier-preview-grid img").first().waitFor({ state: "attached" });

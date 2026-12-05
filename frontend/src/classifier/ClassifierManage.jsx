@@ -427,7 +427,7 @@ function ClassPreview({ item, labels }) {
   }, [prompt, labelsKey, status]);
   if (!item) return <p className="classifier-field-help">Click a class to see what its text prompts find.</p>;
   return <>
-    <h3>What “{String(item.label || "this class").trim() || "this class"}” finds</h3>
+    <h3>{String(item.label || "").trim() ? <>What “{String(item.label).trim()}” finds</> : "What this class finds"}</h3>
     <p className="classifier-field-help">Smart Search on {labels.join(", ") || "the labels'"} crops from {days ? `the ${semanticSearchPeriodLabel(days).toLowerCase()}` : "all time"}, for checking the prompts. Nothing is tagged yet.</p>
     {state.busy ? <p className="classifier-field-help" role="status"><LoaderCircle size={13} className="spinning" /> Searching…</p> : null}
     <Problem text={state.error} />
