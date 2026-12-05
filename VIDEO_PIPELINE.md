@@ -732,7 +732,7 @@ Two tracker implementations are available through
 `detector.tracking.implementation`: `survng_sparse_identity` (the default) and
 `survng_hybrid`. Sparse Identity extends Hybrid with cascaded association,
 buffered IoU fallback, quality-gated ReID galleries and entity relink; see
-[README.tracking.md](README.tracking.md). Both run on the existing NumPy/OpenCV
+[docs/tracking.md](docs/tracking.md). Both run on the existing NumPy/OpenCV
 stack. The former tracker comparison UI, APIs, replay command and optional
 Ultralytics backends have been removed.
 
