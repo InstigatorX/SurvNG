@@ -1100,6 +1100,7 @@ async def lifespan(app: FastAPI):
     finally:
         _record_process_lifecycle("shutdown_requested")
         APPLICATION_STOPPING.set()
+        SYSTEM_TELEMETRY.close()
         if local_observability is not None:
             try:
                 await local_observability.stop()
