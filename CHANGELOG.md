@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Incidents: a range of days, with one day still the default.** The date
+  control has a **Day | Range** switch. Day works as before. Range shows
+  **From** and **To** dates, buttons for the last 3, 7, 14 or 30 days, and
+  arrows that move the whole range; a range covers at most 31 days. The
+  gallery lists a range a day at a time, each day under a heading that stays
+  in view while its pictures scroll, with that day's count and **Open this
+  day**, which goes back to the day view on that day. The end of a range
+  offers to add the day before it. `/api/incidents/search` accepts
+  `start_day` and `end_day` (inclusive) in place of `day`, and the first page
+  of a range carries `day_counts`.
+- **Incidents: Objects and Motion together.** Objects and Motion are two
+  toggles, like Reviewed and Unreviewed: press both to list both kinds. With
+  both shown, a confidence threshold applies to incidents with detections and
+  leaves motion-only incidents, which have no confidence, in the list. A
+  visual search finds objects only, so showing motion as well ends it, as
+  switching to Motion did. On a phone the Activity list has **Objects and
+  motion**.
+- **Incidents: Zones and People follow the chosen cameras, objects and
+  classes.** Zones lists the zones of the chosen cameras, in incidents with
+  the chosen objects and classes; People lists the named people seen in
+  those incidents (new `/api/incidents/people`). Cameras, Objects and Class
+  still list everything in the days shown, and a zone or person already
+  chosen stays listed so it can be cleared.
+- **Incidents: the visual search box says "Describe what to find"** and
+  searches on Enter; the Search button is gone.
 - **Double-check a parked car before alerting.** In falling snow, or when a
   porch light switched off, a car SurvNG already knew was parked could read
   as undecided activity and raise an incident and a zone alert on its own.

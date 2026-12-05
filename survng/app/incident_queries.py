@@ -184,6 +184,42 @@ def _local_day_start(day: str, time_zone: str) -> tuple[datetime, str]:
     return datetime.combine(selected_date, datetime.min.time(), selected_zone), day
 
 
+MAX_INCIDENT_RANGE_DAYS = 31
+# Incidents scanned for the people who appear in them. Past this the list of
+# people is not narrowed: every named person stays offered.
+PEOPLE_FACET_SCAN_LIMIT = 2000
+
+
+def _local_window(day: str, start_day: str, end_day: str, time_zone: str) -> tuple[datetime, datetime, str, str]:
+    """The local days asked for: one day, or start_day through end_day inclusive.
+
+    Returns the window's start and end (exclusive) and its first and last day.
+    """
+    if not start_day and not end_day:
+        day_start, day = _local_day_start(day, time_zone)
+        return day_start, day_start + timedelta(days=1), day, day
+    first, first_day = _local_day_start(start_day or end_day, time_zone)
+    last, last_day = _local_day_start(end_day or start_day, time_zone)
+    if last < first:
+        raise HTTPException(status_code=422, detail="start_day must not be after end_day")
+    if (last.date() - first.date()).days + 1 > MAX_INCIDENT_RANGE_DAYS:
+        raise HTTPException(status_code=422, detail=f"a range covers at most {MAX_INCIDENT_RANGE_DAYS} days")
+    # The day after, at its own midnight: a daylight-saving change keeps its hours.
+    after = datetime.combine(last.date() + timedelta(days=1), datetime.min.time(), last.tzinfo)
+    return first, after, first_day, last_day
+
+
+def _day_counts(epochs: list[float], window_start: datetime) -> dict[str, int]:
+    """Incidents per local day, by the day each starts (or the window's first day)."""
+    zone = window_start.tzinfo
+    first = window_start.timestamp()
+    counts: dict[str, int] = {}
+    for epoch in epochs:
+        key = datetime.fromtimestamp(max(epoch, first), zone).date().isoformat()
+        counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items(), reverse=True))
+
+
 class IncidentQueryService:
     """Read, hydrate, and present canonical incidents for one manager generation."""
 
@@ -458,13 +494,15 @@ class IncidentQueryService:
         compact: bool = False,
         review: str = "",
         object_class: str = "",
+        start_day: str = "",
+        end_day: str = "",
     ) -> dict[str, Any]:
         if review not in {"", "all", "reviewed", "unreviewed"}:
             raise HTTPException(status_code=422, detail="review must be reviewed, unreviewed or all")
-        day_start, day = _local_day_start(day, time_zone)
-        day_end = day_start + timedelta(days=1)
+        day_start, day_end, first_day, day = _local_window(day, start_day, end_day, time_zone)
+        # A range of one day still answers as a range, with its count.
+        ranged = bool(start_day or end_day)
         bounds = {"start_epoch":day_start.timestamp(), "end_epoch":day_end.timestamp()}
-        facets = manager.events.scene_incident_facets(**bounds)
         filters = {**bounds, "event_type":event_type, "camera_id":camera_id, "object_label":object_label, "zone":zone}
         if math.isfinite(min_confidence) and min_confidence > 0:
             filters["min_confidence"] = min(float(min_confidence), 1.0)
@@ -477,6 +515,7 @@ class IncidentQueryService:
             if len(filter_values(object_class)) > MAX_OBJECT_CLASS_VALUES:
                 raise HTTPException(status_code=422, detail=f"at most {MAX_OBJECT_CLASS_VALUES} object_class values")
             filters["object_class"] = object_class
+        facets = manager.events.scene_incident_facets(**bounds, camera_id=camera_id, object_label=object_label, object_class=filters.get("object_class", ""))
         # One id, or several separated by commas; an incident with any of them matches.
         selected_person_id = _person_ids(person_id)
         bounded_limit = max(1, min(limit, 100))
@@ -485,6 +524,7 @@ class IncidentQueryService:
             # Face evidence may be supplied by a separate store. Scan bounded
             # ID-only pages and hydrate only the selected matching incidents.
             selected = []
+            starts: list[float] = []
             total = cursor = 0
             while True:
                 batch = manager.events.list_scene_incidents(**filters,limit=100,offset=cursor,summary_only=True)
@@ -493,6 +533,8 @@ class IncidentQueryService:
                     if bounded_offset<=total<bounded_offset+bounded_limit:
                         selected.append(match["id"])
                     total += 1
+                    if ranged:
+                        starts.append(float(match.get("start_epoch") or day_start.timestamp()))
                 if len(batch)<100:
                     break
                 cursor += len(batch)
@@ -504,6 +546,8 @@ class IncidentQueryService:
         else:
             total = manager.events.count_scene_incidents(**filters)
             page_summaries = manager.events.list_scene_incident_cards(**filters,limit=bounded_limit,offset=bounded_offset)
+            # Per-day counts head each day of a range; the first page carries them.
+            starts = manager.events.scene_incident_start_epochs(**filters) if ranged and bounded_offset == 0 else []
         items = _with_image_versions(manager, _with_speech(manager, [_incident_list_payload(item) for item in page_summaries]))
         if compact:
             # A picture gallery shows the cover, labels and time. The per-event
@@ -511,17 +555,66 @@ class IncidentQueryService:
             # event_ids still says which events belong.
             for item in items:
                 item.pop("events", None)
-        return {
+        result = {
             "items": items,
             "total": total,
             "limit": bounded_limit,
             "offset": bounded_offset,
             "day": day,
+            "start_day": first_day,
+            "end_day": day,
             "time_zone": time_zone,
             "start_at": day_start.astimezone(timezone.utc).isoformat(),
             "end_at": day_end.astimezone(timezone.utc).isoformat(),
             "facets": facets,
         }
+        if ranged and (bounded_offset == 0 or selected_person_id):
+            result["day_counts"] = _day_counts(starts, day_start)
+        return result
+
+    @staticmethod
+    def people_facet(
+        manager: AppManager,
+        *,
+        day: str = "",
+        start_day: str = "",
+        end_day: str = "",
+        time_zone: str = "America/New_York",
+        camera_id: str = "",
+        object_label: str = "",
+        object_class: str = "",
+    ) -> dict[str, Any]:
+        """Named people seen in the window's incidents with these cameras, labels and classes.
+
+        Uses the same face evidence as the person filter, so every person
+        offered matches at least one incident. complete is false when the window
+        holds more incidents than are scanned; then person_ids is partial.
+        """
+        day_start, day_end, first_day, last_day = _local_window(day, start_day, end_day, time_zone)
+        if len(filter_values(object_class)) > MAX_OBJECT_CLASS_VALUES:
+            raise HTTPException(status_code=422, detail=f"at most {MAX_OBJECT_CLASS_VALUES} object_class values")
+        filters = {"start_epoch": day_start.timestamp(), "end_epoch": day_end.timestamp(),
+                   "camera_id": camera_id, "object_label": object_label, "object_class": object_class}
+        people: set[int] = set()
+        cursor = 0
+        complete = True
+        while True:
+            batch = manager.events.list_scene_incidents(**filters, limit=100, offset=cursor, summary_only=True)
+            event_ids = [int(event["id"]) for incident in batch for event in incident.get("events", [])
+                         if str(event.get("id", "")).isdigit()]
+            if event_ids:
+                people.update(int(observation.get("person_id") or 0)
+                              for observation in manager.face_identity_observations(event_ids))
+            cursor += len(batch)
+            if len(batch) < 100:
+                break
+            if cursor >= PEOPLE_FACET_SCAN_LIMIT:
+                # Incomplete only if there is more to see.
+                complete = not manager.events.list_scene_incidents(**filters, limit=1, offset=cursor, summary_only=True)
+                break
+        people.discard(0)
+        return {"person_ids": sorted(people), "complete": complete,
+                "start_day": first_day, "end_day": last_day, "time_zone": time_zone}
 
     @staticmethod
     def review_queue(
@@ -788,11 +881,15 @@ def create_incident_query_router(
         compact: bool = False,
         review: str = "",
         object_class: str = "",
+        start_day: str = "",
+        end_day: str = "",
     ) -> dict[str, Any]:
         return with_manager(
             lambda active: service.search(
                 active,
                 day=day,
+                start_day=start_day,
+                end_day=end_day,
                 time_zone=time_zone,
                 camera_id=camera_id,
                 event_type=event_type,
@@ -808,6 +905,20 @@ def create_incident_query_router(
                 object_class=object_class,
             )
         )
+
+    @router.get("/api/incidents/people")
+    def incident_people(
+        day: str = "",
+        start_day: str = "",
+        end_day: str = "",
+        time_zone: str = "America/New_York",
+        camera_id: str = "",
+        object_label: str = "",
+        object_class: str = "",
+    ) -> dict[str, Any]:
+        return with_manager(lambda active: service.people_facet(
+            active, day=day, start_day=start_day, end_day=end_day, time_zone=time_zone,
+            camera_id=camera_id, object_label=object_label, object_class=object_class))
 
     @router.get("/api/incidents/review-queue")
     def incident_review_queue(
@@ -1109,6 +1220,7 @@ def create_incident_query_router(
             "incident_feed": incident_feed,
             "incident_detail": incident_detail,
             "incident_search": incident_search,
+            "incident_people": incident_people,
             "incident_for_event": incident_for_event,
             "cross_camera_trace": cross_camera_trace,
             "incident_analysis": incident_analysis,
