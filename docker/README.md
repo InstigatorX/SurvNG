@@ -1,352 +1,257 @@
-# SurvNG Docker deployment
+# SurvNG container image
 
-Pasteable first-install commands: [README.install.docker.md](../README.install.docker.md).
+This page describes the SurvNG container image: what is in it, the volumes it
+needs, its models, how to build it, and how to move a native install to it.
+To install from the published image, follow
+[README.install.docker.md](../README.install.docker.md). Networking, image
+tags, upgrades and Docker inside an LXC are in
+[docs/docker.md](../docs/docker.md).
 
-This directory contains the container entrypoint and a camera-free example
-configuration. The repository root contains the `Dockerfile` and Compose files.
-Docker is optional; the native virtualenv/systemd deployment remains supported.
-
-Do not run the native service and Docker container simultaneously. Doing so
-opens duplicate video streams, recorders, MQTT clients, and ONVIF subscriptions.
+Docker is optional; the native systemd install remains supported. Never run
+the native service and the container at the same time: both would open the
+cameras, recorders, MQTT client and ONVIF subscriptions.
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| `Dockerfile` | Multi-stage frontend, Python runtime, and Intel GPU image |
-| `compose.yaml` | Base CPU-compatible runtime |
-| `compose.intel-gpu.yaml` | Intel OpenVINO GPU and `/dev/dri` override |
-| `compose.lxc.yaml` | Explicit AppArmor compatibility override for nested Docker |
-| `.env.example` | Non-secret host path, identity, timezone, and GPU group settings |
-| `scripts/docker-build-lxc.sh` | Persistent, cached BuildKit workflow for this LXC host |
-| `scripts/install-docker-models.sh` | Download detector/ReID/Smart Search models and patch `config.json` (uses `survng-model-installer` container by default) |
-| `Dockerfile.model-installer` | One-shot installer image published as `ghcr.io/.../survng:v1.2-model-installer` |
-| `.github/workflows/docker-publish.yml` | Build and push all image targets to GHCR on release-branch commits and `v*` tags |
-| `docker/config.example.json` | Camera-free initial configuration |
-| `docker/go2rtc.example.yaml` | Seeded go2rtc config for the bundled restreamer |
+| `Dockerfile` | Builds the web interface, then the `runtime` (CPU) and `runtime-intel` (Intel GPU) image targets |
+| `Dockerfile.model-installer` | One-shot model installer image |
+| `compose.yaml` | Base service for a Git checkout: builds `survng:local`, host networking, the four volumes |
+| `compose.intel-gpu.yaml` | Selects `runtime-intel` and passes `/dev/dri` |
+| `compose.lxc.yaml` | Turns off Docker's AppArmor profile for SurvNG only, for Docker inside an LXC |
+| `.env.example` | Host paths, user and group IDs, timezone and GPU groups. No secrets |
+| `docker/entrypoint.sh` | Switches to the configured user, creates the first configuration, starts go2rtc and SurvNG, and stops them cleanly |
+| `docker/healthcheck.py` | Container health check against `/api/health` |
+| `docker/config.example.json` | First configuration: no cameras, detection off, sign-in on |
+| `docker/go2rtc.example.yaml` | First go2rtc configuration |
+| `scripts/install-docker-models.sh` | Downloads and converts models, then writes their paths into `config.json` |
+| `scripts/docker-build-lxc.sh` | Builds the image where Docker runs inside an LXC |
+| `scripts/update-from-git.sh` | Pulls a checkout and rebuilds the running Compose deployment |
 
-## Persistent storage
+## Volumes
 
-The image contains no live configuration, credentials, databases, recordings,
-or model binaries. Compose supplies these locations:
+The image holds no configuration, passwords, databases, recordings or model
+weights. They live in four host directories:
 
-| Container path | Contents |
-| --- | --- |
-| `/config` | Private `config.json` |
-| `/data` | SQLite databases, indexes, and OpenVINO cache |
-| `/media` | Recordings, snapshots, clips, HLS, and playback cache |
-| `/models` | Read-only OpenVINO, face, and ReID models |
+| Container path | Contents | Keep it on |
+| --- | --- | --- |
+| `/config` | `config.json`, encrypted `secrets.json` and `secrets.key`, `go2rtc.yaml` | Local disk, private, backed up |
+| `/data` | SQLite databases, recording index, image cache and OpenVINO cache | Local disk (SSD preferred) |
+| `/media` | Recordings, snapshots, clips, exports, HLS and playback cache | The recording disk; NFS is fine |
+| `/models` | Detection, depth, face, ReID and Smart Search models (read-only) | Local disk |
 
-Keep `/config` and `/data` on local storage. Mount NFS on the Docker host and
-bind that mount to `/media`. Never put camera, MQTT, or AI credentials in `.env`
-or the image; they remain in the mode-`0600` configuration bind mount.
+Never put `/config` or `/data` on NFS. Mount NFS on the host and bind the
+mount to `/media`. Camera, MQTT and AI passwords are entered in the app and
+stored encrypted in `/config`; never put them in `.env`.
+
+With a Git checkout, `compose.yaml` takes these host paths from `.env`:
+`SURVNG_CONFIG_DIR`, `SURVNG_DATA_DIR`, `SURVNG_MEDIA_DIR` and
+`SURVNG_MODELS_DIR`. The paste-in install writes its own `compose.yaml` that
+uses `/var/lib/survng/{config,data,models}` and your media path.
+
+## What the image contains
+
+- Ubuntu 24.04 with Python packages installed from the hash-locked
+  `requirements.lock`.
+- FFmpeg 8.1.2 from `ppa:ubuntuhandbook1/ffmpeg8`, held so apt cannot replace
+  it. Change `FFMPEG_VERSION` only when qualifying a new build.
+- go2rtc 1.9.15 at `/usr/local/bin/go2rtc`. The entrypoint starts it before
+  SurvNG unless `SURVNG_GO2RTC=0`.
+- `runtime-intel` adds Intel's user-space GPU and media drivers from
+  `ppa:kobuk-team/intel-graphics`: compute runtime 26.40.40196.15, IGC
+  2.42.14, gmmlib 22.10.2, Level Zero 1.34.0, media driver 26.4.1 and oneVPL
+  2.17. The kernel driver comes from the host through `/dev/dri`. These
+  versions are build arguments; change them together.
+- The user guide, served at `/help`.
+
+The container starts as root only to change its internal `survng` user to
+`SURVNG_UID` and `SURVNG_GID` and to join the GPU groups, then runs go2rtc and
+SurvNG as that user.
 
 ## Model packages
 
-The GHCR **runtime** image does not include detector, ReID, or Smart Search weights.
-Download them on the Docker host and bind-mount the directory at `/models`.
-No Git checkout is required; copy `scripts/install-docker-models.sh` to the
-host (or run it from the release tarball) and point it at your bind mounts:
+The image has no model weights. `scripts/install-docker-models.sh` downloads
+them into the host models directory and writes container paths into
+`config.json`, keeping cameras and other settings. It needs no Git checkout:
+copy the script to the host and point it at your directories. By default it
+runs the model installer image, so the host needs no PyTorch.
 
 ```bash
-SURVNG_MODELS_DIR=/docker-data/models \
-SURVNG_CONFIG_DIR=/docker-data/config \
-scripts/install-docker-models.sh --device GPU
+SURVNG_MODELS_DIR=/var/lib/survng/models \
+SURVNG_CONFIG_DIR=/var/lib/survng/config \
+scripts/install-docker-models.sh --device GPU \
+  --installer-image ghcr.io/instigatorx/survng:v2.1-model-installer
 ```
 
-By default the script runs the published **`survng-model-installer`** container
-(`ghcr.io/instigatorx/survng:v1.2-model-installer`) so the host does not need
-PyTorch or Ultralytics venvs. Pass `--native` to run inline on a dev checkout.
-On Proxmox/LXC nested Docker hosts, pass `--lxc` so the installer container gets
-`--security-opt apparmor=unconfined` (same intentional isolation trade-off as
-`compose.lxc.yaml`; not enabled by default). License summaries for downloaded
-models: `docker/model-installer/THIRD_PARTY_MODELS.md`.
+| Option | Effect |
+| --- | --- |
+| `--device CPU` or `GPU` | Device written for detection and Smart Search. Default `CPU` |
+| `--skip-detector`, `--skip-depth`, `--skip-reid`, `--skip-face`, `--skip-semantic` | Leave out that package |
+| `--speech` | Also install the speech models; does not turn speech listening on |
+| `--no-enable` | Write paths without turning the features on |
+| `--force` | Download and convert again even if files exist |
+| `--native` | Run on this host instead of in the installer image |
+| `--lxc` | Run the installer image with `apparmor=unconfined`, for Docker inside an LXC |
 
-Omit `--device GPU` on CPU-only hosts. The installer is idempotent: existing
-files are left in place unless you pass `--force`. It writes container paths
-into `docker-data/config/config.json` (creating that file from
-`docker/config.example.json` when needed) and does not replace cameras or
-other settings.
+Re-running is safe: existing files are kept unless you pass `--force`. If
+one package fails, the paths of those that installed are still written.
 
-| Host path under `SURVNG_MODELS_DIR` | Container path | License |
+| Host path under the models directory | Container path | Licence |
 | --- | --- | --- |
 | `yolo26s_openvino_model/yolo26s.xml` | `/models/yolo26s_openvino_model/yolo26s.xml` | Ultralytics AGPL-3.0 |
 | `yolo26n-depth_openvino_model/yolo26n-depth.xml` | `/models/yolo26n-depth_openvino_model/yolo26n-depth.xml` | Ultralytics AGPL-3.0 |
-| `person_reid_model/person-reidentification-retail-0286.xml` | `/models/person_reid_model/person-reidentification-retail-0286.xml` | Intel OMZ Apache-2.0 |
-| `vehicle_reid_model/vehicle-reid-0001.onnx` | `/models/vehicle_reid_model/vehicle-reid-0001.onnx` | MIT |
-| `face_model/face-recognition-resnet100-arcface-onnx.xml` | `/models/face_model/...` | Intel OMZ |
-| `face_model/landmarks-regression-retail-0009.xml` | `/models/face_model/...` | Intel OMZ Apache-2.0 |
-| `face_detector/face-detection-retail-0004.xml` | `/models/face_detector/...` | Intel OMZ Apache-2.0 |
-| `mobileclip2-b-openvino-fp16/` | `/models/mobileclip2-b-openvino-fp16` | Apple ML Research (non-commercial) |
+| `person_reid_model/person-reidentification-retail-0286.xml` | `/models/person_reid_model/...` | Intel Open Model Zoo, Apache-2.0 |
+| `vehicle_reid_model/vehicle-reid-0001.onnx` | `/models/vehicle_reid_model/...` | MIT |
+| `face_model/face-recognition-resnet100-arcface-onnx.xml` | `/models/face_model/...` | Intel Open Model Zoo |
+| `face_model/landmarks-regression-retail-0009.xml` | `/models/face_model/...` | Intel Open Model Zoo, Apache-2.0 |
+| `face_detector/face-detection-retail-0004.xml` | `/models/face_detector/...` | Intel Open Model Zoo, Apache-2.0 |
+| `mobileclip2-b-openvino-fp16/` | `/models/mobileclip2-b-openvino-fp16` | Apple ML Research, non-commercial |
 
-Person ReID uses Intel OMZ **OpenVINO IR** (`xml` + `bin`) because Intel publishes
-pre-converted FP16 binaries. Vehicle ReID stays a **single ONNX file** because
-Open Model Zoo only ships `vehicle-reid-0001` that way; OpenVINO loads ONNX
-directly. Face ArcFace is converted from ONNX to IR with `ovc` inside the
-installer container; landmarks and the face detector are OMZ IR downloads.
+A detector folder name must end in `_openvino_model`. Full licence notes are
+in [THIRD_PARTY_MODELS.md](model-installer/THIRD_PARTY_MODELS.md).
 
-The detector folder name must end in `_openvino_model`. Use `--skip-semantic`
-to omit MobileCLIP2-B, `--skip-face` to omit face recognition, `--skip-depth`
-to omit monocular depth, `--skip-detector` if you already have a custom OpenVINO
-detector, and `--no-enable` to write paths without turning the features on.
-When depth installs successfully, the script writes its model path and enables
-depth enrichment unless `--no-enable` was supplied.
-If Smart Search export fails, detector and ReID paths are still written to
-`config.json` (re-run or pass `--skip-semantic` after fixing the error).
-The standalone `scripts/install-face-model.sh` remains for native checkouts.
+## Build the image
 
-## Build
-
-On a normal Docker host, build the Intel image with:
+From a Git checkout, on an ordinary Docker host or VM:
 
 ```bash
+cp .env.example .env    # then set the paths and IDs in .env
 docker compose -f compose.yaml -f compose.intel-gpu.yaml build
+docker compose -f compose.yaml -f compose.intel-gpu.yaml up -d
 ```
 
-On this Proxmox LXC, Docker's embedded BuildKit cannot apply its inner
-`docker-default` AppArmor profile. Use the supplied helper instead:
+For the CPU-only image, use `docker compose build` and
+`docker compose up -d`. The result is tagged `survng:local`.
+
+Where Docker runs inside an LXC, Docker's built-in builder usually cannot
+apply its AppArmor profile and fails before the first build step. Use the
+helper, which keeps a separate builder container with its own cache:
 
 ```bash
-cd /root/SurvNG
-scripts/docker-build-lxc.sh
-```
-
-The helper builds the `runtime-intel` target as `survng:local`. On first use it
-creates a persistent privileged, AppArmor-unconfined BuildKit worker named
-`survng-buildkit`, registers the `survng-lxc` builder, and retains build cache in
-the `survng-buildkit-state` volume. Later builds reuse that worker and cache.
-Only run it against trusted source. The resulting SurvNG application container
-is not privileged.
-
-### FFmpeg
-
-Both image targets install FFmpeg **8.1.2** from `ppa:ubuntuhandbook1/ffmpeg8`
-(`ffmpeg=10:8.1.2-0build1~ubuntu24.04`), held so apt cannot silently roll back
-to Noble's 6.1 package. Override `FFMPEG_VERSION` at build time only when
-intentionally qualifying a new build.
-
-```bash
-docker exec survng ffmpeg -version | head -1
-docker exec survng ffmpeg -hide_banner -hwaccels
-```
-
-### go2rtc
-
-The image ships **go2rtc v1.9.15** at `/usr/local/bin/go2rtc`. The entrypoint
-starts it by default before SurvNG, using `/config/go2rtc.yaml` (seeded from
-`docker/go2rtc.example.yaml` on first boot).
-
-- API listens on `127.0.0.1:1984` (SurvNG's default adapter port; not published)
-- RTSP listens on `:8554` for restreams
-- Point SurvNG camera `stream_url` / `live_stream_url` at
-  `rtsp://127.0.0.1:8554/<stream_name>`
-- Set `SURVNG_GO2RTC=0` to disable the bundled process and use an external
-  go2rtc instead
-- Override the config path with `SURVNG_GO2RTC_CONFIG` when needed
-
-```bash
-docker exec survng go2rtc -version
-docker exec survng wget -qO- http://127.0.0.1:1984/api/streams || true
-```
-
-### Intel GPU userspace
-
-The Intel target uses Ubuntu 24.04 and pins the current
-`ppa:kobuk-team/intel-graphics` Noble packages: Intel compute runtime
-**26.40.40196.15**, IGC **2.42.14**, gmmlib **22.10.2**, Level Zero **1.34.0**,
-media driver **26.4.1**, and oneVPL **2.17**. The kernel driver still comes
-from the Docker host through `/dev/dri`; it is never installed in the image.
-Update the version build arguments together and rebuild when moving the Intel
-stack. Confirm OpenVINO device discovery and `vainfo` on the target GPU after
-that rebuild.
-
-After rebuilding, verify the installed packages and OpenVINO device discovery:
-
-```bash
-docker exec survng dpkg-query -W \
-  ffmpeg intel-opencl-icd libigc2 libze-intel-gpu1 libze1 \
-  intel-media-va-driver-non-free libmfx-gen1.2 libvpl2
-
-docker exec survng /opt/survng-venv/bin/python -c \
-  'from openvino import Core; core = Core(); print(core.available_devices)'
-```
-
-To build the CPU image in this LXC:
-
-```bash
-scripts/docker-build-lxc.sh runtime
-```
-
-## Map the current native installation
-
-The current systemd unit runs as root from `/root/SurvNG`. Its recordings are on
-the root-squashed NFS mount `/mnt/frigate/SurvNG`, its databases are under
-`runtime`, and the Intel devices use video GID 44 and render GID 993. Use this
-`.env` for a compatibility-first migration:
-
-```dotenv
-TZ=America/New_York
-
-SURVNG_UID=0
-SURVNG_GID=0
-
-SURVNG_CONFIG_DIR=/root/SurvNG/docker-data/config
-SURVNG_DATA_DIR=/root/SurvNG/runtime
-SURVNG_MODELS_DIR=/root/SurvNG/docker-data/models
-SURVNG_MEDIA_DIR=/mnt/frigate/SurvNG
-
-SURVNG_VIDEO_GID=44
-SURVNG_RENDER_GID=993
-```
-
-UID/GID `0:0` initially matches the existing root-run service and the NFS
-root-squash behavior. The Docker container is still not privileged. Converting
-to a dedicated non-root identity should be a separate migration that also
-changes the NFS ownership or ACLs.
-
-Prepare isolated configuration and model mounts:
-
-```bash
-cd /root/SurvNG
-
-install -d -m 700 docker-data/config docker-data/models
-# Detector packages must be named *_openvino_model and live under the
-# SURVNG_MODELS_DIR mount (container path /models):
-#   docker-data/models/yolo26s_openvino_model/{yolo26s.xml,yolo26s.bin,metadata.yaml,classes.txt}
-install -m 600 config.json docker-data/config/config.json
-
-cp -a \
-  072926_openvino_model \
-  face_model \
-  person_reid_model \
-  vehicle_reid_model \
-  docker-data/models/
-```
-
-Change only filesystem paths in the Docker configuration copy:
-
-```bash
-.venv/bin/python - <<'PY'
-import json
-import os
-from pathlib import Path
-
-path = Path("docker-data/config/config.json")
-config = json.loads(path.read_text())
-
-config["storage_dir"] = "/media"
-config["database_dir"] = "/data/database"
-config["recording_index_dir"] = "/data/recording-index"
-config["ffmpeg_path"] = "/usr/bin/ffmpeg"
-
-detector = config["detector"]
-detector["model_path"] = "/models/072926_openvino_model/best.xml"
-detector["cache_dir"] = "/data/openvino-cache"
-detector["face_embedding_model_path"] = (
-    "/models/face_model/face-recognition-resnet100-arcface-onnx.xml"
-)
-detector["face_landmark_model_path"] = (
-    "/models/face_model/landmarks-regression-retail-0009.xml"
-)
-
-tracking = detector["tracking"]
-tracking["reid_model_path"] = (
-    "/models/person_reid_model/person-reidentification-retail-0286.xml"
-)
-tracking["vehicle_reid_model_path"] = (
-    "/models/vehicle_reid_model/vehicle-reid-0001.onnx"
-)
-
-path.write_text(json.dumps(config, indent=2) + "\n")
-os.chmod(path, 0o600)
-PY
-```
-
-This maps the existing databases directly:
-
-- `/root/SurvNG/runtime/database` to `/data/database`
-- `/root/SurvNG/runtime/recording-index` to `/data/recording-index`
-- `/mnt/frigate/SurvNG` to `/media`
-
-OpenVINO creates a container-specific compiled cache under
-`/root/SurvNG/runtime/openvino-cache`; old compiled blobs do not need to be
-copied.
-
-## Validate and switch
-
-Render and validate the merged configuration before stopping the native service:
-
-```bash
-docker compose \
-  -f compose.yaml \
-  -f compose.intel-gpu.yaml \
-  -f compose.lxc.yaml \
-  config
-```
-
-Then switch implementations cleanly:
-
-```bash
-systemctl stop survng.service
-
-docker compose \
-  -f compose.yaml \
-  -f compose.intel-gpu.yaml \
-  -f compose.lxc.yaml \
+scripts/docker-build-lxc.sh            # Intel image
+scripts/docker-build-lxc.sh runtime    # CPU image
+docker compose -f compose.yaml -f compose.intel-gpu.yaml -f compose.lxc.yaml \
   up -d --no-build
 ```
 
-Verify service health, inference devices, and FFmpeg acceleration:
+That builder container is privileged and unconfined, so build only trusted
+source with it. The SurvNG container itself is not privileged. You can also
+build on another machine and copy the image:
 
 ```bash
-curl -fsS http://127.0.0.1:8088/api/health
+docker save survng:local | gzip > survng-local.tar.gz   # on the build host
+gzip -dc survng-local.tar.gz | docker load              # on the SurvNG host
+```
 
+## Check the Intel GPU
+
+```bash
 docker exec survng python -c \
   'from openvino import Core; print(Core().available_devices)'
-
 docker exec survng ffmpeg -hide_banner -hwaccels
+docker exec survng dpkg-query -W ffmpeg intel-opencl-icd libze-intel-gpu1 \
+  intel-media-va-driver-non-free libvpl2
 ```
 
-OpenVINO should report both `CPU` and `GPU`. FFmpeg should list `qsv`, `vaapi`,
-`opencl`, and `vulkan`. Then verify Admin > Telemetry, live video, recordings,
-object detection, ONVIF events, and MQTT before disabling the native unit.
+OpenVINO should report both `CPU` and `GPU`, and FFmpeg should list `qsv` and
+`vaapi`. Passing `/dev/dri` only makes the GPU available; choose it in Admin
+as described in
+[docs/operations.md](../docs/operations.md#hardware-acceleration).
 
-## Rollback
+## Move a native install to Docker
+
+This uses a Git checkout of the same release and keeps the native install
+untouched, so you can switch back.
+
+1. In the checkout, copy `.env.example` to `.env` and set the paths. Point the
+   media path at the same recording directory the native install uses:
+
+   ```dotenv
+   TZ=America/New_York
+   SURVNG_UID=1500
+   SURVNG_GID=1500
+   SURVNG_CONFIG_DIR=./docker-data/config
+   SURVNG_DATA_DIR=./docker-data/data
+   SURVNG_MODELS_DIR=./docker-data/models
+   SURVNG_MEDIA_DIR=/srv/survng/media
+   SURVNG_VIDEO_GID=44
+   SURVNG_RENDER_GID=993
+   ```
+
+   Use the UID and GID that own the native files. A native install that runs
+   as root over root-squashed NFS can use `0` for both.
+
+2. Build the image as above, or pull the published one and tag it so
+   Compose uses it:
+
+   ```bash
+   docker pull ghcr.io/instigatorx/survng:v2.1-intel
+   docker tag ghcr.io/instigatorx/survng:v2.1-intel survng:local
+   ```
+
+3. Stop the native service, then copy its configuration (all three files) and
+   databases. The database folders are the `database_dir` and
+   `recording_index_dir` in the native `config.json`. When those are empty,
+   the databases are in the recording directory itself; skip the two `cp`
+   lines and leave both settings empty in step 5.
+
+   ```bash
+   sudo systemctl stop survng.service
+   install -d -m 700 docker-data/config docker-data/data docker-data/models
+   install -m 600 /path/to/native/config.json /path/to/native/secrets.json \
+     /path/to/native/secrets.key docker-data/config/
+   cp -a /path/to/native/database docker-data/data/database
+   cp -a /path/to/native/recording-index docker-data/data/recording-index
+   ```
+
+4. Copy the model folders into `docker-data/models`, keeping each `.xml`
+   with its `.bin` and labels, or run the model installer above. Do not copy
+   the old OpenVINO cache.
+
+5. In `docker-data/config/config.json` only, change the paths to container
+   paths: `storage_dir` to `/media`; `database_dir` to `/data/database` and
+   `recording_index_dir` to `/data/recording-index` unless they were empty;
+   `ffmpeg_path` to `/usr/bin/ffmpeg`; `detector.cache_dir` to
+   `/data/openvino-cache`; and every model and labels path to its place under
+   `/models`.
+
+6. The container refuses to start while browser sign-in and API tokens are
+   both off. If the native install had sign-in off, turn it on there first,
+   or set `SURVNG_ALLOW_OPEN_BIND=1` in `.env` for a trusted lab network.
+
+7. Check the merged Compose files, start, and verify:
+
+   ```bash
+   docker compose -f compose.yaml -f compose.intel-gpu.yaml config >/dev/null
+   docker compose -f compose.yaml -f compose.intel-gpu.yaml up -d --no-build
+   curl -fsS http://127.0.0.1:8088/api/health
+   docker compose -f compose.yaml -f compose.intel-gpu.yaml logs --tail=200 survng
+   ```
+
+   Add `-f compose.lxc.yaml` to each command inside an LXC. Check live view,
+   recordings, detection, ONVIF and MQTT before you disable the native unit
+   with `sudo systemctl disable survng.service`.
+
+To switch back:
 
 ```bash
-docker compose \
-  -f compose.yaml \
-  -f compose.intel-gpu.yaml \
-  -f compose.lxc.yaml \
-  down
-
-systemctl start survng.service
+docker compose -f compose.yaml -f compose.intel-gpu.yaml down
+sudo systemctl start survng.service
 ```
 
-The Docker config copy is independent, while the native and Docker deployments
-reuse the same database and recording directories sequentially. Never start both
-at once.
+Both installs use the same recording directory, one at a time. The native
+configuration and databases are unchanged; anything recorded while Docker ran
+is in the Docker copies under `docker-data`.
 
-## Operations
+## Day-to-day commands
 
 ```bash
-docker compose \
-  -f compose.yaml \
-  -f compose.intel-gpu.yaml \
-  -f compose.lxc.yaml \
-  ps
-
-docker compose \
-  -f compose.yaml \
-  -f compose.intel-gpu.yaml \
-  -f compose.lxc.yaml \
-  logs --tail=200 survng
+docker compose -f compose.yaml -f compose.intel-gpu.yaml ps
+docker compose -f compose.yaml -f compose.intel-gpu.yaml logs --tail=200 survng
+docker exec -u survng survng python -m survng.ctl status
 ```
 
-Docker sends `SIGTERM` with a 60-second grace period. The entrypoint first asks
-SurvNG to release ONVIF PullPoint subscriptions, then performs normal shutdown.
-Avoid `docker kill`, which bypasses that cleanup.
-
-See [`docs/docker.md`](../docs/docker.md) for the generic installation,
-backup/upgrade guidance, Docker Desktop differences, and building on another
-host.
+`scripts/update-from-git.sh` pulls the checkout and rebuilds and restarts the
+running deployment with the same Compose files. Stopping the container lets
+SurvNG release its ONVIF subscriptions first; avoid `docker kill`.
