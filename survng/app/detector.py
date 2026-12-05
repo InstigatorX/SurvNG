@@ -21,6 +21,7 @@ from .detector_model_settings import (
     resolve_output_format,
 )
 from .inference_runtime.worker_topology import openvino_latency_compile_config
+from .scene_sample_refs import compact_scene_samples
 
 LOGGER = logging.getLogger(__name__)
 DETECTION_FAILURE_STATUSES = frozenset({"detector_unavailable", "inference_error"})
@@ -1387,4 +1388,5 @@ class OpenVinoDetector:
 
 
 def objects_to_json(objects: list[dict[str, Any]]) -> str:
-    return json.dumps(objects, separators=(",", ":"))
+    """Serialize an incident's objects for storage; scene samples keep ids, not copies."""
+    return json.dumps(compact_scene_samples(objects), separators=(",", ":"))
