@@ -17,7 +17,7 @@ assert.equal(resolveBrowserAppearance("nope", true), "dark");
 
 assert.deepEqual(browserAppearanceChrome("light"), {
   appearance: "light",
-  themeColor: "#edf1f3",
+  themeColor: "#ffffff",
   statusBarStyle: "default",
   colorScheme: "light",
 });
@@ -68,7 +68,7 @@ const lightChrome = applyBrowserAppearance("auto", {
 });
 assert.equal(lightChrome.statusBarStyle, "default");
 assert.equal(documentRef.documentElement.dataset.theme, "auto");
-assert.equal(metas.get("theme-color").getAttribute("content"), "#edf1f3");
+assert.equal(metas.get("theme-color").getAttribute("content"), "#ffffff");
 assert.equal(metas.get("apple-mobile-web-app-status-bar-style").getAttribute("content"), "default");
 
 const directory = dirname(fileURLToPath(import.meta.url));
