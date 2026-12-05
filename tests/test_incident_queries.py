@@ -88,6 +88,13 @@ class IncidentQueryRouterTest(unittest.TestCase):
             self.assertEqual(ranged["day_counts"], {"2026-01-02": 2, "2026-01-01": 1})
             self.assertEqual((ranged["start_day"], ranged["end_day"], ranged["day"]), ("2026-01-01", "2026-01-03", "2026-01-03"))
             self.assertEqual(ranged["end_at"], "2026-01-04T00:00:00+00:00")
+            # A range of one day still answers as a range, with its count.
+            single = IncidentQueryService.search(manager, start_day="2026-01-02", end_day="2026-01-02", time_zone="UTC", event_type="all")
+            self.assertEqual(single["day_counts"], {"2026-01-02": 2})
+            # With a person chosen, days are counted by the incidents' own start.
+            named = SimpleNamespace(events=store, face_identity_observations=lambda ids: [{"event_id": event_id, "person_id": 7} for event_id in ids])
+            by_person = IncidentQueryService.search(named, start_day="2026-01-01", end_day="2026-01-03", time_zone="UTC", event_type="all", person_id="7")
+            self.assertEqual((by_person["total"], by_person["day_counts"]), (3, {"2026-01-02": 2, "2026-01-01": 1}))
             later = IncidentQueryService.search(manager, start_day="2026-01-01", end_day="2026-01-03", time_zone="UTC", event_type="all", offset=1)
             self.assertNotIn("day_counts", later, "only the first page carries the counts")
             for start, end in (("2026-01-03", "2026-01-01"), ("2026-01-01", "2026-02-01")):

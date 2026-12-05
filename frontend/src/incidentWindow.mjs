@@ -48,19 +48,26 @@ export function incidentWindowParams(rangeStart, day) {
   return rangeStart ? { start_day: rangeStart, end_day: day } : { day };
 }
 
+export function incidentDaysText(days) {
+  return `${days} ${days === 1 ? "day" : "days"}`;
+}
+
 // "Fri, Dec 4" for a YYYY-MM-DD key, whatever the browser's time zone.
 export function incidentDayLabel(dateKey, { weekday = "short" } = {}) {
   return new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday, month: "short", day: "numeric" })
     .format(new Date(`${dateKey}T12:00:00Z`));
 }
 
-// Incidents in list order, split into runs of the same local day.
-export function groupIncidentsByDay(incidents, timeZone) {
+// Incidents in list order, split into runs of the same local day. One that
+// began before firstDay and ran into it belongs to firstDay, as the server
+// counts it.
+export function groupIncidentsByDay(incidents, timeZone, firstDay = "") {
   const groups = [];
   for (const incident of incidents) {
     const at = incident?.start_at || incident?.created_at;
     const epoch = at ? Date.parse(at) : NaN;
-    const day = Number.isFinite(epoch) ? dateKeyForTimeZone(epoch, timeZone) : "";
+    const started = Number.isFinite(epoch) ? dateKeyForTimeZone(epoch, timeZone) : "";
+    const day = started && firstDay && started < firstDay ? firstDay : started;
     const last = groups.at(-1);
     if (last && last.day === day) last.incidents.push(incident);
     else groups.push({ day, incidents: [incident] });

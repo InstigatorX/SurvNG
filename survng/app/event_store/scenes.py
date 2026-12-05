@@ -1471,26 +1471,31 @@ class EventStoreSceneMixin:
         alternatives. Zones narrow to the chosen cameras and labels: the zones
         of those cameras, in incidents with those labels.
         """
-        key = (
+        bounds = (
             None if start_epoch is None else float(start_epoch),
             None if end_epoch is None else float(end_epoch),
-            tuple(filter_values(camera_id)),
-            tuple(filter_values(object_label)),
         )
+        cameras, labels = tuple(filter_values(camera_id)), tuple(filter_values(object_label))
+        # The window's facets are kept once; narrowed zones per choice, so a
+        # new choice of cameras or objects asks only for its zones.
+        result = self._cached_scene_facet(bounds, lambda: self._query_scene_incident_facets(
+            start_epoch=start_epoch, end_epoch=end_epoch))
+        if cameras or labels:
+            result = {**result, "zones": self._cached_scene_facet((*bounds, cameras, labels), lambda: self._query_scene_incident_zones(
+                start_epoch=start_epoch, end_epoch=end_epoch, camera_id=camera_id, object_label=object_label))}
+        return {name: list(values) for name, values in result.items()}
+
+    def _cached_scene_facet(self, key, query):
         cache = getattr(self, "_scene_facet_cache", None)
-        if isinstance(cache, dict) and key in cache:
-            return {name: list(values) for name, values in cache[key].items()}
-        result = self._query_scene_incident_facets(start_epoch=start_epoch, end_epoch=end_epoch)
-        if key[2] or key[3]:
-            result = {**result, "zones": self._query_scene_incident_zones(
-                start_epoch=start_epoch, end_epoch=end_epoch, camera_id=camera_id, object_label=object_label)}
         if not isinstance(cache, dict):
             cache = {}
             self._scene_facet_cache = cache
-        if len(cache) > 16:
-            cache.clear()
-        cache[key] = result
-        return {name: list(values) for name, values in result.items()}
+        if key not in cache:
+            if len(cache) > 32:
+                cache.clear()
+            cache[key] = query()
+        value = cache[key]
+        return {name: list(values) for name, values in value.items()} if isinstance(value, dict) else list(value)
 
     def _query_scene_incident_facets(self, *, start_epoch=None, end_epoch=None):
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch)
@@ -1553,10 +1558,10 @@ class EventStoreSceneMixin:
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,
                                           event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review,object_class=object_class)
         with self._connect() as conn:
-            ids=conn.execute("select i.id from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ? offset ?",
+            ids=conn.execute("select i.id,i.start_epoch from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ? offset ?",
                              (*args,max(1,min(int(limit),1000)),max(0,int(offset)))).fetchall()
             if summary_only:
-                return [{"id":row[0],"events":[dict(r) for r in conn.execute(
+                return [{"id":row[0],"start_epoch":row[1],"events":[dict(r) for r in conn.execute(
                     "select e.id,e.camera_id,e.created_at from events e join scene_event_membership m on m.event_id=e.id "
                     "join scene_episodes p on p.id=m.episode_id where p.incident_id=?",(row[0],))]} for row in ids]
             return [self._scene_payload(conn,row[0]) for row in ids]
