@@ -176,7 +176,7 @@ curl -s -G 'http://127.0.0.1:8088/api/incidents/search' \
   --data-urlencode 'limit=20' | python -m json.tool
 ```
 
-`min_confidence` (0 to 1) keeps incidents with a detection at or above that confidence; with `object_label` set, that object must reach it. An incident with no detections (motion only) has none to compare, so a threshold above 0 leaves it out. `camera_id`, `object_label`, `zone` and `person_id` each accept several values separated by commas and match any of them; different filters narrow each other. Inside a value, write a comma as `%2C` and a percent sign as `%25` (before URL encoding). `review=unreviewed` or `review=reviewed` keeps incidents without or with a Reviewed or Nothing here verdict. `compact=true` leaves out each item's per-event list (`event_ids` remains), which is most of a busy incident's card.
+`min_confidence` (0 to 1) keeps incidents with a detection at or above that confidence; with `object_label` set, that object must reach it. An incident with no detections (motion only) has none to compare, so a threshold above 0 leaves it out. `camera_id`, `object_label`, `zone` and `person_id` each accept several values separated by commas and match any of them; different filters narrow each other. Inside a value, write a comma as `%2C` and a percent sign as `%25` (before URL encoding). `review=unreviewed` or `review=reviewed` keeps incidents without or with a Reviewed or Nothing here verdict. `compact=true` leaves out each item's per-event list (`event_ids` remains), which is most of a busy incident's card. `object_class=delivery_vehicle:fedex` keeps incidents with an object of that class (see [Object classes](#object-classes)); several values separated by commas match any of them, and the facets list the classes in use as `object_classes`.
 
 Each item carries `review_verdict` (`reviewed`, `keep`, `nothing_here` or null) and, when its picture is on disk, `image_version`. Passing that value as `s=` to the item's thumbnail or snapshot URL lets the browser keep the response for 30 days (`Cache-Control: private, max-age=2592000, immutable`; see [Access](access.md#sign-out-and-cached-pictures)); without it the image is revalidated on every use. `limit` is capped at 100; page with `offset`.
 
@@ -302,6 +302,85 @@ is named once on the People page. Every route here needs the admin role except
 
 Names also reach incidents (`identities`), search results and MQTT
 `events/identity`.
+
+---
+
+## Object classes
+
+Classifiers name objects from their Smart Search pictures: the built-in
+**Delivery vehicle** classifier tells FedEx, UPS, USPS and Amazon vehicles
+apart (detector label `car`), and an administrator can add classifiers for
+any detector label (for example names of cats) and classes to a classifier.
+Classes the built-in classifier was measured on work at once; any other class
+names objects once it has tags from 2 visits. Reads need the read role, and
+every change needs the admin role. Smart Search must be on;
+`semantic_search.object_classifiers: false` stops the background job.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/object-classifiers` | Classifiers, their classes (measured or tag-trained, tags and visits) and state |
+| POST | `/api/object-classifiers` | Create (`key`, `name`, `labels`, optional `noun`, `background` `auto` or `tagged`, `other_prompts`, `classes`) |
+| PATCH | `/api/object-classifiers/{key}` | Change `name`, `enabled`, `labels`, `noun`, `other_prompts` or `min_side` |
+| DELETE | `/api/object-classifiers/{key}` | Delete it with its tags and results |
+| POST | `/api/object-classifiers/{key}/classes` | Add a class (`key`, `label`, optional `prompts`) |
+| PATCH | `/api/object-classifiers/{key}/classes/{class}` | Change `label`, `prompts` or `position` |
+| DELETE | `/api/object-classifiers/{key}/classes/{class}` | Archive it: it stops naming objects; its tags are kept |
+| POST | `/api/incidents/{incident_id}/objects/{object_id}/class` | Tag an object (`classifier`, `class` or `null` for "Not any of these", `expected_revision`) |
+| DELETE | `/api/incidents/{incident_id}/objects/{object_id}/class?classifier=&expected_revision=` | Remove the object's tags for that classifier |
+
+A tag answers 409 when the incident changed since `expected_revision`, and
+422 when the object has no Smart Search pictures yet.
+
+The **Classifier** page (`/classifier`, administrators) tags many visits at
+once. A visit is an incident, with the classifier's objects in it:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/object-classifiers/{key}/review?limit=&offset=` | Visits the classifier almost named, most likely first, with `total` |
+| POST | `/api/object-classifiers/{key}/visits` | `{"observation_ids": [...]}` (for example Smart Search hits) grouped into visits |
+| GET | `/api/object-classifiers/{key}/tagged?class=&limit=&offset=` | Visits tagged with a class (`class=` empty for "Not any of these") |
+| POST | `/api/object-classifiers/{key}/tags` | `{"class": key or null, "clear": false, "objects": [object_id, ...]}`, up to 100 objects |
+| GET | `/api/object-classifiers/crops/{observation_id}` | An object's picture as JPEG |
+| GET | `/api/object-classifiers/{key}/status` | Training status for the page's status line |
+| GET | `/api/object-classifiers/{key}/ignored?limit=&offset=` | Visits with objects the user ignored |
+| POST | `/api/object-classifiers/{key}/ignored` | `{"objects": [object_id, ...], "ignored": true}` ignores objects (`false` stops), up to 100 |
+
+Each visit is `{incident_id, start_epoch, end_epoch, camera_ids, hint,
+hint_score, objects}`. Each object is `{object_id, crops, tag, class,
+status, hint, hint_score}`, where `tag` is null when the object is untagged
+and `""` for "Not any of these". A bulk tag needs no `expected_revision`. It
+answers with `tagged` (object ids), `failed` (`{object_id, detail}`) and the
+updated classifier.
+
+Ignoring an object ("can't tell") takes it out of the review queue and out of
+training: its tags for the classifier are removed. Tagging it later stops
+ignoring it. Each object in a visit also carries `ignored`, and each
+classifier in the list carries `ignored: {visits}`. The ignore route answers
+like a bulk tag.
+
+The status answers `{state, training_in, scoring, trained_at, named}`.
+`training_in` is the number of seconds until new tags are trained on, or null
+when nothing waits. `scoring` is `{done, fraction}` for the re-walk of past
+crops (estimated by embedding id), or null before the classifier is prepared.
+`named` counts the objects the classifier names per class, without tags, and
+is refreshed at most once a minute.
+
+In incidents, each named object in `scene_objects` carries `classifications`:
+a list of `{classifier, classifier_name, class, label, noun, status, value}`,
+where `status` is `confirmed` (tagged) or `automatic`. The incident carries
+`object_classes` (values such as `delivery_vehicle:fedex`) and its summary
+uses the class ("FedEx vehicle observed"). The object's `label` stays the
+detector's (`car`), so `object_label` filters are unchanged.
+
+When a class reaches or leaves an object of an incident that ended less than
+30 minutes ago, the incident is published again on `events/incidents`, and
+MQTT `events/object_class` carries `{"type": "object_class_update", "action":
+"assigned" | "cleared", "classifier", "classifier_name", "class", "label",
+"noun", "status", "incident_id", "object_id", "event_id", "camera_id",
+"published_at"}`. Like `events/identity`, it is best effort. Classifying
+older incidents (the first run over the archive, or after a classifier
+changes) publishes nothing. A tag publishes the incident on
+`events/incidents` only.
 
 ---
 

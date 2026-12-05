@@ -35,6 +35,18 @@ function ObjectThumb({ object }) {
   </span>;
 }
 
+// An object class from an operator's classifier: "FedEx" when confirmed by a
+// tag, "FedEx?" when worked out automatically.
+function ObjectClassTags({ object }) {
+  const classes = Array.isArray(object.classifications) ? object.classifications : [];
+  return classes.map((item) => {
+    const automatic = item.status !== "confirmed";
+    return <React.Fragment key={item.value}> <span className="story-class-tag"
+      title={`${item.classifier_name}: ${item.label}${automatic ? " (automatic, not confirmed)" : " (confirmed)"}`}>
+      {item.label}{automatic ? "?" : ""}</span></React.Fragment>;
+  });
+}
+
 export function ObjectCards({ objects, selectedId, cameraName, timeZone, identities, objectNames = null, onSelect }) {
   return <div className="story-cards">
     {cardOrder(objects).map((object) => {
@@ -47,7 +59,7 @@ export function ObjectCards({ objects, selectedId, cameraName, timeZone, identit
         aria-pressed={selected} onClick={() => onSelect(selected ? null : object.id)}>
         <ObjectThumb object={object} />
         <span className="story-card-body">
-          <span className="story-card-title">{objectName(object)}{object.kind === "uncertain" ? <> <span className="story-uncertain-tag">uncertain</span></> : null}</span>
+          <span className="story-card-title">{objectName(object)}{object.kind === "uncertain" ? <> <span className="story-uncertain-tag">uncertain</span></> : null}<ObjectClassTags object={object} /></span>
           <span className="story-card-summary">{objectSummary(object, { cameraName, timeZone, identities: cardIdentities })}</span>
         </span>
       </button>;
@@ -168,6 +180,23 @@ export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCor
   </section>;
 }
 
+// Enabled classifiers, fetched once per page for the tagging rows.
+let classifierRequest = null;
+function useObjectClassifiers(enabled) {
+  const [classifiers, setClassifiers] = useState([]);
+  useEffect(() => {
+    if (!enabled) return undefined;
+    let live = true;
+    if (!classifierRequest) {
+      classifierRequest = fetch("/api/object-classifiers").then((response) => (response.ok ? response.json() : { classifiers: [] }))
+        .catch(() => ({ classifiers: [] })).finally(() => { setTimeout(() => { classifierRequest = null; }, 60_000); });
+    }
+    classifierRequest.then((body) => { if (live) setClassifiers(Array.isArray(body?.classifiers) ? body.classifiers : []); });
+    return () => { live = false; };
+  }, [enabled]);
+  return classifiers;
+}
+
 export function CorrectPanel({ incident, object, objects, cameraName, timeZone, canCorrect, onCorrected, onDone }) {
   const [mode, setMode] = useState("");
   const [label, setLabel] = useState(object.label || "");
@@ -178,16 +207,18 @@ export function CorrectPanel({ incident, object, objects, cameraName, timeZone, 
   // Reset only when another object is chosen; a saved correction changes
   // this object's label and must keep its confirmation visible.
   useEffect(() => { setMode(""); setLabel(object.label || ""); setOther(""); setError(""); setNotice(""); }, [object.id]);
+  const classifiers = useObjectClassifiers(canCorrect);
   const cameras = [...new Set(object.intervals.map((interval) => cameraName(interval.camera_id)))];
   const count = object.observation_count || object.observations?.length || 0;
   const others = objects.filter((item) => item.id !== object.id);
-  async function submit(body, done, keepId = null) {
+  async function submit(body, done, keepId = null, request = null) {
     setBusy(true); setError(""); setNotice("");
     try {
-      const response = await fetch(`/api/incidents/${encodeURIComponent(incident.incident_id)}/corrections`, {
+      const response = await (request ? request() : fetch(`/api/incidents/${encodeURIComponent(incident.incident_id)}/corrections`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected_revision: incident.revision, ...body }),
-      });
+      }));
       if (response.status === 409) throw new Error("This incident changed. Its latest evidence is loading; review it and try again.");
+      if (response.status === 422 && request) throw new Error("This object has no Smart Search pictures yet, so it cannot be tagged.");
       if (!response.ok) throw new Error("Could not save the correction. The evidence has not been changed.");
       const detail = await response.json();
       setMode(""); setNotice(done);
@@ -196,6 +227,15 @@ export function CorrectPanel({ incident, object, objects, cameraName, timeZone, 
     finally { setBusy(false); }
   }
   const correctable = canCorrect && incident?.incident_id && Number.isFinite(Number(incident?.revision)) && !String(object.id).startsWith("historical-");
+  const classPath = `/api/incidents/${encodeURIComponent(incident?.incident_id)}/objects/${encodeURIComponent(object.id)}/class`;
+  const tagClass = (classifier, classKey, done) => submit(null, done, null, () => fetch(classPath, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ classifier: classifier.key, class: classKey, expected_revision: incident.revision }),
+  }));
+  const clearClass = (classifier) => submit(null, `${classifier.name} tag removed.`, null, () => fetch(
+    `${classPath}?${new URLSearchParams({ classifier: classifier.key, expected_revision: String(incident.revision) })}`, { method: "DELETE" }));
+  const objectLabel = String(object.label || "").toLowerCase();
+  const applicable = classifiers.filter((classifier) => classifier.enabled && classifier.labels.includes(objectLabel));
   return <section className={`story-context${object.kind === "uncertain" ? " uncertain" : ""}`} aria-label="Correct this object">
     <h2>Correct this object</h2>
     <p>{count === 1 ? "One supporting image" : `${count} supporting images`} from {cameras.join(", ") || "this incident"}.{object.kind === "uncertain" ? " Detector confidence is low, so the label is shown as uncertain." : ""}</p>
@@ -205,6 +245,19 @@ export function CorrectPanel({ incident, object, objects, cameraName, timeZone, 
         <button type="button" aria-expanded={mode === "label"} onClick={() => setMode(mode === "label" ? "" : "label")}>Change label</button>
         {others.length ? <button type="button" aria-expanded={mode === "associate"} onClick={() => setMode(mode === "associate" ? "" : "associate")}>Same as another object</button> : null}
       </div>
+      {applicable.map((classifier) => {
+        const current = (object.classifications || []).find((item) => item.classifier === classifier.key);
+        return <div key={classifier.key} className="story-class-row" role="group" aria-label={classifier.name}>
+          <span className="story-muted small">{classifier.name}{current ? `: ${current.label}${current.status === "confirmed" ? "" : " (automatic)"}` : ""}</span>
+          <div className="story-actions">
+            {classifier.classes.filter((item) => !item.archived).map((item) => <button key={item.key} type="button" disabled={busy}
+              aria-pressed={current?.class === item.key && current?.status === "confirmed"}
+              onClick={() => void tagClass(classifier, item.key, `Tagged ${item.label}.`)}>{item.label}</button>)}
+            <button type="button" disabled={busy} onClick={() => void tagClass(classifier, null, `Tagged as not any of these.`)}>Not any of these</button>
+            <button type="button" className="story-link-button" disabled={busy} onClick={() => void clearClass(classifier)}>Clear tag</button>
+          </div>
+        </div>;
+      })}
       {mode === "label" ? <form className="story-correct-form" onSubmit={(event) => { event.preventDefault(); if (label.trim()) void submit({ operation: "label", object_id: object.id, label: label.trim() }, "Label corrected."); }}>
         <label>New label<input value={label} maxLength={100} onChange={(event) => setLabel(event.target.value)} required /></label>
         <button type="submit" disabled={busy}>{busy ? "Saving…" : "Save label"}</button>

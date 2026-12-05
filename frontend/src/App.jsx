@@ -14,6 +14,7 @@ import "./timeline/investigation.css";
 import "./incidents/incidents.css";
 import "./search/search.css";
 import "./people/people.css";
+import "./classifier/classifier.css";
 import "./property/property.css";
 import "./admin/admin.css";
 import "./shell/responsive.css";
@@ -50,6 +51,7 @@ const pageImporters = {
   timelinePages: () => import("./timeline/TimelinePages.jsx"),
   admin: () => import("./admin/ConfigPage.jsx"),
   people: () => import("./people/PeoplePage.jsx"),
+  classifier: () => import("./classifier/ClassifierPage.jsx"),
   property: () => import("./property/PropertyPage.jsx"),
 };
 const LivePage = lazyExport(pageImporters.live, "LivePage");
@@ -61,6 +63,7 @@ const RecordingsPage = lazyExport(pageImporters.timelinePages, "RecordingsPage")
 const SemanticSearchPage = lazyExport(pageImporters.timelinePages, "SemanticSearchPage");
 const ConfigPage = lazyExport(pageImporters.admin, "ConfigPage");
 const PeoplePage = lazyExport(pageImporters.people, "PeoplePage");
+const ClassifierPage = lazyExport(pageImporters.classifier, "ClassifierPage");
 const PropertyPage = lazyExport(pageImporters.property, "PropertyPage");
 
 // The page's code used to be requested only after the session check came
@@ -198,6 +201,8 @@ function App() {
                   ? <IncidentsPage timeZone={timeZone} canCorrectIncident={!viewer} onRecordingContextChange={setRecordingContext} onAssistantContextChange={setAssistantContext} onAskAssistant={askAssistant} />
                   : workspacePage === "people"
                     ? <PeoplePage timeZone={timeZone} />
+                    : workspacePage === "classifier"
+                    ? <ClassifierPage timeZone={timeZone} canEdit={!viewer} />
                     : workspacePage === "property"
                       ? <PropertyPage canEdit={!viewer} />
                       : workspacePage === "live"

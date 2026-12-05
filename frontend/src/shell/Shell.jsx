@@ -13,6 +13,7 @@ import {
   UserRound,
   Siren,
   Sun,
+  Tags,
   Users,
   Rows3,
   Video,
@@ -31,6 +32,7 @@ export const WORKSPACE_ICONS = Object.freeze({
   exports: Download,
   search: Search,
   people: Users,
+  classifier: Tags,
   admin: Cog,
 });
 

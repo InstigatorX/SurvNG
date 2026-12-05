@@ -7,6 +7,7 @@ export const WORKSPACES = Object.freeze([
   Object.freeze({ id: "exports", label: "Exports", path: "/exports", paths: ["/exports"], legacyRoutes: { "/timeline/exports": "/exports", "/recordings/exports": "/exports" } }),
   Object.freeze({ id: "search", label: "Search", path: "/search", paths: ["/search"], legacyRoutes: { "/recordings/search": "/search" } }),
   Object.freeze({ id: "people", label: "People", path: "/people", paths: ["/people"], legacyRoutes: { "/faces": "/people" } }),
+  Object.freeze({ id: "classifier", label: "Classifier", path: "/classifier", paths: ["/classifier"], legacyRoutes: {} }),
   Object.freeze({ id: "admin", label: "Admin", path: "/admin", paths: ["/admin"], legacyRoutes: { "/config": "/admin" } }),
 ]);
 
@@ -18,6 +19,7 @@ export const DESKTOP_PRIMARY_WORKSPACES = Object.freeze([
   "exports",
   "search",
   "people",
+  "classifier",
 ]);
 
 // Laptop-width top bar: these stay inline, the other desktop workspaces move

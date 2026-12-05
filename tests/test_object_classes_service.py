@@ -1,0 +1,420 @@
+"""Background object classification over stored Smart Search crop vectors."""
+import json
+import sqlite3
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+
+from survng.app.events import EventStore
+from survng.app.object_classes import service as service_module
+from survng.app.object_classes.model import DELIVERY_CLASSES, DELIVERY_OTHER_PROMPTS, OTHER, SIGLIP2_GENERATION
+from survng.app.object_classes.service import ObjectClassificationService
+from survng.app.semantic_search import SemanticEvidence, SemanticIndex, SemanticModelIdentity
+
+BASE = 1780000000
+D = 8
+E = np.eye(D, dtype=np.float32)
+IDENTITY = SemanticModelIdentity("siglip2", *SIGLIP2_GENERATION, D)
+AXIS = {"fedex": 0, "ups": 1, "usps": 2, "amazon": 3, "dhl": 4}
+
+
+def unit(vector):
+    return vector / np.linalg.norm(vector)
+
+
+class FakeSearch:
+    def __init__(self, identity=IDENTITY):
+        self.identity = identity
+        self.prompts = {prompt: E[AXIS[key]] for key, _label, prompts in DELIVERY_CLASSES for prompt in prompts}
+        self.prompts.update({prompt: E[7] for prompt in DELIVERY_OTHER_PROMPTS})
+        self.prompts["a DHL van"] = E[4]
+        self.encoded = 0
+
+    def current_identity(self):
+        return self.identity
+
+    def encode_text_vectors(self, texts):
+        self.encoded += len(texts)
+        return self.identity, np.stack([self.prompts[text] for text in texts])
+
+
+def car(x=10, side=200):
+    return {"label": "car", "confidence": .9, "temporal_observations": 5,
+            "box": {"x1": x, "y1": 10, "x2": x + side, "y2": 10 + side}}
+
+
+class ObjectClassServiceTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.store = EventStore(self.root)
+        self.index = SemanticIndex(self.store.db_path)
+        self.search = FakeSearch()
+        self.enabled = True
+        self.frames = {}
+        self.published = []
+        self.now = BASE + 60
+        self.service = self.make_service()
+
+    def make_service(self):
+        service = ObjectClassificationService(
+            events=self.store, semantic_index=self.index, semantic_search=lambda: self.search,
+            enabled=lambda: self.enabled, storage_dir=self.root,
+            on_changes=self.published.extend, read_frame=self.frames.get, clock=lambda: self.now)
+        # What start() does, without the thread: passes run when the test says.
+        self.index.add_write_listener(service._on_index_write)
+        self.addCleanup(self.index.remove_write_listener, service._on_index_write)
+        service.request_refresh(delay=0.0)
+        return service
+
+    def add(self, seconds=0, objects=None):
+        return self.store.add_event(
+            "drive", "motion", created_at=datetime.fromtimestamp(BASE + seconds, timezone.utc).isoformat(),
+            objects_json=json.dumps(objects or [car()]))
+
+    def observations(self, event):
+        with sqlite3.connect(self.store.db_path) as conn:
+            return [row[0] for row in conn.execute(
+                "select id from scene_observations where event_id=? order by id", (event["id"],))]
+
+    def index_event(self, event, vector, *, side=200, image="snap.jpg"):
+        records = [SemanticEvidence(event["id"], "drive", event["created_at"], "object_crop", f"scene:{oid}",
+                                    image, "car", (0, 0, side, side), observation_id=oid)
+                   for oid in self.observations(event)]
+        self.index.upsert(records, np.stack([vector] * len(records)), IDENTITY)
+
+    def classes(self, event):
+        return self.store.scene_incident(event_id=event["id"])["object_classes"]
+
+    def pending(self):
+        return {item["incident_id"] for item in self.store.scene_pending_notifications()}
+
+    def acknowledge(self):
+        for item in self.store.scene_pending_notifications():
+            self.store.acknowledge_scene_notification(item["incident_id"], item["revision"])
+
+    def fedex(self):
+        return unit(E[0] + 0.3 * E[7])
+
+    def test_first_enable_classifies_the_archive_silently(self):
+        event = self.add()
+        self.index_event(event, self.fedex())
+        self.acknowledge()
+        self.service.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+        self.assertEqual(self.published, [])
+        self.assertEqual(self.pending(), set())
+        self.assertIsNotNone(self.store.object_classifier_cursor(SIGLIP2_GENERATION))
+
+    def test_new_crops_wake_the_job_and_publish_a_live_change(self):
+        self.service.run_once()  # archive walk (empty)
+        event = self.add()
+        self.acknowledge()
+        self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+        self.assertEqual([(p["action"], p["class"], p["label"], p["status"]) for p in self.published],
+                         [("assigned", "fedex", "FedEx", "automatic")])
+        self.assertEqual(self.published[0]["event_id"], event["id"])
+        incident = self.store.scene_incident(event_id=event["id"])
+        self.assertEqual(self.pending(), {incident["id"]})
+        self.assertEqual(self.published[0]["incident_id"], incident["id"])
+
+    def test_old_incident_changes_silently(self):
+        self.service.run_once()
+        event = self.add()
+        self.acknowledge()
+        self.now = BASE + 86400
+        self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+        self.assertEqual(self.published, [])
+        self.assertEqual(self.pending(), set())
+
+    def test_in_place_rewrite_is_rescored_and_deleted_vectors_drop_the_result(self):
+        self.service.run_once()
+        event = self.add()
+        self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.published.clear()
+        # Smart Search rewrites the same row (same id) with a new vector.
+        self.index_event(event, unit(E[1] + 0.3 * E[7]))
+        self.service.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:ups"])
+        self.assertEqual([(p["action"], p["class"]) for p in self.published], [("assigned", "ups")])
+        self.published.clear()
+        self.index.delete_event(event["id"])
+        self.service.run_once()
+        self.assertEqual(self.classes(event), [])
+        self.assertEqual([(p["action"], p["class"]) for p in self.published], [("cleared", "ups")])
+
+    def test_ordinary_small_and_infrared_crops_are_not_named(self):
+        self.service.run_once()
+        plain, small, night = self.add(), self.add(3600), self.add(7200)
+        self.frames["night.jpg"] = np.full((480, 640, 3), 90, np.uint8)
+        self.frames["day.jpg"] = np.dstack([np.full((480, 640), value, np.uint8) for value in (40, 120, 200)])
+        self.index_event(plain, unit(E[7] + 0.1 * E[0]), image="day.jpg")
+        self.index_event(small, self.fedex(), side=40, image="day.jpg")
+        self.index_event(night, self.fedex(), image="night.jpg")
+        self.service.run_once()
+        self.assertEqual(self.classes(plain), [])
+        self.assertEqual(self.classes(small), [])
+        self.assertEqual(self.classes(night), [])
+        results = self.store.object_crop_results(self.observations(night))
+        self.assertEqual({row["class_key"] for row in results.values()}, {OTHER})
+
+    def test_unnamed_crops_store_a_hint_and_ineligible_ones_do_not(self):
+        self.service.run_once()
+        near, small = self.add(), self.add(3600)
+        self.frames["day.jpg"] = np.dstack([np.full((480, 640), value, np.uint8) for value in (40, 120, 200)])
+        leaning = unit(E[0] + 0.985 * E[7])  # FedEx by a margin of ~0.01, below the bar
+        self.index_event(near, leaning, image="day.jpg")
+        self.index_event(small, leaning, side=40, image="day.jpg")
+        self.service.run_once()
+        self.assertEqual(self.classes(near), [])
+        [row] = self.store.object_crop_results(self.observations(near)).values()
+        self.assertEqual(row["hint_class"], "fedex")
+        self.assertGreater(row["hint_score"], 0)
+        [row] = self.store.object_crop_results(self.observations(small)).values()
+        self.assertEqual((row["hint_class"], row["hint_score"]), (OTHER, 0.0))
+        self.assertEqual(self.store.object_class_review("delivery_vehicle", 10, 0)["total"], 1)
+
+    def test_kill_switch_and_missing_smart_search_do_nothing(self):
+        event = self.add()
+        self.index_event(event, self.fedex())
+        self.enabled = False
+        self.service.run_once()
+        self.assertEqual(self.service.state, "disabled")
+        self.assertEqual(self.classes(event), [])
+        self.enabled = True
+        self.search.identity = None
+        self.service.run_once()
+        self.assertEqual(self.service.state, "waiting_for_smart_search")
+        self.assertEqual(self.classes(event), [])
+
+    def test_restart_rewinds_the_cursor(self):
+        self.service.run_once()
+        event = self.add()
+        self.index_event(event, self.fedex())
+        # A crop indexed while the job was down, behind the stored cursor.
+        with sqlite3.connect(self.store.db_path) as conn:
+            last = conn.execute("select max(id) from semantic_embeddings").fetchone()[0]
+        self.store.set_object_classifier_cursor(SIGLIP2_GENERATION, last + 5)
+        restarted = self.make_service()
+        restarted.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+
+    def test_classifier_edit_rescores_and_a_new_class_waits_for_tags(self):
+        self.service.run_once()
+        event = self.add()
+        dhl = unit(E[4] + 0.3 * E[7])
+        self.index_event(event, dhl)
+        self.service.run_once()
+        self.assertEqual(self.classes(event), [])
+        self.assertTrue(self.store.add_object_classifier_class(
+            "delivery_vehicle", {"key": "dhl", "label": "DHL", "prompts": ["a DHL van"]}))
+        self.service.request_refresh(delay=0.0)
+        self.service.run_once()
+        self.assertEqual(self.classes(event), [])  # prompted, unmeasured: needs tags
+        # Archiving FedEx after a FedEx result: rescored away.
+        other = self.add(3600)
+        self.index_event(other, self.fedex())
+        self.service.run_once()
+        self.assertEqual(self.classes(other), ["delivery_vehicle:fedex"])
+        self.store.update_object_classifier_class("delivery_vehicle", "fedex", {}, archive=True)
+        self.service.request_refresh(delay=0.0)
+        self.service.run_once()
+        self.assertEqual(self.classes(other), [])
+        self.assertEqual({row["class_key"] for row in self.store.object_crop_results(self.observations(other)).values()},
+                         {OTHER})
+
+    def test_tags_from_two_visits_teach_a_new_class(self):
+        self.store.add_object_classifier_class("delivery_vehicle", {"key": "dhl", "label": "DHL", "prompts": ["a DHL van"]})
+        self.service.run_once()
+        dhl = unit(E[4] + 0.3 * E[7])
+        tagged = []
+        for visit in range(2):
+            event = self.add(visit * 7200)
+            self.index_event(event, dhl)
+            incident = self.store.scene_incident(event_id=event["id"])
+            object_id = incident["scene_objects"][0]["id"]
+            crops = self.store.object_crops_for_tagging(object_id, ["car"], SIGLIP2_GENERATION)
+            self.assertEqual(self.store.tag_scene_object_class(
+                incident["id"], incident["revision"], object_id, "delivery_vehicle", "dhl", crops,
+                SIGLIP2_GENERATION)[0], "ok")
+            tagged.append(event)
+        background = []
+        for n in range(6):
+            event = self.add(20000 + n * 3600)
+            self.index_event(event, unit(E[7] + 0.05 * E[5 + n % 2]))
+            background.append(event)
+        self.service.request_refresh(delay=0.0)
+        self.service.run_once()
+        fresh = self.add(40000)
+        self.index_event(fresh, dhl)
+        self.service.run_once()
+        self.assertEqual(self.classes(fresh), ["delivery_vehicle:dhl"])
+        self.assertTrue(all(self.classes(event) == [] for event in background))
+        # The probe is stored per set of tags; another refresh reuses it.
+        encoded = self.search.encoded
+        self.service.request_refresh(delay=0.0)
+        self.service.run_once()
+        self.assertEqual(self.search.encoded, encoded)
+
+    def test_listener_failure_does_not_fail_indexing(self):
+        def broken(identity, event_ids):
+            raise RuntimeError("boom")
+
+        self.index.add_write_listener(broken)
+        self.addCleanup(self.index.remove_write_listener, broken)
+        event = self.add()
+        with self.assertLogs("uvicorn.error", level="ERROR"):
+            self.index_event(event, self.fedex())
+        self.assertEqual(len(self.store.object_classifier_crops(SIGLIP2_GENERATION, ["car"], event_ids=[event["id"]])), 1)
+
+    def test_rescore_publishes_live_changes_and_scores_new_crops_between_batches(self):
+        self.service.run_once()
+        events = [self.add(n) for n in range(3)]
+        for event in events:
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.published.clear()
+        self.store.update_object_classifier_class("delivery_vehicle", "fedex", {}, archive=True)
+        self.service.request_refresh(delay=0.0)
+        original = service_module.BATCH_ROWS
+        service_module.BATCH_ROWS = 1
+        self.addCleanup(setattr, service_module, "BATCH_ROWS", original)
+        state = {"rescoring": False, "live_during_rescore": 0}
+        rescore, live = self.service._rescore_pending, self.service._live_work
+
+        def watch_rescore(generation):
+            state["rescoring"] = True
+            try:
+                return rescore(generation)
+            finally:
+                state["rescoring"] = False
+
+        def watch_live(generation):
+            if state["rescoring"]:
+                state["live_during_rescore"] += 1
+            return live(generation)
+
+        self.service._rescore_pending, self.service._live_work = watch_rescore, watch_live
+        arrived = self.add(30)
+        self.index_event(arrived, unit(E[2] + 0.3 * E[7]))
+        self.service.run_once()
+        self.assertGreater(state["live_during_rescore"], 0)
+        self.assertEqual(self.classes(arrived), ["delivery_vehicle:usps"])
+        actions = [(p["action"], p["class"]) for p in self.published]
+        self.assertEqual(actions, [("assigned", "usps")])
+        # Archiving hid FedEx on read at once, so the re-walk's own results
+        # change no object's class and publish nothing.
+
+    def test_failed_prompt_encoding_is_retried(self):
+        event = self.add()
+        self.index_event(event, self.fedex())
+        encode = self.search.encode_text_vectors
+
+        def reloading(texts):
+            raise RuntimeError("semantic search is unavailable")
+
+        self.search.encode_text_vectors = reloading
+        with self.assertRaises(RuntimeError):
+            self.service.run_once()
+        self.assertIsNotNone(self.service._refresh_at)  # another try is due
+        self.search.encode_text_vectors = encode
+        self.service.request_refresh(delay=0.0)
+        self.service.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+
+    def test_thread_classifies_after_a_write_and_stops(self):
+        service = ObjectClassificationService(
+            events=self.store, semantic_index=self.index, semantic_search=lambda: self.search,
+            enabled=lambda: True, storage_dir=self.root, read_frame=lambda path: None, clock=lambda: self.now)
+        service.start()
+        self.addCleanup(service.stop)
+        event = self.add()
+        self.index_event(event, self.fedex())
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not self.classes(event):
+            time.sleep(0.05)
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+        service.stop()
+        self.assertIsNone(service._thread)
+        self.assertEqual(service.state, "stopped")
+        self.assertNotIn(service._on_index_write, self.index._write_listeners)
+
+    def test_stop_mid_rescore_resumes_where_it_stopped(self):
+        self.service.run_once()
+        events = [self.add(n * 3600) for n in range(3)]
+        for event in events:
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.store.update_object_classifier_class("delivery_vehicle", "fedex", {}, archive=True)
+        self.service.request_refresh(delay=0.0)
+        original = service_module.BATCH_ROWS
+        service_module.BATCH_ROWS = 1
+        self.addCleanup(setattr, service_module, "BATCH_ROWS", original)
+        calls = []
+        write = self.store.write_object_crop_results
+
+        def stop_after_first(*args, **kwargs):
+            calls.append(1)
+            self.service._stop.set()
+            return write(*args, **kwargs)
+
+        self.store.write_object_crop_results = stop_after_first
+        self.service.run_once()
+        self.store.write_object_crop_results = write
+        self.assertEqual(len(calls), 1)
+        # Archived classes are hidden on read at once; the stored results
+        # show how far the rescore got.
+        stored = lambda: sorted(  # noqa: E731
+            row["class_key"] for event in events
+            for row in self.store.object_crop_results(self.observations(event)).values())
+        self.assertEqual(stored(), ["", "fedex", "fedex"])
+        self.service._stop.clear()
+        self.service.run_once()
+        self.assertEqual(stored(), ["", "", ""])
+
+
+    def test_training_status_counts_down_and_reports_rescore_progress(self):
+        status = self.service.training_status(1)
+        self.assertEqual(status, {"training_in": 0.0, "scoring": None})  # not prepared yet
+        events = [self.add(n * 3600) for n in range(3)]
+        for event in events:
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.assertEqual(self.service.training_status(1), {"training_in": None, "scoring": {"done": True, "fraction": 1.0}})
+        self.service.request_refresh()
+        self.assertGreater(self.service.training_status(1)["training_in"], 25)
+        # A new scoring key restarts the re-walk; stopped after one batch, it is part way.
+        self.store.update_object_classifier_class("delivery_vehicle", "fedex", {}, archive=True)
+        self.service.request_refresh(delay=0.0)
+        original = service_module.BATCH_ROWS
+        service_module.BATCH_ROWS = 1
+        self.addCleanup(setattr, service_module, "BATCH_ROWS", original)
+        write = self.store.write_object_crop_results
+
+        def stop_after_first(*args, **kwargs):
+            self.service._stop.set()
+            return write(*args, **kwargs)
+
+        self.store.write_object_crop_results = stop_after_first
+        self.service.run_once()
+        self.store.write_object_crop_results = write
+        status = self.service.training_status(1)
+        self.assertIsNone(status["training_in"])
+        self.assertFalse(status["scoring"]["done"])
+        self.assertTrue(0.0 <= status["scoring"]["fraction"] < 1.0, status)
+        self.service._stop.clear()
+        self.service.run_once()
+        self.assertEqual(self.service.training_status(1)["scoring"], {"done": True, "fraction": 1.0})
+
+if __name__ == "__main__":
+    unittest.main()

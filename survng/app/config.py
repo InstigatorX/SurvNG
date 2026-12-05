@@ -269,6 +269,10 @@ class SemanticSearchConfig(BaseModel):
     # Zero-shot person attribute filters over indexed person crops. Offered
     # only for attributes with a calibration for the active model generation.
     person_attributes: bool = True
+    # User-trained object classifiers over indexed crops (Delivery vehicle
+    # and any the operator creates). Off: nothing new is scored; stored
+    # results and tags still show (docs/vehicle-classification-design.md).
+    object_classifiers: bool = True
     # Calibration from scripts/calibrate-semantic-attributes.py report. Empty
     # reads semantic-attributes.json beside the database; a relative path is
     # read from the SurvNG folder.

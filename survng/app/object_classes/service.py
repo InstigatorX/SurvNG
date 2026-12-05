@@ -1,0 +1,627 @@
+"""Background job: name Smart Search object crops with the user's classifiers.
+
+Design: docs/vehicle-classification-design.md. The job runs no image model. It
+scores crop vectors Smart Search has already stored, with text prompts encoded
+by Smart Search's encoder and probes trained on the operator's tags, and writes
+one result per crop and classifier. An object's class is worked out from those
+results when an incident is read (event_store/object_classes.py).
+
+* **Wake.** ``SemanticIndex`` calls back with the event ids it wrote or
+  deleted. Those events are reconciled (in-place upserts keep their row id),
+  then crops past the id cursor are scored and the cursor moves.
+* **Catch-up.** Each start walks again from ``REWIND_ROWS`` before the cursor.
+  With no cursor yet (first enable) the archive is walked silently.
+* **Rescore.** When a classifier's revision, its tags or the generation
+  change, its crops are re-walked in batches, resuming after a stop, with new
+  crops scored between batches.
+* **Publishing.** A result that changes an object's class bumps its incident;
+  a live incident (ended within 30 minutes) is published, others silently.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import queue
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .model import (
+    AUTO_BACKGROUND_LIMIT,
+    AUTO_BACKGROUND_MARGIN,
+    OTHER,
+    RULE_VERSION,
+    ClassifierSpec,
+    Probe,
+    Sample,
+    TextBank,
+    build_text_bank,
+    decide,
+    hint,
+    probe_classes,
+    spec_from_rows,
+    train_probe,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+BATCH_ROWS = 500
+REWIND_ROWS = 2_000
+IDLE_SECONDS = 30.0
+# Tags and classifier edits arrive in bursts, and each settled burst re-walks
+# the classifier's crops: retrain once a tagging session has paused.
+REFRESH_DELAY_SECONDS = 30.0
+# Newest tag samples per class a probe trains on (tags themselves are kept).
+MAX_TRAINING_SAMPLES_PER_CLASS = 400
+ERROR_LOG_INTERVAL_SECONDS = 300.0
+# Newest crops searched for the auto background ("clearly none of these").
+BACKGROUND_POOL_ROWS = 4_000
+MONOCHROME_WIDTH = 320
+MAX_WAKE_EVENTS = 4_096
+
+
+def _decode(blob: bytes) -> np.ndarray:
+    vector = np.frombuffer(blob, dtype=np.float16).astype(np.float32)
+    norm = float(np.linalg.norm(vector))
+    return vector / norm if norm else vector
+
+
+def _min_side(bbox_json: str) -> float:
+    try:
+        x1, y1, x2, y2 = (float(value) for value in json.loads(bbox_json))
+    except (TypeError, ValueError):
+        return 0.0
+    return min(x2 - x1, y2 - y1)
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
+
+
+@dataclass
+class _Prepared:
+    spec: ClassifierSpec
+    text: TextBank | None
+    probe: Probe | None
+    scoring_key: str
+
+
+class ObjectClassificationService:
+    def __init__(
+        self,
+        *,
+        events: Any,
+        semantic_index: Any,
+        semantic_search: Callable[[], Any],
+        enabled: Callable[[], bool],
+        storage_dir: Path,
+        media_storage: Any = None,
+        on_changes: Callable[[list[dict]], None] | None = None,
+        read_frame: Callable[[str], np.ndarray | None] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._events = events
+        self._index = semantic_index
+        self._search = semantic_search
+        self._enabled = enabled
+        self._storage_dir = Path(storage_dir)
+        self._media_storage = media_storage
+        self._on_changes = on_changes
+        self._read_frame = read_frame or self._read_snapshot
+        self._clock = clock
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._woken: "queue.Queue[int]" = queue.Queue(MAX_WAKE_EVENTS)
+        self._overflow = threading.Event()
+        self._refresh_at: float | None = 0.0  # monotonic time a refresh is due
+        self._refresh_lock = threading.Lock()
+        self._generation: tuple[str, str] | None = None
+        self._prepared: dict[int, _Prepared] = {}
+        self._text_cache: dict[tuple, TextBank] = {}
+        self._caught_up = False
+        self._last_error_log = 0.0
+        self.state = "stopped"
+        self.last_error = ""
+        self.scored = 0
+        self.changed_objects = 0
+
+    # Lifecycle -----------------------------------------------------------
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            if not self._stop.is_set():
+                return
+            self._thread.join(30.0)
+            if self._thread.is_alive():
+                LOGGER.warning("object classification did not stop in time; not starting another")
+                return
+        self._stop.clear()
+        self._caught_up = False
+        self._generation = None
+        self.request_refresh(delay=0.0)
+        self._index.add_write_listener(self._on_index_write)
+        self._thread = threading.Thread(target=self._run, name="object-classes", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 30.0) -> None:
+        self._stop.set()
+        self._wake.set()
+        self._index.remove_write_listener(self._on_index_write)
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+            if thread.is_alive():
+                return
+        self._thread = None
+        self.state = "stopped"
+
+    def request_refresh(self, delay: float = REFRESH_DELAY_SECONDS) -> None:
+        """Reload classifiers and tags (after an edit or a tag), debounced."""
+        with self._refresh_lock:
+            due = time.monotonic() + max(0.0, delay)
+            if delay > 0 or self._refresh_at is None:
+                self._refresh_at = due  # a burst keeps pushing it back
+            else:
+                self._refresh_at = min(self._refresh_at, due)
+        self._wake.set()
+
+    def _on_index_write(self, identity: Any, event_ids: Iterable[int]) -> None:
+        for event_id in event_ids:
+            try:
+                self._woken.put_nowait(int(event_id))
+            except queue.Full:
+                # The tail walk still finds new crops; only in-place rewrites
+                # of these events wait for the next start's rewind.
+                self._overflow.set()
+                break
+        self._wake.set()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.run_once()
+            except Exception as exc:  # the loop must survive one bad pass
+                self._log_error(f"object classification pass failed: {exc}")
+                self.state = "error"
+                self._wake.wait(IDLE_SECONDS)
+            timeout = IDLE_SECONDS
+            with self._refresh_lock:
+                if self._refresh_at is not None:
+                    timeout = max(0.05, min(timeout, self._refresh_at - time.monotonic()))
+            if self._woken.empty():
+                self._wake.wait(timeout)
+            self._wake.clear()
+
+    def _log_error(self, message: str) -> None:
+        self.last_error = message
+        now = time.monotonic()
+        if now - self._last_error_log >= ERROR_LOG_INTERVAL_SECONDS:
+            self._last_error_log = now
+            LOGGER.warning("%s", message)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "generation": list(self._generation) if self._generation else None,
+            "classifiers": len(self._prepared),
+            "scored": self.scored,
+            "changed_objects": self.changed_objects,
+            "last_error": self.last_error,
+        }
+
+    def training_status(self, classifier_id: int) -> dict[str, Any]:
+        """Where one classifier's training stands, for the Classifier page.
+
+        ``training_in``: seconds until tags are reloaded and the probe retrained
+        (None when nothing is waiting). ``scoring``: how far the re-walk of past
+        crops under the latest training has got, by embedding id (None before
+        the classifier is prepared).
+        """
+        with self._refresh_lock:
+            due = self._refresh_at
+        training_in = None if due is None else round(max(0.0, due - time.monotonic()), 1)
+        prepared = self._prepared.get(int(classifier_id))
+        generation = self._generation
+        if prepared is None or generation is None:
+            return {"training_in": training_in, "scoring": None}
+        state = self._rescore_state(prepared.spec.id)
+        current = state.get("key") == prepared.scoring_key
+        if current and state.get("done"):
+            return {"training_in": training_in, "scoring": {"done": True, "fraction": 1.0}}
+        after = int(state.get("after") or 0) if current else 0
+        bounds = self._events.semantic_embedding_id_range(generation)
+        fraction = 0.0
+        if bounds is not None and bounds[1] > bounds[0]:
+            fraction = min(1.0, max(0.0, (after - bounds[0]) / (bounds[1] - bounds[0])))
+        return {"training_in": training_in, "scoring": {"done": False, "fraction": round(fraction, 4)}}
+
+    @property
+    def generation(self) -> tuple[str, str] | None:
+        """Generation whose vectors tags are stored under (the loaded encoder's)."""
+        search = self._search()
+        identity = search.current_identity() if search is not None else None
+        if identity is None:
+            return None
+        return (identity.model_fingerprint, identity.preprocessing_fingerprint)
+
+    # One pass --------------------------------------------------------------
+
+    def run_once(self) -> None:
+        if not self._enabled():
+            self.state = "disabled"
+            self._drain_woken()
+            return
+        generation = self.generation
+        if generation is None:
+            self.state = "waiting_for_smart_search"
+            return
+        if generation != self._generation:
+            self._generation = generation
+            self._caught_up = False
+            self.request_refresh(delay=0.0)
+        with self._refresh_lock:
+            refresh_due = self._refresh_at is not None and time.monotonic() >= self._refresh_at
+            if refresh_due:
+                self._refresh_at = None
+        if refresh_due:
+            self.state = "preparing"
+            try:
+                self._prepare(generation)
+            except Exception:
+                # Encoding prompts can fail while Smart Search reloads: try again.
+                self.request_refresh(delay=IDLE_SECONDS)
+                raise
+            if self._stop.is_set():
+                return
+        if not self._prepared:
+            self.state = "idle"
+            self._drain_woken()
+            return
+        self.state = "scoring"
+        if not self._caught_up:
+            self._prune_orphans()
+            cursor = self._events.object_classifier_cursor(generation)
+            if cursor is None:
+                # First enable: the archive is classified without publishing.
+                # The walk scores every crop with every classifier as it is
+                # now, so it is their rescore too; an interrupted walk resumes
+                # from its cursor at the next start.
+                for item in self._prepared.values():
+                    self._save_rescore_state(item.spec.id, item.scoring_key, 0, True)
+                if not self._tail_walk(generation, 0, silent=True):
+                    return
+            elif not self._tail_walk(generation, max(0, cursor - REWIND_ROWS), silent=False):
+                return
+            self._caught_up = True
+        if not self._rescore_pending(generation):
+            return  # stopped mid-walk; resumes at the next start
+        self._live_work(generation)
+        self.state = "idle"
+
+    def _live_work(self, generation: tuple[str, str]) -> None:
+        """Woken events and new crops: the work that may publish."""
+        woken = self._drain_woken()
+        if woken:
+            self._reconcile_events(generation, woken)
+        cursor = self._events.object_classifier_cursor(generation) or 0
+        self._tail_walk(generation, cursor, silent=False)
+
+    def _drain_woken(self) -> list[int]:
+        events: set[int] = set()
+        while True:
+            try:
+                events.add(self._woken.get_nowait())
+            except queue.Empty:
+                break
+        if self._overflow.is_set():
+            # Some woken events were dropped: rewind the tail walk once more.
+            # An in-place rewrite of a crop older than the rewind is missed
+            # until a classifier changes or the crop is written again.
+            self._overflow.clear()
+            self._caught_up = False
+        return sorted(events)
+
+    # Preparation -----------------------------------------------------------
+
+    def _prepare(self, generation: tuple[str, str]) -> None:
+        prepared: dict[int, _Prepared] = {}
+        for classifier, classes in self._events.object_classifier_rows(include_disabled=False):
+            spec = spec_from_rows(classifier, classes)
+            if not spec.classes:
+                continue
+            text = self._text_bank(spec, generation)
+            samples = self._events.object_classifier_samples(spec.id, generation)
+            training_key = _digest([generation, spec.revision, [
+                (row["class_key"], row["observation_id"], row["created_at"]) for row in samples]])
+            probe = self._probe(spec, generation, text, samples, training_key)
+            scoring_key = _digest([generation, spec.revision, training_key, probe is not None, RULE_VERSION])
+            prepared[spec.id] = _Prepared(spec, text, probe, scoring_key)
+        self._prepared = prepared
+
+    def _text_bank(self, spec: ClassifierSpec, generation: tuple[str, str]) -> TextBank | None:
+        prompts = tuple((item.key, item.prompts) for item in spec.classes if item.prompts)
+        if not prompts:
+            return None
+        key = (generation, prompts, spec.other_prompts)
+        bank = self._text_cache.get(key)
+        if bank is None:
+            search = self._search()
+
+            def encode(texts: Sequence[str]) -> np.ndarray:
+                identity, vectors = search.encode_text_vectors(texts)
+                if (identity.model_fingerprint, identity.preprocessing_fingerprint) != generation:
+                    raise RuntimeError("Smart Search changed model while prompts were encoded")
+                return vectors
+
+            bank = build_text_bank(spec, encode)
+            if len(self._text_cache) > 64:
+                self._text_cache.clear()
+            self._text_cache[key] = bank
+        return bank
+
+    def _probe(
+        self, spec: ClassifierSpec, generation: tuple[str, str], text: TextBank | None,
+        rows: Sequence[Mapping[str, Any]], training_key: str,
+    ) -> Probe | None:
+        stored = self._events.object_classifier_probe(spec.id, generation)
+        if stored is not None:
+            meta = json.loads(stored["classes_json"])
+            if meta.get("training_key") == training_key:
+                return Probe.from_blob(stored["weights_blob"], stored["classes_json"]) if stored["weights_blob"] else None
+        newest: dict[str, list[Mapping[str, Any]]] = {}
+        for row in reversed(rows):  # rows are oldest first
+            kept = newest.setdefault(str(row["class_key"]), [])
+            if len(kept) < MAX_TRAINING_SAMPLES_PER_CLASS:
+                kept.append(row)
+        samples = [Sample(str(row["class_key"]), _decode(row["embedding_blob"]), float(row["captured_epoch"]))
+                   for kept in newest.values() for row in reversed(kept)]
+        classes = probe_classes(spec, samples)
+        probe = None
+        if classes:
+            background = None
+            if spec.background == "auto" and text is not None and text.usable:
+                background = self._background(spec, generation, text, {str(row["observation_id"]) for row in rows})
+            probe = train_probe(classes, samples, background)
+        # A probe trained once per set of tags: the background pool keeps
+        # moving, and a retrain per pass would rescore the archive each time.
+        if probe is None:
+            meta = json.dumps({"classes": [], "dimensions": 0, "training_key": training_key})
+            self._events.save_object_classifier_probe(spec.id, generation, spec.revision, b"", meta)
+        else:
+            blob, meta = probe.to_blob()
+            meta = json.dumps({**json.loads(meta), "training_key": training_key})
+            self._events.save_object_classifier_probe(spec.id, generation, spec.revision, blob, meta)
+        return probe
+
+    def _background(
+        self, spec: ClassifierSpec, generation: tuple[str, str], text: TextBank, tagged: set[str],
+    ) -> np.ndarray | None:
+        pool = [row for row in self._events.recent_object_crop_vectors(generation, spec.labels, BACKGROUND_POOL_ROWS)
+                if str(row["observation_id"]) not in tagged and _min_side(row["bbox_json"]) >= spec.min_side]
+        if not pool:
+            return None
+        vectors = np.stack([_decode(row["embedding_blob"]) for row in pool])
+        _best, margins = text.margins(vectors)
+        chosen = vectors[margins < AUTO_BACKGROUND_MARGIN][:AUTO_BACKGROUND_LIMIT]
+        return chosen if len(chosen) else None
+
+    # Scoring ---------------------------------------------------------------
+
+    def _score(
+        self, generation: tuple[str, str], crops: Sequence[Mapping[str, Any]], prepared: Sequence[_Prepared],
+    ) -> list[dict]:
+        """One result row per (crop, applicable classifier)."""
+        if not crops or not prepared:
+            return []
+        vectors = np.stack([_decode(row["embedding_blob"]) for row in crops])
+        monochrome: dict[str, bool] = {}
+        rows: list[dict] = []
+        for item in prepared:
+            spec = item.spec
+            positions = [i for i, crop in enumerate(crops) if spec.applies_to(crop["object_label"])]
+            if not positions:
+                continue
+            decisions = decide(spec, vectors[positions], item.text, item.probe, generation=generation)
+            for position, decision in zip(positions, decisions):
+                crop = crops[position]
+                key = decision.class_key
+                hint_class, hint_score = hint(spec, decision)
+                # Ineligible crops are neither named nor offered for review.
+                if (key or hint_class) and (
+                        _min_side(crop["bbox_json"]) < spec.min_side
+                        # infrared: unmeasured, and colour is the evidence
+                        or self._is_monochrome(str(crop["image_path"]), monochrome)):
+                    key, hint_class, hint_score = OTHER, OTHER, 0.0
+                rows.append({
+                    "observation_id": str(crop["observation_id"]), "classifier_id": spec.id, "class_key": key,
+                    "embedding_created_at": str(crop["created_at"]),
+                    "model_fingerprint": generation[0], "preprocessing_fingerprint": generation[1],
+                    "classifier_revision": spec.revision,
+                    "hint_class": hint_class, "hint_score": round(hint_score, 4),
+                })
+        self.scored += len(rows)
+        return rows
+
+    def _is_monochrome(self, image_path: str, cache: dict[str, bool]) -> bool:
+        if image_path not in cache:
+            from ..scene_activity_evidence import frame_is_monochrome
+
+            frame = self._read_frame(image_path) if image_path else None
+            if frame is not None and frame.ndim >= 2 and frame.shape[1] > MONOCHROME_WIDTH:
+                import cv2
+
+                height = max(1, round(frame.shape[0] * MONOCHROME_WIDTH / frame.shape[1]))
+                frame = cv2.resize(frame, (MONOCHROME_WIDTH, height), interpolation=cv2.INTER_AREA)
+            # A missing snapshot skips the check (design note, eligibility).
+            cache[image_path] = frame is not None and frame_is_monochrome(frame)
+        return cache[image_path]
+
+    def _read_snapshot(self, image_path: str) -> np.ndarray | None:
+        import cv2
+
+        from ..incident_utils import event_snapshot_path
+
+        try:
+            path = event_snapshot_path(self._storage_dir, {"snapshot_path": image_path}, self._media_storage)
+        except (FileNotFoundError, PermissionError):
+            return None
+        return cv2.imread(str(path))
+
+    def _write(self, rows: Sequence[Mapping[str, Any]], removed: Sequence[tuple[str, int]], *, silent: bool) -> None:
+        existing = self._events.object_crop_results(sorted({str(row["observation_id"]) for row in rows}))
+        changed = [
+            row for row in rows
+            if (current := existing.get((row["observation_id"], int(row["classifier_id"])))) is None
+            or current["class_key"] != row["class_key"]
+            or current["embedding_created_at"] != row["embedding_created_at"]
+            or current["model_fingerprint"] != row["model_fingerprint"]
+            or current["hint_class"] != row.get("hint_class", OTHER)
+            or abs(float(current["hint_score"]) - float(row.get("hint_score", 0.0))) > 1e-4
+        ]
+        if not changed and not removed:
+            return
+        changes = self._events.write_object_crop_results(changed, removed=removed, now_epoch=self._clock(), silent=silent)
+        self.changed_objects += len(changes)
+        live = [item for item in changes if item["live"]]
+        if live and self._on_changes is not None:
+            try:
+                self._on_changes(self._publications(live))
+            except Exception as exc:
+                self._log_error(f"object class publication failed: {exc}")
+
+    def _publications(self, changes: Sequence[Mapping[str, Any]]) -> list[dict]:
+        """events/object_class payloads: one per classifier whose class changed."""
+        names = {item.spec.key: item.spec for item in self._prepared.values()}
+        published_at = datetime.now(timezone.utc).isoformat()
+        result = []
+        for change in changes:
+            before, after = change["before"], change["after"]
+            for classifier_key in sorted(set(before) | set(after)):
+                old, new = before.get(classifier_key), after.get(classifier_key)
+                if old == new:
+                    continue
+                action, (class_key, status) = ("assigned", new) if new else ("cleared", old)
+                spec = names.get(classifier_key)
+                labels = {item.key: item.label for item in spec.classes} if spec else {}
+                result.append({
+                    "type": "object_class_update", "action": action, "active": action == "assigned",
+                    "classifier": classifier_key, "classifier_name": spec.name if spec else classifier_key,
+                    "class": class_key, "label": labels.get(class_key, class_key),
+                    "noun": spec.noun if spec else "", "status": status,
+                    "incident_id": change["incident_id"], "object_id": change["object_id"],
+                    "event_id": int(change["event_id"]), "camera_id": change["camera_id"],
+                    "published_at": published_at,
+                })
+        return result
+
+    # Walks -----------------------------------------------------------------
+
+    def _labels(self, prepared: Iterable[_Prepared]) -> set[str]:
+        return {label.lower() for item in prepared for label in item.spec.labels}
+
+    def _tail_walk(self, generation: tuple[str, str], after_id: int, *, silent: bool) -> bool:
+        """Score crops past ``after_id`` and move the cursor; False if stopped."""
+        prepared = list(self._prepared.values())
+        labels = self._labels(prepared)
+        while not self._stop.is_set():
+            crops = self._events.object_classifier_crops(generation, labels, after_id=after_id, limit=BATCH_ROWS)
+            if not crops:
+                return True
+            self._write(self._score(generation, crops, prepared), (), silent=silent)
+            after_id = int(crops[-1]["id"])
+            current = self._events.object_classifier_cursor(generation) or 0
+            if after_id > current:
+                self._events.set_object_classifier_cursor(generation, after_id)
+            if len(crops) < BATCH_ROWS:
+                return True
+        return False
+
+    def _reconcile_events(self, generation: tuple[str, str], event_ids: Sequence[int]) -> None:
+        prepared = list(self._prepared.values())
+        crops = self._events.object_classifier_crops(generation, self._labels(prepared), event_ids=event_ids)
+        rows = self._score(generation, crops, prepared)
+        scored = {(row["observation_id"], int(row["classifier_id"])) for row in rows}
+        removed = [(str(row["observation_id"]), int(row["classifier_id"]))
+                   for row in self._events.object_crop_results_for_events(event_ids)
+                   if (str(row["observation_id"]), int(row["classifier_id"])) not in scored]
+        self._write(rows, removed, silent=False)
+
+    def _rescore_pending(self, generation: tuple[str, str]) -> bool:
+        """Re-walk the classifiers whose scoring changed; False if stopped."""
+        pending: dict[int, int] = {}
+        for item in self._prepared.values():
+            state = self._rescore_state(item.spec.id)
+            if state.get("key") != item.scoring_key:
+                pending[item.spec.id] = 0
+            elif not state.get("done"):
+                pending[item.spec.id] = int(state.get("after") or 0)
+        while pending and not self._stop.is_set():
+            start = min(pending.values())
+            batch = [self._prepared[cid] for cid, after in pending.items() if after <= start]
+            crops = self._events.object_classifier_crops(generation, self._labels(batch), after_id=start, limit=BATCH_ROWS)
+            if crops:
+                # The live rule decides: a recent incident whose class changes
+                # is published, and the archive changes silently.
+                self._write(self._score(generation, crops, batch), [], silent=False)
+            last = int(crops[-1]["id"]) if crops else start
+            done = len(crops) < BATCH_ROWS
+            for item in batch:
+                self._save_rescore_state(item.spec.id, item.scoring_key, last, done)
+                if done:
+                    pending.pop(item.spec.id)
+                else:
+                    pending[item.spec.id] = last
+            if pending and self._caught_up:
+                # A long re-walk must not hold up new crops.
+                self._live_work(generation)
+        return not pending
+
+    def _rescore_state(self, classifier_id: int) -> dict:
+        raw = self._events.object_classifier_meta(f"rescore:{classifier_id}")
+        try:
+            return json.loads(raw) if raw else {}
+        except ValueError:
+            return {}
+
+    def _save_rescore_state(self, classifier_id: int, key: str, after: int, done: bool) -> None:
+        self._events.set_object_classifier_meta(
+            f"rescore:{classifier_id}", json.dumps({"key": key, "after": after, "done": done}))
+
+    def _prune_orphans(self) -> None:
+        while not self._stop.is_set():
+            orphans = self._events.orphaned_object_crop_results(BATCH_ROWS)
+            if not orphans:
+                return
+            self._events.write_object_crop_results([], removed=orphans, now_epoch=self._clock(), silent=True)
+            if len(orphans) < BATCH_ROWS:
+                return
+
+    # Tagging ---------------------------------------------------------------
+
+    def crop_jpeg(self, image_path: str, bbox_json: str) -> bytes | None:
+        """JPEG of a tagged crop for the management page; None if unavailable."""
+        import cv2
+
+        frame = self._read_frame(image_path) if image_path else None
+        if frame is None:
+            return None
+        try:
+            x1, y1, x2, y2 = (int(round(float(value))) for value in json.loads(bbox_json))
+        except (TypeError, ValueError):
+            return None
+        height, width = frame.shape[:2]
+        x1, x2 = max(0, x1), min(width, x2)
+        y1, y2 = max(0, y1), min(height, y2)
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            return None
+        ok, encoded = cv2.imencode(".jpg", frame[y1:y2, x1:x2], [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        return encoded.tobytes() if ok else None

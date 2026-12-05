@@ -1,0 +1,525 @@
+"""Object classes in the event store: read-time rule, payload, filter, publishing."""
+import json
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+
+from survng.app.event_store.object_classes import LIVE_SECONDS
+from survng.app.events import EventStore
+from survng.app.incident_titles import incident_title_facts
+from survng.app.object_classes.model import DELIVERY_CLASSES, OTHER, SIGLIP2_GENERATION
+from survng.app.semantic_search import SemanticEvidence, SemanticIndex, SemanticModelIdentity
+
+BASE = 1780000000
+IDENTITY = SemanticModelIdentity("siglip2", *SIGLIP2_GENERATION, 8)
+
+
+def car(x=10, **extra):
+    return {"label": "car", "confidence": .9, "temporal_observations": 5,
+            "box": {"x1": x, "y1": 10, "x2": x + 200, "y2": 210}, **extra}
+
+
+class ObjectClassStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.store = EventStore(self.root)
+        self.index = SemanticIndex(self.store.db_path)
+        self.delivery = self.classifier_id("delivery_vehicle")
+
+    def classifier_id(self, key):
+        return next(row["id"] for row, _ in self.store.object_classifier_rows() if row["key"] == key)
+
+    def add(self, seconds=0, objects=None, camera="drive"):
+        return self.store.add_event(
+            camera, "motion", created_at=datetime.fromtimestamp(BASE + seconds, timezone.utc).isoformat(),
+            objects_json=json.dumps(objects if objects is not None else [car()]))
+
+    def incident(self, event):
+        return self.store.scene_incident(event_id=event["id"])
+
+    def observations(self, event):
+        with sqlite3.connect(self.store.db_path) as conn:
+            return [row[0] for row in conn.execute(
+                "select id from scene_observations where event_id=? order by id", (event["id"],))]
+
+    def result(self, observation_id, class_key, classifier_id=None, *, created="t1", now=None, silent=False):
+        return self.store.write_object_crop_results([{
+            "observation_id": observation_id, "classifier_id": classifier_id or self.delivery, "class_key": class_key,
+            "embedding_created_at": created, "model_fingerprint": SIGLIP2_GENERATION[0],
+            "preprocessing_fingerprint": SIGLIP2_GENERATION[1], "classifier_revision": 0,
+        }], now_epoch=BASE + 10 * 86400 if now is None else now, silent=silent)
+
+    def index_crops(self, event, label="car", side=200):
+        """Store a crop vector per observation of the event, as Smart Search does."""
+        observations = self.observations(event)
+        records = [SemanticEvidence(event["id"], "drive", event["created_at"], "object_crop", f"scene:{oid}",
+                                    "snap.jpg", label, (0, 0, side, side), observation_id=oid)
+                   for oid in observations]
+        self.index.upsert(records, np.eye(8, dtype=np.float32)[:len(records)], IDENTITY)
+        return observations
+
+    def tag(self, incident, object_id, class_key, observation_ids):
+        samples = [{"observation_id": oid, "camera_id": "drive", "captured_epoch": BASE, "embedding_blob": b"\0\0"}
+                   for oid in observation_ids]
+        return self.store.tag_scene_object_class(
+            incident["id"], incident["revision"], object_id, "delivery_vehicle", class_key, samples, SIGLIP2_GENERATION)
+
+    # Seeding ---------------------------------------------------------------
+
+    def test_delivery_classifier_is_seeded_once_and_a_deleted_one_stays_deleted(self):
+        rows = self.store.object_classifier_rows()
+        self.assertEqual([row["key"] for row, _ in rows], ["delivery_vehicle"])
+        classes = rows[0][1]
+        self.assertEqual([c["key"] for c in classes], [key for key, _, _ in DELIVERY_CLASSES])
+        self.assertTrue(all(c["measured_fingerprint"] for c in classes))
+        self.assertTrue(self.store.delete_object_classifier("delivery_vehicle"))
+        self.assertEqual(EventStore(self.root).object_classifier_rows(), [])
+
+    def test_no_classifier_is_created_for_other_labels(self):
+        self.add(objects=[{"label": "cat", "confidence": .9, "temporal_observations": 5,
+                           "box": {"x1": 1, "y1": 1, "x2": 90, "y2": 90}}])
+        self.assertEqual([row["key"] for row, _ in self.store.object_classifier_rows()], ["delivery_vehicle"])
+
+    # Read-time rule ----------------------------------------------------------
+
+    def test_crop_result_names_the_object_in_payload_summary_filter_and_facets(self):
+        event = self.add()
+        observation = self.observations(event)[0]
+        changes = self.result(observation, "fedex")
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["after"], {"delivery_vehicle": ("fedex", "automatic")})
+        incident = self.incident(event)
+        subject = incident["scene_objects"][0]
+        self.assertEqual(subject["label"], "car")
+        self.assertEqual(subject["classifications"], [{
+            "classifier": "delivery_vehicle", "classifier_name": "Delivery vehicle", "class": "fedex",
+            "label": "FedEx", "noun": "vehicle", "status": "automatic", "value": "delivery_vehicle:fedex",
+        }])
+        self.assertNotIn("score", json.dumps(subject["classifications"]))
+        self.assertEqual(incident["object_classes"], ["delivery_vehicle:fedex"])
+        self.assertEqual(incident["summary"], "FedEx vehicle observed")
+        self.assertEqual(incident["labels"], ["car"])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 1)
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups"), 0)
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups,delivery_vehicle:fedex"), 1)
+        self.assertEqual(self.store.count_scene_incidents(object_label="car"), 1)
+        self.assertEqual([i["id"] for i in self.store.list_scene_incident_cards(object_class="delivery_vehicle:fedex")],
+                         [incident["id"]])
+        self.assertEqual(self.store.scene_incident_facets()["object_classes"], ["delivery_vehicle:fedex"])
+
+    def test_bounded_facets_list_only_classes_in_the_window(self):
+        early, late = self.add(), self.add(86400)
+        self.result(self.observations(early)[0], "fedex")
+        self.result(self.observations(late)[0], "ups")
+        self.assertEqual(self.store.scene_incident_facets(start_epoch=BASE - 10, end_epoch=BASE + 3600)["object_classes"],
+                         ["delivery_vehicle:fedex"])
+        self.assertEqual(self.store.scene_incident_facets(start_epoch=BASE + 80000)["object_classes"],
+                         ["delivery_vehicle:ups"])
+        self.assertEqual(self.store.scene_incident_facets()["object_classes"],
+                         ["delivery_vehicle:fedex", "delivery_vehicle:ups"])
+
+    def test_unclassified_objects_read_as_before(self):
+        incident = self.incident(self.add())
+        self.assertNotIn("classifications", incident["scene_objects"][0])
+        self.assertEqual(incident["object_classes"], [])
+        self.assertEqual(incident["summary"], "Car observed")
+
+    def test_conflicting_crop_results_name_nothing(self):
+        event = self.add(objects=[car()])
+        second = self.add(1, objects=[car()])
+        incident = self.incident(event)
+        self.assertEqual(self.incident(second)["id"], incident["id"])
+        self.assertEqual(len(incident["scene_objects"]), 1)
+        first_obs, second_obs = self.observations(event)[0], self.observations(second)[0]
+        self.result(first_obs, "fedex")
+        self.result(second_obs, "ups")
+        incident = self.incident(event)
+        self.assertNotIn("classifications", incident["scene_objects"][0])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups"), 0)
+        # An empty ("none of these") result is not a conflict.
+        self.result(second_obs, OTHER)
+        self.assertEqual(self.incident(event)["object_classes"], ["delivery_vehicle:fedex"])
+
+    def test_associate_and_separate_change_the_class_with_no_extra_writes(self):
+        event = self.add(objects=[car(10), car(600)])
+        incident = self.incident(event)
+        self.assertEqual(len(incident["scene_objects"]), 2)
+        by_object = {}
+        with sqlite3.connect(self.store.db_path) as conn:
+            for oid, object_id in conn.execute("select id, object_id from scene_observations where event_id=?", (event["id"],)):
+                by_object[object_id] = oid
+        first, second = (by_object[s["id"]] for s in incident["scene_objects"])
+        self.result(first, "fedex")
+        self.result(second, "ups")
+        self.assertEqual(self.incident(event)["object_classes"], ["delivery_vehicle:fedex", "delivery_vehicle:ups"])
+        incident = self.incident(event)
+        joined = self.store.correct_scene_incident(incident["id"], incident["revision"], {
+            "operation": "associate", "object_ids": [s["id"] for s in incident["scene_objects"]]})
+        # One object whose crops disagree: no class, and the filter agrees.
+        self.assertEqual(joined["object_classes"], [])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
+        separated = self.store.correct_scene_incident(joined["id"], joined["revision"], {
+            "operation": "separate", "observation_ids": [second]})
+        self.assertEqual(separated["object_classes"], ["delivery_vehicle:fedex", "delivery_vehicle:ups"])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups"), 1)
+
+    def test_tags_win_and_not_any_of_these_and_clear(self):
+        event = self.add()
+        observation = self.observations(event)[0]
+        self.result(observation, "fedex")
+        incident = self.incident(event)
+        object_id = incident["scene_objects"][0]["id"]
+        outcome, revision = self.tag(incident, object_id, "ups", [observation])
+        self.assertEqual(outcome, "ok")
+        self.assertGreater(revision, incident["revision"])
+        incident = self.incident(event)
+        self.assertEqual(incident["scene_objects"][0]["classifications"][0]["class"], "ups")
+        self.assertEqual(incident["scene_objects"][0]["classifications"][0]["status"], "confirmed")
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups"), 1)
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
+
+        self.assertEqual(self.tag(incident, object_id, OTHER, [observation])[0], "ok")
+        incident = self.incident(event)
+        self.assertNotIn("classifications", incident["scene_objects"][0])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups"), 0)
+
+        self.assertEqual(self.tag(incident, object_id, None, [])[0], "ok")
+        incident = self.incident(event)
+        self.assertEqual(incident["scene_objects"][0]["classifications"][0]["status"], "automatic")
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 1)
+
+    def test_tag_needs_the_current_revision_and_an_object_of_the_incident(self):
+        event = self.add()
+        observation = self.observations(event)[0]
+        incident = self.incident(event)
+        object_id = incident["scene_objects"][0]["id"]
+        stale = {**incident, "revision": incident["revision"] - 1}
+        self.assertEqual(self.tag(stale, object_id, "ups", [observation])[0], "conflict")
+        self.assertEqual(self.tag(incident, "not-an-object", "ups", [observation])[0], "missing")
+        self.assertEqual(self.tag(incident, object_id, "dhl", [observation])[0], "missing")
+        self.assertEqual(self.store.object_classifier_samples(self.delivery, SIGLIP2_GENERATION), [])
+
+    def test_effective_label_decides_whether_a_classifier_applies(self):
+        event = self.add()
+        self.result(self.observations(event)[0], "fedex")
+        incident = self.incident(event)
+        corrected = self.store.correct_scene_incident(incident["id"], incident["revision"], {
+            "operation": "label", "object_id": incident["scene_objects"][0]["id"], "label": "dog"})
+        self.assertNotIn("classifications", corrected["scene_objects"][0])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
+
+    def test_archived_class_and_disabled_classifier_name_nothing(self):
+        event = self.add()
+        self.result(self.observations(event)[0], "fedex")
+        before = self.incident(event)["revision"]
+        self.assertTrue(self.store.update_object_classifier_class("delivery_vehicle", "fedex", {}, archive=True))
+        incident = self.incident(event)
+        self.assertGreater(incident["revision"], before)
+        self.assertEqual(incident["object_classes"], [])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
+        self.assertEqual(self.store.scene_incident_facets()["object_classes"], [])
+        fedex = next(prompts for key, _label, prompts in DELIVERY_CLASSES if key == "fedex")
+        self.assertTrue(self.store.add_object_classifier_class(
+            "delivery_vehicle", {"key": "fedex", "label": "FedEx", "prompts": list(fedex)}))
+        self.assertEqual(self.incident(event)["object_classes"], ["delivery_vehicle:fedex"])
+        # Restoring an archived built-in class keeps it measured.
+        restored = next(c for c in dict((row["key"], cls) for row, cls in self.store.object_classifier_rows())[
+            "delivery_vehicle"] if c["key"] == "fedex")
+        self.assertTrue(restored["measured_fingerprint"])
+        self.assertTrue(self.store.update_object_classifier("delivery_vehicle", {"enabled": False}))
+        self.assertEqual(self.incident(event)["object_classes"], [])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
+
+    def test_new_class_on_an_existing_classifier_is_not_measured(self):
+        self.assertTrue(self.store.add_object_classifier_class(
+            "delivery_vehicle", {"key": "dhl", "label": "DHL", "prompts": ["a DHL van"]}))
+        classes = {c["key"]: c for c in dict(
+            (row["key"], cls) for row, cls in self.store.object_classifier_rows())["delivery_vehicle"]}
+        self.assertEqual(classes["dhl"]["measured_fingerprint"], "")
+        with self.assertRaises(ValueError):
+            self.store.add_object_classifier_class("delivery_vehicle", {"key": "dhl", "label": "DHL"})
+
+    def test_generic_classifier_for_another_label(self):
+        cats = self.store.create_object_classifier({
+            "key": "cats", "name": "Cats", "labels": ["cat"], "noun": "", "background": "tagged",
+            "classes": [{"key": "tom", "label": "Tom"}]})
+        event = self.add(objects=[{"label": "cat", "confidence": .9, "temporal_observations": 5,
+                                   "box": {"x1": 1, "y1": 1, "x2": 90, "y2": 90}}])
+        observation = self.observations(event)[0]
+        # A delivery result on a cat is ignored: that classifier is for cars.
+        self.result(observation, "fedex")
+        self.assertEqual(self.incident(event)["object_classes"], [])
+        self.result(observation, "tom", cats)
+        incident = self.incident(event)
+        self.assertEqual(incident["object_classes"], ["cats:tom"])
+        self.assertEqual(incident["summary"], "Tom cat observed")
+
+    # Publishing --------------------------------------------------------------
+
+    def test_live_change_publishes_and_older_or_silent_change_does_not(self):
+        event = self.add()
+        observation = self.observations(event)[0]
+        incident = self.incident(event)
+        end = datetime.fromisoformat(incident["end_at"]).timestamp()
+        for item in self.store.scene_pending_notifications():
+            self.store.acknowledge_scene_notification(item["incident_id"], item["revision"])
+        pending = lambda: {item["incident_id"] for item in self.store.scene_pending_notifications()}  # noqa: E731
+        published = pending()
+        self.assertEqual(published, set())
+
+        changes = self.result(observation, "fedex", now=end + LIVE_SECONDS + 60)
+        self.assertFalse(changes[0]["live"])
+        self.assertEqual(pending(), published)
+
+        changes = self.result(observation, "ups", now=end + 60, silent=True)
+        self.assertFalse(changes[0]["live"])
+        self.assertEqual(pending(), published)
+
+        changes = self.result(observation, "usps", now=end + 60)
+        self.assertTrue(changes[0]["live"])
+        self.assertIn(incident["id"], pending())
+        # The same class again changes nothing and bumps nothing.
+        revision = self.incident(event)["revision"]
+        self.assertEqual(self.result(observation, "usps", now=end + 60, created="t2"), [])
+        self.assertEqual(self.incident(event)["revision"], revision)
+
+    def test_unconfirmed_incident_is_never_live(self):
+        event = self.add()
+        incident = self.incident(event)
+        end = datetime.fromisoformat(incident["end_at"]).timestamp()
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update scene_incidents set state='unconfirmed' where id=?", (incident["id"],))
+        changes = self.result(self.observations(event)[0], "fedex", now=end + 60)
+        self.assertEqual(len(changes), 1)
+        self.assertFalse(changes[0]["live"])
+
+    def test_tag_needs_a_classifier_for_the_objects_label(self):
+        event = self.add(objects=[{"label": "person", "confidence": .9, "temporal_observations": 5,
+                                   "box": {"x1": 1, "y1": 1, "x2": 90, "y2": 190}}])
+        observation = self.observations(event)[0]
+        incident = self.incident(event)
+        object_id = incident["scene_objects"][0]["id"]
+        self.assertEqual(self.tag(incident, object_id, "fedex", [observation])[0], "not_applicable")
+        self.assertEqual(self.store.object_classifier_samples(self.delivery, SIGLIP2_GENERATION), [])
+
+    def test_filter_is_fast_to_plan_on_candidates(self):
+        from survng.app.event_store.object_classes import object_class_filter_sql
+        clause, args = object_class_filter_sql(["delivery_vehicle:fedex"])
+        with sqlite3.connect(self.store.db_path) as conn:
+            plan = " | ".join(row[3] for row in conn.execute(
+                "explain query plan select count(*) from scene_incidents i where " + clause, args))
+        # Candidates come from the class index, not a walk of every result.
+        self.assertIn("object_crop_classes_class (classifier_id=? AND class_key=?)", plan)
+
+    def test_empty_results_skip_the_class_work(self):
+        event = self.add()
+        observation = self.observations(event)[0]
+        calls = []
+        original = self.store._object_classes
+        self.store._object_classes = lambda conn, objects: calls.append(list(objects)) or original(conn, objects)
+        self.assertEqual(self.result(observation, OTHER), [])
+        self.assertEqual(calls, [[], []])
+        self.assertEqual(len(self.result(observation, "fedex")), 1)
+        self.assertEqual(len(self.result(observation, OTHER)), 1)  # replacing a named result counts
+
+    def test_title_facts_carry_no_class(self):
+        event = self.add()
+        self.result(self.observations(event)[0], "fedex")
+        facts = json.dumps(incident_title_facts(self.incident(event), {"drive": "Drive"}))
+        self.assertNotIn("FedEx", facts)
+        self.assertNotIn("fedex", facts)
+
+    # Crops -------------------------------------------------------------------
+
+    def test_crops_for_tagging_and_orphaned_results(self):
+        event = self.add()
+        observations = self.index_crops(event)
+        incident = self.incident(event)
+        object_id = incident["scene_objects"][0]["id"]
+        crops = self.store.object_crops_for_tagging(object_id, ["car"], SIGLIP2_GENERATION)
+        self.assertEqual([crop["observation_id"] for crop in crops], observations)
+        self.assertEqual(crops[0]["min_side"], 200)
+        self.assertEqual(len(self.store.object_classifier_crops(SIGLIP2_GENERATION, ["car"], event_ids=[event["id"]])), 1)
+        self.assertEqual(self.store.object_classifier_crops(SIGLIP2_GENERATION, ["cat"], event_ids=[event["id"]]), [])
+        self.result(observations[0], "fedex")
+        self.assertEqual(self.store.orphaned_object_crop_results(), [])
+        self.index.delete_event(event["id"])
+        self.assertEqual(self.store.orphaned_object_crop_results(), [(observations[0], self.delivery)])
+
+    def test_classifier_delete_removes_its_rows(self):
+        event = self.add()
+        observation = self.observations(event)[0]
+        self.result(observation, "fedex")
+        self.assertTrue(self.store.delete_object_classifier("delivery_vehicle"))
+        self.assertEqual(self.store.object_crop_results([observation]), {})
+        self.assertEqual(self.incident(event)["object_classes"], [])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
+
+    # Classifier page -------------------------------------------------------
+
+    def hinted(self, observation_id, hint, score, class_key=OTHER):
+        return self.store.write_object_crop_results([{
+            "observation_id": observation_id, "classifier_id": self.delivery, "class_key": class_key,
+            "embedding_created_at": "t1", "model_fingerprint": SIGLIP2_GENERATION[0],
+            "preprocessing_fingerprint": SIGLIP2_GENERATION[1], "classifier_revision": 0,
+            "hint_class": hint, "hint_score": score}], now_epoch=BASE + 10 * 86400)
+
+    def test_hint_columns_are_added_to_an_existing_results_table(self):
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("drop table object_crop_classes")
+            conn.execute("create table object_crop_classes (observation_id text not null, classifier_id integer not null, "
+                         "class_key text not null, embedding_created_at text not null, model_fingerprint text not null, "
+                         "preprocessing_fingerprint text not null, classifier_revision integer not null, "
+                         "scored_at text not null, primary key (observation_id, classifier_id))")
+            conn.execute("insert into object_crop_classes values('o1',1,'fedex','t','m','p',0,'s')")
+        store = EventStore(self.root)
+        with sqlite3.connect(store.db_path) as conn:
+            row = conn.execute("select class_key, hint_class, hint_score from object_crop_classes").fetchone()
+            indexes = {r[1] for r in conn.execute("pragma index_list(object_crop_classes)")}
+        self.assertEqual(row, ("fedex", "", 0.0))
+        self.assertIn("object_crop_classes_hint", indexes)
+
+    def test_review_lists_almost_named_visits_most_likely_first(self):
+        weak, strong, named, tagged, unconfirmed = (self.add(i * 3600) for i in range(5))
+        for event in (weak, strong, named, tagged, unconfirmed):
+            self.index_crops(event)
+        self.hinted(self.observations(weak)[0], "ups", 0.3)
+        self.hinted(self.observations(strong)[0], "fedex", 0.9)
+        self.hinted(self.observations(named)[0], "ups", 0.8)
+        self.result(self.observations(named)[0], "ups")
+        self.hinted(self.observations(tagged)[0], "ups", 0.8)
+        incident = self.incident(tagged)
+        self.tag(incident, incident["scene_objects"][0]["id"], OTHER, self.observations(tagged))
+        self.hinted(self.observations(unconfirmed)[0], "ups", 0.8)
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update scene_incidents set state='unconfirmed' where id=?", (self.incident(unconfirmed)["id"],))
+
+        review = self.store.object_class_review("delivery_vehicle", 10, 0)
+        self.assertEqual(review["total"], 2)
+        self.assertEqual([v["incident_id"] for v in review["visits"]],
+                         [self.incident(strong)["id"], self.incident(weak)["id"]])
+        first = review["visits"][0]
+        self.assertEqual((first["hint"], first["hint_score"]), ("fedex", 0.9))
+        [obj] = first["objects"]
+        self.assertEqual((obj["tag"], obj["class"], obj["hint"]), (None, None, "fedex"))
+        self.assertEqual([c["observation_id"] for c in obj["crops"]], self.observations(strong))
+        self.assertEqual(self.store.object_class_review("delivery_vehicle", 1, 1)["visits"][0]["incident_id"],
+                         self.incident(weak)["id"])
+        self.assertTrue(self.store.object_class_review("delivery_vehicle", 1, 0)["has_more"])
+        self.assertFalse(review["has_more"])
+        self.assertIsNone(self.store.object_class_review("nope", 10, 0))
+        # An archived class is no longer offered.
+        self.assertTrue(self.store.update_object_classifier_class("delivery_vehicle", "fedex", {}, archive=True))
+        self.assertEqual(self.store.object_class_review("delivery_vehicle", 10, 0)["total"], 1)
+
+    def test_visits_group_hits_by_incident_and_report_tags(self):
+        first, second = self.add(), self.add(3600, objects=[car(), car(400)])
+        self.index_crops(first)
+        hits = self.index_crops(second)
+        self.result(self.observations(first)[0], "ups")
+        visits = self.store.object_class_visits("delivery_vehicle", [hits[1], self.observations(first)[0], hits[0], "nope"])
+        self.assertEqual([v["incident_id"] for v in visits], [self.incident(second)["id"], self.incident(first)["id"]])
+        self.assertEqual(len(visits[0]["objects"]), 2)
+        self.assertEqual((visits[1]["objects"][0]["class"], visits[1]["objects"][0]["status"]), ("ups", "automatic"))
+
+        incident = self.incident(first)
+        object_id = incident["scene_objects"][0]["id"]
+        # The Classifier page tags without an expected revision.
+        samples = [{"observation_id": self.observations(first)[0], "camera_id": "drive", "captured_epoch": BASE,
+                    "embedding_blob": b"\0\0", "crop_jpeg": b"jpeg"}]
+        self.assertEqual(self.store.tag_scene_object_class(incident["id"], None, object_id, "delivery_vehicle",
+                                                           "fedex", samples, SIGLIP2_GENERATION)[0], "ok")
+        self.assertEqual(self.store.scene_object_incident(object_id), (incident["id"], "active"))
+        tagged = self.store.object_class_tagged("delivery_vehicle", "fedex", 10, 0)
+        self.assertEqual((tagged["total"], tagged["visits"][0]["objects"][0]["tag"]), (1, "fedex"))
+        self.assertEqual(self.store.object_class_tagged("delivery_vehicle", OTHER, 10, 0)["total"], 0)
+        self.assertEqual(self.store.object_crop_image_source(self.observations(first)[0]), {"crop_jpeg": b"jpeg"})
+        self.assertEqual(json.loads(self.store.object_crop_image_source(hits[0])["bbox_json"]), [0, 0, 200, 200])
+
+    def test_review_and_search_skip_objects_whose_crops_are_never_shown(self):
+        shown, faint = self.add(), self.add(3600)
+        for event in (shown, faint):
+            self.index_crops(event)
+            self.hinted(self.observations(event)[0], "ups", 0.5)
+        with sqlite3.connect(self.store.db_path) as conn:
+            # Below the camera's confidence threshold: never shown, so never tagged or named.
+            conn.execute("update scene_observations set payload_json=json_set(payload_json,'$.confidence',0.3,"
+                         "'$.confidence_threshold',0.7,'$.confidence_eligible',0) where event_id=?", (faint["id"],))
+        review = self.store.object_class_review("delivery_vehicle", 10, 0)
+        self.assertEqual([v["incident_id"] for v in review["visits"]], [self.incident(shown)["id"]])
+        self.assertEqual(review["total"], 1)
+        visits = self.store.object_class_visits("delivery_vehicle", self.observations(faint) + self.observations(shown))
+        self.assertEqual([v["incident_id"] for v in visits], [self.incident(shown)["id"]])
+
+    def test_ignored_objects_leave_the_review_queue_and_go_with_their_classifier(self):
+        event = self.add()
+        self.index_crops(event)
+        self.hinted(self.observations(event)[0], "ups", 0.5)
+        object_id = self.incident(event)["scene_objects"][0]["id"]
+        self.assertTrue(self.store.set_object_class_ignored("delivery_vehicle", object_id, True))
+        self.assertTrue(self.store.set_object_class_ignored("delivery_vehicle", object_id, True))  # once only
+        self.assertFalse(self.store.set_object_class_ignored("nope", object_id, True))
+        self.assertEqual(self.store.object_class_review("delivery_vehicle", 10, 0)["total"], 0)
+        self.assertEqual(self.store.object_class_ignored_visits(), {self.delivery: 1})
+        [visit] = self.store.object_class_ignored("delivery_vehicle", 10, 0)["visits"]
+        self.assertTrue(visit["objects"][0]["ignored"])
+        self.assertTrue(self.store.delete_object_classifier("delivery_vehicle"))
+        with sqlite3.connect(self.store.db_path) as conn:
+            self.assertEqual(conn.execute("select count(*) from object_classifier_ignored").fetchone()[0], 0)
+
+    def test_review_statements_stay_on_the_objects_rows(self):
+        event = self.add()
+        self.index_crops(event)
+        self.hinted(self.observations(event)[0], "ups", 0.5)
+        statements = []
+        original = self.store._connect
+
+        def recording():
+            conn = original()
+            conn.set_trace_callback(statements.append)
+            return conn
+        self.store._connect = recording
+        self.assertEqual(self.store.object_class_review("delivery_vehicle", 10, 0)["total"], 1)
+        self.store._connect = original
+        with sqlite3.connect(self.store.db_path) as conn:
+            for statement in statements:
+                if not statement.lstrip().lower().startswith(("select", "with")):
+                    continue
+                plan = " | ".join(row[3] for row in conn.execute("explain query plan " + statement))
+                # Never a walk of every result or sample of the classifier.
+                self.assertNotIn("object_crop_classes_class", plan, statement)
+                self.assertNotIn("object_classifier_samples_class", plan, statement)
+
+    def test_tagged_lists_relabelled_objects_but_not_unconfirmed_incidents(self):
+        relabelled, unconfirmed = self.add(), self.add(3600)
+        for event in (relabelled, unconfirmed):
+            self.index_crops(event)
+            incident = self.incident(event)
+            self.assertEqual(self.tag(incident, incident["scene_objects"][0]["id"], "ups", self.observations(event))[0], "ok")
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update scene_objects set label_override='truck' where id=?",
+                         (self.incident(relabelled)["scene_objects"][0]["id"],))
+            conn.execute("update scene_incidents set state='unconfirmed' where id=?", (self.incident(unconfirmed)["id"],))
+        tagged = self.store.object_class_tagged("delivery_vehicle", "ups", 10, 0)
+        self.assertEqual([v["incident_id"] for v in tagged["visits"]], [self.incident(relabelled)["id"]])
+        self.assertEqual(self.store.scene_object_incident(self.incident(unconfirmed)["scene_objects"][0]["id"])[1],
+                         "unconfirmed")
+
+    def test_review_query_uses_the_hint_index(self):
+        with sqlite3.connect(self.store.db_path) as conn:
+            plan = " | ".join(row[3] for row in conn.execute(
+                "explain query plan select observation_id from object_crop_classes r "
+                "where r.classifier_id=? and r.hint_class!=''", (self.delivery,)))
+        self.assertIn("object_crop_classes_hint", plan)
+
+
+if __name__ == "__main__":
+    unittest.main()

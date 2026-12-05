@@ -34,6 +34,7 @@ from .scenes import EventStoreSceneMixin
 from .scene_acquisition import EventStoreSceneAcquisitionMixin
 from .scene_admission import EventStoreSceneAdmissionMixin
 from .scene_review import EventStoreSceneReviewMixin
+from .object_classes import EventStoreObjectClassMixin
 from .scene_tracking import EventStoreSceneTrackingMixin
 from .scene_context import EventStoreSceneContextMixin
 from .incident_reviews import EventStoreIncidentReviewMixin
@@ -74,6 +75,7 @@ class EventStore(
     EventStoreMotionIntelligenceMixin,
     EventStoreSceneContextMixin,
     EventStoreIncidentReviewMixin,
+    EventStoreObjectClassMixin,
 ):
     SNAPSHOT_SIZE_WRITE_BATCH = 50
     SNAPSHOT_REFERENCE_WRITE_BATCH = 50
@@ -128,6 +130,7 @@ class EventStore(
         self._init_gallery_db()
         self._init_scene_db()
         self._init_incident_review_db()
+        self._init_object_class_db()
         with self._connect() as conn:
             self._init_scene_tracking_schema(conn)
         self._init_best_cover_db()

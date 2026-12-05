@@ -634,3 +634,39 @@ export function mergeIncidentHead(previous, head, total = Infinity) {
   const oldest = previous.findLastIndex((item) => ids.has(String(item.id)));
   return [...fresh, ...previous.slice(oldest + 1).filter((item) => !ids.has(String(item.id)))];
 }
+
+// The Class filter: values are "classifier:class". With objects chosen, only
+// classes of classifiers that work on one of those objects apply. A classifier
+// the page knows nothing about (its list failed to load) always applies.
+function incidentClassApplies(value, classifiers, objects) {
+  if (!objects.length) return true;
+  const classifier = classifiers.get(String(value).split(":")[0]);
+  return !classifier || (classifier.labels || []).some((label) => objects.includes(String(label).toLowerCase()));
+}
+
+// Options for the Class filter: the day's classes, narrowed by the chosen objects,
+// named as the classifier names them ("UPS"; "UPS · Delivery vehicle" when
+// several classifiers appear).
+export function incidentClassOptions(values, classifiers, objectFilter) {
+  const byKey = new Map((classifiers || []).map((item) => [item.key, item]));
+  const objects = incidentFilterValues(objectFilter).map((label) => label.toLowerCase());
+  const several = new Set((values || []).map((value) => String(value).split(":")[0])).size > 1;
+  return (values || []).filter((value) => incidentClassApplies(value, byKey, objects)).map((value) => {
+    const text = String(value);
+    const split = text.indexOf(":");
+    const classifierKey = split < 0 ? text : text.slice(0, split);
+    const classKey = split < 0 ? "" : text.slice(split + 1);
+    const classifier = byKey.get(classifierKey);
+    const label = classifier?.classes?.find((item) => item.key === classKey)?.label || (classKey || text).replaceAll("_", " ");
+    return { value: text, label: several && classifier?.name ? `${label} · ${classifier.name}` : label };
+  });
+}
+
+// The Class filter after the objects change: a class that no longer applies is dropped,
+// since no incident could match both.
+export function pruneIncidentClassFilter(classFilter, classifiers, objectFilter) {
+  const byKey = new Map((classifiers || []).map((item) => [item.key, item]));
+  const objects = incidentFilterValues(objectFilter).map((label) => label.toLowerCase());
+  const kept = incidentFilterValues(classFilter).filter((value) => incidentClassApplies(value, byKey, objects));
+  return kept.length ? kept.sort().map(encodeIncidentFilterValue).join(",") : "all";
+}

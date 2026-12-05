@@ -191,11 +191,11 @@ class SceneIncidentTest(unittest.TestCase):
         self.store.correct_scene_incident(incident["id"], incident["revision"],
             {"operation":"label", "object_id":subject["id"], "label":"cat"})
         self.assertEqual(self.store.scene_incident_facets(start_epoch=1780000010, end_epoch=1780000030),
-                         {"camera_ids":["upper-garage"], "labels":["cat", "dog"], "zones":["front", "side"]})
+                         {"camera_ids":["upper-garage"], "labels":["cat", "dog"], "zones":["front", "side"], "object_classes":[]})
         self.assertEqual(self.store.scene_incident_facets(start_epoch=1780000200),
-                         {"camera_ids":[], "labels":[], "zones":[]})
+                         {"camera_ids":[], "labels":[], "zones":[], "object_classes":[]})
         self.assertEqual(self.store.scene_incident_facets(),
-                         {"camera_ids":["gate", "upper-garage"], "labels":["car", "cat", "dog"], "zones":["front", "road", "side"]})
+                         {"camera_ids":["gate", "upper-garage"], "labels":["car", "cat", "dog"], "zones":["front", "road", "side"], "object_classes":[]})
 
     def test_incident_cards_keep_zones_that_are_not_on_the_cover(self):
         driveway = self.add(objects=[person(label="car", zones=["Driveway"], confidence=.9, temporal_observations=2)])

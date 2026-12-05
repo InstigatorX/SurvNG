@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import {
+  IGNORED, addProgressSample, classifierSections, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
+  selectedObjectIds, timeLeftText, trainingStatusLine, visitErrors, visitState, withoutTagged,
+} from "../src/classifierPage.mjs";
+
+const CLASSES = [{ key: "ups", label: "UPS" }, { key: "fedex", label: "FedEx" }];
+const DELIVERY = { name: "Delivery vehicle" };
+
+// Search hits: object crops on the classifier's labels, in rank order, once each.
+assert.deepEqual(hitObservationIds([
+  { evidence: { observation_id: "o2", object_label: "car" } },
+  { evidence: { observation_id: "o1", object_label: "Car" } },
+  { evidence: { observation_id: "o2", object_label: "car" } },
+  { evidence: { observation_id: "o3", object_label: "person" } },
+  { evidence: { observation_id: null, object_label: "car" } },
+], ["car"]), ["o2", "o1"]);
+
+// "Not any of these" in the classifier's words.
+assert.equal(notLabel(DELIVERY), "Not a delivery vehicle");
+assert.equal(notLabel({ name: "Animal" }), "Not an animal");
+assert.equal(notLabel({}), "None of these");
+
+// One line per visit: tag, then class, then hint; the guess is the one-click answer.
+const object = (extra) => ({ object_id: "a", tag: null, class: null, status: null, ...extra });
+assert.deepEqual(visitState({ objects: [object({ tag: "ups" })] }, CLASSES, DELIVERY), { kind: "tagged", key: "ups", guess: null, text: "Tagged UPS" });
+assert.equal(visitState({ objects: [object({ tag: "" })] }, CLASSES, DELIVERY).text, "Tagged: not a delivery vehicle");
+assert.deepEqual(visitState({ objects: [object({ class: "fedex", status: "automatic" })] }, CLASSES).text, "Probably FedEx");
+assert.equal(visitState({ objects: [object({ class: "fedex", status: "confirmed" })] }, CLASSES).text, "Named FedEx");
+assert.deepEqual(visitState({ hint: "ups", objects: [object({})] }, CLASSES), { kind: "hint", key: "ups", guess: "ups", text: "Looks like UPS" });
+assert.equal(visitState({ hint: "dhl", objects: [object({})] }, CLASSES).kind, "none"); // archived class: no guess
+assert.equal(visitState({ objects: [object({})] }, CLASSES).kind, "none");
+assert.deepEqual(visitState({ hint: "ups", objects: [object({ ignored: true, class: "ups" })] }, CLASSES), { kind: "ignored", key: null, guess: null, text: "Ignored" });
+assert.equal(visitState({ objects: [object({ ignored: true, tag: "ups" })] }, CLASSES).kind, "tagged"); // a tag wins
+assert.deepEqual([...defaultSelection([{ incident_id: "x", objects: [object({ ignored: true })] }])], []);
+
+// Selection: tagged visits start unticked; objects are listed once.
+const visits = [
+  { incident_id: "i1", objects: [object({ object_id: "a" }), object({ object_id: "b" })] },
+  { incident_id: "i2", objects: [object({ object_id: "c", tag: "ups" })] },
+];
+assert.deepEqual([...defaultSelection(visits)], ["i1"]);
+assert.deepEqual(selectedObjectIds(visits, new Set(["i1", "i2"])), ["a", "b", "c"]);
+assert.deepEqual(withoutTagged(visits, ["a", "b"]).map((visit) => visit.incident_id), ["i2"]);
+assert.deepEqual(withoutTagged(visits, ["a"]).map((visit) => visit.incident_id), ["i1", "i2"]);
+
+// Progress strip: one chip per class, then "not any of these".
+const chips = progressChips({
+  name: "Delivery vehicle", min_visits: 2, other_tags: { visits: 1 }, ignored: { visits: 3 },
+  classes: [
+    { key: "ups", label: "UPS", visits: 5, in_probe: true, prompts: ["a UPS delivery truck"] },
+    { key: "usps", label: "USPS", visits: 0, in_probe: false, prompts: [] },
+    { key: "dhl", label: "DHL", visits: 2, in_probe: false, prompts: [] },
+    { key: "old", label: "Old", archived: true },
+  ],
+});
+assert.deepEqual(chips.map((chip) => [chip.key, chip.text, chip.learned, chip.prompt]), [
+  ["ups", "Learning from 5 visits", true, "a UPS delivery truck"],
+  ["usps", "0 of 2 visits", false, "USPS"],
+  ["dhl", "2 visits · updating", false, "DHL"],
+  ["", "1 visit", false, ""],
+  [IGNORED, "3 visits", false, ""],
+]);
+assert.equal(chips.at(-2).label, "Not a delivery vehicle");
+assert.equal(chips.at(-1).label, "Ignored");
+assert.deepEqual(chips.map((chip) => chip.named), ["", "", "", "", ""]); // no status yet
+const counted = progressChips({ name: "Delivery vehicle", classes: [{ key: "ups", label: "UPS" }, { key: "usps", label: "USPS" }] }, { ups: 605, usps: 1 });
+assert.deepEqual(counted.map((chip) => chip.named), ["605 vehicles named", "1 vehicle named", "", ""]);
+
+// Status line: countdown, then training, then the re-walk with its estimate, then done.
+const line = (status, options) => trainingStatusLine({ state: "idle", training_in: null, scoring: null, trained_at: null, ...status }, options);
+assert.equal(trainingStatusLine(null), null);
+assert.deepEqual(line({ training_in: 19.2 }), { kind: "busy", text: "New tags · training in 20 s" });
+assert.equal(line({ training_in: 0 }).text, "Training on the new tags…");
+assert.equal(line({ state: "preparing" }).text, "Training on the new tags…");
+assert.equal(line({ state: "scoring", scoring: { done: false, fraction: 0.6249 } }).text, "Updating past visits · 62%");
+assert.equal(line({ state: "scoring", scoring: { done: false, fraction: 0.62 } }, { secondsLeft: 480 }).text, "Updating past visits · 62% · about 8 min left");
+assert.deepEqual(line({ scoring: { done: true, fraction: 1 }, trained_at: "T" }, { timeText: (value) => `at ${value}` }),
+  { kind: "done", text: "Up to date · trained at T" });
+assert.equal(line({ state: "disabled" }).kind, "warn");
+assert.equal(line({ state: "waiting_for_smart_search" }).text, "Waiting for Smart Search to load");
+
+// Estimate from the recent pace; a drop starts again; no estimate until it moves.
+let samples = addProgressSample([], 0.5, 0);
+assert.equal(remainingSeconds(samples), null);
+samples = addProgressSample(samples, 0.5, 15000);
+assert.equal(remainingSeconds(samples), null);
+samples = addProgressSample(samples, 0.6, 30000);
+assert.equal(Math.round(remainingSeconds(samples)), 120); // 0.1 per 30 s, 0.4 left
+assert.deepEqual(addProgressSample(samples, 0.05, 45000), [{ fraction: 0.05, at: 45000 }]);
+assert.equal(addProgressSample(Array.from({ length: 30 }, (_, n) => ({ fraction: n / 100, at: n })), 0.5, 99).length, 20);
+assert.equal(timeLeftText(30), "about a minute left");
+assert.equal(timeLeftText(480), "about 8 min left");
+assert.equal(timeLeftText(3 * 3600), "about 3 h left");
+assert.equal(timeLeftText(null), "");
+
+// Polls sooner while a retrain is about to start.
+assert.equal(nextStatusPoll({ training_in: null }), 15000);
+assert.equal(nextStatusPoll({ training_in: 4 }), 5000);
+assert.equal(nextStatusPoll({ training_in: 0 }), 2000);
+assert.equal(nextStatusPoll({ training_in: 30 }), 15000);
+
+// Sub-sections by object label.
+assert.deepEqual(classifierSections([{ key: "d", labels: ["car"] }, { key: "c", labels: ["cat"] }, { key: "e", labels: ["car"] }])
+  .map((section) => [section.title, section.classifiers.map((item) => item.key)]), [["Car", ["d", "e"]], ["Cat", ["c"]]]);
+
+// A failed tag shows on its own card; a later success clears it; untouched cards keep theirs.
+const errors = visitErrors(new Map([["i9", "old"], ["i2", "old"]]), visits, [{ object_id: "b", detail: "this object has no Smart Search crops yet" }]);
+assert.deepEqual([...errors], [["i9", "old"], ["i1", "Could not tag: this object has no Smart Search crops yet"]]);
+assert.deepEqual([...visitErrors(errors, [visits[0]], [])], [["i9", "old"]]);
+
+console.log("classifier page tests passed");
