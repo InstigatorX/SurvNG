@@ -1,277 +1,191 @@
 # HTTP API
 
-SurvNG exposes an HTTP API used by the browser UI and by automations. This page is the operator-friendly map of those endpoints. Interactive OpenAPI docs are also available at `/docs` on the SurvNG host when the service is running (with your configured `base_path` prefix, for example `/survng/docs`).
+This page maps SurvNG's HTTP API, used by the browser interface and by integrations. It supports the [Integrations](guide/integrations.md) guide page. The running server also publishes an OpenAPI schema with every parameter at `/docs` (for example `http://host:8088/survng/docs`); treat that schema as authoritative for request and response fields.
 
 ## Conventions
 
-- Base URL example: `http://127.0.0.1:8088`
-- If `base_path` is `/survng`, browser URLs look like `http://host:8088/survng/...`
-- Unprefixed `/api/...` routes remain available to local clients
-- JSON request and response bodies unless a path ends with `.jpg`, `.mp4`, or `.m3u8`
-- Timestamps are generally ISO 8601; some recording endpoints use Unix epoch seconds
+- Paths work with or without the web base path: `http://host:8088/survng/api/health` and `http://host:8088/api/health` reach the same route.
+- Bodies are JSON unless the path ends in `.jpg`, `.mp4`, `.m3u8` or `.m4s`.
+- Times are ISO 8601, except recording routes that use Unix epoch seconds (`epoch`, `start_epoch`, `end_epoch`).
+- `/api/` responses are `Cache-Control: no-store` unless a route sets its own caching.
 
-### Authentication
+## Authentication
 
-Browser users and API tokens are optional and off by default.
+Both browser sign-in and API tokens are off by default; then every route is open. Once either is on, every route except the public ones below needs a credential:
 
-#### Browser sessions
+- Browser: the `survng_session` cookie from `POST /api/auth/login`, plus the `X-SurvNG-CSRF` header on state-changing requests.
+- Integrations: `Authorization: Bearer TOKEN`, accepted only while API authentication is on.
 
-Enable sign-in under **Admin → Access**. The UI then uses an HTTP-only session cookie after `POST /api/auth/login`.
-
-| Role | Typical use |
-| --- | --- |
-| `admin` | Full console, including configuration |
-| `viewer` | Watch and review; cannot change configuration |
-
-#### API tokens
-
-When API authentication is enabled, send:
-
-```http
-Authorization: Bearer YOUR_TOKEN
-```
-
-| Scope | Typical use |
-| --- | --- |
-| `read` | List cameras, incidents, recordings, status |
-| `camera:control` | Start/stop camera, recording, detection |
-| `admin` | Change configuration, run maintenance, most POST/PUT/PATCH/DELETE |
-
-`GET /api/health` and the sign-in routes stay reachable without a session.
-
-See [Integrations](integrations.md) for creating tokens and [Access](access.md) for browser users.
-
-### Quick health check
+Public routes: `GET /api/health`, `GET /api/auth/session`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/bootstrap`. Scope rules (`read`, `camera:control`, `admin`) are in [Access and security reference](access-security.md#roles-and-api-scopes); routes below are marked `(admin)` or `(camera:control)` where a `GET` or query is not enough.
 
 ```bash
 curl -s http://127.0.0.1:8088/api/health
+# {"status":"ok"}
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 ```
 
-```json
-{"status":"ok"}
-```
+| Code | Meaning |
+| --- | --- |
+| 401 | No valid credential |
+| 403 | Credential lacks the scope, or a browser request from another origin |
+| 404 | Unknown camera, event or incident, or no recording coverage |
+| 409 | Conflict, such as a stale `expected_revision` or work that blocks the request |
+| 422 | Invalid parameters |
+| 429 | Too many sign-in attempts, or MCP calls |
+| 503 | A dependency (stream, detector, go2rtc) is unavailable |
 
----
+## Sign-in and security
 
-## System and status
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/auth/session` | Current session, whether sign-in or a setup token is required |
+| POST | `/api/auth/login` | Sign in (`username`, `password`) |
+| POST | `/api/auth/logout` | Sign out; answers `Clear-Site-Data: "cache"` |
+| POST | `/api/auth/bootstrap` | Create the first administrator (`bootstrap_token` from a non-loopback client) |
+| PUT | `/api/auth/settings` | Turn sign-in on or off (admin) |
+| GET, POST | `/api/auth/users` | List or create users (admin) |
+| PATCH, DELETE | `/api/auth/users/{user_id}` | Change role or display name, or delete (admin) |
+| PUT | `/api/auth/users/{user_id}/password` | Set a password; ends the user's other sessions (admin) |
+| GET | `/api/auth/sessions` | Signed-in browsers (admin) |
+| DELETE | `/api/auth/sessions/{session_id}` | End a session (admin) |
+| GET, PUT | `/api/tls` | HTTPS status; set `enabled`, `hostname`, `port` (admin) |
+| POST | `/api/tls/self-signed` | Generate a self-signed certificate (admin) |
+| POST | `/api/tls/upload`, `/api/tls/certificate` | Store a certificate and key from files or pasted PEM, up to 256 KB each (admin) |
+| POST | `/api/tls/apply` | Restart to apply HTTPS (admin) |
+| GET, POST | `/api/config/api-tokens` | List token metadata; create a token, whose secret is returned once (admin) |
+| DELETE | `/api/config/api-tokens/{token_id}` | Delete a token; 409 for the last one while API authentication is on (admin) |
+
+## System
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/health` | Liveness |
-| GET | `/api/system/status` | Lifecycle, cameras, storage, detector summary |
-| GET | `/api/telemetry` | Detailed telemetry snapshot |
-| POST | `/api/telemetry/diagnostics` | Start a diagnostics capture |
-| GET | `/api/telemetry/diagnostics/{session_id}` | Read diagnostics session |
-| DELETE | `/api/telemetry/diagnostics/{session_id}` | End diagnostics session |
-| GET | `/api/accelerator` | Accelerator / device info |
-| GET | `/api/detector/status` | Object detector status |
-| GET | `/api/detector/models` | Discoverable models |
-| GET | `/api/object-tracking/catalog` | Tracking engine catalog |
-| GET | `/api/motion/pipeline/catalog` | Motion pipeline catalog |
-| GET | `/api/integrations/home-assistant` | Home Assistant integration summary |
-| GET | `/api/logs` | Recent logs (`admin`) |
-| GET | `/api/events/stream` | Server-sent events for live UI updates |
-| GET | `/api/auth/session` | Current browser session |
-| POST | `/api/auth/login` | Sign in |
-| POST | `/api/auth/logout` | Sign out |
-| GET | `/api/auth/users` | List local users (`admin`) |
-| GET | `/api/support-bundle` | Download a redacted troubleshooting bundle (`admin`) |
-| GET | `/api/tls` | HTTPS certificate status (`admin`) |
-| POST | `/api/tls/upload` | Store a PEM certificate and key from files (`admin`) |
-| POST | `/api/tls/certificate` | Store pasted PEM certificate and key (`admin`) |
-
-### Example: system status
-
-```bash
-curl -s http://127.0.0.1:8088/api/system/status | python -m json.tool
-```
-
----
-
-## Cameras
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | `/api/cameras` | List cameras and runtime state |
-| GET | `/api/cameras/{camera_id}/snapshot.jpg` | Fresh snapshot |
-| GET | `/api/cameras/{camera_id}/zone-snapshot.jpg` | Snapshot for zone editing |
-| GET | `/api/cameras/{camera_id}/live-info` | Live transport details |
-| GET | `/api/cameras/{camera_id}/stream-source` | go2rtc stream descriptor (`source=live\|main`) |
-| GET | `/api/cameras/{camera_id}/stream.mjpg` | MJPEG preview stream |
-| POST | `/api/cameras/{camera_id}/camera/start` | Start camera (`camera:control`) |
-| POST | `/api/cameras/{camera_id}/camera/stop` | Stop camera (`camera:control`) |
-| POST | `/api/cameras/{camera_id}/recording/start` | Start recording (`camera:control`) |
-| POST | `/api/cameras/{camera_id}/recording/stop` | Stop recording (`camera:control`) |
-| PUT | `/api/cameras/{camera_id}/recording` | Set recording enabled flag (`camera:control`) |
-| PUT | `/api/cameras/{camera_id}/detection` | Set detection enabled flag (`camera:control`) |
-| POST | `/api/cameras/{camera_id}/motion-test` | Inject a manual motion test |
-| GET/PUT | `/api/cameras/{camera_id}/motion-debug` | Motion diagnostics controls |
-| GET | `/api/cameras/{camera_id}/motion-debug/{layer}.jpg` | Diagnostics layer image |
-
-### Example: list cameras
-
-```bash
-curl -s http://127.0.0.1:8088/api/cameras | python -m json.tool
-```
-
-### Example: Home Assistant stream descriptor
-
-```bash
-curl -s 'http://127.0.0.1:8088/api/cameras/front-door/stream-source?source=live'
-```
-
----
+| GET | `/api/system/status` | Lifecycle, cameras, storage and detector summary |
+| GET | `/api/events/stream` | Server-sent events; see [Integrations reference](integrations-reference.md#home-assistant-event-stream) |
+| GET | `/api/telemetry`, `/api/telemetry/availability` | Telemetry snapshot and availability history |
+| POST | `/api/telemetry/diagnostics` | Start a bounded diagnostics capture (admin) |
+| GET, DELETE | `/api/telemetry/diagnostics/{session_id}` | Read or end it |
+| GET | `/api/accelerator` | Accelerator and device information |
+| GET | `/api/logs` | Recent logs (admin) |
+| GET | `/api/support-bundle` | Redacted troubleshooting bundle (admin) |
+| POST | `/api/system/restart` | Restart the process (admin) |
+| GET, POST | `/api/system/update` | Product update status (`refresh_remote`, `branch`); start an update (`{"branch": "v1.2"}`) (admin) |
+| GET | `/api/integrations/home-assistant` | Metadata for the Home Assistant integration |
+| POST | `/api/mcp` | MCP endpoint for bots; see [Integrations reference](integrations-reference.md#grok-bot-mcp) |
+| GET | `/api/weather/conditions`, `/api/weather/radar` | Weather overlay data |
 
 ## Configuration
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/config` | Current configuration (secrets masked) |
-| PUT | `/api/config` | Replace configuration (`admin`) |
-| PUT | `/api/config/cameras/{camera_id}` | Update one camera (`admin`) |
-| DELETE | `/api/config/cameras/{camera_id}` | Remove camera (`admin`) |
-| PUT | `/api/config/cameras/{camera_id}/zones` | Replace zones (`admin`) |
-| PUT | `/api/config/cameras/order` | Reorder cameras (`admin`) |
-| POST | `/api/config/probe` | Probe camera/ONVIF capabilities (`admin`) |
-| GET | `/api/config/api-tokens` | List token metadata |
-| POST | `/api/config/api-tokens` | Create token (`admin`) |
-| DELETE | `/api/config/api-tokens/{token_id}` | Delete token (`admin`) |
+| GET | `/api/config` | Configuration with secrets masked |
+| PUT | `/api/config` | Replace the configuration; the answer reports `apply_mode` and what restarted (admin). See [Configuration application](configuration-application.md) |
+| GET | `/api/config/changes` | Who changed which setting, and when (admin) |
+| PUT | `/api/config/cameras` | Save several cameras at once (admin) |
+| PUT, DELETE | `/api/config/cameras/{camera_id}` | Save or remove one camera (admin) |
+| PUT | `/api/config/cameras/{camera_id}/zones` | Replace a camera's zones (admin) |
+| PUT | `/api/config/cameras/order` | Reorder cameras (admin) |
+| POST | `/api/config/probe` | Probe a camera's streams and ONVIF capabilities (admin) |
 
-### Example: read masked config
-
-```bash
-curl -s http://127.0.0.1:8088/api/config | python -m json.tool
-```
-
----
-
-## Incidents and events
+## Cameras
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/events` | Recent raw events |
-| GET | `/api/incidents` | Incident list |
-| GET | `/api/incidents/feed` | Compact live feed |
-| GET | `/api/incidents/detail` | Detailed incident payload |
-| GET | `/api/incidents/search` | Filtered incident search |
-| PUT | `/api/incidents/reviews` | Set or clear one verdict on several incidents (`{"incident_ids": [...], "verdict": "reviewed" \| null}`, at most 500, all or nothing) |
-| GET | `/api/incidents/by-event/{event_id}` | Incident containing an event |
-| GET | `/api/events/{event_id}/snapshot.jpg` | Full evidence image |
-| GET | `/api/events/{event_id}/thumbnail.jpg` | Resized thumbnail (`object_focus=true` crops to detected objects from the full snapshot before resize; optional `zoom`, `aspect_w`, `aspect_h`) |
-| GET | `/api/events/{event_id}/clip.mp4` | Generated clip |
-| GET | `/api/events/{event_id}/stream.m3u8` | HLS around the event |
-| GET | `/api/events/{event_id}/related-incidents` | Nearby related incidents |
-| GET | `/api/events/{event_id}/appearance-matches` | Visual appearance matches |
-| POST | `/api/events/{event_id}/detect` | Re-run detection helpers |
-| POST | `/api/incidents/{event_id}/ai-apply` | Apply confirmed incident AI recommendation |
+| GET | `/api/cameras` | Cameras and their runtime state |
+| GET | `/api/cameras/{id}/snapshot.jpg` | Current frame |
+| GET | `/api/cameras/{id}/zone-snapshot.jpg` | Frame for zone editing |
+| GET | `/api/cameras/{id}/live-info`, `/stream-info` | Live transport and stream details |
+| GET | `/api/cameras/{id}/stream-source` | go2rtc stream descriptor (`source=live` or `main`) |
+| GET | `/api/cameras/{id}/stream.mjpg` | MJPEG preview |
+| POST | `/api/cameras/{id}/camera/start`, `/camera/stop` | Start or stop the camera (camera:control) |
+| POST | `/api/cameras/{id}/recording/start`, `/recording/stop` | Start or stop recording (camera:control) |
+| PUT | `/api/cameras/{id}/recording`, `/detection` | Set the recording or detection switch (camera:control) |
+| PUT | `/api/cameras/{id}/incident-notifications` | `{"enabled": bool}` for this camera (camera:control) |
+| PUT | `/api/cameras/{id}/zone-notifications` | A zone's notification switch (camera:control) |
+| PUT | `/api/incident-notifications` | Global incident-notification switch (camera:control) |
+| POST | `/api/cameras/{id}/motion-test` | Inject a manual motion test (admin) |
+| GET, PUT | `/api/cameras/{id}/motion-debug` | Motion diagnostics |
+| GET | `/api/cameras/{id}/motion-debug/{layer}.jpg` | Diagnostics layer image |
 
-### Example: search person incidents on one camera
-
-```bash
-curl -s -G 'http://127.0.0.1:8088/api/incidents/search' \
-  --data-urlencode 'event_type=object' \
-  --data-urlencode 'camera_id=front-door' \
-  --data-urlencode 'object_label=person' \
-  --data-urlencode 'min_confidence=0.8' \
-  --data-urlencode 'limit=20' | python -m json.tool
-```
-
-`min_confidence` (0 to 1) keeps incidents with a detection at or above that confidence; with `object_label` set, that object must reach it. An incident with no detections (motion only) has none to compare, so a threshold above 0 leaves it out. `camera_id`, `object_label`, `zone` and `person_id` each accept several values separated by commas and match any of them; different filters narrow each other. Inside a value, write a comma as `%2C` and a percent sign as `%25` (before URL encoding). `review=unreviewed` or `review=reviewed` keeps incidents without or with a Reviewed or Nothing here verdict. `compact=true` leaves out each item's per-event list (`event_ids` remains), which is most of a busy incident's card. `object_class=delivery_vehicle:fedex` keeps incidents with an object of that class (see [Object classes](#object-classes)); several values separated by commas (at most 128) match any of them, and the facets list the classes in use as `object_classes`.
-
-Each item carries `review_verdict` (`reviewed`, `keep`, `nothing_here` or null) and, when its picture is on disk, `image_version`. Passing that value as `s=` to the item's thumbnail or snapshot URL lets the browser keep the response for 30 days (`Cache-Control: private, max-age=2592000, immutable`; see [Access](access.md#sign-out-and-cached-pictures)); without it the image is revalidated on every use. `limit` is capped at 100; page with `offset`.
-
-Exact query parameter names follow the live OpenAPI schema at `/docs` if your build adds filters.
-
----
-
-## Recordings, timeline, and exports
+## Incidents
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/cameras/{camera_id}/recordings` | Recording index summary |
-| GET | `/api/cameras/{camera_id}/recordings/day` | One day of segments |
-| GET | `/api/cameras/{camera_id}/recordings/day.m3u8` | Day HLS playlist |
-| GET | `/api/cameras/{camera_id}/recordings/window` | Segments covering a window |
-| GET | `/api/cameras/{camera_id}/recordings/preview.jpg` | Frame near an epoch |
-| GET | `/api/cameras/{camera_id}/recordings/events` | Events overlapping recordings |
-| GET | `/api/cameras/{camera_id}/recordings/updates` | Incremental day updates |
-| GET | `/api/recordings/grid/day` | Multi-camera day grid |
-| GET | `/api/recordings/grid/updates` | Grid incremental updates |
-| POST | `/api/exports` | Start export job |
-| GET | `/api/exports` | List exports |
+| GET | `/api/incidents/search` | Filtered incident list (parameters below) |
+| GET | `/api/incidents/people` | Named people seen in the incidents a search would return |
+| GET | `/api/incidents`, `/api/incidents/feed` | Incident list; compact live feed |
+| GET | `/api/incidents/{incident_id}` | One incident |
+| GET | `/api/incidents/detail`, `/api/incidents/by-event/{event_id}` | Incident by its events |
+| GET | `/api/incidents/by-event/{event_id}/cross-camera-trace` | Cross-camera trace |
+| GET | `/api/incidents/notification/{incident_id}` | Incident as sent in notifications |
+| GET, POST | `/api/incidents/{incident_id}/analysis` | Analysis state; `POST ?start=true` starts analysis of a view that never had any (read) |
+| POST | `/api/incidents/{incident_id}/corrections` | Per-object correction with `expected_revision` (admin) |
+| GET | `/api/incidents/{incident_id}/title` | AI-worded title, when enabled |
+| GET | `/api/incidents/review-queue` | Incidents awaiting review |
+| GET, PUT | `/api/incidents/{incident_id}/review` | Review verdict: `reviewed`, `keep`, `nothing_here` or null (admin to set) |
+| PUT | `/api/incidents/reviews` | `{"incident_ids": [...], "verdict": "reviewed" or null}`, at most 500, all or nothing (admin) |
+| GET | `/api/incidents/evidence/{observation_id}/snapshot`, `/api/incidents/observations/{observation_id}/snapshot` | Evidence pictures |
+| GET | `/api/events`, `/api/events/{event_id}` | Raw events |
+| GET | `/api/events/{event_id}/snapshot.jpg`, `/thumbnail.jpg` | Evidence image; thumbnail (`object_focus`, `zoom`, `aspect_w`, `aspect_h`) |
+| GET | `/api/events/{event_id}/clip.mp4`, `/stream.m3u8` | Clip, and HLS around the event |
+| GET | `/api/events/{event_id}/related-incidents`, `/appearance-matches` | Nearby incidents; visual appearance matches |
+| POST | `/api/events/{event_id}/detect` | Re-run detection on the event (admin) |
+| GET | `/api/observations`, `/api/observations/{record_id}`, `/api/observations/{sample_id}/snapshot` | Observations reached from Incidents |
+
+### Search parameters
+
+`GET /api/incidents/search` takes `day` (or `start_day` and `end_day`, inclusive, at most 31 days; the first page then carries `day_counts`), `time_zone`, `event_type` (`object`, `motion`, or `all` for both), `camera_id`, `object_label`, `zone`, `person_id`, `object_class`, `min_confidence`, `review` (`reviewed`, `unreviewed` or `all`), `compact`, `limit` (at most 100) and `offset`.
+
+- `camera_id`, `object_label`, `zone`, `person_id` and `object_class` accept several comma-separated values and match any of them; different filters narrow each other. Write a comma inside a value as `%2C` and a percent sign as `%25` before URL encoding.
+- `min_confidence` (0–1) keeps incidents with a detection at or above it (with `object_label`, that object must reach it). Motion-only incidents have no confidence and are left out by a threshold above 0, unless motion incidents are also requested.
+- `compact=true` drops each item's per-event list (`event_ids` remains).
+- Each item carries `review_verdict` and, when its picture exists, `image_version`. Passing that as `s=` on the thumbnail or snapshot URL makes the response cacheable for 30 days (`Cache-Control: private, max-age=2592000, immutable`); see [Access and security reference](access-security.md#sign-out-and-the-browser-cache).
+
+```bash
+curl -s -G http://127.0.0.1:8088/api/incidents/search \
+  --data-urlencode event_type=object --data-urlencode camera_id=front-door \
+  --data-urlencode object_label=person --data-urlencode min_confidence=0.8 \
+  --data-urlencode limit=20
+```
+
+## Recordings and exports
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/cameras/{id}/recordings` | Recording index summary |
+| GET | `/api/cameras/{id}/recordings/day`, `/day.m3u8` | One day of segments; day HLS playlist |
+| GET | `/api/cameras/{id}/recordings/day/segment/{name}/init.mp4`, `/media.m4s` | Playlist media |
+| GET | `/api/cameras/{id}/recordings/segment.mp4` | One segment |
+| GET | `/api/cameras/{id}/recordings/window` | Segments covering a time window |
+| GET | `/api/cameras/{id}/recordings/preview.jpg`, `/preview-strip.jpg` | Frame near an epoch; scrub strip |
+| GET | `/api/cameras/{id}/recordings/frames.json`, `/frame.jpg` | Exact frame times and frames; see [Recording frame API](recording-frame-api.md) |
+| GET | `/api/cameras/{id}/recordings/events`, `/updates` | Events in recordings; incremental day updates |
+| GET | `/api/recordings/grid/day`, `/api/recordings/grid/updates` | Multi-camera day grid |
+| GET | `/api/recordings/cache/status`, `/api/event-clip/settings` | Playback cache; clip window |
+| GET, POST | `/api/exports` | List exports; start one (admin) |
 | GET | `/api/exports/summary` | Export totals |
-| POST | `/api/exports/batch` | Batch export operations |
-| GET | `/api/exports/{job_id}` | Job status |
-| GET | `/api/exports/{job_id}/download` | Download finished file |
-| GET | `/api/exports/{job_id}/media` | Media URL helpers |
-| PATCH | `/api/exports/{job_id}/protection` | Protect / unprotect |
-| PATCH | `/api/exports/{job_id}/metadata` | Edit export metadata |
-| DELETE | `/api/exports/{job_id}` | Delete export |
-
-### Example: exact frame at a timestamp
+| POST | `/api/exports/batch` | Batch operations (admin) |
+| GET | `/api/exports/{job_id}`, `/download`, `/media` | Job status, finished MP4, media links |
+| PATCH | `/api/exports/{job_id}/protection`, `/metadata` | Protect, or edit label (admin) |
+| DELETE | `/api/exports/{job_id}` | Delete (admin) |
 
 ```bash
-curl -s -o frame.jpg \
-  'http://127.0.0.1:8088/api/cameras/front-door/recordings/preview.jpg?epoch=1724500000&source=main&width=1280&exact=true' \
-  -D -
+curl -s -X POST http://127.0.0.1:8088/api/exports -H 'Content-Type: application/json' \
+  -d '{"camera_id":"front-door","source":"main","start_epoch":1724500000,"end_epoch":1724500045}'
 ```
 
-Response headers can include `X-SurvNG-Requested-Timestamp` and `X-SurvNG-Actual-Timestamp`. Details: [Recording frame API](../recording-frame-api.md).
-
-### Example: start an export
-
-```bash
-curl -s -X POST http://127.0.0.1:8088/api/exports \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "camera_id": "front-door",
-    "source": "main",
-    "start_epoch": 1724500000,
-    "end_epoch": 1724500045
-  }'
-```
-
-Field names must match your running build’s OpenAPI schema — use `/docs` if this example needs adjusting for a newer export payload.
-
----
-
-## Smart Search
+## Search
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/semantic-search/status` | Index and model status |
-| POST | `/api/semantic-search` | Search by text description |
-| POST | `/api/semantic-search/visual` | Search by object crop from an event |
-| POST | `/api/semantic-search/visual-frame` | Search by a normalized crop from a recorded frame |
+| POST | `/api/semantic-search` | Search by description (`query`, `limit`) (read) |
+| POST | `/api/semantic-search/visual` | Search by an event's object crop (`event_id`, `object_index`) (read) |
+| POST | `/api/semantic-search/visual-frame` | Search by a normalized crop of a recorded frame (`camera_id`, `epoch`, `source`, `x`, `y`, `width`, `height`) (read) |
+| GET | `/api/appearance-index/status` | Appearance index status |
+| POST | `/api/appearance-index/backfill` | Backfill appearance signatures (admin) |
 
-### Example
-
-```bash
-curl -s -X POST http://127.0.0.1:8088/api/semantic-search \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"person in a red jacket","limit":20}' | python -m json.tool
-```
-
-```bash
-curl -s -X POST http://127.0.0.1:8088/api/semantic-search/visual \
-  -H 'Content-Type: application/json' \
-  -d '{"event_id":123,"object_index":0,"limit":20}' | python -m json.tool
-```
-
-For a Timeline frame crop, provide the source camera and epoch plus normalized
-crop coordinates:
-
-```bash
-curl -s -X POST http://127.0.0.1:8088/api/semantic-search/visual-frame \
-  -H 'Content-Type: application/json' \
-  -d '{"camera_id":"front-door","epoch":1788012123.5,"source":"main","x":0.2,"y":0.15,"width":0.4,"height":0.6,"limit":20}' \
-  | python -m json.tool
-```
-
-Setup: [Smart Search model packages](../semantic-search.md).
-Roadmap: [Forensic visual search](../forensic-visual-search.md).
-
----
+See [Smart Search model packages](semantic-search.md).
 
 ## People and faces
 
@@ -302,8 +216,6 @@ is named once on the People page. Every route here needs the admin role except
 
 Names also reach incidents (`identities`), search results and MQTT
 `events/identity`.
-
----
 
 ## Object classes
 
@@ -395,128 +307,86 @@ older incidents (the first run over the archive, or after a classifier
 changes) publishes nothing. A tag publishes the incident on
 `events/incidents` only.
 
----
-
 ## Motion intelligence and assistant
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/motion-audit` | Motion audit list |
-| GET | `/api/motion-audit/{audit_id}` | Audit detail |
+| GET | `/api/motion-audit`, `/api/motion-audit/{audit_id}` | Motion audit list and detail |
 | GET | `/api/motion-audit/{audit_id}/snapshot.jpg` | Audit image |
 | GET | `/api/motion-effectiveness` | Effectiveness summary |
-| POST | `/api/motion-audit/{audit_id}/ai-analyze` | Analyze one audit |
-| POST | `/api/motion-audit/{audit_id}/ai-apply` | Apply confirmed audit advice |
-| POST | `/api/motion-ai-reviews` | Start camera intelligence review |
-| GET | `/api/motion-ai-reviews/latest` | Latest review |
-| GET | `/api/motion-ai-reviews/{review_id}` | Review detail |
-| POST | `/api/motion-ai-reviews/{review_id}/apply` | Apply confirmed review advice |
+| POST | `/api/motion-audit/{audit_id}/ai-analyze`, `/ai-apply` | AI review of one audit; apply its confirmed advice (admin) |
+| POST | `/api/motion-ai-reviews` | Start a Camera Advisor review (admin) |
+| GET | `/api/motion-ai-reviews/latest`, `/api/motion-ai-reviews/{review_id}` | Reviews |
+| POST | `/api/motion-ai-reviews/{review_id}/apply` | Apply confirmed advice (admin) |
 | GET | `/api/camera-intelligence/evaluations/latest` | Latest evaluation |
-| POST | `/api/camera-intelligence/evaluations/{evaluation_id}/follow-up` | Follow-up review |
-| GET | `/api/assistant/status` | Assistant readiness |
-| POST | `/api/assistant/chat` | Chat with tools |
-| POST | `/api/calibration/runs` | Start detection tune-up |
-| GET | `/api/calibration/runs` | List tune-up runs |
-| GET | `/api/calibration/runs/{run_id}` | Run detail |
-| POST | `/api/calibration/runs/{run_id}/cancel` | Cancel run |
-| POST | `/api/calibration/runs/{run_id}/retry` | Retry run |
-| POST | `/api/calibration/runs/{run_id}/preview` | Preview recommendations |
-| POST | `/api/calibration/runs/{run_id}/apply` | Apply selected recommendations |
+| POST | `/api/camera-intelligence/evaluations/{evaluation_id}/follow-up` | Follow-up review (admin) |
+| GET | `/api/system-review`, `/api/system-review/runs/{run_id}` | Site briefing and runs |
+| POST | `/api/system-review/run`, `/settings`, `/runs/{run_id}/dismiss` | Run, configure or dismiss (admin) |
+| POST | `/api/calibration/runs` | Start a detection tune-up (admin) |
+| GET | `/api/calibration/runs`, `/api/calibration/runs/{run_id}` | Tune-up runs |
+| POST | `/api/calibration/runs/{run_id}/cancel`, `/retry`, `/preview`, `/apply` | Control a run, preview or apply its recommendations (admin) |
 | GET | `/api/calibration/change-sets` | Applied change sets |
-| POST | `/api/calibration/change-sets/{change_set_id}/evaluate` | Evaluate after wait |
-| POST | `/api/calibration/change-sets/{change_set_id}/keep` | Keep changes |
-| POST | `/api/calibration/change-sets/{change_set_id}/rollback` | Roll back changes |
+| POST | `/api/calibration/change-sets/{id}/evaluate`, `/keep`, `/rollback` | Evaluate, keep or roll back (admin) |
+| GET | `/api/assistant/status` | Whether the assistant is configured |
+| POST | `/api/assistant/chat` | Ask the assistant (`message`, optional page context) (admin) |
+| POST | `/api/incidents/{event_id}/ai-apply` | Apply a confirmed incident recommendation (admin) |
 
-### Example: assistant chat
+Recommendations apply only while **Allow confirmed changes** (`audit_ai.allow_apply_recommendations`) is on; SurvNG recomputes the values and rejects stale or edited proposals. The AI provider settings are `audit_ai.*`: `enabled`, `assistant_enabled`, `provider` (`openai`, `gemini`, `openai_compatible`), `api_key`, `base_url`, `model`, `assistant_reasoning_model`, `timeout_seconds` (default 45) and `incident_titles_enabled`. At most two assistant requests run at once.
 
-```bash
-curl -s -X POST http://127.0.0.1:8088/api/assistant/chat \
-  -H 'Content-Type: application/json' \
-  -d '{"message":"Which cameras need attention?"}' | python -m json.tool
-```
-
----
-
-## Detection utilities
+## Detection and tracking
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/api/detector/frame` | Detect on an uploaded/selected frame |
-| GET | `/api/detector/model-evaluation` | Evaluation job status |
-| POST | `/api/detector/model-evaluation` | Start evaluation |
-| DELETE | `/api/detector/model-evaluation` | Cancel evaluation |
-| GET | `/api/appearance-index/status` | Appearance index status |
-| POST | `/api/appearance-index/backfill` | Backfill appearance signatures |
-| GET | `/api/event-clip/settings` | Clip window settings |
-| GET | `/api/recordings/cache/status` | Playback cache status |
+| GET | `/api/detector/status`, `/api/detector/models` | Detector status; available models |
+| POST | `/api/detector/frame` | Detect on a frame (admin) |
+| GET, POST, DELETE | `/api/detector/model-evaluation` | Model evaluation job (admin to start or cancel) |
+| GET | `/api/object-tracking/catalog`, `/api/motion/pipeline/catalog` | Tracking and motion pipeline catalogs |
+| GET | `/api/training/samples` | Incident samples for external labelling; see [Training samples API](training-api.md) |
+| GET | `/api/training/motion-audits/{audit_id}/main.jpg` | Main-stream frame for a motion audit |
 
----
-
-## Training samples
+## Property, speech and HomeKit
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/training/samples` | Paginated incident samples for external labeling |
+| GET, POST | `/api/property/imagery` | The property image; search for and download imagery (admin) |
+| PUT | `/api/property/layout`, `/api/property/location` | Camera and zone placement; site location (admin) |
+| POST | `/api/property/zones/conform` | Fit a zone's points to the property map (admin) |
+| GET | `/api/property/fov`, `/api/property/activity` | Fields of view; recent activity |
+| GET | `/api/speech/status` | Speech detection status |
+| GET | `/api/speech/segments`, `/api/speech/segments/{segment_id}` | Speech segments and transcripts (admin) |
+| GET | `/api/homekit/status` | HomeKit status (admin) |
+| POST | `/api/homekit/cameras/{id}/pairing`, `/reset-pairing` | Show pairing code; forget pairing (admin) |
+| POST | `/api/homekit/worker/rebuild` | Rebuild the HomeKit worker (admin) |
+| POST | `/api/homekit/nodes` | Create an encoder installer (admin) |
+| DELETE | `/api/homekit/nodes/{node_id}` | Revoke an encoder (admin) |
+| POST | `/api/homekit/nodes/{node_id}/resync` | Ask an encoder to sync (admin) |
 
-### Example
+Encoder nodes call the other `/api/homekit/nodes/*` and `/api/homekit/enroll/{token}` routes with their own secret or one-time token; see [HomeKit reference](homekit-reference.md#api).
 
-```bash
-curl -s -G 'http://127.0.0.1:8088/api/training/samples' \
-  --data-urlencode 'start_at=2026-08-01T00:00:00-04:00' \
-  --data-urlencode 'end_at=2026-08-08T00:00:00-04:00' \
-  --data-urlencode 'camera_ids=gate,front-door' \
-  --data-urlencode 'object_labels=person,car' \
-  --data-urlencode 'limit=100' | python -m json.tool
-```
-
-Full contract: [Training samples API](../training-api.md).
-
----
-
-## Operations and maintenance
+## Storage and maintenance
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/retention/status` | Retention plan / status |
-| POST | `/api/retention/run` | Run retention cleanup |
-| GET | `/api/maintenance/storage` | Storage maintenance status |
-| POST | `/api/maintenance/storage` | Start storage maintenance |
-| DELETE | `/api/maintenance/storage` | Cancel storage maintenance |
-| POST | `/api/system/restart` | Request process restart |
-| GET | `/api/system/update` | Product update status; optional `refresh_remote` and `branch` query parameters |
-| POST | `/api/system/update` | Start product update; optional `{"branch":"v1.2"}` body |
+| GET | `/api/retention/status` | Retention plan and state |
+| POST | `/api/retention/run` | Recalculate, or clean up now (`apply`) (admin) |
+| GET, POST, DELETE | `/api/maintenance/storage` | Storage maintenance status; start (`apply`, `full`); cancel (admin) |
 
----
+See [Storage retention](storage-retention.md).
 
 ## ONVIF inspector
 
-Prefix: `/api/onvif-inspector`
-
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/onvif-inspector/events` | Recent inspected ONVIF events |
+| GET | `/api/onvif-inspector/events` | Recently received ONVIF events |
 | GET | `/api/onvif-inspector/state` | Inspector state |
-| POST | `/api/onvif-inspector/clear` | Clear buffer |
+| POST | `/api/onvif-inspector/clear` | Clear the buffer (admin) |
 
-Useful when learning which motion topics a camera actually emits.
+Use it to see which motion topics a camera actually sends.
 
----
+## Related
 
-## Errors you may see
-
-| Code | Meaning |
-| --- | --- |
-| 401 | API auth enabled and token missing/invalid |
-| 403 | Token lacks required scope |
-| 404 | Unknown camera, event, or missing recording coverage |
-| 409 | Conflict such as active storage or AI work blocking restart |
-| 503 | Dependency unavailable (stream, detector, go2rtc) |
-
----
-
-## Related reading
-
-- [Integrations](integrations.md)
-- [API architecture](../api-architecture.md) (developer-oriented module boundaries)
-- [Recording frame API](../recording-frame-api.md)
-- [Training samples API](../training-api.md)
+- [Integrations reference](integrations-reference.md)
+- [Access and security reference](access-security.md)
+- [Recording frame API](recording-frame-api.md)
+- [Training samples API](training-api.md)
+- API module boundaries, for developers: `docs/engineering/api-architecture.md` in the repository

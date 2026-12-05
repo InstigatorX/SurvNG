@@ -1,42 +1,40 @@
 # Current-only compatibility
 
-This build intentionally stops supporting prior-generation configuration,
-databases, recording layouts, and semantic index identities. It does not migrate
-or reset existing data, and drops only tables and indexes that no current build reads.
-Do not use it as an automatic upgrade path for older persisted generations. Keep application and data backups together.
+This page lists which saved data and configuration this build accepts. SurvNG reads only the current generation of its configuration, databases, recording layout and search indexes. It does not migrate older generations, so it is not an upgrade path from them. Keep backups of the application and its data together.
 
-Only databases that SurvNG v1.2.0 or later has opened are supported: later
-builds no longer carry the column additions v1.2.0 applied to older databases,
-and there is no startup check for older ones. Column additions that fresh
-databases still need, because the column is not in its table's CREATE
-statement, remain. `secrets.json` must be the encrypted envelope.
+## Databases
 
-Fresh installations initialize their configuration explicitly:
+Only databases that SurvNG v1.2.0 or later has opened are supported. There is no startup check for older databases. At startup SurvNG drops tables and indexes that no current build reads (`scene_changes`, `tracking_comparisons`, `scene_migrations`, `scene_acquisition_migrations`, `scene_discovery_baselines`) and adds any column a current table needs that its CREATE statement does not already have.
+
+## Configuration and secrets
+
+Credentials are kept in an encrypted sidecar, not in `config.json`. Loading requires the sidecar and rejects inline credentials. Back up these three files together:
+
+| File | Holds |
+| --- | --- |
+| `config.json` | Settings |
+| `secrets.json` | Encrypted credentials: camera stream URLs and ONVIF passwords, MQTT password, AI API key, API-token hashes, user password hashes, session key |
+| `secrets.key` | The key for `secrets.json` |
+
+`SURVNG_CONFIG_PATH`, `SURVNG_SECRETS_PATH` and `SURVNG_SECRETS_KEY_PATH` override their locations.
+
+A fresh installation creates its configuration explicitly:
 
 ```sh
 python -m survng.app.config_init --template config.example.json --config config.json
 ```
 
-Use `--storage-dir PATH` to set both storage and the primary media location, and
-`--ffmpeg-path PATH` to override FFmpeg. Initialization refuses existing config,
-sidecar, or key files. Docker and native installation scripts invoke this only
-for new installs. Normal loading requires the secrets sidecar and rejects inline
-credentials. Back up `config.json`, `secrets.json`, and `secrets.key` together.
+`--storage-dir PATH` sets both `storage_dir` and the primary media location; `--ffmpeg-path PATH` sets FFmpeg. The command refuses to overwrite an existing configuration, sidecar or key. The Docker and native installers run it only for new installs.
 
-Supported motion modes are `camera`, `camera_rescue`, and `adaptive`, with
-camera-level `inherit`. Retired motion settings, pipeline implementations,
-tracking aliases, and rectangle property overlays are unsupported. Property
-zones use polygon `points`; custom media locations must be explicit.
+## Accepted values
 
-Recordings use `{camera}/{main|live}/date/hour`. Current recording-index mount
-rebasing remains supported. Semantic indexes use the declared embedding contract.
-Incident notifications use schema version 3 exclusively.
+- Motion modes: `camera`, `camera_rescue` (default) and `adaptive`; a camera may also use `inherit`.
+- Object tracking: `survng_sparse_identity` (default) and `survng_hybrid`.
+- Face embedding profiles: `openvino_raw` (default), `adaface` and `arcface`.
+- Property zones use polygon `points`. Custom media locations must be listed explicitly in `media_storage.locations`.
+- Recordings use the layout `{camera}/{main|live}/{date}/{hour}` under each recording root. The recording index can be rebased when a mount path changes.
+- Semantic search indexes use the declared embedding contract of the installed model package.
+- Incident notifications use schema version 3.
+- Completed exports are served as MP4.
 
-The face embedding profile is now named `openvino_raw`; `legacy_openvino` is
-rejected. The rename preserves raw input behavior and fingerprints, so it alone
-does not require regenerating embeddings. AdaFace and ArcFace profiles remain.
-
-Tracking comparison UI, APIs, replay CLI, and optional Ultralytics backends are
-removed. Sparse Identity and Hybrid remain production choices; Hybrid retains
-its internal ByteTrack implementation. Vendor ONVIF handling and current runtime
-repairs remain supported.
+Retired motion settings, pipeline implementations and tracking aliases, rectangle property overlays, the `legacy_openvino` face profile and the tracking comparison tools are not accepted.

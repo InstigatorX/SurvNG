@@ -1,56 +1,68 @@
 # Recordings & storage
 
-SurvNG can keep continuous video, incident pictures, short clips, and exports. Storage settings decide how long each kind of media stays and when cleanup runs.
+SurvNG records your cameras around the clock and keeps pictures of each incident. This page shows how to choose how long that media is kept and where it is stored.
 
-## What gets stored
+## What SurvNG keeps
 
-| Kind | Everyday meaning |
+| Kind | What it is |
 | --- | --- |
-| Main recordings | High-quality continuous history |
-| Live/sub recordings | Lighter continuous history when configured |
-| Snapshots | Incident evidence pictures |
-| Motion audits | Diagnostic samples that were not incidents |
-| Event clips | Short generated clips around incidents |
-| Exports | Files you explicitly saved for download |
+| Main stream recordings | Full-quality continuous video |
+| Substream recordings | Lighter continuous video from the camera's second stream |
+| Incident snapshots | The pictures saved as evidence for each incident |
+| Clips | Short videos made around incidents |
+| Motion audits | Sample pictures of motion that did not become an incident |
+| Exports | Videos you saved on purpose (see [Exports](exports.md)) |
 
-## How retention works
+## Where the settings are
 
-Under **Admin → Storage** you set limits such as:
+Open **Admin → Storage & Retention**. It has three tabs:
 
-- How many days of main vs live recordings to keep
-- How long snapshots stay
-- Minimum free disk space SurvNG should protect
-- Whether cleanup runs automatically
+- **Locations**: the disks or folders SurvNG writes media to.
+- **Media**: picture format and quality, clip length and playback options.
+- **Retention & Cleanup**: how long media is kept and when old media is removed.
 
-Protected incident media and protected exports are treated more carefully than ordinary continuous video.
+## Choose how long to keep video
 
-Deep detail: [Storage retention](../storage-retention.md) and [Multi-disk media storage](../storage.md).
+1. Open **Admin → Storage & Retention → Retention & Cleanup**.
+2. Set **Main stream history** and **Substream history** in days. The defaults are 7 and 21 days.
+3. Set **Incident snapshot history**. The default is 1,095 days (three years).
+4. Set **SurvNG storage limit**, the most space continuous recordings may use.
+5. Leave **Start cleanup below** and **Clean back to** at their defaults (15% and 20% free) unless you have a reason to change them.
+6. Click **Save changes** at the bottom of the page.
 
-## Multiple disks
+Automatic cleanup is off until you turn it on. The page shows a projection: how fast recordings grow, how much space is left, and what cleanup would remove. Click **Recalculate** to refresh it; nothing is deleted.
 
-Advanced installs can place media on more than one mounted disk and assign roles (recordings on disk A, exports on disk B, and so on). Databases and configuration stay on fast local storage.
+When the projection looks right, check **Automatically remove expired recordings and snapshots** and save. To remove expired media once, click **Clean Up Now** and confirm.
 
-## Evidence image format
+To keep one camera's video for a different time, open **Admin → Cameras**, choose the camera, open **Settings → Camera recording retention**, and enter its own number of days. Leave a field blank to use the global value.
 
-New incident pictures default to WebP. You can switch format/quality under Storage. Changing this affects new images only; old files remain readable.
+## What cleanup never removes
 
-## Maintenance
+- The newest five minutes of every recording.
+- Recordings that belong to an incident.
+- Incident clips, face reference pictures and SurvNG's databases.
+- Exports. They expire on their own schedule unless you protect them; see [Exports](exports.md).
 
-**Admin → Maintenance** can run storage cleanup or repair index/media links after disk problems. Prefer planned maintenance windows for large cleanups.
+Incident snapshots are removed only when they are older than **Incident snapshot history**, never to make room.
 
-## Example starter policy
+## More than one disk
 
-For a home with a 4 TB disk and a few cameras:
+Under **Locations** you can click **Add location** to use another disk. For each location you choose which kinds of media it accepts (**Media roles**). Turn on **Require a real mount** for network or removable disks, so SurvNG never writes into an empty folder when the disk is missing. Saving a location change briefly restarts cameras and recording.
 
-- Keep about a week of main video
-- Keep longer for incident snapshots
-- Leave automatic cleanup off until you have watched free space for a few days
-- Turn automatic cleanup on once you trust the watermarks
+SurvNG does not copy media between disks. Spreading media over several disks adds space, not a backup.
 
-Exact numbers depend on camera count, resolution, and how busy the scenes are.
+## Picture format
 
-## Related
+Under **Media → Evidence image storage**, **WebP (recommended)** is the default. You can switch to **JPEG** and change **Quality**. The change applies to new pictures only.
 
-- [Timeline & exports](timeline.md)
-- [Admin](admin.md)
-- [HTTP API](api.md) (retention and maintenance endpoints)
+## Repair after a disk problem
+
+**Admin → Storage Maintenance** checks that SurvNG's index still matches the files on disk. **Quick Check** looks at recent media; **Full Scan** checks everything and can take a long time on network storage. **Repair Recent Findings** or **Repair Full Findings** clears records of files that are confirmed missing. Repairs never delete video or incident history.
+
+## Tips
+
+- Watch the projection for a few days before turning on automatic cleanup.
+- Busy scenes, more cameras and higher resolution all use space faster.
+- **Database cleanup**, on the same tab, removes old working data that no incident uses. Incident records always stay.
+
+More detail: [Storage retention](../storage-retention.md) and [Multi-disk media storage](../storage.md).

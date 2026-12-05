@@ -1,259 +1,75 @@
 # Integrations
 
-SurvNG can notify and be controlled by other systems on your network. The native **Home Assistant integration** uses the authenticated HTTP API and event stream. **MQTT** is an optional, independent transport. **Grok Bot** connects through the MCP endpoint below.
-
-## Native Home Assistant incident notifications
-
-Update SurvNG and the custom Home Assistant integration together. The native
-integration does not require MQTT for incident notifications. It subscribes to:
-
-```http
-GET /api/events/stream?incidents_only=1
-Authorization: Bearer YOUR_TOKEN
-```
-
-Use a token with `read` scope. The first connection receives an
-`incident_notifications_state` snapshot, followed by `incident_lifecycle` events.
-Schema 2 includes `new` / `updated` / `complete` state, increasing per-incident
-`revision`, detected objects, recognized identities, factual summaries, image
-availability, and timestamps. `Last-Event-ID` or `last_event_id` resumes replay.
-The integration metadata endpoint advertises `incident_notifications.schema_version`.
-
-SurvNG owns grouping and settlement even when MQTT is disabled or disconnected.
-Late cover and identity refinements update the same incident, including after
-completion. Active groups and the latest 256 completed groups are journaled in
-`incident_notifications.json` in the configured database directory. Shutdown
-suspends active groups; restart resumes their inactivity deadlines. A recovery
-snapshot repairs missed revisions when the stream cursor is too old or belongs
-to a previous process. This is bounded recovery, not an unlimited event archive.
-
-The native integration supplies authenticated HA media attachments and a
-notification blueprint. See the integration README for image retention and
-mobile-device setup. If MQTT incident publishing is enabled, the same enriched
-lifecycle payloads are also published to `survng/events/incidents` (using the
-configured topic prefix). MQTT discovery remains independent of native entities.
-
-Supported Home Assistant integration versions expose `survng_zone_alert` for
-automations that react to confirmed zone activity. An alert identifies the
-camera, zone, and object class that qualified during incident detection or
-automatic confirmation. An alert can arrive after the first incident revision.
-This works with on-demand tracking and uses the existing native event stream.
-Camera and zone notification switches apply. Use a zone occupancy entity for
-automations that depend on current presence.
-
-## MQTT and Home Assistant
-
-Enable MQTT under **Admin → Integrations**.
-
-SurvNG publishes topics such as:
-
-```text
-survng/status
-survng/camera/CAMERA_ID/state
-survng/camera/CAMERA_ID/motion
-survng/camera/CAMERA_ID/object
-survng/server/state
-survng/server/metrics
-```
-
-When Home Assistant discovery is on, cameras and zones appear as devices/entities automatically.
-
-### Example: turn a camera off from MQTT
-
-Publish `OFF` to:
-
-```text
-survng/camera/front-door/power/set
-```
-
-Use `ON` to turn it back on. Replace `survng` with your configured topic prefix and `front-door` with the camera id.
+SurvNG can send incident notifications to Home Assistant, publish to an MQTT broker, and answer questions from AI bots. This page shows how to connect them. All settings are under **Admin → Integrations**. For Apple Home, see [HomeKit](homekit.md).
 
 ## API tokens
 
-Optional bearer tokens let automations call SurvNG safely when authentication is enabled.
+Other programs sign in to SurvNG with an API token, a long password made for one program. Each token has permissions:
 
-Deleting the last token while API authentication is enabled is rejected. Create a
-replacement token first, or explicitly disable API authentication if anonymous
-access is intended. Open event streams recheck credentials and read permissions
-before delivery and while idle, so revocation also closes existing streams.
-
-Scopes:
-
-| Scope | Allows |
+| Permission | Lets the program |
 | --- | --- |
-| `read` | GET-style reads |
-| `camera:control` | Camera power, recording, and detection toggles |
-| `admin` | Configuration changes and other writes (includes the other scopes) |
+| **Read** | See cameras, incidents, pictures and status |
+| **Camera control** | Also turn cameras, recording and detection on or off |
+| **Admin** | Do everything, including changing settings |
 
-Create a token in **Admin → Server → API**, or with:
+Give each program its own token with the least permission it needs.
 
-```bash
-.venv/bin/python scripts/create-api-token.py \
-  --id home-assistant \
-  --name "Home Assistant" \
-  --scope read \
-  --scope camera:control \
-  --enable
-```
+1. Open **Admin → Integrations → API Tokens**.
+2. Enter a **Token ID** (for example `home-assistant`) and a **Name**.
+3. Under **Token scopes**, check what the program needs.
+4. Click **Create token**.
+5. Copy the token from **Copy this token now**. SurvNG never shows it again.
+6. If **Require API authentication** is not checked yet, check it.
+7. Click **Save changes**.
 
-Send it as:
+To revoke a token, click **Delete** next to it. Programs using it are cut off at once. You cannot delete the last token while API authentication is required; create its replacement first.
 
-```http
-Authorization: Bearer YOUR_TOKEN
-```
+## Home Assistant
 
-Important: browser users (Admin → Access) and API tokens can both be enabled. The UI uses a session cookie; automations keep using `Authorization: Bearer`.
+The SurvNG integration for Home Assistant, installed in Home Assistant, shows your cameras and zones, sends phone notifications for incidents, and can switch cameras on and off. It does not need MQTT.
 
-## Grok Bot
+1. Create a token with **Read** (add **Camera control** if Home Assistant should switch cameras), as above, and turn on **Require API authentication**.
+2. In Home Assistant, add the SurvNG integration and give it SurvNG's address and the token.
+3. Keep SurvNG and the Home Assistant integration updated together.
 
-Grok Bot reaches SurvNG through a stateless MCP endpoint on the same process:
+## Choose what is notified
 
-```text
-POST /api/mcp
-Authorization: Bearer YOUR_TOKEN
-```
+Under **Admin → Integrations → MQTT/HA**, the **General** settings apply to both Home Assistant and MQTT:
 
-With the usual proxy prefix that is `https://<your-host>/survng/api/mcp`. The endpoint speaks JSON-RPC (`initialize`, `ping`, `tools/list`, `tools/call`) and returns one JSON result per call. It does not keep a session and it does not replace the incident event stream.
+- **Enable incident notifications** turns all incident notifications on or off. Detection and recording carry on either way.
+- **Exclude motion-only incidents** sends only incidents in which an object or person was found.
+- **Notification URL** is the address used in notification links, for example `https://survng.example.com/survng`. Leave it blank if links already work.
 
-Enable API authentication first. MCP answers 401 while API authentication is off, and it ignores browser session cookies. Create a token with the `read` scope for a standing bot. Add `camera:control` only on a separate token whose job is to start or stop a camera, recording, or detection. Clip export is available to an `admin` token.
+You can also silence one camera or one zone:
 
-A read token can check health, explain configuration, search and inspect incidents, summarize recent activity, run Smart Search, trace an incident across cameras, fetch one stored snapshot, fetch one current camera frame, and poll the latest incident journal. `tools/list` hides camera control and export unless the token's scope includes them. Both image tools return one JPEG with the long edge capped at 1280 pixels. Responses omit credentials, stream URLs, and filesystem paths.
+- Camera: **Admin → Cameras**, choose the camera, **Motion/Object → HA/MQTT Options → Send incident notifications**.
+- Zone: in the camera's **Zones** tab, select the zone and clear **HA/MQTT Notifications**.
 
-Point the bot's MCP configuration at that URL and send the bearer token in the `Authorization` header:
+An incident is still notified if any zone it touched allows notifications. Turning notifications back on does not resend old ones.
 
-```json
-{
-  "mcpServers": {
-    "survng": {
-      "url": "https://nvr.example/survng/api/mcp",
-      "headers": {
-        "Authorization": "Bearer YOUR_TOKEN"
-      }
-    }
-  }
-}
-```
+## MQTT
 
-The token lives on the shared Grok Bot computer, so every bot on that account can use it. Keep the standing token at `read`. A `camera:control` token can start and stop cameras. An `admin` token can queue clip exports. Leave both off the bot that uses the public URL.
+MQTT is a messaging system many home automation tools use. SurvNG can publish camera status, motion, objects and incidents to your MQTT broker, and Home Assistant can discover them automatically.
 
-### Publish through the HTTPS proxy
+1. Open **Admin → Integrations → MQTT/HA** and find **MQTT broker**.
+2. Check **Enabled** and enter **Broker Host**, **Port**, and the broker's **Username** and **Password**.
+3. Keep **Home Assistant Discovery** checked if Home Assistant should create SurvNG devices by itself.
+4. Click **Save changes**. The connection status appears next to the heading.
 
-Use the existing reverse-proxy location. With the default base path the bot URL is:
+Other tools can switch a camera off by publishing `OFF` to `survng/camera/front-door/power/set` (use your camera's ID, and your **Topic Prefix** if you changed it). `ON` switches it back on.
 
-```text
-https://<your-host>/survng/api/mcp
-```
+## AI bots (Grok Bot and other MCP clients)
 
-Before that URL is reachable from the internet:
+A bot that speaks MCP, such as Grok Bot, can check SurvNG's health, search and summarize incidents, and fetch incident pictures.
 
-1. Enable API authentication and create a `read` token. The endpoint accepts that bearer token only while API authentication is on.
-2. Put the proxy in **Admin → Access → Trusted reverse proxies** and send `X-Forwarded-Proto: https`. The sample nginx site already forwards `POST /survng/api/mcp` with the rest of `/survng/`.
-3. Leave the `Authorization` header out of proxy and application logs. The sample nginx access log does this.
-4. Leave port `8088` unpublished. Bind SurvNG to loopback when the proxy is on the same computer, or firewall `8088` so only the proxy host can connect. See [Reverse proxy](reverse-proxy.md).
+1. Create a token with **Read** only, and turn on **Require API authentication**.
+2. Point the bot at SurvNG's address followed by `/api/mcp`, for example `https://survng.example.com/survng/api/mcp`, and give it the token.
 
-A read token can return incident snapshots, one current camera frame, recognized names, and detection boxes. Those bytes leave the SurvNG host and are processed on the bot. Treat a public bot as access to that camera evidence for whoever can use the bot.
+A read token still lets the bot see your camera pictures and the names of recognized people. Anyone who can use the bot can see them too. Keep **Camera control** and **Admin** tokens away from shared or public bots.
 
-SurvNG runs at most two MCP tool calls at once. A further call receives HTTP 429 and `Retry-After: 2`. Request bodies over 256 KiB are rejected. Snapshots larger than 12 MB, wider or taller than 8192 pixels, or above 16 million pixels are refused before they are decoded.
+## Keep it safe
 
-Useful standing jobs:
+- Do not expose SurvNG's port to the internet. Use a [Reverse proxy](reverse-proxy.md) if integrations need to reach SurvNG from outside.
+- Treat tokens like passwords. Delete a token you no longer use.
 
-- Morning health digest: `get_system_health` and `recent_incidents`.
-- Overnight summary: `summarize_recent_activity` or `search_incidents` for people and vehicles.
-- Follow-up on one event: `get_incident_image`, then `trace_across_cameras`.
-- Look at a camera now: `get_live_frame` with `camera_id`. Use `source` `main` for the recording stream. The default is the live stream.
-
-A starter handoff:
-
-```text
-Check SurvNG health, then summarize person and vehicle incidents since yesterday evening. For anything unusual, fetch the incident image and trace it across cameras. Leave a short list with camera, time, and what you saw. Leave camera settings unchanged.
-```
-
-Camera restart stays on the `camera:control` token, and only after you explicitly ask for that camera to start or stop.
-
-## Stream sources for Home Assistant
-
-Integrations can ask SurvNG for a go2rtc stream descriptor:
-
-```http
-GET /api/cameras/front-door/stream-source?source=live
-```
-
-Treat stream URLs as operational secrets even when passwords are stripped.
-
-## Network placement
-
-Keep SurvNG on a trusted LAN or VPN, or on the internet only with browser sign-in and an HTTPS reverse proxy. Do not publish port `8088`. API bearer tokens stay separate from browser users; give them the smallest scope they need. See [Reverse proxy](reverse-proxy.md).
-
-## Related
-
-- [HTTP API](api.md)
-- [Access](access.md)
-- [Admin](admin.md)
-- [Cameras](cameras.md)
-
-### Zone notification controls
-
-In Zone config, **HA/MQTT Notifications** is directly below **Exclude from EMA**.
-Checked means on (the default). Save the zone settings to apply it. The native HA
-zone notification switch controls the same persisted setting; update the HA
-integration to use shared controls. HA refreshes external changes during metadata
-polling. Existing HA-local mutes migrate when the updated integration loads.
-
-If every zone matched by an incident is off, HA notification bus deliveries and
-MQTT incident notifications are suppressed. Any enabled matched zone permits the
-whole incident; incidents without zones still pass. MQTT zone object topics also
-respect the setting. Camera activity telemetry, detection, recording, and HA
-incident entity updates continue. Turning notifications on does not replay old
-notifications.
-
-### Shared HA and MQTT notification settings
-
-Under **API & MQTT/HA → MQTT/HA → General**, enable **Exclude motion-only
-incidents** to suppress motion-only lifecycle notifications before they reach HA
-or MQTT. It applies to live delivery, reconnect replay, and HA recovery snapshots.
-The default is off. If an incident later detects an object or person, subsequent
-updates and completion are delivered. Detection, recording, and camera activity
-telemetry continue normally.
-
-**Notification URL** sets the public SurvNG base URL for incident links, for example
-`https://ha.loebees.com/survng`. Include the proxy path prefix; do not include
-credentials or a query string. Leave it blank to preserve existing URLs.
-The HA integration must be updated to honor this URL. HA downloads images using
-its configured API connection and serves notification attachments from its own
-authenticated media directory; the public SurvNG URL does not relocate HA media.
-Both settings apply when saved without restarting camera workers.
-
-### Opening notification incidents
-
-New notification links use `/incidents/incident-{camera_id}-{first_event_id}`.
-They open a focused, responsive page with a large evidence image, summary, camera,
-time, zones, lifecycle status, and a **Play incident** action using the existing
-recording window and pre-roll. Ongoing incidents also offer **Live view**.
-The page refreshes while visible and preserves the last details during a temporary
-connection failure. **Open full investigation** leads to the existing workspace.
-
-Evidence shows the currently saved first detection and representative image
-(labeled final after completion), followed by detection times and recognized
-people. Stored images can be refined; this is not an archive of every image
-revision sent to a phone. If the lifecycle journal has expired, retained events
-still resolve the link and the status reads **Recorded**. Deleted evidence shows
-an unavailable state. Existing browser authentication and proxy prefixes apply.
-
-### Per-camera incident notifications
-
-In camera settings under **Motion/Object → HA/MQTT Options**, **Send incident
-notifications** controls native HA and MQTT incident lifecycle messages for that
-camera. It defaults to enabled. Disabling it also excludes the camera from native
-incident replay and recovery snapshots; local detection, recording, and evidence
-remain available. Shared motion filtering and zone notification settings still apply.
-
-The camera-control API exposes `PUT /api/cameras/{camera_id}/incident-notifications`
-with `{"enabled": false}` or `{"enabled": true}`. This changes the saved setting
-without restarting camera workers. Camera status includes
-`incident_notifications_enabled` for the native HA switch.
-
-The global **API & MQTT/HA → MQTT/HA → General → Enable incident notifications**
-switch defaults to on. Turning it off suppresses native HA and MQTT incident
-lifecycle delivery for every camera, including replay and recovery snapshots.
-It preserves the individual camera/zone preferences, detection, recording, and
-broker connection settings. Save settings to apply; no camera restart is needed.
+More detail: [Integrations reference](../integrations-reference.md) and [HTTP API](../http-api.md).
