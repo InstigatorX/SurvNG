@@ -23,7 +23,9 @@ try {
   const { ClassifierPage } = await server.ssrLoadModule("/src/classifier/ClassifierPage.jsx");
   const page = renderToString(React.createElement(ClassifierPage, { timeZone: "UTC" }));
   assert.match(page, /<h1>Classifier<\/h1>/);
-  assert.match(page, /Checking training…/); // no classifier yet: the status line waits
+  assert.match(page, /Loading classifiers…/); // no classifier yet: the page waits for the list
+  assert.match(page, /class="classifier-rail"/);
+  assert.doesNotMatch(page, /A classifier names detected objects/, "the empty state waits until the list has loaded");
   const viewer = renderToString(React.createElement(ClassifierPage, { timeZone: "UTC", canEdit: false }));
   assert.match(viewer, /Only administrators can train classifiers\./);
 } finally {
