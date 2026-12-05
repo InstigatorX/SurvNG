@@ -14,6 +14,7 @@ import { appUrl, incidentRecordingContext, fetch } from "../shared/api.js";
 import { eventThumbnailUrl, thumbnailWidthFor } from "../shared/mediaUrls.js";
 import { INCIDENT_REFRESH_FALLBACK_MS } from "../shared/constants.js";
 import { dateKeyForTimeZone, addDaysToDateKey, zonedDateSecondToEpoch } from "../shared/datetime.js";
+import { DEFAULT_INCIDENT_RANGE_DAYS, INCIDENT_RANGE_PRESETS, MAX_INCIDENT_RANGE_DAYS, clampIncidentRange, groupIncidentsByDay, incidentDayLabel, incidentDaysText, incidentPresetRange, incidentRangeDays, incidentWindowParams, shiftIncidentRange, togglePairedFilter } from "../incidentWindow.mjs";
 import { useStoredState, isMobileViewport } from "../shared/hooks.js";
 import { clearLegacyIncidentFilterStorage } from "../shared/cameras.js";
 import { useAppEvents } from "../shared/events.js";
@@ -107,6 +108,15 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const [incidentPeople, setIncidentPeople] = useState([]);
   const today = dateKeyForTimeZone(Date.now(), timeZone);
   const [incidentDay, setIncidentDay] = useState(today);
+  // Day view by default. A range lists incidentRangeStart through incidentDay.
+  const [incidentRangeStart, setIncidentRangeStart] = useState("");
+  const incidentRangeActive = Boolean(incidentRangeStart);
+  const incidentWindowStart = incidentRangeStart || incidentDay || today;
+  // Incidents per day of a range, from the list's first page; null when not known.
+  const [incidentDayCounts, setIncidentDayCounts] = useState(null);
+  // Ids of the named people seen in the listed days with the chosen cameras
+  // and objects; null when not known, and then every named person is offered.
+  const [incidentPeopleInScope, setIncidentPeopleInScope] = useState(null);
   const [incidents, setIncidents] = useState([]);
   const [incidentTotal, setIncidentTotal] = useState(0);
   const [incidentFacets, setIncidentFacets] = useState({ camera_ids: [], labels: [], zones: [] });
@@ -151,7 +161,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   // the same render as the filter change, so a change costs one search and not
   // a first one for the old count followed by a second for the reset.
   const galleryScope = [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter,
-    incidentMinConfidence, reviewFilter, incidentDay, semanticIncidentActiveQuery, incidentAttributes.join(",")].join("\u0001");
+    incidentMinConfidence, reviewFilter, incidentDay, incidentRangeStart, semanticIncidentActiveQuery, incidentAttributes.join(",")].join("\u0001");
   const [galleryWantedState, setGalleryWantedState] = useState({ scope: galleryScope, count: INCIDENT_GALLERY_CHUNK });
   const galleryWanted = galleryWantedState.scope === galleryScope ? galleryWantedState.count : INCIDENT_GALLERY_CHUNK;
   // Listeners made in an earlier render call this too, so it reads the scope
@@ -353,13 +363,14 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       incident_event_id: null,
       filters: {
         day: incidentDay,
+        ...(incidentRangeStart ? { start_day: incidentRangeStart } : {}),
         event_type: eventFilter,
         camera: incidentCameraFilter,
         object: incidentObjectFilter,
         zone: incidentZoneFilter,
       },
     });
-  }, [eventFilter, incidentCameraFilter, incidentDay, incidentObjectFilter, incidentZoneFilter, onAssistantContextChange]);
+  }, [eventFilter, incidentCameraFilter, incidentDay, incidentRangeStart, incidentObjectFilter, incidentZoneFilter, onAssistantContextChange]);
 
   useEffect(() => {
     const link = incidentLinkParams();
@@ -381,8 +392,11 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         if (selection !== incidentSelectionRequestRef.current) return;
         // The gallery behind the preview shows the incident's day and kind.
         const linkedEpoch = new Date(detail.start_at || detail.created_at || 0).getTime();
-        if (Number.isFinite(linkedEpoch) && linkedEpoch > 0) setIncidentDay(dateKeyForTimeZone(linkedEpoch, timeZone));
-        setEventFilter(linkedIncidentEventFilter(detail));
+        if (Number.isFinite(linkedEpoch) && linkedEpoch > 0) {
+          setIncidentRangeStart("");
+          setIncidentDay(dateKeyForTimeZone(linkedEpoch, timeZone));
+        }
+        setEventFilter((current) => current === "all" ? current : linkedIncidentEventFilter(detail));
         setSelectedEvent(detail);
       })
       .catch(() => {
@@ -429,10 +443,33 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     const tiles = [...event.currentTarget.querySelectorAll(".live-activity-select")];
     const index = tiles.indexOf(current);
     const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns }[event.key];
-    const target = event.key === "Home" ? 0 : event.key === "End" ? tiles.length - 1 : step == null ? null : index + step;
+    let target = event.key === "Home" ? 0 : event.key === "End" ? tiles.length - 1 : step == null ? null : index + step;
+    if (incidentRangeActive && !semanticIncidentActive && (event.key === "ArrowUp" || event.key === "ArrowDown") && index >= 0) {
+      // Days start new rows, so a row's length is not a fixed step: go to the
+      // nearest picture in the next row up or down.
+      target = verticalNeighbour(tiles, index, event.key === "ArrowDown");
+    }
     if (target == null || index < 0) return;
     event.preventDefault();
     tiles[Math.max(0, Math.min(tiles.length - 1, target))]?.focus();
+  }
+
+  function verticalNeighbour(tiles, index, down) {
+    const here = tiles[index].getBoundingClientRect();
+    const middle = here.left + here.width / 2;
+    let best = index, bestRow = Infinity, bestOffset = Infinity;
+    tiles.forEach((tile, position) => {
+      const box = tile.getBoundingClientRect();
+      const distance = down ? box.top - here.bottom : here.top - box.bottom;
+      if (distance < -1) return;
+      const offset = Math.abs(box.left + box.width / 2 - middle);
+      // Rows are compared by their top edge, to the pixel.
+      const row = Math.round(down ? box.top : -box.bottom);
+      if (row < bestRow || (row === bestRow && offset < bestOffset)) {
+        best = position; bestRow = row; bestOffset = offset;
+      }
+    });
+    return best;
   }
 
   function loadMoreGalleryIfNearEnd() {
@@ -520,7 +557,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     setEventFilter("object");
     try {
       const nextDay = addDaysToDateKey(incidentDay || today, 1);
-      const startEpoch = zonedDateSecondToEpoch(incidentDay || today, 0, timeZone);
+      const startEpoch = zonedDateSecondToEpoch(incidentWindowStart, 0, timeZone);
       const endEpoch = zonedDateSecondToEpoch(nextDay, 0, timeZone);
       const response = await fetch("/api/semantic-search", {
         method: "POST",
@@ -567,7 +604,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       // The review and people filters are decided by the list itself, so ask it
       // which of the day's incidents pass them, and for their review marks.
       const listed = new Map();
-      const listFilters = new URLSearchParams({ day: incidentDay || today, time_zone: timeZone, event_type: "object", gap_seconds: "45", compact: "true", limit: "100" });
+      const listFilters = new URLSearchParams({ ...incidentWindowParams(incidentRangeStart, incidentDay || today), time_zone: timeZone, event_type: "object", gap_seconds: "45", compact: "true", limit: "100" });
       if (reviewFilter !== "all") listFilters.set("review", reviewFilter);
       if (incidentPersonFilter !== "all") listFilters.set("person_id", incidentPersonFilter);
       for (let offset = 0; hydrated.some(Boolean) && offset < 1000; offset += 100) {
@@ -649,7 +686,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     }
     // The last attribute was unticked with nothing typed: back to the list.
     if (semanticIncidentRequestRef.current || semanticIncidentResults.length || semanticIncidentError) clearSemanticIncidentResults();
-  }, [incidentAttributes, incidentCameraFilter, incidentDay, incidentObjectFilter, incidentZoneFilter, incidentMinConfidence, incidentPersonFilter, reviewFilter]);
+  }, [incidentAttributes, incidentCameraFilter, incidentDay, incidentRangeStart, incidentObjectFilter, incidentZoneFilter, incidentMinConfidence, incidentPersonFilter, reviewFilter]);
 
   useEffect(() => {
     void loadSemanticStatus();
@@ -726,7 +763,26 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
 
   useEffect(() => {
     if (incidentDay > today) setIncidentDay(today);
-  }, [incidentDay, setIncidentDay, today]);
+    if (incidentRangeStart > today) setIncidentRangeStart(today);
+  }, [incidentDay, incidentRangeStart, setIncidentDay, today]);
+
+  useEffect(() => {
+    // People offered follow the listed days and the chosen cameras and objects.
+    const controller = new AbortController();
+    const query = new URLSearchParams({ ...incidentWindowParams(incidentRangeStart, incidentDay || today), time_zone: timeZone });
+    if (incidentCameraFilter !== "all") query.set("camera_id", incidentCameraFilter);
+    if (incidentObjectFilter !== "all") query.set("object_label", incidentObjectFilter);
+    fetch(`/api/incidents/people?${query}`, { signal: controller.signal })
+      .then((response) => response.ok ? response.json() : null)
+      .then((payload) => {
+        if (controller.signal.aborted) return;
+        setIncidentPeopleInScope(payload?.complete === true && Array.isArray(payload.person_ids) ? new Set(payload.person_ids.map(String)) : null);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setIncidentPeopleInScope(null);
+      });
+    return () => controller.abort();
+  }, [incidentDay, incidentRangeStart, today, timeZone, incidentCameraFilter, incidentObjectFilter]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -805,10 +861,13 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         let items = sameList ? loaded.items : [];
         let offset = items.length - departed(items);
         let payload = null;
+        // A range's per-day counts come with its first page.
+        let dayCounts;
         if (!sameList && previous.length && !galleryFullRefreshRef.current) {
           const head = await searchPage(filters, INCIDENT_GALLERY_CHUNK, 0);
           if (cancelled) return;
           const merged = mergeIncidentHead(previous, head.items || [], Number(head.total));
+          if (head.day_counts) dayCounts = head.day_counts;
           if (merged) {
             payload = head;
             items = merged;
@@ -833,6 +892,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
             ? await ahead.promise : null;
           payload = prepared || await searchPage(filters, limit, offset);
           if (cancelled) return;
+          if (payload.day_counts) dayCounts = payload.day_counts;
           const page = payload.items || [];
           const seen = new Set(items.map((item) => String(item.id)));
           items = [...items, ...page.filter((item) => !seen.has(String(item.id)))];
@@ -848,6 +908,8 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         setIncidents(items);
         setIncidentTotal(Math.max(Number(payload.total || 0), items.length));
         setIncidentFacets(payload.facets || { camera_ids: [], labels: [], zones: [] });
+        if (dayCounts) setIncidentDayCounts(dayCounts);
+        else if (!sameList) setIncidentDayCounts(null);
         setIncidentLoadError("");
         if (offset < Number(payload.total || 0)) fetchAhead(filters, baseKey, offset);
       } catch (error) {
@@ -869,7 +931,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     }
     async function loadIncidentPage() {
       const filters = new URLSearchParams({
-        day: incidentDay || today,
+        ...incidentWindowParams(incidentRangeStart, incidentDay || today),
         time_zone: timeZone,
         event_type: eventFilter,
         gap_seconds: "45",
@@ -889,12 +951,12 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       cancelled = true;
       superseded.abort();
     };
-  }, [incidentDay, today, timeZone, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, confidenceApplies, reviewFilter, galleryWanted, incidentRefreshToken]);
+  }, [incidentDay, incidentRangeStart, today, timeZone, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, confidenceApplies, reviewFilter, galleryWanted, incidentRefreshToken]);
 
   useEffect(() => {
     const list = incidentRailListRef.current || document.getElementById("incident-results");
     if (list) list.scrollTop = 0;
-  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, reviewFilter, incidentDay]);
+  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, reviewFilter, incidentDay, incidentRangeStart]);
 
   useEffect(() => {
     const context = incidentRecordingContext(selectedEvent);
@@ -912,16 +974,65 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     if (next <= today) setIncidentDay(next);
   }
 
-  function incidentDayControl({ caption = false } = {}) {
+  function showIncidentDay(day) {
+    setIncidentRangeStart("");
+    setIncidentDay(day);
+  }
+
+  function setIncidentRange({ start, end }) {
+    setIncidentDay(end);
+    setIncidentRangeStart(start);
+  }
+
+  function showIncidentRange() {
+    // A week ending on the day shown.
+    const end = incidentDay || today;
+    setIncidentRange(clampIncidentRange(addDaysToDateKey(end, 1 - DEFAULT_INCIDENT_RANGE_DAYS), end, today));
+  }
+
+  function incidentDayControl() {
     const day = incidentDay || today;
+    const rangeDays = incidentRangeDays(incidentWindowStart, day);
+    const step = (direction) => incidentRangeActive
+      ? setIncidentRange(shiftIncidentRange(incidentWindowStart, day, direction, today))
+      : shiftIncidentDay(direction);
+    const previousLabel = incidentRangeActive ? `Previous ${rangeDays} days` : "Previous day";
+    const nextLabel = incidentRangeActive ? `Next ${rangeDays} days` : "Next day";
+    const previous = <button type="button" className="incident-day-step" onClick={() => step(-1)} aria-label={previousLabel} title={previousLabel}><ChevronLeft size={16} /></button>;
+    const next = <button type="button" className="incident-day-step" onClick={() => step(1)} disabled={day >= today} aria-label={nextLabel} title={nextLabel}><ChevronRight size={16} /></button>;
     return (
-      <div className="incident-day-field">
-        {caption ? <span>Day</span> : null}
-        <div className="incident-day-stepper">
-          <button type="button" className="incident-day-step" onClick={() => shiftIncidentDay(-1)} aria-label="Previous day" title="Previous day"><ChevronLeft size={16} /></button>
-          <input type="date" value={day} max={today} onChange={(event) => setIncidentDay(event.target.value || today)} aria-label="Incident day" />
-          <button type="button" className="incident-day-step" onClick={() => shiftIncidentDay(1)} disabled={day >= today} aria-label="Next day" title="Next day"><ChevronRight size={16} /></button>
+      <div className={`incident-day-field${incidentRangeActive ? " ranged" : ""}`}>
+        <div className="incident-day-head">
+          <span>Date</span>
+          <div className="incident-day-mode" role="group" aria-label="Date view">
+            <button type="button" className={incidentRangeActive ? "" : "active"} aria-pressed={!incidentRangeActive} onClick={() => showIncidentDay(day)}>Day</button>
+            <button type="button" className={incidentRangeActive ? "active" : ""} aria-pressed={incidentRangeActive} onClick={() => { if (!incidentRangeActive) showIncidentRange(); }}>Range</button>
+          </div>
         </div>
+        {incidentRangeActive ? <>
+          <label className="incident-range-input"><span>From</span>
+            <input type="date" value={incidentWindowStart} max={today} onChange={(event) => event.target.value && setIncidentRange(clampIncidentRange(event.target.value, day, today, "start"))} aria-label="Range start" />
+          </label>
+          <label className="incident-range-input"><span>To</span>
+            <input type="date" value={day} max={today} onChange={(event) => event.target.value && setIncidentRange(clampIncidentRange(incidentWindowStart, event.target.value, today, "end"))} aria-label="Range end" />
+          </label>
+          <div className="incident-day-stepper">
+            {previous}
+            <div className="incident-range-presets" role="group" aria-label="Range presets">
+              {INCIDENT_RANGE_PRESETS.map((days) => {
+                const pressed = day === today && rangeDays === days;
+                return <button key={days} type="button" className={pressed ? "active" : ""} aria-pressed={pressed} aria-label={`Last ${days} days`} title={`Last ${days} days`} onClick={() => setIncidentRange(incidentPresetRange(days, today))}>{days}d</button>;
+              })}
+            </div>
+            {next}
+          </div>
+        </> : (
+          <div className="incident-day-stepper">
+            {previous}
+            <input type="date" value={day} max={today} onChange={(event) => setIncidentDay(event.target.value || today)} aria-label="Incident day" />
+            {next}
+          </div>
+        )}
       </div>
     );
   }
@@ -930,11 +1041,11 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     <div className={`incident-semantic-search ${semanticIncidentActive ? "active" : ""} ${semanticIncidentError ? "error" : ""}`}>
       <form onSubmit={runSemanticIncidentSearch} role="search" aria-label="Semantic incident search">
         <Search size={15} aria-hidden="true" />
-        <input value={semanticIncidentQuery} onChange={(event) => setSemanticIncidentQuery(event.target.value)} aria-label="Describe incidents to find" disabled={semanticIncidentLoading} />
+        {/* Enter searches; the gallery says when it is searching. */}
+        <input type="search" enterKeyHint="search" placeholder="Describe what to find" value={semanticIncidentQuery} onChange={(event) => setSemanticIncidentQuery(event.target.value)} aria-label="Describe incidents to find" disabled={semanticIncidentLoading} />
         {semanticIncidentActive ? <button type="button" className="secondary" onClick={resetSemanticIncidentSearch} aria-label="Reset semantic incident search">Reset</button> : null}
-        <button type="submit" disabled={semanticIncidentLoading || (!semanticIncidentQuery.trim() && !incidentAttributes.length)}>{semanticIncidentLoading ? "Searching…" : "Search"}</button>
       </form>
-      {semanticIncidentError ? <small>{semanticIncidentError}</small> : semanticIncidentActive ? <small>Showing visual matches for {semanticSearchSummary(semanticIncidentActiveQuery, incidentAttributes, attributeLabels)} using the selected day and filters.</small> : null}
+      {semanticIncidentError ? <small>{semanticIncidentError}</small> : semanticIncidentActive ? <small>Showing visual matches for {semanticSearchSummary(semanticIncidentActiveQuery, incidentAttributes, attributeLabels)} using the selected {incidentRangeActive ? "days" : "day"} and filters.</small> : null}
     </div>
   );
 
@@ -965,15 +1076,42 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       onSelect={selectTile} onOpenOverlay={previewTile}
       hudBadges={chips?.element || null} hudBadgesLabel={chips?.label || ""} />;
   }
-  // The list covers one day. Its end offers the day before, one step away.
-  const earlierDay = addDaysToDateKey(incidentDay || today, -1);
-  const earlierDayLabel = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "long", month: "short", day: "numeric" }).format(new Date(`${earlierDay}T12:00:00Z`));
-  const dayComplete = !semanticIncidentActive && !displayedIncidentLoading && !displayedIncidentError && visibleIncidents.length >= displayedIncidentTotal;
-  function openEarlierDay() {
-    setIncidentDay(earlierDay);
+  // A range is shown a day at a time, each under its own heading. A day's
+  // heading opens that day alone, in the default day view.
+  function openIncidentDay(day) {
+    showIncidentDay(day);
     const list = incidentRailListRef.current || document.getElementById("incident-results");
     if (list) list.scrollTop = 0;
     window.scrollTo(0, 0);
+  }
+  function renderGallery() {
+    if (!incidentRangeActive || semanticIncidentActive) return visibleIncidents.map(renderTile);
+    return groupIncidentsByDay(visibleIncidents, timeZone, incidentWindowStart).flatMap(({ day, incidents: dayIncidents }) => {
+      const count = Number(incidentDayCounts?.[day]);
+      const label = day === today ? `Today · ${incidentDayLabel(day)}` : incidentDayLabel(day, { weekday: "long" });
+      return [
+        <div key={`day-${day}`} className="incident-day-heading">
+          <h3>{label}</h3>
+          {Number.isFinite(count) && count > 0 ? <span>{count} {count === 1 ? "incident" : "incidents"}</span> : null}
+          {day ? <button type="button" onClick={() => openIncidentDay(day)} aria-label={`Open ${incidentDayLabel(day, { weekday: "long" })} in day view`}>Open this day</button> : null}
+        </div>,
+        ...dayIncidents.map(renderTile),
+      ];
+    });
+  }
+  // The list covers one day. Its end offers the day before, one step away; a
+  // range's end offers to take in the day before its first.
+  const earlierDay = addDaysToDateKey(incidentWindowStart, -1);
+  const earlierDayLabel = incidentDayLabel(earlierDay, { weekday: incidentRangeActive ? "short" : "long" });
+  const canWidenRange = incidentRangeActive && incidentRangeDays(earlierDay, incidentDay || today) <= MAX_INCIDENT_RANGE_DAYS;
+  const dayComplete = !semanticIncidentActive && !displayedIncidentLoading && !displayedIncidentError && visibleIncidents.length >= displayedIncidentTotal
+    && (!incidentRangeActive || canWidenRange);
+  function openEarlierDay() {
+    if (incidentRangeActive) {
+      setIncidentRangeStart(earlierDay);
+      return;
+    }
+    openIncidentDay(earlierDay);
   }
   // A list still on screen while its replacement loads: say so at once.
   const listUpdating = Boolean(displayedIncidentLoading && visibleIncidents.length);
@@ -986,10 +1124,17 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         : listUpdating ? null
         : visibleIncidents.length && visibleIncidents.length < displayedIncidentTotal ? <span>Showing {visibleIncidents.length} of {displayedIncidentTotal}. Scroll for more.</span>
         : visibleIncidents.length && semanticIncidentActive ? <span>All {displayedIncidentTotal} {displayedIncidentTotal === 1 ? "match" : "matches"}.</span>
-        : visibleIncidents.length ? <span>All {displayedIncidentTotal} {displayedIncidentTotal === 1 ? "incident" : "incidents"} for this day.</span> : null}
-      {dayComplete ? <button type="button" className="incident-earlier-day" onClick={openEarlierDay}>Earlier: {earlierDayLabel}</button> : null}
+        : visibleIncidents.length ? <span>All {displayedIncidentTotal} {displayedIncidentTotal === 1 ? "incident" : "incidents"} {incidentRangeActive ? "in this range" : "for this day"}.</span> : null}
+      {dayComplete ? <button type="button" className="incident-earlier-day" onClick={openEarlierDay}>{incidentRangeActive ? `Add ${earlierDayLabel} to range` : `Earlier: ${earlierDayLabel}`}</button> : null}
     </div>
   );
+  // Objects and motion work as the review toggles do: both pressed lists both.
+  // Visual search finds objects only, so showing motion as well ends it.
+  function toggleEventFilter(value) {
+    const next = togglePairedFilter(eventFilter, value, ["object", "motion"]);
+    if (next !== "object") resetSemanticIncidentSearch();
+    setEventFilter(next);
+  }
   // Two toggles; both pressed shows everything. One always stays pressed:
   // turning off the only pressed one switches to the other.
   const toggleReviewFilter = (value) => setReviewFilter((current) => {
@@ -1038,23 +1183,31 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         <span>{displayedIncidentTotal} {displayedIncidentTotal === 1 ? "result" : "results"}</span>
         <output>{confidenceApplies && confidenceDraft > 0 ? `${confidenceDraft}%` : "Any"}</output>
       </div>
-      {!confidenceApplies ? <small>Motion-only incidents have no detection confidence.</small> : null}
+      {!confidenceApplies ? <small>Motion-only incidents have no detection confidence.</small>
+        : eventFilter === "all" && confidenceDraft > 0 ? <small>Motion-only incidents are listed at any threshold.</small> : null}
     </section>
   );
   // Offered attributes, plus any ticked one not offered now so it can be cleared.
   const attributeSectionGroups = personAttributeGroupsWithSelection(attributeGroups, incidentAttributes, attributeLabels);
+  const onTheseDays = incidentRangeActive ? "in these days" : "on this day";
+  // Named people seen with the chosen cameras and objects, and any already chosen.
+  const chosenPeople = new Set(incidentFilterValues(incidentPersonFilter));
+  const offeredIncidentPeople = incidentPeopleInScope
+    ? incidentPeople.filter((person) => incidentPeopleInScope.has(String(person.id)) || chosenPeople.has(String(person.id)))
+    : incidentPeople;
   const filterLists = (
     <>
       <IncidentFilterChecks title="Cameras" filter={incidentCameraFilter} onChange={setIncidentCameraFilter}
-        options={incidentCameraOptions.map((id) => ({ value: id, label: cameraNameById.get(id) || id }))} empty="No cameras on this day." />
+        options={incidentCameraOptions.map((id) => ({ value: id, label: cameraNameById.get(id) || id }))} empty={`No cameras ${onTheseDays}.`} />
       <IncidentFilterChecks title="Objects" filter={incidentObjectFilter} onChange={setIncidentObjectFilter} columns
-        options={incidentObjectOptions.map((label) => ({ value: label, label: label.replaceAll("_", " "), icon: <IncidentObjectIcon label={label} size={19} /> }))} empty="No objects on this day." />
+        options={incidentObjectOptions.map((label) => ({ value: label, label: label.replaceAll("_", " "), icon: <IncidentObjectIcon label={label} size={19} /> }))} empty={`No objects ${onTheseDays}.`} />
       {confidenceControl}
       <IncidentFilterChecks title="Zones" collapsed filter={incidentZoneFilter} onChange={setIncidentZoneFilter}
-        options={incidentZoneOptions.map((zone) => ({ value: zone, label: zone }))} empty="No zones on this day." />
+        options={incidentZoneOptions.map((zone) => ({ value: zone, label: zone }))} empty={`No zones ${onTheseDays}.`} />
       <IncidentFilterChecks title="People" collapsed filter={incidentPersonFilter} onChange={setIncidentPersonFilter}
-        options={incidentPeople.map((person) => ({ value: String(person.id), label: person.name }))} empty="No named people yet." />
-      {eventFilter === "object" && attributeSectionGroups.length
+        options={offeredIncidentPeople.map((person) => ({ value: String(person.id), label: person.name }))}
+        empty={incidentPeople.length ? "No named people in these incidents." : "No named people yet."} />
+      {eventFilter !== "motion" && attributeSectionGroups.length
         ? <IncidentAttributeFilter groups={attributeSectionGroups} selected={incidentAttributes} onToggle={toggleIncidentAttribute} />
         : null}
     </>
@@ -1067,8 +1220,10 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           <aside className="incident-filter-pane" aria-label="Incident filters">
             <div className="incident-filter-pane-top">
               <div className="incident-filter-toggle compact incident-filter-segments" role="group" aria-label="Incident type filter">
-                <button className={eventFilter === "object" ? "active" : ""} aria-pressed={eventFilter === "object"} onClick={() => setEventFilter("object")}><ScanSearch size={15} aria-hidden="true" />Objects</button>
-                <button className={eventFilter === "motion" ? "active" : ""} aria-pressed={eventFilter === "motion"} onClick={() => { resetSemanticIncidentSearch(); setEventFilter("motion"); }}><Radar size={15} aria-hidden="true" />Motion</button>
+                {[["object", "Objects", ScanSearch], ["motion", "Motion", Radar]].map(([value, label, Icon]) => {
+                  const pressed = eventFilter === value || eventFilter === "all";
+                  return <button key={value} type="button" className={pressed ? "active" : ""} aria-pressed={pressed} onClick={() => toggleEventFilter(value)}><Icon size={15} aria-hidden="true" />{label}</button>;
+                })}
               </div>
               {reviewFilterControl}
               {semanticIncidentControl}
@@ -1085,7 +1240,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           <div className="incidents-desktop-workspace">
             <aside className="incident-rail">
               <div className="incident-rail-head">
-                <span className="shown-bubble">{displayedIncidentTotal} {semanticIncidentActive ? "matches" : "shown"}</span>
+                <span className="shown-bubble">{displayedIncidentTotal} {semanticIncidentActive ? "matches" : "shown"}{incidentRangeActive ? ` · ${incidentDaysText(incidentRangeDays(incidentWindowStart, incidentDay || today))}` : ""}</span>
                 {bulkReviewControl}
                 <label className="incident-gallery-columns">
                   <span>Per row</span>
@@ -1096,7 +1251,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
               <div id="incident-results" className={`incident-rail-list${listUpdating ? " updating" : ""}`} aria-busy={listUpdating} ref={incidentRailListRef} aria-label="Incidents" onKeyDown={onGalleryKeyDown} onScroll={loadMoreGalleryIfNearEnd} style={{ "--incident-gallery-columns": galleryColumns }}>
                 {displayedIncidentLoading && !visibleIncidents.length ? <div className="empty-state">{semanticIncidentActive ? "Searching indexed incidents..." : "Loading incidents..."}</div> : null}
                 {!visibleIncidents.length && displayedIncidentError ? <div className="empty-state">{displayedIncidentError}</div> : null}
-                {visibleIncidents.length ? visibleIncidents.map(renderTile) : null}
+                {visibleIncidents.length ? renderGallery() : null}
                 {!displayedIncidentLoading && !displayedIncidentError && !visibleIncidents.length ? (
                   <div className="empty-state">
                     {linkedIncidentLoading
@@ -1123,19 +1278,19 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           <div><h2>Incidents</h2></div>
           <div className="incident-head-actions">
             <button type="button" className="mobile-filter-button" aria-expanded={mobileFiltersOpen} aria-controls="mobile-incident-filters" onClick={() => setMobileFiltersOpen((open) => !open)}>
-              <SlidersHorizontal size={17} /> Filters{activeIncidentFilterCount || incidentDay !== today || eventFilter !== "object" || semanticIncidentActive ? <span className="mobile-filter-active" aria-label="Filters active" /> : null}
+              <SlidersHorizontal size={17} /> Filters{activeIncidentFilterCount || incidentDay !== today || incidentRangeActive || eventFilter !== "object" || semanticIncidentActive ? <span className="mobile-filter-active" aria-label="Filters active" /> : null}
             </button>
           </div>
         </div>
         {mobileFiltersOpen ? <div id="mobile-incident-filters" className="event-filter incident-filter-panel" aria-label="Incident filters">
           <div className="incident-filter-selects">
-            <label><span>Activity</span><select value={eventFilter} aria-label="Incident type" onChange={(event) => { resetSemanticIncidentSearch(); setEventFilter(event.target.value); }}><option value="object">Objects</option><option value="motion">Motion</option></select></label>
-            {incidentDayControl({ caption: true })}
+            <label><span>Activity</span><select value={eventFilter} aria-label="Incident type" onChange={(event) => { if (event.target.value !== "object") resetSemanticIncidentSearch(); setEventFilter(event.target.value); }}><option value="object">Objects</option><option value="motion">Motion</option><option value="all">Objects and motion</option></select></label>
+            {incidentDayControl()}
           </div>
           {reviewFilterControl}
           {semanticIncidentControl}
           <div className="mobile-filter-actions">
-            <button type="button" onClick={() => { clearIncidentFilters(); setIncidentDay(today); setEventFilter("object"); resetSemanticIncidentSearch(); }}>Reset filters</button>
+            <button type="button" onClick={() => { clearIncidentFilters(); showIncidentDay(today); setEventFilter("object"); resetSemanticIncidentSearch(); }}>Reset filters</button>
             <button type="button" onClick={() => setMobileFiltersOpen(false)}>Done</button>
           </div>
           <div className="mobile-filter-lists">{filterLists}</div>
@@ -1144,7 +1299,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         <div id="incident-results" className={`incident-gallery incident-phone-gallery${listUpdating ? " updating" : ""}`} aria-busy={listUpdating} aria-label="Incidents" onKeyDown={onGalleryKeyDown}>
           {displayedIncidentLoading && !visibleIncidents.length ? <div className="empty-state">{semanticIncidentActive ? "Searching indexed incidents..." : "Loading incidents..."}</div> : null}
           {!visibleIncidents.length && displayedIncidentError ? <div className="empty-state">{displayedIncidentError}</div> : null}
-          {visibleIncidents.length ? visibleIncidents.map(renderTile) : null}
+          {visibleIncidents.length ? renderGallery() : null}
           {!displayedIncidentLoading && !displayedIncidentError && !visibleIncidents.length ? <div className="empty-state">{semanticIncidentActive ? "No semantic matches for the selected filters." : "No incidents match the current filters."}</div> : null}
         </div>
         {galleryStatus}

@@ -144,7 +144,7 @@ try {
     await page.close();
   }
 
-  // Clear filters and switching to Motion both drop the attributes.
+  // Clear filters and showing motion both drop the attributes.
   {
     const harness = await openPage();
     const { page } = harness;
@@ -158,10 +158,16 @@ try {
     assert.equal(await page.getByRole("checkbox", { name: "Hat" }).isChecked(), false);
     await page.getByRole("checkbox", { name: "Hat" }).check();
     await shown(page, "2 matches").waitFor();
+    // Motion as well: a visual search finds objects only, so it ends; the
+    // attributes stay offered for the objects still listed.
     await page.getByRole("button", { name: "Motion" }).click();
+    await shown(page, "8 shown").waitFor();
+    assert.equal(await page.getByRole("checkbox", { name: "Hat" }).isChecked(), false);
+    // Motion alone: attributes describe objects, not motion.
+    await page.getByRole("button", { name: "Objects" }).click();
     await page.waitForTimeout(300);
     assert.equal(await section(page).count(), 0, "attributes describe objects, not motion");
-    await page.getByRole("button", { name: "Objects" }).click();
+    await page.getByRole("button", { name: "Motion" }).click();
     await openSection(page);
     assert.equal(await page.getByRole("checkbox", { name: "Hat" }).isChecked(), false);
     assert.deepEqual(harness.errors, []);

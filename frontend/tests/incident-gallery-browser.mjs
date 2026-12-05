@@ -195,7 +195,9 @@ try {
   assert.equal(reviewParams.at(-1), "unreviewed");
   assert.deepEqual(await pressed(), ["Unreviewed:true", "Reviewed:false"]);
   await page.waitForTimeout(600);
-  assert.equal(await page.getByLabel("Describe incidents to find").getAttribute("placeholder"), null);
+  assert.equal(await page.getByLabel("Describe incidents to find").getAttribute("placeholder"), "Describe what to find");
+  // The box searches on Enter; it has no Search button.
+  assert.equal(await page.getByRole("search", { name: "Semantic incident search" }).getByRole("button").count(), 0);
   await page.mouse.move(5, 5);
 
   // Filters sit in a pane left of the gallery.
@@ -335,12 +337,28 @@ try {
   await pane.getByRole("button", { name: "Clear filters (3)" }).click();
   await page.waitForFunction(() => !document.querySelector(".incident-filter-pane input[type=checkbox]:checked"));
   assert.deepEqual([searches.at(-1).camera, searches.at(-1).zone, searches.at(-1).person], [null, null, null]);
+  // Objects and Motion are two toggles, as the review filter is: both pressed lists both kinds.
+  const kinds = pane.getByRole("group", { name: "Incident type filter" });
+  const kindsPressed = () => kinds.getByRole("button").evaluateAll((buttons) => buttons.map((button) => `${button.textContent}:${button.getAttribute("aria-pressed")}`));
+  const lastType = async (type) => {
+    for (let waited = 0; searches.at(-1).type !== type && waited < 5000; waited += 100) await page.waitForTimeout(100);
+    assert.equal(searches.at(-1).type, type);
+  };
+  assert.deepEqual(await kindsPressed(), ["Objects:true", "Motion:false"]);
+  await kinds.getByRole("button", { name: "Motion" }).click();
+  await lastType("all");
+  assert.deepEqual(await kindsPressed(), ["Objects:true", "Motion:true"]);
+  assert.equal(await page.locator(".incident-filter-confidence input").isDisabled(), false, "detections still have a confidence");
   // Motion-only incidents carry no detection confidence.
-  await pane.getByRole("button", { name: "Motion" }).click();
+  await kinds.getByRole("button", { name: "Objects" }).click();
   await page.waitForFunction(() => document.querySelector(".incident-filter-confidence input").disabled);
-  assert.equal(searches.at(-1).type, "motion");
+  await lastType("motion");
   assert.equal(searches.at(-1).floor, 0);
-  await pane.getByRole("button", { name: "Objects" }).click();
+  assert.deepEqual(await kindsPressed(), ["Objects:false", "Motion:true"]);
+  // Turning off the only pressed toggle switches to the other.
+  await kinds.getByRole("button", { name: "Motion" }).click();
+  await lastType("object");
+  assert.deepEqual(await kindsPressed(), ["Objects:true", "Motion:false"]);
   await tiles.first().waitFor();
 
   // A tile opens the same incident overlay as the Live page; the gallery stays behind it.
@@ -366,7 +384,7 @@ try {
   // Visual search matches follow the review filter and carry the review marks.
   honorReview = true;
   await page.getByLabel("Describe incidents to find").fill("someone at the door");
-  await page.getByRole("search", { name: "Semantic incident search" }).getByRole("button", { name: "Search", exact: true }).click();
+  await page.getByLabel("Describe incidents to find").press("Enter");
   await page.waitForFunction(() => document.querySelector(".incident-gallery-status").innerText.includes("All 2 matches"));
   assert.deepEqual(await tiles.evaluateAll((items) => items.map((item) => item.querySelector("time").textContent.length > 0)), [true, true]);
   assert.ok(searches.some((search) => search.limit === 100), "the list is asked which incidents pass the filters");

@@ -54,17 +54,79 @@ class IncidentQueryRouterTest(unittest.TestCase):
             self.assertEqual(scanned[0]["camera_ids"], ["newer", "older"])
             self.assertEqual(store.scene_incident(event_id=first["id"])["event_count"], 2)
 
-    def test_search_keeps_full_day_facets_when_results_are_camera_filtered(self):
+    def test_search_keeps_full_day_cameras_and_labels_but_narrows_zones(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp))
-            for camera, label, zone in (("gate", "person", "front"), ("garage", "vehicle", "drive")):
-                store.add_event(camera, "object", created_at="2026-01-01T12:00:00+00:00", objects_json=json.dumps([{"label":label,"confidence":.9,"zones":[zone]}]))
+            for camera, label, zone in (("gate", "person", "front"), ("garage", "vehicle", "drive"), ("gate", "vehicle", "road")):
+                store.add_event(camera, "object", created_at="2026-01-01T12:00:00+00:00" if camera == "garage" or label == "person" else "2026-01-01T15:00:00+00:00",
+                                objects_json=json.dumps([{"label":label,"confidence":.9,"zones":[zone]}]))
             manager = SimpleNamespace(events=store, face_identity_observations=lambda _ids: [])
             result = IncidentQueryService.search(manager, day="2026-01-01", time_zone="UTC", camera_id="gate", event_type="all")
-            self.assertEqual([item["camera_id"] for item in result["items"]], ["gate"])
+            self.assertEqual({item["camera_id"] for item in result["items"]}, {"gate"})
+            # Cameras and labels stay whole, so a choice never hides its alternatives.
             self.assertEqual(result["facets"]["camera_ids"], ["garage", "gate"])
             self.assertEqual(result["facets"]["labels"], ["person", "vehicle"])
-            self.assertEqual(result["facets"]["zones"], ["drive", "front"])
+            # Zones follow the chosen cameras, then the chosen objects as well.
+            self.assertEqual(result["facets"]["zones"], ["front", "road"])
+            narrowed = IncidentQueryService.search(manager, day="2026-01-01", time_zone="UTC", camera_id="gate", object_label="vehicle", event_type="all")
+            self.assertEqual(narrowed["facets"]["zones"], ["road"])
+            whole = IncidentQueryService.search(manager, day="2026-01-01", time_zone="UTC", event_type="all")
+            self.assertEqual(whole["facets"]["zones"], ["drive", "front", "road"])
+
+    def test_search_covers_a_range_of_days_with_counts_per_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp))
+            for at in ("2026-01-01T12:00:00+00:00", "2026-01-02T09:00:00+00:00", "2026-01-02T18:00:00+00:00", "2026-01-04T12:00:00+00:00"):
+                store.add_event("gate", "object", created_at=at, objects_json=json.dumps([{"label":"person","confidence":.9}]))
+            manager = SimpleNamespace(events=store, face_identity_observations=lambda _ids: [])
+            day = IncidentQueryService.search(manager, day="2026-01-02", time_zone="UTC", event_type="all")
+            self.assertEqual(day["total"], 2)
+            self.assertNotIn("day_counts", day)
+            self.assertEqual((day["start_day"], day["end_day"]), ("2026-01-02", "2026-01-02"))
+            ranged = IncidentQueryService.search(manager, start_day="2026-01-01", end_day="2026-01-03", time_zone="UTC", event_type="all")
+            self.assertEqual(ranged["total"], 3)
+            self.assertEqual(ranged["day_counts"], {"2026-01-02": 2, "2026-01-01": 1})
+            self.assertEqual((ranged["start_day"], ranged["end_day"], ranged["day"]), ("2026-01-01", "2026-01-03", "2026-01-03"))
+            self.assertEqual(ranged["end_at"], "2026-01-04T00:00:00+00:00")
+            # A range of one day still answers as a range, with its count.
+            single = IncidentQueryService.search(manager, start_day="2026-01-02", end_day="2026-01-02", time_zone="UTC", event_type="all")
+            self.assertEqual(single["day_counts"], {"2026-01-02": 2})
+            # With a person chosen, days are counted by the incidents' own start.
+            named = SimpleNamespace(events=store, face_identity_observations=lambda ids: [{"event_id": event_id, "person_id": 7} for event_id in ids])
+            by_person = IncidentQueryService.search(named, start_day="2026-01-01", end_day="2026-01-03", time_zone="UTC", event_type="all", person_id="7")
+            self.assertEqual((by_person["total"], by_person["day_counts"]), (3, {"2026-01-02": 2, "2026-01-01": 1}))
+            later = IncidentQueryService.search(manager, start_day="2026-01-01", end_day="2026-01-03", time_zone="UTC", event_type="all", offset=1)
+            self.assertNotIn("day_counts", later, "only the first page carries the counts")
+            for start, end in (("2026-01-03", "2026-01-01"), ("2026-01-01", "2026-02-01")):
+                with self.assertRaises(HTTPException) as raised:
+                    IncidentQueryService.search(manager, start_day=start, end_day=end, time_zone="UTC")
+                self.assertEqual(raised.exception.status_code, 422)
+
+    def test_confidence_floor_keeps_motion_only_incidents_when_both_kinds_are_shown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp))
+            store.add_event("gate", "motion", created_at="2026-01-01T08:00:00+00:00")
+            store.add_event("gate", "object", created_at="2026-01-01T12:00:00+00:00", objects_json=json.dumps([{"label":"person","confidence":.9}]))
+            store.add_event("gate", "object", created_at="2026-01-01T16:00:00+00:00", objects_json=json.dumps([{"label":"person","confidence":.98}]))
+            manager = SimpleNamespace(events=store, face_identity_observations=lambda _ids: [])
+            search = lambda event_type: IncidentQueryService.search(manager, day="2026-01-01", time_zone="UTC", event_type=event_type, min_confidence=.95)["total"]
+            self.assertEqual(search("object"), 1)
+            self.assertEqual(search("all"), 2, "the confident detection and the motion-only incident")
+
+    def test_people_facet_names_people_seen_with_the_chosen_cameras(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp))
+            gate = store.add_event("gate", "object", created_at="2026-01-01T12:00:00+00:00", objects_json=json.dumps([{"label":"person","confidence":.9}]))
+            garage = store.add_event("garage", "object", created_at="2026-01-02T12:00:00+00:00", objects_json=json.dumps([{"label":"person","confidence":.9}]))
+            named = {gate["id"]: 7, garage["id"]: 9}
+            manager = SimpleNamespace(events=store, face_identity_observations=lambda ids: [
+                {"event_id": event_id, "person_id": named[event_id]} for event_id in ids if event_id in named])
+            facet = lambda **filters: IncidentQueryService.people_facet(manager, time_zone="UTC", **filters)
+            self.assertEqual(facet(day="2026-01-01")["person_ids"], [7])
+            self.assertEqual(facet(start_day="2026-01-01", end_day="2026-01-02")["person_ids"], [7, 9])
+            self.assertEqual(facet(start_day="2026-01-01", end_day="2026-01-02", camera_id="garage")["person_ids"], [9])
+            self.assertEqual(facet(start_day="2026-01-01", end_day="2026-01-02", object_label="vehicle")["person_ids"], [])
+            self.assertTrue(facet(day="2026-01-01")["complete"])
 
     def test_confirmed_identity_wins_over_automatic_duplicate(self) -> None:
         identities = identity_summaries([

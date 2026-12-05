@@ -1409,8 +1409,13 @@ class EventStoreSceneMixin:
             args.extend(labels)
             if floor>0:
                 args.append(floor)
-        elif floor>0:
+        elif floor>0 and event_type=="object":
             clauses.append("exists("+observed+confident+")")
+            args.append(floor)
+        elif floor>0:
+            # Objects and motion together: the floor applies to incidents with
+            # detections; motion-only incidents have no confidence to compare.
+            clauses.append("(not exists("+observed+") or exists("+observed+confident+"))")
             args.append(floor)
         zones=chosen(zone)
         if zones:
@@ -1434,22 +1439,38 @@ class EventStoreSceneMixin:
         return ("coalesce(s.label_override,(select json_extract(first.payload_json,'$.label') from scene_observations first "
                 "where first.object_id=o.object_id order by first.captured_epoch,first.id limit 1))")
 
-    def scene_incident_facets(self, *, start_epoch=None, end_epoch=None):
-        key = (
+    def scene_incident_facets(self, *, start_epoch=None, end_epoch=None, camera_id="", object_label=""):
+        """Cameras, labels and zones of the incidents in a window.
+
+        Cameras and labels cover the whole window, so a choice never hides its
+        alternatives. Zones narrow to the chosen cameras and labels: the zones
+        of those cameras, in incidents with those labels.
+        """
+        bounds = (
             None if start_epoch is None else float(start_epoch),
             None if end_epoch is None else float(end_epoch),
         )
+        cameras, labels = tuple(filter_values(camera_id)), tuple(filter_values(object_label))
+        # The window's facets are kept once; narrowed zones per choice, so a
+        # new choice of cameras or objects asks only for its zones.
+        result = self._cached_scene_facet(bounds, lambda: self._query_scene_incident_facets(
+            start_epoch=start_epoch, end_epoch=end_epoch))
+        if cameras or labels:
+            result = {**result, "zones": self._cached_scene_facet((*bounds, cameras, labels), lambda: self._query_scene_incident_zones(
+                start_epoch=start_epoch, end_epoch=end_epoch, camera_id=camera_id, object_label=object_label))}
+        return {name: list(values) for name, values in result.items()}
+
+    def _cached_scene_facet(self, key, query):
         cache = getattr(self, "_scene_facet_cache", None)
-        if isinstance(cache, dict) and key in cache:
-            return {name: list(values) for name, values in cache[key].items()}
-        result = self._query_scene_incident_facets(start_epoch=start_epoch, end_epoch=end_epoch)
         if not isinstance(cache, dict):
             cache = {}
             self._scene_facet_cache = cache
-        if len(cache) > 16:
-            cache.clear()
-        cache[key] = result
-        return {name: list(values) for name, values in result.items()}
+        if key not in cache:
+            if len(cache) > 32:
+                cache.clear()
+            cache[key] = query()
+        value = cache[key]
+        return {name: list(values) for name, values in value.items()} if isinstance(value, dict) else list(value)
 
     def _query_scene_incident_facets(self, *, start_epoch=None, end_epoch=None):
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch)
@@ -1478,6 +1499,25 @@ class EventStoreSceneMixin:
             zones=[r[0] for r in conn.execute("select value from scene_facet_zones order by value") if r[0]]
         return {"camera_ids":cameras,"labels":labels,"zones":zones}
 
+    def _query_scene_incident_zones(self, *, start_epoch=None, end_epoch=None, camera_id="", object_label=""):
+        where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,object_label=object_label)
+        cameras=filter_values(camera_id)
+        # Only the chosen cameras' episodes: a cross-camera incident does not
+        # offer the zones of a camera that was not chosen.
+        on_camera=(" where p.camera_id in ("+",".join("?"*len(cameras))+")") if cameras else ""
+        with self._connect() as conn:
+            return [r[0] for r in conn.execute(
+                "with scoped as materialized (select i.id from scene_incidents i where "+where+") , "
+                "episodes as materialized (select p.id from scoped cross join scene_episodes p on p.incident_id=scoped.id"+on_camera+") "
+                "select distinct z.zone from episodes p cross join scene_observation_zones z on z.episode_id=p.id "
+                "where z.zone!='' order by z.zone", (*args, *cameras)) if r[0]]
+
+    def scene_incident_start_epochs(self, **filters):
+        """When each matching incident starts, for counting them per day."""
+        where,args=self._scene_query_where(**filters)
+        with self._connect() as conn:
+            return [float(row[0]) for row in conn.execute("select i.start_epoch from scene_incidents i where "+where,args)]
+
     def count_scene_incidents(self, **filters):
         where,args=self._scene_query_where(**filters)
         with self._connect() as conn:
@@ -1492,10 +1532,10 @@ class EventStoreSceneMixin:
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,
                                           event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review)
         with self._connect() as conn:
-            ids=conn.execute("select i.id from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ? offset ?",
+            ids=conn.execute("select i.id,i.start_epoch from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ? offset ?",
                              (*args,max(1,min(int(limit),1000)),max(0,int(offset)))).fetchall()
             if summary_only:
-                return [{"id":row[0],"events":[dict(r) for r in conn.execute(
+                return [{"id":row[0],"start_epoch":row[1],"events":[dict(r) for r in conn.execute(
                     "select e.id,e.camera_id,e.created_at from events e join scene_event_membership m on m.event_id=e.id "
                     "join scene_episodes p on p.id=m.episode_id where p.incident_id=?",(row[0],))]} for row in ids]
             return [self._scene_payload(conn,row[0]) for row in ids]
