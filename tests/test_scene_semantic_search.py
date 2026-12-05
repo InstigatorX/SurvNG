@@ -1,8 +1,10 @@
 """Retained observations stay searchable independently of an event cover."""
 import json
+from unittest.mock import patch
 
 import cv2
 import numpy as np
+import pytest
 
 from survng.app.config import SemanticSearchConfig
 from survng.app.events import EventStore
@@ -168,14 +170,51 @@ def test_missing_observation_image_does_not_claim_searchable_vector(tmp_path):
     assert not service.projection_current(event)
 
 
-def test_scene_label_correction_changes_search_filter_without_reencoding(tmp_path):
+@pytest.mark.parametrize("cached", [True, False])
+def test_scene_label_correction_changes_search_filter_without_reencoding(tmp_path, cached):
     store, event, service = make_service(tmp_path)
     service.index_event(event)
     observation = store.scene_search_observations(event_id=event["id"])[0]
     with store._connect() as connection:
         connection.execute("update scene_objects set label_override='dog' where id=?", (observation["object_id"],))
-    hits = service.index.search([1., 0.], service.encoder.identity, object_labels=["dog"])
+
+    def search(labels):
+        if cached:
+            return service.index.search([1., 0.], service.encoder.identity, object_labels=labels)
+        with patch.object(service.index, "_vector_cache_locked", return_value=None):
+            return service.index.search([1., 0.], service.encoder.identity, object_labels=labels)
+
+    hits = search(["dog"])
     assert len(hits) == 1
     assert hits[0].object_label == "dog"
     assert hits[0].observation_id == observation["id"]
-    assert service.index.search([1., 0.], service.encoder.identity, object_labels=["person"]) == []
+    # The stored label no longer matches once corrected, without the cache too.
+    assert search(["person"]) == []
+
+
+def test_search_without_the_cache_reads_vectors_without_per_row_lookups(tmp_path):
+    store, event, service = make_service(tmp_path)
+    service.index_event(event)
+    observation = store.scene_search_observations(event_id=event["id"])[0]
+    with store._connect() as connection:
+        connection.execute("update scene_objects set label_override='dog' where id=?", (observation["object_id"],))
+    executed = []
+    connect = service.index._connect
+
+    def traced():
+        connection = connect()
+        connection.set_trace_callback(executed.append)
+        return connection
+
+    with patch.object(service.index, "_vector_cache_locked", return_value=None), \
+            patch.object(service.index, "_connect", traced):
+        hits = service.index.search([1., 0.], service.encoder.identity, object_labels=["dog"])
+    assert [hit.observation_id for hit in hits] == [observation["id"]]
+    scans = [
+        sql for sql in executed
+        if sql.startswith("select id, embedding_size, embedding_blob from semantic_embeddings where model_fingerprint")
+    ]
+    assert len(scans) == 1
+    # Label corrections and current-evidence checks are left to the ranked candidates.
+    assert "exists(" not in scans[0]
+    assert "semantic_embeddings.observation_id" not in scans[0]

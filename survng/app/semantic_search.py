@@ -929,7 +929,7 @@ class SemanticIndex:
             # budget decision does not change until the generation shrinks.
             if not repeat:
                 LOGGER.warning(
-                    "semantic exact vector cache unavailable; using chunked full scan: %s",
+                    "semantic exact vector cache unavailable; scoring vectors from the database: %s",
                     exc,
                 )
             return None
@@ -1007,6 +1007,7 @@ class SemanticIndex:
         """Rank evidence for a query; ``timing`` receives per-phase milliseconds."""
         started = time.perf_counter()
         marks = {"cache": started, "score": started, "database": started}
+        scan_seconds = 0.0
         query = normalized_matrix(query_embedding)
         plan = query_plan or SemanticQueryPlan("", {"full": ""})
         component_names = tuple(plan.prompts)
@@ -1032,12 +1033,14 @@ class SemanticIndex:
             identity.model_fingerprint,
             identity.preprocessing_fingerprint,
         ]
+        label_clause: int | None = None
         if camera_ids:
             normalized_cameras = sorted({str(value) for value in camera_ids if str(value)})
             clauses.append(f"camera_id in ({','.join('?' for _ in normalized_cameras)})")
             parameters.extend(normalized_cameras)
         if object_labels:
             normalized_labels = sorted({str(value).strip().lower() for value in object_labels if str(value).strip()})
+            label_clause = len(clauses)
             clauses.append(f"object_label in ({','.join('?' for _ in normalized_labels)})")
             parameters.extend(normalized_labels)
         if source_kinds:
@@ -1082,6 +1085,22 @@ class SemanticIndex:
         with self._cache_lock, self._connect() as connection:
             connection.execute("begin")
             effective_label, scope_clauses = self.evidence_scope(connection)
+            # The vector read without the cache uses only filters SQLite can
+            # check from the row itself. Label corrections and current-evidence
+            # checks run later, on the ranked candidates only. A corrected row
+            # is let through on either label, so the read never drops a row
+            # the full filter would keep. Corrections are few (operator edits),
+            # so the extra rows cost little. CROSS JOIN starts from the
+            # corrected objects; SQLite otherwise scans every observation.
+            corrected = (
+                "observation_id in (select o.id from scene_objects s cross join "
+                "scene_observations o on o.object_id=s.id where s.label_override is not null)"
+                if effective_label != "object_label" else ""
+            )
+            scan_clauses = list(clauses)
+            scan_parameters = list(parameters)
+            if corrected and label_clause is not None:
+                scan_clauses[label_clause] = f"({scan_clauses[label_clause]} or {corrected})"
             clauses = [clause.replace("object_label in", f"{effective_label} in") for clause in clauses]
             clauses.extend(scope_clauses)
             if filter_bank is not None:
@@ -1089,6 +1108,10 @@ class SemanticIndex:
                 # Appended last so its parameter stays last.
                 clauses.append(f"lower(trim({effective_label})) = ?")
                 parameters.append("person")
+                scan_clauses.append(
+                    "(lower(trim(object_label)) = ?" + (f" or {corrected})" if corrected else ")")
+                )
+                scan_parameters.append("person")
             selected_columns = (
                 "id,event_id,camera_id,captured_at,source_kind,source_key,"
                 "image_path,bbox_json,observation_id,"
@@ -1121,132 +1144,88 @@ class SemanticIndex:
                     all_components = np.concatenate((
                         all_components, np.stack(extra_components),
                     ))
-                if filter_bank is not None:
-                    # Drop rows without the requested attributes before the
-                    # ranked walk, so the top-k is taken among matches only.
-                    keep = self._attribute_rows(
-                        filter_bank, attributes.required, all_components[:, attribute_offset:],
-                    )
-                    scored_ids = scored_ids[keep]
-                    all_components = all_components[keep]
-                marks["score"] = time.perf_counter()
-                if plan.composed:
-                    candidates, component_matrix = self._composed_candidates(
-                        connection,
-                        f"select {selected_columns} from semantic_embeddings where {where}",
-                        parameters,
-                        plan,
-                        component_names,
-                        all_components,
-                        scored_ids,
-                        minimum_score=minimum_score,
-                        target=max(1, min(int(limit), 500)),
-                        unique_events=unique_events,
-                    )
-                else:
-                    # Score every retained-generation vector first, then ask
-                    # SQLite to validate ranked IDs in batches. This proves the
-                    # exact top-k without transferring metadata for the whole
-                    # generation on the common single-vector query path.
-                    scores = all_components[:, component_names.index("full")]
-                    ranked_positions = np.argsort(scores)[::-1]
-                    selected_components: list[np.ndarray] = []
-                    selected_event_ids: set[int] = set()
-                    target = max(1, int(limit))
-                    available = 0
-                    for start, end in self._validation_batches(
-                        len(ranked_positions), target + target // 4 + 8,
-                    ):
-                        positions = ranked_positions[start:end]
-                        if len(positions) == 0 or float(scores[positions[0]]) < minimum_score:
-                            break
-                        positions = positions[scores[positions] >= minimum_score]
-                        if len(positions) == 0:
-                            break
-                        ids = [int(scored_ids[position]) for position in positions]
-                        placeholders = ",".join("?" for _ in ids)
-                        rows = connection.execute(
-                            f"select {selected_columns} from semantic_embeddings "
-                            f"where {where} and id in ({placeholders})",
-                            (*parameters, *ids),
-                        ).fetchall()
-                        rows_by_id = {int(row["id"]): row for row in rows}
-                        for position, row_id in zip(positions, ids, strict=True):
-                            row = rows_by_id.get(row_id)
-                            if row is None:
-                                continue
-                            candidates.append(row)
-                            selected_components.append(all_components[position])
-                            selected_event_ids.add(int(row["event_id"]))
-                            available = (
-                                len(selected_event_ids) if unique_events
-                                else len(candidates)
-                            )
-                            if available >= target:
-                                break
+            else:
+                # Fetching the vectors is database time; scoring them is not.
+                scored_ids, all_components, scan_seconds = self._scan_scores_locked(
+                    connection, identity, query, " and ".join(scan_clauses), scan_parameters,
+                )
+            if filter_bank is not None:
+                # Drop rows without the requested attributes before the
+                # ranked walk, so the top-k is taken among matches only.
+                keep = self._attribute_rows(
+                    filter_bank, attributes.required, all_components[:, attribute_offset:],
+                )
+                scored_ids = scored_ids[keep]
+                all_components = all_components[keep]
+            marks["score"] = time.perf_counter()
+            if plan.composed:
+                candidates, component_matrix = self._composed_candidates(
+                    connection,
+                    f"select {selected_columns} from semantic_embeddings where {where}",
+                    parameters,
+                    plan,
+                    component_names,
+                    all_components,
+                    scored_ids,
+                    minimum_score=minimum_score,
+                    target=max(1, min(int(limit), 500)),
+                    unique_events=unique_events,
+                )
+            else:
+                # Score every retained-generation vector first, then ask
+                # SQLite to validate ranked IDs in batches. This proves the
+                # exact top-k without transferring metadata for the whole
+                # generation on the common single-vector query path.
+                scores = all_components[:, component_names.index("full")]
+                ranked_positions = np.argsort(scores)[::-1]
+                selected_components: list[np.ndarray] = []
+                selected_event_ids: set[int] = set()
+                target = max(1, int(limit))
+                available = 0
+                for start, end in self._validation_batches(
+                    len(ranked_positions), target + target // 4 + 8,
+                ):
+                    positions = ranked_positions[start:end]
+                    if len(positions) == 0 or float(scores[positions[0]]) < minimum_score:
+                        break
+                    positions = positions[scores[positions] >= minimum_score]
+                    if len(positions) == 0:
+                        break
+                    ids = [int(scored_ids[position]) for position in positions]
+                    placeholders = ",".join("?" for _ in ids)
+                    rows = connection.execute(
+                        f"select {selected_columns} from semantic_embeddings "
+                        f"where {where} and id in ({placeholders})",
+                        (*parameters, *ids),
+                    ).fetchall()
+                    rows_by_id = {int(row["id"]): row for row in rows}
+                    for position, row_id in zip(positions, ids, strict=True):
+                        row = rows_by_id.get(row_id)
+                        if row is None:
+                            continue
+                        candidates.append(row)
+                        selected_components.append(all_components[position])
+                        selected_event_ids.add(int(row["event_id"]))
+                        available = (
+                            len(selected_event_ids) if unique_events
+                            else len(candidates)
+                        )
                         if available >= target:
                             break
-                    component_matrix = (
-                        np.stack(selected_components)
-                        if selected_components
-                        else np.empty((0, len(component_names)), dtype=np.float32)
-                    )
-            else:
-                cursor = connection.execute(
-                    f"select {selected_columns},embedding_size,embedding_blob "
-                    f"from semantic_embeddings where {where} "
-                    "order by captured_at desc,id desc",
-                    parameters,
-                )
-                component_batches: list[np.ndarray] = []
-                while True:
-                    batch = cursor.fetchmany(self.VECTOR_LOAD_BATCH_ROWS)
-                    if not batch:
+                    if available >= target:
                         break
-                    vectors: list[np.ndarray] = []
-                    metadata: list[dict[str, Any]] = []
-                    for row in batch:
-                        size = int(row["embedding_size"] or 0)
-                        raw = row["embedding_blob"]
-                        if (
-                            size != identity.dimensions
-                            or not isinstance(raw, bytes)
-                            or len(raw) != size * 2
-                        ):
-                            continue
-                        vector = np.frombuffer(raw, dtype=np.float16).astype(np.float32)
-                        if not np.all(np.isfinite(vector)):
-                            continue
-                        vectors.append(vector)
-                        metadata.append({
-                            key: row[key]
-                            for key in (
-                                "id", "event_id", "camera_id", "captured_at",
-                                "source_kind", "source_key", "image_path",
-                                "bbox_json", "observation_id", "search_object_label",
-                            )
-                        })
-                    if vectors:
-                        component_batches.append(np.stack(vectors) @ query.T)
-                        candidates.extend(metadata)
                 component_matrix = (
-                    np.concatenate(component_batches)
-                    if component_batches
+                    np.stack(selected_components)
+                    if selected_components
                     else np.empty((0, len(component_names)), dtype=np.float32)
                 )
-                if filter_bank is not None and len(candidates):
-                    keep = self._attribute_rows(
-                        filter_bank, attributes.required, component_matrix[:, attribute_offset:],
-                    )
-                    candidates = [row for row, kept in zip(candidates, keep.tolist(), strict=True) if kept]
-                    component_matrix = component_matrix[keep]
             marks["database"] = time.perf_counter()
         if timing is not None:
             timing.update({
                 "prepare_ms": (prepared - started) * 1000.0,
                 "cache_ms": (marks["cache"] - prepared) * 1000.0,
-                "score_ms": (marks["score"] - marks["cache"]) * 1000.0,
-                "database_ms": (marks["database"] - marks["score"]) * 1000.0,
+                "score_ms": (marks["score"] - marks["cache"] - scan_seconds) * 1000.0,
+                "database_ms": (marks["database"] - marks["score"] + scan_seconds) * 1000.0,
             })
         if not candidates:
             return []
@@ -1381,6 +1360,67 @@ class SemanticIndex:
         for index, (position, _row_id) in enumerate(present):
             tagged[position] = replace(tagged[position], attributes=attribute_tags(bank, scores, index))
         return tagged
+
+    def _scan_scores_locked(
+        self,
+        connection: sqlite3.Connection,
+        identity: SemanticModelIdentity,
+        query: np.ndarray,
+        where: str,
+        parameters: Sequence[Any],
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        """Score every vector the row-only filters admit, without the cache.
+
+        Reads only ids and vectors, so a generation larger than the cache
+        budget costs one read of its vectors instead of a correlated lookup
+        per row. The caller validates the ranked ids with the full filter, as
+        it does for cached scores. Vectors are checked like the cache loader
+        checks them. Also returns the seconds spent fetching rows from
+        SQLite; decoding and scoring are not counted.
+        """
+        expected_bytes = identity.dimensions * 2
+        id_batches: list[np.ndarray] = []
+        score_batches: list[np.ndarray] = []
+        fetching = time.perf_counter()
+        cursor = connection.execute(
+            f"select id, embedding_size, embedding_blob from semantic_embeddings where {where}",
+            tuple(parameters),
+        )
+        read_seconds = time.perf_counter() - fetching
+        while True:
+            fetching = time.perf_counter()
+            batch = cursor.fetchmany(self.VECTOR_LOAD_BATCH_ROWS)
+            read_seconds += time.perf_counter() - fetching
+            if not batch:
+                break
+            rows = [
+                row for row in batch
+                if int(row["embedding_size"] or 0) == identity.dimensions
+                and isinstance(row["embedding_blob"], bytes)
+                and len(row["embedding_blob"]) == expected_bytes
+            ]
+            if not rows:
+                continue
+            vectors = np.frombuffer(
+                b"".join(row["embedding_blob"] for row in rows), dtype=np.float16,
+            ).reshape(len(rows), identity.dimensions).astype(np.float32)
+            row_ids = np.fromiter((int(row["id"]) for row in rows), dtype=np.int64, count=len(rows))
+            finite = np.isfinite(vectors).all(axis=1)
+            if not finite.all():
+                vectors = vectors[finite]
+                row_ids = row_ids[finite]
+            id_batches.append(row_ids)
+            score_batches.append(vectors @ query.T)
+        if not id_batches:
+            empty = np.empty((0, query.shape[0]), dtype=np.float32)
+            return np.empty(0, dtype=np.int64), empty, read_seconds
+        row_ids = np.concatenate(id_batches)
+        scores = np.concatenate(score_batches)
+        # Id order, like the cache, so equal scores tend to rank alike with or
+        # without it (not guaranteed: the cache also holds unfiltered and
+        # refreshed rows). Sorting here avoids an ORDER BY over the vectors.
+        order = np.argsort(row_ids, kind="stable")
+        return row_ids[order], scores[order], read_seconds
 
     def _validation_batches(self, total: int, first: int) -> Iterator[tuple[int, int]]:
         """Grow validation batches from what the caller needs to the bulk size.
