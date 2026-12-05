@@ -1,16 +1,18 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Ban, Check, CircleAlert, EyeOff, PlayCircle, Upload, Zap, ListChecks, LoaderCircle, ScanSearch, Search, Tag, X } from "lucide-react";
-import { appUrl, fetch } from "../shared/api.js";
+import { Ban, Check, CircleAlert, EyeOff, Layers, PlayCircle, Plus, SlidersHorizontal, Zap, ListChecks, LoaderCircle, ScanSearch, Search, Tag, X } from "lucide-react";
+import { appUrl } from "../shared/api.js";
 import { formatDateTime, formatHudDateTime, formatTimeOnly } from "../shared/format.js";
-import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { useRuntimeState } from "../shared/runtimeState.jsx";
 import { useIncidentDetails } from "../shared/polling.js";
 import { EventOverlay } from "../shared/evidence.jsx";
 import { effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchStartMs, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt } from "../semanticSearchState.mjs";
 import {
-  IGNORED, addProgressSample, classifierSections, liveStatus, mergeVisitPages, trainingBar, visitCrops, visitErrors, visitObjectIds, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
+  IGNORED, addProgressSample, liveStatus, mergeVisitPages, trainingBar, visitCrops, visitErrors, visitObjectIds, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
   selectedObjectIds, tickedText, trainingStatusLine, visitState, withoutTagged,
 } from "../classifierPage.mjs";
+import { cloneDraft, emptyDraft } from "../classifierManage.mjs";
+import { call, cropUrl, logoUrl } from "./classifierApi.js";
+import { ClassesTab, ClassifierActions, ClassifierRail, LogoControl, NewClassifierForm, SettingsTab } from "./ClassifierManage.jsx";
 
 const PAGE_SIZE = 24;
 const MAX_PAGE = 100; // the API's largest page
@@ -21,23 +23,11 @@ const TABS = [
   ["review", "To review", ListChecks],
   ["search", "Search", ScanSearch],
   ["tagged", "Tagged", Tag],
+  ["classes", "Classes", Layers],
+  ["settings", "Settings", SlidersHorizontal],
 ];
-
-async function call(path, { method = "GET", body } = {}) {
-  const response = await fetch(path, {
-    method,
-    headers: body ? { "Content-Type": "application/json" } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const payload = await response.json().catch(() => ({}));
-  // Only a missing role ("requires admin scope") means "not an administrator"; any
-  // other 403 (an expired CSRF token, for example) keeps the server's own reason.
-  if (response.status === 401 || (response.status === 403 && /^requires .* scope$/.test(String(payload?.detail || "")))) {
-    throw Object.assign(new Error("Only administrators can train classifiers."), { forbidden: true });
-  }
-  if (!response.ok) throw new Error(apiErrorDetail(payload, "The request failed."));
-  return payload;
-}
+// Tagging needs the classifier on; its classes and settings can be edited when off.
+const TRAINING_TABS = new Set(["review", "search", "tagged"]);
 
 // Opens an incident in the same preview overlay as Live and the Incidents gallery.
 const OpenIncidentContext = createContext(null);
@@ -47,14 +37,6 @@ function previewClick(event, open) {
   if (!open || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
   open();
-}
-
-function logoUrl(classifierKey, classKey, version) {
-  return appUrl(`/api/object-classifiers/${encodeURIComponent(classifierKey)}/classes/${encodeURIComponent(classKey)}/logo?v=${encodeURIComponent(version)}`);
-}
-
-function cropUrl(observationId) {
-  return appUrl(`/api/object-classifiers/crops/${encodeURIComponent(observationId)}`);
 }
 
 function useCameraName() {
@@ -558,37 +540,6 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
   </section>;
 }
 
-/** Upload or remove a class's logo (PNG, JPEG, WebP or SVG up to 256 KB). */
-function LogoControl({ classifier, item, onChanged }) {
-  const input = useRef(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const path = `/api/object-classifiers/${encodeURIComponent(classifier.key)}/classes/${encodeURIComponent(item.key)}/logo`;
-  async function send(method, file = null) {
-    setBusy(true);
-    try {
-      const response = await fetch(path, { method, headers: file ? { "Content-Type": file.type || "application/octet-stream" } : undefined, body: file || undefined });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiErrorDetail(payload, "The logo could not be saved."));
-      setError("");
-      onChanged(payload);
-    } catch (reason) {
-      setError(reason.message);
-    } finally {
-      setBusy(false);
-      if (input.current) input.current.value = "";
-    }
-  }
-  return <div className="classifier-logo-row">
-    {item.logo ? <img className="classifier-chip-picture logo" src={logoUrl(classifier.key, item.key, item.logo)} alt={`${item.label} logo`} /> : null}
-    <button type="button" disabled={busy} onClick={() => input.current?.click()}><Upload size={13} />{item.logo ? "Replace logo" : "Add logo"}</button>
-    {item.logo ? <button type="button" className="link-button" disabled={busy} onClick={() => void send("DELETE")}>Remove logo</button> : null}
-    <input ref={input} type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" hidden
-      onChange={(event) => { const file = event.target.files?.[0]; if (file) void send("PUT", file); }} />
-    {error ? <span className="classifier-card-error" role="alert"><CircleAlert size={13} /> {error}</span> : null}
-  </div>;
-}
-
 function TaggedTab({ classifier, classes, cameraName, timeZone, onChanged, classKey }) {
   const base = `/api/object-classifiers/${encodeURIComponent(classifier.key)}`;
   const ignored = classKey === IGNORED;
@@ -625,6 +576,7 @@ export function ClassifierPage({ timeZone, canEdit = true }) {
   const [reviewCount, setReviewCount] = useState(null);
   const [error, setError] = useState("");
   const [forbidden, setForbidden] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const cameraName = useCameraName();
   const { selectedEvent, incidentPreviewLoading, openIncidentOverlay, closeIncidentOverlay } = useIncidentDetails();
   const [previewError, setPreviewError] = useState("");
@@ -652,20 +604,50 @@ export function ClassifierPage({ timeZone, canEdit = true }) {
     } catch (reason) {
       setForbidden(Boolean(reason.forbidden));
       setError(reason.message);
+    } finally {
+      setLoaded(true);
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
+  // A new classifier's form ({ initial, clonedFrom }), in place of the selected one.
+  const [creating, setCreating] = useState(null);
 
-  const usable = classifiers.filter((item) => item.enabled);
-  const classifier = usable.find((item) => item.key === selectedKey) || usable[0] || null;
+  // Every classifier is listed; one that is off can still be edited.
+  const classifier = classifiers.find((item) => item.key === selectedKey)
+    || classifiers.find((item) => item.enabled) || classifiers[0] || null;
   const classes = useMemo(() => (classifier?.classes || []).filter((item) => !item.archived), [classifier]);
-  const sections = classifierSections(usable);
-  const training = useTrainingStatus(classifier?.key || "", load);
+  const trainable = Boolean(classifier?.enabled);
+  const shownTab = !trainable && TRAINING_TABS.has(tab) ? "classes" : tab;
+  const training = useTrainingStatus(trainable ? classifier.key : "", load);
   const { poke } = training;
   const onChanged = useCallback((updated) => {
     if (updated) setClassifiers((current) => current.map((item) => (item.key === updated.key ? updated : item)));
     poke(); // a tag schedules a retrain: show its countdown now
   }, [poke]);
+  const select = (key) => {
+    setCreating(null);
+    setSelectedKey(key);
+    setTaggedClass(null);
+    setSearchRequest(null);
+    setReviewCount(null);
+  };
+  const onCreated = (created) => {
+    setClassifiers((current) => [...current.filter((item) => item.key !== created.key), created]);
+    select(created.key);
+    // Straight to finding examples of the first class, when it can be tagged.
+    const first = (created.classes || []).find((item) => !item.archived);
+    if (created.enabled && first) {
+      setSearchRequest({ query: first.prompts?.[0] || first.label, classKey: first.key, at: Date.now() });
+      setTab("search");
+    } else {
+      setTab("classes");
+    }
+  };
+  const onRemoved = (key) => {
+    setClassifiers((current) => current.filter((item) => item.key !== key));
+    select("");
+    setTab("review");
+  };
 
   const consumeSearchRequest = useCallback(() => setSearchRequest(null), []);
   const status = useTrainingControls({ classifier, training, timeZone }); // before any return: it holds hooks
@@ -675,43 +657,66 @@ export function ClassifierPage({ timeZone, canEdit = true }) {
   const shownTagged = taggedClass ?? classes[0]?.key ?? NOT_ANY;
   const props = { classifier, classes, cameraName, timeZone, onChanged };
   const tabLabel = (value, label) => (value === "review" && reviewCount ? `${label} · ${reviewCount}` : label);
+  const namedTotal = trainable ? classes.reduce((sum, item) => sum + (Number(training.status?.named?.[item.key]) || 0), 0) : 0;
+  const startNew = () => setCreating({ initial: emptyDraft(), clonedFrom: "" });
   return <main className="people-page classifier-page">
-    <header className="classifier-head">
-      <div className="classifier-title">
-        <h1>Classifier</h1>
-        {sections.length > 1 || sections[0]?.classifiers.length > 1 ? <nav className="classifier-sections" aria-label="Classifiers">
-          {sections.map((section) => <div key={section.label} className="classifier-section">
-            <span>{section.title}</span>
-            {section.classifiers.map((item) => <button type="button" key={item.key} className={item.key === classifier?.key ? "active" : ""}
-              aria-pressed={item.key === classifier?.key} onClick={() => { setSelectedKey(item.key); setTaggedClass(null); setSearchRequest(null); setReviewCount(null); }}>{item.name}</button>)}
-          </div>)}
-        </nav> : classifier ? <span className="classifier-crumb">{sections[0]?.title} › <strong>{classifier.name}</strong></span> : null}
+    <div className={`classifier-layout${creating ? " creating" : ""}`}>
+      {creating ? null : <ClassifierRail classifiers={classifiers} selectedKey={classifier?.key || ""} creating={Boolean(creating)} onSelect={select} onNew={startNew} />}
+      <div className="classifier-main">
+        {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
+        {creating ? <NewClassifierForm key={creating.clonedFrom || "new"} initial={creating.initial} clonedFrom={creating.clonedFrom}
+          takenKeys={classifiers.map((item) => item.key)} onCancel={() => setCreating(null)} onCreated={onCreated} />
+          : !classifier && !loaded ? <div className="classifier-empty">
+            <h1>Classifier</h1>
+            <p className="settings-help" role="status"><LoaderCircle size={14} className="spinning" /> Loading classifiers…</p>
+          </div>
+          : !classifier && error ? null
+          : !classifier ? <div className="classifier-empty">
+            <h1>Classifier</h1>
+            <p>A classifier names detected objects more exactly: which carrier a car is, which uniform a person wears.</p>
+            <button type="button" className="primary" onClick={startNew}><Plus size={14} />New classifier</button>
+          </div>
+            : <>
+              <header className="classifier-head">
+                <div className="classifier-title">
+                  <h1>{classifier.name}</h1>
+                  <span className={`classifier-state-pill ${classifier.state}`}>{classifier.state === "active" ? "Active" : classifier.state === "smart_search_off" ? "Paused" : "Off"}</span>
+                  <span className="classifier-crumb">Names <strong>{classifier.labels.join(", ")}</strong> objects{namedTotal ? ` · ${namedTotal.toLocaleString()} named` : ""}</span>
+                  <ClassifierActions classifier={classifier} onChanged={onChanged} onRemoved={onRemoved}
+                    onClone={(item) => setCreating({ initial: cloneDraft(item), clonedFrom: item.name })} />
+                </div>
+                {classifier.state !== "active" ? <p className="settings-help" role="status"><CircleAlert size={14} /> {classifier.state === "smart_search_off"
+                  ? "Smart Search or object classifiers are turned off, so nothing is named until they are on again."
+                  : "This classifier is turned off. Turn it on to review and tag; its classes and settings can still be changed."}</p> : null}
+                {trainable ? <ProgressStrip classifier={classifier} named={training.status?.named} activeKey={shownTab === "tagged" ? shownTagged : null}
+                  onFind={(chip) => { setSearchRequest({ query: chip.prompt, classKey: chip.key, at: Date.now() }); setTab("search"); }}
+                  onShowTagged={(key) => { setTaggedClass(key); setTab("tagged"); }} /> : null}
+                <div className="classifier-toolbar">
+                  <nav className="people-mode-tabs" aria-label="Classifier views">
+                    {TABS.map(([value, label, Icon]) => {
+                      const off = !trainable && TRAINING_TABS.has(value);
+                      return <button type="button" key={value} className={shownTab === value ? "active" : ""} aria-pressed={shownTab === value}
+                        disabled={off} title={off ? "Turn the classifier on to review and tag" : undefined} onClick={() => setTab(value)}>
+                        <Icon size={15} />{tabLabel(value, label)}
+                      </button>;
+                    })}
+                  </nav>
+                  {trainable && status ? status.controls : null}
+                </div>
+                <TrainingBar bar={trainable && status ? status.bar : { kind: "idle", fraction: 0 }} />
+              </header>
+              {previewError ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {previewError}</p> : null}
+              {selectedEvent && !previewReady ? <p className="settings-help" role="status"><LoaderCircle size={14} className="spinning" /> Opening the incident…</p> : null}
+              <OpenIncidentContext.Provider value={openIncident}>
+                {shownTab === "review" ? <ReviewTab key={classifier.key} {...props} onCount={setReviewCount} />
+                  : shownTab === "search" ? <SearchTab key={classifier.key} {...props} request={searchRequest} onRequestConsumed={consumeSearchRequest} />
+                    : shownTab === "tagged" ? <TaggedTab key={`${classifier.key}:${shownTagged}`} {...props} classKey={shownTagged} />
+                      : shownTab === "classes" ? <ClassesTab key={classifier.key} classifier={classifier} named={trainable ? training.status?.named : null} onChanged={onChanged} />
+                        : <SettingsTab key={classifier.key} classifier={classifier} onChanged={onChanged} />}
+              </OpenIncidentContext.Provider>
+            </>}
       </div>
-      {classifier && classifier.state !== "active" ? <p className="settings-help" role="status"><CircleAlert size={14} /> {classifier.state === "smart_search_off"
-        ? "Smart Search or object classifiers are turned off, so nothing is named until they are on again."
-        : "This classifier is turned off."}</p> : null}
-      {classifier ? <ProgressStrip classifier={classifier} named={training.status?.named} activeKey={tab === "tagged" ? shownTagged : null}
-        onFind={(chip) => { setSearchRequest({ query: chip.prompt, classKey: chip.key, at: Date.now() }); setTab("search"); }}
-        onShowTagged={(key) => { setTaggedClass(key); setTab("tagged"); }} /> : null}
-      <div className="classifier-toolbar">
-        <nav className="people-mode-tabs" aria-label="Classifier views">
-          {TABS.map(([value, label, Icon]) => <button type="button" key={value} className={tab === value ? "active" : ""} aria-pressed={tab === value} onClick={() => setTab(value)}>
-            <Icon size={15} />{tabLabel(value, label)}
-          </button>)}
-        </nav>
-        {status ? status.controls : null}
-      </div>
-      <TrainingBar bar={status ? status.bar : { kind: "idle", fraction: 0 }} />
-    </header>
-    {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
-    {previewError ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {previewError}</p> : null}
-    {selectedEvent && !previewReady ? <p className="settings-help" role="status"><LoaderCircle size={14} className="spinning" /> Opening the incident…</p> : null}
-    <OpenIncidentContext.Provider value={openIncident}>
-      {!classifier ? <p className="settings-help">No classifier is set up.</p>
-        : tab === "review" ? <ReviewTab key={classifier.key} {...props} onCount={setReviewCount} />
-          : tab === "search" ? <SearchTab key={classifier.key} {...props} request={searchRequest} onRequestConsumed={consumeSearchRequest} />
-            : <TaggedTab key={`${classifier.key}:${shownTagged}`} {...props} classKey={shownTagged} />}
-    </OpenIncidentContext.Provider>
+    </div>
     {previewReady ? <EventOverlay livePreview cameraNameById={{ get: cameraName }} event={selectedEvent} events={[selectedEvent]}
       timeZone={timeZone} canCorrectIncident={canEdit} onClose={closeIncidentOverlay} onSelect={() => {}} onRefresh={() => {}} /> : null}
   </main>;
