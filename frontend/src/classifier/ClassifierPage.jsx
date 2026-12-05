@@ -211,19 +211,19 @@ function TrainingBar({ bar }) {
 function ClassTiles({ classifier, classes, guess, busy, onTag, onIgnore, count = 0 }) {
   const many = count > 1 ? ` the ${count} selected` : "";
   return <div className={`classifier-tiles${count ? " bulk" : ""}`} role="group" aria-label={count ? `Tag${many} as` : "Tag as"}>
-    {classes.map((item) => <button type="button" key={item.key} className={`classifier-tile${item.key === guess ? " guess" : ""}`} disabled={busy}
+    {classes.map((item) => <button type="button" key={item.key} className={`classifier-tile${item.logo ? " has-logo" : ""}${item.key === guess ? " guess" : ""}`} disabled={busy}
       onClick={() => onTag(item.key)} title={`Tag${many} as ${item.label}`} aria-label={`Tag${many} as ${item.label}`}>
       {/* A logo when one was uploaded (carriers); otherwise the class's name. */}
       {item.logo ? <img className="logo" src={logoUrl(classifier.key, item.key, item.logo)} alt="" loading="lazy" />
-        : <span className="classifier-tile-icon"><span>{item.label}</span></span>}
+        : <span className="classifier-tile-name">{item.label}</span>}
     </button>)}
     <button type="button" className="classifier-tile none" disabled={busy} onClick={() => onTag(NOT_ANY)} title={`Tag${many} as ${notLabel(classifier).toLowerCase()}`}
       aria-label={`Tag${many} as ${notLabel(classifier).toLowerCase()}`}>
-      <span className="classifier-tile-icon"><Ban size={14} /><span>Not</span></span>
+      <Ban size={14} />{count ? <span className="classifier-tile-name">Not</span> : null}
     </button>
     {onIgnore ? <button type="button" className="classifier-tile ignore" disabled={busy} onClick={onIgnore} title={`Ignore${many}: can't tell, so leave out of review and training`}
       aria-label={`Ignore${many}`}>
-      <span className="classifier-tile-icon"><EyeOff size={14} /><span>Ignore</span></span>
+      <EyeOff size={14} />{count ? <span className="classifier-tile-name">Ignore</span> : null}
     </button> : null}
   </div>;
 }

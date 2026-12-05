@@ -73,15 +73,19 @@
 .classifier-media.count-3 img:first-child { grid-column: 1 / span 2; }
 .classifier-media.count-4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
 
-.classifier-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(2.15rem, 1fr)); gap: 0.25rem; align-self: end; }
-.classifier-tile { display: grid; justify-items: center; align-content: start; gap: 0.1rem; min-width: 0; min-height: 0; padding: 0.15rem; border: 1px solid var(--line, rgba(127, 127, 127, 0.3)); border-radius: 8px; background: var(--panel-soft, transparent); color: inherit; cursor: pointer; }
-.classifier-tile img, .classifier-tile-icon { width: 100%; aspect-ratio: 4 / 3; border-radius: 5px; object-fit: cover; background: var(--video-bg, #070b0b); }
-.classifier-tile-icon { display: grid; place-content: center; justify-items: center; gap: 0.05rem; background: rgba(127, 127, 127, 0.15); color: var(--muted); }
-.classifier-tile-icon > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.66rem; font-weight: 700; color: var(--text); line-height: 1.1; }
+/* Answer tiles on one row: names size to their text, logos get a small box, Not and Ignore are icons on cards. */
+.classifier-tiles { display: flex; gap: 0.2rem; align-self: end; min-width: 0; }
+.classifier-tile-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.classifier-tile { flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 0.25rem; min-width: 0; height: 1.9rem; min-height: 0; padding: 0 0.22rem; border: 1px solid var(--line, rgba(127, 127, 127, 0.3)); border-radius: 8px; background: var(--panel-soft, transparent); color: inherit; cursor: pointer; font-size: 0.7rem; font-weight: 700; white-space: nowrap; }
+.classifier-tile.has-logo { flex-basis: 2.3rem; padding: 1px; }
+.classifier-tile img.logo { width: 100%; height: 100%; border-radius: 6px; padding: 1px; }
+.classifier-tile.none, .classifier-tile.ignore { flex: 0 0 1.5rem; padding: 0; color: var(--muted); }
+.classifier-tiles.bulk .classifier-tile.none, .classifier-tiles.bulk .classifier-tile.ignore { flex: 0 0 auto; padding: 0 0.45rem; }
 .classifier-tile:hover:not(:disabled) { border-color: var(--accent); }
 .classifier-tile.guess { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; background: color-mix(in srgb, var(--accent) 12%, transparent); }
-.classifier-tile.none:hover:not(:disabled) { border-color: var(--danger, #d45462); }
-.classifier-tiles.bulk { grid-template-columns: repeat(auto-fit, 3.4rem); flex: 1 1 18rem; justify-content: end; }
+.classifier-tile.none:hover:not(:disabled) { border-color: var(--danger, #d45462); color: var(--danger, #d45462); }
+.classifier-tiles.bulk { flex: 1 1 18rem; flex-wrap: wrap; justify-content: flex-end; }
+.classifier-tiles.bulk .classifier-tile { flex: 0 0 auto; min-width: 3.4rem; }
 
 .classifier-logo-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-bottom: 0.5rem; }
 .classifier-logo-row button { display: inline-flex; align-items: center; gap: 0.3rem; }
@@ -98,5 +102,5 @@
   .classifier-progress { flex-wrap: nowrap; overflow-x: auto; }
   .classifier-toolbar { flex-wrap: wrap; }
   .classifier-status { padding: 0.3rem 0.6rem; }
-  .classifier-tiles.bulk { flex-basis: 100%; justify-content: start; }
+  .classifier-tiles.bulk { flex-basis: 100%; justify-content: flex-start; }
 }
