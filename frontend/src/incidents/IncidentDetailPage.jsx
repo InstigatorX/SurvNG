@@ -3,7 +3,7 @@ import { Camera, ChevronLeft, ChevronRight, Download, ImageOff, Pentagon, Play, 
 import { eventCoverEpoch, incidentGalleryFrames, incidentEvidenceFrames } from "../incidentNavigation.mjs";
 import { appUrl, fetch, recordingsHref } from "../shared/api.js";
 import { formatDateTime, formatTimeOnly } from "../shared/format.js";
-import { eventSnapshotDownloadUrl, recordingPreviewUrl } from "../shared/mediaUrls.js";
+import { eventSnapshotDownloadUrl, eventSnapshotUrl, eventThumbnailUrl, recordingPreviewUrl } from "../shared/mediaUrls.js";
 import { observationBoxStyle, canonicalIncidentHref, incidentEpisodeClips } from "../incidentScene.mjs";
 import {
   boxFindsSimilar, cardIdentities, epochOf, estimatedBox, findObservation, followSegments, formatSpan, frameBoxes, incidentAssistantContext, incidentStoryTitle,
@@ -37,8 +37,10 @@ const VERDICTS = [
 const NEARBY_SECONDS = 2;
 const SAME_MOMENT_SECONDS = 0.1;
 
-function eventThumbnail(eventId, revision) {
-  return eventId ? `/api/events/${eventId}/thumbnail.jpg?width=1280&quality=85&revision=${encodeURIComponent(revision)}` : "";
+function eventThumbnail(eventId, revision, evidenceRevision) {
+  if (!eventId) return "";
+  const url = eventThumbnailUrl({ id: eventId, evidence_revision: evidenceRevision }, 1280, 85);
+  return `${url}&revision=${encodeURIComponent(revision)}`;
 }
 
 function recordingCandidate(cameraId, epoch, source) {
@@ -90,6 +92,19 @@ function EvidenceViewer({ frames, selected, onClose }) {
   </dialog>;
 }
 
+function StillImage({ still, label, onLoad }) {
+  const [stage, setStage] = useState(still.thumbnail ? "thumbnail" : "original");
+  return <>
+    {stage !== "original" && <img src={appUrl(still.thumbnail)} alt={label}
+      onLoad={(event) => { onLoad(event); setStage("upgrading"); }}
+      onError={() => setStage("original")} />}
+    {stage !== "thumbnail" && <img src={appUrl(still.src)} alt={label}
+      style={stage === "upgrading" ? { display: "none" } : undefined}
+      onLoad={(event) => { onLoad(event); setStage("original"); }}
+      onError={stage === "original" ? still.onError : undefined} />}
+  </>;
+}
+
 // A still frame with every object's box from the same capture, colored by object.
 // A box whose sighting can be searched is a button: it opens Find similar for
 // that sighting, as the sighting card's Find similar button does.
@@ -115,7 +130,7 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
   return <div ref={pictureRef} className={`story-frame-image${zoomed ? " zoomed" : ""}`} {...handlers}
     title={zoomed ? "Drag to pan. Double-click to reset zoom." : "Scroll to zoom."}
     style={{ aspectRatio: `${width} / ${height}`, "--frame-w": width, "--frame-h": height, ...(zoomed ? { transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` } : {}) }}>
-    <img key={still.src} src={appUrl(still.src)} alt={label} onError={still.onError}
+    <StillImage key={still.src} still={still} label={label}
       onLoad={(event) => {
         const image = event.currentTarget;
         if (image.naturalWidth <= 0 || image.naturalHeight <= 0) return;
@@ -458,7 +473,8 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const targetCamera = pin?.cameraId || selectedAnchor?.camera_id || selected?.intervals[0]?.camera_id || cover?.camera_id || coverEvent?.camera_id || incident?.camera_id;
   const targetEpoch = pin?.epoch ?? (epochOf(selectedAnchor?.captured_at) || selected?.intervals[0]?.start || coverEpoch);
   const coverStill = cover ? savedCandidate(cover) : {
-    src: incident?.snapshot_url || eventThumbnail(incident?.representative_event_id, revision),
+    src: eventSnapshotUrl(incident, revision),
+    thumbnail: !incident?.snapshot_url ? eventThumbnail(incident?.representative_event_id, revision, incident?.evidence_revision) : "",
     epoch: coverEpoch,
     legacy: true,
   };

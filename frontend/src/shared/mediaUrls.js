@@ -1,11 +1,12 @@
 import { appUrl } from "./api.js";
 
-export function eventSnapshotUrl(event) {
+export function eventSnapshotUrl(event, revision) {
   if (event?.snapshot_url) return appUrl(event.snapshot_url);
   const eventId = Number(event?.representative_event_id || event?.id);
   if (!Number.isFinite(eventId)) return "";
   const params = new URLSearchParams();
   if (event?.evidence_revision != null) params.set("v", String(event.evidence_revision));
+  if (revision != null) params.set("revision", String(revision));
   const query = params.size ? `?${params}` : "";
   return appUrl(`/api/events/${eventId}/snapshot.jpg${query}`);
 }

@@ -47,7 +47,7 @@ async function legacyChecks(width) {
     if (path.endsWith("/incidents/search")) return route.fulfill({ json: { items: [detail.incident], total: 1, facets: { camera_ids: ["front-door"], labels: ["person"], zones: ["Porch"] } } });
     if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: { items: [{ incident_id: "incident-front-door-41", verdict: null }], total: 1, remaining: 1 } });
     if (path.includes("/incidents/notification/")) return route.fulfill({ status, json: detail });
-    if (path.endsWith("/thumbnail.jpg") || path.endsWith("/preview.jpg")) return route.fulfill({ status: imageFailure ? 404 : 200, contentType: "image/svg+xml", body: imageFailure ? "" : svg });
+    if (path.endsWith("/snapshot.jpg") || path.endsWith("/thumbnail.jpg") || path.endsWith("/preview.jpg")) return route.fulfill({ status: imageFailure ? 404 : 200, contentType: "image/svg+xml", body: imageFailure ? "" : svg });
     if (path.endsWith("/event-clip/settings")) return route.fulfill({ json: { before_seconds: 5, after_seconds: 5 } });
     return route.fulfill({ status: 404, json: {} });
   });
@@ -466,8 +466,11 @@ async function stillEvidenceChecks() {
   sighting.snapshot_available = false;
   delete incident.snapshot_observation_id;
   delete incident.snapshot_url;
+  incident.snapshot_path = "available";
   incident.snapshot_captured_at = new Date((BASE + 30.5) * 1000).toISOString();
   const requests = [];
+  const original = Promise.withResolvers();
+  const originalRequested = page.waitForRequest((request) => new URL(request.url()).pathname.endsWith("/events/930/snapshot.jpg"));
   await page.route("**/api/**", (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
@@ -482,12 +485,30 @@ async function stillEvidenceChecks() {
         headers: { "X-SurvNG-Actual-Timestamp": String(BASE + 48) },
       });
     }
+    if (path.endsWith("/snapshot.jpg")) return original.promise.then(() => route.fulfill({
+      contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="3840" height="2160"/>',
+    }));
     if (path.endsWith("/thumbnail.jpg") || path.endsWith("/snapshot")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
     return route.fulfill({ json: {} });
   });
-  await page.goto(`${origin}/survng/incidents/${incident.incident_id}`);
+  await page.goto(`${origin}/survng/incidents/${incident.incident_id}`, { waitUntil: "domcontentloaded" });
   const frame = page.locator(".story-frame");
   await frame.getByText("Best frame", { exact: false }).waitFor();
+  const picture = frame.locator(".story-frame-image");
+  await originalRequested; // The upgrade starts before any zoom gesture.
+  assert.equal(await picture.locator("img:visible").evaluate((image) => image.naturalWidth), 1280,
+    "the lower-resolution cover is visible while the original is in flight");
+  await picture.hover();
+  await page.mouse.wheel(0, -240);
+  await frame.locator(".story-frame-image.zoomed").waitFor();
+  original.resolve();
+  await picture.locator('img:visible[src*="/snapshot.jpg"]').waitFor();
+  const source = await picture.locator("img").evaluate(async (image) => {
+    await image.decode();
+    return { path: new URL(image.currentSrc).pathname, width: image.naturalWidth };
+  });
+  const download = await frame.getByRole("link", { name: "Download snapshot" }).getAttribute("href");
+  assert.deepEqual(source, { path: new URL(download, origin).pathname, width: 3840 }, "zoom uses the original saved event snapshot");
   assert.match(await frame.locator(".story-frame-chips time").getAttribute("datetime", { timeout: 1000 }), /15:24:50\.500Z/);
   const doorBar = page.locator(".story-lane").nth(1).locator(".story-bar").first();
   await doorBar.press("Enter");
