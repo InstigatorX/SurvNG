@@ -1189,6 +1189,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   );
   // Offered attributes, plus any ticked one not offered now so it can be cleared.
   const attributeSectionGroups = personAttributeGroupsWithSelection(attributeGroups, incidentAttributes, attributeLabels);
+  const onTheseDays = incidentRangeActive ? "in these days" : "on this day";
   // Named people seen with the chosen cameras and objects, and any already chosen.
   const chosenPeople = new Set(incidentFilterValues(incidentPersonFilter));
   const offeredIncidentPeople = incidentPeopleInScope
@@ -1197,12 +1198,12 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const filterLists = (
     <>
       <IncidentFilterChecks title="Cameras" filter={incidentCameraFilter} onChange={setIncidentCameraFilter}
-        options={incidentCameraOptions.map((id) => ({ value: id, label: cameraNameById.get(id) || id }))} empty="No cameras on this day." />
+        options={incidentCameraOptions.map((id) => ({ value: id, label: cameraNameById.get(id) || id }))} empty={`No cameras ${onTheseDays}.`} />
       <IncidentFilterChecks title="Objects" filter={incidentObjectFilter} onChange={setIncidentObjectFilter} columns
-        options={incidentObjectOptions.map((label) => ({ value: label, label: label.replaceAll("_", " "), icon: <IncidentObjectIcon label={label} size={19} /> }))} empty="No objects on this day." />
+        options={incidentObjectOptions.map((label) => ({ value: label, label: label.replaceAll("_", " "), icon: <IncidentObjectIcon label={label} size={19} /> }))} empty={`No objects ${onTheseDays}.`} />
       {confidenceControl}
       <IncidentFilterChecks title="Zones" collapsed filter={incidentZoneFilter} onChange={setIncidentZoneFilter}
-        options={incidentZoneOptions.map((zone) => ({ value: zone, label: zone }))} empty="No zones on this day." />
+        options={incidentZoneOptions.map((zone) => ({ value: zone, label: zone }))} empty={`No zones ${onTheseDays}.`} />
       <IncidentFilterChecks title="People" collapsed filter={incidentPersonFilter} onChange={setIncidentPersonFilter}
         options={offeredIncidentPeople.map((person) => ({ value: String(person.id), label: person.name }))}
         empty={incidentPeople.length ? "No named people in these incidents." : "No named people yet."} />
