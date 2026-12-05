@@ -202,7 +202,7 @@ export function sceneSvg(cameraId, { subjects = [], night = false, stamp = NOW, 
   const shade = night ? `<rect width="${W}" height="${H}" fill="#0b1830" opacity=".45"/>` : "";
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid slice">
   <defs>${sky(night)}</defs>${backdrop}${drawn}${shade}
-  <text x="26" y="44" fill="#fff" font-family="DejaVu Sans Mono, monospace" font-size="26" opacity=".9" stroke="#000" stroke-width="3" paint-order="stroke">${when}</text>
+  <text x="26" y="${H - 24}" fill="#fff" font-family="DejaVu Sans Mono, monospace" font-size="24" opacity=".9" stroke="#000" stroke-width="3" paint-order="stroke">${when}</text>
   <text x="${W - 26}" y="${H - 24}" text-anchor="end" fill="#fff" font-family="DejaVu Sans, sans-serif" font-size="24" opacity=".85" stroke="#000" stroke-width="3" paint-order="stroke">${cameraName(cameraId)}</text>
 </svg>`;
 }
