@@ -101,6 +101,12 @@ class DeferredAppearanceBackfill:
             connection.execute(
                 "create index if not exists idx_appearance_backfill_ready on appearance_backfill_jobs(state, available_at)"
             )
+            # status() reads the newest job on every Health poll; without this
+            # index SQLite sorts the whole table (93k jobs: ~120 ms) each time.
+            connection.execute(
+                "create index if not exists idx_appearance_backfill_updated "
+                "on appearance_backfill_jobs(updated_at)"
+            )
             columns = {row[1] for row in connection.execute("pragma table_info(appearance_backfill_jobs)")}
             if "scene_backfill_version" not in columns:
                 connection.execute("alter table appearance_backfill_jobs add column scene_backfill_version integer not null default 1")

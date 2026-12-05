@@ -8,9 +8,10 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from ..incident_utils import event_snapshot_path, portable_media_path, snapshot_deletion_claimed
 from ..main_database import (
@@ -151,6 +152,64 @@ def _first_object_tracking(objects: Any) -> Any:
         and item.get("status") == "object_tracking"
         and isinstance(item.get("object_tracking"), dict)
     ), None)
+
+
+def _utc_now(now: datetime | None) -> datetime:
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return current.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True, slots=True)
+class TrackingCapacitySample:
+    """One event's tracking attempt, as tracking_capacity_activity counts it."""
+
+    created_at: str
+    camera_id: str
+    epoch: float
+    wait_seconds: float
+    skipped: bool
+
+
+def tracking_capacity_series(
+    samples: Iterable[TrackingCapacitySample],
+    *,
+    hours: int,
+    bucket_minutes: int,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Bucket samples already limited to the window's events into a series."""
+    current = _utc_now(now)
+    bounded_hours = max(1, min(int(hours), 24 * 31))
+    bucket_seconds = max(60, min(int(bucket_minutes), 60) * 60)
+    start = current - timedelta(hours=bounded_hours)
+    buckets: dict[int, list[float]] = {}
+    for sample in samples:
+        bucket_epoch = int(sample.epoch // bucket_seconds) * bucket_seconds
+        # attempts, waited, skipped, wait total, wait max
+        bucket = buckets.setdefault(bucket_epoch, [0, 0, 0, 0.0, 0.0])
+        bucket[0] += 1
+        bucket[1] += int(sample.wait_seconds >= 0.01)
+        bucket[2] += int(sample.skipped)
+        bucket[3] += sample.wait_seconds
+        bucket[4] = max(bucket[4], sample.wait_seconds)
+    first_bucket = int(start.timestamp() // bucket_seconds) * bucket_seconds
+    last_bucket = int(current.timestamp() // bucket_seconds) * bucket_seconds
+    result: list[dict[str, Any]] = []
+    for bucket_epoch in range(first_bucket, last_bucket + 1, bucket_seconds):
+        attempts, waited, skipped, wait_total, wait_max = buckets.get(
+            bucket_epoch, [0, 0, 0, 0.0, 0.0]
+        )
+        result.append({
+            "sampled_at": datetime.fromtimestamp(bucket_epoch, timezone.utc).isoformat(),
+            "attempts": int(attempts),
+            "waited": int(waited),
+            "skipped": int(skipped),
+            "wait_seconds_average": round(float(wait_total) / max(1, int(waited)), 3),
+            "wait_seconds_max": round(float(wait_max), 3),
+        })
+    return result
 
 
 class EventStore(
@@ -721,13 +780,19 @@ class EventStore(
         camera_id: str = "",
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        current = now or datetime.now(timezone.utc)
-        if current.tzinfo is None:
-            current = current.replace(tzinfo=timezone.utc)
-        current = current.astimezone(timezone.utc)
-        bounded_hours = max(1, min(int(hours), 24 * 31))
-        bucket_seconds = max(60, min(int(bucket_minutes), 60) * 60)
-        start = current - timedelta(hours=bounded_hours)
+        current = _utc_now(now)
+        start = current - timedelta(hours=max(1, min(int(hours), 24 * 31)))
+        samples = self.tracking_capacity_samples(
+            since=start.isoformat(), camera_id=camera_id
+        )
+        return tracking_capacity_series(
+            samples, hours=hours, bucket_minutes=bucket_minutes, now=current
+        )
+
+    def tracking_capacity_samples(
+        self, *, since: str, camera_id: str = ""
+    ) -> list[TrackingCapacitySample]:
+        """Tracking attempts of events whose created_at text is ``>= since``."""
         # Few events carry tracking; matching the key's text in SQLite skips
         # building and parsing a week of other events' JSON (about 30 KB each).
         # Every row the loop below keeps contains it.
@@ -746,12 +811,12 @@ class EventStore(
             )
             order by created_at, id
         """
-        parameters: list[Any] = [start.isoformat()]
+        parameters: list[Any] = [since]
         if camera_id:
             parameters.append(camera_id)
         with self._connect() as conn:
             rows = conn.execute(query, parameters).fetchall()
-        buckets: dict[int, dict[str, Any]] = {}
+        samples: list[TrackingCapacitySample] = []
         for row in rows:
             try:
                 created = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
@@ -769,46 +834,16 @@ class EventStore(
             created = created.astimezone(timezone.utc)
             if not tracking:
                 continue
-            bucket_epoch = int(created.timestamp() // bucket_seconds) * bucket_seconds
-            bucket = buckets.setdefault(bucket_epoch, {
-                "sampled_at": datetime.fromtimestamp(bucket_epoch, timezone.utc).isoformat(),
-                "attempts": 0,
-                "waited": 0,
-                "skipped": 0,
-                "wait_seconds_total": 0.0,
-                "wait_seconds_max": 0.0,
-            })
-            wait_seconds = max(0.0, float(tracking.get("capacity_wait_seconds") or 0.0))
-            bucket["attempts"] += 1
-            bucket["waited"] += int(wait_seconds >= 0.01)
-            bucket["skipped"] += int(tracking.get("state") == "skipped_capacity")
-            bucket["wait_seconds_total"] += wait_seconds
-            bucket["wait_seconds_max"] = max(bucket["wait_seconds_max"], wait_seconds)
-        first_bucket = int(start.timestamp() // bucket_seconds) * bucket_seconds
-        last_bucket = int(current.timestamp() // bucket_seconds) * bucket_seconds
-        result: list[dict[str, Any]] = []
-        for bucket_epoch in range(first_bucket, last_bucket + 1, bucket_seconds):
-            bucket = buckets.get(bucket_epoch, {
-                "sampled_at": datetime.fromtimestamp(bucket_epoch, timezone.utc).isoformat(),
-                "attempts": 0,
-                "waited": 0,
-                "skipped": 0,
-                "wait_seconds_total": 0.0,
-                "wait_seconds_max": 0.0,
-            })
-            wait_total = float(bucket["wait_seconds_total"])
-            result.append({
-                "sampled_at": bucket["sampled_at"],
-                "attempts": int(bucket["attempts"]),
-                "waited": int(bucket["waited"]),
-                "skipped": int(bucket["skipped"]),
-                "wait_seconds_average": round(
-                    wait_total / max(1, int(bucket["waited"])),
-                    3,
+            samples.append(TrackingCapacitySample(
+                created_at=str(row["created_at"]),
+                camera_id=str(row["camera_id"]),
+                epoch=created.timestamp(),
+                wait_seconds=max(
+                    0.0, float(tracking.get("capacity_wait_seconds") or 0.0)
                 ),
-                "wait_seconds_max": round(float(bucket["wait_seconds_max"]), 3),
-            })
-        return result
+                skipped=tracking.get("state") == "skipped_capacity",
+            ))
+        return samples
 
     def recent(self, limit: int = 100) -> list[dict[str, Any]]:
         bounded_limit = max(1, min(int(limit), 10000))

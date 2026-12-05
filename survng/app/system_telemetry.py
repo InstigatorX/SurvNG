@@ -20,6 +20,7 @@ from .config import AppConfig
 from .manager import AppManager
 from .performance_health import camera_performance_health
 from .process_memory import process_memory_status
+from .tracking_capacity_history import TrackingCapacityHistory
 from .telemetry_interruptions import (
     classify_telemetry_interruptions,
     summarize_interruptions,
@@ -255,6 +256,9 @@ class SystemTelemetryService:
         ),
         init=False,
     )
+    _tracking_history: TrackingCapacityHistory = field(
+        default_factory=TrackingCapacityHistory, init=False
+    )
     _activity_cache: StaleWhileRefreshCache = field(
         default_factory=lambda: StaleWhileRefreshCache(
             "event activity telemetry", ttl_seconds=30.0
@@ -266,11 +270,13 @@ class SystemTelemetryService:
         """Stop background telemetry refreshes; called at application shutdown."""
         self._persisted_cache.close()
         self._activity_cache.close()
+        self._tracking_history.close()
 
     def reopen(self) -> None:
         """Allow background refreshes again; called at application startup."""
         self._persisted_cache.reopen()
         self._activity_cache.reopen()
+        self._tracking_history.reopen()
 
     def system_status(
         self, manager: AppManager, *, include_runtime_details: bool = True,
@@ -623,9 +629,8 @@ class SystemTelemetryService:
             lambda: self._build_persisted_history(event_store, telemetry_store, camera_id),
         )
 
-    @staticmethod
     def _build_persisted_history(
-        event_store: Any, telemetry_store: Any, camera_id: str
+        self, event_store: Any, telemetry_store: Any, camera_id: str
     ) -> dict[str, Any]:
         interruptions: list[dict[str, Any]] = []
         if not camera_id:
@@ -646,14 +651,9 @@ class SystemTelemetryService:
                     hours=168, bucket_minutes=15, camera_id=camera_id
                 ),
             },
-            "tracking": {
-                "short": event_store.tracking_capacity_activity(
-                    hours=2, bucket_minutes=1, camera_id=camera_id
-                ),
-                "long": event_store.tracking_capacity_activity(
-                    hours=168, bucket_minutes=15, camera_id=camera_id
-                ),
-            },
+            "tracking": self._tracking_history.series(
+                event_store, camera_id=camera_id
+            ),
             "memory": (
                 {
                     "short": telemetry_store.memory_history(
@@ -921,7 +921,7 @@ class SystemTelemetryService:
         runtime_monitor = getattr(manager, "runtime_monitor", None)
         worker_reader = getattr(runtime_monitor, "worker_memory_status", None)
         worker_memory = (
-            worker_reader(detector_status=detector)
+            worker_reader(detector_status=detector, semantic_status=semantic_search)
             if callable(worker_reader)
             else {"total_rss_bytes": 0, "total_pss_bytes": 0, "workers": {}}
         )
