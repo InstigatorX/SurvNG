@@ -1,0 +1,42 @@
+# Troubleshooting
+
+Start with **Admin → Overview**. It lists what needs attention, each camera's status and recent activity. **Admin → Health** has more detail, and **Admin → Logs** shows recent messages.
+
+## A camera shows no picture
+
+1. Check the camera has power and is on the network: open its stream address in another player, such as VLC.
+2. In **Admin → Cameras**, check the stream addresses, user name and password.
+3. A tile marked **Reconnecting** is trying again on its own. **Offline** means SurvNG cannot reach the camera at all.
+
+## Timeline is empty
+
+- Give a new camera a few minutes, then look near "now".
+- In **Admin → Cameras**, check the camera is enabled and recording.
+- In **Admin → Storage & Retention**, check the recordings disk has free space.
+
+## No incidents appear
+
+- Walk past the camera, then wait a minute. Incidents appear once SurvNG has had a closer look.
+- Check object detection is on in **Admin → Detection**.
+- Check your zones: activity only inside an ignore zone never becomes an incident. See [Zones](zones.md).
+- **Admin → Motion Audit** shows what SurvNG looked at and why it did not keep it.
+
+## Too many incidents
+
+- Draw an ignore zone over trees, a busy road or a flag. See [Zones](zones.md).
+- Raise the confidence a detection needs in **Admin → Detection**.
+- **Admin → System review** suggests site-wide changes based on what it has seen.
+
+## Disk is filling up
+
+SurvNG deletes the oldest recordings on its own to stay within your limits. To keep less, lower the retention in **Admin → Storage & Retention**. See [Recordings & storage](storage.md).
+
+## I cannot sign in
+
+Ask an administrator to reset your password in **Admin → Users & Access**. If no administrator can sign in, see [Access](access.md).
+
+## Asking for help
+
+**Download support bundle** (in **Admin → Overview** and **Admin → Diagnostics**) saves one report to send with your question. It contains status, safe settings and logs, never video, pictures, passwords or camera addresses.
+
+More detail for administrators: [Operations](../operations.md).
