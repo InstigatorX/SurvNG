@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -11,19 +12,21 @@ from unittest.mock import Mock, call, patch
 from fastapi.responses import StreamingResponse
 
 from survng.app.config import AppConfig
+from survng.app.event_store.store import TrackingCapacitySample, tracking_capacity_series
 from survng.app.system_telemetry import (
     DiagnosticSessionRequest,
     SystemTelemetryDependencies,
     SystemTelemetryService,
     create_system_telemetry_router,
 )
+from survng.app.tracking_capacity_history import TrackingCapacityHistory
 
 
 class SystemTelemetryRouterTest(unittest.TestCase):
     @staticmethod
     def _event_store(marker: str) -> SimpleNamespace:
         return SimpleNamespace(
-            tracking_capacity_activity=Mock(return_value=[]),
+            tracking_capacity_samples=Mock(return_value=[]),
         )
 
     @staticmethod
@@ -271,7 +274,7 @@ class PersistedHistoryCacheTest(unittest.TestCase):
             return []
 
         return SimpleNamespace(
-            events=SimpleNamespace(tracking_capacity_activity=Mock(side_effect=tracking)),
+            events=SimpleNamespace(tracking_capacity_samples=Mock(side_effect=tracking)),
             telemetry=SimpleNamespace(
                 operational_history=Mock(
                     side_effect=lambda **_kwargs: [{"generation": self.generation}]
@@ -344,7 +347,7 @@ class PersistedHistoryCacheTest(unittest.TestCase):
     def test_refresh_failure_is_logged_and_keeps_serving_previous_history(self) -> None:
         self.assertEqual(self._history(), 1)
         self.clock.now += 60.0
-        self.manager.events.tracking_capacity_activity.side_effect = RuntimeError(
+        self.manager.events.tracking_capacity_samples.side_effect = RuntimeError(
             "database busy"
         )
 
@@ -356,8 +359,8 @@ class PersistedHistoryCacheTest(unittest.TestCase):
         # A failed refresh waits a full interval before trying again.
         self.assertEqual(self._history(), 1)
         self._wait_for_refresh()
-        # Two reads for the first build, then the one that failed.
-        self.assertEqual(self.manager.events.tracking_capacity_activity.call_count, 3)
+        # One read for the first build, then the one that failed.
+        self.assertEqual(self.manager.events.tracking_capacity_samples.call_count, 2)
 
     def test_refresh_for_replaced_store_never_replaces_new_history(self) -> None:
         self.assertEqual(self._history(), 1)
@@ -432,7 +435,7 @@ class TelemetryStorageTest(unittest.TestCase):
             runtime_monitor=SimpleNamespace(diagnostic_status=Mock(return_value={})),
             events=SimpleNamespace(
                 telemetry_activity=Mock(return_value={"by_camera": {}}),
-                tracking_capacity_activity=Mock(return_value=[]),
+                tracking_capacity_samples=Mock(return_value=[]),
             ),
             telemetry=SimpleNamespace(
                 operational_history=Mock(return_value=[]),
@@ -485,3 +488,130 @@ class TelemetryStorageTest(unittest.TestCase):
             "used_percent": 0.0,
         })
         self.assertEqual(payload["history"][-1]["storage_used_percent"], 0.0)
+
+
+class TrackingCapacityHistoryTest(unittest.TestCase):
+    """Health's tracking history re-reads only recent events after the first load."""
+
+    NOW = datetime(2026, 8, 7, 12, 30, tzinfo=timezone.utc)
+
+    @staticmethod
+    def _sample(minutes_ago: float, *, camera: str = "gate", wait: float = 0.5,
+                skipped: bool = False) -> TrackingCapacitySample:
+        created = TrackingCapacityHistoryTest.NOW - timedelta(minutes=minutes_ago)
+        return TrackingCapacitySample(
+            created_at=created.isoformat(), camera_id=camera,
+            epoch=created.timestamp(), wait_seconds=wait, skipped=skipped,
+        )
+
+    def _store(self, samples: list[TrackingCapacitySample]) -> SimpleNamespace:
+        def read(*, since: str, camera_id: str = "") -> list[TrackingCapacitySample]:
+            return [
+                sample for sample in store.samples
+                if sample.created_at >= since and (not camera_id or sample.camera_id == camera_id)
+            ]
+
+        store = SimpleNamespace(samples=list(samples))
+        store.tracking_capacity_samples = Mock(side_effect=read)
+        return store
+
+    def _expected(self, store: SimpleNamespace, camera_id: str = "") -> dict:
+        def series(hours: int, bucket_minutes: int) -> list[dict]:
+            since = (self.NOW - timedelta(hours=hours)).isoformat()
+            return tracking_capacity_series(
+                [s for s in store.samples if s.created_at >= since
+                 and (not camera_id or s.camera_id == camera_id)],
+                hours=hours, bucket_minutes=bucket_minutes, now=self.NOW,
+            )
+
+        return {"short": series(2, 1), "long": series(168, 15)}
+
+    def test_series_match_a_direct_read_for_every_camera_scope(self) -> None:
+        store = self._store([
+            self._sample(5), self._sample(30, camera="yard", wait=3.0),
+            self._sample(200, skipped=True), self._sample(60 * 100, camera="yard"),
+            self._sample(60 * 170),  # outside the seven-day window
+        ])
+        history = TrackingCapacityHistory()
+
+        for camera_id in ("", "gate", "yard", "missing"):
+            with self.subTest(camera_id=camera_id):
+                self.assertEqual(
+                    history.series(store, camera_id=camera_id, now=self.NOW),
+                    self._expected(store, camera_id),
+                )
+        # One week read; every later call read only the overlap window.
+        first, *later = store.tracking_capacity_samples.call_args_list
+        self.assertEqual(
+            first.kwargs["since"], (self.NOW - timedelta(hours=168)).isoformat()
+        )
+        self.assertEqual(
+            {call.kwargs["since"] for call in later},
+            {(self.NOW - timedelta(hours=2)).isoformat()},
+        )
+
+    def test_overlap_window_picks_up_new_and_late_updated_attempts(self) -> None:
+        store = self._store([self._sample(60), self._sample(60 * 30)])
+        history = TrackingCapacityHistory()
+        history.series(store, now=self.NOW)
+
+        # A tracking status written late for a recent event, a new event, and
+        # an older event removed by retention (seen only after a re-scan).
+        store.samples = [
+            self._sample(60, wait=9.0), self._sample(1, camera="yard"),
+        ]
+        later = history.series(store, now=self.NOW)
+
+        self.assertEqual(later["short"], self._expected(store)["short"])
+        long_attempts = sum(point["attempts"] for point in later["long"])
+        self.assertEqual(long_attempts, 3)
+
+    def test_due_rescan_runs_in_background_and_replaces_older_samples(self) -> None:
+        clock = _Clock(0.0)
+        store = self._store([self._sample(60), self._sample(60 * 30)])
+        history = TrackingCapacityHistory(rescan_seconds=3600.0, clock=clock)
+        history.series(store, now=self.NOW)
+        store.samples = [self._sample(60)]
+
+        clock.now = 3601.0
+        history.series(store, now=self.NOW)
+        _wait_for_threads("survng-tracking-history-rescan")
+        after = history.series(store, now=self.NOW)
+
+        self.assertEqual(after, self._expected(store))
+
+    def test_failed_rescan_is_logged_and_keeps_current_samples(self) -> None:
+        clock = _Clock(0.0)
+        store = self._store([self._sample(60), self._sample(60 * 30)])
+        history = TrackingCapacityHistory(rescan_seconds=3600.0, clock=clock)
+        before = history.series(store, now=self.NOW)
+        clock.now = 3601.0
+
+        def fail_full_scan(*, since: str, camera_id: str = ""):
+            if since < (self.NOW - timedelta(hours=3)).isoformat():
+                raise RuntimeError("database busy")
+            return [s for s in store.samples if s.created_at >= since]
+
+        store.tracking_capacity_samples.side_effect = fail_full_scan
+        with self.assertLogs("survng.app.tracking_capacity_history", "ERROR"):
+            history.series(store, now=self.NOW)
+            _wait_for_threads("survng-tracking-history-rescan")
+
+        self.assertEqual(history.series(store, now=self.NOW), before)
+
+    def test_replaced_event_store_starts_a_new_history(self) -> None:
+        first = self._store([self._sample(10)])
+        second = self._store([self._sample(20, camera="yard"), self._sample(60 * 50)])
+        history = TrackingCapacityHistory()
+        history.series(first, now=self.NOW)
+
+        self.assertEqual(history.series(second, now=self.NOW), self._expected(second))
+        self.assertEqual(second.tracking_capacity_samples.call_count, 1)
+
+
+def _wait_for_threads(name: str) -> None:
+    deadline = time.perf_counter() + 5.0
+    while any(thread.name == name and thread.is_alive() for thread in threading.enumerate()):
+        if time.perf_counter() > deadline:
+            raise AssertionError(f"{name} did not finish")
+        time.sleep(0.01)

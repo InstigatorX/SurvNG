@@ -1281,6 +1281,7 @@ class EventStoreTest(unittest.TestCase):
                 store.protected_recording_paths,
                 store.telemetry_activity,
                 lambda: store.tracking_capacity_activity(hours=168, bucket_minutes=15),
+                lambda: store.tracking_capacity_samples(since="2023-01-01T00:00:00+00:00"),
                 lambda: store._snapshot_retention_candidates("2023-01-01T00:00:00+00:00", 100),
             ]
             for read in reads:

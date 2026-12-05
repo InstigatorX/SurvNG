@@ -278,11 +278,20 @@ class ApplicationRuntimeMonitor:
         self,
         *,
         detector_status: dict[str, Any] | None = None,
+        semantic_status: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Return current isolated-inference worker memory without shelling out."""
+        """Return current isolated-inference worker memory without shelling out.
+
+        Callers that already read the detector or semantic-search status pass
+        it in; semantic status can count a large embeddings table.
+        """
         detector = detector_status or self._detector_status()
         workers = dict(detector.get("workers") or {})
-        semantic = self._inference.semantic_search.status()
+        semantic = (
+            semantic_status
+            if semantic_status is not None
+            else self._inference.semantic_search.status()
+        )
         workers["semantic"] = {
             "worker_pid": semantic.get("worker_pid"),
             "worker_alive": semantic.get("state") == "ready",

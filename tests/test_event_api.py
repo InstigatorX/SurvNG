@@ -492,7 +492,7 @@ class EventApiSerializationTest(unittest.TestCase):
                 ),
                 events=SimpleNamespace(
                     telemetry_activity=Mock(return_value=activity),
-                    tracking_capacity_activity=Mock(return_value=[]),
+                    tracking_capacity_samples=Mock(return_value=[]),
                 ),
                 telemetry=SimpleNamespace(
                     operational_history=Mock(return_value=[]),
@@ -620,15 +620,19 @@ class EventApiSerializationTest(unittest.TestCase):
             )
             fake_manager.events.telemetry_activity.assert_called_once_with(hours=24)
             self.assertEqual(fake_manager.telemetry.operational_history.call_count, 2)
-            self.assertEqual(fake_manager.events.tracking_capacity_activity.call_count, 2)
             for call in fake_manager.telemetry.operational_history.call_args_list:
                 self.assertEqual(call.kwargs["camera_id"], "gate")
-            for call in fake_manager.events.tracking_capacity_activity.call_args_list:
-                self.assertEqual(call.kwargs["camera_id"], "gate")
+            # One read of all cameras' tracking attempts; the camera scope is
+            # applied in memory so switching cameras reads nothing again.
+            fake_manager.events.tracking_capacity_samples.assert_called_once()
+            self.assertNotIn(
+                "camera_id",
+                fake_manager.events.tracking_capacity_samples.call_args.kwargs,
+            )
 
     def test_telemetry_history_survives_interruption_annotation_failure(self) -> None:
         events = SimpleNamespace(
-            tracking_capacity_activity=Mock(return_value=[]),
+            tracking_capacity_samples=Mock(return_value=[]),
         )
         telemetry = SimpleNamespace(
             sample_times=Mock(side_effect=RuntimeError("database busy")),
@@ -649,7 +653,7 @@ class EventApiSerializationTest(unittest.TestCase):
 
     def test_camera_telemetry_omits_system_interruption_annotations(self) -> None:
         events = SimpleNamespace(
-            tracking_capacity_activity=Mock(return_value=[]),
+            tracking_capacity_samples=Mock(return_value=[]),
         )
         telemetry = SimpleNamespace(
             sample_times=Mock(return_value=["2026-08-07T10:00:00+00:00"]),
