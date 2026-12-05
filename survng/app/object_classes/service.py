@@ -131,6 +131,9 @@ class ObjectClassificationService:
         self._overflow = threading.Event()
         self._refresh_at: float | None = 0.0  # monotonic time a refresh is due
         self._refresh_lock = threading.Lock()
+        # Latest time a refresh for every classifier (an edit, the first load,
+        # a retry) may wait: later tags never postpone it past this.
+        self._refresh_cap: float | None = 0.0
         # Classifier ids whose tags wait for the pending refresh; None: all of
         # them (the first load, due from the start like _refresh_at).
         self._refresh_for: set[int | None] = {None}
@@ -178,14 +181,19 @@ class ObjectClassificationService:
         """Reload classifiers and tags (after an edit or a tag), debounced.
 
         ``classifier_id`` names the classifier whose tags changed, so only its
-        page counts down to the retrain; None stands for every classifier.
+        page counts down to the retrain; None stands for every classifier (an
+        edit), and such a refresh is never pushed back by tags that follow.
         """
         with self._refresh_lock:
             due = time.monotonic() + max(0.0, delay)
+            if classifier_id is None:
+                self._refresh_cap = due if self._refresh_cap is None else min(self._refresh_cap, due)
             if delay > 0 or self._refresh_at is None:
-                self._refresh_at = due  # a burst keeps pushing it back
+                self._refresh_at = due  # a burst of tags keeps pushing it back
             else:
                 self._refresh_at = min(self._refresh_at, due)
+            if self._refresh_cap is not None:
+                self._refresh_at = min(self._refresh_at, self._refresh_cap)
             self._refresh_for.add(None if classifier_id is None else int(classifier_id))
         self._wake.set()
 
@@ -308,6 +316,7 @@ class ObjectClassificationService:
             refresh_due = self._refresh_at is not None and time.monotonic() >= self._refresh_at
             if refresh_due:
                 self._refresh_at = None
+                self._refresh_cap = None
                 self._refresh_for.clear()
         if refresh_due:
             self.state = "preparing"

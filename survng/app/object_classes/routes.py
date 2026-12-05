@@ -43,7 +43,7 @@ _LOGO_HEADERS = {"Content-Security-Policy": "default-src 'none'; img-src data:; 
 
 # What may come before an SVG's root element: an XML declaration, comments,
 # processing instructions and a DOCTYPE (editors write all of these).
-_SVG_PROLOG = re.compile(rb"\s*(?:<\?.*?\?>|<!--.*?-->|<!doctype[^>]*>)", re.DOTALL)
+_SVG_PROLOG = re.compile(rb"\s*(?:<\?.*?\?>|<!--.*?-->|<!doctype[^\[>]*(?:\[.*?\])?\s*>)", re.DOTALL)
 
 
 def _logo_type(data: bytes) -> str | None:

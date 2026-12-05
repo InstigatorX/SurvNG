@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   IGNORED, addProgressSample, classifierSections, countdownText, liveStatus, trainingBar, visitCrops, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
-  selectedObjectIds, timeLeftText, trainingStatusLine, visitErrors, visitObjectIds, visitState, withoutAnswered, withoutTagged,
+  selectedObjectIds, tickedText, timeLeftText, trainingStatusLine, visitErrors, visitObjectIds, visitState, withoutAnswered, withoutTagged,
 } from "../src/classifierPage.mjs";
 
 const CLASSES = [{ key: "ups", label: "UPS" }, { key: "fedex", label: "FedEx" }];
@@ -153,5 +153,20 @@ const crowded = { incident_id: "busy", objects: ["p", "q", "r", "s", "t"].map((i
 assert.deepEqual(visitObjectIds(crowded), ["p", "q", "r", "s"]);
 assert.deepEqual(selectedObjectIds([crowded], new Set(["busy"])), ["p", "q", "r", "s"]);
 assert.deepEqual(visitObjectIds({ objects: [{ object_id: "u", crops: [crop("u1"), crop("u2")] }, { object_id: "v", crops: [crop("v1")] }] }), ["u", "v"]);
+// Removing tags or ignores reaches every object, pictured or not.
+assert.deepEqual(selectedObjectIds([crowded], new Set(["busy"]), { pictured: false }), ["p", "q", "r", "s", "t"]);
+// The card's guess comes only from what it pictures (and so tags).
+const hiddenHint = { hint: "ups", objects: ["p", "q", "r", "s"].map((id) => object({ object_id: id, hint: null }))
+  .concat([object({ object_id: "t", hint: "ups", hint_score: 0.9, class: "fedex" })]) };
+assert.equal(visitState(hiddenHint, CLASSES).kind, "none");
+hiddenHint.objects[1] = object({ object_id: "q", hint: "fedex", hint_score: 0.4 });
+assert.deepEqual(visitState(hiddenHint, CLASSES), { kind: "hint", key: "fedex", guess: "fedex", text: "Looks like FedEx" });
+// The search summary says what is ticked.
+const fresh = { incident_id: "n", objects: [object({ object_id: "n" })] };
+const sibling = { incident_id: "s", answered: true, objects: [object({ object_id: "s" })] };
+assert.equal(tickedText([fresh], CLASSES[0]), " · ticked: untick any that are not UPS");
+assert.equal(tickedText([sibling]), " · none ticked: each has another object already answered");
+assert.equal(tickedText([fresh, sibling]), " · 1 ticked (the rest have another object already answered): untick any that are wrong");
+assert.equal(tickedText([]), "");
 
 console.log("classifier page tests passed");

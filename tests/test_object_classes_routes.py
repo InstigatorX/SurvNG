@@ -217,8 +217,11 @@ class ObjectClassRoutesTest(unittest.TestCase):
     def test_train_now_skips_the_pause_and_tagged_crops_become_class_pictures(self):
         incident, object_id, observations = self.add_car()
         self.manager.object_classes.crop_jpeg = lambda path, bbox: b"jpeg"
-        self.client.post("/api/object-classifiers/delivery_vehicle/tags", json={"class": "ups", "objects": [object_id]})
         job = self.manager.object_classes
+        with job._refresh_lock:  # the first load has run (no thread here): nothing else is due
+            job._refresh_at, job._refresh_cap = None, None
+            job._refresh_for.clear()
+        self.client.post("/api/object-classifiers/delivery_vehicle/tags", json={"class": "ups", "objects": [object_id]})
         self.assertGreater(job.training_status(1)["training_in"], 100)  # a tag waits for the pause
         body = self.client.post("/api/object-classifiers/delivery_vehicle/train")
         self.assertEqual(body.status_code, 200, body.text)
@@ -278,7 +281,11 @@ class ObjectClassRoutesTest(unittest.TestCase):
         rect = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>'
         for svg in (b"\xef\xbb\xbf" + rect, b"<!-- Generator: an editor -->\n" + rect,
                     b'<?xml version="1.0"?>\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x.dtd">\n' + rect,
-                    b'<?xml version="1.0"?><!--' + b"m" * 4000 + b"-->" + rect):
+                    b'<?xml version="1.0"?><!--' + b"m" * 4000 + b"-->" + rect,
+                    # Illustrator's classic export: a DOCTYPE with an internal subset.
+                    b'<?xml version="1.0" encoding="utf-8"?>\n<!-- Generator: Adobe Illustrator 24.0.0 -->\n'
+                    b'<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [\n'
+                    b'\t<!ENTITY ns_extend "http://ns.adobe.com/Extensibility/1.0/">\n]>\n' + rect):
             body = self.client.put(url, content=svg)
             self.assertEqual(body.status_code, 200, (svg[:40], body.text))
             self.assertEqual(self.client.get(url).headers["content-type"], "image/svg+xml")

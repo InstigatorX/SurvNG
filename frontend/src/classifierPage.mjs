@@ -27,11 +27,14 @@ export function notLabel(classifier) {
 /**
  * The visit's state for one line of text: its tag, else its class, else its hint.
  * ``guess`` is the class the card offers as its one-click answer (null when tagged or unknown).
+ * Class and hint come from the pictured objects only: those are what an answer tags.
  */
 export function visitState(visit, classes, classifier = null) {
   const labels = new Map((classes || []).map((item) => [item.key, item.label]));
   const name = (key) => labels.get(key) || key;
   const objects = visit?.objects || [];
+  const shown = new Set(visitObjectIds(visit));
+  const pictured = objects.filter((item) => shown.has(item.object_id));
   const tagged = objects.find((item) => item.tag !== null && item.tag !== undefined);
   if (tagged) {
     return { kind: "tagged", key: tagged.tag, guess: null, text: tagged.tag ? `Tagged ${name(tagged.tag)}` : `Tagged: ${notLabel(classifier).toLowerCase()}` };
@@ -40,11 +43,15 @@ export function visitState(visit, classes, classifier = null) {
   // Another object of the visit has an answer: maybe this same vehicle, maybe not.
   const other = visit?.answered ? "another object here is answered" : "";
   const withOther = (state) => (other ? { ...state, text: state.text ? `${state.text} · ${other}` : other.charAt(0).toUpperCase() + other.slice(1) } : state);
-  const named = objects.find((item) => item.class && labels.has(item.class));
+  const named = pictured.find((item) => item.class && labels.has(item.class));
   if (named) {
     return withOther({ kind: "named", key: named.class, guess: named.class, text: named.status === "confirmed" ? `Named ${name(named.class)}` : `Probably ${name(named.class)}` });
   }
-  if (visit?.hint && labels.has(visit.hint)) return withOther({ kind: "hint", key: visit.hint, guess: visit.hint, text: `Looks like ${name(visit.hint)}` });
+  // Objects carry their own hint; the visit's is a fallback for data without one.
+  const hinted = pictured.filter((item) => item.hint && labels.has(item.hint))
+    .sort((a, b) => (Number(b.hint_score) || 0) - (Number(a.hint_score) || 0))[0];
+  const hint = hinted ? hinted.hint : pictured.some((item) => item.hint !== undefined) ? null : visit?.hint;
+  if (hint && labels.has(hint)) return withOther({ kind: "hint", key: hint, guess: hint, text: `Looks like ${name(hint)}` });
   return withOther({ kind: "none", key: null, guess: null, text: "" });
 }
 
@@ -91,14 +98,30 @@ function pictured(visit, count) {
   return { crops, objectIds };
 }
 
-/** Object ids the selected visits' pictures show, once each (what a bulk tag applies to). */
-export function selectedObjectIds(visits, selected) {
+/**
+ * Object ids of the selected visits, once each. ``pictured`` (a new answer):
+ * only those their pictures show; otherwise (removing a tag, stopping an
+ * ignore) every object, so nothing is left behind.
+ */
+export function selectedObjectIds(visits, selected, { pictured = true } = {}) {
   const ids = [];
   for (const visit of visits || []) {
     if (!selected?.has(visit.incident_id)) continue;
-    for (const id of visitObjectIds(visit)) if (!ids.includes(id)) ids.push(id);
+    const objects = pictured ? visitObjectIds(visit) : (visit.objects || []).map((item) => item.object_id);
+    for (const id of objects) if (!ids.includes(id)) ids.push(id);
   }
   return ids;
+}
+
+/** The search summary's selection clause: how many visits start ticked, and why not the rest. */
+export function tickedText(visits, target = null) {
+  const total = (visits || []).length;
+  if (!total) return "";
+  const ticked = defaultSelection(visits).size;
+  const untick = `untick any that ${target ? `are not ${target.label}` : "are wrong"}`;
+  if (ticked === total) return ` · ticked: ${untick}`;
+  if (!ticked) return " · none ticked: each has another object already answered";
+  return ` · ${ticked} ticked (the rest have another object already answered): ${untick}`;
 }
 
 /** One chip of the progress strip per class, then the "not any of these" chip.

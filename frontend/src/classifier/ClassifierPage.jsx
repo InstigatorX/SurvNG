@@ -8,7 +8,7 @@ import { useIncidentDetails } from "../shared/polling.js";
 import { EventOverlay } from "../shared/evidence.jsx";
 import {
   IGNORED, addProgressSample, classifierSections, liveStatus, trainingBar, visitCrops, visitErrors, visitObjectIds, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
-  selectedObjectIds, trainingStatusLine, visitState, withoutTagged,
+  selectedObjectIds, tickedText, trainingStatusLine, visitState, withoutTagged,
 } from "../classifierPage.mjs";
 
 const PAGE_SIZE = 24;
@@ -256,7 +256,7 @@ function VisitCard({ visit, classifier, classes, cameraName, timeZone, selected,
     <a className={`classifier-media count-${crops.length}`} href={href} onClick={(event) => previewClick(event, open)} aria-label="Preview the incident">
       {crops.map((crop) => <img key={crop.observation_id} src={cropUrl(crop.observation_id)} alt="" loading="lazy" />)}
     </a>
-    {unpictured > 0 ? <small className="classifier-more" title="An answer here tags the pictured objects; the others are listed after it">
+    {onTag && unpictured > 0 ? <small className="classifier-more" title="An answer here tags the pictured objects; the others are listed after it">
       +{unpictured} more {unpictured === 1 ? "object" : "objects"} after this answer</small> : null}
     {onTag ? <ClassTiles classifier={classifier} classes={classes} guess={state.guess} busy={busy} onTag={onTag} onIgnore={onIgnore} /> : null}
     {onClear ? <button type="button" className="link-button" disabled={busy} onClick={onClear}><X size={14} />{clearLabel}</button> : null}
@@ -310,7 +310,8 @@ function VisitGrid({ classifier, classes, visits, cameraName, timeZone, initialS
   // "clear" removes tags; "ignored" lists ignored visits, and clearing stops ignoring them.
   const clear = (objectIds, key) => (mode === "ignored" ? run(objectIds, { ignored: false }, key, "ignored") : run(objectIds, { clear: true }, key));
   if (!visits.length) return <p className="settings-help">{empty}</p>;
-  const chosen = selectedObjectIds(visits, selected);
+  // A new answer tags only what the cards picture; removing one reaches every object.
+  const chosen = selectedObjectIds(visits, selected, { pictured: mode === "tag" });
   const count = visits.filter((visit) => selected.has(visit.incident_id)).length;
   return <>
     {count ? <BulkBar count={count} classifier={classifier} classes={classes} defaultClass={defaultClass} busy={busy === "bulk"}
@@ -322,7 +323,7 @@ function VisitGrid({ classifier, classes, visits, cameraName, timeZone, initialS
     {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
     <div className="classifier-grid">
       {visits.map((visit) => {
-        const objects = visitObjectIds(visit); // only what the card pictures
+        const objects = mode === "tag" ? visitObjectIds(visit) : visit.objects.map((item) => item.object_id);
         return <VisitCard key={visit.incident_id} visit={visit} classifier={classifier} classes={classes} cameraName={cameraName} timeZone={timeZone}
           selected={selected.has(visit.incident_id)} busy={Boolean(busy)}
           onToggle={() => setSelected((current) => {
@@ -444,7 +445,7 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
     {result ? <>
       {busy ? null : <p className="classifier-summary">
         {result.visits.length} to tag for “{result.query}”{result.hidden ? ` · ${result.hidden} already answered, hidden` : ""}
-        {result.visits.length ? ` · ticked: untick any that ${target ? `are not ${target.label}` : "are wrong"}` : ""}
+        {tickedText(result.visits, target)}
       </p>}
       <VisitGrid classifier={classifier} classes={classes} visits={result.visits} cameraName={cameraName} timeZone={timeZone}
         initialSelection={defaultSelection} defaultClass={classKey} onTagged={tagged}

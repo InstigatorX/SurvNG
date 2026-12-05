@@ -363,6 +363,15 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual(self.incident(event)["object_classes"], [])
         self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
 
+    def test_a_deleted_classifiers_id_is_never_handed_out_again(self):
+        definition = {"key": "trucks", "name": "Trucks", "labels": ["truck"], "classes": [{"key": "dhl", "label": "DHL"}]}
+        first = self.store.create_object_classifier(definition)
+        self.store.set_object_classifier_meta(f"rescore:{first}", '{"key": "k", "after": 9, "done": true}')
+        self.assertTrue(self.store.delete_object_classifier("trucks"))
+        self.assertIsNone(self.store.object_classifier_meta(f"rescore:{first}"))
+        second = self.store.create_object_classifier(definition)
+        self.assertGreater(second, first)  # SQLite alone would reuse the deleted highest id
+
     # Classifier page -------------------------------------------------------
 
     def hinted(self, observation_id, hint, score, class_key=OTHER):

@@ -504,6 +504,9 @@ class ObjectClassServiceTest(unittest.TestCase):
         self.assertIsNone(self.service.training_status(self.delivery_id() + 1)["training_in"])
         self.service.request_refresh(delay=service_module.EDIT_REFRESH_DELAY_SECONDS)  # an edit: every page
         self.assertLessEqual(self.service.training_status(self.delivery_id() + 1)["training_in"], 5.0)
+        # Tags that follow an edit do not postpone it.
+        self.service.request_refresh(classifier_id=self.delivery_id())
+        self.assertLessEqual(self.service.training_status(self.delivery_id())["training_in"], 5.0)
 
 
 if __name__ == "__main__":

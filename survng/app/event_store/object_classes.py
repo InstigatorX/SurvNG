@@ -188,10 +188,18 @@ class EventStoreObjectClassMixin:
 
     @staticmethod
     def _insert_object_classifier(conn, definition: Mapping[str, Any]) -> int:
+        # Ids are never reused (SQLite would hand out a deleted highest id
+        # again): the job's rescore state and in-flight results of a deleted
+        # classifier must not pass for a new one.
+        used = conn.execute("select value from object_classifier_meta where key='last_classifier_id'").fetchone()
+        highest = conn.execute("select coalesce(max(id),0) from object_classifiers").fetchone()[0]
+        new_id = max(int(used[0]) if used else 0, int(highest)) + 1
+        conn.execute("insert into object_classifier_meta values('last_classifier_id', ?) on conflict(key) "
+                     "do update set value=excluded.value", (str(new_id),))
         cursor = conn.execute(
-            "insert into object_classifiers(key,name,enabled,labels_json,noun,other_prompts_json,background,min_side,revision,updated_at) "
-            "values(?,?,?,?,?,?,?,?,0,?)",
-            (definition["key"], definition["name"], int(bool(definition.get("enabled", True))),
+            "insert into object_classifiers(id,key,name,enabled,labels_json,noun,other_prompts_json,background,min_side,revision,updated_at) "
+            "values(?,?,?,?,?,?,?,?,?,0,?)",
+            (new_id, definition["key"], definition["name"], int(bool(definition.get("enabled", True))),
              json.dumps(list(definition["labels"])), definition.get("noun") or definition["labels"][0],
              json.dumps(list(definition.get("other_prompts") or [])), definition.get("background", "tagged"),
              int(definition.get("min_side") or 64), _now()),
@@ -253,6 +261,7 @@ class EventStoreObjectClassMixin:
                 return False
             self._touch_classified_incidents(conn, int(row["id"]))
             conn.execute("delete from object_classifiers where id=?", (row["id"],))
+            conn.execute("delete from object_classifier_meta where key=?", (f"rescore:{int(row['id'])}",))
         return True
 
     def add_object_classifier_class(self, key: str, item: Mapping[str, Any]) -> bool:
