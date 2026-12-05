@@ -30,7 +30,7 @@ Out of the box, SurvNG is meant for your home network only. Do not forward SurvN
 
 ## Why the trust list matters
 
-The proxy tells SurvNG who the visitor really is and that the visit used HTTPS. SurvNG believes that only from addresses in **Trusted proxies**, because anyone else could fake it. If the list is wrong, sign-in still works, but SurvNG may not mark its cookie as secure, and failed sign-in limits may count everyone as the proxy.
+The proxy tells SurvNG who the visitor really is and that the visit used HTTPS. SurvNG believes that only from addresses in **Trusted proxies**, because anyone else could fake it. If the list is wrong, sign-in still works, but SurvNG cannot tell visitors apart. Repeated wrong passwords from one person can block sign-in for everyone for a while, and your browser may send your sign-in over an unencrypted connection.
 
 ## Tips
 

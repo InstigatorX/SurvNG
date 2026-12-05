@@ -16,7 +16,7 @@ container image and `deploy/survng.service` both use it.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--host` | `0.0.0.0` | Listen address. `127.0.0.1` accepts local clients only. |
-| `--port` | `8088` | Listen port. With HTTPS on, the configured HTTPS port replaces it when that port is not `0`. |
+| `--port` | `8088` | Listen port. With HTTPS on, the **TLS port** setting can replace it; see [Access and security reference](access-security.md#settings). |
 | `--loop` | `asyncio` | Uvicorn event loop. |
 | `--timeout-graceful-shutdown` | `30` | Seconds Uvicorn waits for open connections when stopping. The image uses `45`. |
 | `--observability-socket` | see below | Path of the local status socket read by `survngctl status`. |
@@ -25,8 +25,8 @@ container image and `deploy/survng.service` both use it.
 This command does three things that starting Uvicorn directly
 (`uvicorn survng.app.main:app`) does not:
 
-- It refuses to listen on a non-loopback address while both browser sign-in and API tokens are off, unless `SURVNG_ALLOW_OPEN_BIND=1` is set.
-- It serves HTTPS when **Serve SurvNG over HTTPS** is on under **Admin → Users & Access → HTTPS certificates**.
+- It applies the [network-binding check](access-security.md#network-binding).
+- It serves [built-in HTTPS](access-security.md#built-in-https) when that is turned on.
 - When SurvNG cannot recover from a failure in-process, it stops and exits with status `75`. systemd (`Restart=on-failure`) and Docker (`restart: unless-stopped`) then start it again.
 
 ## Stopping
@@ -46,8 +46,8 @@ container, within the 60-second `stop_grace_period`. Avoid `docker kill` and
 | `SURVNG_SECRETS_PATH` | server, tools | Encrypted secrets file. Default: `secrets.json` beside `config.json`. |
 | `SURVNG_SECRETS_KEY_PATH` | server, tools | Key for the secrets file. Default: `secrets.key` beside the secrets file. |
 | `SURVNG_OBSERVABILITY_SOCKET` | server, `survngctl` | Status socket path. |
-| `SURVNG_ALLOW_OPEN_BIND` | start command | `1` allows a non-loopback listen address with sign-in and API tokens both off. For a trusted lab network only. |
-| `SURVNG_TRUSTED_ORIGINS` | server | Comma-separated browser origins (for example `https://cams.example.com`) allowed to call `/api/` and open WebSockets. When set, only these are allowed; otherwise the request's own host is. |
+| `SURVNG_ALLOW_OPEN_BIND` | start command | Allows a non-loopback listen address with sign-in and API tokens both off, for a trusted lab network only; see [Network binding](access-security.md#network-binding). |
+| `SURVNG_TRUSTED_ORIGINS` | server | Browser origins allowed to call `/api/` and open WebSockets; see [Origin check](reverse-proxy-reference.md#origin-check). |
 | `SURVNG_REPO_ROOT` | server | Git checkout used by **Check for Updates** under **Admin → Server**. |
 | `SURVNG_UPDATE_HELPER` | server | Executable that **Update** runs instead of updating the checkout itself. Used to update a container install from a host-mounted script. |
 | `SURVNG_GIT_SHA` | server | Commit shown as the running version when there is no checkout, for example in an image. |

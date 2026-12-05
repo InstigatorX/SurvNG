@@ -4,7 +4,7 @@
 
 ## The gallery
 
-**Incidents** opens on a gallery of today's incidents that nobody has reviewed yet. Each picture shows the camera, the time, icons for what was seen, and a review mark.
+**Incidents** opens on a gallery of today's incidents that nobody has reviewed yet and in which an object was detected. To include incidents with motion only, press **Motion** as well (on a phone, choose **Objects and motion** under **Activity** in **Filters**). Each picture shows the camera, the time, icons for what was seen, and a review mark.
 
 ![The incident gallery with its filter pane](images/incidents-gallery.png)
 
@@ -51,7 +51,7 @@ Administrators can choose **Correct this object** on a sighting to confirm or ch
 
 ### Review mode
 
-Administrators can press **Review** to go through the day's incidents one by one.
+On an incident page, administrators can press **Review mode** (**Review** on a phone) to go through the day's incidents one by one.
 
 | Button | Key | Meaning |
 | --- | --- | --- |

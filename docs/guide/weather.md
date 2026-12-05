@@ -8,7 +8,7 @@ The weather tile adds current conditions and a rain radar map to [Live](live.md)
 2. Tick **Show weather and radar in Live**.
 3. Enter a **Location name**, **Latitude** and **Longitude**.
 4. Choose **Units** (**°F · mph** or **°C · km/h**), the **Radar zoom** (7 is closest), and whether to **Animate recent radar**.
-5. Choose **Save settings**.
+5. Click **Save changes** in the bar at the bottom of Admin.
 
 The location is the same for everyone who uses this SurvNG. No account or key is needed, and cameras do not restart.
 

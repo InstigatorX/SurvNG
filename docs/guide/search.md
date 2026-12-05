@@ -46,7 +46,7 @@ You can also start from a picture instead of words:
 - On an incident's page, choose **Find similar** on an object.
 - In [Timeline](timeline.md#find-similar), pause, choose **Find similar** and drag a box around the subject.
 
-From an incident, for a person or vehicle, SurvNG first looks for the same appearance within a day before or after, then for anything that looks alike. Those results are labelled **Appearance** or **Visual**.
+When you start from a person or vehicle on an incident's page, results marked **Appearance** are probably the same person or vehicle, seen at around the same time. Results marked **Visual** only look alike.
 
 ## Tips
 
@@ -57,8 +57,8 @@ From an incident, for a person or vehicle, SurvNG first looks for the same appea
 
 ## Setup
 
-An administrator turns on Smart Search under **Admin → Detection → Smart Search**, ticks **Smart Search enabled**, and chooses a **Provider**. SurvNG then indexes existing incidents in the background. Person attributes need a one-time calibration on your own cameras. Speech search needs speech detection, under **Admin → Detection → Speech**.
+An administrator turns on Smart Search under **Admin → Detection → Smart Search**, ticks **Smart Search enabled**, and chooses a **Provider**. SurvNG then indexes existing incidents in the background. Person attributes are optional. They need a one-time calibration on your own cameras, done from the command line; see [Smart Search](../semantic-search.md#person-attributes). Speech search needs speech detection, under **Admin → Detection → Speech**.
 
-Pictures stay on your server, unless you choose an Ollama server on another computer. They are never sent to the AI assistant's provider.
+Pictures stay on your server. The one exception: if an administrator sets **Provider** to **Ollama** and points the **Ollama URL** at another computer, pictures are sent to that computer. They are never sent to the AI assistant's provider.
 
 More detail: [Smart Search](../semantic-search.md), [Forensic visual search](../forensic-visual-search.md) and [Speech detection](../speech-detection.md).

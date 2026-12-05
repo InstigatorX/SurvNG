@@ -41,4 +41,4 @@ The guide keeps to what you see and do. Settings, limits, APIs and how things wo
 
 ## Opening this guide
 
-In SurvNG, select **Help** in the navigation, or open `http://YOUR-SERVER:8088/survng/help` (change the address if yours differs).
+In SurvNG, open the account menu at the top right and select **Help** (on a phone, tap **More**, then **Help**), or open `http://YOUR-SERVER:8088/survng/help` (change the address if yours differs).

@@ -264,7 +264,8 @@ docker exec survng ffmpeg -hide_banner -hwaccels
 
 OpenVINO should list `CPU` and `GPU`, and FFmpeg should list `qsv` and
 `vaapi`. Then choose `GPU` under **Admin → Detection → OpenVINO Device**.
-Video decoding is set under **Admin → Server → Hardware Acceleration**; see
+Video decoding is set under **Admin → Server**, tab **Custom**,
+**Hardware Acceleration**; see
 [docs/operations.md](docs/operations.md#hardware-acceleration).
 
 ## 9. Check that it works

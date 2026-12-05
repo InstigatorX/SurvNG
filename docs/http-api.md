@@ -5,7 +5,7 @@ This page maps SurvNG's HTTP API, used by the browser interface and by integrati
 ## Conventions
 
 - Paths work with or without the web base path: `http://host:8088/survng/api/health` and `http://host:8088/api/health` reach the same route.
-- Bodies are JSON unless the path ends in `.jpg`, `.mp4`, `.m3u8` or `.m4s`.
+- Request and response bodies are JSON, except media and stream routes: pictures (`.jpg`, `snapshot`, `image`, `crops`, `logo`, `/api/property/imagery`), video (`.mp4`, `.m4s`, and the export `/download` and `/media` routes), HLS playlists (`.m3u8`), the MJPEG preview (`stream.mjpg`), and the server-sent `/api/events/stream`. Uploading a class logo sends the image itself as the request body.
 - Times are ISO 8601, except recording routes that use Unix epoch seconds (`epoch`, `start_epoch`, `end_epoch`).
 - `/api/` responses are `Cache-Control: no-store` unless a route sets its own caching.
 
@@ -26,13 +26,15 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 
 | Code | Meaning |
 | --- | --- |
+| 400 | Malformed request value, such as an invalid recording time, image width or cursor |
 | 401 | No valid credential |
 | 403 | Credential lacks the scope, or a browser request from another origin |
 | 404 | Unknown camera, event or incident, or no recording coverage |
 | 409 | Conflict, such as a stale `expected_revision` or work that blocks the request |
 | 422 | Invalid parameters |
-| 429 | Too many sign-in attempts, or MCP calls |
+| 429 | Too many requests, or the same work is already running (sign-in attempts, MCP calls, busy clip, preview or frame generators, AI reviews, imagery search); retry after `Retry-After` when present |
 | 503 | A dependency (stream, detector, go2rtc) is unavailable |
+| 504 | Recording clip, preview, frame or fragment generation timed out |
 
 ## Sign-in and security
 
@@ -64,7 +66,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET | `/api/events/stream` | Server-sent events; see [Integrations reference](integrations-reference.md#home-assistant-event-stream) |
 | GET | `/api/telemetry`, `/api/telemetry/availability` | Telemetry snapshot and availability history |
 | POST | `/api/telemetry/diagnostics` | Start a bounded diagnostics capture (admin) |
-| GET, DELETE | `/api/telemetry/diagnostics/{session_id}` | Read or end it |
+| GET, DELETE | `/api/telemetry/diagnostics/{session_id}` | Read it; end it (admin to end) |
 | GET | `/api/accelerator` | Accelerator and device information |
 | GET | `/api/logs` | Recent logs (admin) |
 | GET | `/api/support-bundle` | Redacted troubleshooting bundle (admin) |
@@ -104,7 +106,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | PUT | `/api/cameras/{id}/zone-notifications` | A zone's notification switch (camera:control) |
 | PUT | `/api/incident-notifications` | Global incident-notification switch (camera:control) |
 | POST | `/api/cameras/{id}/motion-test` | Inject a manual motion test (admin) |
-| GET, PUT | `/api/cameras/{id}/motion-debug` | Motion diagnostics |
+| GET, PUT | `/api/cameras/{id}/motion-debug` | Motion diagnostics (admin to change) |
 | GET | `/api/cameras/{id}/motion-debug/{layer}.jpg` | Diagnostics layer image |
 
 ## Incidents
@@ -123,7 +125,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET | `/api/incidents/{incident_id}/title` | AI-worded title, when enabled |
 | GET | `/api/incidents/review-queue` | Incidents awaiting review |
 | GET, PUT | `/api/incidents/{incident_id}/review` | Review verdict: `reviewed`, `keep`, `nothing_here` or null (admin to set) |
-| PUT | `/api/incidents/reviews` | `{"incident_ids": [...], "verdict": "reviewed" or null}`, at most 500, all or nothing (admin) |
+| PUT | `/api/incidents/reviews` | `{"incident_ids": [...], "verdict": ...}` with `reviewed`, `keep`, `nothing_here` or null, at most 500, all or nothing (admin) |
 | GET | `/api/incidents/evidence/{observation_id}/snapshot`, `/api/incidents/observations/{observation_id}/snapshot` | Evidence pictures |
 | GET | `/api/events`, `/api/events/{event_id}` | Raw events |
 | GET | `/api/events/{event_id}/snapshot.jpg`, `/thumbnail.jpg` | Evidence image; thumbnail (`object_focus`, `zoom`, `aspect_w`, `aspect_h`) |
@@ -134,7 +136,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 
 ### Search parameters
 
-`GET /api/incidents/search` takes `day` (or `start_day` and `end_day`, inclusive, at most 31 days; the first page then carries `day_counts`), `time_zone`, `event_type` (`object`, `motion`, or `all` for both), `camera_id`, `object_label`, `zone`, `person_id`, `object_class`, `min_confidence`, `review` (`reviewed`, `unreviewed` or `all`), `compact`, `limit` (at most 100) and `offset`.
+`GET /api/incidents/search` takes `day` (or `start_day` and `end_day`, inclusive, at most 31 days; the first page then carries `day_counts`), `time_zone`, `event_type` (`object`, `motion`, or `all` for both; default `motion`, which returns motion-only incidents), `camera_id`, `object_label`, `zone`, `person_id`, `object_class`, `min_confidence`, `review` (`reviewed`, `unreviewed` or `all`), `compact`, `limit` (at most 100) and `offset`.
 
 - `camera_id`, `object_label`, `zone`, `person_id` and `object_class` accept several comma-separated values and match any of them; different filters narrow each other. Write a comma inside a value as `%2C` and a percent sign as `%25` before URL encoding.
 - `min_confidence` (0–1) keeps incidents with a detection at or above it (with `object_label`, that object must reach it). Motion-only incidents have no confidence and are left out by a threshold above 0, unless motion incidents are also requested.
@@ -197,8 +199,8 @@ is named once on the People page. Every route here needs the admin role except
 | --- | --- | --- |
 | GET | `/api/face-capture/status` | Capture status, counts and runs over previous incidents |
 | POST | `/api/face-capture/seeds` | Start one (`start`, `end`, optional `cameras`) |
-| POST | `/api/face-capture/seeds/{seed_id}/{pause\|resume\|cancel}` | Control a run |
-| GET | `/api/face-groups?status=unnamed\|named\|ignored` | Groups of faces |
+| POST | `/api/face-capture/seeds/{seed_id}/{action}` | Control a run (`action` is `pause`, `resume` or `cancel`) |
+| GET | `/api/face-groups?status=` | Groups of faces (`unnamed`, `named` or `ignored`) |
 | GET | `/api/face-groups/{group_id}` | One group, its faces and visits |
 | POST | `/api/face-groups/{group_id}/name` | Name it (`name`; an existing name joins that person) |
 | POST | `/api/face-groups/{group_id}/unname` | Remove its name |
@@ -219,33 +221,29 @@ Names also reach incidents (`identities`), search results and MQTT
 
 ## Object classes
 
-Classifiers name objects from their Smart Search pictures: the built-in
-**Delivery vehicle** classifier tells FedEx, UPS, USPS and Amazon vehicles
-apart (detector label `car`), and an administrator can add classifiers for
-any detector label (for example names of cats) and classes to a classifier.
-Classes the built-in classifier was measured on work at once; any other class
-names objects once it has tags from 2 visits. Reads need the read role, and
-every change needs the admin role, as does `POST .../visits` (a lookup, but a
-POST like the rest of the Classifier page's tagging flow). Smart Search must be on;
-`semantic_search.object_classifiers: false` stops the background job.
+How classifiers name objects, train and publish: see [Object classifiers](object-classifiers.md).
+
+Reads need the read role, and every change needs the admin role, as does
+`POST .../visits` (a lookup, but a POST like the rest of the Classifier page's
+tagging flow).
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/object-classifiers` | Classifiers, their classes (measured or tag-trained, tags and visits) and state |
+| GET | `/api/object-classifiers` | Classifiers, their classes (measured or tag-trained, tags and visits) and `state` (`active`, `smart_search_off`, `disabled`) |
 | POST | `/api/object-classifiers` | Create (`key`, `name`, `labels`, optional `noun`, `background` `auto` or `tagged`, `other_prompts`, `classes`) |
 | PATCH | `/api/object-classifiers/{key}` | Change `name`, `enabled`, `labels`, `noun`, `other_prompts` or `min_side` |
 | DELETE | `/api/object-classifiers/{key}` | Delete it with its tags and results |
-| POST | `/api/object-classifiers/{key}/classes` | Add a class (`key`, `label`, optional `prompts`) |
+| POST | `/api/object-classifiers/{key}/classes` | Add a class (`key`, `label`, optional `prompts`), or restore an archived class with that key; 409 when an active class has it |
 | PATCH | `/api/object-classifiers/{key}/classes/{class}` | Change `label`, `prompts` or `position` |
-| DELETE | `/api/object-classifiers/{key}/classes/{class}` | Archive it: it stops naming objects; its tags are kept |
+| DELETE | `/api/object-classifiers/{key}/classes/{class}` | Archive it; its tags are kept |
 | POST | `/api/incidents/{incident_id}/objects/{object_id}/class` | Tag an object (`classifier`, `class` or `null` for "Not any of these", `expected_revision`); `class` must be sent |
 | DELETE | `/api/incidents/{incident_id}/objects/{object_id}/class?classifier=&expected_revision=` | Remove the object's tags for that classifier |
 
 A tag answers 409 when the incident changed since `expected_revision`, and
 422 when the object has no Smart Search pictures yet.
 
-The **Classifier** page (`/classifier`, administrators) tags many visits at
-once. A visit is an incident, with the classifier's objects in it:
+These routes serve the **Classifier** page (`/classifier`). A visit is an
+incident, with the classifier's objects in it:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -255,7 +253,7 @@ once. A visit is an incident, with the classifier's objects in it:
 | POST | `/api/object-classifiers/{key}/tags` | `{"class": key or null, "clear": false, "objects": [object_id, ...]}`, up to 100 objects; `class` is required unless `clear` |
 | GET | `/api/object-classifiers/crops/{observation_id}` | An object's picture as JPEG |
 | GET | `/api/object-classifiers/{key}/status` | Training status for the page's status line |
-| POST | `/api/object-classifiers/{key}/train` | Retrain on the tags now instead of after the 2-minute pause; answers the status (409 while Smart Search or object classifiers are off or loading) |
+| POST | `/api/object-classifiers/{key}/train` | Retrain on the tags now instead of waiting for the retrain pause; answers the status (409 while Smart Search or object classifiers are off or loading) |
 | GET | `/api/object-classifiers/{key}/classes/{class}/logo` | The class's logo image |
 | PUT | `/api/object-classifiers/{key}/classes/{class}/logo` | Upload a logo: the request body is a PNG, JPEG, WebP or SVG image, up to 256 KB |
 | DELETE | `/api/object-classifiers/{key}/classes/{class}/logo` | Remove the logo |
@@ -267,21 +265,19 @@ hint_score, answered, objects}`. `answered` is true when any object of the
 incident is tagged or ignored for the classifier, including objects not listed: perhaps the
 same vehicle, perhaps another, so the page keeps the visit's unanswered objects but does not
 tick it for a bulk tag. Each object is `{object_id, crops, tag, class,
-status, hint, hint_score}`, where `tag` is null when the object is untagged
-and `""` for "Not any of these". A bulk tag needs no `expected_revision`. It
-answers with `tagged` (object ids), `failed` (`{object_id, detail}`) and the
-updated classifier.
+status, hint, hint_score, ignored}`, where `tag` is null when the object is
+untagged and `""` for "Not any of these". A bulk tag needs no
+`expected_revision`. It answers with `tagged` (object ids), `failed`
+(`{object_id, detail}`) and the updated classifier.
 
-Ignoring an object ("can't tell") takes it out of the review queue and out of
-training: its tags for the classifier are removed. Tagging it later stops
-ignoring it. Each object in a visit also carries `ignored`, and each
-classifier in the list carries `ignored: {visits}`. The ignore route answers
-like a bulk tag.
+Ignoring an object removes its tags for the classifier; tagging it later stops
+ignoring it. Each classifier in the list carries `ignored: {visits}`. The
+ignore route answers like a bulk tag.
 
 The status answers `{state, training_in, training_delay, scoring, trained_at, named}`.
 `training_in` is the number of seconds until this classifier's new tags are
-trained on, or null when nothing of this classifier waits. Tags wait for a
-2-minute pause in tagging; a classifier edit applies after 5 seconds. `scoring` is `{done, fraction}` for the re-walk of past
+trained on instead of waiting for the retrain pause, or null when nothing of
+this classifier waits. `scoring` is `{done, fraction}` for the re-walk of past
 crops (estimated by embedding id), or null before the classifier is prepared.
 `named` counts the objects the classifier names per class, without tags, and
 is refreshed at most once a minute.
@@ -293,19 +289,12 @@ An SVG logo is served with a sandboxing Content-Security-Policy.
 In incidents, each named object in `scene_objects` carries `classifications`:
 a list of `{classifier, classifier_name, class, label, noun, status, value}`,
 where `status` is `confirmed` (tagged) or `automatic`. The incident carries
-`object_classes` (values such as `delivery_vehicle:fedex`) and its summary
-uses the class ("FedEx vehicle observed"). The object's `label` stays the
-detector's (`car`), so `object_label` filters are unchanged.
+`object_classes` (values such as `delivery_vehicle:fedex`).
 
-When a class reaches or leaves an object of an incident that ended less than
-30 minutes ago, the incident is published again on `events/incidents`, and
 MQTT `events/object_class` carries `{"type": "object_class_update", "action":
 "assigned" | "cleared", "classifier", "classifier_name", "class", "label",
 "noun", "status", "incident_id", "object_id", "event_id", "camera_id",
-"published_at"}`. Like `events/identity`, it is best effort. Classifying
-older incidents (the first run over the archive, or after a classifier
-changes) publishes nothing. A tag publishes the incident on
-`events/incidents` only.
+"published_at"}`.
 
 ## Motion intelligence and assistant
 

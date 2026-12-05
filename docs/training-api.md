@@ -25,8 +25,8 @@ curl --get 'http://survng.local:8088/api/training/samples' \
   --data-urlencode 'limit=100'
 ```
 
-When `base_path` is configured, returned image URLs include it. Unprefixed API
-requests remain available to local clients.
+When `base_path` is configured, returned image URLs include it. Requests work
+with or without the base path (see [HTTP API](http-api.md#conventions)).
 
 ## Query parameters
 

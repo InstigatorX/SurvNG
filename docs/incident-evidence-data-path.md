@@ -294,9 +294,6 @@ size and position are not retained after the fact:
   after ten minutes and records only in the `camera_rescue` and `adaptive`
   trigger modes.
 
-Retaining that data would mean a new motion-history writer, which was out of
-scope.
-
 Tracking owns the cover first. The pass waits while recorded tracking is
 queued or running, and skips an episode whose cover tracking promoted.
 Tracking replaces a cover the pass promoted only with a materially better

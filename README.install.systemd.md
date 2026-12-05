@@ -336,8 +336,8 @@ ffmpeg -hide_banner -hwaccels
 ```
 
 OpenVINO should list `CPU` and `GPU`. Then choose `GPU` under **Admin →
-Detection → OpenVINO Device**; video decoding is under **Admin → Server →
-Hardware Acceleration** (see
+Detection → OpenVINO Device**; video decoding is under **Admin → Server**,
+tab **Custom**, **Hardware Acceleration** (see
 [docs/operations.md](docs/operations.md#hardware-acceleration)).
 
 To install the newer Intel packages (this stops SurvNG and ends with a

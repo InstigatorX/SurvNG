@@ -6,7 +6,7 @@ Start with **Admin → Overview**. It lists what needs attention, each camera's 
 
 1. Check the camera has power and is on the network: open its stream address in another player, such as VLC.
 2. In **Admin → Cameras**, check the stream addresses, user name and password.
-3. A tile marked **Reconnecting** is trying again on its own. **Offline** means SurvNG cannot reach the camera at all.
+3. Check the camera's live status: on its tile in **Live** (when the tile is wide enough), in **Admin → Overview**, or on the camera's page in **Admin → Cameras**. **RECON** or **Reconnecting** means SurvNG cannot get a picture but keeps trying on its own. Steps 1 and 2 usually fix this. **OFFLINE** or **Offline** means SurvNG has stopped trying. **Admin → Health** and **Admin → Logs** show why.
 
 ## Timeline is empty
 
@@ -24,7 +24,7 @@ Start with **Admin → Overview**. It lists what needs attention, each camera's 
 ## Too many incidents
 
 - Draw an ignore zone over trees, a busy road or a flag. See [Zones](zones.md).
-- Raise the confidence a detection needs in **Admin → Detection**.
+- Raise **Incident confidence** in **Admin → Detection**. See [Motion & detection](motion-detection.md).
 - **Admin → System review** suggests site-wide changes based on what it has seen.
 
 ## Disk is filling up
@@ -33,7 +33,7 @@ SurvNG deletes the oldest recordings on its own to stay within your limits. To k
 
 ## I cannot sign in
 
-Ask an administrator to reset your password in **Admin → Users & Access**. If no administrator can sign in, see [Access](access.md).
+Ask an administrator to reset your password in **Admin → Users & Access**. If no administrator can sign in, the person who installed SurvNG can turn sign-in off on the server and set a new password; see [Access and security reference](../access-security.md#first-administrator).
 
 ## Asking for help
 

@@ -1,6 +1,6 @@
 # People
 
-**People** lets you put names to the faces your cameras see, so incidents can say who was there. Only administrators can open it, because faces are personal information.
+**People** lets you put names to the faces your cameras see, so incidents can say who was there. Only administrators can use it, because faces are personal information; other accounts see a notice instead.
 
 ## Turn it on
 

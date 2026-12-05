@@ -66,10 +66,10 @@ networking:
 | RTSP | `127.0.0.1:8554` | Restreams for SurvNG: `rtsp://127.0.0.1:8554/<stream_name>` |
 | WebRTC | `:8555` | Browser live view, proxied through SurvNG |
 
-The RTSP listener stays on loopback because RTSP has no SurvNG sign-in. An
-older `go2rtc.yaml` with `listen: ":8554"` keeps working; change it to
-`127.0.0.1:8554` and restart to close it. If another device needs RTSP, set
-up go2rtc's own authentication before widening the address.
+The RTSP listener stays on loopback because RTSP has no SurvNG sign-in. If
+your `go2rtc.yaml` has `listen: ":8554"`, RTSP is reachable from the network
+without sign-in; change it to `127.0.0.1:8554` and restart. If another device
+needs RTSP, set up go2rtc's own authentication before widening the address.
 
 Set `SURVNG_GO2RTC=0` when an external go2rtc already provides the streams;
 `SURVNG_GO2RTC_CONFIG` moves the configuration file. If the bundled go2rtc
@@ -77,10 +77,9 @@ exits, the entrypoint stops SurvNG too, so Docker restarts both.
 
 ## Health check
 
-The container health check calls `/api/health` over HTTP or HTTPS. It does
-not check cameras, FFmpeg, storage, databases or models, so a slow camera or
-disk does not make Docker restart a working server. Use **Admin → Health**
-for subsystem health.
+The container health check (`docker/healthcheck.py`) calls `/api/health`
+over HTTP, then HTTPS. What it does and does not check is in
+[Operations](operations.md#health-check).
 
 ## Image tags
 
@@ -138,9 +137,9 @@ need no separate Docker backup.
 
 ## Stopping
 
-Docker sends `SIGTERM` and allows 60 seconds. The entrypoint first sends
-SurvNG `SIGUSR1` so it releases ONVIF PullPoint subscriptions, waits a
-second, then stops SurvNG and go2rtc. Avoid `docker kill`, which skips this.
+Docker allows 60 seconds (`stop_grace_period`). The entrypoint releases ONVIF
+subscriptions as described in [Operations](operations.md#stopping), then stops
+SurvNG and, after it, go2rtc. Avoid `docker kill`, which skips this.
 
 ## Docker inside an LXC
 

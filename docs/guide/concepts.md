@@ -10,7 +10,7 @@ The words SurvNG uses, in plain terms.
 | **Motion** | Something in the picture changed. The camera can report it, or SurvNG can notice it itself. Motion alone is not an incident. |
 | **Object detection** | An optional step where SurvNG looks at the picture and names what it sees, such as a person, car or dog. |
 | **Incident** | A stretch of real activity SurvNG kept for you to review: who or what was there, on which cameras, with a picture and the video. |
-| **Observation** | Something SurvNG noticed but did not (or not yet) turn into an incident. You rarely need these; they are listed under **Observations**. |
+| **Observation** | Something SurvNG noticed but did not (or not yet) turn into an incident. You rarely need these; open them with **Review observations** on an incident that was not confirmed. |
 | **Zone** | An area you draw on a camera's picture, such as a doorway or driveway, to watch it closely or to ignore it. |
 | **Export** | A clip you saved from the recordings to download or share. |
 | **Smart Search** | Finding video by describing it in words, such as "person with a red jacket". |

@@ -7,9 +7,9 @@ This page lists the settings under **Admin → Detection** and the zone rules th
 | **Object Detection** | This page; model loading in [Automatic detector model settings](detector-model-settings.md) |
 | **Tracking & ReID** | [Object tracking](tracking.md) |
 | **Depth Estimation** | [Depth estimation](#depth-estimation) below |
-| **Smart Search** | [Smart Search model packages](semantic-search.md) and [Fast search window](#fast-search-window) below |
+| **Smart Search** | [Smart Search](semantic-search.md), including [Fast search days](semantic-search.md#search-speed-and-memory) |
 | **Motion Validation** | [Motion triggers and validation](adaptive-motion.md) |
-| **Faces** | [People rebuild](people-rebuild.md#face-capture) and [Previous face detection](#previous-face-detection) below |
+| **Faces** | [People and face capture](people-rebuild.md#face-capture), including the [previous face pipeline](people-rebuild.md#previous-face-pipeline) |
 | **Speech** | [Speech detection and transcription](speech-detection.md) |
 
 ## Object Detection
@@ -19,7 +19,7 @@ This page lists the settings under **Admin → Detection** and the zone rules th
 | **Detector enabled** | `enabled` | `false` | Run object detection |
 | **Backend** | `backend` | `openvino` | `openvino` (OpenVINO / ONNX) or `coreml` (Mac) |
 | **OpenVINO Device** | `device` | `CPU` | OpenVINO device for the object model |
-| **Parallel detectors** | `object_worker_count` | `2` | Independent object-detector workers (2–4 in Admin). Tracking keeps at least 2 so a live incident check is not queued behind tracking work. |
+| **Parallel detectors** | `object_worker_count` | `2` | Independent object-detector workers (1–4; 1 only while tracking is off). Tracking keeps at least 2 so a live incident check is not queued behind tracking work. |
 | **Recorded decode processes** | `recorded_decode_max_processes` | `2` | Decoders for recorded-frame refinement |
 | **Incident confidence** | `confidence_threshold` | `0.45` | Confidence a single detection must reach |
 | **Candidate confidence** | `event_candidate_confidence_threshold` | `0.25` | Weaker detections kept only as temporal evidence; they need at least three consistent frames |
@@ -60,7 +60,7 @@ Camera motion that no detector class explains can still become a motion-only inc
 
 ## Stationary objects and scene context
 
-Under **Object Detection → Stationary objects & scene context** and on each camera's **Motion/Object** tab under **Things that don't move**. Camera values are `inherit` by default; the inherit option reads, for example, **Use global setting: Enforce**. All four apply without a restart.
+Under **Object Detection → Stationary objects & scene context** and on each camera's **Motion/Object** tab under **Things that don't move**. Camera values are `inherit` by default; the inherit option reads, for example, **Use global setting: Enforce**. All five apply without a restart.
 
 | Interface label | Key | Default | Values |
 | --- | --- | --- | --- |
@@ -104,23 +104,4 @@ Fixed zones remain independent: an **Ignore** zone affects only its matching cla
 | **Ignore Incidents Beyond (m)** | `max_incident_distance_m` | none | Objects estimated farther away are not eligible |
 | **Store representative depth heatmap** | `store_heatmap` | `false` | Keep a small heatmap with incident evidence |
 
-Monocular distance is an estimate, not a measurement. Check it against known distances before using a distance limit. **Depth-shadow health** in Health's detailed telemetry shows how depth would have affected motion attribution; it does not change admission. Any depth change replaces the depth worker.
-
-## Fast search window
-
-Smart Search scores the last `semantic_search.search_cache_days` (**Fast search days**, default 30) of vectors from memory, at about 1.7 MB per 1,000 indexed crops and frames for a 768-dimension model. `0` keeps every vector in memory, within a fixed 512 MB limit. A search reaching further back also reads older vectors from the database and takes longer; `search_cache` in `GET /api/semantic-search/status` shows the window's start, how many vectors are older and an estimated read time.
-
-Smart Search, the Classifier's search and Incidents choose how far back to search, defaulting to the window. **Find similar** on an incident and the Timeline's frame search first search the window and offer **Search further back**, which merges older matches into the list by score. When the starting incident or frame is itself older than the window, they search all history at once.
-
-## Previous face detection
-
-**Detection → Faces → Previous face detection** is the earlier live face pipeline, off by default; **Face capture** on the same tab replaces it.
-
-| Interface label | Key | Default |
-| --- | --- | --- |
-| **Face detection enabled** | `face_recognition_enabled` | `false` |
-| **Face Detector Model** | `face_detection_model_path` | |
-| **Face detector device** | `face_recognition_device` | `AUTO` |
-| **Face Detection Confidence** | `face_detection_threshold` | `0.60` |
-
-Score a candidate model on **People** before replacing one that is running.
+Monocular distance is an estimate, not a measurement. Check it against known distances before using a distance limit. **Depth-shadow health** in Health's detailed telemetry shows how depth would have affected motion attribution; it does not change admission. Changing the distance range, **Ignore Incidents Beyond (m)** or the heatmap setting replaces only the depth worker. Turning depth on or off, or changing its model, device or input size, reloads all cameras.

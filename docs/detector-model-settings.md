@@ -24,7 +24,7 @@ The `e2e` formats are final detections, including exports with embedded NMS; Sur
 
 Six-column outputs can also describe raw two-class models. When only tensor shapes support the final-detection reading, Admin shows an inference warning and offers the override. An unsupported output contract produces a model-settings error instead of being decoded as SSD.
 
-Saving an override rebuilds the object detector workers and refreshes tracking. See [Configuration application](configuration-application.md).
+Changing **Output format**, **OpenVINO input layout** or **Labels path** rebuilds the object detector workers and restarts tracking sessions. **Warm up at startup** rebuilds only the object workers. The compiled-model cache settings rebuild all inference workers. See [Configuration application](configuration-application.md).
 
 ## Supported inputs
 

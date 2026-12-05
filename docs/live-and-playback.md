@@ -43,7 +43,7 @@ Property layout is stored in the configuration under `property`; the aerial phot
 - **Conform** (`POST /api/property/zones/conform`) sends the photo and the rough outline to the configured AI provider and returns 8 to 32 points that must stay within a few meters of the rough outline. It needs the AI provider enabled with a vision-capable model (**Admin → Integrations → AI Provider**). The suggestion is not saved until accepted.
 - Zone highlights come from `GET /api/property/activity` and fade over 90 seconds.
 - Notification switches write the same camera and zone incident notification settings as the rest of SurvNG.
-- Reading Property needs the `read` scope; every change needs `admin`.
+- Reading Property needs the `read` scope. Layout, location, imagery and **Conform** changes need `admin`; the notification switches need `camera:control`, like the camera notification settings elsewhere.
 
 ## Timeline
 

@@ -55,6 +55,8 @@ An administrator sets this under **Admin → Cameras**, on the camera's **Settin
 
 The phone layout shows one large camera with the others below it. Tap a camera name at the top, or tap a smaller tile, to make it the large one. Press and hold a tile to preview it, and let go to close the preview.
 
+To open SurvNG like an app, use your browser's Add to Home Screen or Install app option. Some browsers offer it only when SurvNG uses HTTPS; see [Access](access.md#serve-survng-over-https).
+
 ![Live and Timeline on a phone](images/mobile-live-timeline.png)
 
 ## Tips

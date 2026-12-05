@@ -58,9 +58,9 @@ MQTT is a messaging system many home automation tools use. SurvNG can publish ca
 
 Other tools can switch a camera off by publishing `OFF` to `survng/camera/front-door/power/set` (use your camera's ID, and your **Topic Prefix** if you changed it). `ON` switches it back on.
 
-## AI bots (Grok Bot and other MCP clients)
+## AI chat bots
 
-A bot that speaks MCP, such as Grok Bot, can check SurvNG's health, search and summarize incidents, and fetch incident pictures.
+Some AI chat bots, such as Grok Bot, can connect to other programs through MCP, a standard way for AI assistants to use outside tools. Connected to SurvNG, such a bot can check health, search and summarize incidents, and fetch incident pictures.
 
 1. Create a token with **Read** only, and turn on **Require API authentication**.
 2. Point the bot at SurvNG's address followed by `/api/mcp`, for example `https://survng.example.com/survng/api/mcp`, and give it the token.

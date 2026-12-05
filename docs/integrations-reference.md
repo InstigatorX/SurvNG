@@ -1,6 +1,6 @@
 # Integrations reference
 
-This page covers API tokens, the native Home Assistant event stream, notification filtering, MQTT topics and discovery, and the MCP endpoint used by Grok Bot. It supports the [Integrations](guide/integrations.md) guide page. Endpoint lists are in [HTTP API](http-api.md); scope rules are in [Access and security reference](access-security.md#roles-and-api-scopes).
+This page covers API tokens, the native Home Assistant event stream, notification filtering, MQTT topics and discovery, the AI provider and assistant, and the MCP endpoint used by Grok Bot. It supports the [Integrations](guide/integrations.md) guide page. Endpoint lists are in [HTTP API](http-api.md); scope rules are in [Access and security reference](access-security.md#roles-and-api-scopes).
 
 ## API tokens
 
@@ -24,7 +24,7 @@ Tokens can also be managed from the command line. The script edits the saved con
 .venv/bin/python scripts/create-api-token.py delete --id home-assistant
 ```
 
-`--enable` also turns on API authentication.
+`--enable` also turns on API authentication. Unlike the web interface and HTTP API, `delete` removes the last token even while API authentication is on, and then turns API authentication off.
 
 ## Home Assistant event stream
 
@@ -103,6 +103,29 @@ SurvNG subscribes to `survng/camera/+/power/set`, `.../recording/set` and `.../d
 With discovery on, SurvNG publishes retained configs under `homeassistant/…` for each camera (Power, Recording and Detection switches; Motion, Object and, with speech detection, Speech binary sensors; a Last Objects sensor), for each incident zone (Any Object plus one binary sensor per object class), and for the server (System Status and metrics). Removed cameras and zones have their configs cleared.
 
 A ready-made Node-RED flow that turns `survng/events/incidents` into Home Assistant notifications is in `node-red/survng-incident-notifications.json` in the repository.
+
+## AI provider and assistant
+
+Settings are under **Admin → Integrations → AI Provider**. One provider serves the assistant, Motion Audit, the weekly system review and, when enabled, incident titles. Save settings to apply.
+
+| Interface label | Configuration key | Default | Meaning |
+| --- | --- | --- | --- |
+| **AI features enabled** | `audit_ai.enabled` | `false` | Master switch for all AI provider use |
+| **SurvNG Assistant enabled** | `audit_ai.assistant_enabled` | `true` | Assistant chat; needs AI features enabled |
+| **Provider** | `audit_ai.provider` | `openai` | **OpenAI** (`openai`), **Google Gemini** (`gemini`) or **OpenAI compatible** (`openai_compatible`) |
+| **Everyday AI model** | `audit_ai.model` | empty (`gpt-4.1-mini`, or `gemini-2.5-flash` for Gemini) | Motion Audit reviews, finding incidents, status questions and straightforward answers |
+| **Detailed analysis model** | `audit_ai.assistant_reasoning_model` | empty (the everyday model) | Visual incident reviews, difficult diagnoses, comparisons and tuning advice |
+| **API Key** | `audit_ai.api_key` | empty | Kept in the secrets sidecar |
+| **Base URL** | `audit_ai.base_url` | empty (provider's standard endpoint) | Required for **OpenAI compatible** |
+| **Timeout Seconds** | `audit_ai.timeout_seconds` | `45` (5–120) | Per provider request |
+| **AI incident titles** | `audit_ai.incident_titles_enabled` | `false` | Word incident titles with the provider; the built-in title is the fallback |
+| **Allow confirmed changes** | `audit_ai.allow_apply_recommendations` | `false` | Lets an administrator apply AI suggestions after confirming them |
+
+- Suggestions are never applied without an administrator's confirmation, and only while **Allow confirmed changes** is on. SurvNG recomputes and validates each value before saving it.
+- Motion Audit reviews and assistant incident reviews carry a server-issued proof, valid for one hour, bound to the audit or incident, camera, current settings fingerprint and exact values. Edited, replayed or stale suggestions are refused. Camera Advisor reviews are applied only if the camera's settings fingerprint is unchanged.
+- At most two assistant requests run at once, and one Motion Audit or Camera Advisor review; further requests get HTTP 429.
+
+Endpoints are listed in [HTTP API](http-api.md).
 
 ## Grok Bot (MCP)
 

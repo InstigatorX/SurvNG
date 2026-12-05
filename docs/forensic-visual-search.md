@@ -83,7 +83,7 @@ Find similar links to the Timeline carry `camera`, `at`, `event`, `trail` (the o
 }
 ```
 
-`source` is `main` or `live`. The crop is in fractions of the 1280-pixel-wide exact preview of that time, and the recording must cover `epoch`. Both visual endpoints return `query_mode: "visual"` and the same hydrated result shape as text Smart Search: the event, the matched evidence (`source_kind`, `bbox`, `object_label`), score, `match_strength`, and a Timeline link. Limits are 1 to 500.
+`source` is `main` or `live`. The crop is in fractions of the 1280-pixel-wide exact preview of that time, and the recording must cover `epoch`. Both visual endpoints return `query_mode: "visual"` and the same hydrated result shape as text Smart Search: the event, the matched evidence (`source_kind`, `bbox`, `object_label`), score, `match_strength`, and a Timeline link. `limit` is 1 to 500 and is further capped by `semantic_search.max_results` (default 100).
 
 ### Appearance matches
 

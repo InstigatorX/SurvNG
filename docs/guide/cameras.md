@@ -10,7 +10,7 @@ This page shows how to add a camera and set up its video, recording and camera a
 - A **sub stream** address, if the camera has one. This lighter video makes live view smoother and motion checks cheaper.
 - The camera's user name and password, and ONVIF turned on in the camera's own settings, if you want SurvNG to receive the camera's motion alerts. ONVIF is the standard way cameras report motion and other events.
 
-Many cameras (Reolink, Tapo and others) ship with RTSP and ONVIF switched off. Turn them on in the camera's app or web page first. Use the camera's RTSP addresses; other proprietary addresses are not supported.
+Many cameras (Reolink, Tapo and others) ship with RTSP and ONVIF switched off. Turn them on in the camera's app or web page first. Use the camera's RTSP or HTTP stream addresses. Links that only work in the camera maker's app or cloud are not supported.
 
 ## Add a camera
 

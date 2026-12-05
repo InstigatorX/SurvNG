@@ -4,7 +4,7 @@
 
 ## Overview
 
-**Overview** opens first. It shows what needs attention, how many cameras are recording, and recently saved changes. It also has **Add camera** and **Download support bundle**.
+**Overview** is the first section. Admin then reopens whichever section you used last. Overview shows what needs attention, how many cameras are recording, and recently saved changes. It also has **Add camera** and **Download support bundle**.
 
 ## Setup
 
@@ -13,7 +13,7 @@
 | **Cameras** | Add cameras, set their video, motion behavior and zones | [Cameras](cameras.md), [Zones](zones.md) |
 | **Detection** | Object detection, tracking, depth, Smart Search, motion validation, faces and speech | [Motion & detection](motion-detection.md) |
 | **Storage & Retention** | Where recordings go and how long they are kept | [Recordings & storage](storage.md) |
-| **Integrations** | API tokens, MQTT and Home Assistant | [Integrations](integrations.md) |
+| **Integrations** | API tokens, MQTT, Home Assistant and the AI provider | [Integrations](integrations.md), [AI assistant](assistant.md) |
 | **HomeKit** | Pair cameras with Apple Home | [HomeKit](homekit.md) |
 | **Users & Access** | Accounts, sessions, HTTPS and trusted proxies | [Access](access.md), [Reverse proxy](reverse-proxy.md) |
 | **Server** | Time zone, appearance, the Live weather tile and updates | [Weather](weather.md) |
@@ -32,7 +32,7 @@ Settings are not applied until you save. The bar at the bottom of Admin shows un
 
 - **System review** reads how detection has been doing and lists a few suggested changes, each with **Apply** or **Not now**, and lets you **Roll back** a change later. Set its **Cadence** to **Weekly**, **Daily** or **Off**, or choose **Review now**. The weekly review also samples pictures from each camera and needs an AI provider (see [AI assistant](assistant.md)). **Let SurvNG make small motion adjustments on its own** applies allowed changes on the weekly run and undoes them if results get worse.
 - **Diagnostics** shows **Models & Hardware**, has **Download support bundle** (a redacted report to share when you need help, with no video or pictures), and can start **Temporary diagnostics** for the whole system, the object detector, storage or one camera, for a limited time.
-- **Storage Maintenance** compares the files on disk with SurvNG's records. **Quick Check** looks at recent media, **Full Scan** checks everything, and **Repair** clears records of files that are confirmed missing. It never deletes recordings or incident history.
+- **Storage Maintenance** compares the files on disk with SurvNG's records. **Quick Check** looks at recent media, **Full Scan** checks everything, and **Repair Recent Findings** or **Repair Full Findings** clears records of files that are confirmed missing. It never deletes recordings or incident history.
 
 ## A good first pass
 

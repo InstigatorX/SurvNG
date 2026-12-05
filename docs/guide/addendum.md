@@ -24,8 +24,8 @@ The guide keeps to what you see and do. These pages are for administrators and i
 
 - [Smart Search](../semantic-search.md): models, index, speed and calibration
 - [Forensic visual search](../forensic-visual-search.md): Find similar and frame search
-- [People and face capture](../people-rebuild.md): face capture, grouping and naming
-- [Face detector model](../face-detection-training.md): the face detector model contract
+- [People and face capture](../people-rebuild.md): face capture, grouping and naming, the previous face pipeline, and checking tools
+- [Face detector model](../face-detection-training.md): the model contract for the previous face pipeline (face capture uses YuNet)
 - [Object classifiers](../object-classifiers.md): delivery vehicles and other classes
 - [Speech detection and transcription](../speech-detection.md)
 

@@ -6,14 +6,14 @@ This page shows how to make people sign in to SurvNG, manage their accounts, and
 
 When sign-in is off, anyone who can open SurvNG's address can watch your cameras and change settings. That is acceptable only on a home network you fully trust. Turn sign-in on before you let anyone else on the network, and always before you reach SurvNG from the internet.
 
-Depending on how it is started, SurvNG may also refuse to listen on the network while both sign-in and API tokens are off. Do not rely on that; see [Access and security reference](../access-security.md#network-binding).
+If SurvNG will not start while sign-in and API tokens are both off, a safety check has stopped it. It is not a replacement for sign-in. See [Access and security reference](../access-security.md#network-binding) for how to fix it.
 
 ## Roles
 
 | Role | Can do |
 | --- | --- |
-| **Admin** | Everything, including settings, users, exports, the assistant and the Classifier |
-| **Viewer** | Watch live video and look through Property, Incidents, Timeline, Exports, Search and People. A viewer cannot change anything, and does not see Admin, the Classifier or the assistant |
+| **Admin** | Everything, including settings, users, exports, People, the assistant and the Classifier |
+| **Viewer** | Watch live video and look through Property, Incidents, Timeline, Exports and Search. A viewer cannot change anything, and does not see Admin, the Classifier or the assistant. People is only for administrators: a viewer who opens it sees just a message saying so |
 
 Home Assistant and other automations do not use these accounts. They use API tokens; see [Integrations](integrations.md).
 
@@ -28,7 +28,7 @@ Home Assistant and other automations do not use these accounts. They use API tok
 
 ## The first administrator
 
-If you turn on sign-in before adding any user, SurvNG shows **Create the administrator** the next time it is opened. From a browser on the SurvNG computer itself, using the address `127.0.0.1`, just fill it in. From any other computer, SurvNG also asks for a **Setup token**, so a stranger cannot claim your system first. The token is in a file named `bootstrap.token` in SurvNG's storage folder on the server: usually `survng/storage` inside the SurvNG folder, or the media folder (`/srv/survng/media` by default) with Docker. For example:
+If you turn on sign-in before adding any user, SurvNG shows **Create the administrator** the next time it is opened. From a browser on the SurvNG computer itself, using the address `127.0.0.1`, just fill it in. From any other computer, SurvNG also asks for a **Setup token**, so a stranger cannot claim your system first. The token is in a file named `bootstrap.token` in the recordings folder you chose when installing (`/srv/survng/media` unless you changed it). For example:
 
 ```bash
 sudo cat /srv/survng/media/bootstrap.token
@@ -62,7 +62,7 @@ HTTPS encrypts everything between the browser and SurvNG. On a home network you 
 
 A self-signed certificate makes the browser warn you until you tell it to trust the certificate. That is expected on a home network.
 
-If SurvNG still opens over plain HTTP after the restart, the way it is started does not support built-in HTTPS yet; see [Access and security reference](../access-security.md#built-in-https).
+If SurvNG still opens over plain HTTP after the restart, your server starts SurvNG in a way that cannot use built-in HTTPS. Whoever installed SurvNG (you or someone else) needs to change how it is started: see [Access and security reference](../access-security.md#network-binding).
 
 To reach SurvNG from the internet, put it behind a reverse proxy instead: [Reverse proxy](reverse-proxy.md).
 

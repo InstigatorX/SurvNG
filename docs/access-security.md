@@ -13,9 +13,8 @@ This page covers browser sign-in, roles and API scopes, the network-binding chec
 | **Serve SurvNG over HTTPS** | `tls.enabled` | `false` | Terminate TLS in SurvNG; applied at restart |
 | **Hostname** | `tls.hostname` | empty | Name used for a generated self-signed certificate |
 | **TLS port** | `tls.port` | `0` | Listen port while HTTPS is on; `0` keeps the `--port` value |
-| **Trusted reverse proxies** | `proxy.trusted_proxies` | `127.0.0.1`, `::1` | See [Reverse proxy reference](reverse-proxy-reference.md#trusted-proxies) |
 
-Sign-in, user, session and trusted-proxy changes apply without a restart. Usernames are 3–64 characters and start with a letter; passwords need at least 8 characters. Sign-in cannot be saved as enabled with users but no administrator.
+Sign-in, user and session changes apply without a restart. Usernames are 3–64 characters and start with a letter; passwords need at least 8 characters. Sign-in cannot be saved as enabled with users but no administrator.
 
 Password hashes, the session signing key and API-token hashes are stored in the encrypted secrets sidecar, not in `config.json` (see [Current-only compatibility](current-only.md)).
 
@@ -33,13 +32,13 @@ Browser roles map to API scopes: **Admin** has `admin`, **Viewer** has `read`. A
 
 | Request | Scope needed |
 | --- | --- |
-| `GET /api/health`, `GET /api/auth/session`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/bootstrap` | None |
+| `GET /api/health`, `GET /api/auth/session`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/bootstrap`; HomeKit encoder-node routes (`GET`/`POST /api/homekit/enroll/{token}`, `POST /api/homekit/nodes/sync`, `/media`, `/snapshot`; `GET /api/homekit/nodes/releases`, `/agent`, `/ffmpeg`, `/runtime`), which check their own one-time enrollment token or node secret | None |
 | Other `GET` requests | `read` |
 | `POST /api/semantic-search`, `/visual`, `/visual-frame` (queries only) | `read` |
 | `POST /api/incidents/{id}/analysis` (starts analysis of a server-chosen window, once) | `read` |
 | Camera start/stop, recording and detection switches, per-camera and zone notification switches, `PUT /api/incident-notifications` | `camera:control` |
 | Everything else that changes state | `admin` |
-| `/api/logs`, `/api/support-bundle`, `/api/config/changes`, `/api/tls*`, `/api/speech/segments*`, `/api/face-capture*`, `/api/face-groups*`, `/api/face-people*`, `/api/homekit*`, other `/api/auth/*` | `admin`, even for `GET` |
+| `/api/logs`, `/api/support-bundle`, `/api/config/changes`, `/api/tls*`, `/api/speech/segments*`, `/api/face-capture*`, `/api/face-groups*`, `/api/face-people*`, other `/api/homekit*`, other `/api/auth/*` | `admin`, even for `GET` |
 
 A request without credentials gets 401 when authentication is on; a credential without the scope gets 403.
 
@@ -52,7 +51,7 @@ A request without credentials gets 401 when authentication is on; a credential w
 
 ### Sign-in rate limit
 
-Within a 15-minute window, 8 failed attempts for one username, or 20 from one client address, block further attempts with HTTP 429 until older failures age out. The client address comes from the trusted-proxy rules.
+Within a 15-minute window, 8 failed attempts for one username (case-insensitive) from one client address, or 20 failed attempts in total from one client address, block further attempts with HTTP 429 until older failures age out. The client address comes from the trusted-proxy rules.
 
 ### Password hashing
 
@@ -62,7 +61,7 @@ Passwords are hashed with scrypt (N = 2^14, r = 8, p = 1, 32-byte key). Stored h
 
 When sign-in is enabled and no user exists, SurvNG writes a random setup token to `{storage_dir}/bootstrap.token` (mode 0600) and logs the path. A client whose address is loopback may create the first administrator without it; every other client must supply it. The file is deleted once a user exists or sign-in is turned off. With the Docker image, `storage_dir` is `/media`, so the file is at the host's media directory (`SURVNG_MEDIA_DIR`, default `/srv/survng/media`).
 
-Behind a reverse proxy on the same computer, the proxy's address is loopback. Keep it in **Trusted reverse proxies** so SurvNG sees the real client address and still asks remote clients for the token.
+Behind a reverse proxy on the same computer, the proxy's address is loopback. Keep it in **Proxy addresses** (Admin → Users & Access → Trusted proxies) so SurvNG sees the real client address and still asks remote clients for the token.
 
 ## Built-in HTTPS
 

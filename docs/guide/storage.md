@@ -57,7 +57,7 @@ Under **Media → Evidence image storage**, **WebP (recommended)** is the defaul
 
 ## Repair after a disk problem
 
-**Admin → Storage Maintenance** checks that SurvNG's index still matches the files on disk. **Quick Check** looks at recent media; **Full Scan** checks everything and can take a long time on network storage. **Repair Recent Findings** or **Repair Full Findings** clears records of files that are confirmed missing. Repairs never delete video or incident history.
+**Admin → Storage Maintenance** checks that SurvNG's records still match the files on disk. **Quick Check** looks at recent media; **Full Scan** checks everything and can take a long time on network storage. **Repair Recent Findings** or **Repair Full Findings** clears records of files that are confirmed missing. Repairs never delete video or incident history.
 
 ## Tips
 

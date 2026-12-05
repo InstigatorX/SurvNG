@@ -67,10 +67,10 @@ A choice is sticky: a workload keeps its location while it stays writable and ac
 | Media | Workload key | When placement is checked |
 | --- | --- | --- |
 | Continuous recordings | Camera and source (`gate:main`) | When that recorder starts |
-| Incident snapshots | Camera | When the camera worker starts |
+| Incident snapshots | Camera | On each write |
 | Motion-audit images | Camera | On each write |
 | Event clips | Camera and source | When each clip path is created |
-| Exports | Shared | When the export service starts |
+| Exports | Shared | When each export job runs |
 
 An already-running recorder keeps its directory until it restarts, even if that filesystem fills. If no location can take a role, the write fails with `no writable media location supports <role>`.
 
@@ -104,6 +104,15 @@ No existing files move when a location is added.
 4. Remove the location and unmount it.
 
 There is no automatic drain. Moving files by hand without updating their index paths makes them appear missing.
+
+## Evidence image format
+
+Admin → Storage & Retention → Media → **Evidence image storage**. On save this applies without restarting camera workers. It affects only newly written incident snapshots and motion-audit images; existing JPEG, PNG and WebP files stay readable. Live snapshots remain JPEG. If the OpenCV build cannot encode WebP, SurvNG logs one warning and stores JPEG instead.
+
+| Interface label | Configuration key | Default | Meaning |
+| --- | --- | --- | --- |
+| **Format** | `image_storage.format` | `webp` | **WebP (recommended)** (`webp`) or **JPEG** (`jpeg`) |
+| **Quality** | `image_storage.quality` | `95` | Encoder quality, 1 to 100 |
 
 ## Docker
 

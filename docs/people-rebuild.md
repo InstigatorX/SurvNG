@@ -52,8 +52,14 @@ Under **Admin → Detection → Faces → Face capture**. All keys are under
 | (config only) | `face_capture_detection_threshold` | `0.60` | YuNet score threshold. |
 | (config only) | `face_group_threshold` | `0.40` | See grouping below. |
 
-The two model paths and the detection threshold restart the face worker; the
-others apply live.
+Turning face capture on or off, the two model paths and the detection
+threshold restart the face worker; the other settings apply live.
+
+No installer provides the YuNet and AdaFace models: the model installer
+(`scripts/install-docker-models.sh`) and `scripts/install-face-model.sh` do not
+download them. Place both files at the two default paths, or set the paths to
+where you keep them, before turning face capture on. The AdaFace file must be
+an OpenVINO export with both the embedding and the norm outputs.
 
 **Process previous incidents** (`POST /api/face-capture/seeds`) captures older
 events for a chosen date range and cameras, one past event at a time behind
@@ -100,14 +106,28 @@ read these names.
 ## Previous face pipeline
 
 **Admin → Detection → Faces → Previous face detection** holds the earlier
-pipeline, off by default and replaced by face capture
-(`detector.face_recognition_enabled`). Its other settings remain in
-configuration: `face_detection_model_path`, `face_recognition_device`,
-`face_detection_threshold`, `face_min_size` (48), `face_match_threshold`
+pipeline, off by default (the model installer turns it on; see below) and
+replaced by face capture. The card shows **Face detection enabled**
+(`detector.face_recognition_enabled`), **Face Detector Model**
+(`face_detection_model_path`), **Face detector device**
+(`face_recognition_device`) and **Face Detection Confidence**
+(`face_detection_threshold`). Configuration only: `face_embedding_model_path`
+and `face_landmark_model_path` (its ArcFace embedding and five-point landmark
+models, both empty by default), `face_min_size` (48), `face_match_threshold`
 (0.30), `face_max_observations` (1000), `face_evidence_enabled`,
 `face_evidence_max_extra_frames` (4), `face_evidence_timeout_seconds` (4) and
 `face_embedding_profile`. Its model contract is in
 [Face detector model](face-detection-training.md).
+
+`scripts/install-docker-models.sh` installs
+`face_model/face-recognition-resnet100-arcface-onnx.xml`,
+`face_model/landmarks-regression-retail-0009.xml` and
+`face_detector/face-detection-retail-0004.xml` for this pipeline. It writes
+their paths and sets `face_recognition_enabled` on unless `--no-enable` is
+given. `--skip-face` leaves these models out. Turn the setting off if you use
+face capture only. In a Git checkout,
+`scripts/install-face-model.sh [face_model_dir] [face_detector_dir]` installs
+the same three models but writes no configuration.
 
 `face_embedding_profile` is `openvino_raw` (unnormalized OpenVINO input,
 default), `adaface` (aligned 112×112 BGR, `(pixel - 127.5) / 127.5`) or

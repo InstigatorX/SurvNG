@@ -57,7 +57,7 @@ A media location going below its cleanup trigger also wakes the worker, but neve
 
 Cleanup deletes a batch (at most `cleanup_batch_files` files, or 10 seconds of work), removes deleted or already-missing paths from the index, removes empty date directories, and waits 10 seconds before the next batch while a backlog remains. A restart is not blocked: shutdown stops between files and commits index updates for files already handled. Storage or database errors stop the cycle and are reported in Admin instead of retrying without bound.
 
-**Clean Up Now** asks for confirmation, then runs the same bounded, oldest-first plan once. Admin and `GET /api/retention/status` report the state as `queued`, `planning`, `cleaning`, `waiting` or `idle`.
+**Clean Up Now** asks for confirmation, then runs the same bounded, oldest-first plan once. Admin and `GET /api/retention/status` report the state as `starting`, `queued`, `planning`, `cleaning`, `waiting`, `idle`, `error` (with the message in `error`) or `stopped`.
 
 ## Database cleanup
 
