@@ -22,6 +22,15 @@ export const DESKTOP_PRIMARY_WORKSPACES = Object.freeze([
   "classifier",
 ]);
 
+// Workspaces only an administrator can use: a viewer gets no link to them.
+export const ADMIN_WORKSPACES = Object.freeze(["classifier", "admin"]);
+
+/** The top bar's workspace ids for a role: a viewer's leave out the administrators' workspaces. */
+export function desktopWorkspacesFor(role) {
+  const ids = [...DESKTOP_PRIMARY_WORKSPACES, "admin"];
+  return role === "viewer" ? ids.filter((id) => !ADMIN_WORKSPACES.includes(id)) : ids;
+}
+
 // Laptop-width top bar: these stay inline, the other desktop workspaces move
 // under "More". The active workspace is always kept inline.
 export const DESKTOP_COMPACT_WORKSPACES = Object.freeze([

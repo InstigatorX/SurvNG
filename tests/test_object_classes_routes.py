@@ -300,6 +300,30 @@ class ObjectClassRoutesTest(unittest.TestCase):
             self.assertIsNone(_logo_type(hostile[:MAX_LOGO_BYTES]))
             self.assertLess(time.perf_counter() - started, 1.0, hostile[:16])
 
+    def test_a_tag_must_send_its_class(self):
+        incident, object_id, _ = self.add_car()
+        for body in ({"objects": [object_id]}, {"class_key": "fedex", "objects": [object_id]}):
+            self.assertEqual(self.client.post("/api/object-classifiers/delivery_vehicle/tags", json=body).status_code, 422, body)
+        self.assertIsNone(self.store.object_class_tag("delivery_vehicle", object_id))
+        cleared = self.client.post("/api/object-classifiers/delivery_vehicle/tags", json={"clear": True, "objects": [object_id]})
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        missing = self.client.post(f"/api/incidents/{incident['id']}/objects/{object_id}/class",
+                                   json={"classifier": "delivery_vehicle", "expected_revision": incident["revision"]})
+        self.assertEqual(missing.status_code, 422)
+        self.assertIsNone(self.store.object_class_tag("delivery_vehicle", object_id))
+
+    def test_names_and_labels_of_spaces_are_refused(self):
+        base = "/api/object-classifiers"
+        self.assertEqual(self.client.post(f"{base}/delivery_vehicle/classes", json={"key": "blank", "label": "   "}).status_code, 422)
+        self.assertEqual(self.client.patch(f"{base}/delivery_vehicle", json={"name": "  "}).status_code, 422)
+        self.assertEqual(self.client.post(base, json={"key": "pets", "name": " ", "labels": ["cat"]}).status_code, 422)
+        added = self.client.post(f"{base}/delivery_vehicle/classes", json={"key": "dhl", "label": "  DHL  "})
+        self.assertEqual(next(c["label"] for c in added.json()["classes"] if c["key"] == "dhl"), "DHL")
+
+    def test_search_bounds_the_object_class_values(self):
+        values = ",".join(f"delivery_vehicle:c{i}" for i in range(129))
+        self.assertEqual(self.client.get("/api/incidents/search", params={"object_class": values}).status_code, 422)
+
     def test_bulk_tag_rejects_an_unknown_classifier_or_class_up_front(self):
         _incident, object_id, _ = self.add_car()
         self.assertEqual(self.client.post("/api/object-classifiers/nope/tags",

@@ -119,11 +119,11 @@ def object_class_filter_sql(values: Sequence[str]) -> tuple[str, list[Any]]:
         # The object's newest tag for this classifier, over displayable observations.
         newest_tag = (
             "(select t.class_key from object_classifier_samples t join scene_observations x on x.id=t.observation_id "
-            f"where x.object_id=o.object_id and t.classifier_id={k} and {own} order by t.created_at desc, t.id desc limit 1)"
+            f"where x.object_id=o.object_id and +t.classifier_id={k} and {own} order by t.created_at desc, t.id desc limit 1)"
         )
         any_tag = (
             "exists(select 1 from object_classifier_samples t join scene_observations x on x.id=t.observation_id "
-            f"where x.object_id=o.object_id and t.classifier_id={k} and {own})"
+            f"where x.object_id=o.object_id and +t.classifier_id={k} and {own})"
         )
         conflicting = (
             "exists(select 1 from scene_observations x join object_crop_classes r on r.observation_id=x.id "
@@ -143,7 +143,10 @@ def object_class_filter_sql(values: Sequence[str]) -> tuple[str, list[Any]]:
         )
         class_ok = f"exists(select 1 from object_classifier_classes cc where cc.classifier_id={k} and cc.key=? and cc.archived=0)"
         r0 = f"exists(select 1 from object_crop_classes r0 where r0.observation_id=o.id and r0.classifier_id={k} and r0.class_key=?)"
-        t0 = f"exists(select 1 from object_classifier_samples t0 where t0.observation_id=o.id and t0.classifier_id={k} and t0.class_key=?)"
+        # Unary + on the classifier keeps the tag lookups on the object's own
+        # observations (the observation index), not a walk of every sample of
+        # the classifier per candidate: tags are never evicted.
+        t0 = f"exists(select 1 from object_classifier_samples t0 where t0.observation_id=o.id and +t0.classifier_id={k} and t0.class_key=?)"
         # Drive from this incident's displayable observations that carry the
         # class (a crop result or a tag), then apply the object rule. Without
         # any tag the class is automatic, and then the driving observation's
@@ -509,7 +512,11 @@ class EventStoreObjectClassMixin:
                 f"and {_display_sql('o')} "
                 "group by o.object_id), "
                 "pending as (select h.* from hinted h join scene_incidents i on i.id=h.incident_id "
+                "join scene_objects s on s.id=h.object_id "
                 "where i.state!='unconfirmed' "
+                # Only objects the classifier applies to: the page lists no others.
+                f"and {_effective_label_sql('s')} in (select lower(value) from json_each("
+                "(select labels_json from object_classifiers where id=?))) "
                 "and not exists(select 1 from scene_observations x join object_crop_classes n on n.observation_id=x.id "
                 # Unary + keeps these on the object's observations, not a walk of
                 # every result or sample of the classifier.
@@ -517,7 +524,7 @@ class EventStoreObjectClassMixin:
                 "and not exists(select 1 from scene_observations x join object_classifier_samples t "
                 "on t.observation_id=x.id where x.object_id=h.object_id and +t.classifier_id=?) "
                 "and not exists(select 1 from object_classifier_ignored g where g.classifier_id=? and g.object_id=h.object_id)) ")
-            args = (k, k, k, k, k)
+            args = (k, k, k, k, k, k)
             total = conn.execute(pending + "select count(distinct incident_id) from pending", args).fetchone()[0]
             page = conn.execute(
                 pending + "select incident_id, group_concat(object_id) objects from pending group by incident_id "

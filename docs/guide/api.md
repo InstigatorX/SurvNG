@@ -176,7 +176,7 @@ curl -s -G 'http://127.0.0.1:8088/api/incidents/search' \
   --data-urlencode 'limit=20' | python -m json.tool
 ```
 
-`min_confidence` (0 to 1) keeps incidents with a detection at or above that confidence; with `object_label` set, that object must reach it. An incident with no detections (motion only) has none to compare, so a threshold above 0 leaves it out. `camera_id`, `object_label`, `zone` and `person_id` each accept several values separated by commas and match any of them; different filters narrow each other. Inside a value, write a comma as `%2C` and a percent sign as `%25` (before URL encoding). `review=unreviewed` or `review=reviewed` keeps incidents without or with a Reviewed or Nothing here verdict. `compact=true` leaves out each item's per-event list (`event_ids` remains), which is most of a busy incident's card. `object_class=delivery_vehicle:fedex` keeps incidents with an object of that class (see [Object classes](#object-classes)); several values separated by commas match any of them, and the facets list the classes in use as `object_classes`.
+`min_confidence` (0 to 1) keeps incidents with a detection at or above that confidence; with `object_label` set, that object must reach it. An incident with no detections (motion only) has none to compare, so a threshold above 0 leaves it out. `camera_id`, `object_label`, `zone` and `person_id` each accept several values separated by commas and match any of them; different filters narrow each other. Inside a value, write a comma as `%2C` and a percent sign as `%25` (before URL encoding). `review=unreviewed` or `review=reviewed` keeps incidents without or with a Reviewed or Nothing here verdict. `compact=true` leaves out each item's per-event list (`event_ids` remains), which is most of a busy incident's card. `object_class=delivery_vehicle:fedex` keeps incidents with an object of that class (see [Object classes](#object-classes)); several values separated by commas (at most 128) match any of them, and the facets list the classes in use as `object_classes`.
 
 Each item carries `review_verdict` (`reviewed`, `keep`, `nothing_here` or null) and, when its picture is on disk, `image_version`. Passing that value as `s=` to the item's thumbnail or snapshot URL lets the browser keep the response for 30 days (`Cache-Control: private, max-age=2592000, immutable`; see [Access](access.md#sign-out-and-cached-pictures)); without it the image is revalidated on every use. `limit` is capped at 100; page with `offset`.
 
@@ -313,7 +313,8 @@ apart (detector label `car`), and an administrator can add classifiers for
 any detector label (for example names of cats) and classes to a classifier.
 Classes the built-in classifier was measured on work at once; any other class
 names objects once it has tags from 2 visits. Reads need the read role, and
-every change needs the admin role. Smart Search must be on;
+every change needs the admin role, as does `POST .../visits` (a lookup, but a
+POST like the rest of the Classifier page's tagging flow). Smart Search must be on;
 `semantic_search.object_classifiers: false` stops the background job.
 
 | Method | Path | Purpose |
@@ -325,7 +326,7 @@ every change needs the admin role. Smart Search must be on;
 | POST | `/api/object-classifiers/{key}/classes` | Add a class (`key`, `label`, optional `prompts`) |
 | PATCH | `/api/object-classifiers/{key}/classes/{class}` | Change `label`, `prompts` or `position` |
 | DELETE | `/api/object-classifiers/{key}/classes/{class}` | Archive it: it stops naming objects; its tags are kept |
-| POST | `/api/incidents/{incident_id}/objects/{object_id}/class` | Tag an object (`classifier`, `class` or `null` for "Not any of these", `expected_revision`) |
+| POST | `/api/incidents/{incident_id}/objects/{object_id}/class` | Tag an object (`classifier`, `class` or `null` for "Not any of these", `expected_revision`); `class` must be sent |
 | DELETE | `/api/incidents/{incident_id}/objects/{object_id}/class?classifier=&expected_revision=` | Remove the object's tags for that classifier |
 
 A tag answers 409 when the incident changed since `expected_revision`, and
@@ -337,9 +338,9 @@ once. A visit is an incident, with the classifier's objects in it:
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/object-classifiers/{key}/review?limit=&offset=` | Visits the classifier almost named, most likely first, with `total` |
-| POST | `/api/object-classifiers/{key}/visits` | `{"observation_ids": [...]}` (for example Smart Search hits) grouped into visits |
+| POST | `/api/object-classifiers/{key}/visits` | `{"observation_ids": [...]}` (for example Smart Search hits) grouped into visits (admin) |
 | GET | `/api/object-classifiers/{key}/tagged?class=&limit=&offset=` | Visits tagged with a class (`class=` empty for "Not any of these") |
-| POST | `/api/object-classifiers/{key}/tags` | `{"class": key or null, "clear": false, "objects": [object_id, ...]}`, up to 100 objects |
+| POST | `/api/object-classifiers/{key}/tags` | `{"class": key or null, "clear": false, "objects": [object_id, ...]}`, up to 100 objects; `class` is required unless `clear` |
 | GET | `/api/object-classifiers/crops/{observation_id}` | An object's picture as JPEG |
 | GET | `/api/object-classifiers/{key}/status` | Training status for the page's status line |
 | POST | `/api/object-classifiers/{key}/train` | Retrain on the tags now instead of after the 2-minute pause; answers the status (409 while Smart Search or object classifiers are off or loading) |

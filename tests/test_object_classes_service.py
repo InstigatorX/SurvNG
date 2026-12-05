@@ -472,6 +472,101 @@ class ObjectClassServiceTest(unittest.TestCase):
         self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
         self.assertTrue(self.published)
 
+    def small_batches(self):
+        original = service_module.BATCH_ROWS
+        service_module.BATCH_ROWS = 1
+        self.addCleanup(setattr, service_module, "BATCH_ROWS", original)
+
+    def test_an_unreadable_snapshot_skips_the_check_instead_of_failing_the_pass(self):
+        import errno
+        from survng.app import incident_utils
+        service = ObjectClassificationService(
+            events=self.store, semantic_index=self.index, semantic_search=lambda: self.search,
+            enabled=lambda: True, storage_dir=self.root, clock=lambda: self.now)  # reads real snapshots
+        service.request_refresh(delay=0.0)
+        original = incident_utils.event_snapshot_path
+
+        def dropped(*args, **kwargs):  # a media volume whose mount went away
+            raise OSError(errno.ENOTCONN, "Transport endpoint is not connected")
+        incident_utils.event_snapshot_path = dropped
+        self.addCleanup(setattr, incident_utils, "event_snapshot_path", original)
+        event = self.add()
+        self.index_event(event, self.fedex())
+        service.run_once()
+        self.assertNotEqual(service.state, "error")
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+
+    def test_an_overflow_during_a_rescore_catches_up_before_the_next_batch(self):
+        self.small_batches()
+        for seconds in (0, 10, 20):
+            self.index_event(self.add(seconds=seconds), self.fedex())
+        self.service.run_once()  # first enable: archive walked, nothing pending
+        self.assertTrue(self.store.update_object_classifier("delivery_vehicle", {"name": "Deliveries"}))
+        self.service.request_refresh(delay=0.0)
+        self.service._overflow.set()  # woken events were dropped meanwhile
+        self.service.run_once()
+        self.assertFalse(self.service._caught_up)
+        self.assertTrue(self.service._wake.is_set(), "the loop must come straight back to catch up")
+        delivery = next(item for item in self.service._prepared.values())
+        self.assertFalse(self.service._rescore_state(delivery.spec.id).get("done"))
+        self.service.run_once()  # catches up, then finishes the rescore
+        self.assertTrue(self.service._caught_up)
+        self.assertTrue(self.service._rescore_state(delivery.spec.id).get("done"))
+
+    def test_switching_off_stops_a_walk_already_running(self):
+        self.small_batches()
+        events = [self.add(seconds=seconds) for seconds in (0, 10, 20)]
+        for event in events:
+            self.index_event(event, self.fedex())
+        real = self.service._write
+
+        def write_then_switch_off(*args, **kwargs):
+            real(*args, **kwargs)
+            self.enabled = False  # the operator turns object classifiers off mid-walk
+        self.service._write = write_then_switch_off
+        self.service.run_once()
+        observations = [oid for event in events for oid in self.observations(event)]
+        scored = self.store.object_crop_results(observations)
+        self.assertEqual(len(scored), 1, "the walk went on after the switch-off")
+
+    def test_events_drained_while_switched_off_are_caught_up_when_back_on(self):
+        self.service.run_once()
+        self.assertTrue(self.service._caught_up)
+        self.enabled = False
+        self.index_event(self.add(), self.fedex())
+        self.service.run_once()
+        self.assertFalse(self.service._caught_up)  # back on: rewind and prune
+
+    def test_a_reconcile_failure_keeps_its_woken_events(self):
+        self.service.run_once()
+        event = self.add()
+        self.index_event(event, self.fedex())
+        self.service._reconcile_events = lambda *args: (_ for _ in ()).throw(RuntimeError("database is locked"))
+        with self.assertRaises(RuntimeError):
+            self.service.run_once()
+        self.assertIn(event["id"], self.service._drain_woken())
+
+    def test_removing_a_whole_crop_source_rewinds_and_prunes(self):
+        self.service.run_once()
+        self.index_event(self.add(), self.fedex())
+        self.service._drain_woken()
+        self.service._overflow.clear()
+        self.assertGreater(self.index.delete_generation_source(IDENTITY, "object_crop"), 0)
+        self.assertTrue(self.service._overflow.is_set())
+
+    def test_crops_indexed_during_the_first_walk_still_publish(self):
+        archived = self.add(seconds=-7200)
+        self.index_event(archived, self.fedex())
+        live = self.add(seconds=0)
+        self.index_event(live, self.fedex())
+        with sqlite3.connect(self.store.db_path) as conn:
+            archived_id = conn.execute("select max(id) from semantic_embeddings where event_id=?", (archived["id"],)).fetchone()[0]
+        # The walk began when only the archived crop was indexed.
+        self.store.semantic_embedding_id_range = lambda generation: (1, archived_id)
+        self.service.run_once()
+        self.assertEqual(self.classes(live), ["delivery_vehicle:fedex"])
+        self.assertEqual({item["event_id"] for item in self.published}, {live["id"]})
+
     def run_counting(self, service, seconds=0.5, writes=1):
         calls = []
         real = service.run_once

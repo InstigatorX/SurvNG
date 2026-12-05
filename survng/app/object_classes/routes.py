@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .model import MIN_VISITS, OTHER, spec_from_rows, visit_count
 from .service import EDIT_REFRESH_DELAY_SECONDS, REFRESH_DELAY_SECONDS
@@ -92,7 +92,13 @@ def _texts(values: list[str] | None, limit: int) -> list[str]:
     return cleaned
 
 
-class ClassRequest(BaseModel):
+class _Stripped(BaseModel):
+    # A name or label of spaces only is empty: it would show as a blank tile,
+    # summary and MQTT label.
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class ClassRequest(_Stripped):
     key: str
     label: str = Field(..., min_length=1, max_length=48)
     prompts: list[str] = Field(default_factory=list)
@@ -101,7 +107,7 @@ class ClassRequest(BaseModel):
     _check_prompts = field_validator("prompts")(lambda cls, value: _texts(value, 12))
 
 
-class ClassPatch(BaseModel):
+class ClassPatch(_Stripped):
     label: str | None = Field(default=None, min_length=1, max_length=48)
     prompts: list[str] | None = None
     position: int | None = Field(default=None, ge=0, le=1000)
@@ -109,7 +115,7 @@ class ClassPatch(BaseModel):
     _check_prompts = field_validator("prompts")(lambda cls, value: None if value is None else _texts(value, 12))
 
 
-class ClassifierRequest(BaseModel):
+class ClassifierRequest(_Stripped):
     key: str
     name: str = Field(..., min_length=1, max_length=64)
     labels: list[str] = Field(..., min_length=1, max_length=8)
@@ -142,6 +148,13 @@ class BulkTagRequest(BaseModel):
     clear: bool = False
     objects: list[str] = Field(..., min_length=1, max_length=MAX_BULK_OBJECTS)
 
+    @model_validator(mode="after")
+    def _class_is_sent(self) -> "BulkTagRequest":
+        # Left out or misnamed ("class_key"), it would silently train "Not any of these".
+        if not self.clear and "class_key" not in self.model_fields_set:
+            raise ValueError("class is required: a class key, or null for Not any of these")
+        return self
+
 
 class IgnoreRequest(BaseModel):
     # ignored false stops ignoring the objects.
@@ -149,7 +162,7 @@ class IgnoreRequest(BaseModel):
     objects: list[str] = Field(..., min_length=1, max_length=MAX_BULK_OBJECTS)
 
 
-class ClassifierPatch(BaseModel):
+class ClassifierPatch(_Stripped):
     name: str | None = Field(default=None, min_length=1, max_length=64)
     enabled: bool | None = None
     labels: list[str] | None = Field(default=None, min_length=1, max_length=8)

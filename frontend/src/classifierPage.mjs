@@ -261,6 +261,24 @@ export function withoutAnswered(visits) {
   return { visits: kept, hidden };
 }
 
+/**
+ * One listing from pages fetched by offset: visits in order, each incident once
+ * (a page boundary can shift between requests), with the last page's total.
+ */
+export function mergeVisitPages(pages) {
+  const seen = new Set();
+  const visits = [];
+  for (const page of pages || []) {
+    for (const visit of page?.visits || []) {
+      if (seen.has(visit.incident_id)) continue;
+      seen.add(visit.incident_id);
+      visits.push(visit);
+    }
+  }
+  const last = (pages || []).at(-1) || {};
+  return { total: Number(last.total) || visits.length, has_more: Boolean(last.has_more), visits };
+}
+
 /** "45 s" or "1:45". */
 export function countdownText(seconds) {
   const whole = Math.ceil(Math.max(0, Number(seconds) || 0));

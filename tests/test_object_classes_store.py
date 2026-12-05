@@ -319,6 +319,27 @@ class ObjectClassStoreTest(unittest.TestCase):
         # Candidates come from the class index, not a walk of every result.
         self.assertIn("object_crop_classes_class (classifier_id=? AND class_key=?)", plan)
 
+    def test_filter_tag_lookups_stay_on_the_objects_observations(self):
+        from survng.app.event_store.object_classes import object_class_filter_sql
+        clause, args = object_class_filter_sql(["delivery_vehicle:fedex"])
+        with sqlite3.connect(self.store.db_path) as conn:
+            plan = " | ".join(row[3] for row in conn.execute(
+                "explain query plan select count(*) from scene_incidents i where " + clause, args))
+        # Tags are never evicted: a lookup per candidate must not walk every sample of the classifier.
+        self.assertNotIn("object_classifier_samples_class (classifier_id=?)", plan)
+        self.assertIn("object_classifier_samples_observation (observation_id=?)", plan)
+
+    def test_review_total_counts_only_objects_the_classifier_applies_to(self):
+        event = self.add()
+        self.index_crops(event)
+        self.hinted(self.observations(event)[0], "ups", 0.5)
+        self.assertEqual(self.store.object_class_review("delivery_vehicle", 10, 0)["total"], 1)
+        incident = self.incident(event)
+        self.store.correct_scene_incident(incident["id"], incident["revision"], {
+            "operation": "label", "object_id": incident["scene_objects"][0]["id"], "label": "van"})
+        review = self.store.object_class_review("delivery_vehicle", 10, 0)
+        self.assertEqual((review["total"], review["visits"]), (0, []))
+
     def test_empty_results_skip_the_class_work(self):
         event = self.add()
         observation = self.observations(event)[0]

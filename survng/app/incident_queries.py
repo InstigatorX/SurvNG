@@ -33,6 +33,10 @@ from .incident_titles import IncidentTitleGenerator
 from .manager import AppManager
 from .manager_access import ManagerAccessCoordinator, manager_generation_lease
 
+# Object class filter values per search: each is a sizeable SQL clause, and
+# past a few hundred SQLite refuses the query (a classifier has at most 64 classes).
+MAX_OBJECT_CLASS_VALUES = 128
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -467,7 +471,11 @@ class IncidentQueryService:
         if review in {"reviewed", "unreviewed"}:
             filters["review"] = review
         if object_class:
-            # classifier:class, several separated by commas (any matches).
+            # classifier:class, several separated by commas (any matches). Each
+            # value is a sizeable SQL clause: past a few hundred SQLite refuses
+            # the query, so the list is bounded (a classifier has at most 64 classes).
+            if len(filter_values(object_class)) > MAX_OBJECT_CLASS_VALUES:
+                raise HTTPException(status_code=422, detail=f"at most {MAX_OBJECT_CLASS_VALUES} object_class values")
             filters["object_class"] = object_class
         # One id, or several separated by commas; an incident with any of them matches.
         selected_person_id = _person_ids(person_id)
@@ -1011,6 +1019,9 @@ def create_incident_query_router(
     @router.post("/api/incidents/{incident_id}/objects/{object_id}/class")
     def tag_object_class_route(incident_id: str, object_id: str, body: dict[str, Any] = Body(...)):
         # {"classifier", "class": key | null ("Not any of these"), "expected_revision"}
+        if "class" not in body:
+            # A missing or misnamed field must not train "Not any of these".
+            raise HTTPException(status_code=422, detail="class is required: a class key, or null for Not any of these")
         return _object_class_tag(incident_id, object_id, body.get("classifier"), body.get("class"),
                                  body.get("expected_revision"), False)
 

@@ -7,7 +7,7 @@ import { useRuntimeState } from "../shared/runtimeState.jsx";
 import { useIncidentDetails } from "../shared/polling.js";
 import { EventOverlay } from "../shared/evidence.jsx";
 import {
-  IGNORED, addProgressSample, classifierSections, liveStatus, trainingBar, visitCrops, visitErrors, visitObjectIds, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
+  IGNORED, addProgressSample, classifierSections, liveStatus, mergeVisitPages, trainingBar, visitCrops, visitErrors, visitObjectIds, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
   selectedObjectIds, tickedText, trainingStatusLine, visitState, withoutTagged,
 } from "../classifierPage.mjs";
 
@@ -284,20 +284,25 @@ function BulkBar({ count, classifier, classes, defaultClass, busy, onTag, onIgno
 }
 
 /** Visit cards with ticks; the bulk bar shows once something is ticked. */
-function VisitGrid({ classifier, classes, visits, cameraName, timeZone, initialSelection, defaultClass, onTagged, mode = "tag", empty }) {
+function VisitGrid({ classifier, classes, visits, cameraName, timeZone, initialSelection, selectionKey, defaultClass, onTagged, mode = "tag", empty }) {
   const [selected, setSelected] = useState(() => new Set());
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState("");
   // Why a card's last tag failed, by incident: shown on the card, where the click was.
   const [cardErrors, setCardErrors] = useState(() => new Map());
-  // A reload keeps what is still listed (scrolling adds pages); a search starts from its own selection.
+  // A new search (selectionKey) starts from its own selection; a reload, including
+  // the search run again after a tag, keeps the ticks of what is still listed, so a
+  // visit the user unticked as wrong is not ticked again behind their back.
+  const appliedSelection = useRef(undefined);
   useEffect(() => {
-    setSelected((current) => {
-      if (initialSelection) return initialSelection(visits);
-      const listed = new Set(visits.map((visit) => visit.incident_id));
-      return new Set([...current].filter((id) => listed.has(id)));
-    });
-  }, [visits, initialSelection]);
+    if (initialSelection && selectionKey !== appliedSelection.current) {
+      appliedSelection.current = selectionKey;
+      setSelected(initialSelection(visits));
+      return;
+    }
+    const listed = new Set(visits.map((visit) => visit.incident_id));
+    setSelected((current) => new Set([...current].filter((id) => listed.has(id))));
+  }, [visits, initialSelection, selectionKey]);
 
   async function run(objectIds, body, key, path = "tags") {
     setBusy(key);
@@ -356,29 +361,42 @@ function VisitGrid({ classifier, classes, visits, cameraName, timeZone, initialS
 /** A paged listing that loads more as its end scrolls into view. */
 function usePagedListing(path) {
   const [listing, setListing] = useState(null);
-  const [limit, setLimit] = useState(PAGE_SIZE);
+  // Visits wanted so far: scrolling asks for more, fetched by offset in pages of
+  // at most MAX_PAGE, so every visit can be reached (a wrong tag past the newest
+  // hundred can still be found and removed).
+  const [wanted, setWanted] = useState(PAGE_SIZE);
   const [error, setError] = useState("");
   const sentinel = useRef(null);
+  const latest = useRef(0);
   const load = useCallback(async () => {
+    const request = ++latest.current;
+    const separator = path.includes("?") ? "&" : "?";
     try {
-      setListing(await call(`${path}${path.includes("?") ? "&" : "?"}limit=${limit}`));
+      const pages = [];
+      for (let offset = 0; offset < wanted; offset += MAX_PAGE) {
+        const page = await call(`${path}${separator}limit=${Math.min(MAX_PAGE, wanted - offset)}&offset=${offset}`);
+        pages.push(page);
+        if (!page.has_more) break;
+      }
+      if (request !== latest.current) return; // a newer load (a tag, more scrolling) supersedes this one
+      setListing(mergeVisitPages(pages));
       setError("");
     } catch (reason) {
-      setError(reason.message);
+      if (request === latest.current) setError(reason.message);
     }
-  }, [path, limit]);
+  }, [path, wanted]);
   useEffect(() => { void load(); }, [load]);
   // Re-observed after every response, so a page that added no cards still asks for the next.
   useEffect(() => {
     const element = sentinel.current;
-    if (!element || !listing?.has_more || limit >= MAX_PAGE) return undefined;
+    if (!element || !listing?.has_more) return undefined;
     const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) setLimit((current) => Math.min(MAX_PAGE, current + PAGE_SIZE));
+      if (entries.some((entry) => entry.isIntersecting)) setWanted((current) => Math.max(current, listing.visits.length) + PAGE_SIZE);
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, [listing, limit]);
-  const more = listing?.has_more && limit < MAX_PAGE ? <div ref={sentinel} className="people-more">Loading more…</div> : null;
+  }, [listing]);
+  const more = listing?.has_more ? <div ref={sentinel} className="people-more">Loading more…</div> : null;
   return { listing, setListing, load, error, more };
 }
 
@@ -402,16 +420,21 @@ function ReviewTab({ classifier, classes, cameraName, timeZone, onChanged, onCou
   </section>;
 }
 
-function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, request }) {
+function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, request, onRequestConsumed }) {
   const [query, setQuery] = useState(request?.query || "");
   const [classKey, setClassKey] = useState(request?.classKey || "");
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const search = useCallback(async (text) => {
+  // Searches can overlap (Find more while one runs, a tag's search again): only
+  // the latest may show its results, or a stale query's visits would sit under
+  // the newer query and target class.
+  const latest = useRef(0);
+  const search = useCallback(async (text, { fresh = true } = {}) => {
     const value = text.trim();
     if (!value) return;
+    const request = ++latest.current;
     setBusy(true);
     try {
       const found = await call("/api/semantic-search", {
@@ -421,14 +444,18 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
       const grouped = ids.length
         ? await call(`/api/object-classifiers/${encodeURIComponent(classifier.key)}/visits`, { method: "POST", body: { observation_ids: ids } })
         : { visits: [] };
+      if (request !== latest.current) return;
       // Already tagged or ignored: answered, so not offered again.
       const { visits, hidden } = withoutAnswered(grouped.visits);
-      setResult({ query: value, hits: ids.length, visits, hidden });
+      // A new search starts from its default ticks; the same one run again after
+      // a tag keeps the user's (selection stays the same key).
+      setResult((current) => ({ query: value, hits: ids.length, visits, hidden,
+        selection: fresh || !current ? request : current.selection }));
       setError("");
     } catch (reason) {
-      setError(reason.message);
+      if (request === latest.current) setError(reason.message);
     } finally {
-      setBusy(false);
+      if (request === latest.current) setBusy(false);
     }
   }, [classifier.key, classifier.labels]);
   // "Find more" on the strip: search for that class at once, once per click (a tag
@@ -440,11 +467,13 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
     setQuery(request.query);
     setClassKey(request.classKey || "");
     void searchRef.current(request.query);
-  }, [request]);
+    // Once per click: a return to this tab must not run it again over a newer search.
+    onRequestConsumed?.();
+  }, [request, onRequestConsumed]);
 
   async function tagged(tagResult) {
     onChanged(tagResult.classifier);
-    await search(result.query); // the same hits again, each with its new tag
+    await search(result.query, { fresh: false }); // the same hits again, each with its new tag
   }
   const target = classes.find((item) => item.key === classKey);
   return <section>
@@ -460,7 +489,7 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
         {tickedText(result.visits, target)}
       </p>}
       <VisitGrid classifier={classifier} classes={classes} visits={result.visits} cameraName={cameraName} timeZone={timeZone}
-        initialSelection={defaultSelection} defaultClass={classKey} onTagged={tagged}
+        initialSelection={defaultSelection} selectionKey={result.selection} defaultClass={classKey} onTagged={tagged}
         empty={result.hidden ? "Everything this search found is already tagged or ignored. Try other words." : "No visits matched. Try other words."} />
     </> : null}
   </section>;
@@ -575,6 +604,7 @@ export function ClassifierPage({ timeZone, canEdit = true }) {
     poke(); // a tag schedules a retrain: show its countdown now
   }, [poke]);
 
+  const consumeSearchRequest = useCallback(() => setSearchRequest(null), []);
   const status = useTrainingControls({ classifier, training, timeZone }); // before any return: it holds hooks
   if (!canEdit || forbidden) {
     return <main className="people-page"><p className="settings-help" role="alert"><CircleAlert size={14} /> {error || "Only administrators can train classifiers."}</p></main>;
@@ -616,7 +646,7 @@ export function ClassifierPage({ timeZone, canEdit = true }) {
     <OpenIncidentContext.Provider value={openIncident}>
       {!classifier ? <p className="settings-help">No classifier is set up.</p>
         : tab === "review" ? <ReviewTab key={classifier.key} {...props} onCount={setReviewCount} />
-          : tab === "search" ? <SearchTab key={classifier.key} {...props} request={searchRequest} />
+          : tab === "search" ? <SearchTab key={classifier.key} {...props} request={searchRequest} onRequestConsumed={consumeSearchRequest} />
             : <TaggedTab key={`${classifier.key}:${shownTagged}`} {...props} classKey={shownTagged} />}
     </OpenIncidentContext.Provider>
     {previewReady ? <EventOverlay livePreview cameraNameById={{ get: cameraName }} event={selectedEvent} events={[selectedEvent]}

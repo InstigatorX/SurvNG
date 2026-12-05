@@ -219,9 +219,10 @@ export function CorrectPanel({ incident, object, objects, cameraName, timeZone, 
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected_revision: incident.revision, ...body }),
       }));
       if (response.status === 409) throw new Error("This incident changed. Its latest evidence is loading; review it and try again.");
-      if (response.status === 422 && request) {
-        // Several reasons answer 422 (no Smart Search pictures yet, a classifier for
-        // another label): say the server's, as the Classifier page does.
+      if (!response.ok && request) {
+        // A tag is refused for many reasons (no Smart Search pictures yet, Smart
+        // Search not loaded, a classifier for another label or one since removed):
+        // say the server's, as the Classifier page does.
         const payload = await response.json().catch(() => ({}));
         throw new Error(`This object cannot be tagged: ${apiErrorDetail(payload, "the server refused the tag")}.`);
       }

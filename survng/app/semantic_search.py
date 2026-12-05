@@ -1726,6 +1726,8 @@ class SemanticIndex:
         deleted = max(0, int(cursor.rowcount or 0))
         if deleted:
             self._record_cache_mutation(identity, force_rebuild=True)
+            # No event ids: every event of the generation may have lost vectors.
+            self._notify_write_listeners(identity, ())
         return deleted
 
     def delete_event(

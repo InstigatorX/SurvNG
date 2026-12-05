@@ -19,7 +19,7 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { compactDesktopNavigation, DESKTOP_PRIMARY_WORKSPACES, MOBILE_PRIMARY_WORKSPACES, workspaceDefinition, workspaceHref } from "../workspaceNavigation.mjs";
+import { compactDesktopNavigation, desktopWorkspacesFor, MOBILE_PRIMARY_WORKSPACES, workspaceDefinition, workspaceHref } from "../workspaceNavigation.mjs";
 import { appUrl, recordingsHref } from "../shared/api.js";
 import { useModalFocus } from "../shared/hooks.js";
 import { RecordingHealthBar } from "./RecordingHealthBar.jsx";
@@ -131,7 +131,7 @@ export function Shell({ page, theme, textSize = "default", interfaceFont = "inte
       WORKSPACE_ICONS[id],
     ];
   };
-  const workspaceLinks = [...DESKTOP_PRIMARY_WORKSPACES, ...(session?.user?.role === "viewer" ? [] : ["admin"])].map(workspaceLink);
+  const workspaceLinks = desktopWorkspacesFor(session?.user?.role).map(workspaceLink);
   const mobileLinks = MOBILE_PRIMARY_WORKSPACES.filter((id) => id !== "more").map(workspaceLink);
   const mobilePrimaryIds = new Set(MOBILE_PRIMARY_WORKSPACES.filter((id) => id !== "more"));
   const moreLinks = workspaceLinks.filter(([id]) => !mobilePrimaryIds.has(id));

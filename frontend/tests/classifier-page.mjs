@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   IGNORED, addProgressSample, classifierSections, countdownText, liveStatus, trainingBar, visitCrops, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
-  selectedObjectIds, tickedText, timeLeftText, trainingStatusLine, visitErrors, visitObjectIds, visitState, withoutAnswered, withoutTagged,
+  mergeVisitPages, selectedObjectIds, tickedText, timeLeftText, trainingStatusLine, visitErrors, visitObjectIds, visitState, withoutAnswered, withoutTagged,
 } from "../src/classifierPage.mjs";
 
 const CLASSES = [{ key: "ups", label: "UPS" }, { key: "fedex", label: "FedEx" }];
@@ -168,5 +168,12 @@ assert.equal(tickedText([fresh], CLASSES[0]), " · ticked: untick any that are n
 assert.equal(tickedText([sibling]), " · none ticked: each has another object already answered");
 assert.equal(tickedText([fresh, sibling]), " · 1 ticked (the rest have another object already answered): untick any that are wrong");
 assert.equal(tickedText([]), "");
+
+// Paged listings: visits in order, each incident once, the last page's total.
+assert.deepEqual(mergeVisitPages([
+  { total: 3, has_more: true, visits: [{ incident_id: "a" }, { incident_id: "b" }] },
+  { total: 3, has_more: false, visits: [{ incident_id: "b" }, { incident_id: "c" }] },
+]), { total: 3, has_more: false, visits: [{ incident_id: "a" }, { incident_id: "b" }, { incident_id: "c" }] });
+assert.deepEqual(mergeVisitPages([]), { total: 0, has_more: false, visits: [] });
 
 console.log("classifier page tests passed");
