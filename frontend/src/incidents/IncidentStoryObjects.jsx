@@ -176,7 +176,8 @@ export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCor
       </li>)}
     </ol> : null}
     {similar ? <VisualSimilarIncidents active anchorEventId={Number(object.source_event_id)} objectIndex={object.object_index} objectLabel={object.label}
-      trackId={objectBestObservation(object)?.track_id ?? null} cameraNameById={{ get: cameraName }} timeZone={timeZone}
+      trackId={objectBestObservation(object)?.track_id ?? null} anchorAt={object.first_seen_at || objectBestObservation(object)?.captured_at || null}
+      cameraNameById={{ get: cameraName }} timeZone={timeZone}
       onSelect={(row) => onOpenEvent?.(row?.id ?? row?.event_id)} onClear={() => setSimilar(false)} /> : null}
   </section>;
 }

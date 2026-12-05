@@ -1525,6 +1525,25 @@ p {
   color: var(--danger);
 }
 
+.incident-visual-similar-note {
+  display: block;
+  color: var(--muted);
+}
+
+.incident-visual-similar-further {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 10px;
+  color: var(--muted);
+}
+
+.incident-visual-similar-further p {
+  flex-basis: 100%;
+  margin: 0;
+}
+
 .incident-visual-similar-card small {
   display: flex;
   flex-wrap: wrap;
@@ -10124,6 +10143,23 @@ html.zone-vertex-dragging .zone-canvas-media circle {
   border-color: var(--line);
   background: var(--panel-soft);
   color: var(--text);
+}
+
+.semantic-search-period {
+  min-height: 44px;
+  border: 1px solid var(--line);
+  background: var(--panel-soft);
+  color: var(--text);
+  padding: 0 8px;
+}
+
+.semantic-search-older-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
 }
 
 .semantic-search-results {

@@ -21,7 +21,7 @@ import { useAppEvents } from "../shared/events.js";
 import { usePollingData, useIncidentDetails } from "../shared/polling.js";
 import { IncidentListItem, IncidentObjectIcon, EventOverlay } from "../shared/evidence.jsx";
 import { PersonAttributeChips, PersonAttributeGroups, personAttributeChipKeys, personAttributeChipText, personAttributeGroupsWithSelection } from "../search/PersonAttributes.jsx";
-import { availableSemanticAttributes, mergeSemanticAttributeLabels, normalizeSemanticAttributes, semanticAttributeGroups, semanticAttributeLabels, semanticAttributesSettled, semanticSearchSummary, toggleSemanticAttribute } from "../semanticSearchState.mjs";
+import { availableSemanticAttributes, mergeSemanticAttributeLabels, normalizeSemanticAttributes, semanticAttributeGroups, semanticAttributeLabels, semanticAttributesSettled, semanticSearchSummary, toggleSemanticAttribute, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead } from "../semanticSearchState.mjs";
 import "./mobile-incidents.css";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
@@ -1063,6 +1063,13 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     );
   }
 
+  // Days before the server's in-memory window are read from the database.
+  const semanticOlderNote = semanticIncidentQuery.trim() || semanticIncidentActive
+    ? semanticOlderReadText(
+      semanticSearchOlderRead(semanticStatus, zonedDateSecondToEpoch(incidentWindowStart, 0, timeZone) * 1000),
+      (ms) => semanticHorizonDate(ms, timeZone),
+    )
+    : "";
   const semanticIncidentControl = (
     <div className={`incident-semantic-search ${semanticIncidentActive ? "active" : ""} ${semanticIncidentError ? "error" : ""}`}>
       <form onSubmit={runSemanticIncidentSearch} role="search" aria-label="Semantic incident search">
@@ -1072,6 +1079,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         {semanticIncidentActive ? <button type="button" className="secondary" onClick={resetSemanticIncidentSearch} aria-label="Reset semantic incident search">Reset</button> : null}
       </form>
       {semanticIncidentError ? <small>{semanticIncidentError}</small> : semanticIncidentActive ? <small>Showing visual matches for {semanticSearchSummary(semanticIncidentActiveQuery, incidentAttributes, attributeLabels)} using the selected {incidentRangeActive ? "days" : "day"} and filters.</small> : null}
+      {semanticOlderNote && !semanticIncidentError ? <small className="incident-semantic-older-note">{semanticOlderNote}</small> : null}
     </div>
   );
 

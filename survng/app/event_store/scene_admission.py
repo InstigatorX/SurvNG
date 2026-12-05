@@ -100,6 +100,9 @@ class EventStoreSceneAdmissionMixin:
             groups[(at, "event_notice")] = []
         samples = []
         frame_metadata = {}
+        # Saved scene_observations samples carry observation_refs instead of
+        # copies (scene_sample_refs); from any sample, only identity, time,
+        # source, status and metadata are read here.
         for item in objects:
             batches = item.get("samples", []) if item.get("status") == "scene_observations" else item.get("object_tracking", {}).get("scene_samples", []) if item.get("status") == "object_tracking" else []
             for sample in batches:

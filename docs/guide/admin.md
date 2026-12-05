@@ -78,6 +78,19 @@ structured logging extras are not exposed. The default socket is
 owner (or root). Use `--observability-socket /absolute/path.sock` when starting
 SurvNG if your service needs a different runtime directory.
 
+Smart Search scores the last `semantic_search.search_cache_days` (default 30)
+of vectors from memory. A search reaching further back also reads the older
+vectors from the database and takes longer; `search_cache` in
+`/api/semantic-search/status` shows the window's start, how many vectors are
+older, and an estimate of the time to read them. `0` keeps every vector in
+memory, within the cache's fixed memory limit. Smart Search, the Classifier's
+search and the Incidents page choose how far back to search, defaulting to the
+window. "Similar" on an incident and the timeline's frame search first search
+the window and offer **Search further back**, which reads the older vectors
+and merges what it finds into the list by score. When the incident or frame
+they start from is itself older than the window, they search all history
+straight away.
+
 ## Database retention
 
 Recording and snapshot retention expire media files, but the working data

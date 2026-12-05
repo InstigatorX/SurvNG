@@ -51,7 +51,7 @@ import { expectedTimelineCameras, filteredTimelineCameras, invalidateTimelineIde
 import { SpeechSearchWorkspace } from "../search/SpeechSearchResults.jsx";
 import { speechSearchMode } from "../speechSettings.mjs";
 import { PersonAttributeChips, PersonAttributeGroups } from "../search/PersonAttributes.jsx";
-import { addSemanticSearchHistory, availableSemanticAttributes, mergeSemanticAttributeLabels, semanticAttributesSettled, clearSemanticSearchSession, normalizeSemanticAttributes, readSemanticSearchHistory, readSemanticSearchSession, semanticAttributeGroups, semanticAttributeLabels, semanticSearchResultsForCamera, semanticSearchSummary, toggleSemanticAttribute, writeSemanticSearchHistory, writeSemanticSearchSession } from "../semanticSearchState.mjs";
+import { addSemanticSearchHistory, availableSemanticAttributes, mergeSemanticAttributeLabels, semanticAttributesSettled, clearSemanticSearchSession, normalizeSemanticAttributes, readSemanticSearchHistory, readSemanticSearchSession, semanticAttributeGroups, semanticAttributeLabels, semanticSearchResultsForCamera, semanticSearchSummary, toggleSemanticAttribute, writeSemanticSearchHistory, writeSemanticSearchSession, effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchStartMs, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt, semanticReadEstimate, visualSearchWindow } from "../semanticSearchState.mjs";
 import {
   clearVisualSearchTrail,
   readVisualSearchTrail,
@@ -65,6 +65,7 @@ import {
   semanticSearchResultImageUrl,
   visualFrameCropFromPoints,
   visualFrameSearchRequest,
+  mergeVisualSearchPeriods,
 } from "../visualSearch.mjs";
 import { appPathname, appUrl, mediaUrl, incidentRecordingContext, recordingsHref, fetch } from "../shared/api.js";
 import { incidentOpenedFromHref, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom } from "../incidentNavigation.mjs";
@@ -478,14 +479,17 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     [initialQuery],
   );
   const initialMode = speechSearchMode(initialQuery.get("mode"));
+  // Days to search back (0: all time); null until chosen: the server's window.
+  const initialPeriod = normalizeSemanticSearchPeriod(initialQuery.get("days"));
   const restoredSearch = useMemo(
-    () => (initialMode === "visual" ? readSemanticSearchSession(sessionStorage, initialQueryText, initialCameraId, initialAttributes) : null),
-    [initialAttributes, initialCameraId, initialMode, initialQueryText, sessionStorage],
+    () => (initialMode === "visual" ? readSemanticSearchSession(sessionStorage, initialQueryText, initialCameraId, initialAttributes, initialPeriod) : null),
+    [initialAttributes, initialCameraId, initialMode, initialPeriod, initialQueryText, sessionStorage],
   );
   const [mode, setMode] = useState(initialMode);
   const [speechStatus, setSpeechStatus] = useState(null);
   const [cameras, setCameras] = useState([]);
   const [cameraId, setCameraId] = useState(initialCameraId);
+  const [period, setPeriod] = useState(() => initialPeriod ?? restoredSearch?.period ?? null);
   const [query, setQuery] = useState(initialQueryText);
   const [submittedQuery, setSubmittedQuery] = useState(initialQueryText);
   const [attributes, setAttributes] = useState(initialAttributes);
@@ -493,6 +497,9 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   // The latest committed filters, for reverting after a failed search
   // without a stale closure.
   const submittedAttributesRef = useRef(initialAttributes);
+  // The period choice of the search on screen, restored when a search for
+  // another period fails.
+  const submittedPeriodRef = useRef(initialPeriod ?? restoredSearch?.period ?? null);
   // Set when a search was refused because attributes were not offered yet:
   // once they settle, search again with whatever the inputs then show (so
   // later edits, Reset or a removed chip are respected). Any newer search,
@@ -536,6 +543,15 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     ? status.attributes.detail || "Person attributes need a new calibration."
     : "";
   const submittedSummary = semanticSearchSummary(submittedQuery, submittedAttributes, displayAttributeLabels);
+  const searchPeriod = effectiveSemanticSearchPeriod(period, status);
+  const noteNow = Date.now();
+  // Only with something to search: the note is about this search's time.
+  const olderReadNote = query.trim() || attributes.length || results.length
+    ? semanticOlderReadText(
+      semanticSearchOlderRead(status, semanticSearchStartMs(searchPeriod, noteNow, status), noteNow),
+      (ms) => semanticHorizonDate(ms, timeZone),
+    )
+    : "";
   // Whether the offered attributes are a settled answer. While the server
   // is starting or briefly failing to encode prompts, nothing is dropped.
   const attributesSettled = semanticAttributesSettled(status);
@@ -590,6 +606,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       if (String(submittedQuery || "").trim()) params.set("q", String(submittedQuery).trim());
       if (cameraId) params.set("camera", cameraId);
       if (usable.length) params.set("attr", usable.join(","));
+      if (period !== null) params.set("days", String(period));
       window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
       return;
     }
@@ -630,6 +647,14 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     }
   }
   useEffect(() => { void loadSearchSetup(); }, []);
+  useEffect(() => {
+    // A session restored from a link without a period: the link gets it, so
+    // copying the address shares what is on screen.
+    if (initialMode !== "visual" || !restoredSearch || initialPeriod !== null) return;
+    const params = new URLSearchParams(window.location.search);
+    params.set("days", String(restoredSearch.period));
+    window.history.replaceState(null, "", appUrl(`/search?${params.toString()}`));
+  }, []);
   useEffect(() => {
     // While attributes are not settled (Smart Search starting, or prompt
     // encoding briefly failing), check again so filters settle on their own.
@@ -681,8 +706,13 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     activeRequest?.abort();
   }, []);
 
-  async function runSearch(event, requestedQuery = query, requestedCameraId = cameraId, requestedAttributes = attributes) {
+  async function runSearch(event, requestedQuery = query, requestedCameraId = cameraId, requestedAttributes = attributes, requestedPeriod = period) {
     event?.preventDefault();
+    // The days actually searched; recorded as the period of the results, so
+    // the select, link and restored session say what they cover even if the
+    // server's default changes later.
+    const searchedPeriod = effectiveSemanticSearchPeriod(requestedPeriod, status);
+    const startAt = semanticSearchStartAt(searchedPeriod, Date.now(), status);
     const searchQuery = String(requestedQuery || "").trim();
     const searchCameraId = String(requestedCameraId || "");
     const searchAttributes = attributesSettled
@@ -701,7 +731,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     try {
       const response = await fetch("/api/semantic-search", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: searchQuery, camera_ids: searchCameraId ? [searchCameraId] : [], attributes: searchAttributes, limit: 100 }),
+        body: JSON.stringify({ query: searchQuery, camera_ids: searchCameraId ? [searchCameraId] : [], attributes: searchAttributes, limit: 100, ...(startAt ? { start_at: startAt } : {}) }),
         signal: controller.signal,
       });
       const payload = await response.json();
@@ -716,7 +746,9 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       setSubmittedAttributes(searchAttributes);
       committedSearchRef.current = true;
       setResultsCameraId(searchCameraId);
-      writeSemanticSearchSession(sessionStorage, { query: searchQuery, cameraId: searchCameraId, attributes: searchAttributes, results: nextResults });
+      setPeriod(searchedPeriod);
+      submittedPeriodRef.current = searchedPeriod;
+      writeSemanticSearchSession(sessionStorage, { query: searchQuery, cameraId: searchCameraId, attributes: searchAttributes, period: searchedPeriod, results: nextResults });
       setSearchHistory((current) => {
         const next = addSemanticSearchHistory(current, {
           query: searchQuery,
@@ -731,6 +763,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       if (searchQuery) params.set("q", searchQuery);
       if (searchCameraId) params.set("camera", searchCameraId);
       if (searchAttributes.length) params.set("attr", searchAttributes.join(","));
+      params.set("days", String(searchedPeriod));
       window.history.replaceState(null, "", appUrl(`/search?${params.toString()}`));
     } catch (reason) {
       if (reason?.name !== "AbortError") {
@@ -746,6 +779,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
         } else {
           setCameraId(resultsCameraId);
           setAttributes(submittedAttributesRef.current);
+          setPeriod(submittedPeriodRef.current);
           // Attributes the page thought were offered were refused: the
           // server changed (calibration replaced, restart). Check once so
           // the settled-state rules can update the filters.
@@ -773,6 +807,8 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     setAttributes([]);
     setSubmittedAttributes([]);
     setCameraId("");
+    setPeriod(null);
+    submittedPeriodRef.current = null;
     setResultsCameraId("");
     setResults([]);
     setError("");
@@ -784,8 +820,9 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   function clearSearchResults() {
     retryWhenSettledRef.current = false;
     committedSearchRef.current = false;
-    // The kept camera is now what a failed later search reverts to.
+    // The kept camera and period are now what a failed later search reverts to.
     setResultsCameraId(cameraId);
+    submittedPeriodRef.current = period;
     searchRequestRef.current?.abort();
     searchRequestRef.current = null;
     setLoading(false);
@@ -797,6 +834,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     clearSemanticSearchSession(sessionStorage);
     const params = new URLSearchParams();
     if (cameraId) params.set("camera", cameraId);
+    if (period !== null) params.set("days", String(period));
     window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
   }
 
@@ -814,6 +852,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       if (submittedQuery) params.set("q", submittedQuery);
       if (cameraId) params.set("camera", cameraId);
       if (submittedAttributes.length) params.set("attr", submittedAttributes.join(","));
+      if (period !== null) params.set("days", String(period));
       window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
     }
   }
@@ -830,6 +869,26 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     const committedQuery = String((retrying ? query : submittedQuery || query) || "").trim();
     const committedAttributes = retrying ? attributes : submittedAttributes;
     if (committedQuery || committedAttributes.length) void runSearch(null, committedQuery, selectedCameraId, committedAttributes);
+  }
+
+  function selectPeriod(nextPeriod) {
+    if (loading) return;
+    const chosen = normalizeSemanticSearchPeriod(nextPeriod);
+    setPeriod(chosen);
+    // Like the camera list: a search on screen is run again for the new period.
+    const retrying = retryWhenSettledRef.current;
+    const committedQuery = String((retrying ? query : submittedQuery || query) || "").trim();
+    const committedAttributes = retrying ? attributes : submittedAttributes;
+    if (committedQuery || committedAttributes.length) void runSearch(null, committedQuery, cameraId, committedAttributes, chosen);
+    // Nothing on screen: this choice is what a failed later search keeps,
+    // and the link keeps it.
+    else if (!results.length) {
+      submittedPeriodRef.current = chosen;
+      const params = new URLSearchParams();
+      if (cameraId) params.set("camera", cameraId);
+      if (chosen !== null) params.set("days", String(chosen));
+      window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
+    }
   }
 
   function toggleAttribute(key) {
@@ -856,6 +915,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     setError("");
     setQuery(submittedQuery);
     setCameraId(resultsCameraId);
+    setPeriod(submittedPeriodRef.current);
     setAttributes(committedAttributes);
   }
 
@@ -910,8 +970,9 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       initialQuery={initialMode === "speech" ? initialQueryText : ""}
       disabledReason={speechStatus && !speechStatus.enabled ? "Speech detection is turned off. Past transcripts remain searchable until retention removes them." : ""}
     /> : <section className="semantic-search-workspace">
-      <form onSubmit={runSearch} className="semantic-search-form"><Search size={20} /><input value={query} onChange={(event) => setQuery(event.target.value)} disabled={loading} placeholder='Try “person in a red jacket” or “white delivery truck”' aria-label="Describe what to find" autoFocus /><div className="semantic-search-actions"><button type="button" className="secondary" onClick={resetSearch} disabled={!query && !cameraId && !attributes.length && !results.length && !error}>Reset</button><button type="submit" disabled={loading || (!query.trim() && !attributes.length)}>{loading ? "Searching…" : "Search"}</button></div></form>
+      <form onSubmit={runSearch} className="semantic-search-form"><Search size={20} /><input value={query} onChange={(event) => setQuery(event.target.value)} disabled={loading} placeholder='Try “person in a red jacket” or “white delivery truck”' aria-label="Describe what to find" autoFocus /><div className="semantic-search-actions"><select className="semantic-search-period" value={searchPeriod} onChange={(event) => selectPeriod(event.target.value)} disabled={loading} aria-label="Search period">{semanticSearchPeriods(status, period).map((days) => <option key={days} value={days}>{semanticSearchPeriodLabel(days)}</option>)}</select><button type="button" className="secondary" onClick={resetSearch} disabled={!query && !cameraId && period === null && !attributes.length && !results.length && !error}>Reset</button><button type="submit" disabled={loading || (!query.trim() && !attributes.length)}>{loading ? "Searching…" : "Search"}</button></div></form>
       <div className="search-results-heading" aria-live="polite"><strong>{loading ? "Searching…" : results.length ? `${visibleResults.length} visual matches${submittedSummary ? ` for ${submittedSummary}` : ""}` : "Visual matches"}</strong>{resultsCameraId ? <small>{cameras.find((camera) => camera.id === resultsCameraId)?.name || resultsCameraId}</small> : submittedSummary ? <small>All cameras</small> : null}</div>
+      {olderReadNote ? <p className="semantic-search-older-note"><Clock3 size={14} aria-hidden="true" />{olderReadNote}</p> : null}
       {error ? <div className="semantic-search-error"><CircleAlert size={17} />{error}</div> : null}
       <div className="semantic-search-results">
         {visibleResults.map((result) => {
@@ -1043,6 +1104,10 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   const [frameSearchQueryEpoch, setFrameSearchQueryEpoch] = useState(null);
   const [frameSearchLoading, setFrameSearchLoading] = useState(false);
   const [frameSearchError, setFrameSearchError] = useState("");
+  // After a search within Smart Search's window: what to send to search the
+  // time before it ({ query, startAt, windowDays, older, loading, error }),
+  // then { done: true }; null when the search already covered all time.
+  const [frameSearchFurther, setFrameSearchFurther] = useState(null);
 
   useEffect(() => () => {
     frameSearchRequestRef.current?.abort();
@@ -1358,6 +1423,15 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     };
   }, [frameSearchResults.length, frameSearchQueryImageUrl, frameSearchQueryEpoch, timeZone]);
   const showForensicPanel = frameSearchResults.length > 0;
+  const frameSearchFurtherOffered = Boolean(frameSearchFurther) && !frameSearchFurther.done;
+  const frameSearchFurtherEstimate = semanticReadEstimate(frameSearchFurther?.older?.seconds);
+  // A frame from before the window searches all time, which takes longer.
+  const frameSearchPlan = frameSearchLoading && Number.isFinite(frameSearchEpoch)
+    ? visualSearchWindow(semanticStatus, frameSearchEpoch * 1000)
+    : null;
+  const frameSearchSlowNote = frameSearchPlan && !frameSearchPlan.startAt
+    ? semanticOlderReadText(frameSearchPlan.older, (ms) => semanticHorizonDate(ms, timeZone))
+    : "";
 
   useAppEvents(({ type, data }) => {
     if (type !== "identity_update") return;
@@ -2605,6 +2679,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     frameSearchRequestRef.current?.abort();
     frameSearchRequestRef.current = null;
     setFrameSearchResults([]);
+    setFrameSearchFurther(null);
     setTrailEventIds([]);
     setTrailMeta(null);
     clearVisualSearchTrail(window.sessionStorage);
@@ -2630,6 +2705,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     setFrameSearchImageBounds(null);
     setFrameSearchImageReady(false);
     setFrameSearchResults([]);
+    setFrameSearchFurther(null);
     setFrameSearchQueryImageUrl("");
     setFrameSearchQueryEpoch(null);
     setTrailEventIds([]);
@@ -2700,18 +2776,14 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     const request = controller.signal;
     setFrameSearchLoading(true);
     setFrameSearchError("");
+    const plan = visualSearchWindow(semanticStatus, frameSearchEpoch * 1000);
+    const query = { cameraId: activeCameraId, epoch: frameSearchEpoch, source, crop: frameSearchCrop };
     try {
       const response = await fetch("/api/semantic-search/visual-frame", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: request,
-        body: JSON.stringify(visualFrameSearchRequest({
-          cameraId: activeCameraId,
-          epoch: frameSearchEpoch,
-          source,
-          crop: frameSearchCrop,
-          limit: 24,
-        })),
+        body: JSON.stringify(visualFrameSearchRequest({ ...query, startAt: plan.startAt, limit: 24 })),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
@@ -2737,6 +2809,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       }
       setFrameSearchQueryEpoch(frameSearchEpoch);
       setFrameSearchResults(results);
+      setFrameSearchFurther(plan.windowDays > 0
+        ? { query, startAt: plan.startAt, windowDays: plan.windowDays, older: plan.older, loading: false, error: "" }
+        : null);
       setTrailEventIds(nextTrail.eventIds);
       setTrailMeta(nextTrail);
       setInvestigationOpen(true);
@@ -2746,7 +2821,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       setFrameSearchImageBounds(null);
       setFrameSearchImageReady(false);
       if (!results.length) {
-        setTrailNotice("No similar indexed incidents found.");
+        setTrailNotice(plan.windowDays > 0
+          ? `No similar indexed incidents in the last ${plan.windowDays} days.`
+          : "No similar indexed incidents found.");
       } else {
         setTrailNotice("");
       }
@@ -2759,6 +2836,45 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
         frameSearchRequestRef.current = null;
         setFrameSearchLoading(false);
       }
+    }
+  }
+
+  // The time before Smart Search's window, merged into the results by score.
+  async function searchFrameFurtherBack() {
+    const further = frameSearchFurther;
+    if (!further || further.loading || further.done) return;
+    frameSearchRequestRef.current?.abort();
+    const controller = new AbortController();
+    frameSearchRequestRef.current = controller;
+    setFrameSearchFurther({ ...further, loading: true, error: "" });
+    try {
+      const response = await fetch("/api/semantic-search/visual-frame", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify(visualFrameSearchRequest({ ...further.query, endAt: further.startAt, limit: 24 })),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(apiErrorDetail(payload, `Frame search failed (${response.status})`));
+      }
+      if (frameSearchRequestRef.current !== controller) return;
+      const results = mergeVisualSearchPeriods(frameSearchResults, Array.isArray(payload.results) ? payload.results : [], 24);
+      const nextTrail = writeVisualSearchTrail(window.sessionStorage, {
+        eventIds: results.map((result) => Number(result?.event?.id)).filter((eventId) => Number.isInteger(eventId) && eventId > 0),
+        hits: results,
+        queryMode: "visual",
+      });
+      setFrameSearchResults(results);
+      setTrailEventIds(nextTrail.eventIds);
+      setTrailMeta(nextTrail);
+      setFrameSearchFurther({ done: true });
+      setTrailNotice(results.length ? "" : "No similar indexed incidents found.");
+    } catch (error) {
+      if (error?.name === "AbortError" || frameSearchRequestRef.current !== controller) return;
+      setFrameSearchFurther({ ...further, loading: false, error: error.message || "Unable to search further back." });
+    } finally {
+      if (frameSearchRequestRef.current === controller) frameSearchRequestRef.current = null;
     }
   }
 
@@ -3442,6 +3558,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
                 <small>Drag around the person, vehicle, or object to match.</small>
                 {frameSearchCrop ? <canvas ref={frameSearchCropPreviewRef} width="176" height="121" aria-label="Selected crop preview" /> : null}
                 {frameSearchError ? <p>{frameSearchError}</p> : null}
+                {frameSearchSlowNote ? <small>{frameSearchSlowNote}</small> : null}
                 <footer>
                   <span>{semanticStatusLabel}</span>
                   <button type="button" className="primary" disabled={!frameSearchCrop || frameSearchLoading || !semanticReady} onClick={submitFrameSearch}>{frameSearchLoading ? "Searching…" : "Find similar"}</button>
@@ -3592,10 +3709,33 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
               </div>
             </aside>
           ) : null}
-          {frameSearchResults.length ? (
+          {frameSearchResults.length || frameSearchFurther ? (
             <section className="recordings-related-events recording-frame-search-results" aria-label="Find similar results">
-              <header><strong>Find similar</strong><span>{frameSearchResults.length} matches</span></header>
+              <header>
+                <strong>Find similar</strong>
+                <span aria-live="polite">{frameSearchResults.length} matches</span>
+                {frameSearchFurtherOffered ? (
+                  <div className="recording-frame-search-further">
+                    {frameSearchFurther.error
+                      ? <small className="error" role="alert" title={frameSearchFurther.error}>{frameSearchFurther.error}</small>
+                      : <small>Last {frameSearchFurther.windowDays} days</small>}
+                    <button type="button" onClick={searchFrameFurtherBack} disabled={frameSearchFurther.loading}>
+                      {frameSearchFurther.loading
+                        ? "Searching further back…"
+                        : `Search further back${frameSearchFurtherEstimate ? ` (${frameSearchFurtherEstimate})` : ""}`}
+                    </button>
+                  </div>
+                ) : null}
+                {!frameSearchResults.length ? <button type="button" onClick={exitForensicMode}>Clear</button> : null}
+              </header>
               <div className="recordings-v2-events recording-frame-search-results-grid">
+                {!frameSearchResults.length ? (
+                  <p className="recording-frame-search-empty">
+                    {frameSearchFurtherOffered
+                      ? `No similar indexed incidents in the last ${frameSearchFurther.windowDays} days.`
+                      : "No similar indexed incidents found."}
+                  </p>
+                ) : null}
                 {frameSearchResults.map((result) => {
                   const item = result.event || {};
                   const cameraName = cameras.find((camera) => camera.id === item.camera_id)?.name || item.camera_id;

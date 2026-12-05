@@ -710,6 +710,36 @@
   padding: 2px 5px;
 }
 
+.recording-frame-search-further {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.recording-frame-search-further button {
+  white-space: nowrap;
+}
+
+.recording-frame-search-further small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recording-frame-search-further small.error {
+  color: var(--danger);
+}
+
+.recording-frame-search-empty {
+  align-self: center;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
 .recording-frame-search-results-grid {
   display: flex;
   align-items: stretch;

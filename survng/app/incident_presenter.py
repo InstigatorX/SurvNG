@@ -16,6 +16,7 @@ from pathlib import PurePath
 from typing import Any
 
 from .motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
+from .scene_sample_refs import expand_scene_samples
 from .incident_utils import (
     event_epoch,
     stable_incident_id,
@@ -94,7 +95,10 @@ def _event_row(row: dict) -> dict:
         objects = []
     if not isinstance(objects, list):
         objects = []
-    objects = [item for item in objects if isinstance(item, dict)]
+    # Clients keep seeing each scene sample's observations, as stored before
+    # samples kept ids instead of copies. The samples share the batch's
+    # observation dicts, so callers must not change them in place.
+    objects = expand_scene_samples([item for item in objects if isinstance(item, dict)], share=True)
     qualification_entry = next(
         (
             item.get("motion_qualification")
