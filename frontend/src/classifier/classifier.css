@@ -1,6 +1,6 @@
 /* Classifier page: visits of objects to tag. Tabs and spinner come from the People page styles. */
 .classifier-page { gap: 0.6rem; }
-.classifier-head { display: grid; gap: 0.5rem; }
+.classifier-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.5rem; }
 .classifier-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.75rem; }
 .classifier-title h1 { margin: 0; }
 .classifier-crumb { color: var(--muted); font-size: var(--text-sm); }
@@ -99,6 +99,121 @@
 .classifier-search input { flex: 1; }
 .classifier-summary { display: flex; align-items: center; gap: 0.3rem; margin: 0 0 0.4rem; color: var(--muted); font-size: var(--text-sm); }
 
+/* Classifier list on the left (like Admin's camera list), the selected one on the right. */
+.classifier-layout { display: grid; grid-template-columns: minmax(13rem, 15rem) minmax(0, 1fr); gap: 1.5rem; align-items: start; }
+.classifier-layout.creating { grid-template-columns: minmax(0, 1fr); }
+.classifier-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.6rem; min-width: 0; }
+.classifier-rail { align-self: stretch; display: flex; flex-direction: column; gap: 0.2rem; min-height: calc(100dvh - 6rem); padding: 0.25rem 0.75rem 0.75rem 0; border-right: 1px solid var(--line); }
+.classifier-rail-head { display: flex; align-items: baseline; justify-content: space-between; padding: 0.15rem 0.35rem 0.35rem; }
+.classifier-rail-head h2 { margin: 0; font-size: var(--text-base); }
+.classifier-rail-head span { color: var(--muted); font-size: var(--text-xs); }
+.classifier-rail-section { display: grid; gap: 0.15rem; }
+.classifier-rail-section h3 { margin: 0.45rem 0.35rem 0.1rem; color: var(--muted); font-size: var(--text-2xs); font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.classifier-rail-item { justify-content: space-between; width: 100%; min-height: 3.25rem; padding: 0.45rem 0.75rem; border-color: transparent; background: none; text-align: left; }
+.classifier-rail-item:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.classifier-rail-item.active { border-color: transparent; background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.classifier-rail-text { display: grid; gap: 0.1rem; min-width: 0; }
+.classifier-rail-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-md); }
+.classifier-rail-text small { color: var(--muted); font-size: var(--text-xs); font-weight: 500; }
+.classifier-dot { flex: none; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--good); }
+.classifier-dot.off { background: var(--muted); }
+.classifier-dot.paused { background: var(--warn, #b7791f); }
+.classifier-rail-new { margin-top: 0.75rem; }
+.classifier-rail-new, .classifier-dashed { border-style: dashed; border-color: color-mix(in srgb, var(--muted) 50%, transparent); background: none; }
+.classifier-rail-note { margin: auto 0.35rem 0; padding-top: 1rem; color: var(--muted); font-size: var(--text-xs); line-height: 1.5; }
+.classifier-rail-new.active { border-color: var(--accent); color: var(--accent); }
+
+.classifier-title { align-items: center; }
+.classifier-state-pill { padding: 0.1rem 0.55rem; border: 1px solid rgba(127, 127, 127, 0.3); border-radius: 999px; font-size: var(--text-xs); font-weight: 700; background: rgba(127, 127, 127, 0.18); color: var(--muted); }
+.classifier-state-pill.active { border-color: color-mix(in srgb, var(--good) 40%, transparent); background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+.classifier-state-pill.smart_search_off { background: color-mix(in srgb, var(--warn, #b7791f) 18%, transparent); color: var(--warn, #b7791f); }
+.classifier-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-left: auto; }
+.classifier-actions button { min-height: 2.1rem; }
+.classifier-actions button.danger { color: var(--danger); }
+.classifier-page .people-mode-tabs button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Classes and Settings tabs. */
+.classifier-manage { display: grid; gap: 0.9rem; }
+.classifier-table-wrap { position: relative; overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-solid); }
+.classifier-classes { width: 100%; min-width: 46rem; border-collapse: collapse; font-size: var(--text-sm); }
+.classifier-classes th, .classifier-classes td { padding: 0.55rem 0.7rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.classifier-classes thead th { color: var(--muted); font-size: var(--text-2xs); font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; }
+.classifier-classes tbody th { font-size: var(--text-md); }
+.classifier-classes tbody th small { display: block; color: var(--muted); font-size: var(--text-xs); font-weight: 500; }
+.classifier-classes tr:last-child > * { border-bottom: 0; }
+.classifier-prompts { color: var(--muted); max-width: 26rem; }
+.classifier-row-actions { white-space: nowrap; }
+.classifier-row-actions button { min-height: 2rem; margin: 0 0.25rem 0.25rem 0; }
+.classifier-logo-cell { display: grid; justify-items: start; gap: 0.2rem; }
+.classifier-logo-tile { display: inline-grid; place-items: center; width: 2.25rem; height: 2.25rem; min-height: 0; padding: 0; overflow: hidden; border: 0; border-radius: 6px; background: rgba(127, 127, 127, 0.16); color: var(--muted); font-size: var(--text-2xs); font-weight: 500; }
+.classifier-logo-tile img { width: 100%; height: 100%; object-fit: contain; padding: 2px; box-sizing: border-box; background: #fff; }
+.classifier-logo-cell .link-button { font-size: var(--text-2xs); }
+.classifier-add-class, .classifier-card, .classifier-archived { display: grid; gap: 0.6rem; padding: 0.9rem; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-solid); }
+.classifier-add-class { grid-template-columns: minmax(0, 14rem) minmax(0, 1fr); align-items: start; }
+.classifier-add-class h3, .classifier-add-class .classifier-form-actions { grid-column: 1 / -1; }
+.classifier-add-class h3, .classifier-card h3, .classifier-archived h3 { margin: 0; font-size: var(--text-base); }
+.classifier-archived ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.4rem; }
+.classifier-archived li { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.classifier-archived small { color: var(--muted); }
+.classifier-field { display: grid; gap: 0.3rem; font-size: var(--text-sm); }
+.classifier-field > span:first-child { color: var(--muted); font-weight: 700; }
+.classifier-field input, .classifier-field textarea { width: 100%; box-sizing: border-box; }
+.classifier-field textarea { min-height: 3.6rem; padding: 0.5rem 0.65rem; border: 1px solid var(--line); border-radius: 4px; background: var(--control); color: var(--ink); font: inherit; font-size: var(--text-md); resize: vertical; }
+.classifier-field-help { color: var(--muted); font-size: var(--text-xs); margin: 0; }
+.classifier-field-value { margin: 0; font-size: var(--text-md); }
+.classifier-field-error { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--danger); font-size: var(--text-xs); font-weight: 600; }
+.classifier-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.classifier-spacer { flex: 1; }
+.classifier-labels { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; padding: 0.3rem; border: 1px solid var(--line); border-radius: 4px; background: var(--control); }
+.classifier-labels input { flex: 1 1 8rem; min-height: 1.9rem; border: 0; background: none; }
+.classifier-label-chip { display: inline-flex; align-items: center; gap: 0.2rem; padding: 0.1rem 0.15rem 0.1rem 0.55rem; border-radius: 999px; background: color-mix(in srgb, var(--accent) 16%, transparent); font-size: var(--text-sm); font-weight: 600; }
+.classifier-label-chip button { min-height: 1.6rem; width: 1.6rem; padding: 0; border: 0; background: none; color: var(--muted); }
+.classifier-settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); gap: 0.9rem; align-items: start; }
+.classifier-facts { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 0.9rem; margin: 0; font-size: var(--text-sm); }
+.classifier-facts dt { color: var(--muted); }
+.classifier-facts dd { margin: 0; }
+.classifier-save-bar { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.6rem 0.8rem; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-solid); font-size: var(--text-sm); }
+.classifier-save-bar > span:first-child { flex: 1 1 16rem; color: var(--muted); }
+.classifier-empty { display: grid; gap: 0.6rem; justify-items: start; max-width: 34rem; }
+.classifier-empty h1, .classifier-empty p { margin: 0; }
+
+/* New classifier: steps, the step's form, and a preview or what happens next. */
+.classifier-new { display: grid; gap: 0; }
+.classifier-new-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.9rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--line); }
+.classifier-new-head h1 { margin: 0; font-size: var(--text-xl); }
+.classifier-new-body { display: grid; grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr) minmax(16rem, 21rem); align-items: stretch; min-height: calc(100dvh - 9rem); }
+.classifier-steps { list-style: none; margin: 0; padding: 1.25rem 0.9rem 1.25rem 0; display: grid; align-content: start; gap: 0.25rem; border-right: 1px solid var(--line); }
+.classifier-steps button { width: 100%; justify-content: flex-start; align-items: flex-start; gap: 0.6rem; min-height: 3rem; padding: 0.5rem 0.6rem; border-color: transparent; background: none; text-align: left; }
+.classifier-steps button:disabled { cursor: default; opacity: 0.75; }
+.classifier-steps li.active button { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 14%, transparent); opacity: 1; }
+.classifier-steps strong { display: block; font-size: var(--text-md); }
+.classifier-steps small { display: block; color: var(--muted); font-size: var(--text-xs); font-weight: 500; }
+.classifier-step-number { display: inline-grid; place-items: center; flex: none; width: 1.6rem; height: 1.6rem; border: 1px solid var(--line); border-radius: 50%; font-size: var(--text-xs); font-weight: 700; }
+.classifier-steps li.done .classifier-step-number { border-color: color-mix(in srgb, var(--good) 45%, transparent); background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+.classifier-steps li.active .classifier-step-number { border-color: var(--accent); color: var(--accent); }
+.classifier-new-main { display: flex; flex-direction: column; gap: 0.75rem; min-width: 0; padding: 1.25rem 1.5rem; }
+.classifier-new-main > h2 + .classifier-field-help { margin-top: -0.6rem; }
+.classifier-new-main h2 { margin: 0; font-size: var(--text-lg); }
+.classifier-new-nav { margin-top: auto; padding-top: 0.9rem; border-top: 1px solid var(--line); }
+.classifier-draft-class { display: grid; grid-template-columns: minmax(0, 12rem) minmax(0, 1fr) auto; gap: 0.6rem; align-items: start; padding: 0.7rem; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-solid); }
+.classifier-draft-class.previewing { border-color: color-mix(in srgb, var(--accent) 60%, transparent); }
+.classifier-draft-class { cursor: default; }
+.classifier-draft-class-actions { display: flex; gap: 0.3rem; padding-top: 1.45rem; }
+.classifier-draft-class-actions button { min-height: 2.5rem; min-width: 2.5rem; padding: 0; justify-content: center; }
+.classifier-dashed { align-self: flex-start; }
+.classifier-choice { display: grid; gap: 0.5rem; margin: 0; padding: 0; border: 0; }
+.classifier-choice label, .classifier-check { display: flex; align-items: flex-start; gap: 0.6rem; padding: 0.6rem 0.7rem; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-solid); font-size: var(--text-md); cursor: pointer; }
+.classifier-choice input, .classifier-check input { min-height: 0; margin-top: 0.2rem; }
+.classifier-choice small { display: block; color: var(--muted); font-size: var(--text-xs); }
+.classifier-new-aside { display: grid; align-content: start; gap: 0.6rem; padding: 1.25rem; border-left: 1px solid var(--line); background: var(--panel-solid); }
+.classifier-new-aside p { margin: 0; }
+.classifier-after { display: grid; gap: 0.4rem; padding-top: 0.75rem; border-top: 1px solid var(--line); }
+.classifier-new-aside > .classifier-after:first-child { padding-top: 0; border-top: 0; }
+.classifier-after h3 { font-size: var(--text-sm); }
+.classifier-new-aside h3 { margin: 0; font-size: var(--text-base); }
+.classifier-preview-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.35rem; }
+.classifier-preview-grid img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 6px; background: var(--video-bg, #070b0b); }
+
 @media (max-width: 760px) {
   .classifier-progress { flex-wrap: nowrap; overflow-x: auto; }
   .classifier-toolbar { flex-wrap: wrap; }
@@ -107,4 +222,19 @@
   .classifier-search { flex-wrap: wrap; }
   .classifier-search input { flex-basis: 100%; }
   .classifier-search-period { flex: 1; }
+  /* The list becomes a row of classifiers above the page, as Admin's camera list does. */
+  .classifier-layout { grid-template-columns: minmax(0, 1fr); }
+  .classifier-rail { flex-direction: row; flex-wrap: nowrap; overflow-x: auto; align-items: stretch; min-height: 0; padding: 0 0 0.6rem; border-right: 0; border-bottom: 1px solid var(--line); }
+  .classifier-rail-head, .classifier-rail-section h3, .classifier-rail-note { display: none; }
+  .classifier-rail-section { display: flex; gap: 0.2rem; }
+  .classifier-rail-item, .classifier-rail-new { flex: none; width: auto; min-width: 9rem; margin-top: 0; }
+  .classifier-actions { margin-left: 0; }
+  .classifier-add-class, .classifier-draft-class { grid-template-columns: minmax(0, 1fr); }
+  .classifier-draft-class-actions { padding-top: 0; }
+}
+@media (max-width: 1100px) {
+  .classifier-new-body { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+  .classifier-steps { grid-auto-flow: column; grid-auto-columns: minmax(9rem, 1fr); overflow-x: auto; padding: 0.75rem 0; border-right: 0; border-bottom: 1px solid var(--line); }
+  .classifier-new-main { padding: 1rem 0; }
+  .classifier-new-aside { border-left: 0; border-top: 1px solid var(--line); border-radius: 10px; }
 }
