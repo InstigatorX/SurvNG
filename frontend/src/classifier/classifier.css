@@ -27,7 +27,8 @@
 .classifier-find { width: 1.9rem; height: 1.9rem; min-height: 0; padding: 0; display: inline-grid; place-items: center; border: 0; background: none; color: var(--muted); border-radius: 7px; }
 .classifier-find:hover { color: var(--text); background: rgba(127, 127, 127, 0.15); }
 
-/* Tabs on the left, training status on the right; the bar below is the divider. */
+/* Tabs on the left, training status on the right; the bar below is the divider.
+   The People page uses the same head, tabs, status line, bar and state pill. */
 .classifier-toolbar { display: flex; align-items: stretch; gap: 0.5rem; background: var(--panel-solid); }
 .classifier-toolbar .people-mode-tabs { border-bottom: 0; padding: 0 0.35rem; flex: 1 1 auto; min-width: 0; align-items: center; gap: 0.25rem; }
 /* The current tab sits in a rounded box rather than over an underline: the bar below is the training status. */
