@@ -2090,6 +2090,32 @@ class SemanticCacheWindowTest(unittest.TestCase):
             self._ranked()
         self.assertEqual(alive, [False])
 
+    def test_ranked_ids_are_checked_by_rowid(self) -> None:
+        # Walking the generation index for each check batch cost ~200 ms a
+        # batch on a live install.
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        composed = semantic_query_plan("red car")
+        self.assertTrue(composed.composed)
+        searches = {
+            "plain": lambda: self._ranked(start_at=self._iso(time.time() - 5 * 86_400, "Z")),
+            "composed": lambda: self.index.search(
+                np.ones((len(composed.prompts), 3)), self.identity, limit=10, query_plan=composed,
+            ),
+        }
+        for name, run in searches.items():
+            with self.subTest(search=name):
+                executed, traced = self._traced()
+                with traced:
+                    run()
+                checks = [sql for sql in executed if " and id in (" in sql and "semantic_embeddings" in sql]
+                self.assertTrue(checks)
+                with self.index._connect() as connection:
+                    for sql in checks:
+                        rows = [row[3] for row in connection.execute("explain query plan " + sql)]
+                        outer = [row for row in rows if row.startswith("SEARCH semantic_embeddings") or row.startswith("SCAN semantic_embeddings")]
+                        self.assertEqual(outer, ["SEARCH semantic_embeddings USING INTEGER PRIMARY KEY (rowid=?)"], sql)
+
     def test_at_most_two_database_vector_reads_run_at_once(self) -> None:
         self.index.set_cache_window_days(30)
         self._ranked()

@@ -1358,7 +1358,10 @@ class SemanticIndex:
             if plan.composed:
                 candidates, component_matrix = self._composed_candidates(
                     connection,
-                    f"select {selected_columns} from semantic_embeddings where {where}",
+                    # NOT INDEXED: look the ranked ids up by rowid. Otherwise
+                    # SQLite walks the generation index (every row in the
+                    # date range) for each batch: ~200 ms a batch live.
+                    f"select {selected_columns} from semantic_embeddings not indexed where {where}",
                     parameters,
                     plan,
                     component_names,
@@ -1390,8 +1393,10 @@ class SemanticIndex:
                         break
                     ids = [int(scored_ids[position]) for position in positions]
                     placeholders = ",".join("?" for _ in ids)
+                    # NOT INDEXED: look the ranked ids up by rowid, not by
+                    # walking the generation index for each batch.
                     rows = connection.execute(
-                        f"select {selected_columns} from semantic_embeddings "
+                        f"select {selected_columns} from semantic_embeddings not indexed "
                         f"where {where} and id in ({placeholders})",
                         (*parameters, *ids),
                     ).fetchall()
@@ -1696,9 +1701,10 @@ class SemanticIndex:
     def _validation_batches(self, total: int, first: int) -> Iterator[tuple[int, int]]:
         """Grow validation batches from what the caller needs to the bulk size.
 
-        Each candidate check costs about a millisecond on a large live
-        database, so starting at the bulk size would validate thousands of
-        rows to prove a handful of results.
+        Each candidate runs the current-evidence checks, so starting at the
+        bulk size would validate thousands of rows to prove a handful of
+        results. (Candidates are looked up by rowid; walking the generation
+        index instead cost ~200 ms a batch on a large live database.)
         """
         start = 0
         size = max(1, min(int(first), self.VECTOR_LOAD_BATCH_ROWS))
