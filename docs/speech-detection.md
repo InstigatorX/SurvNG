@@ -5,9 +5,9 @@ and optionally transcribe English speech locally with Whisper. Everything is
 **off by default** at two levels: the global `speech.enabled` switch and each
 camera's own `speech.enabled`. No audio leaves the host.
 
-> Recording or transcribing conversations is regulated in many places
-> (all-party consent laws, GDPR, workplace rules) and is often treated more
-> strictly than video. Check what applies to you before enabling it.
+Recording or transcribing conversations is regulated in many places
+(all-party consent laws, GDPR, workplace rules) and is often treated more
+strictly than video. Check what applies to you before enabling it.
 
 ## Pipeline
 
@@ -128,9 +128,9 @@ motion" setting applies; `"always"` or `"never"` override it.
 **Loudness (recorded only).** Each segment stores its voiced level
 (`voiced_dbfs`) and the camera's rolling background level (`noise_dbfs`);
 Search → Speech shows them as "-31 dBFS · 18 dB over background".
-Nothing is filtered on loudness yet: microphone gain and automatic gain
+Nothing is filtered on loudness: microphone gain and automatic gain
 control make absolute levels unreliable for judging distance, so these
-numbers are collected first to calibrate a filter from real data.
+numbers are collected to calibrate a filter from real data.
 
 ## CPU use
 
@@ -212,8 +212,8 @@ A camera listens only while it is powered on **and** its Detection switch is
 on (from the Live view, the API, MQTT or Home Assistant). Turning either off
 stops its listener immediately, and turning both back on restarts it.
 
-Speech settings are not hot-applied yet. Changing them goes through the
-standard manager reload, which restarts camera workers.
+Saving speech settings restarts speech listening only; camera workers and
+recorders keep running.
 
 ## Outputs
 
@@ -268,7 +268,7 @@ standard manager reload, which restarts camera workers.
 - **Speech on incidents.** Speech that overlaps an incident's time on the
   same camera (with a 5 s margin) appears on that incident: a microphone
   badge in the list, a purple Speech trigger dot when speech started the
-  check, and a Speech transcript panel in the incident view. Incident APIs
+  check, and a **Speech** section on the incident page. Incident APIs
   carry only counts; the transcript text comes from the admin-only speech
   API.
 
@@ -284,8 +284,6 @@ standard manager reload, which restarts camera workers.
 
 ## Not yet included
 
-- Linking segments to incidents.
 - Keyword notifications.
-- Hot-applying speech config changes without a manager reload.
 - Filtering speech to moments when a person is visible (to suppress TV or
   radio).

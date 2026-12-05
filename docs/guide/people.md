@@ -1,27 +1,45 @@
 # People
 
-**People** labels the upper-body crop this installation's face detector already sees.
+**People** lets you put names to the faces your cameras see, so incidents can say who was there. Only administrators can open it, because faces are personal information.
 
-A label is a face box, a crop with no face, a region that is not a face, or a drop. Labels stay out of the face gallery. They do not name anyone.
+## Turn it on
 
-Naming a detected face still happens from an incident. Those confirmed crops are faces the current detector already found, so they cannot teach it to find faces it missed.
+Face capture is off until an administrator turns it on:
 
-## Label crops
+1. Open **Admin**, then **Detection**, then **Faces**.
+2. Tick **Face capture enabled** and save.
+3. To include older recordings, use **Process previous incidents** and pick the dates and cameras.
 
-1. Open **People**.
-2. Choose **Load crops**. That copies recent recorded people into the list. Newer days appear only after you load again.
-3. Draw a face, click an orange box to mark it as not a face, choose **No face**, or **Drop** with a reason.
-4. After labels exist on at least three days, choose **Freeze days**, then **Export**. Train the detector outside SurvNG.
-5. **Score model** with the candidate and baseline XML paths before changing **Admin → Detection → Face Detector Model**.
+From then on SurvNG looks through recorded person events in the background, keeps each person's best faces, and groups faces that look like the same person.
 
-The export format, day splits, and promotion gate are in [Camera-specific face detector](../face-detection-training.md).
+## Name people
 
-## Privacy note
+**People** has three tabs:
 
-Face crops stay on your SurvNG installation. Treat them as sensitive household or workplace information.
+- **To name**: groups of faces nobody has named yet.
+- **People**: everyone you have named.
+- **Ignored**: groups you set aside.
 
-## Related
+To name a group, type the name under its faces and choose **Name**. If SurvNG thinks it recognises someone, the card asks **This is ... ?**; select it to agree. Typing a name that already exists adds the group to that person.
 
-- [Incidents](incidents.md)
-- [AI assistant](assistant.md)
-- [Admin](admin.md)
+Once a person is named, SurvNG names their new faces automatically when it is confident.
+
+## Fix mistakes
+
+- **Ignore** a group that is not a face, or someone you do not need to name.
+- Open **Details** on a group and choose **Not this person** under a face that does not belong. It moves to a group of its own.
+- On a named group, **Not** followed by the name takes the name off that group.
+- Open a person on the **People** tab to **Rename** them or **Remove name**. Their faces go back to **To name**.
+- **Visits** in the details lists when the person was seen, with links to the **Incident** and the **Recording**.
+
+## People on incidents
+
+The incident page has a **People** section showing the faces seen in that incident. Unnamed faces can be named or marked **Not a person** right there. In [Incidents](incidents.md), the **People** filter shows only incidents with the people you tick.
+
+## Privacy
+
+Faces never leave your SurvNG server. Treat them as sensitive household or workplace information, and check the rules that apply where you live before naming people.
+
+## More detail
+
+[People and face capture](../people-rebuild.md) describes the settings, how faces are grouped and named, and tools for checking face capture on your cameras.
