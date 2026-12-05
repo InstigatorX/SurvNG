@@ -1,81 +1,64 @@
 # Search
 
-**Search** answers: where did matching activity appear?
+**Search** finds incidents by describing what you remember, such as "person in a red jacket". It can also search what people said near cameras that listen for speech.
 
-SurvNG supports ordinary incident filters and, when enabled, **Smart Search** —
-find incidents from a short visual description — plus **Find similar**, which
-starts from a clicked object in an incident snapshot.
+![Smart Search results for a description](images/search-workspace.png)
 
-![Search results for a visual description](images/search-workspace.png)
+Search needs **Smart Search** turned on by an administrator (see Setup below). To filter incidents by camera, object, zone or date instead, use [Incidents](incidents.md).
 
-## Filters
+## Search by description
 
-Even without Smart Search you can narrow incidents by camera, object label,
-zone, and time. That is often enough for “show me cars at the gate yesterday.”
+1. Open **Search**.
+2. Type what you saw in **Describe what to find**, for example `white delivery truck` or `dog near the fence`.
+3. Pick how far back to look: **Last 7 days**, **Last 30 days**, **Last 90 days**, **Last year** or **All time**.
+4. Choose **Search**.
 
-## Smart Search (optional)
+Each result shows the camera, time and how close the match is: **Strong match**, **Possible match** or **Visually similar**. **Open incident** shows the incident, and **Timeline** plays the recording at that moment.
 
-Smart Search compares your text to pictures SurvNG already stored. An OpenVINO
-model package keeps those pictures on your SurvNG host. The Ollama provider
-sends them only to the Ollama server you configure, which defaults to this
-host. They are not uploaded to the AI assistant provider.
+Choose a camera on the left to narrow the results. **Recent searches** repeats an earlier search. **Reset** clears everything.
 
-### Example queries
+Searching recent weeks is fast. If you search further back than SurvNG keeps ready, a note says the search will take longer.
 
-- `person in a red jacket`
-- `white delivery truck`
-- `dog near the fence`
-- `package on the porch`
+## Filter by what a person wears
 
-Concrete visual phrases work best. Abstract ideas (“suspicious,” “threat”)
-match poorly because the search compares appearance, not intent.
+When your administrator has set them up, **Person attributes** appear on the left, such as hat, short or long sleeves, or shorts.
 
-### Find similar (object crop)
+- Ticks in the same group widen the search: hat or helmet.
+- Ticks in different groups narrow it: hat and shorts.
+- You can search with ticks alone, without a description.
 
-On an expanded incident, select a detection box or use **Find similar** in the
-incident details panel. On the **Timeline**, pause or scrub to a frame, choose
-**Find similar**, and drag around any visible subject. SurvNG:
+Matching results show the attributes found. These are a visual guess, not a fact about a person. The same filters appear in [Incidents](incidents.md).
 
-- uses **appearance / ReID** first for person and vehicle tracks when available
-- broadens with **visual crop similarity** (Smart Search image index)
-- tags each result as Appearance or Visual (scores are not fused)
-- shows a crop preview before a timeline-frame search
+## Search speech
 
-Results are hypotheses, not proof of the same physical item. Timeline links
-open the matching camera and event time, and when multiple hits exist you can
-step **Previous / Next** through the Find similar trail on the Timeline
-investigation rail.
+If speech detection is on, **Visual** and **Speech** buttons appear at the top. Choose **Speech** to search transcripts.
 
-Details and roadmap: [Forensic visual search](../forensic-visual-search.md).
+1. Type words that were said, such as `package` or `front door`, and choose **Search**. With no words, you see **Recent speech**.
+2. Each result shows the camera, time, length and the words heard.
+3. **Play recording** opens the moment in Timeline. **Open incident** appears when the speech belongs to an incident.
 
-### Setup summary
+Only administrators can see transcripts.
 
-1. Build or install the Smart Search model package, pull EmbeddingGemma 2
-   into Ollama with `ollama pull embeddinggemma-2`, or choose SigLIP 2 and
-   let SurvNG download it.
-2. Enable Smart Search under **Admin → Detection** and choose OpenVINO,
-   Ollama, or SigLIP 2.
-3. Allow SurvNG time to index existing incident pictures.
-4. Open **Search**, type a description, and review the ranked results — or
-   click an object on an incident or select an area on a Timeline frame and
-   choose **Find similar**.
+## Find similar
 
-Details for model packages: [Smart Search model packages](../semantic-search.md).
+You can also start from a picture instead of words:
+
+- On an incident's page, choose **Find similar** on an object.
+- In [Timeline](timeline.md#find-similar), pause, choose **Find similar** and drag a box around the subject.
+
+From an incident, for a person or vehicle, SurvNG first looks for the same appearance within a day before or after, then for anything that looks alike. Those results are labelled **Appearance** or **Visual**.
 
 ## Tips
 
-- Combine a text query with a camera filter when you already know where to look.
-- If results look random, the index may still be warming up, or the model
-  package may be missing.
-- Smart Search finds object incidents with pictures; it is not a full-text
-  search of filenames.
-- Timeline frame crops query the same incident index; continuous recording
-  frames are not indexed individually.
+- Describe what can be seen: colours, clothing, vehicle type. Words like "suspicious" do not work, because Search compares appearance, not intent.
+- Search looks at incident pictures, not every moment of recorded video.
+- Results are likely matches. Check the incident or recording before you rely on one.
+- If results look random, Smart Search may still be indexing older incidents. The count of indexed incidents is shown at the top right.
 
-## Related
+## Setup
 
-- [Incidents](incidents.md)
-- [Admin](admin.md)
-- [HTTP API](api.md) (`POST /api/semantic-search`,
-  `POST /api/semantic-search/visual`, `POST /api/semantic-search/visual-frame`)
-- [Forensic visual search](../forensic-visual-search.md)
+An administrator turns on Smart Search under **Admin → Detection → Smart Search**, ticks **Smart Search enabled**, and chooses a **Provider**. SurvNG then indexes existing incidents in the background. Person attributes need a one-time calibration on your own cameras. Speech search needs speech detection, under **Admin → Detection → Speech**.
+
+Pictures stay on your server, unless you choose an Ollama server on another computer. They are never sent to the AI assistant's provider.
+
+More detail: [Smart Search](../semantic-search.md), [Forensic visual search](../forensic-visual-search.md) and [Speech detection](../speech-detection.md).

@@ -1,25 +1,47 @@
 # Property
 
-Property is a bird's-eye picture of the home. It shows where each camera looks and where the zones you already configured sit on the ground.
+**Property** is an aerial photo of your home or site that shows where each camera points and where your zones are. Zones light up when something is detected in them.
 
-The photo is downloaded once from public aerial imagery. Enter an address, or a latitude and longitude. SurvNG compares the available photos and keeps the sharpest one. When two photos are nearly the same sharpness, it keeps the newer one. The file stays on this server.
+Everyone can look at Property. Only administrators can download the photo, place cameras and zones, or change notifications.
 
-## Place cameras
+## Get the aerial photo
 
-A camera's make and model can supply its horizontal field of view. The catalog does not know every camera, so you can type the angle yourself.
+1. Open **Property**.
+2. Under **Aerial photo**, enter an **Address**, or a **Latitude** and **Longitude**.
+3. Set **Width and height (meters)** to how much ground the photo should cover.
+4. Choose **Download image**.
 
-Drag the camera onto the photo. Drag the handle at the end of the wedge to aim it and set how far the wedge reaches. North is the top of the photo.
+SurvNG checks the free aerial photo services for your location and keeps the sharpest recent picture. The photo is stored on your SurvNG server. Its source and date are shown under it. North is at the top.
 
-## Place zones
+Use the zoom buttons at the corner of the photo to look closer. **Cameras** and **Zones** at the top of the photo show or hide those drawings.
 
-Zones are still drawn on each camera's own picture in Admin. On Property, pick a zone from the list and resize the rectangle until it covers the matching part of the yard, drive, or door. That rectangle is only a drawing. It does not change detection.
+## Place a camera
 
-If a zone is later renamed or removed, its drawing is marked stale and can be deleted.
+1. Under **Cameras**, choose **Place** next to the camera.
+2. Drag the camera to where it is mounted.
+3. Drag the handle at the end of its wedge to aim it and to set how far it sees.
+4. Select the camera's name to fill in its **Make** and **Model**. SurvNG fills in the **Horizontal field of view (degrees)** when it knows the model; otherwise type the angle yourself.
 
-## Detections
+**Remove** takes the camera off the photo.
 
-When an object is detected in a placed zone, the rectangle lights up and shows an icon for the object class. The highlight fades over 90 seconds. A newer detection starts the fade again.
+## Place a zone
+
+Zones are drawn on each camera's own picture first. See [Zones](zones.md). On Property you draw where that zone is on the ground.
+
+1. Under **Zones**, choose **Place** next to the zone.
+2. Click the photo to add the outline's corners in order. Drag a corner to move it. **Undo Point** removes the last one.
+3. Optional: choose **Conform** to have the AI provider trace the edge of the lawn, driveway or other surface inside your rough outline. Check the suggestion, drag any point that is off, then choose **Accept outline**, or **Discard** to keep yours.
+
+**Conform** needs an AI provider that can read images. See [AI assistant](assistant.md).
+
+The outline on Property is only a picture. It does not change what the camera detects. If a zone is renamed or deleted on its camera, its outline here says **This zone is no longer configured.** and can be removed.
+
+## See activity
+
+When something is detected in a placed zone, the zone lights up with an icon for what was seen, such as a person or a car. The highlight fades over 90 seconds, and starts again with each new detection.
 
 ## Notifications
 
-Each placed camera and zone has a notification switch. Those switches are the same incident notification settings used everywhere else. Viewers can see the property view. Downloading a photo, moving placements, and changing notification switches require an administrator.
+Select a placed camera or zone to see its **Notifications** checkbox. This is the same incident notification setting used everywhere else in SurvNG. Turning it off here turns it off for that camera or zone everywhere.
+
+More detail: [Live view and playback](../live-and-playback.md#property).
