@@ -377,6 +377,18 @@ class PersistedHistoryCacheTest(unittest.TestCase):
         self.assertEqual(self._history(replacement), 3)
         self.assertEqual(self._builds(replacement), 1)
 
+    def test_late_request_for_replaced_store_does_not_reset_new_history(self) -> None:
+        self.assertEqual(self._history(), 1)
+        self.generation = 2
+        replacement = self._manager()
+        self.assertEqual(self._history(replacement), 2)
+
+        # A request that picked up the old manager before the reload.
+        self.generation = 3
+        self.assertEqual(self._history(), 3)
+        self.assertEqual(self._history(replacement), 2)
+        self.assertEqual(self._builds(replacement), 1)
+
     def test_closed_service_starts_no_background_refresh(self) -> None:
         self.assertEqual(self._history(), 1)
         self.service.close()

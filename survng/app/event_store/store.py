@@ -63,14 +63,18 @@ FACE_SNAPSHOT_REFERENCE_SQL = (
 # Telemetry summaries read a few fields of each event's objects_json (about
 # 30 KB). SQLite parses each document once in C and caches the parse, so
 # lookups at constant paths such as '$[3].label' are cheap; json_each() or
-# per-item json_extract() would parse every document again. Only canonical
-# RFC 8259 JSON arrays of at most _TELEMETRY_JSON_SLOTS items are read this
-# way; Python's json module accepts that subset identically. Every other row
-# (malformed text, empty strings, NaN/Infinity, longer arrays) returns its raw
-# text and is parsed in Python with the original rules.
+# per-item json_extract() would parse every document again. Only text that is
+# canonical RFC 8259 JSON with a top-level array of at most
+# _TELEMETRY_JSON_SLOTS items is read this way; every other row (malformed
+# text, BLOBs, empty strings, NaN/Infinity, longer arrays) returns its raw text
+# and is parsed in Python with the original rules. Known differences, which
+# json.dumps() never produces: SQLite reads the first of duplicated object
+# keys where Python keeps the last, and accepts integers longer than Python's
+# 4300-digit limit (a label like that falls back to the original parse).
 _TELEMETRY_JSON_SLOTS = 32
 _TELEMETRY_SLOTTED_SQL = (
-    "case when json_valid(objects_json) and json_type(objects_json) = 'array' "
+    "case when typeof(objects_json) = 'text' and json_valid(objects_json) "
+    "and json_type(objects_json) = 'array' "
     f"then json_array_length(objects_json) <= {_TELEMETRY_JSON_SLOTS} else 0 end"
 )
 
@@ -610,7 +614,7 @@ class EventStore(
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                select camera_id, created_at,
+                select id, camera_id, created_at,
                        case when slotted then {_COUNTABLE_LABELS_SQL} end as labels,
                        case when slotted then null else objects_json end as raw_objects
                 from (
@@ -661,15 +665,26 @@ class EventStore(
             bucket_index = int((created_at.replace(minute=0, second=0, microsecond=0) - first_hour).total_seconds() // 3600)
             if bucket_index < 0 or bucket_index >= bounded_hours:
                 continue
+            detected: list[str] | None = None
+            raw_objects = row["raw_objects"]
             if row["labels"] is not None:
-                detected = [
-                    str(label or "unknown")
-                    for label in json.loads(row["labels"])
-                    if label is not None
-                ]
-            else:
                 try:
-                    objects = json.loads(str(row["raw_objects"] or "[]"))
+                    detected = [
+                        str(label or "unknown")
+                        for label in json.loads(row["labels"])
+                        if label is not None
+                    ]
+                except ValueError:
+                    # A label Python cannot load (an integer past its digit
+                    # limit): count this event exactly as the original parse.
+                    with self._connect() as conn:
+                        raw_row = conn.execute(
+                            "select objects_json from events where id = ?", (row["id"],)
+                        ).fetchone()
+                    raw_objects = raw_row["objects_json"] if raw_row is not None else None
+            if detected is None:
+                try:
+                    objects = json.loads(str(raw_objects or "[]"))
                 except (TypeError, ValueError):
                     objects = []
                 detected = _countable_object_labels(objects)
