@@ -1252,6 +1252,8 @@ class SemanticIndex:
             and current.window_days == self._cache_window_days
             and str(end_at) < current.horizon
         )
+        # Not kept: a rebuild during a long database read must free the old arrays.
+        del current
         with self._connect() as connection, contextlib.ExitStack() as cache_held:
             # Hold the cache lock from before the snapshot's first read, so the
             # cache is never refreshed from a snapshot older than writes it has
@@ -1321,6 +1323,8 @@ class SemanticIndex:
                     older_clauses.append("captured_at < ?")
                     older_parameters.append(horizon)
                 # Fetching the vectors is database time; scoring them is not.
+                # Waiting here keeps this search's read snapshot open; with
+                # two reads at once that wait is short on a single-user install.
                 waiting = time.perf_counter()
                 with self._scan_slots:
                     waited = time.perf_counter() - waiting

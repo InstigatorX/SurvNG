@@ -533,6 +533,8 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
         setPeriod(days);
         // Like a tag: the search on screen is run again, here for the new period.
         if (result?.query) void search(result.query, { days: effectiveSemanticSearchPeriod(days, semanticStatus) });
+        // Nothing on screen: this choice is what a failed later search keeps.
+        else shownDays.current = days;
       }} disabled={busy} aria-label="Search period" className="classifier-search-period">
         {semanticSearchPeriods(semanticStatus, period).map((days) => <option key={days} value={days}>{semanticSearchPeriodLabel(days)}</option>)}
       </select>

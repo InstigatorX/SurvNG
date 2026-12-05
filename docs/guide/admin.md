@@ -83,7 +83,11 @@ of vectors from memory. A search reaching further back also reads the older
 vectors from the database and takes longer; `search_cache` in
 `/api/semantic-search/status` shows the window's start, how many vectors are
 older, and an estimate of the time to read them. `0` keeps every vector in
-memory, within the cache's fixed memory limit.
+memory, within the cache's fixed memory limit. Smart Search, the Classifier's
+search and the Incidents page choose how far back to search, defaulting to the
+window. "Similar" on an incident and the timeline's frame search always cover
+all history, so they also read the older vectors; on an install small enough
+to fit in memory, `0` keeps them fast.
 
 ## Database retention
 

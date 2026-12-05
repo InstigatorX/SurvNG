@@ -2066,6 +2066,30 @@ class SemanticCacheWindowTest(unittest.TestCase):
         status = self.index.search_cache_status(self.identity)
         self.assertEqual((status["state"], status["window_days"], status["rows"]), ("ready", 30, 2))
 
+    def test_a_rebuild_during_a_database_read_frees_the_old_cache(self) -> None:
+        import gc
+        import weakref
+
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        old = weakref.ref(self.index._vector_cache)
+        scan = self.index._scan_scores
+        alive: list[bool] = []
+
+        def rebuild_meanwhile(*args, **kwargs):
+            with self.index._cache_lock:
+                self.index._vector_cache.force_rebuild = True
+            other = threading.Thread(target=lambda: self._ranked(start_at=self.recent))
+            other.start()
+            other.join()
+            gc.collect()
+            alive.append(old() is not None)
+            return scan(*args, **kwargs)
+
+        with patch.object(self.index, "_scan_scores", side_effect=rebuild_meanwhile):
+            self._ranked()
+        self.assertEqual(alive, [False])
+
     def test_at_most_two_database_vector_reads_run_at_once(self) -> None:
         self.index.set_cache_window_days(30)
         self._ranked()
