@@ -5,6 +5,7 @@ import os
 import secrets
 import threading
 import time
+import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -51,9 +52,11 @@ class StaleWhileRefreshCache:
     (nobody asked for it for a while) is rebuilt like a cold key instead of
     being shown, so a page opened after a pause never starts with an old
     summary. All entries are discarded when any of
-    the ``sources`` objects is replaced, and a build started for a replaced
-    source never stores its result. ``close()`` stops new refreshes; a
-    refresh already running finishes its read, then discards it.
+    the ``sources`` objects is replaced. Replacement only moves forward: a
+    late caller still holding a replaced source builds its own uncached
+    value, and a build started for a replaced source never stores its
+    result. ``close()`` stops new refreshes; a refresh already running
+    finishes its read, then discards it. ``reopen()`` undoes ``close()``.
     """
 
     def __init__(
@@ -73,6 +76,10 @@ class StaleWhileRefreshCache:
         # key -> (monotonic time built, time due for refresh, value)
         self._entries: dict[Hashable, tuple[float, float, Any]] = {}
         self._building: dict[Hashable, threading.Event] = {}
+        # id -> weak reference of each source object that was replaced; the
+        # few that cannot be weakly referenced are held in a short deque.
+        self._retired: dict[int, weakref.ref[object]] = {}
+        self._retired_strong: deque[object] = deque(maxlen=8)
         self._closed = False
 
     def get(
@@ -81,7 +88,10 @@ class StaleWhileRefreshCache:
         while True:
             refresh: threading.Event | None = None
             with self._lock:
-                self._adopt_sources(sources)
+                if not self._adopt_sources(sources):
+                    retired = True
+                    break
+                retired = False
                 entry = self._entries.get(key)
                 in_progress = self._building.get(key)
                 now = time.monotonic()
@@ -105,6 +115,8 @@ class StaleWhileRefreshCache:
                 # Another build of this key is running; use its result, or
                 # build here if it failed.
                 in_progress.wait()
+        if retired:
+            return build()
         try:
             value = build()
             self._store(sources, key, value)
@@ -116,13 +128,42 @@ class StaleWhileRefreshCache:
         with self._lock:
             self._closed = True
 
-    def _adopt_sources(self, sources: tuple[object, ...]) -> None:
+    def reopen(self) -> None:
+        with self._lock:
+            self._closed = False
+
+    def _adopt_sources(self, sources: tuple[object, ...]) -> bool:
+        """Make ``sources`` current unless any of them was already replaced."""
         if self._sources_current(sources):
-            return
+            return True
+        if any(self._is_retired(source) for source in sources):
+            return False
+        for previous in self._sources:
+            if not any(previous is source for source in sources):
+                self._retire(previous)
         self._sources = sources
         self._entries.clear()
         # Builds for the old sources finish on their own and cannot store.
         self._building.clear()
+        return True
+
+    def _retire(self, source: object) -> None:
+        identity = id(source)
+        retired = self._retired
+
+        def forget(_reference: weakref.ref[object]) -> None:
+            retired.pop(identity, None)
+
+        try:
+            retired[identity] = weakref.ref(source, forget)
+        except TypeError:
+            self._retired_strong.append(source)
+
+    def _is_retired(self, source: object) -> bool:
+        reference = self._retired.get(id(source))
+        if reference is not None and reference() is source:
+            return True
+        return any(item is source for item in self._retired_strong)
 
     def _sources_current(self, sources: tuple[object, ...]) -> bool:
         return len(sources) == len(self._sources) and all(
@@ -225,6 +266,11 @@ class SystemTelemetryService:
         """Stop background telemetry refreshes; called at application shutdown."""
         self._persisted_cache.close()
         self._activity_cache.close()
+
+    def reopen(self) -> None:
+        """Allow background refreshes again; called at application startup."""
+        self._persisted_cache.reopen()
+        self._activity_cache.reopen()
 
     def system_status(
         self, manager: AppManager, *, include_runtime_details: bool = True,

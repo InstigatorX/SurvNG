@@ -2208,6 +2208,32 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(yard["hourly"][21]["labels"], {"bird": 40})
             self.assertEqual(yard["last_hour"]["events"], 0)
 
+    def test_telemetry_activity_survives_rows_python_cannot_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            now = datetime.fromisoformat("2026-07-28T12:30:00+00:00")
+            self._insert_raw_events(store, [
+                ("gate", '[{"label": ' + "1" * 5000 + "}]", "2026-07-28T12:10:00+00:00"),
+                ("gate", json.dumps([{"label": "car"}]), "2026-07-28T12:11:00+00:00"),
+            ])
+            conn = sqlite3.connect(store.db_path)
+            try:
+                conn.execute(
+                    "insert into events(camera_id, kind, objects_json, created_at) "
+                    "values ('gate', 'object', ?, '2026-07-28T12:12:00+00:00')",
+                    (json.dumps([{"label": "dog"}]).encode(),),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            summary = store.telemetry_activity(hours=24, now=now)
+
+            # Both oddities count as events without objects, as before.
+            self.assertEqual(summary["last_hour"], {
+                "events": 3, "object_incidents": 1, "objects": 1, "labels": {"car": 1},
+            })
+
     def test_tracking_capacity_history_keeps_first_tracking_status_rules(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))
