@@ -51,7 +51,7 @@ import { expectedTimelineCameras, filteredTimelineCameras, invalidateTimelineIde
 import { SpeechSearchWorkspace } from "../search/SpeechSearchResults.jsx";
 import { speechSearchMode } from "../speechSettings.mjs";
 import { PersonAttributeChips, PersonAttributeGroups } from "../search/PersonAttributes.jsx";
-import { addSemanticSearchHistory, availableSemanticAttributes, mergeSemanticAttributeLabels, semanticAttributesSettled, clearSemanticSearchSession, normalizeSemanticAttributes, readSemanticSearchHistory, readSemanticSearchSession, semanticAttributeGroups, semanticAttributeLabels, semanticSearchResultsForCamera, semanticSearchSummary, toggleSemanticAttribute, writeSemanticSearchHistory, writeSemanticSearchSession, effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt, semanticReadEstimate, visualSearchWindow } from "../semanticSearchState.mjs";
+import { addSemanticSearchHistory, availableSemanticAttributes, mergeSemanticAttributeLabels, semanticAttributesSettled, clearSemanticSearchSession, normalizeSemanticAttributes, readSemanticSearchHistory, readSemanticSearchSession, semanticAttributeGroups, semanticAttributeLabels, semanticSearchResultsForCamera, semanticSearchSummary, toggleSemanticAttribute, writeSemanticSearchHistory, writeSemanticSearchSession, effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchStartMs, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt, semanticReadEstimate, visualSearchWindow } from "../semanticSearchState.mjs";
 import {
   clearVisualSearchTrail,
   readVisualSearchTrail,
@@ -548,7 +548,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   // Only with something to search: the note is about this search's time.
   const olderReadNote = query.trim() || attributes.length || results.length
     ? semanticOlderReadText(
-      semanticSearchOlderRead(status, searchPeriod ? noteNow - searchPeriod * 86_400_000 : null, noteNow),
+      semanticSearchOlderRead(status, semanticSearchStartMs(searchPeriod, noteNow, status), noteNow),
       (ms) => semanticHorizonDate(ms, timeZone),
     )
     : "";
@@ -3713,12 +3713,12 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
             <section className="recordings-related-events recording-frame-search-results" aria-label="Find similar results">
               <header>
                 <strong>Find similar</strong>
-                <span>{frameSearchResults.length} matches</span>
+                <span aria-live="polite">{frameSearchResults.length} matches</span>
                 {frameSearchFurtherOffered ? (
                   <div className="recording-frame-search-further">
-                    <small className={frameSearchFurther.error ? "error" : ""} title={frameSearchFurther.error || undefined}>
-                      {frameSearchFurther.error ? "Could not search further back." : `Last ${frameSearchFurther.windowDays} days`}
-                    </small>
+                    {frameSearchFurther.error
+                      ? <small className="error" role="alert" title={frameSearchFurther.error}>{frameSearchFurther.error}</small>
+                      : <small>Last {frameSearchFurther.windowDays} days</small>}
                     <button type="button" onClick={searchFrameFurtherBack} disabled={frameSearchFurther.loading}>
                       {frameSearchFurther.loading
                         ? "Searching further back…"

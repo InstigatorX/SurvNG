@@ -2090,6 +2090,32 @@ class SemanticCacheWindowTest(unittest.TestCase):
             self._ranked()
         self.assertEqual(alive, [False])
 
+    def test_a_rebuild_lets_go_of_the_old_cache_before_building(self) -> None:
+        import gc
+        import weakref
+
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        old = weakref.ref(self.index._vector_cache)
+        build = self.index._build_vector_cache_locked
+        seen: list[tuple[bool, bool]] = []
+
+        def check_then_build(*args, **kwargs):
+            gc.collect()
+            seen.append((self.index._vector_cache is None, old() is None))
+            return build(*args, **kwargs)
+
+        # A changed window and a forced rebuild after a refresh both rebuild.
+        self.index.set_cache_window_days(365)
+        with patch.object(self.index, "_build_vector_cache_locked", side_effect=check_then_build):
+            self._ranked()
+            with self.index._cache_lock:
+                self.index._vector_cache.force_rebuild = True
+            old = weakref.ref(self.index._vector_cache)
+            self._ranked()
+        self.assertEqual(seen, [(True, True), (True, True)])
+        self.assertEqual(self.index.search_cache_status(self.identity)["state"], "ready")
+
     def test_ranked_ids_are_checked_by_rowid(self) -> None:
         # Walking the generation index for each check batch cost ~200 ms a
         # batch on a live install.

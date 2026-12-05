@@ -808,7 +808,14 @@ class SemanticIndex:
         *,
         force_rebuild: bool = False,
     ) -> None:
-        """Publish an in-process semantic write to an already-loaded cache."""
+        """Publish an in-process semantic write to an already-loaded cache.
+
+        Called after the write commits: marking the events before it would let
+        a search reload them uncommitted and clear the mark. Until this runs, a
+        search sees the cache as it was. A row rewritten across the window's
+        start in that moment is missed by that search, not scored stale as a
+        whole-generation cache would; the next search has it.
+        """
         with self._cache_lock:
             cache = self._vector_cache
             if cache is None or (identity is not None and cache.generation != identity.generation):
@@ -1037,15 +1044,19 @@ class SemanticIndex:
             or now - cache.built_monotonic >= self.VECTOR_CACHE_MAX_AGE_SECONDS
         )
         try:
-            if rebuild:
-                cache = self._build_vector_cache_locked(connection, identity, signature, window_days)
-            else:
+            if not rebuild:
                 if cache.dirty_event_ids:
                     self._refresh_cache_events_locked(connection, cache, identity)
                 cache.signature = signature
                 cache.expected_signature = signature
-                if cache.force_rebuild or len(cache.overrides) > self.VECTOR_CACHE_MAX_DELTA_ROWS:
-                    cache = self._build_vector_cache_locked(connection, identity, signature, window_days)
+                rebuild = cache.force_rebuild or len(cache.overrides) > self.VECTOR_CACHE_MAX_DELTA_ROWS
+            if rebuild:
+                # Let go of the old arrays first, so a rebuild does not hold
+                # two caches at once (searches already scoring keep their
+                # own view). A failed build leaves no cache either way.
+                cache = None
+                self._vector_cache = None
+                cache = self._build_vector_cache_locked(connection, identity, signature, window_days)
         except (MemoryError, sqlite3.Error) as exc:
             if (
                 isinstance(exc, sqlite3.OperationalError)

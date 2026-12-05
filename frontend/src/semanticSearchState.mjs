@@ -243,6 +243,13 @@ export function semanticSearchStartAt(days, nowMs = Date.now(), status = null) {
   return new Date(computed).toISOString();
 }
 
+// The start a search for ``days`` sends, in ms, or null for all time: what
+// the older-read note must use, so the note and the request agree.
+export function semanticSearchStartMs(days, nowMs = Date.now(), status = null) {
+  const startAt = semanticSearchStartAt(days, nowMs, status);
+  return startAt ? Date.parse(startAt) : null;
+}
+
 // Whether a search starting at ``startMs`` (null: no start) also reads
 // vectors older than the server's window: { horizonMs, seconds } or null.
 // ``seconds`` is the server's estimate for reading all of them, if known.
@@ -281,14 +288,12 @@ export function semanticOlderReadText(older, formatDate) {
 // nothing is older, the cache is unavailable, or the anchor (ms) is itself
 // from before the window, where its own neighbours are. ``older`` is the
 // semanticSearchOlderRead of an all-time search; with no status yet, the
-// default window is assumed and its read time is unknown.
+// default window is assumed and nothing is said about older vectors.
 export function visualSearchWindow(status, anchorMs = null, nowMs = Date.now()) {
   const known = Boolean(status?.search_cache);
   const days = known ? semanticCacheWindowDays(status) : DEFAULT_SEMANTIC_SEARCH_PERIOD;
-  const older = known
-    ? semanticSearchOlderRead(status, null, nowMs)
-    : { horizonMs: nowMs - days * DAY_MS, seconds: null };
-  if (!days || !older || older.horizonMs === null) return { startAt: "", windowDays: 0, older };
+  const older = known ? semanticSearchOlderRead(status, null, nowMs) : null;
+  if (!days || (known && (!older || older.horizonMs === null))) return { startAt: "", windowDays: 0, older };
   const startAt = semanticSearchStartAt(days, nowMs, status);
   const anchor = Number(anchorMs);
   if (anchorMs !== null && Number.isFinite(anchor) && anchor < Date.parse(startAt)) {

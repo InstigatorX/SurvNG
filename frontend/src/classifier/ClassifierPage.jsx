@@ -6,7 +6,7 @@ import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { useRuntimeState } from "../shared/runtimeState.jsx";
 import { useIncidentDetails } from "../shared/polling.js";
 import { EventOverlay } from "../shared/evidence.jsx";
-import { effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt } from "../semanticSearchState.mjs";
+import { effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchStartMs, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt } from "../semanticSearchState.mjs";
 import {
   IGNORED, addProgressSample, classifierSections, liveStatus, mergeVisitPages, trainingBar, visitCrops, visitErrors, visitObjectIds, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
   selectedObjectIds, tickedText, trainingStatusLine, visitState, withoutTagged,
@@ -451,7 +451,7 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
   const noteNow = Date.now();
   const olderReadNote = query.trim() || result
     ? semanticOlderReadText(
-      semanticSearchOlderRead(semanticStatus, searchPeriod ? noteNow - searchPeriod * 86_400_000 : null, noteNow),
+      semanticSearchOlderRead(semanticStatus, semanticSearchStartMs(searchPeriod, noteNow, semanticStatus), noteNow),
       (ms) => semanticHorizonDate(ms, timeZone),
     )
     : "";
@@ -542,7 +542,10 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
     </form>
     {olderReadNote ? <p className="settings-help">{olderReadNote}</p> : null}
     {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
-    {busy ? <p className="classifier-summary" role="status"><LoaderCircle size={13} className="spinning" /> Searching…</p> : null}
+    {/* "Find more" waits up to 3 s for the status before it searches. */}
+    {busy || (request?.query && semanticStatus === undefined)
+      ? <p className="classifier-summary" role="status"><LoaderCircle size={13} className="spinning" /> Searching…</p>
+      : null}
     {result ? <>
       {busy ? null : <p className="classifier-summary">
         {result.visits.length} to tag for “{result.query}”{result.hidden ? ` · ${result.hidden} already answered, hidden` : ""}

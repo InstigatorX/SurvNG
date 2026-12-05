@@ -817,13 +817,14 @@ export function VisualSimilarIncidents({
           })}
         </div>
       ) : null}
+      <p className="sr-only" aria-live="polite">{further?.done ? `${results.length} similar incidents, including older ones.` : ""}</p>
       {offerFurther ? (
         <div className="incident-visual-similar-further">
           <small>Showing the last {windowDays} days.</small>
           <button type="button" onClick={searchFurtherBack} disabled={Boolean(further?.loading)}>
             {further?.loading ? "Searching further back…" : `Search further back${furtherEstimate ? ` (${furtherEstimate})` : ""}`}
           </button>
-          {further?.error ? <p className="incident-visual-similar-error">{further.error}</p> : null}
+          {further?.error ? <p className="incident-visual-similar-error" role="alert">{further.error}</p> : null}
         </div>
       ) : null}
     </section>

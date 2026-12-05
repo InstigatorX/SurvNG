@@ -22,6 +22,7 @@ import {
   semanticCacheWindowDays,
   semanticOlderReadText,
   semanticReadEstimate,
+  semanticSearchStartMs,
   semanticSearchOlderRead,
   semanticSearchPeriodLabel,
   semanticSearchPeriods,
@@ -213,7 +214,16 @@ assert.deepEqual([renamed.get("male"), renamed.get("female")], ["Man", "Female"]
   const unknown = visualSearchWindow(null, null, now);
   assert.equal(unknown.windowDays, 30);
   assert.equal(unknown.startAt, new Date(now - 30 * 86_400_000).toISOString());
-  assert.deepEqual(unknown.older, { horizonMs: now - 30 * 86_400_000, seconds: null });
+  assert.equal(unknown.older, null, "nothing is said about older vectors without a status");
+  assert.equal(visualSearchWindow(null, now - 40 * 86_400_000, now).startAt, "");
+  assert.equal(visualSearchWindow(null, now - 40 * 86_400_000, now).older, null);
+  // The older-read note uses the start the request sends: a window just
+  // rebuilt, read by a browser a few seconds behind, reads nothing older.
+  const fresh = { search_cache: { state: "ready", window_days: 30, horizon: new Date(now - 30 * 86_400_000 + 5000).toISOString().replace(/\.\d+Z$/, "+00:00"), older_rows: 9, older_read_seconds: 40 } };
+  assert.notEqual(semanticSearchOlderRead(fresh, now - 30 * 86_400_000, now), null);
+  assert.equal(semanticSearchOlderRead(fresh, semanticSearchStartMs(30, now, fresh), now), null);
+  assert.equal(semanticSearchStartMs(0, now, fresh), null);
+  assert.equal(semanticSearchStartMs(7, now, fresh), now - 7 * 86_400_000);
 }
 
 console.log("semantic search state tests passed");

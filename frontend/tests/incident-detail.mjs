@@ -912,10 +912,19 @@ async function viewerToolsChecks(width) {
     else {
       await picture.getByRole("button", { name: "Find similar to Car" }).click();
       const aside = page.getByRole("complementary", { name: "Selected sighting" });
-      await aside.getByText("No similar incidents in the indexes yet.").waitFor();
+      // With no Smart Search status, the default 30-day window is searched first.
+      await aside.getByText("No similar incidents in the last 30 days.").waitFor();
       assert.equal(await aside.getByRole("button", { name: "Find similar", exact: true }).getAttribute("aria-pressed"), "true", "the sighting's own Find similar is on");
       assert.equal(visualSearches.length, 1);
       assert.equal(visualSearches[0].event_id, 900);
+      assert.ok(visualSearches[0].start_at, "the first search covers the window");
+      assert.equal(visualSearches[0].end_at, "");
+      await aside.getByRole("button", { name: "Search further back" }).click();
+      await aside.getByText("No similar incidents in the indexes yet.").waitFor();
+      assert.equal(visualSearches.length, 2);
+      assert.equal(visualSearches[1].start_at, "");
+      assert.equal(visualSearches[1].end_at, visualSearches[0].start_at, "further back ends where the window starts");
+      assert.equal(await aside.getByRole("button", { name: "Search further back" }).count(), 0);
       await page.getByRole("button", { name: "Clear selection" }).click();
       await asideSettled(page);
     }
