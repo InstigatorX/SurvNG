@@ -179,6 +179,17 @@ class EventStoreObjectClassMixin:
                 conn.execute("alter table object_crop_classes add column hint_score real not null default 0")
             conn.execute("create index if not exists object_crop_classes_hint on object_crop_classes(classifier_id) "
                          "where hint_class != ''")
+            # Earlier builds kept a deleted classifier's rescore state and reused its
+            # id: never hand out an id that has state, and drop state with no classifier.
+            state_ids = [int(key.split(":", 1)[1]) for (key,) in conn.execute(
+                "select key from object_classifier_meta where key like 'rescore:%'") if key.split(":", 1)[1].isdigit()]
+            if state_ids:
+                used = conn.execute("select value from object_classifier_meta where key='last_classifier_id'").fetchone()
+                highest = max(max(state_ids), int(used[0]) if used else 0)
+                conn.execute("insert into object_classifier_meta values('last_classifier_id', ?) on conflict(key) "
+                             "do update set value=excluded.value", (str(highest),))
+                conn.execute("delete from object_classifier_meta where key like 'rescore:%' "
+                             "and cast(substr(key, 9) as integer) not in (select id from object_classifiers)")
             seeded = conn.execute("select 1 from object_classifier_meta where key='delivery_seeded'").fetchone()
             if seeded is None:
                 # Created once because it was asked for; a deleted classifier
@@ -264,11 +275,16 @@ class EventStoreObjectClassMixin:
                 # The rescore walks only crops under the new labels: results on
                 # crops of a dropped label would never be replaced, and would
                 # still count in the page's numbers, review queue and facets.
-                conn.execute(
-                    "delete from object_crop_classes where classifier_id=? and not exists(select 1 from semantic_embeddings e "
-                    "where e.observation_id=object_crop_classes.observation_id and e.source_kind='object_crop' "
-                    "and lower(e.object_label) in (select lower(value) from json_each(?)))",
-                    (row["id"], json.dumps(list(changes["labels"]))))
+                # Only named or hinted rows count anywhere, and the class and hint
+                # indexes find just those: most rows are empty results.
+                stale = ("not exists(select 1 from semantic_embeddings e "
+                         "where e.observation_id=object_crop_classes.observation_id and e.source_kind='object_crop' "
+                         "and lower(e.object_label) in (select lower(value) from json_each(?)))")
+                labels_json = json.dumps(list(changes["labels"]))
+                conn.execute(f"delete from object_crop_classes where classifier_id=? and class_key!='' and {stale}",
+                             (row["id"], labels_json))
+                conn.execute(f"delete from object_crop_classes where classifier_id=? and hint_class!='' and {stale}",
+                             (row["id"], labels_json))
         return True
 
     def delete_object_classifier(self, key: str) -> bool:
@@ -882,10 +898,14 @@ class EventStoreObjectClassMixin:
             # The job scores with the classifiers it last loaded: one deleted
             # since then has no row left, and its results would fail the
             # foreign key and with it every other classifier's results.
-            # Likewise a result scored under an older revision (labels, prompts or
-            # classes since edited) is stale: the edit's rescore scores it again.
-            known = {int(row[0]): int(row[1]) for row in conn.execute("select id, revision from object_classifiers")}
-            rows = [row for row in rows if known.get(int(row["classifier_id"])) == int(row["classifier_revision"])]
+            # Likewise a result on a crop whose label the classifier no longer
+            # covers: the label edit removed those, and the rescore never walks
+            # them again. Other results of an older revision are kept: they are
+            # live news now, and the edit's rescore replaces them.
+            known = {int(row[0]): {str(label).lower() for label in json.loads(row[1])}
+                     for row in conn.execute("select id, labels_json from object_classifiers")}
+            rows = [row for row in rows if int(row["classifier_id"]) in known and (
+                row.get("object_label") is None or str(row["object_label"]).lower() in known[int(row["classifier_id"])])]
             removed = [item for item in removed if int(item[1]) in known]
             # Only a named result, written or replaced, can change an object's
             # class: an empty ("none of these") result over an empty or missing

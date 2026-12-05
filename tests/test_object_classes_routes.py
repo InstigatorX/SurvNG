@@ -3,6 +3,7 @@ import json
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -291,6 +292,13 @@ class ObjectClassRoutesTest(unittest.TestCase):
             self.assertEqual(self.client.get(url).headers["content-type"], "image/svg+xml")
         for not_svg in (b"<html><svg/></html>", b"<?xml version='1.0'?><html/>", b"<!-- <svg"):
             self.assertEqual(self.client.put(url, content=not_svg).status_code, 415, not_svg)
+        # Unterminated prologs at the size cap fail fast (one overlapping pattern took minutes).
+        from survng.app.object_classes.routes import MAX_LOGO_BYTES, _logo_type
+        for hostile in (b"<!doctype" + b" " * MAX_LOGO_BYTES, b"<!doctype svg [" + b"] " * (MAX_LOGO_BYTES // 2),
+                        b"<!--" * (MAX_LOGO_BYTES // 4), b"<?" * (MAX_LOGO_BYTES // 2)):
+            started = time.perf_counter()
+            self.assertIsNone(_logo_type(hostile[:MAX_LOGO_BYTES]))
+            self.assertLess(time.perf_counter() - started, 1.0, hostile[:16])
 
     def test_bulk_tag_rejects_an_unknown_classifier_or_class_up_front(self):
         _incident, object_id, _ = self.add_car()

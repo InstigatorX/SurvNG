@@ -492,6 +492,9 @@ class ObjectClassificationService:
                     "embedding_created_at": str(crop["created_at"]),
                     "model_fingerprint": generation[0], "preprocessing_fingerprint": generation[1],
                     "classifier_revision": spec.revision,
+                    # The store drops a result on a crop whose label the classifier
+                    # no longer covers (an edit since this spec was loaded).
+                    "object_label": str(crop["object_label"] or ""),
                     "hint_class": hint_class, "hint_score": round(hint_score, 4),
                 })
         self.scored += len(rows)

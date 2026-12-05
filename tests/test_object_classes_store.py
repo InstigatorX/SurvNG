@@ -385,12 +385,32 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual(self.store.object_class_review("delivery_vehicle", 10, 0)["total"], 0)
         self.assertEqual(self.store.object_class_facet_values(), [])
 
-    def test_a_result_scored_before_an_edit_is_not_written(self):
-        event = self.add()
-        observation = self.observations(event)[0]
+    def test_a_result_scored_before_an_edit_is_kept_unless_its_label_was_dropped(self):
+        event = self.add(objects=[car(), car(x=400)])
+        first, second = self.observations(event)
+        row = {"classifier_id": self.delivery, "class_key": "fedex", "embedding_created_at": "t1",
+               "model_fingerprint": SIGLIP2_GENERATION[0], "preprocessing_fingerprint": SIGLIP2_GENERATION[1],
+               "classifier_revision": 0, "object_label": "car"}
         self.assertTrue(self.store.update_object_classifier("delivery_vehicle", {"name": "Deliveries"}))  # revision 1
-        self.result(observation, "fedex")  # scored under revision 0
-        self.assertEqual(self.store.object_crop_results([observation]), {})
+        # Live news under the old revision: kept, and the edit's rescore replaces it.
+        self.store.write_object_crop_results([{**row, "observation_id": first}], now_epoch=BASE)
+        self.assertEqual(set(self.store.object_crop_results([first])), {(first, self.delivery)})
+        self.assertTrue(self.store.update_object_classifier("delivery_vehicle", {"labels": ["truck"]}))
+        # Scored before the label edit on a crop it no longer covers: never revisited, so not written.
+        self.store.write_object_crop_results([{**row, "observation_id": second}], now_epoch=BASE)
+        self.assertEqual(self.store.object_crop_results([second]), {})
+
+    def test_rescore_state_of_classifiers_deleted_by_earlier_builds_is_dropped(self):
+        definition = {"key": "trucks", "name": "Trucks", "labels": ["truck"], "classes": [{"key": "dhl", "label": "DHL"}]}
+        old = self.store.create_object_classifier(definition)
+        with sqlite3.connect(self.store.db_path) as conn:  # what an earlier build left behind
+            conn.execute("pragma foreign_keys=on")
+            conn.execute("delete from object_classifiers where id=?", (old,))
+            conn.execute("delete from object_classifier_meta where key='last_classifier_id'")
+            conn.execute("insert into object_classifier_meta values(?, ?)", (f"rescore:{old}", '{"key": "k", "done": true}'))
+        reopened = EventStore(self.root)
+        self.assertIsNone(reopened.object_classifier_meta(f"rescore:{old}"))
+        self.assertGreater(reopened.create_object_classifier(definition), old)
 
     def test_tag_samples_are_crops_under_the_classifiers_labels(self):
         event = self.add(objects=[car(), car(x=400)])

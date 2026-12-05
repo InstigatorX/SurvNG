@@ -116,6 +116,8 @@ function useTrainingStatus(classifierKey, onTrained) {
   const [readAt, setReadAt] = useState(0);
   const [secondsLeft, setSecondsLeft] = useState(null);
   const [error, setError] = useState("");
+  // When checks began failing since the last good read: the countdown freezes there.
+  const [errorAt, setErrorAt] = useState(0);
   const pokeRef = useRef(() => {});
   const trainedRef = useRef(onTrained);
   trainedRef.current = onTrained;
@@ -123,6 +125,7 @@ function useTrainingStatus(classifierKey, onTrained) {
     setStatus(null);
     setSecondsLeft(null);
     setError("");
+    setErrorAt(0);
     if (!classifierKey) return undefined;
     let cancelled = false;
     let timer = null;
@@ -141,10 +144,12 @@ function useTrainingStatus(classifierKey, onTrained) {
         setReadAt(Date.now());
         setSecondsLeft(remainingSeconds(samples));
         setError("");
+        setErrorAt(0);
         next = nextStatusPoll(body);
       } catch (reason) {
         if (cancelled) return;
         setError(reason.message || "Could not check training status.");
+        setErrorAt((current) => current || Date.now());
       }
       if (typeof document !== "undefined" && document.hidden) next = Math.max(next, HIDDEN_POLL_MS);
       if (!cancelled) timer = setTimeout(poll, next);
@@ -154,7 +159,7 @@ function useTrainingStatus(classifierKey, onTrained) {
     return () => { cancelled = true; clearTimeout(timer); pokeRef.current = () => {}; };
   }, [classifierKey]);
   const poke = useCallback(() => pokeRef.current(), []);
-  return { status, readAt, secondsLeft, error, poke };
+  return { status, readAt, secondsLeft, error, errorAt, poke };
 }
 
 /** One second ticks while a countdown runs, so it moves between polls. */
@@ -173,12 +178,15 @@ function useTrainingControls({ classifier, training, timeZone }) {
   const [busy, setBusy] = useState(false);
   const [trainError, setTrainError] = useState("");
   // A Train now failure is news until the next status read, or another classifier.
-  useEffect(() => { setTrainError(""); }, [training.readAt, classifier.key]);
+  // The page renders before any classifier is loaded (and with none enabled).
+  useEffect(() => { setTrainError(""); }, [training.readAt, classifier?.key]);
   const counting = training.status?.training_in !== null && training.status?.training_in !== undefined;
   // After a failed check the last read is stale: its countdown must not run on as if live.
   const stale = Boolean(training.error);
   const now = useTicking(counting && !stale);
-  const status = stale ? training.status : liveStatus(training.status, training.readAt ? (now - training.readAt) / 1000 : 0);
+  // Frozen where it stood when checks began failing, not back at the last read.
+  const shownAt = stale ? training.errorAt || now : now;
+  const status = liveStatus(training.status, training.readAt ? (shownAt - training.readAt) / 1000 : 0);
   const timeText = (value) => {
     const age = Date.now() - new Date(value).getTime();
     return Number.isFinite(age) && age < 20 * 3600 * 1000 ? formatTimeOnly(value, timeZone) : formatDateTime(value, timeZone);
@@ -297,6 +305,10 @@ function VisitGrid({ classifier, classes, visits, cameraName, timeZone, initialS
     const touched = bulk ? visits.filter((visit) => visit.objects.some((item) => objectIds.includes(item.object_id))) : visits.filter((visit) => visit.incident_id === key);
     try {
       const result = await tagObjects(classifier.key, objectIds, body, path);
+      // A visit still listed after an answer now pictures objects nobody ticked it
+      // for (those past its pictures, or one that failed): it starts unticked again.
+      const answered = new Set(touched.map((visit) => visit.incident_id));
+      setSelected((current) => new Set([...current].filter((id) => !answered.has(id))));
       setCardErrors((current) => visitErrors(current, touched, result.failed));
       setError(bulk && result.failed.length ? `${result.failed.length} could not be tagged: ${result.failed[0].detail}` : "");
       await onTagged(result);

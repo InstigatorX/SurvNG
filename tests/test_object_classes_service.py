@@ -461,6 +461,17 @@ class ObjectClassServiceTest(unittest.TestCase):
         observation = self.observations(event)[0]
         self.assertEqual(set(self.store.object_crop_results([observation])), {(observation, other)})
 
+    def test_a_crop_scored_while_an_edit_settles_is_named_and_published_at_once(self):
+        self.service.run_once()
+        self.acknowledge()
+        self.assertTrue(self.store.update_object_classifier("delivery_vehicle", {"name": "Deliveries"}))
+        self.service.request_refresh(delay=service_module.EDIT_REFRESH_DELAY_SECONDS)  # what the route does
+        event = self.add(seconds=50)
+        self.index_event(event, self.fedex())
+        self.service.run_once()  # still the old definition: the edit has not settled
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+        self.assertTrue(self.published)
+
     def run_counting(self, service, seconds=0.5, writes=1):
         calls = []
         real = service.run_once

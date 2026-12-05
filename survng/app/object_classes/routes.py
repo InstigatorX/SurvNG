@@ -43,7 +43,9 @@ _LOGO_HEADERS = {"Content-Security-Policy": "default-src 'none'; img-src data:; 
 
 # What may come before an SVG's root element: an XML declaration, comments,
 # processing instructions and a DOCTYPE (editors write all of these).
-_SVG_PROLOG = re.compile(rb"\s*(?:<\?.*?\?>|<!--.*?-->|<!doctype[^\[>]*(?:\[.*?\])?\s*>)", re.DOTALL)
+# No two parts may match the same text: an unterminated prolog then fails in
+# linear time instead of retrying every split (a 256 KB upload took minutes).
+_SVG_PROLOG = re.compile(rb"\s*(?:<\?.*?\?>|<!--.*?-->|<!doctype[^\[>]*(?:\[.*?\]\s*)?>)", re.DOTALL)
 
 
 def _logo_type(data: bytes) -> str | None:
@@ -469,13 +471,13 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
         data = bytes(received)
         if not data:
             raise HTTPException(status_code=422, detail="send the logo image as the request body")
-        content_type = _logo_type(data)
-        if content_type is None:
-            raise HTTPException(status_code=415, detail="the logo must be a PNG, JPEG, WebP or SVG image")
 
         def store() -> dict[str, Any]:
-            # The store's lock and SQLite wait, and describe()'s reads, belong
-            # off the event loop, like the sync routes that run in the threadpool.
+            # Sniffing the bytes, the store's lock and SQLite wait, and describe()'s
+            # reads belong off the event loop, like the sync routes in the threadpool.
+            content_type = _logo_type(data)
+            if content_type is None:
+                raise HTTPException(status_code=415, detail="the logo must be a PNG, JPEG, WebP or SVG image")
             active = manager()
             if not active.events.set_object_class_logo(key, class_key, content_type, data):
                 raise HTTPException(status_code=404, detail="class was not found")
