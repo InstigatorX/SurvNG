@@ -266,7 +266,7 @@ not a fact about a person.
 ## Repeatable ranking benchmark
 
 Create a reviewed benchmark from real incident IDs using
-[`semantic-search-benchmark.example.json`](semantic-search-benchmark.example.json),
+`docs/semantic-search-benchmark.example.json`,
 then run:
 
 ```bash

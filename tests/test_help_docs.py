@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import re
 import unittest
 
 from fastapi import HTTPException
@@ -8,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from survng.app.help_docs import (
     GUIDE_PAGES,
+    REFERENCE_DIR,
     _markdown_to_html,
     _rewrite_href,
     _safe_slug,
@@ -82,7 +84,63 @@ class HelpDocsTest(unittest.TestCase):
             "/survng/help/assets/images/live-command-center.png",
         )
         self.assertEqual(_rewrite_href("/incidents", "/survng"), "/survng/incidents")
+        self.assertEqual(
+            _rewrite_href("access.md#sign-out-and-cached-pictures", "/survng"),
+            "/survng/help/access#sign-out-and-cached-pictures",
+        )
+        self.assertEqual(
+            _rewrite_href("../storage.md#quotas", ""),
+            "/help/reference/storage#quotas",
+        )
+        self.assertEqual(_rewrite_href("index.md#start", ""), "/help#start")
         self.assertTrue(_rewrite_href("https://example.com/x", "/survng").startswith("https://"))
+
+    def test_reference_links_resolve_within_the_addendum(self) -> None:
+        # "storage" is both a guide page and an addendum page: from the
+        # addendum, a same-folder link means the addendum page.
+        self.assertEqual(
+            _rewrite_href("storage.md", "/survng", reference=True),
+            "/survng/help/reference/storage",
+        )
+        self.assertEqual(
+            _rewrite_href("storage-retention.md#limits", "", reference=True),
+            "/help/reference/storage-retention#limits",
+        )
+        self.assertEqual(
+            _rewrite_href("guide/live.md", "/survng", reference=True),
+            "/survng/help/live",
+        )
+        self.assertEqual(_rewrite_href("guide/index.md", "", reference=True), "/help")
+        html_body = _markdown_to_html("See [storage](storage.md).", "", reference=True)
+        self.assertIn('href="/help/reference/storage"', html_body)
+
+    def test_every_help_link_and_anchor_resolves(self) -> None:
+        client = TestClient(app)
+        # Links carry the app's base path (for example /survng/help/live).
+        link = re.compile(r'href="((?:/[A-Za-z0-9_-]+)?/help(?:/[^"#]*)?)(?:#([^"]*))?"')
+        pages = ["/help" if slug == "index" else f"/help/{slug}" for slug, _label in GUIDE_PAGES]
+        pages += [f"/help/reference/{path.stem}" for path in sorted(REFERENCE_DIR.glob("*.md"))]
+        rendered: dict[str, str] = {}
+
+        def fetch(target: str) -> str | None:
+            if target not in rendered:
+                response = client.get(target)
+                rendered[target] = response.text if response.status_code == 200 else ""
+            return rendered[target] or None
+
+        for page in pages:
+            body = fetch(page)
+            self.assertIsNotNone(body, page)
+            found = sorted(set(link.findall(body or "")))
+            self.assertTrue(found, f"no help links found on {page}")
+            for target, anchor in found:
+                if "/help/assets/" in target:
+                    continue
+                with self.subTest(page=page, target=target, anchor=anchor):
+                    target_body = fetch(target)
+                    self.assertIsNotNone(target_body)
+                    if anchor:
+                        self.assertIn(f'id="{anchor}"', target_body or "")
 
     def test_markdown_renderer_handles_basics(self) -> None:
         html_body = _markdown_to_html(
