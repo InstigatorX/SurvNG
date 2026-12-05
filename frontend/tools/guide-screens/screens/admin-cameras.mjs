@@ -1,6 +1,6 @@
 // Admin → Cameras (Camera Studio) on a desktop: the camera list with Front Door
-// open on its Settings tab, showing the main and sub stream addresses (the API
-// masks the password in them), both Record toggles, and ONVIF with the doorbell
+// open on its Settings tab, showing the main and sub stream addresses (go2rtc
+// relay addresses, so no password appears), both Record toggles, and ONVIF with the doorbell
 // option. Configuration and runtime status come from shell.mjs; this module
 // answers the Admin page's own requests.
 // The viewport is 1560 CSS px wide (not the usual 1440): at 1440 both stream
@@ -10,9 +10,10 @@
 // ONVIF panels, above the Live view framing / HomeKit row (which would otherwise
 // be cut through its preview and checkbox), and keeps the icon rail free of a
 // half-clipped icon.
-// The stream addresses show the API's literal __SURVNG_SECRET_SET__ token where
-// the saved password is (mask_url_password, config_secrets.py); that is the
-// real UI, so the guide text/caption must explain it rather than fake bullets.
+// The fixtures (shell.mjs) use local go2rtc relay addresses, a common setup with
+// no credentials in the URL. A direct camera URL with a saved password would
+// show the API's literal __SURVNG_SECRET_SET__ token instead (mask_url_password,
+// config_secrets.py), which would distract in a guide screenshot.
 import { CONFIG, cameraStatus } from "../shell.mjs";
 
 const changeAt = (secondsAgo) => new Date(Date.parse("2026-11-25T15:30:00Z") - secondsAgo * 1000).toISOString().replace(".000Z", "+00:00");

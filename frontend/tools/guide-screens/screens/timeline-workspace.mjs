@@ -1,8 +1,11 @@
 // Timeline (/timeline) on a desktop for Front Driveway today: the player is
-// paused on a recorded frame of this morning's car and person (the
-// incident-story-1 arrival), the rail beside it shows continuous recording
-// since midnight with the morning's incidents, and the date and playback
-// controls sit on one row under the video.
+// paused on a recorded frame of this morning's grey car and the person walking
+// out to it (07:18 AM), the rail beside it shows continuous recording from
+// about 4 AM to about 9:35 with the morning's incident cards and marks, and
+// the date and playback controls sit on one row over the bottom of the video.
+//
+// The viewport is 1520x760 so the player area is 16:9 and the video fills it
+// (at 1440x900 it is letterboxed with a wide black band above the picture).
 //
 // The recording is real H.264 video: the stand-in driveway picture is drawn
 // in the browser, encoded by ffmpeg (libx264) as one 10-second MPEG-TS
@@ -16,44 +19,53 @@ import { INCIDENTS, incidentCard, incidentPicture, publicCard } from "../shell.m
 const CAMERA = "front-driveway";
 const SEGMENT_SECONDS = 10;
 const PLAYBACK_WINDOW_SECONDS = 15 * 60;
+const VIEWPORT = { width: 1520, height: 760 };
 
-// What the recording shows at the playhead (07:26 AM): the grey car parked on
+// What the recording shows at the playhead (07:18 AM): the grey car parked on
 // the driveway overnight and someone walking out to it. It leaves at 07:58.
 const GREY_CAR = { kind: "car", x: 360, y: 560, s: 1.15, color: "#8a8f96" };
 const WALKER = { kind: "person", x: 700, y: 610, s: 1.1, color: "#4a5d3a" };
 const FRAME_SUBJECTS = [GREY_CAR, WALKER];
-const PLAYHEAD_CLOCK = "07:26:31";
+const PLAYHEAD_CLOCK = "07:18:31";
 
-/**
- * Front Driveway's incidents this morning, oldest first. They follow the
- * shell's story: a newspaper delivery at 06:38, someone walks out to the grey
- * car parked on the driveway overnight at 07:26 (the playhead) and it leaves at
- * 07:58 (shell), the household's blue car leaves the garage at 08:52 (Garage
- * camera) and drives out, a delivery van stops at 09:13, and the blue car comes
- * back at 10:24 (incident-story-1, shell).
- *
- * At the 6h zoom the rail is opened at the playhead, with about 2.5 hours
- * above the line, so it runs from about 10:00 down to 4 AM: recording
- * coverage the full height, motion marks through the morning and three cards.
- * The rail folds incidents less than ~38 minutes apart into one card (headed
- * by the newest, with a "+N" chip): the playhead's walk to the car sits in
- * the 07:58 "Car +1" card above the line, so the line itself crosses no card.
- */
 /** The parked grey car is in the picture but, standing still, is not an object of the incident. */
 const withParkedCar = (card) => ({ ...card, _subjects: [GREY_CAR, ...card._subjects] });
 
+/**
+ * Front Driveway's incidents this morning, oldest first. They follow the
+ * shell's story: before dawn a car turns around at the end of the driveway
+ * (06:14) and the newspaper is delivered (06:38); someone walks out to the
+ * grey car parked on the driveway overnight (07:18, the playhead) and it
+ * leaves at 07:58 (shell); the household's blue car leaves the garage at 08:52
+ * (Garage camera) and drives out; a delivery van stops at 09:13; a silver car
+ * turns around at 09:58 (Street camera); the blue car comes back at 10:24
+ * (incident-story-1, shell).
+ *
+ * At the 6h zoom the line sits 42% down the rail, so opened at 07:18 the rail
+ * runs from about 9:35 AM down to about 3:45 AM (the 4 AM label clear of the
+ * rail's bottom edge, 10 AM above the top, and 7 AM more than 24 px below the
+ * line, where the playhead bubble would hide it): recording coverage the full
+ * height, marks through the morning and three cards. The rail folds
+ * incidents less than 68 px (about 50 minutes here) below a card into it,
+ * headed by the newest with a "+N" chip: "Person · Truck +1" (09:13, with the
+ * blue car leaving at 08:53), "Car +1" (07:58, with the walk to the car) and
+ * "Person +1" (06:38, with the 06:14 car). The playhead's walk to the car is
+ * folded into the 07:58 card, whose bottom edge is clear of the line, so the
+ * line crosses no card. The 10:24 card (with 09:58) lies just above the top.
+ */
 function morningIncidents(h) {
   const at = (clock) => Math.round((Date.parse(`${h.DAY}T${clock}-05:00`) - h.NOW) / 1000);
   const own = [
-    // Before dawn: headlights sweeping the driveway, motion only.
-    incidentCard({ id: "incident-front-driveway-0614", camera: CAMERA, at: at("06:14:08"), seconds: 6, event: 851 }),
+    // Before dawn: a car turns around at the end of the driveway.
+    withParkedCar(incidentCard({ id: "incident-front-driveway-0614", camera: CAMERA, at: at("06:14:08"), seconds: 12, event: 851, zones: ["Driveway"],
+      subjects: [{ kind: "car", x: 860, y: 480, s: 0.55, color: "#2f3a46" }] })),
     // The newspaper delivery walks up the driveway, past the parked grey car.
     withParkedCar(incidentCard({ id: "incident-front-driveway-0638", camera: CAMERA, at: at("06:38:52"), seconds: 21, event: 857, zones: ["Driveway"],
       subjects: [{ kind: "person", x: 820, y: 520, s: 0.85, color: "#5b4a3a" }] })),
     // A shadow across the lawn, motion only.
     incidentCard({ id: "incident-front-driveway-0712", camera: CAMERA, at: at("07:12:40"), seconds: 5, event: 863 }),
     // Someone walks out to the grey car; it leaves at 07:58 (shell). The playhead.
-    incidentCard({ id: "incident-front-driveway-0726", camera: CAMERA, at: at("07:26:12"), seconds: 40, event: 868, zones: ["Driveway"],
+    incidentCard({ id: "incident-front-driveway-0718", camera: CAMERA, at: at("07:18:12"), seconds: 40, event: 868, zones: ["Driveway"],
       subjects: FRAME_SUBJECTS }),
     // Wind in the hedge, motion only.
     incidentCard({ id: "incident-front-driveway-0836", camera: CAMERA, at: at("08:36:47"), seconds: 9, event: 889 }),
@@ -192,7 +204,7 @@ export default async function ({ browser, origin, outdir, h }) {
       return false;
     };
 
-    const { page, context, errors, unhandled } = await h.openPage(browser, origin, { handler, viewport: { width: Number(process.env.VW || 1440), height: Number(process.env.VH || 900) } });
+    const { page, context, errors, unhandled } = await h.openPage(browser, origin, { handler, viewport: VIEWPORT });
     const at = Date.parse(`${h.DAY}T${PLAYHEAD_CLOCK}-05:00`) / 1000;
     await page.goto(`${origin}/survng/timeline?camera=${CAMERA}&date=${h.DAY}&at=${at}`);
     await page.locator(".recording-hero-controls").waitFor();
@@ -202,12 +214,6 @@ export default async function ({ browser, origin, outdir, h }) {
     await page.getByRole("button", { name: "6h", exact: true }).click();
     await page.locator(".event-rail-card").nth(2).waitFor();
     await page.waitForTimeout(1500);
-    // TEMP DEBUG
-    console.error(await page.evaluate(() => {
-      const r = (sel) => { const e = document.querySelector(sel); if (!e) return null; const b = e.getBoundingClientRect(); return [Math.round(b.top), Math.round(b.bottom), Math.round(b.left), Math.round(b.right)]; };
-      return JSON.stringify({ scroller: r(".event-rail-scroller"), media: r(".recording-hero-media"), video: r(".recording-hero-media>video"), controls: r(".recording-hero-controls"), line: r(".event-rail-playhead"),
-        cards: [...document.querySelectorAll(".event-rail-card")].map((c) => [c.innerText.replace(/\n/g, " "), Math.round(c.getBoundingClientRect().top), Math.round(c.getBoundingClientRect().bottom)]) });
-    }));
     const file = `${outdir}/timeline-workspace.png`;
     await h.shoot(page, file, { settleMs: 1200 });
     await context.close();
