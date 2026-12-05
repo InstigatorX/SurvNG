@@ -91,6 +91,15 @@ def _display_sql(alias: str) -> str:
     return _DISPLAY_CONFIDENCE_SQL.replace("o.payload_json", f"{alias}.payload_json")
 
 
+def _effective_label_sql(objects_alias: str) -> str:
+    """An object's label, lowercase: its override, else the label of its first
+    shown observation (what the incident page calls it), else its first
+    observation's. The one definition every classifier path uses."""
+    first = (f"(select json_extract(f.payload_json,'$.label') from scene_observations f where f.object_id={objects_alias}.id "
+             f"order by ({_display_sql('f')}) desc, f.captured_epoch, f.id limit 1)")
+    return f"lower(coalesce(nullif({objects_alias}.label_override,''), {first}))"
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -129,7 +138,7 @@ def object_class_filter_sql(values: Sequence[str]) -> tuple[str, list[Any]]:
             f"join scene_episodes p on p.id=x.episode_id where t.classifier_id={k} and t.class_key=?)"
         )
         label_ok = (
-            "lower(coalesce(nullif(s.label_override,''), json_extract(o.payload_json,'$.label'))) in "
+            f"{_effective_label_sql('s')} in "
             f"(select lower(value) from json_each((select labels_json from object_classifiers where id={k})))"
         )
         class_ok = f"exists(select 1 from object_classifier_classes cc where cc.classifier_id={k} and cc.key=? and cc.archived=0)"
@@ -251,6 +260,15 @@ class EventStoreObjectClassMixin:
                 (*args, _now(), row["id"]),
             )
             self._touch_classified_incidents(conn, int(row["id"]))
+            if changes.get("labels") is not None:
+                # The rescore walks only crops under the new labels: results on
+                # crops of a dropped label would never be replaced, and would
+                # still count in the page's numbers, review queue and facets.
+                conn.execute(
+                    "delete from object_crop_classes where classifier_id=? and not exists(select 1 from semantic_embeddings e "
+                    "where e.observation_id=object_crop_classes.observation_id and e.source_kind='object_crop' "
+                    "and lower(e.object_label) in (select lower(value) from json_each(?)))",
+                    (row["id"], json.dumps(list(changes["labels"]))))
         return True
 
     def delete_object_classifier(self, key: str) -> bool:
@@ -383,7 +401,7 @@ class EventStoreObjectClassMixin:
         """Displayable crops of an object with stored vectors, largest first."""
         with self._connect() as conn:
             rows = conn.execute(
-                "select o.id observation_id, o.camera_id, o.captured_epoch, e.embedding_blob, e.bbox_json, e.image_path "
+                "select o.id observation_id, o.camera_id, o.captured_epoch, e.embedding_blob, e.bbox_json, e.image_path, e.object_label "
                 "from scene_observations o join semantic_embeddings e on e.observation_id=o.id "
                 "where o.object_id=? and e.source_kind='object_crop' and +e.model_fingerprint=? and +e.preprocessing_fingerprint=? "
                 f"and {_display_sql('o')}",
@@ -395,6 +413,11 @@ class EventStoreObjectClassMixin:
             except (TypeError, ValueError):
                 continue
             crops.append({**dict(row), "area": max(0, x2 - x1) * max(0, y2 - y1), "min_side": min(x2 - x1, y2 - y1)})
+        # Train on crops the classifier scores (detector label one of its
+        # labels). Only an object relabelled by hand, with no such crop, gives
+        # its others: the operator has said what it is.
+        wanted = {str(label).lower() for label in labels}
+        crops = [crop for crop in crops if str(crop["object_label"] or "").lower() in wanted] or crops
         crops.sort(key=lambda item: -item["area"])
         return crops
 
@@ -556,12 +579,16 @@ class EventStoreObjectClassMixin:
                     "visits": self._class_visits(conn, k, classifier_key, groups, require_label=False)}
 
     def object_class_ignored_visits(self) -> dict[int, int]:
-        """Incidents with an ignored object, per classifier id."""
+        """Visits with an ignored object, per classifier id: counted like
+        object_class_ignored lists them (the object's newest incident, not unconfirmed)."""
         with self._connect() as conn:
             rows = conn.execute(
-                "select g.classifier_id, count(distinct p.incident_id) from object_classifier_ignored g "
-                "join scene_observations o on o.object_id=g.object_id join scene_episodes p on p.id=o.episode_id "
-                "group by g.classifier_id").fetchall()
+                "with ignored as (select g.classifier_id, (select p.incident_id from scene_observations o "
+                "join scene_episodes p on p.id=o.episode_id where o.object_id=g.object_id "
+                "order by o.captured_epoch desc limit 1) incident_id from object_classifier_ignored g) "
+                "select n.classifier_id, count(distinct n.incident_id) from ignored n "
+                "join scene_incidents i on i.id=n.incident_id where i.state!='unconfirmed' "
+                "group by n.classifier_id").fetchall()
         return {int(row[0]): int(row[1]) for row in rows}
 
     def set_object_class_ignored(self, classifier_key: str, object_id: str, ignored: bool) -> bool:
@@ -694,10 +721,7 @@ class EventStoreObjectClassMixin:
     @staticmethod
     def _classifier_applies(conn, classifier_id: int, object_id: str) -> bool:
         """Whether the object's effective label is one of the classifier's labels."""
-        row = conn.execute(
-            "select coalesce(nullif(s.label_override,''), (select json_extract(o.payload_json,'$.label') "
-            "from scene_observations o where o.object_id=s.id order by o.captured_epoch, o.id limit 1)) "
-            "from scene_objects s where s.id=?", (object_id,)).fetchone()
+        row = conn.execute(f"select {_effective_label_sql('s')} from scene_objects s where s.id=?", (object_id,)).fetchone()
         labels = conn.execute("select labels_json from object_classifiers where id=?", (classifier_id,)).fetchone()
         return bool(row and row[0] and labels) and str(row[0]).lower() in {
             str(item).lower() for item in json.loads(labels[0])}
@@ -858,8 +882,10 @@ class EventStoreObjectClassMixin:
             # The job scores with the classifiers it last loaded: one deleted
             # since then has no row left, and its results would fail the
             # foreign key and with it every other classifier's results.
-            known = {int(row[0]) for row in conn.execute("select id from object_classifiers")}
-            rows = [row for row in rows if int(row["classifier_id"]) in known]
+            # Likewise a result scored under an older revision (labels, prompts or
+            # classes since edited) is stale: the edit's rescore scores it again.
+            known = {int(row[0]): int(row[1]) for row in conn.execute("select id, revision from object_classifiers")}
+            rows = [row for row in rows if known.get(int(row["classifier_id"])) == int(row["classifier_revision"])]
             removed = [item for item in removed if int(item[1]) in known]
             # Only a named result, written or replaced, can change an object's
             # class: an empty ("none of these") result over an empty or missing
@@ -941,11 +967,17 @@ class EventStoreObjectClassMixin:
         grouped: dict[str, list[dict]] = {}
         labels: dict[str, str] = {}
         from .scenes import _display_confidence
+        first_labels: dict[str, str] = {}
         for row in observations:
             payload = json.loads(row["payload_json"])
-            labels.setdefault(row["object_id"], str(row["label_override"] or payload.get("label") or ""))
+            label = str(row["label_override"] or payload.get("label") or "")
+            first_labels.setdefault(row["object_id"], label)
             if _display_confidence(payload):
+                # The effective label (_effective_label_sql): the first shown observation's.
+                labels.setdefault(row["object_id"], label)
                 grouped.setdefault(row["object_id"], []).append(row)
+        for object_id, label in first_labels.items():
+            labels.setdefault(object_id, label)
         return self._resolve_object_classes(conn, grouped, labels)
 
     def _resolve_object_classes(

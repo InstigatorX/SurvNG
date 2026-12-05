@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { appUrl, fetch } from "../shared/api.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { formatTimeOnly } from "../shared/format.js";
 import { recordingPreviewUrl } from "../shared/mediaUrls.js";
 import { sceneEstablishmentText } from "../incidentScene.mjs";
@@ -218,7 +219,12 @@ export function CorrectPanel({ incident, object, objects, cameraName, timeZone, 
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected_revision: incident.revision, ...body }),
       }));
       if (response.status === 409) throw new Error("This incident changed. Its latest evidence is loading; review it and try again.");
-      if (response.status === 422 && request) throw new Error("This object has no Smart Search pictures yet, so it cannot be tagged.");
+      if (response.status === 422 && request) {
+        // Several reasons answer 422 (no Smart Search pictures yet, a classifier for
+        // another label): say the server's, as the Classifier page does.
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(`This object cannot be tagged: ${apiErrorDetail(payload, "the server refused the tag")}.`);
+      }
       if (!response.ok) throw new Error("Could not save the correction. The evidence has not been changed.");
       const detail = await response.json();
       setMode(""); setNotice(done);

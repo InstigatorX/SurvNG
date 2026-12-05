@@ -372,6 +372,71 @@ class ObjectClassStoreTest(unittest.TestCase):
         second = self.store.create_object_classifier(definition)
         self.assertGreater(second, first)  # SQLite alone would reuse the deleted highest id
 
+    # Regressions: label edits, tag samples, one effective label, ignored counts.
+
+    def test_label_edit_drops_results_on_crops_of_a_removed_label(self):
+        event = self.add()
+        observation = self.index_crops(event)[0]
+        self.hinted(observation, "ups", 0.5, class_key="ups")
+        self.assertEqual(self.store.object_class_named_counts(self.delivery), {"ups": 1})
+        self.assertTrue(self.store.update_object_classifier("delivery_vehicle", {"labels": ["truck"]}))
+        self.assertEqual(self.store.object_crop_results([observation]), {})
+        self.assertEqual(self.store.object_class_named_counts(self.delivery), {})
+        self.assertEqual(self.store.object_class_review("delivery_vehicle", 10, 0)["total"], 0)
+        self.assertEqual(self.store.object_class_facet_values(), [])
+
+    def test_a_result_scored_before_an_edit_is_not_written(self):
+        event = self.add()
+        observation = self.observations(event)[0]
+        self.assertTrue(self.store.update_object_classifier("delivery_vehicle", {"name": "Deliveries"}))  # revision 1
+        self.result(observation, "fedex")  # scored under revision 0
+        self.assertEqual(self.store.object_crop_results([observation]), {})
+
+    def test_tag_samples_are_crops_under_the_classifiers_labels(self):
+        event = self.add(objects=[car(), car(x=400)])
+        car_crop, truck_crop = self.observations(event)
+        records = [SemanticEvidence(event["id"], "drive", event["created_at"], "object_crop", f"scene:{oid}",
+                                    "snap.jpg", label, (0, 0, 200, 200), observation_id=oid)
+                   for oid, label in ((car_crop, "car"), (truck_crop, "truck"))]
+        self.index.upsert(records, np.eye(8, dtype=np.float32)[:2], IDENTITY)
+        with sqlite3.connect(self.store.db_path) as conn:  # one object, one crop the detector called a truck
+            object_id = conn.execute("select object_id from scene_observations where id=?", (car_crop,)).fetchone()[0]
+            conn.execute("update scene_observations set object_id=? where id=?", (object_id, truck_crop))
+        crops = self.store.object_crops_for_tagging(object_id, ["car"], SIGLIP2_GENERATION)
+        self.assertEqual([crop["observation_id"] for crop in crops], [car_crop])
+        # Relabelled by hand with no crop of the label: the operator's word stands.
+        self.assertEqual(len(self.store.object_crops_for_tagging(object_id, ["van"], SIGLIP2_GENERATION)), 2)
+
+    def test_card_filter_and_tagging_agree_on_an_objects_label(self):
+        event = self.add(objects=[car(), car(x=400)])
+        hidden, shown = self.observations(event)
+        with sqlite3.connect(self.store.db_path) as conn:
+            object_id = conn.execute("select object_id from scene_observations where id=?", (shown,)).fetchone()[0]
+            # The object's first observation was never shown and was called a truck.
+            conn.execute("update scene_observations set object_id=?, captured_epoch=captured_epoch-1, "
+                         "payload_json=json_set(payload_json,'$.label','truck','$.confidence',0.3,'$.confidence_threshold',0.7) "
+                         "where id=?", (object_id, hidden))
+        self.result(shown, "fedex")
+        incident = self.incident(event)
+        [subject] = [item for item in incident["scene_objects"] if item["id"] == object_id]
+        self.assertEqual(subject["label"], "car")  # what the page calls it
+        self.assertEqual([c["value"] for c in subject.get("classifications", [])], ["delivery_vehicle:fedex"])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 1)
+        with sqlite3.connect(self.store.db_path) as conn:
+            self.assertTrue(self.store._classifier_applies(conn, self.delivery, object_id))
+
+    def test_ignored_chip_counts_what_the_ignored_list_shows(self):
+        shown, unconfirmed = self.add(), self.add(seconds=86400)
+        for event in (shown, unconfirmed):
+            self.index_crops(event)
+            self.assertTrue(self.store.set_object_class_ignored(
+                "delivery_vehicle", self.incident(event)["scene_objects"][0]["id"], True))
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update scene_incidents set state='unconfirmed' where id=?", (self.incident(unconfirmed)["id"],))
+        listed = self.store.object_class_ignored("delivery_vehicle", 10, 0)
+        self.assertEqual(listed["total"], 1)
+        self.assertEqual(self.store.object_class_ignored_visits(), {self.delivery: 1})
+
     # Classifier page -------------------------------------------------------
 
     def hinted(self, observation_id, hint, score, class_key=OTHER):
