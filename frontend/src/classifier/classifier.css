@@ -1,55 +1,102 @@
-/* Classifier page: visits of objects to tag. Layout reuses the People page shell. */
-.classifier-sections { display: flex; flex-wrap: wrap; gap: 0.75rem; margin: 0.25rem 0 0.5rem; }
+/* Classifier page: visits of objects to tag. Tabs and spinner come from the People page styles. */
+.classifier-page { gap: 0.6rem; }
+.classifier-head { display: grid; gap: 0.5rem; }
+.classifier-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.75rem; }
+.classifier-title h1 { margin: 0; }
+.classifier-crumb { color: var(--muted); font-size: var(--text-sm); }
+.classifier-sections { display: flex; flex-wrap: wrap; gap: 0.75rem; }
 .classifier-section { display: inline-flex; align-items: center; gap: 0.35rem; }
 .classifier-section > span { color: var(--muted); font-size: var(--text-sm); font-weight: 700; }
 .classifier-section > span::after { content: " ›"; }
 .classifier-section button.active { border-color: var(--accent); color: var(--text); font-weight: 700; }
 
-.classifier-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr)); gap: 0.75rem; }
-.classifier-visit { border: 1px solid rgba(127, 127, 127, 0.25); border-radius: 10px; padding: 0.6rem; display: grid; gap: 0.45rem; background: var(--panel, transparent); align-content: start; }
+/* Class chips: a tagged example picture, the name, visits and objects named. */
+.classifier-progress { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.classifier-progress li { display: inline-flex; align-items: center; gap: 0.15rem; padding: 0.25rem 0.3rem 0.25rem 0.25rem; border: 1px solid var(--line, rgba(127, 127, 127, 0.3)); border-radius: 10px; background: var(--panel, transparent); }
+.classifier-progress li.learned { border-color: color-mix(in srgb, var(--good, #24a66f) 55%, transparent); }
+.classifier-progress li.active { box-shadow: 0 0 0 2px var(--accent); }
+.classifier-progress-main { display: inline-flex; align-items: center; gap: 0.45rem; padding: 0; border: 0; background: none; text-align: left; cursor: pointer; color: inherit; min-height: 0; }
+.classifier-progress-text { display: grid; line-height: 1.2; }
+.classifier-progress-text strong { display: inline-flex; align-items: center; gap: 0.2rem; font-size: var(--text-sm); }
+.classifier-progress-text small { color: var(--muted); font-size: var(--text-xs); white-space: nowrap; }
+.classifier-progress li.learned .classifier-progress-text strong svg { color: var(--good, #24a66f); }
+.classifier-chip-picture { width: 2.1rem; height: 2.1rem; border-radius: 7px; object-fit: cover; background: var(--video-bg, #070b0b); flex: none; }
+/* Logos are drawn for light backgrounds, so they sit on white. */
+.classifier-chip-picture.logo, .classifier-tile img.logo { object-fit: contain; background: #fff; padding: 2px; box-sizing: border-box; }
+.classifier-chip-picture.empty { display: inline-grid; place-items: center; color: var(--muted); background: rgba(127, 127, 127, 0.15); }
+.classifier-find { width: 1.9rem; height: 1.9rem; min-height: 0; padding: 0; display: inline-grid; place-items: center; border: 0; background: none; color: var(--muted); border-radius: 7px; }
+.classifier-find:hover { color: var(--text); background: rgba(127, 127, 127, 0.15); }
+
+/* Tabs on the left, training status on the right; the bar below is the divider. */
+.classifier-toolbar { display: flex; align-items: stretch; gap: 0.5rem; background: var(--panel-solid); }
+.classifier-toolbar .people-mode-tabs { border-bottom: 0; padding: 0 4px; flex: 1 1 auto; min-width: 0; }
+.classifier-status { display: inline-flex; align-items: center; gap: 0.5rem; padding: 0 0.6rem; font-size: var(--text-xs); color: var(--muted); white-space: nowrap; min-width: 0; }
+.classifier-status-text { overflow: hidden; text-overflow: ellipsis; }
+.classifier-status.wait .classifier-status-text, .classifier-status.train .classifier-status-text { color: var(--warn, #b7791f); }
+.classifier-status.score .classifier-status-text { color: var(--accent-2, #245a9a); }
+.classifier-status.done .classifier-status-text { color: var(--good, #24a66f); }
+.classifier-status.warn .classifier-status-text { color: var(--danger, #d45462); }
+.classifier-train { display: inline-flex; align-items: center; gap: 0.25rem; min-height: 0; padding: 0.2rem 0.55rem; font-size: var(--text-xs); }
+
+.classifier-bar { position: relative; height: 4px; margin-top: -0.5rem; background: var(--line, rgba(127, 127, 127, 0.25)); overflow: hidden; }
+.classifier-bar span { position: absolute; inset: 0 auto 0 0; transition: width 0.9s linear; background: var(--muted); }
+.classifier-bar.wait span { background: var(--warn, #b7791f); }
+.classifier-bar.train span { background: repeating-linear-gradient(-45deg, var(--warn, #b7791f) 0 8px, color-mix(in srgb, var(--warn, #b7791f) 55%, transparent) 8px 16px); background-size: 22.6px 100%; animation: classifier-stripes 0.8s linear infinite; }
+.classifier-bar.score span { background: var(--accent-2, #245a9a); }
+.classifier-bar.done span { background: var(--good, #24a66f); }
+.classifier-bar.warn span { background: var(--danger, #d45462); }
+.classifier-bar.idle span { width: 0 !important; }
+@keyframes classifier-stripes { to { background-position: 22.6px 0; } }
+
+/* Visit cards: the same size, pictures in one fixed frame, answers as picture tiles. */
+.classifier-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 0.6rem; }
+.classifier-visit { border: 1px solid var(--line, rgba(127, 127, 127, 0.25)); border-radius: 10px; padding: 0.45rem; display: grid; gap: 0.4rem; grid-template-rows: auto auto 1fr; background: var(--panel, transparent); align-content: start; }
 .classifier-visit.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
-.classifier-visit header { display: flex; align-items: center; gap: 0.5rem; min-height: 1.5rem; }
+.classifier-visit header { display: flex; align-items: center; gap: 0.4rem; min-height: 1.4rem; min-width: 0; }
 .classifier-select { display: inline-flex; align-items: center; cursor: pointer; }
-.classifier-select input { width: 1.1rem; height: 1.1rem; }
-.classifier-incident { margin-left: auto; color: var(--muted); display: inline-flex; }
-.classifier-state { font-size: var(--text-xs); font-weight: 700; padding: 0.1rem 0.45rem; border-radius: 999px; background: rgba(127, 127, 127, 0.18); }
+.classifier-select input { width: 1.05rem; height: 1.05rem; }
+.classifier-when { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--text-xs); text-align: right; }
+.classifier-incident { color: var(--muted); display: inline-flex; flex: none; }
+.classifier-state { flex: none; font-size: var(--text-xs); font-weight: 700; padding: 0.05rem 0.4rem; border-radius: 999px; background: rgba(127, 127, 127, 0.18); }
 .classifier-state.hint { background: rgba(214, 158, 46, 0.2); }
 .classifier-state.tagged { background: rgba(56, 161, 105, 0.22); }
 .classifier-state.named { background: rgba(66, 133, 244, 0.2); }
 .classifier-state.ignored { background: rgba(127, 127, 127, 0.28); color: var(--muted); }
-.classifier-crops { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; }
-a.classifier-crops { color: inherit; text-decoration: none; cursor: pointer; }
-.classifier-crops img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 6px; background: rgba(127, 127, 127, 0.15); }
-.classifier-crops img:only-child { grid-column: 1 / -1; aspect-ratio: 16 / 9; object-fit: contain; }
-.classifier-answers { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
-.classifier-answers button { display: inline-flex; align-items: center; gap: 0.3rem; }
-.classifier-other { min-width: 7rem; }
+
+.classifier-media { display: grid; gap: 2px; aspect-ratio: 4 / 3; border-radius: 7px; overflow: hidden; background: var(--video-bg, #070b0b); color: inherit; text-decoration: none; cursor: pointer; }
+.classifier-media img { width: 100%; height: 100%; min-height: 0; object-fit: contain; display: block; }
+/* Vehicle crops are mostly wide: stack them rather than squeeze them side by side. */
+/* Several pictures fill their cells; a single one is shown whole. */
+.classifier-media:not(.count-1) img { object-fit: cover; }
+.classifier-media.count-2 { grid-template-rows: 1fr 1fr; }
+.classifier-media.count-3 { grid-template-columns: 1fr 1fr; grid-template-rows: 3fr 2fr; }
+.classifier-media.count-3 img:first-child { grid-column: 1 / span 2; }
+.classifier-media.count-4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+
+.classifier-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(2.15rem, 1fr)); gap: 0.25rem; align-self: end; }
+.classifier-tile { display: grid; justify-items: center; align-content: start; gap: 0.1rem; min-width: 0; min-height: 0; padding: 0.15rem; border: 1px solid var(--line, rgba(127, 127, 127, 0.3)); border-radius: 8px; background: var(--panel-soft, transparent); color: inherit; cursor: pointer; }
+.classifier-tile img, .classifier-tile-icon { width: 100%; aspect-ratio: 4 / 3; border-radius: 5px; object-fit: cover; background: var(--video-bg, #070b0b); }
+.classifier-tile-icon { display: grid; place-content: center; justify-items: center; gap: 0.05rem; background: rgba(127, 127, 127, 0.15); color: var(--muted); }
+.classifier-tile-icon > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.66rem; font-weight: 700; color: var(--text); line-height: 1.1; }
+.classifier-tile:hover:not(:disabled) { border-color: var(--accent); }
+.classifier-tile.guess { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.classifier-tile.none:hover:not(:disabled) { border-color: var(--danger, #d45462); }
+.classifier-tiles.bulk { grid-template-columns: repeat(auto-fit, 3.4rem); flex: 1 1 18rem; justify-content: end; }
+
+.classifier-logo-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-bottom: 0.5rem; }
+.classifier-logo-row button { display: inline-flex; align-items: center; gap: 0.3rem; }
 .classifier-card-error { display: flex; align-items: center; gap: 0.3rem; margin: 0; color: var(--danger, #e53e3e); font-size: var(--text-sm); }
 
-.classifier-bulk { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.5rem 0.6rem; margin-bottom: 0.6rem; border: 1px solid rgba(127, 127, 127, 0.25); border-radius: 10px; background: var(--panel-solid, var(--panel)); }
-.classifier-bulk-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; margin-left: auto; }
-.classifier-bulk-actions label { display: inline-flex; align-items: center; gap: 0.3rem; }
-.classifier-bulk button { display: inline-flex; align-items: center; gap: 0.3rem; }
+.classifier-bulk { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.4rem 0.5rem; margin-bottom: 0.5rem; border: 1px solid var(--line, rgba(127, 127, 127, 0.25)); border-radius: 10px; background: var(--panel-solid, var(--panel)); }
+.classifier-bulk > button { display: inline-flex; align-items: center; gap: 0.3rem; }
 
-.classifier-search { display: flex; gap: 0.5rem; max-width: 40rem; }
+.classifier-search { display: flex; gap: 0.5rem; max-width: 40rem; margin-bottom: 0.4rem; }
 .classifier-search input { flex: 1; }
-
-.classifier-crumb { margin: 0.1rem 0 0.4rem; color: var(--muted); font-size: var(--text-sm); }
-.classifier-progress { list-style: none; margin: 0.25rem 0 0.75rem; padding: 0; display: flex; flex-wrap: wrap; gap: 0.5rem; }
-.classifier-progress li { display: grid; gap: 0.15rem; justify-items: start; padding: 0.45rem 0.65rem; border: 1px solid rgba(127, 127, 127, 0.3); border-radius: 10px; background: var(--panel, transparent); min-width: 9rem; }
-.classifier-progress li.learned { border-color: rgba(56, 161, 105, 0.6); }
-.classifier-progress li.active { box-shadow: 0 0 0 2px var(--accent); }
-.classifier-progress-main { display: grid; justify-items: start; gap: 0.1rem; padding: 0; border: 0; background: none; text-align: left; cursor: pointer; color: inherit; }
-.classifier-progress-main strong { display: inline-flex; align-items: center; gap: 0.25rem; }
-.classifier-progress-main small { color: var(--muted); }
-.classifier-progress li.learned .classifier-progress-main strong { color: var(--ok, #38a169); }
-.classifier-progress .link-button { display: inline-flex; align-items: center; gap: 0.2rem; font-size: var(--text-xs); }
-.classifier-status { display: flex; align-items: center; gap: 0.35rem; margin: -0.35rem 0 0.6rem; color: var(--muted); font-size: var(--text-sm); }
-.classifier-status.done svg { color: var(--ok, #38a169); }
-.classifier-status.warn svg { color: var(--warn, #d69e2e); }
-.classifier-status-stale { font-size: var(--text-xs); }
+.classifier-summary { display: flex; align-items: center; gap: 0.3rem; margin: 0 0 0.4rem; color: var(--muted); font-size: var(--text-sm); }
 
 @media (max-width: 760px) {
   .classifier-progress { flex-wrap: nowrap; overflow-x: auto; }
-  .classifier-bulk-actions { margin-left: 0; }
+  .classifier-toolbar { flex-wrap: wrap; }
+  .classifier-status { padding: 0.3rem 0.6rem; }
+  .classifier-tiles.bulk { flex-basis: 100%; justify-content: start; }
 }

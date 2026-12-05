@@ -57,8 +57,9 @@ BATCH_ROWS = 500
 REWIND_ROWS = 2_000
 IDLE_SECONDS = 30.0
 # Tags and classifier edits arrive in bursts, and each settled burst re-walks
-# the classifier's crops: retrain once a tagging session has paused.
-REFRESH_DELAY_SECONDS = 30.0
+# the classifier's crops: retrain once a tagging session has paused for two
+# minutes (or at once from the Classifier page's "Train now").
+REFRESH_DELAY_SECONDS = 120.0
 # Newest tag samples per class a probe trains on (tags themselves are kept).
 MAX_TRAINING_SAMPLES_PER_CLASS = 400
 ERROR_LOG_INTERVAL_SECONDS = 300.0
@@ -173,6 +174,10 @@ class ObjectClassificationService:
             else:
                 self._refresh_at = min(self._refresh_at, due)
         self._wake.set()
+
+    def _refresh_due(self) -> bool:
+        with self._refresh_lock:
+            return self._refresh_at is not None and time.monotonic() >= self._refresh_at
 
     def _on_index_write(self, identity: Any, event_ids: Iterable[int]) -> None:
         for event_id in event_ids:
@@ -303,7 +308,7 @@ class ObjectClassificationService:
                 return
             self._caught_up = True
         if not self._rescore_pending(generation):
-            return  # stopped mid-walk; resumes at the next start
+            return  # stopped, or a retrain is due: the walk resumes after
         self._live_work(generation)
         self.state = "idle"
 
@@ -565,6 +570,10 @@ class ObjectClassificationService:
             elif not state.get("done"):
                 pending[item.spec.id] = int(state.get("after") or 0)
         while pending and not self._stop.is_set():
+            if self._refresh_due():
+                # A retrain is due: the walk under the old training would only be
+                # redone, so yield; it resumes (or restarts under the new key) after.
+                return False
             start = min(pending.values())
             batch = [self._prepared[cid] for cid, after in pending.items() if after <= start]
             crops = self._events.object_classifier_crops(generation, self._labels(batch), after_id=start, limit=BATCH_ROWS)

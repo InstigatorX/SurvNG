@@ -68,19 +68,21 @@ export function progressChips(classifier, named = null) {
   const chips = (classifier?.classes || []).filter((item) => !item.archived).map((item) => {
     const visits = Number(item.visits) || 0;
     const learned = Boolean(item.in_probe);
-    const text = learned ? `Learning from ${visits} ${visits === 1 ? "visit" : "visits"}`
-      : visits >= minVisits ? `${visits} visits · updating`
+    const text = learned ? `${visits} ${visits === 1 ? "visit" : "visits"}`
+      : visits >= minVisits ? `${visits} visits · learning`
         : `${visits} of ${minVisits} visits`;
     const count = named ? Number(named[item.key]) || 0 : null;
     return {
       key: item.key, label: item.label, learned, text, prompt: item.prompts?.[0] || item.label,
-      named: count === null ? "" : `${count} ${noun(classifier, count)} named`,
+      named: count === null ? "" : `${count} named`,
+      example: item.example || null,
+      logo: item.logo || null,
     };
   });
   const other = Number(classifier?.other_tags?.visits) || 0;
-  chips.push({ key: "", label: notLabel(classifier), learned: false, text: `${other} ${other === 1 ? "visit" : "visits"}`, prompt: "", named: "" });
+  chips.push({ key: "", label: notLabel(classifier), learned: false, text: `${other} ${other === 1 ? "visit" : "visits"}`, prompt: "", named: "", example: classifier?.other_example || null });
   const ignored = Number(classifier?.ignored?.visits) || 0;
-  chips.push({ key: IGNORED, label: "Ignored", learned: false, text: `${ignored} ${ignored === 1 ? "visit" : "visits"}`, prompt: "", named: "" });
+  chips.push({ key: IGNORED, label: "Ignored", learned: false, text: `${ignored} ${ignored === 1 ? "visit" : "visits"}`, prompt: "", named: "", example: null });
   return chips;
 }
 
@@ -99,12 +101,6 @@ export function classifierSections(classifiers) {
 export function withoutTagged(visits, taggedObjectIds) {
   const done = new Set(taggedObjectIds || []);
   return (visits || []).filter((visit) => !(visit.objects || []).every((item) => done.has(item.object_id)));
-}
-
-/** "vehicle"/"vehicles": the last word of the classifier's name, for counts. */
-function noun(classifier, count) {
-  const word = String(classifier?.name || "").trim().split(/\s+/).at(-1)?.toLowerCase() || "object";
-  return count === 1 ? word : `${word}s`;
 }
 
 const PROGRESS_SAMPLES = 20; // 5 minutes of 15-second polls
@@ -151,7 +147,7 @@ export function trainingStatusLine(status, { secondsLeft = null, timeText = (val
   }
   const wait = status.training_in;
   if (wait !== null && wait !== undefined) {
-    return { kind: "busy", text: wait >= 1 ? `New tags · training in ${Math.ceil(wait)} s` : "Training on the new tags…" };
+    return { kind: "busy", text: wait >= 1 ? `New tags · training in ${countdownText(wait)}` : "Training on the new tags…" };
   }
   if (status.state === "preparing") return { kind: "busy", text: "Training on the new tags…" };
   const scoring = status.scoring;
@@ -182,4 +178,64 @@ export function visitErrors(current, touchedVisits, failed) {
     else next.delete(visit.incident_id);
   }
   return next;
+}
+
+/**
+ * Search results without what is already answered: a visit goes when the server
+ * says another of its objects is tagged or ignored (``answered``: the same
+ * vehicle on another camera, or a split track); otherwise objects tagged or
+ * ignored are dropped, and a visit with nothing left goes. ``hidden`` counts the
+ * visits that went.
+ */
+export function withoutAnswered(visits) {
+  const answered = (item) => (item.tag !== null && item.tag !== undefined) || Boolean(item.ignored);
+  const kept = [];
+  let hidden = 0;
+  for (const visit of visits || []) {
+    const objects = visit.answered ? [] : (visit.objects || []).filter((item) => !answered(item));
+    if (objects.length) kept.push(objects.length === (visit.objects || []).length ? visit : { ...visit, objects });
+    else hidden += 1;
+  }
+  return { visits: kept, hidden };
+}
+
+/** "45 s" or "1:45". */
+export function countdownText(seconds) {
+  const whole = Math.ceil(Math.max(0, Number(seconds) || 0));
+  return whole < 60 ? `${whole} s` : `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
+}
+
+/** The status as of ``elapsedSeconds`` after it was read: the retrain countdown keeps going between polls. */
+export function liveStatus(status, elapsedSeconds) {
+  if (!status || status.training_in === null || status.training_in === undefined) return status;
+  return { ...status, training_in: Math.max(0, status.training_in - Math.max(0, elapsedSeconds || 0)) };
+}
+
+/**
+ * The colour-coded bar under the tabs: ``kind`` wait (countdown to the retrain),
+ * train, score (re-walking past crops), done, or warn; ``fraction`` fills it.
+ */
+export function trainingBar(status) {
+  if (!status) return { kind: "idle", fraction: 0 };
+  if (["disabled", "stopped", "error"].includes(status.state)) return { kind: "warn", fraction: 1 };
+  if (status.state === "waiting_for_smart_search") return { kind: "train", fraction: 1 };
+  const wait = status.training_in;
+  if (wait !== null && wait !== undefined) {
+    const delay = Number(status.training_delay) || 120;
+    return wait >= 1 ? { kind: "wait", fraction: Math.min(1, Math.max(0, 1 - wait / delay)) } : { kind: "train", fraction: 1 };
+  }
+  if (status.state === "preparing") return { kind: "train", fraction: 1 };
+  if (status.scoring && !status.scoring.done) return { kind: "score", fraction: Math.min(1, Math.max(0, Number(status.scoring.fraction) || 0)) };
+  return { kind: "done", fraction: 1 };
+}
+
+/** Up to ``count`` pictures of a visit, across its objects, largest first per object. */
+export function visitCrops(visit, count = 4) {
+  const crops = [];
+  const lists = (visit?.objects || []).map((item) => [...(item.crops || [])]);
+  // One from each object in turn, so a second vehicle is not pushed out by the first.
+  while (crops.length < count && lists.some((list) => list.length)) {
+    for (const list of lists) if (list.length && crops.length < count) crops.push(list.shift());
+  }
+  return crops;
 }

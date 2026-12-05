@@ -416,5 +416,33 @@ class ObjectClassServiceTest(unittest.TestCase):
         self.service.run_once()
         self.assertEqual(self.service.training_status(1)["scoring"], {"done": True, "fraction": 1.0})
 
+    def test_a_due_retrain_interrupts_the_rescore_which_resumes_after(self):
+        self.service.run_once()
+        events = [self.add(n * 3600) for n in range(3)]
+        for event in events:
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.store.update_object_classifier_class("delivery_vehicle", "fedex", {}, archive=True)
+        self.service.request_refresh(delay=0.0)
+        original = service_module.BATCH_ROWS
+        service_module.BATCH_ROWS = 1
+        self.addCleanup(setattr, service_module, "BATCH_ROWS", original)
+        write = self.store.write_object_crop_results
+        calls = []
+
+        def retrain_after_first(*args, **kwargs):
+            calls.append(1)
+            self.service.request_refresh(delay=0.0)  # "Train now" while the walk runs
+            return write(*args, **kwargs)
+
+        self.store.write_object_crop_results = retrain_after_first
+        self.service.run_once()
+        self.store.write_object_crop_results = write
+        self.assertEqual(len(calls), 1)  # it gave way after one batch
+        self.assertFalse(self.service.training_status(1)["scoring"]["done"])
+        self.service.run_once()  # retrains, then finishes the walk
+        self.assertIsNone(self.service.training_status(1)["training_in"])
+        self.assertEqual(self.service.training_status(1)["scoring"], {"done": True, "fraction": 1.0})
+
 if __name__ == "__main__":
     unittest.main()

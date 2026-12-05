@@ -342,11 +342,16 @@ once. A visit is an incident, with the classifier's objects in it:
 | POST | `/api/object-classifiers/{key}/tags` | `{"class": key or null, "clear": false, "objects": [object_id, ...]}`, up to 100 objects |
 | GET | `/api/object-classifiers/crops/{observation_id}` | An object's picture as JPEG |
 | GET | `/api/object-classifiers/{key}/status` | Training status for the page's status line |
+| POST | `/api/object-classifiers/{key}/train` | Retrain on the tags now instead of after the 2-minute pause; answers the status |
+| GET | `/api/object-classifiers/{key}/classes/{class}/logo` | The class's logo image |
+| PUT | `/api/object-classifiers/{key}/classes/{class}/logo` | Upload a logo: the request body is a PNG, JPEG, WebP or SVG image, up to 256 KB |
+| DELETE | `/api/object-classifiers/{key}/classes/{class}/logo` | Remove the logo |
 | GET | `/api/object-classifiers/{key}/ignored?limit=&offset=` | Visits with objects the user ignored |
 | POST | `/api/object-classifiers/{key}/ignored` | `{"objects": [object_id, ...], "ignored": true}` ignores objects (`false` stops), up to 100 |
 
 Each visit is `{incident_id, start_epoch, end_epoch, camera_ids, hint,
-hint_score, objects}`. Each object is `{object_id, crops, tag, class,
+hint_score, answered, objects}`. `answered` is true when any object of the
+incident is tagged or ignored for the classifier, including objects not listed. Each object is `{object_id, crops, tag, class,
 status, hint, hint_score}`, where `tag` is null when the object is untagged
 and `""` for "Not any of these". A bulk tag needs no `expected_revision`. It
 answers with `tagged` (object ids), `failed` (`{object_id, detail}`) and the
@@ -358,12 +363,16 @@ ignoring it. Each object in a visit also carries `ignored`, and each
 classifier in the list carries `ignored: {visits}`. The ignore route answers
 like a bulk tag.
 
-The status answers `{state, training_in, scoring, trained_at, named}`.
+The status answers `{state, training_in, training_delay, scoring, trained_at, named}`.
 `training_in` is the number of seconds until new tags are trained on, or null
 when nothing waits. `scoring` is `{done, fraction}` for the re-walk of past
 crops (estimated by embedding id), or null before the classifier is prepared.
 `named` counts the objects the classifier names per class, without tags, and
 is refreshed at most once a minute.
+Each class in the list carries `example`, the observation id of a tagged crop
+with a picture (the page shows it as the class's picture; `other_example` for
+"Not any of these"), or null, and `logo`, when its logo last changed, or null.
+An SVG logo is served with a sandboxing Content-Security-Policy.
 
 In incidents, each named object in `scene_objects` carries `classifications`:
 a list of `{classifier, classifier_name, class, label, noun, status, value}`,

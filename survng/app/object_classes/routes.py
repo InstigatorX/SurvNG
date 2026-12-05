@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import hashlib
 import re
 import threading
 import time
@@ -14,10 +15,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator
 
 from .model import MIN_VISITS, OTHER, spec_from_rows, visit_count
+from .service import REFRESH_DELAY_SECONDS
 
 LOGGER = logging.getLogger(__name__)
 _KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -31,6 +33,27 @@ MAX_PAGE = 100
 BULK_CROP_PICTURES = 2
 # Seconds a classifier's per-class counts are reused: the status line polls.
 NAMED_COUNTS_SECONDS = 60.0
+# Class logos: uploaded by an administrator, shown on the Classifier page.
+MAX_LOGO_BYTES = 256 * 1024
+# An SVG logo opened on its own must not run anything: it is served sandboxed.
+_LOGO_HEADERS = {"Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox",
+                 "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400"}
+
+
+def _logo_type(data: bytes) -> str | None:
+    """The image type of an uploaded logo, from its bytes; None if not an accepted image."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    head = data[:2048].lstrip().lower()
+    if (head.startswith(b"<svg") or head.startswith(b"<?xml")) and b"<svg" in head:
+        return "image/svg+xml"
+    return None
+
+
 # Path segments under /api/object-classifiers that are not classifier keys.
 _RESERVED_KEYS = frozenset({"crops"})
 
@@ -147,6 +170,8 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
         switch = bool(active.config.semantic_search.object_classifiers)
         epochs = active.events.object_classifier_sample_counts()
         ignored = active.events.object_class_ignored_visits()
+        examples = active.events.object_class_examples()
+        logos = active.events.object_class_logo_versions()
         result = []
         for classifier, classes in active.events.object_classifier_rows():
             spec = spec_from_rows(classifier, classes)
@@ -163,6 +188,7 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
                 "min_side": spec.min_side, "revision": spec.revision, "state": state,
                 "other_tags": {"samples": len(tags.get(OTHER, [])), "visits": visit_count(tags.get(OTHER, []))},
                 "ignored": {"visits": ignored.get(spec.id, 0)},
+                "other_example": examples.get(spec.id, {}).get(OTHER),
                 "classes": [
                     {
                         "key": row["key"], "label": row["label"], "archived": bool(row["archived"]),
@@ -172,6 +198,8 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
                         "samples": len(tags.get(row["key"], [])),
                         "visits": visit_count(tags.get(row["key"], [])),
                         "in_probe": row["key"] in in_probe,
+                        "example": examples.get(spec.id, {}).get(row["key"]),
+                        "logo": logos.get(spec.id, {}).get(row["key"]),
                     }
                     for row in classes
                 ],
@@ -232,6 +260,7 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
         return {
             "state": job.state if job is not None else "stopped",
             **progress,
+            "training_delay": REFRESH_DELAY_SECONDS,
             "trained_at": probe["trained_at"] if probe else None,
             "named": named_counts(active, classifier_id),
         }
@@ -243,6 +272,18 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
         if result is None:
             raise HTTPException(status_code=404, detail="classifier was not found")
         return result
+
+    @router.post("/api/object-classifiers/{key}/train")
+    def train_now(key: str) -> dict[str, Any]:
+        """Retrain on the tags now instead of after the pause (admin)."""
+        active = manager()
+        if key not in {row["key"] for row, _ in active.events.object_classifier_rows() if row["enabled"]}:
+            raise HTTPException(status_code=404, detail="classifier was not found")
+        job = service(active)
+        if job is None:
+            raise HTTPException(status_code=503, detail="object classification is not running")
+        job.request_refresh(delay=0.0)
+        return training_status(key)
 
     @router.get("/api/object-classifiers/{key}/ignored")
     def ignored_visits(key: str, limit: int = Query(24, ge=1, le=MAX_PAGE), offset: int = Query(0, ge=0)) -> dict[str, Any]:
@@ -385,6 +426,41 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
         if not active.events.update_object_classifier_class(key, class_key, request.model_dump(exclude_unset=True)):
             raise HTTPException(status_code=404, detail="class was not found")
         refresh(active)
+        return _one(describe(active), key)
+
+    @router.get("/api/object-classifiers/{key}/classes/{class_key}/logo")
+    def class_logo(key: str, class_key: str) -> Response:
+        logo = manager().events.object_class_logo(key, class_key)
+        if logo is None:
+            raise HTTPException(status_code=404, detail="this class has no logo")
+        content_type, image, updated_at = logo
+        etag = '"' + hashlib.sha256(updated_at.encode() + image).hexdigest()[:16] + '"'
+        return Response(image, media_type=content_type, headers={**_LOGO_HEADERS, "ETag": etag})
+
+    @router.put("/api/object-classifiers/{key}/classes/{class_key}/logo")
+    async def upload_class_logo(key: str, class_key: str, request: Request) -> dict[str, Any]:
+        """The request body is the image itself (PNG, JPEG, WebP or SVG, up to 256 KB)."""
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > MAX_LOGO_BYTES:
+            raise HTTPException(status_code=413, detail="the logo must be 256 KB or smaller")
+        data = await request.body()
+        if not data:
+            raise HTTPException(status_code=422, detail="send the logo image as the request body")
+        if len(data) > MAX_LOGO_BYTES:
+            raise HTTPException(status_code=413, detail="the logo must be 256 KB or smaller")
+        content_type = _logo_type(data)
+        if content_type is None:
+            raise HTTPException(status_code=415, detail="the logo must be a PNG, JPEG, WebP or SVG image")
+        active = manager()
+        if not active.events.set_object_class_logo(key, class_key, content_type, data):
+            raise HTTPException(status_code=404, detail="class was not found")
+        return _one(describe(active), key)
+
+    @router.delete("/api/object-classifiers/{key}/classes/{class_key}/logo")
+    def remove_class_logo(key: str, class_key: str) -> dict[str, Any]:
+        active = manager()
+        if not active.events.set_object_class_logo(key, class_key, None, None):
+            raise HTTPException(status_code=404, detail="class was not found")
         return _one(describe(active), key)
 
     @router.delete("/api/object-classifiers/{key}/classes/{class_key}")

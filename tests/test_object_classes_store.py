@@ -471,9 +471,34 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual(self.store.object_class_ignored_visits(), {self.delivery: 1})
         [visit] = self.store.object_class_ignored("delivery_vehicle", 10, 0)["visits"]
         self.assertTrue(visit["objects"][0]["ignored"])
+        self.assertTrue(self.store.set_object_class_logo("delivery_vehicle", "ups", "image/png", b"png"))
+        self.assertEqual(self.store.object_class_logo("delivery_vehicle", "ups")[:2], ("image/png", b"png"))
         self.assertTrue(self.store.delete_object_classifier("delivery_vehicle"))
         with sqlite3.connect(self.store.db_path) as conn:
             self.assertEqual(conn.execute("select count(*) from object_classifier_ignored").fetchone()[0], 0)
+            self.assertEqual(conn.execute("select count(*) from object_classifier_logos").fetchone()[0], 0)
+
+    def test_a_visit_is_answered_when_any_of_its_objects_is_tagged_or_ignored(self):
+        event = self.add(objects=[car(), car(400)])
+        self.index_crops(event)
+        first, second = self.observations(event)
+        incident = self.incident(event)
+        with sqlite3.connect(self.store.db_path) as conn:
+            owner = dict(conn.execute("select id, object_id from scene_observations where event_id=?", (event["id"],)))
+        tagged_object, hit_object = owner[first], owner[second]
+        self.assertNotEqual(tagged_object, hit_object)
+        [visit] = self.store.object_class_visits("delivery_vehicle", [second])
+        self.assertFalse(visit["answered"])
+        # The other object of the visit is tagged: the hit's own object is not, but the visit is answered.
+        self.assertEqual(self.tag(incident, tagged_object, "ups", [first])[0], "ok")
+        [visit] = self.store.object_class_visits("delivery_vehicle", [second])
+        self.assertEqual([(o["object_id"], o["tag"]) for o in visit["objects"]], [(hit_object, None)])
+        self.assertTrue(visit["answered"])
+        self.store.tag_scene_object_class(incident["id"], None, tagged_object, "delivery_vehicle", None, [], SIGLIP2_GENERATION)
+        self.assertFalse(self.store.object_class_visits("delivery_vehicle", [second])[0]["answered"])
+        # Ignoring the other object counts too.
+        self.store.set_object_class_ignored("delivery_vehicle", tagged_object, True)
+        self.assertTrue(self.store.object_class_visits("delivery_vehicle", [second])[0]["answered"])
 
     def test_review_statements_stay_on_the_objects_rows(self):
         event = self.add()

@@ -239,8 +239,12 @@ only when a classifier changes or a tag is saved.
   revision silently. Score changes alone never bump it.
 - **Archive backfill.** First enable walks from cursor 0 silently.
 - **Rescore.** A classifier edit, or tags once a tagging session has paused
-  for 30 s, re-walks that classifier's crops. New crops are scored between
-  its batches, and the live rule applies, so only recent incidents publish.
+  for 2 minutes (or at once with **Train now** on the Classifier page),
+  re-walks that classifier's crops. New crops are scored between its
+  batches, and the live rule applies, so only recent incidents publish. A
+  retrain that falls due during a re-walk interrupts it: the walk under the
+  old training would only be redone, so it resumes after, or restarts under
+  the new training.
 - **Eligibility uses the detector label.** Crops are scored when their
   detector label is one of the classifier's labels; an object relabelled to
   `car` by an operator gets no automatic result (it can still be tagged), and
@@ -354,6 +358,21 @@ teaches nothing: its tags are removed, and it is kept in
 `object_classifier_ignored` (removed with its classifier). A tag on it later
 stops ignoring it. The strip's last chip, **Ignored**, lists these visits so
 they can be handed back.
+
+Search shows only visits still to answer. It hides a visit when any of
+its objects is tagged or ignored, because the same vehicle is often several
+objects in one incident (another camera, or a split track).
+
+The page keeps help text to a minimum. Each class chip shows a tagged picture
+of the class, its visits, and the objects it names. The tab row shows the
+training status, and a **Train now** button while a retrain waits. Beneath it,
+a colour-coded bar is the divider: amber counting down to the retrain
+(striped while training), blue for re-walk progress, green when up to date,
+red on a problem. Every card has the same size: up to four pictures in one
+4:3 frame, and the answers as tiles. A class tile shows the class's logo
+when an administrator uploaded one (in that class's Tagged view), otherwise
+its name; "Not" and "Ignore" follow. Logos are uploaded, not shipped:
+SurvNG includes no carrier artwork.
 
 A card's pictures and its play button preview the incident in the same
 overlay as Live and the Incidents gallery (`EventOverlay`, loaded through

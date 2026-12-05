@@ -144,7 +144,8 @@ class ObjectClassRoutesTest(unittest.TestCase):
                      "/api/object-classifiers/crops/o"):
             self.assertEqual(required_api_scope("GET", path), "read", path)
         self.assertEqual(required_api_scope("GET", "/api/object-classifiers/x/ignored"), "read")
-        for path in ("/api/object-classifiers/x/visits", "/api/object-classifiers/x/tags", "/api/object-classifiers/x/ignored"):
+        for path in ("/api/object-classifiers/x/visits", "/api/object-classifiers/x/tags", "/api/object-classifiers/x/ignored",
+                     "/api/object-classifiers/x/train"):
             self.assertEqual(required_api_scope("POST", path), "admin", path)
 
     def test_bulk_tag_visits_from_search_hits_then_list_and_clear(self):
@@ -213,6 +214,48 @@ class ObjectClassRoutesTest(unittest.TestCase):
         self.assertEqual(self.client.post("/api/object-classifiers/nope/ignored", json={"objects": [hinted_object]}).status_code, 404)
         self.assertEqual(self.client.get("/api/object-classifiers/nope/ignored").status_code, 404)
 
+    def test_train_now_skips_the_pause_and_tagged_crops_become_class_pictures(self):
+        incident, object_id, observations = self.add_car()
+        self.manager.object_classes.crop_jpeg = lambda path, bbox: b"jpeg"
+        self.client.post("/api/object-classifiers/delivery_vehicle/tags", json={"class": "ups", "objects": [object_id]})
+        job = self.manager.object_classes
+        self.assertGreater(job.training_status(1)["training_in"], 100)  # a tag waits for the pause
+        body = self.client.post("/api/object-classifiers/delivery_vehicle/train")
+        self.assertEqual(body.status_code, 200, body.text)
+        self.assertEqual(body.json()["training_in"], 0.0)
+        self.assertEqual(self.client.post("/api/object-classifiers/nope/train").status_code, 404)
+        [delivery] = self.client.get("/api/object-classifiers").json()["classifiers"]
+        examples = {c["key"]: c["example"] for c in delivery["classes"]}
+        self.assertEqual(examples, {"fedex": None, "ups": observations[0], "usps": None, "amazon": None})
+        self.assertIsNone(delivery["other_example"])
+
+    def test_class_logo_upload_serve_and_remove(self):
+        self.assertEqual(required_api_scope("GET", "/api/object-classifiers/x/classes/y/logo"), "read")
+        for method in ("PUT", "DELETE"):
+            self.assertEqual(required_api_scope(method, "/api/object-classifiers/x/classes/y/logo"), "admin")
+        url = "/api/object-classifiers/delivery_vehicle/classes/ups/logo"
+        self.assertEqual(self.client.get(url).status_code, 404)
+        svg = b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'
+        body = self.client.put(url, content=svg, headers={"Content-Type": "image/svg+xml"})
+        self.assertEqual(body.status_code, 200, body.text)
+        ups = next(c for c in body.json()["classes"] if c["key"] == "ups")
+        self.assertTrue(ups["logo"])
+        served = self.client.get(url)
+        self.assertEqual((served.status_code, served.content), (200, svg))
+        self.assertEqual(served.headers["content-type"], "image/svg+xml")
+        self.assertIn("sandbox", served.headers["content-security-policy"])  # an SVG opened directly runs nothing
+        png = b"\x89PNG\r\n\x1a\n" + b"\0" * 32
+        self.client.put(url, content=png)
+        self.assertEqual(self.client.get(url).headers["content-type"], "image/png")
+        # Not an image, too big, or an unknown class.
+        self.assertEqual(self.client.put(url, content=b"<html><script>x</script></html>").status_code, 415)
+        self.assertEqual(self.client.put(url, content=png + b"\0" * (256 * 1024)).status_code, 413)
+        self.assertEqual(self.client.put(url, content=b"").status_code, 422)
+        self.assertEqual(self.client.put("/api/object-classifiers/delivery_vehicle/classes/dhl/logo", content=png).status_code, 404)
+        removed = self.client.delete(url).json()
+        self.assertIsNone(next(c for c in removed["classes"] if c["key"] == "ups")["logo"])
+        self.assertEqual(self.client.get(url).status_code, 404)
+
     def test_bulk_tag_rejects_an_unknown_classifier_or_class_up_front(self):
         _incident, object_id, _ = self.add_car()
         self.assertEqual(self.client.post("/api/object-classifiers/nope/tags",
@@ -265,7 +308,7 @@ class ObjectClassRoutesTest(unittest.TestCase):
             "classifier_revision": 0, "hint_class": "", "hint_score": 0.0}], now_epoch=BASE, silent=True)
         body = self.client.get("/api/object-classifiers/delivery_vehicle/status")
         self.assertEqual(body.status_code, 200, body.text)
-        self.assertEqual(body.json(), {"state": "stopped", "training_in": 0.0, "scoring": None,
+        self.assertEqual(body.json(), {"state": "stopped", "training_in": 0.0, "scoring": None, "training_delay": 120.0,
                                        "trained_at": None, "named": {"ups": 1}})
         self.assertEqual(self.client.get("/api/object-classifiers/nope/status").status_code, 404)
 

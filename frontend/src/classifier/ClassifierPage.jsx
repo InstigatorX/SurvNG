@@ -1,13 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Ban, Check, CircleAlert, CircleCheck, EyeOff, PlayCircle, ListChecks, LoaderCircle, ScanSearch, Search, Tag, X } from "lucide-react";
+import { Ban, Check, CircleAlert, EyeOff, PlayCircle, Upload, Zap, ListChecks, LoaderCircle, ScanSearch, Search, Tag, X } from "lucide-react";
 import { appUrl, fetch } from "../shared/api.js";
-import { formatDateTime, formatTimeOnly } from "../shared/format.js";
+import { formatDateTime, formatHudDateTime, formatTimeOnly } from "../shared/format.js";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { useRuntimeState } from "../shared/runtimeState.jsx";
 import { useIncidentDetails } from "../shared/polling.js";
 import { EventOverlay } from "../shared/evidence.jsx";
 import {
-  IGNORED, addProgressSample, classifierSections, visitErrors, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
+  IGNORED, addProgressSample, classifierSections, liveStatus, trainingBar, visitCrops, visitErrors, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
   selectedObjectIds, trainingStatusLine, visitState, withoutTagged,
 } from "../classifierPage.mjs";
 
@@ -48,6 +48,10 @@ function previewClick(event, open) {
   open();
 }
 
+function logoUrl(classifierKey, classKey, version) {
+  return appUrl(`/api/object-classifiers/${encodeURIComponent(classifierKey)}/classes/${encodeURIComponent(classKey)}/logo?v=${encodeURIComponent(version)}`);
+}
+
 function cropUrl(observationId) {
   return appUrl(`/api/object-classifiers/crops/${encodeURIComponent(observationId)}`);
 }
@@ -79,16 +83,25 @@ const tagBody = (classKey) => ({ class: classKey === NOT_ANY ? null : classKey }
 // Progress strip ------------------------------------------------------------
 
 function ProgressStrip({ classifier, named, activeKey, onFind, onShowTagged }) {
-  return <ol className="classifier-progress" aria-label="Training progress">
+  return <ol className="classifier-progress" aria-label="Classes">
     {progressChips(classifier, named).map((chip) => <li key={chip.key || "none"} className={`${chip.learned ? "learned" : ""}${chip.key === activeKey ? " active" : ""}`}>
-      <button type="button" className="classifier-progress-main" onClick={() => onShowTagged(chip.key)} title={chip.key === IGNORED ? "Show the visits you ignored" : "Show the visits tagged with this"}>
-        <strong>{chip.learned ? <Check size={14} aria-hidden="true" /> : null}{chip.label}</strong>
-        <small>{chip.text}</small>
-        {chip.named ? <small>{chip.named}</small> : null}
+      <button type="button" className="classifier-progress-main" onClick={() => onShowTagged(chip.key)} title={chip.key === IGNORED ? "Show the visits you ignored" : `Show the visits tagged ${chip.label}`}>
+        <ChipPicture chip={chip} classifierKey={classifier.key} />
+        <span className="classifier-progress-text">
+          <strong>{chip.label}{chip.learned ? <Check size={13} aria-label="learning" /> : null}</strong>
+          <small>{[chip.text, chip.named].filter(Boolean).join(" · ")}</small>
+        </span>
       </button>
-      {chip.prompt ? <button type="button" className="link-button" onClick={() => onFind(chip)}><Search size={12} />Find more</button> : null}
+      {chip.prompt ? <button type="button" className="icon-button classifier-find" onClick={() => onFind(chip)} title={`Find more ${chip.label}`} aria-label={`Find more ${chip.label}`}><Search size={14} /></button> : null}
     </li>)}
   </ol>;
+}
+
+function ChipPicture({ chip, classifierKey }) {
+  if (chip.logo) return <img className="classifier-chip-picture logo" src={logoUrl(classifierKey, chip.key, chip.logo)} alt="" loading="lazy" />;
+  if (chip.example) return <img className="classifier-chip-picture" src={cropUrl(chip.example)} alt="" loading="lazy" />;
+  const Icon = chip.key === IGNORED ? EyeOff : chip.key === NOT_ANY ? Ban : Tag;
+  return <span className="classifier-chip-picture empty" aria-hidden="true"><Icon size={16} /></span>;
 }
 
 const HIDDEN_POLL_MS = 60000; // a background tab checks less often
@@ -100,6 +113,7 @@ const HIDDEN_POLL_MS = 60000; // a background tab checks less often
  */
 function useTrainingStatus(classifierKey, onTrained) {
   const [status, setStatus] = useState(null);
+  const [readAt, setReadAt] = useState(0);
   const [secondsLeft, setSecondsLeft] = useState(null);
   const [error, setError] = useState("");
   const pokeRef = useRef(() => {});
@@ -124,6 +138,7 @@ function useTrainingStatus(classifierKey, onTrained) {
         if (trainedAt !== undefined && body.trained_at !== trainedAt) trainedRef.current?.();
         trainedAt = body.trained_at;
         setStatus(body);
+        setReadAt(Date.now());
         setSecondsLeft(remainingSeconds(samples));
         setError("");
         next = nextStatusPoll(body);
@@ -139,84 +154,113 @@ function useTrainingStatus(classifierKey, onTrained) {
     return () => { cancelled = true; clearTimeout(timer); pokeRef.current = () => {}; };
   }, [classifierKey]);
   const poke = useCallback(() => pokeRef.current(), []);
-  return { status, secondsLeft, error, poke };
+  return { status, readAt, secondsLeft, error, poke };
 }
 
-function TrainingStatus({ training, timeZone }) {
+/** One second ticks while a countdown runs, so it moves between polls. */
+function useTicking(active) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return undefined;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+/** Status text and "Train now" for the tab row, and the colour-coded bar beneath it. */
+function useTrainingControls({ classifier, training, timeZone }) {
+  const [busy, setBusy] = useState(false);
+  const [trainError, setTrainError] = useState("");
+  const counting = training.status?.training_in !== null && training.status?.training_in !== undefined;
+  const now = useTicking(counting);
+  const status = liveStatus(training.status, training.readAt ? (now - training.readAt) / 1000 : 0);
   const timeText = (value) => {
     const age = Date.now() - new Date(value).getTime();
     return Number.isFinite(age) && age < 20 * 3600 * 1000 ? formatTimeOnly(value, timeZone) : formatDateTime(value, timeZone);
   };
-  const line = trainingStatusLine(training.status, { secondsLeft: training.secondsLeft, timeText });
-  if (training.error && !line) return <p className="classifier-status warn" role="status"><CircleAlert size={14} /> Could not check training status: {training.error}</p>;
-  if (!line) return <p className="classifier-status" role="status"><LoaderCircle size={14} className="spinning" /> Checking training status…</p>;
-  const Icon = line.kind === "busy" ? LoaderCircle : line.kind === "done" ? CircleCheck : CircleAlert;
-  return <p className={`classifier-status ${line.kind}`} role="status" aria-live="polite">
-    <Icon size={14} className={line.kind === "busy" ? "spinning" : undefined} aria-hidden="true" /> {line.text}
-    {training.error ? <span className="classifier-status-stale"> (last checked before an error)</span> : null}
-  </p>;
+  const line = trainingStatusLine(status, { secondsLeft: training.secondsLeft, timeText });
+  const bar = trainingBar(status);
+  async function trainNow() {
+    setBusy(true);
+    try {
+      await call(`/api/object-classifiers/${encodeURIComponent(classifier.key)}/train`, { method: "POST" });
+      setTrainError("");
+      training.poke();
+    } catch (reason) {
+      setTrainError(reason.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const text = trainError || (training.error && !line ? `Could not check training: ${training.error}` : line?.text || "Checking training…");
+  return { bar, controls: <span className={`classifier-status ${trainError || (training.error && !line) ? "warn" : bar.kind}`} role="status" aria-live="polite">
+    <span className="classifier-status-text">{text}</span>
+    {counting && status.training_in >= 1 ? <button type="button" className="classifier-train" disabled={busy} onClick={() => void trainNow()}>
+      {busy ? <LoaderCircle size={13} className="spinning" /> : <Zap size={13} />}Train now</button> : null}
+  </span> };
+}
+
+function TrainingBar({ bar }) {
+  return <div className={`classifier-bar ${bar.kind}`} aria-hidden="true"><span style={{ width: `${Math.round(bar.fraction * 1000) / 10}%` }} /></div>;
 }
 
 // Cards ---------------------------------------------------------------------
 
-/** The remaining classes as one menu; choosing one tags at once. */
-function OtherMenu({ classes, exclude, busy, onTag, label = "Other…" }) {
-  return <select className="classifier-other" value="" disabled={busy} aria-label="Tag as another class"
-    onChange={(event) => { if (event.target.value) onTag(event.target.value); }}>
-    <option value="">{label}</option>
-    {classes.filter((item) => item.key !== exclude).map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}
-  </select>;
+/** The classes as picture tiles (a tagged example of each), then "Not" and "Ignore"; a click tags. */
+function ClassTiles({ classifier, classes, guess, busy, onTag, onIgnore, count = 0 }) {
+  const many = count > 1 ? ` the ${count} selected` : "";
+  return <div className={`classifier-tiles${count ? " bulk" : ""}`} role="group" aria-label={count ? `Tag${many} as` : "Tag as"}>
+    {classes.map((item) => <button type="button" key={item.key} className={`classifier-tile${item.key === guess ? " guess" : ""}`} disabled={busy}
+      onClick={() => onTag(item.key)} title={`Tag${many} as ${item.label}`} aria-label={`Tag${many} as ${item.label}`}>
+      {/* A logo when one was uploaded (carriers); otherwise the class's name. */}
+      {item.logo ? <img className="logo" src={logoUrl(classifier.key, item.key, item.logo)} alt="" loading="lazy" />
+        : <span className="classifier-tile-icon"><span>{item.label}</span></span>}
+    </button>)}
+    <button type="button" className="classifier-tile none" disabled={busy} onClick={() => onTag(NOT_ANY)} title={`Tag${many} as ${notLabel(classifier).toLowerCase()}`}
+      aria-label={`Tag${many} as ${notLabel(classifier).toLowerCase()}`}>
+      <span className="classifier-tile-icon"><Ban size={14} /><span>Not</span></span>
+    </button>
+    {onIgnore ? <button type="button" className="classifier-tile ignore" disabled={busy} onClick={onIgnore} title={`Ignore${many}: can't tell, so leave out of review and training`}
+      aria-label={`Ignore${many}`}>
+      <span className="classifier-tile-icon"><EyeOff size={14} /><span>Ignore</span></span>
+    </button> : null}
+  </div>;
 }
 
 function VisitCard({ visit, classifier, classes, cameraName, timeZone, selected, onToggle, busy, onTag, onIgnore, onClear, clearLabel, error }) {
   const state = visitState(visit, classes, classifier);
-  const guess = state.guess ? classes.find((item) => item.key === state.guess) : null;
   const openIncident = useContext(OpenIncidentContext);
   const href = appUrl(`/incidents/${encodeURIComponent(visit.incident_id)}`);
   const open = openIncident ? () => openIncident(visit.incident_id) : null;
+  const crops = visitCrops(visit);
+  const where = `${visit.camera_ids.map(cameraName).join(", ")} · ${formatHudDateTime(visit.start_epoch, timeZone)}`;
   return <article className={`classifier-visit${selected ? " selected" : ""}`}>
     <header>
       <label className="classifier-select">
         <input type="checkbox" checked={selected} onChange={onToggle} aria-label="Select this visit" />
       </label>
       {state.text ? <span className={`classifier-state ${state.kind}`}>{state.text}</span> : null}
+      <small className="classifier-when" title={where}>{where}</small>
       <a className="classifier-incident" href={href} onClick={(event) => previewClick(event, open)}
         aria-label="Preview the incident" title="Preview the incident (Ctrl-click opens its page)"><PlayCircle size={15} /></a>
     </header>
-    {visit.objects.map((item) => <a className="classifier-crops" key={item.object_id} href={href} onClick={(event) => previewClick(event, open)}
-      aria-label="Preview the incident">
-      {item.crops.map((crop) => <img key={crop.observation_id} src={cropUrl(crop.observation_id)} alt="" loading="lazy" />)}
-    </a>)}
-    <small>{visit.camera_ids.map(cameraName).join(", ")} · {formatDateTime(visit.start_epoch, timeZone)}</small>
-    {onTag ? <div className="classifier-answers">
-      {guess ? <button type="button" className="primary" disabled={busy} onClick={() => onTag(guess.key)}><Check size={14} />{guess.label}</button> : null}
-      <OtherMenu classes={classes} exclude={guess?.key} busy={busy} onTag={onTag} label={guess ? "Other…" : "Tag as…"} />
-      <button type="button" disabled={busy} onClick={() => onTag(NOT_ANY)}><Ban size={14} />{notLabel(classifier)}</button>
-      {onIgnore ? <button type="button" disabled={busy} onClick={onIgnore} title="Can't tell: leave it out of the queue and out of training"><EyeOff size={14} />Ignore</button> : null}
-    </div> : null}
+    <a className={`classifier-media count-${crops.length}`} href={href} onClick={(event) => previewClick(event, open)} aria-label="Preview the incident">
+      {crops.map((crop) => <img key={crop.observation_id} src={cropUrl(crop.observation_id)} alt="" loading="lazy" />)}
+    </a>
+    {onTag ? <ClassTiles classifier={classifier} classes={classes} guess={state.guess} busy={busy} onTag={onTag} onIgnore={onIgnore} /> : null}
     {onClear ? <button type="button" className="link-button" disabled={busy} onClick={onClear}><X size={14} />{clearLabel}</button> : null}
     {error ? <p className="classifier-card-error" role="alert"><CircleAlert size={14} /> {error}</p> : null}
   </article>;
 }
 
 function BulkBar({ count, classifier, classes, defaultClass, busy, onTag, onIgnore, onClear, clearLabel, onAll, onNone }) {
-  const [classKey, setClassKey] = useState(defaultClass || classes[0]?.key || "");
-  useEffect(() => { if (defaultClass) setClassKey(defaultClass); }, [defaultClass]);
   return <div className="classifier-bulk" role="toolbar" aria-label="Selected visits">
     <strong>{count} selected</strong>
-    <button type="button" className="link-button" disabled={busy} onClick={onAll}>Select all</button>
-    <button type="button" className="link-button" disabled={busy} onClick={onNone}>Clear selection</button>
-    <span className="classifier-bulk-actions">
-      {onTag ? <>
-        <label>Tag as <select value={classKey} disabled={busy} onChange={(event) => setClassKey(event.target.value)}>
-          {classes.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}
-        </select></label>
-        <button type="button" className="primary" disabled={busy || !classKey} onClick={() => onTag(classKey)}><Tag size={14} />Tag {count}</button>
-        <button type="button" disabled={busy} onClick={() => onTag(NOT_ANY)}><Ban size={14} />{notLabel(classifier)}</button>
-        {onIgnore ? <button type="button" disabled={busy} onClick={onIgnore}><EyeOff size={14} />Ignore {count}</button> : null}
-      </> : null}
-      {onClear ? <button type="button" disabled={busy} onClick={onClear}><X size={14} />{clearLabel(count)}</button> : null}
-    </span>
+    <button type="button" className="link-button" disabled={busy} onClick={onAll}>All</button>
+    <button type="button" className="link-button" disabled={busy} onClick={onNone}>None</button>
+    {onTag ? <ClassTiles classifier={classifier} classes={classes} guess={defaultClass} busy={busy} onTag={onTag} onIgnore={onIgnore} count={count} /> : null}
+    {onClear ? <button type="button" disabled={busy} onClick={onClear}><X size={14} />{clearLabel(count)}</button> : null}
     {busy ? <LoaderCircle size={16} className="spinning" aria-label="Working" /> : null}
   </div>;
 }
@@ -317,8 +361,9 @@ function usePagedListing(path) {
 
 // Tabs ----------------------------------------------------------------------
 
-function ReviewTab({ classifier, classes, cameraName, timeZone, onChanged }) {
+function ReviewTab({ classifier, classes, cameraName, timeZone, onChanged, onCount }) {
   const { listing, setListing, load, error, more } = usePagedListing(`/api/object-classifiers/${encodeURIComponent(classifier.key)}/review`);
+  useEffect(() => { onCount?.(listing ? listing.total : null); }, [listing, onCount]);
   async function tagged(result) {
     // The tagged cards go at once; the reload brings in the next ones.
     setListing((current) => ({ ...current, visits: withoutTagged(current.visits, result.tagged) }));
@@ -326,13 +371,10 @@ function ReviewTab({ classifier, classes, cameraName, timeZone, onChanged }) {
     await load();
   }
   return <section>
-    <p className="settings-help">Vehicles the classifier almost named, surest first. Confirm its guess, pick another class, or say it is {notLabel(classifier).toLowerCase()}. Can't tell? <strong>Ignore</strong> leaves it out of the queue without teaching anything. Tick several cards to tag them together.</p>
     {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
-    {listing ? <>
-      {listing.total ? <p className="settings-help">{listing.total} to review.</p> : null}
-      <VisitGrid classifier={classifier} classes={classes} visits={listing.visits} cameraName={cameraName} timeZone={timeZone}
-        onTagged={tagged} empty="Nothing to review right now. Use “Find more” above to look for examples instead." />
-    </> : <p className="settings-help">Loading…</p>}
+    {listing ? <VisitGrid classifier={classifier} classes={classes} visits={listing.visits} cameraName={cameraName} timeZone={timeZone}
+      onTagged={tagged} empty="Nothing to review. Use the search button on a class to find more." />
+      : <p className="settings-help">Loading…</p>}
     {more}
   </section>;
 }
@@ -356,7 +398,9 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
       const grouped = ids.length
         ? await call(`/api/object-classifiers/${encodeURIComponent(classifier.key)}/visits`, { method: "POST", body: { observation_ids: ids } })
         : { visits: [] };
-      setResult({ query: value, hits: ids.length, visits: grouped.visits });
+      // Already tagged or ignored: answered, so not offered again.
+      const { visits, hidden } = withoutAnswered(grouped.visits);
+      setResult({ query: value, hits: ids.length, visits, hidden });
       setError("");
     } catch (reason) {
       setError(reason.message);
@@ -386,17 +430,48 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
       <button type="submit" className="primary" disabled={busy || !query.trim()}><Search size={14} />Search</button>
     </form>
     {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
-    {busy && !result ? <p className="settings-help">Searching…</p> : null}
-    {!busy && !result ? <p className="settings-help">Search for examples to tag, or use “Find more” on a class above.</p> : null}
+    {busy ? <p className="classifier-summary" role="status"><LoaderCircle size={13} className="spinning" /> Searching…</p> : null}
     {result ? <>
-      <p className="settings-help">
-        {result.visits.length} {result.visits.length === 1 ? "visit" : "visits"} for “{result.query}”.
-        {result.visits.length ? ` Visits you haven't tagged are ticked: untick any that ${target ? `are not ${target.label}` : "are wrong"}, then tag the rest together.` : ""}
+      <p className="classifier-summary" hidden={busy}>
+        {result.visits.length} to tag for “{result.query}”{result.hidden ? ` · ${result.hidden} already answered, hidden` : ""}
+        {result.visits.length ? ` · all ticked: untick any that ${target ? `are not ${target.label}` : "are wrong"}` : ""}
       </p>
       <VisitGrid classifier={classifier} classes={classes} visits={result.visits} cameraName={cameraName} timeZone={timeZone}
-        initialSelection={defaultSelection} defaultClass={classKey} onTagged={tagged} empty="No visits matched. Try other words." />
+        initialSelection={defaultSelection} defaultClass={classKey} onTagged={tagged}
+        empty={result.hidden ? "Everything this search found is already tagged or ignored. Try other words." : "No visits matched. Try other words."} />
     </> : null}
   </section>;
+}
+
+/** Upload or remove a class's logo (PNG, JPEG, WebP or SVG up to 256 KB). */
+function LogoControl({ classifier, item, onChanged }) {
+  const input = useRef(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const path = `/api/object-classifiers/${encodeURIComponent(classifier.key)}/classes/${encodeURIComponent(item.key)}/logo`;
+  async function send(method, file = null) {
+    setBusy(true);
+    try {
+      const response = await fetch(path, { method, headers: file ? { "Content-Type": file.type || "application/octet-stream" } : undefined, body: file || undefined });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "The logo could not be saved."));
+      setError("");
+      onChanged(payload);
+    } catch (reason) {
+      setError(reason.message);
+    } finally {
+      setBusy(false);
+      if (input.current) input.current.value = "";
+    }
+  }
+  return <div className="classifier-logo-row">
+    {item.logo ? <img className="classifier-chip-picture logo" src={logoUrl(classifier.key, item.key, item.logo)} alt={`${item.label} logo`} /> : null}
+    <button type="button" disabled={busy} onClick={() => input.current?.click()}><Upload size={13} />{item.logo ? "Replace logo" : "Add logo"}</button>
+    {item.logo ? <button type="button" className="link-button" disabled={busy} onClick={() => void send("DELETE")}>Remove logo</button> : null}
+    <input ref={input} type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" hidden
+      onChange={(event) => { const file = event.target.files?.[0]; if (file) void send("PUT", file); }} />
+    {error ? <span className="classifier-card-error" role="alert"><CircleAlert size={13} /> {error}</span> : null}
+  </div>;
 }
 
 function TaggedTab({ classifier, classes, cameraName, timeZone, onChanged, classKey }) {
@@ -406,20 +481,19 @@ function TaggedTab({ classifier, classes, cameraName, timeZone, onChanged, class
   const { listing, load, error, more } = usePagedListing(path);
   if (ignored) {
     return <section>
-      <p className="settings-help">Visits you ignored because you could not tell. They stay out of <strong>To review</strong> and teach the classifier nothing. Stop ignoring one to hand it back to the queue, or tag it from <strong>Search</strong> later.</p>
       {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
       {listing ? <VisitGrid classifier={classifier} classes={classes} visits={listing.visits} cameraName={cameraName} timeZone={timeZone} mode="ignored"
-        onTagged={async (result) => { onChanged(result.classifier); await load(); }} empty="Nothing is ignored." />
+        onTagged={async (result) => { onChanged(result.classifier); await load(); }} empty="Nothing is ignored. Ignore a visit you can't tell, to leave it out of review and training." />
         : <p className="settings-help">Loading…</p>}
       {more}
     </section>;
   }
-  const name = classKey === NOT_ANY ? notLabel(classifier) : classes.find((item) => item.key === classKey)?.label || classKey;
+  const item = classes.find((entry) => entry.key === classKey);
   return <section>
-    <p className="settings-help">Visits tagged <strong>{name}</strong>. Pick another class in the strip above to see its tags. A class learns once its tags come from {classifier.min_visits} visits at least 20 minutes apart; removing a tag hands the visit back to the classifier.</p>
+    {item ? <LogoControl classifier={classifier} item={item} onChanged={onChanged} /> : null}
     {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
     {listing ? <VisitGrid classifier={classifier} classes={classes} visits={listing.visits} cameraName={cameraName} timeZone={timeZone} mode="clear"
-      onTagged={async (result) => { onChanged(result.classifier); await load(); }} empty="Nothing is tagged with this yet." />
+      onTagged={async (result) => { onChanged(result.classifier); await load(); }} empty={`Nothing is tagged with this yet. A class learns once it has tags from ${classifier.min_visits} visits at least 20 minutes apart.`} />
       : <p className="settings-help">Loading…</p>}
     {more}
   </section>;
@@ -433,6 +507,7 @@ export function ClassifierPage({ timeZone, canEdit = true }) {
   const [tab, setTab] = useState("review");
   const [searchRequest, setSearchRequest] = useState(null);
   const [taggedClass, setTaggedClass] = useState(null);
+  const [reviewCount, setReviewCount] = useState(null);
   const [error, setError] = useState("");
   const [forbidden, setForbidden] = useState(false);
   const cameraName = useCameraName();
@@ -477,41 +552,47 @@ export function ClassifierPage({ timeZone, canEdit = true }) {
     poke(); // a tag schedules a retrain: show its countdown now
   }, [poke]);
 
+  const status = useTrainingControls({ classifier, training, timeZone }); // before any return: it holds hooks
   if (!canEdit || forbidden) {
     return <main className="people-page"><p className="settings-help" role="alert"><CircleAlert size={14} /> {error || "Only administrators can train classifiers."}</p></main>;
   }
   const shownTagged = taggedClass ?? classes[0]?.key ?? NOT_ANY;
   const props = { classifier, classes, cameraName, timeZone, onChanged };
+  const tabLabel = (value, label) => (value === "review" && reviewCount ? `${label} · ${reviewCount}` : label);
   return <main className="people-page classifier-page">
-    <header className="people-header">
-      <h1>Classifier</h1>
-      <p className="settings-help">Teach SurvNG to tell kinds of objects apart. Each class learns from the visits you tag; once a class has tags from {classifier?.min_visits || 2} visits, it starts naming similar ones by itself.</p>
-      {sections.length > 1 || sections[0]?.classifiers.length > 1 ? <nav className="classifier-sections" aria-label="Classifiers">
-        {sections.map((section) => <div key={section.label} className="classifier-section">
-          <span>{section.title}</span>
-          {section.classifiers.map((item) => <button type="button" key={item.key} className={item.key === classifier?.key ? "active" : ""}
-            aria-pressed={item.key === classifier?.key} onClick={() => { setSelectedKey(item.key); setTaggedClass(null); setSearchRequest(null); }}>{item.name}</button>)}
-        </div>)}
-      </nav> : classifier ? <p className="classifier-crumb">{sections[0]?.title} › <strong>{classifier.name}</strong></p> : null}
-      {classifier ? <ProgressStrip classifier={classifier} named={training.status?.named} activeKey={tab === "tagged" ? shownTagged : null}
-        onFind={(chip) => { setSearchRequest({ query: chip.prompt, classKey: chip.key, at: Date.now() }); setTab("search"); }}
-        onShowTagged={(key) => { setTaggedClass(key); setTab("tagged"); }} /> : null}
+    <header className="classifier-head">
+      <div className="classifier-title">
+        <h1>Classifier</h1>
+        {sections.length > 1 || sections[0]?.classifiers.length > 1 ? <nav className="classifier-sections" aria-label="Classifiers">
+          {sections.map((section) => <div key={section.label} className="classifier-section">
+            <span>{section.title}</span>
+            {section.classifiers.map((item) => <button type="button" key={item.key} className={item.key === classifier?.key ? "active" : ""}
+              aria-pressed={item.key === classifier?.key} onClick={() => { setSelectedKey(item.key); setTaggedClass(null); setSearchRequest(null); setReviewCount(null); }}>{item.name}</button>)}
+          </div>)}
+        </nav> : classifier ? <span className="classifier-crumb">{sections[0]?.title} › <strong>{classifier.name}</strong></span> : null}
+      </div>
       {classifier && classifier.state !== "active" ? <p className="settings-help" role="status"><CircleAlert size={14} /> {classifier.state === "smart_search_off"
         ? "Smart Search or object classifiers are turned off, so nothing is named until they are on again."
         : "This classifier is turned off."}</p> : null}
-      {classifier && classifier.state === "active" ? <TrainingStatus training={training} timeZone={timeZone} /> : null}
-      <nav className="people-mode-tabs" aria-label="Classifier views">
-        {TABS.map(([value, label, Icon]) => <button type="button" key={value} className={tab === value ? "active" : ""} aria-pressed={tab === value} onClick={() => setTab(value)}>
-          <Icon size={15} />{label}
-        </button>)}
-      </nav>
+      {classifier ? <ProgressStrip classifier={classifier} named={training.status?.named} activeKey={tab === "tagged" ? shownTagged : null}
+        onFind={(chip) => { setSearchRequest({ query: chip.prompt, classKey: chip.key, at: Date.now() }); setTab("search"); }}
+        onShowTagged={(key) => { setTaggedClass(key); setTab("tagged"); }} /> : null}
+      <div className="classifier-toolbar">
+        <nav className="people-mode-tabs" aria-label="Classifier views">
+          {TABS.map(([value, label, Icon]) => <button type="button" key={value} className={tab === value ? "active" : ""} aria-pressed={tab === value} onClick={() => setTab(value)}>
+            <Icon size={15} />{tabLabel(value, label)}
+          </button>)}
+        </nav>
+        {status ? status.controls : null}
+      </div>
+      <TrainingBar bar={status ? status.bar : { kind: "idle", fraction: 0 }} />
     </header>
     {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
     {previewError ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {previewError}</p> : null}
     {selectedEvent && !previewReady ? <p className="settings-help" role="status"><LoaderCircle size={14} className="spinning" /> Opening the incident…</p> : null}
     <OpenIncidentContext.Provider value={openIncident}>
       {!classifier ? <p className="settings-help">No classifier is set up.</p>
-        : tab === "review" ? <ReviewTab key={classifier.key} {...props} />
+        : tab === "review" ? <ReviewTab key={classifier.key} {...props} onCount={setReviewCount} />
           : tab === "search" ? <SearchTab key={classifier.key} {...props} request={searchRequest} />
             : <TaggedTab key={`${classifier.key}:${shownTagged}`} {...props} classKey={shownTagged} />}
     </OpenIncidentContext.Provider>

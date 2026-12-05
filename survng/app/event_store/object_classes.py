@@ -73,6 +73,11 @@ create table if not exists object_classifier_cursor (
   primary key (model_fingerprint, preprocessing_fingerprint)
 );
 create table if not exists object_classifier_meta (key text primary key, value text not null);
+create table if not exists object_classifier_logos (
+  classifier_id integer not null references object_classifiers(id) on delete cascade,
+  class_key text not null, content_type text not null, image blob not null, updated_at text not null,
+  primary key (classifier_id, class_key)
+);
 create table if not exists object_classifier_ignored (
   classifier_id integer not null references object_classifiers(id) on delete cascade,
   object_id text not null, created_at text not null,
@@ -294,6 +299,38 @@ class EventStoreObjectClassMixin:
             self._touch_classified_incidents(conn, int(row["id"]))
         return True
 
+    def set_object_class_logo(self, key: str, class_key: str, content_type: str | None, image: bytes | None) -> bool:
+        """Store (or with None remove) a class's logo; False if the class is unknown."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("select c.classifier_id from object_classifier_classes c join object_classifiers k "
+                               "on k.id=c.classifier_id where k.key=? and c.key=?", (key, class_key)).fetchone()
+            if row is None:
+                return False
+            if image is None:
+                conn.execute("delete from object_classifier_logos where classifier_id=? and class_key=?", (row[0], class_key))
+            else:
+                conn.execute("insert into object_classifier_logos(classifier_id,class_key,content_type,image,updated_at) "
+                             "values(?,?,?,?,?) on conflict(classifier_id,class_key) do update set "
+                             "content_type=excluded.content_type, image=excluded.image, updated_at=excluded.updated_at",
+                             (row[0], class_key, content_type, image, _now()))
+        return True
+
+    def object_class_logo(self, key: str, class_key: str) -> tuple[str, bytes, str] | None:
+        """(content type, image, updated at) of a class's logo."""
+        with self._connect() as conn:
+            row = conn.execute("select g.content_type, g.image, g.updated_at from object_classifier_logos g "
+                               "join object_classifiers k on k.id=g.classifier_id where k.key=? and g.class_key=?",
+                               (key, class_key)).fetchone()
+        return None if row is None else (str(row[0]), bytes(row[1]), str(row[2]))
+
+    def object_class_logo_versions(self) -> dict[int, dict[str, str]]:
+        """classifier id -> class key -> when its logo changed (a cache key for the page)."""
+        result: dict[int, dict[str, str]] = {}
+        with self._connect() as conn:
+            for row in conn.execute("select classifier_id, class_key, updated_at from object_classifier_logos"):
+                result.setdefault(int(row[0]), {})[str(row[1])] = str(row[2])
+        return result
+
     def _touch_classified_incidents(self, conn, classifier_id: int) -> None:
         """Bump, silently, every incident whose objects this classifier names."""
         incidents = [r[0] for r in conn.execute(
@@ -319,6 +356,18 @@ class EventStoreObjectClassMixin:
         with self._connect() as conn:
             for row in conn.execute("select classifier_id, class_key, captured_epoch from object_classifier_samples"):
                 result.setdefault(int(row[0]), {}).setdefault(str(row[1]), []).append(float(row[2]))
+        return result
+
+    def object_class_examples(self) -> dict[int, dict[str, str]]:
+        """classifier id -> class key -> observation id of a tagged crop with a
+        picture (the largest picture), shown as the class's selector image."""
+        result: dict[int, dict[str, str]] = {}
+        with self._connect() as conn:
+            for row in conn.execute(
+                    "select classifier_id, class_key, observation_id from (select classifier_id, class_key, observation_id, "
+                    "row_number() over (partition by classifier_id, class_key order by length(crop_jpeg) desc, id desc) n "
+                    "from object_classifier_samples where crop_jpeg is not null and observation_id is not null) where n=1"):
+                result.setdefault(int(row[0]), {})[str(row[1])] = str(row[2])
         return result
 
     def object_crops_for_tagging(self, object_id: str, labels: Sequence[str], generation: tuple[str, str]) -> list[dict]:
@@ -593,11 +642,20 @@ class EventStoreObjectClassMixin:
             if not objects:
                 continue
             best = max(objects, key=lambda item: item["hint_score"])
+            # Another object of the visit (the same vehicle on another camera, or
+            # a split track) may carry the answer: the visit itself is answered.
+            answered = conn.execute(
+                "select 1 from scene_episodes p join scene_observations o on o.episode_id=p.id "
+                "join object_classifier_samples t on t.observation_id=o.id where p.incident_id=? and +t.classifier_id=? "
+                "union all select 1 from object_classifier_ignored g join scene_observations o on o.object_id=g.object_id "
+                "join scene_episodes p on p.id=o.episode_id where g.classifier_id=? and p.incident_id=? limit 1",
+                (incident_id, classifier_id, classifier_id, incident_id)).fetchone() is not None
             visits.append({
                 "incident_id": incident_id,
                 "start_epoch": float(incident["start_epoch"]), "end_epoch": float(incident["end_epoch"]),
                 "camera_ids": sorted({crop["camera_id"] for item in objects for crop in item["crops"]}),
                 "hint": best["hint"], "hint_score": best["hint_score"],
+                "answered": answered,
                 "objects": objects,
             })
         return visits
