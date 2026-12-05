@@ -194,7 +194,6 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(decide(cats, E[3][None], None, restored, generation=GEN)[0].class_key, "tom")
 
     def test_auto_background_trains_other_without_tags(self):
-        with_dhl = spec(("fedex", ("fedex van",)), ("dhl", ("dhl van",)))
         tagged = samples("dhl", 2)
         self.assertIsNone(train_probe(("dhl", OTHER), tagged))
         probe = train_probe(("dhl", OTHER), tagged, np.stack([unit(E[7] + 0.1 * E[5]), unit(E[6])]))
