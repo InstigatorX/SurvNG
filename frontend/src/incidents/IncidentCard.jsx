@@ -23,11 +23,13 @@ import {
   hybridMatchLabel,
   isValidObjectIndex,
   mergeHybridFindSimilarResults,
+  mergeVisualSearchPeriods,
   resolveObjectTrackId,
   visualSearchObjects,
   visualSearchRequest,
 } from "../visualSearch.mjs";
 import { writeVisualSearchTrail } from "../visualSearchTrail.mjs";
+import { semanticHorizonDate, semanticOlderReadText, semanticReadEstimate, visualSearchWindow } from "../semanticSearchState.mjs";
 import { appUrl, fetch, incidentRecordingContext, recordingsHref } from "../shared/api.js";
 import { formatDateTime, formatTimeOnly, formatDuration } from "../shared/format.js";
 import { eventClipUrl } from "../shared/mediaUrls.js";
@@ -514,6 +516,28 @@ export function IncidentCard({ incident, faceNames = null, scenePlayback, timeZo
   );
 }
 
+// Smart Search's status, for how far back "Similar" searches first. Shared
+// by the panels on a page for a minute; null when it cannot be read in time
+// (not kept, so the next panel asks again).
+let semanticStatusRequest = null;
+function semanticSearchStatus() {
+  if (!semanticStatusRequest) {
+    let timer;
+    const request = fetch(appUrl("/api/semantic-search/status"))
+      .then((response) => (response.ok ? response.json() : null))
+      .catch(() => null);
+    const pending = Promise.race([request, new Promise((resolve) => { timer = setTimeout(() => resolve(null), 3000); })])
+      .then((status) => {
+        clearTimeout(timer);
+        if (!status && semanticStatusRequest === pending) semanticStatusRequest = null;
+        return status;
+      });
+    semanticStatusRequest = pending;
+    setTimeout(() => { if (semanticStatusRequest === pending) semanticStatusRequest = null; }, 60_000);
+  }
+  return semanticStatusRequest;
+}
+
 export function VisualSimilarIncidents({
   active = true,
   anchorEventId,
@@ -523,6 +547,7 @@ export function VisualSimilarIncidents({
   objectLabel,
   trackId = null,
   event = null,
+  anchorAt = event?.created_at ?? null,
   cameraNameById,
   timeZone,
   onSelect,
@@ -535,6 +560,14 @@ export function VisualSimilarIncidents({
   const [error, setError] = useState("");
   const [usedAppearance, setUsedAppearance] = useState(false);
   const [usedVisual, setUsedVisual] = useState(false);
+  // The period searched first ({ startAt, windowDays, older }), and the
+  // search of the time before it: null when not offered, then
+  // { loading, error }, then { done: true }.
+  const [searchWindow, setSearchWindow] = useState(null);
+  const [further, setFurther] = useState(null);
+  const partsRef = useRef(null);
+  const furtherRequestRef = useRef(null);
+  const anchorMs = anchorAt == null || anchorAt === "" ? null : Date.parse(String(anchorAt));
   const resolvedTrackId = Number.isInteger(Number(trackId)) && Number(trackId) > 0
     ? Number(trackId)
     : resolveObjectTrackId({ label: objectLabel, track_id: trackId }, event);
@@ -550,6 +583,9 @@ export function VisualSimilarIncidents({
       setUsedAppearance(false);
       setUsedVisual(false);
       setLoading(false);
+      setSearchWindow(null);
+      setFurther(null);
+      partsRef.current = null;
       return undefined;
     }
     const controller = new AbortController();
@@ -558,6 +594,9 @@ export function VisualSimilarIncidents({
     setError("");
     setUsedAppearance(false);
     setUsedVisual(false);
+    setSearchWindow(null);
+    setFurther(null);
+    partsRef.current = null;
 
     async function load() {
       const appearancePromise = preferAppearance
@@ -580,6 +619,12 @@ export function VisualSimilarIncidents({
           })
         : Promise.resolve({ skipped: true, matches: [] });
 
+      const plan = visualSearchWindow(await semanticSearchStatus(), anchorMs);
+      if (cancelled) {
+        appearancePromise.catch(() => {});
+        return;
+      }
+      setSearchWindow(plan);
       const visualPromise = fetch(appUrl("/api/semantic-search/visual"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -587,6 +632,7 @@ export function VisualSimilarIncidents({
         body: JSON.stringify(visualSearchRequest({
           eventId: visualAnchorEventId,
           objectIndex,
+          startAt: plan.startAt,
           limit: 16,
         })),
       })
@@ -622,6 +668,11 @@ export function VisualSimilarIncidents({
       });
       setUsedAppearance(appearanceOk && appearanceMatches.some((match) => match?.visually_similar));
       setUsedVisual(visualOk && visualResults.length > 0);
+      partsRef.current = {
+        appearanceMatches: appearanceOk ? appearanceMatches : [],
+        visualResults: visualOk ? visualResults : [],
+      };
+      setFurther(visualOk && plan.windowDays > 0 ? { loading: false, error: "" } : null);
       setResults(merged);
       if (!merged.length) {
         const messages = [appearanceError, visualError].filter(Boolean);
@@ -643,10 +694,56 @@ export function VisualSimilarIncidents({
     return () => {
       cancelled = true;
       controller.abort();
+      furtherRequestRef.current?.abort();
+      furtherRequestRef.current = null;
     };
-  }, [searchActive, visualAnchorEventId, appearanceAnchorEventId, objectIndex, objectLabel, preferAppearance, resolvedTrackId]);
+  }, [searchActive, visualAnchorEventId, appearanceAnchorEventId, objectIndex, objectLabel, preferAppearance, resolvedTrackId, anchorMs]);
+
+  // The time before the window, merged into the list by score.
+  async function searchFurtherBack() {
+    const parts = partsRef.current;
+    if (!parts || !searchWindow?.startAt || !further || further.loading || further.done) return;
+    furtherRequestRef.current?.abort();
+    const controller = new AbortController();
+    furtherRequestRef.current = controller;
+    setFurther({ loading: true, error: "" });
+    try {
+      const response = await fetch(appUrl("/api/semantic-search/visual"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify(visualSearchRequest({
+          eventId: visualAnchorEventId,
+          objectIndex,
+          endAt: searchWindow.startAt,
+          limit: 16,
+        })),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Visual search unavailable"));
+      if (furtherRequestRef.current !== controller) return;
+      const visualResults = mergeVisualSearchPeriods(parts.visualResults, Array.isArray(payload.results) ? payload.results : [], 16);
+      partsRef.current = { ...parts, visualResults };
+      const merged = mergeHybridFindSimilarResults({ appearanceMatches: parts.appearanceMatches, visualResults, limit: 16 });
+      setUsedVisual(visualResults.length > 0);
+      setResults(merged);
+      if (merged.length) setError("");
+      setFurther({ done: true });
+    } catch (requestError) {
+      if (requestError?.name === "AbortError" || furtherRequestRef.current !== controller) return;
+      setFurther({ loading: false, error: requestError.message || "Visual search unavailable" });
+    } finally {
+      if (furtherRequestRef.current === controller) furtherRequestRef.current = null;
+    }
+  }
 
   if (!searchActive) return null;
+  const windowDays = searchWindow?.windowDays || 0;
+  const offerFurther = !loading && windowDays > 0 && Boolean(further) && !further.done;
+  const furtherEstimate = semanticReadEstimate(searchWindow?.older?.seconds);
+  const slowNote = loading && searchWindow && !searchWindow.startAt
+    ? semanticOlderReadText(searchWindow.older, (ms) => semanticHorizonDate(ms, timeZone))
+    : "";
 
   return (
     <section className="incident-related incident-visual-similar">
@@ -663,8 +760,11 @@ export function VisualSimilarIncidents({
         {onClear ? <button type="button" onClick={onClear}>Clear</button> : null}
       </div>
       {loading ? <p>Searching appearance and visual indexes…</p> : null}
+      {slowNote ? <small className="incident-visual-similar-note">{slowNote}</small> : null}
       {error ? <p className="incident-visual-similar-error">{error}</p> : null}
-      {!loading && !error && !results.length ? <p>No similar incidents in the indexes yet.</p> : null}
+      {!loading && !error && !results.length
+        ? <p>{offerFurther ? `No similar incidents in the last ${windowDays} days.` : "No similar incidents in the indexes yet."}</p>
+        : null}
       {results.length ? (
         <div className="incident-related-grid">
           {results.map((result) => {
@@ -715,6 +815,15 @@ export function VisualSimilarIncidents({
               </div>
             );
           })}
+        </div>
+      ) : null}
+      {offerFurther ? (
+        <div className="incident-visual-similar-further">
+          <small>Showing the last {windowDays} days.</small>
+          <button type="button" onClick={searchFurtherBack} disabled={Boolean(further?.loading)}>
+            {further?.loading ? "Searching further back…" : `Search further back${furtherEstimate ? ` (${furtherEstimate})` : ""}`}
+          </button>
+          {further?.error ? <p className="incident-visual-similar-error">{further.error}</p> : null}
         </div>
       ) : null}
     </section>

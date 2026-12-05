@@ -261,14 +261,40 @@ export function semanticSearchOlderRead(status, startMs, nowMs = Date.now()) {
   return { horizonMs, seconds: Number.isFinite(seconds) && seconds > 0 ? seconds : null };
 }
 
+// "about 4 s" or "about 2 min" for an estimate in seconds, or "".
+export function semanticReadEstimate(seconds) {
+  if (!(Number(seconds) > 0)) return "";
+  return `about ${seconds >= 90 ? `${Math.round(seconds / 60)} min` : `${Math.max(1, Math.round(seconds))} s`}`;
+}
+
 export function semanticOlderReadText(older, formatDate) {
   if (!older) return "";
   if (older.horizonMs === null) return "Smart Search is reading every match from the database for now, so searches take longer.";
-  const seconds = older.seconds;
-  const estimate = seconds
-    ? ` (up to about ${seconds >= 90 ? `${Math.round(seconds / 60)} min` : `${Math.max(1, Math.round(seconds))} s`})`
-    : "";
-  return `Matches from before ${formatDate(older.horizonMs)} are read from the database, so this search takes longer${estimate}.`;
+  const estimate = semanticReadEstimate(older.seconds);
+  return `Matches from before ${formatDate(older.horizonMs)} are read from the database, so this search takes longer${estimate ? ` (up to ${estimate})` : ""}.`;
+}
+
+// Where an image search ("Similar" on an incident, a timeline frame search)
+// starts. It covers the server's window, which is scored from memory, and
+// offers the time before it on request: { startAt, windowDays, older }.
+// startAt "" (windowDays 0) is all time: when every vector is in memory,
+// nothing is older, the cache is unavailable, or the anchor (ms) is itself
+// from before the window, where its own neighbours are. ``older`` is the
+// semanticSearchOlderRead of an all-time search; with no status yet, the
+// default window is assumed and its read time is unknown.
+export function visualSearchWindow(status, anchorMs = null, nowMs = Date.now()) {
+  const known = Boolean(status?.search_cache);
+  const days = known ? semanticCacheWindowDays(status) : DEFAULT_SEMANTIC_SEARCH_PERIOD;
+  const older = known
+    ? semanticSearchOlderRead(status, null, nowMs)
+    : { horizonMs: nowMs - days * DAY_MS, seconds: null };
+  if (!days || !older || older.horizonMs === null) return { startAt: "", windowDays: 0, older };
+  const startAt = semanticSearchStartAt(days, nowMs, status);
+  const anchor = Number(anchorMs);
+  if (anchorMs !== null && Number.isFinite(anchor) && anchor < Date.parse(startAt)) {
+    return { startAt: "", windowDays: 0, older };
+  }
+  return { startAt, windowDays: days, older };
 }
 
 // The window's start as a short date in the site's time zone.

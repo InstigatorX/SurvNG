@@ -51,7 +51,7 @@ import { expectedTimelineCameras, filteredTimelineCameras, invalidateTimelineIde
 import { SpeechSearchWorkspace } from "../search/SpeechSearchResults.jsx";
 import { speechSearchMode } from "../speechSettings.mjs";
 import { PersonAttributeChips, PersonAttributeGroups } from "../search/PersonAttributes.jsx";
-import { addSemanticSearchHistory, availableSemanticAttributes, mergeSemanticAttributeLabels, semanticAttributesSettled, clearSemanticSearchSession, normalizeSemanticAttributes, readSemanticSearchHistory, readSemanticSearchSession, semanticAttributeGroups, semanticAttributeLabels, semanticSearchResultsForCamera, semanticSearchSummary, toggleSemanticAttribute, writeSemanticSearchHistory, writeSemanticSearchSession, effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt } from "../semanticSearchState.mjs";
+import { addSemanticSearchHistory, availableSemanticAttributes, mergeSemanticAttributeLabels, semanticAttributesSettled, clearSemanticSearchSession, normalizeSemanticAttributes, readSemanticSearchHistory, readSemanticSearchSession, semanticAttributeGroups, semanticAttributeLabels, semanticSearchResultsForCamera, semanticSearchSummary, toggleSemanticAttribute, writeSemanticSearchHistory, writeSemanticSearchSession, effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt, semanticReadEstimate, visualSearchWindow } from "../semanticSearchState.mjs";
 import {
   clearVisualSearchTrail,
   readVisualSearchTrail,
@@ -65,6 +65,7 @@ import {
   semanticSearchResultImageUrl,
   visualFrameCropFromPoints,
   visualFrameSearchRequest,
+  mergeVisualSearchPeriods,
 } from "../visualSearch.mjs";
 import { appPathname, appUrl, mediaUrl, incidentRecordingContext, recordingsHref, fetch } from "../shared/api.js";
 import { incidentOpenedFromHref, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom } from "../incidentNavigation.mjs";
@@ -1103,6 +1104,10 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   const [frameSearchQueryEpoch, setFrameSearchQueryEpoch] = useState(null);
   const [frameSearchLoading, setFrameSearchLoading] = useState(false);
   const [frameSearchError, setFrameSearchError] = useState("");
+  // After a search within Smart Search's window: what to send to search the
+  // time before it ({ query, startAt, windowDays, older, loading, error }),
+  // then { done: true }; null when the search already covered all time.
+  const [frameSearchFurther, setFrameSearchFurther] = useState(null);
 
   useEffect(() => () => {
     frameSearchRequestRef.current?.abort();
@@ -1418,6 +1423,15 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     };
   }, [frameSearchResults.length, frameSearchQueryImageUrl, frameSearchQueryEpoch, timeZone]);
   const showForensicPanel = frameSearchResults.length > 0;
+  const frameSearchFurtherOffered = Boolean(frameSearchFurther) && !frameSearchFurther.done;
+  const frameSearchFurtherEstimate = semanticReadEstimate(frameSearchFurther?.older?.seconds);
+  // A frame from before the window searches all time, which takes longer.
+  const frameSearchPlan = frameSearchLoading && Number.isFinite(frameSearchEpoch)
+    ? visualSearchWindow(semanticStatus, frameSearchEpoch * 1000)
+    : null;
+  const frameSearchSlowNote = frameSearchPlan && !frameSearchPlan.startAt
+    ? semanticOlderReadText(frameSearchPlan.older, (ms) => semanticHorizonDate(ms, timeZone))
+    : "";
 
   useAppEvents(({ type, data }) => {
     if (type !== "identity_update") return;
@@ -2665,6 +2679,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     frameSearchRequestRef.current?.abort();
     frameSearchRequestRef.current = null;
     setFrameSearchResults([]);
+    setFrameSearchFurther(null);
     setTrailEventIds([]);
     setTrailMeta(null);
     clearVisualSearchTrail(window.sessionStorage);
@@ -2690,6 +2705,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     setFrameSearchImageBounds(null);
     setFrameSearchImageReady(false);
     setFrameSearchResults([]);
+    setFrameSearchFurther(null);
     setFrameSearchQueryImageUrl("");
     setFrameSearchQueryEpoch(null);
     setTrailEventIds([]);
@@ -2760,18 +2776,14 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     const request = controller.signal;
     setFrameSearchLoading(true);
     setFrameSearchError("");
+    const plan = visualSearchWindow(semanticStatus, frameSearchEpoch * 1000);
+    const query = { cameraId: activeCameraId, epoch: frameSearchEpoch, source, crop: frameSearchCrop };
     try {
       const response = await fetch("/api/semantic-search/visual-frame", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: request,
-        body: JSON.stringify(visualFrameSearchRequest({
-          cameraId: activeCameraId,
-          epoch: frameSearchEpoch,
-          source,
-          crop: frameSearchCrop,
-          limit: 24,
-        })),
+        body: JSON.stringify(visualFrameSearchRequest({ ...query, startAt: plan.startAt, limit: 24 })),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
@@ -2797,6 +2809,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       }
       setFrameSearchQueryEpoch(frameSearchEpoch);
       setFrameSearchResults(results);
+      setFrameSearchFurther(plan.windowDays > 0
+        ? { query, startAt: plan.startAt, windowDays: plan.windowDays, older: plan.older, loading: false, error: "" }
+        : null);
       setTrailEventIds(nextTrail.eventIds);
       setTrailMeta(nextTrail);
       setInvestigationOpen(true);
@@ -2806,7 +2821,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       setFrameSearchImageBounds(null);
       setFrameSearchImageReady(false);
       if (!results.length) {
-        setTrailNotice("No similar indexed incidents found.");
+        setTrailNotice(plan.windowDays > 0
+          ? `No similar indexed incidents in the last ${plan.windowDays} days.`
+          : "No similar indexed incidents found.");
       } else {
         setTrailNotice("");
       }
@@ -2819,6 +2836,45 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
         frameSearchRequestRef.current = null;
         setFrameSearchLoading(false);
       }
+    }
+  }
+
+  // The time before Smart Search's window, merged into the results by score.
+  async function searchFrameFurtherBack() {
+    const further = frameSearchFurther;
+    if (!further || further.loading || further.done) return;
+    frameSearchRequestRef.current?.abort();
+    const controller = new AbortController();
+    frameSearchRequestRef.current = controller;
+    setFrameSearchFurther({ ...further, loading: true, error: "" });
+    try {
+      const response = await fetch("/api/semantic-search/visual-frame", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify(visualFrameSearchRequest({ ...further.query, endAt: further.startAt, limit: 24 })),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(apiErrorDetail(payload, `Frame search failed (${response.status})`));
+      }
+      if (frameSearchRequestRef.current !== controller) return;
+      const results = mergeVisualSearchPeriods(frameSearchResults, Array.isArray(payload.results) ? payload.results : [], 24);
+      const nextTrail = writeVisualSearchTrail(window.sessionStorage, {
+        eventIds: results.map((result) => Number(result?.event?.id)).filter((eventId) => Number.isInteger(eventId) && eventId > 0),
+        hits: results,
+        queryMode: "visual",
+      });
+      setFrameSearchResults(results);
+      setTrailEventIds(nextTrail.eventIds);
+      setTrailMeta(nextTrail);
+      setFrameSearchFurther({ done: true });
+      setTrailNotice(results.length ? "" : "No similar indexed incidents found.");
+    } catch (error) {
+      if (error?.name === "AbortError" || frameSearchRequestRef.current !== controller) return;
+      setFrameSearchFurther({ ...further, loading: false, error: error.message || "Unable to search further back." });
+    } finally {
+      if (frameSearchRequestRef.current === controller) frameSearchRequestRef.current = null;
     }
   }
 
@@ -3502,6 +3558,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
                 <small>Drag around the person, vehicle, or object to match.</small>
                 {frameSearchCrop ? <canvas ref={frameSearchCropPreviewRef} width="176" height="121" aria-label="Selected crop preview" /> : null}
                 {frameSearchError ? <p>{frameSearchError}</p> : null}
+                {frameSearchSlowNote ? <small>{frameSearchSlowNote}</small> : null}
                 <footer>
                   <span>{semanticStatusLabel}</span>
                   <button type="button" className="primary" disabled={!frameSearchCrop || frameSearchLoading || !semanticReady} onClick={submitFrameSearch}>{frameSearchLoading ? "Searching…" : "Find similar"}</button>
@@ -3652,10 +3709,33 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
               </div>
             </aside>
           ) : null}
-          {frameSearchResults.length ? (
+          {frameSearchResults.length || frameSearchFurther ? (
             <section className="recordings-related-events recording-frame-search-results" aria-label="Find similar results">
-              <header><strong>Find similar</strong><span>{frameSearchResults.length} matches</span></header>
+              <header>
+                <strong>Find similar</strong>
+                <span>{frameSearchResults.length} matches</span>
+                {frameSearchFurtherOffered ? (
+                  <div className="recording-frame-search-further">
+                    <small className={frameSearchFurther.error ? "error" : ""} title={frameSearchFurther.error || undefined}>
+                      {frameSearchFurther.error ? "Could not search further back." : `Last ${frameSearchFurther.windowDays} days`}
+                    </small>
+                    <button type="button" onClick={searchFrameFurtherBack} disabled={frameSearchFurther.loading}>
+                      {frameSearchFurther.loading
+                        ? "Searching further back…"
+                        : `Search further back${frameSearchFurtherEstimate ? ` (${frameSearchFurtherEstimate})` : ""}`}
+                    </button>
+                  </div>
+                ) : null}
+                {!frameSearchResults.length ? <button type="button" onClick={exitForensicMode}>Clear</button> : null}
+              </header>
               <div className="recordings-v2-events recording-frame-search-results-grid">
+                {!frameSearchResults.length ? (
+                  <p className="recording-frame-search-empty">
+                    {frameSearchFurtherOffered
+                      ? `No similar indexed incidents in the last ${frameSearchFurther.windowDays} days.`
+                      : "No similar indexed incidents found."}
+                  </p>
+                ) : null}
                 {frameSearchResults.map((result) => {
                   const item = result.event || {};
                   const cameraName = cameras.find((camera) => camera.id === item.camera_id)?.name || item.camera_id;

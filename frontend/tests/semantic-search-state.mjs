@@ -21,10 +21,12 @@ import {
   normalizeSemanticSearchPeriod,
   semanticCacheWindowDays,
   semanticOlderReadText,
+  semanticReadEstimate,
   semanticSearchOlderRead,
   semanticSearchPeriodLabel,
   semanticSearchPeriods,
   semanticSearchStartAt,
+  visualSearchWindow,
 } from "../src/semanticSearchState.mjs";
 
 class MemoryStorage {
@@ -184,6 +186,34 @@ assert.deepEqual([renamed.get("male"), renamed.get("female")], ["Man", "Female"]
   periodStorage.setItem(SEMANTIC_SEARCH_SESSION_KEY, JSON.stringify({ query: "van", cameraId: "", attributes: [], results: [] }));
   assert.equal(readSemanticSearchSession(periodStorage, "van", "", [])?.period, 0);
   assert.equal(readSemanticSearchSession(periodStorage, "van", "", [], 30), null);
+}
+
+{
+  const now = Date.parse("2026-12-05T12:00:00Z");
+  const horizon = "2026-11-05T12:30:00+00:00";
+  const status = { search_cache: { state: "ready", window_days: 30, horizon, older_rows: 9, older_read_seconds: 4.2 } };
+  assert.equal(semanticReadEstimate(4.2), "about 4 s");
+  assert.equal(semanticReadEstimate(150), "about 3 min");
+  assert.equal(semanticReadEstimate(null), "");
+  // A recent anchor searches the window, offering the time before it.
+  assert.deepEqual(visualSearchWindow(status, now - 86_400_000, now),
+    { startAt: horizon, windowDays: 30, older: { horizonMs: Date.parse(horizon), seconds: 4.2 } });
+  assert.equal(visualSearchWindow(status, null, now).startAt, horizon);
+  assert.equal(visualSearchWindow(status, Number.NaN, now).startAt, horizon);
+  // An anchor from before the window searches all time.
+  assert.equal(visualSearchWindow(status, now - 40 * 86_400_000, now).startAt, "");
+  assert.equal(visualSearchWindow(status, now - 40 * 86_400_000, now).older.seconds, 4.2);
+  // Every vector in memory, nothing older, or the cache unavailable: all time.
+  const whole = { search_cache: { state: "ready", window_days: 0 } };
+  assert.deepEqual(visualSearchWindow(whole, null, now), { startAt: "", windowDays: 0, older: null });
+  assert.equal(visualSearchWindow({ search_cache: { ...status.search_cache, older_rows: 0 } }, null, now).startAt, "");
+  const fallback = visualSearchWindow({ search_cache: { ...status.search_cache, state: "fallback" } }, null, now);
+  assert.deepEqual(fallback, { startAt: "", windowDays: 0, older: { horizonMs: null, seconds: null } });
+  // No status yet: the default window, read time unknown.
+  const unknown = visualSearchWindow(null, null, now);
+  assert.equal(unknown.windowDays, 30);
+  assert.equal(unknown.startAt, new Date(now - 30 * 86_400_000).toISOString());
+  assert.deepEqual(unknown.older, { horizonMs: now - 30 * 86_400_000, seconds: null });
 }
 
 console.log("semantic search state tests passed");
