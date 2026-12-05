@@ -828,12 +828,12 @@ export function DebugDetectionOverlay({
         const labelWidth = context.measureText(label).width + 10;
         const strokeColor = depth && track.depthMeters
           ? depthOverlayColor(track.depthMeters, minM, maxM)
-          : "#2dd4bf";
+          : "#6ba6e8";
         context.strokeStyle = strokeColor;
         context.globalAlpha = track.opacity ?? 1;
         context.fillStyle = depth && track.depthMeters
           ? "rgba(15, 23, 42, 0.84)"
-          : "rgba(13, 148, 136, 0.88)";
+          : "rgba(31, 95, 191, 0.88)";
         context.strokeRect(x, y, boxWidth, boxHeight);
         context.fillRect(x, Math.max(0, y - 20), labelWidth, 20);
         context.fillStyle = "#ffffff";

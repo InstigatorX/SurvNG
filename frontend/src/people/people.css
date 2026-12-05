@@ -44,43 +44,68 @@
   to { transform: translateX(340%); }
 }
 
-/* People: groups of captured faces */
-.people-page { padding: 1rem; display: grid; gap: 0.75rem; }
-.people-header h1 { margin: 0 0 0.25rem; }
-.people-header .settings-help { max-width: 60rem; }
-.people-count { margin-left: 0.4rem; padding: 0 0.4rem; border-radius: 999px; background: rgba(127, 127, 127, 0.2); font-size: 0.8em; }
+/* People: groups of captured faces. The title, tabs, status line and bar share the
+   Classifier page's styles (classifier.css); cards and the detail panel match its own. */
+.people-page { padding: 1rem; display: grid; gap: 0.6rem; }
+.people-header .settings-help { max-width: 60rem; margin: 0; }
+.people-state-pill.stopped { border-color: color-mix(in srgb, var(--warn) 40%, transparent); background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
 .people-layout { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr); align-items: start; }
 .people-layout.with-detail { grid-template-columns: minmax(0, 1fr) minmax(18rem, 26rem); }
 @media (max-width: 900px) { .people-layout.with-detail { grid-template-columns: minmax(0, 1fr); } }
-.people-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr)); gap: 0.75rem; }
-.people-group-card, .people-person-card { border: 1px solid rgba(127, 127, 127, 0.25); border-radius: 10px; padding: 0.6rem; display: grid; gap: 0.5rem; background: var(--panel, transparent); }
-.people-person-card { justify-items: start; }
-.people-person-card img { width: 6rem; height: 6rem; object-fit: cover; border-radius: 8px; }
-.people-group-open { padding: 0; border: 0; background: none; cursor: pointer; text-align: left; }
-.people-faces { display: grid; grid-template-columns: repeat(6, 1fr); gap: 3px; }
-.people-faces img { width: 100%; aspect-ratio: 4 / 5; object-fit: cover; border-radius: 4px; background: rgba(127, 127, 127, 0.15); }
-.people-group-body { display: grid; gap: 0.3rem; }
-.people-group-body small { opacity: 0.8; }
-.people-suggestion { justify-self: start; display: inline-flex; gap: 0.35rem; align-items: center; }
+.people-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 0.6rem; }
+.people-group-card, .people-person-card { border: 1px solid var(--line); border-radius: 10px; padding: 0.45rem; display: grid; gap: 0.4rem; align-content: start; background: var(--panel, transparent); }
+.people-group-card.selected, .people-person-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.people-group-card > header, .people-person-card > header { display: flex; align-items: baseline; gap: 0.4rem; min-height: 1.4rem; min-width: 0; }
+.people-group-card > header strong, .people-person-card > header strong { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-md); }
+.people-when { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--text-xs); text-align: right; }
+.people-group-open { padding: 0; border: 0; background: none; cursor: pointer; text-align: left; min-height: 0; color: inherit; }
+/* Faces sit in one dark frame, as the Classifier's visit pictures do. */
+.people-media { display: block; width: 100%; border-radius: 7px; overflow: hidden; background: var(--video-bg, #070b0b); }
+/* Stays dark on hover: the shared button hover tint would show around the pictures. */
+.people-media:hover:not(:disabled), .people-person-group .people-group-open:hover:not(:disabled) { background: var(--video-bg, #070b0b); }
+.people-faces { display: grid; grid-template-columns: repeat(6, 1fr); gap: 2px; }
+.people-faces img { width: 100%; aspect-ratio: 4 / 5; object-fit: cover; display: block; background: rgba(127, 127, 127, 0.15); }
+/* Named people: smaller cards, the cover face filling a portrait frame (cropped a little, never stretched). */
+.people-grid.people-roster { grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); }
+.people-person-card { gap: 0.25rem; }
+.people-person-card > strong { margin-top: 0.15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-md); }
+.people-cover { display: block; min-height: 0; }
+.people-cover img { display: block; width: 100%; height: auto; aspect-ratio: 4 / 5; object-fit: cover; }
+.people-cover.empty { display: grid; place-items: center; aspect-ratio: 4 / 5; color: var(--muted); }
+.people-person-card > small, .people-group-body small { color: var(--muted); font-size: var(--text-xs); }
+.people-group-body { display: grid; gap: 0.35rem; }
+.people-group-card button, .people-group-card input, .people-detail .people-name-form button, .people-detail .people-name-form input { min-height: 2rem; font-size: var(--text-sm); }
+/* A suggested name reads like the Classifier's guessed tile. */
+.people-suggestion { justify-self: start; display: inline-flex; gap: 0.35rem; align-items: center; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); font-weight: 700; }
 .people-name-form { display: flex; gap: 0.4rem; flex-wrap: wrap; }
 .people-name-form input { flex: 1 1 9rem; min-width: 0; }
 .people-name-form button, .people-group-actions button { display: inline-flex; gap: 0.35rem; align-items: center; }
 .people-group-actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
-.people-more { padding: 1rem; text-align: center; opacity: 0.7; }
-.people-detail { position: sticky; top: 0.5rem; max-height: calc(100vh - 6rem); overflow: auto; border: 1px solid rgba(127, 127, 127, 0.25); border-radius: 10px; padding: 0.75rem; display: grid; gap: 0.6rem; }
-.people-detail header { display: flex; justify-content: space-between; align-items: center; }
+.people-more { padding: 1rem; text-align: center; color: var(--muted); font-size: var(--text-sm); }
+.people-detail { position: sticky; top: 0.5rem; max-height: calc(100vh - 6rem); overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 0.9rem; display: grid; gap: 0.6rem; background: var(--panel-solid); }
+.people-detail > header { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }
 .people-detail h2, .people-detail h3 { margin: 0; }
+.people-detail h2 { font-size: var(--text-lg); }
+.people-detail h3 { font-size: var(--text-base); padding-top: 0.6rem; border-top: 1px solid var(--line); }
+.people-detail .settings-help { margin: 0; }
 .people-face-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(5.5rem, 1fr)); gap: 0.4rem; }
 .people-face-grid figure { margin: 0; display: grid; gap: 0.2rem; }
-.people-face-grid img { width: 100%; aspect-ratio: 4 / 5; object-fit: cover; border-radius: 6px; }
-.people-face-grid figcaption { display: grid; font-size: 0.8em; }
+.people-face-grid img { width: 100%; aspect-ratio: 4 / 5; object-fit: cover; border-radius: 6px; background: var(--video-bg, #070b0b); }
+.people-face-grid figcaption { display: grid; font-size: var(--text-xs); }
+.people-face-grid figcaption small { color: var(--muted); }
+.people-detail .link-button { min-height: 0; padding: 0.2rem 0.45rem; font-size: var(--text-xs); }
+.people-face-grid figcaption { gap: 0.2rem; }
 .people-person-groups { display: grid; gap: 0.6rem; }
-.people-person-group { display: grid; gap: 0.25rem; }
-.people-visits ul { list-style: none; padding: 0; margin: 0.4rem 0 0; display: grid; gap: 0.4rem; }
-.people-visits li { display: grid; grid-template-columns: 3rem 1fr auto; gap: 0.5rem; align-items: center; }
-.people-visits li img { width: 3rem; height: 3.75rem; object-fit: cover; border-radius: 4px; }
+.people-person-group { display: grid; gap: 0.25rem; padding: 0.45rem; border: 1px solid var(--line); border-radius: 10px; }
+.people-person-group .people-group-open { border-radius: 7px; overflow: hidden; background: var(--video-bg, #070b0b); }
+.people-person-group small { color: var(--muted); font-size: var(--text-xs); }
+.people-person-group .link-button { justify-self: start; }
+.people-visits { display: grid; gap: 0.4rem; }
+.people-visits ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.4rem; }
+.people-visits li { display: grid; grid-template-columns: 3rem 1fr auto; gap: 0.5rem; align-items: center; font-size: var(--text-sm); }
+.people-visits li img { width: 3rem; height: 3.75rem; object-fit: cover; border-radius: 6px; background: var(--video-bg, #070b0b); }
 .people-visits li span { display: grid; }
-.people-visits li small { opacity: 0.75; }
+.people-visits li small { color: var(--muted); font-size: var(--text-xs); }
 
 /* Faces on incidents */
 .incident-face-names { display: inline-flex; gap: 0.25rem; flex-wrap: wrap; }

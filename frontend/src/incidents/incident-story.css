@@ -13,8 +13,8 @@
   --story-uncertain-bg: color-mix(in srgb, var(--story-uncertain) 10%, var(--panel-solid));
   --story-info: #4f8fd8;
   --story-info-ink: #8dbcf5;
-  --story-good: #4fc58b;
-  --story-good-ink: #72d7a5;
+  --story-good: #5fc46a;
+  --story-good-ink: #7fd48a;
   --story-warn-ink: #e7b75d;
   --story-bad-ink: #f59a86;
   min-height: 100%;
