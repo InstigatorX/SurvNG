@@ -14,7 +14,7 @@ import { appUrl, incidentRecordingContext, fetch } from "../shared/api.js";
 import { eventThumbnailUrl, thumbnailWidthFor } from "../shared/mediaUrls.js";
 import { INCIDENT_REFRESH_FALLBACK_MS } from "../shared/constants.js";
 import { dateKeyForTimeZone, addDaysToDateKey, zonedDateSecondToEpoch } from "../shared/datetime.js";
-import { DEFAULT_INCIDENT_RANGE_DAYS, INCIDENT_RANGE_PRESETS, MAX_INCIDENT_RANGE_DAYS, clampIncidentRange, groupIncidentsByDay, incidentDayLabel, incidentPresetRange, incidentRangeDays, incidentWindowParams, shiftIncidentRange, togglePairedFilter } from "../incidentWindow.mjs";
+import { DEFAULT_INCIDENT_RANGE_DAYS, INCIDENT_RANGE_PRESETS, MAX_INCIDENT_RANGE_DAYS, clampIncidentRange, groupIncidentsByDay, incidentDayLabel, incidentDaysText, incidentPresetRange, incidentRangeDays, incidentWindowParams, shiftIncidentRange, togglePairedFilter } from "../incidentWindow.mjs";
 import { useStoredState, isMobileViewport } from "../shared/hooks.js";
 import { clearLegacyIncidentFilterStorage } from "../shared/cameras.js";
 import { useAppEvents } from "../shared/events.js";
@@ -1086,7 +1086,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   }
   function renderGallery() {
     if (!incidentRangeActive || semanticIncidentActive) return visibleIncidents.map(renderTile);
-    return groupIncidentsByDay(visibleIncidents, timeZone).flatMap(({ day, incidents: dayIncidents }) => {
+    return groupIncidentsByDay(visibleIncidents, timeZone, incidentWindowStart).flatMap(({ day, incidents: dayIncidents }) => {
       const count = Number(incidentDayCounts?.[day]);
       const label = day === today ? `Today · ${incidentDayLabel(day)}` : incidentDayLabel(day, { weekday: "long" });
       return [
@@ -1239,7 +1239,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           <div className="incidents-desktop-workspace">
             <aside className="incident-rail">
               <div className="incident-rail-head">
-                <span className="shown-bubble">{displayedIncidentTotal} {semanticIncidentActive ? "matches" : "shown"}{incidentRangeActive ? ` · ${incidentRangeDays(incidentWindowStart, incidentDay || today)} days` : ""}</span>
+                <span className="shown-bubble">{displayedIncidentTotal} {semanticIncidentActive ? "matches" : "shown"}{incidentRangeActive ? ` · ${incidentDaysText(incidentRangeDays(incidentWindowStart, incidentDay || today))}` : ""}</span>
                 {bulkReviewControl}
                 <label className="incident-gallery-columns">
                   <span>Per row</span>

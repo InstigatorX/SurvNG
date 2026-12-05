@@ -4,6 +4,7 @@ import {
   clampIncidentRange,
   groupIncidentsByDay,
   incidentDayLabel,
+  incidentDaysText,
   incidentPresetRange,
   incidentRangeDays,
   incidentWindowParams,
@@ -52,6 +53,13 @@ const groups = groupIncidentsByDay([
 assert.deepEqual(groups.map((group) => [group.day, group.incidents.map((incident) => incident.id)]),
   [["2026-12-05", [1, 2]], ["2026-12-04", [3]], ["2026-12-03", [4]]]);
 assert.deepEqual(groupIncidentsByDay([], "UTC"), []);
+// An incident running into the first day from the night before is that day's.
+assert.deepEqual(groupIncidentsByDay([
+  { id: 5, start_at: "2026-12-04T10:00:00Z" },
+  { id: 6, start_at: "2026-12-03T23:50:00Z" },
+], "UTC", "2026-12-04").map((group) => [group.day, group.incidents.length]), [["2026-12-04", 2]]);
+assert.equal(incidentDaysText(1), "1 day");
+assert.equal(incidentDaysText(7), "7 days");
 
 // Objects and motion: both pressed shows both; one always stays pressed.
 const kinds = ["object", "motion"];

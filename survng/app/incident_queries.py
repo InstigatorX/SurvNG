@@ -162,13 +162,6 @@ def _person_ids(value: int | str) -> set[int]:
     return ids
 
 
-def _epoch_of(value: Any) -> float | None:
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except (TypeError, ValueError):
-        return None
-
-
 def _local_day_start(day: str, time_zone: str) -> tuple[datetime, str]:
     try:
         selected_zone = ZoneInfo(time_zone)
@@ -502,7 +495,8 @@ class IncidentQueryService:
         if review not in {"", "all", "reviewed", "unreviewed"}:
             raise HTTPException(status_code=422, detail="review must be reviewed, unreviewed or all")
         day_start, day_end, first_day, day = _local_window(day, start_day, end_day, time_zone)
-        ranged = first_day != day
+        # A range of one day still answers as a range, with its count.
+        ranged = bool(start_day or end_day)
         bounds = {"start_epoch":day_start.timestamp(), "end_epoch":day_end.timestamp()}
         facets = manager.events.scene_incident_facets(**bounds, camera_id=camera_id, object_label=object_label)
         filters = {**bounds, "event_type":event_type, "camera_id":camera_id, "object_label":object_label, "zone":zone}
@@ -528,9 +522,7 @@ class IncidentQueryService:
                         selected.append(match["id"])
                     total += 1
                     if ranged:
-                        # Summaries carry their events, not the incident's start.
-                        times = [_epoch_of(event.get("created_at")) for event in match.get("events", [])]
-                        starts.append(min((t for t in times if t is not None), default=day_start.timestamp()))
+                        starts.append(float(match.get("start_epoch") or day_start.timestamp()))
                 if len(batch)<100:
                     break
                 cursor += len(batch)
@@ -602,7 +594,8 @@ class IncidentQueryService:
             if len(batch) < 100:
                 break
             if cursor >= PEOPLE_FACET_SCAN_LIMIT:
-                complete = False
+                # Incomplete only if there is more to see.
+                complete = not manager.events.list_scene_incidents(**filters, limit=1, offset=cursor, summary_only=True)
                 break
         people.discard(0)
         return {"person_ids": sorted(people), "complete": complete,
