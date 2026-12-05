@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { applyInterfaceFont, INTERFACE_FONT_META, INTERFACE_FONT_STORAGE_KEY, INTERFACE_FONTS, normalizeInterfaceFont } from "../src/interfaceFont.mjs";
 
-assert.deepEqual(INTERFACE_FONTS, ["inter", "figtree", "manrope", "dm-sans", "source-sans", "system"]);
-assert.ok(INTERFACE_FONTS.length <= 6, "a short list, not a font picker");
+assert.deepEqual(INTERFACE_FONTS, ["inter", "figtree", "manrope", "dm-sans", "source-sans", "amazon-ember", "system"]);
+assert.ok(INTERFACE_FONTS.length <= 7, "a short list, not a font picker");
 for (const font of INTERFACE_FONTS) assert.ok(INTERFACE_FONT_META[font]?.label, `${font} has a label`);
 assert.equal(normalizeInterfaceFont("manrope"), "manrope");
 assert.equal(normalizeInterfaceFont("comic-sans"), "inter");
@@ -39,6 +39,8 @@ const inspector = readFileSync(new URL("../src/onvif/main.jsx", import.meta.url)
 assert.ok(inspector.includes('import "../fonts.css";') && inspector.includes("applyInterfaceFont("));
 const faces = [...css.matchAll(/url\("(@fontsource-variable\/[^"]+)"\)/g)].map((match) => match[1]);
 assert.equal(faces.length, 5, "Inter and four optional faces are bundled; the system font needs none");
+// Amazon Ember may not be redistributed: never bundle a file for it.
+assert.ok(!/amazon/i.test(faces.join(" ")), "Amazon Ember is not bundled");
 for (const face of faces) assert.ok(existsSync(new URL(`../node_modules/${face}`, import.meta.url)), `${face} is installed`);
 const packages = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies;
 for (const face of faces) assert.ok(packages[face.split("/").slice(0, 2).join("/")], `${face} is a declared dependency`);
