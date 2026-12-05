@@ -15,25 +15,26 @@ On a fresh Debian 13 or Ubuntu 24.04 LXC or VM, `scripts/install-ubuntu-lxc.sh`
 does steps 2 to 8 as root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/InstigatorX/SurvNG/v2.1/scripts/install-ubuntu-lxc.sh \
-  | bash -s -- --branch v2.1
+curl -fsSL https://raw.githubusercontent.com/InstigatorX/SurvNG/v2.1/scripts/install-ubuntu-lxc.sh | bash
 ```
 
-Add `--gpu` when `/dev/dri` is available, `--skip-models` to start with
-detection off, and `--media-dir PATH` for the recording folder (default
-`/srv/survng/media`). `--help` lists the rest.
+It checks out the `v2.1` branch. Add `--gpu` when `/dev/dri` is available,
+`--skip-models` to start with detection off, and `--media-dir PATH` for the
+recording folder (default `/srv/survng/media`). `--help` lists the rest.
 
-The script leaves sign-in off and writes a unit that starts Uvicorn directly.
-Afterwards:
+The script writes the same configuration and unit as steps 5 and 8: sign-in
+is on and SurvNG starts with `python -m survng.app`. When it finishes, it
+prints the address to open and the command that prints the setup token;
+then continue at step 9.
 
-1. Open SurvNG, go to **Admin → Users & Access**, tick **Require sign-in for
-   the browser console**, select **Save changes** and create the
-   administrator. A **Setup token** prompt is answered as in step 9.
-2. Replace `ExecStart` in `/etc/systemd/system/survng.service` with the one in
-   step 8, then run `sudo systemctl daemon-reload` and
-   `sudo systemctl restart survng.service`. Built-in HTTPS and automatic
-   recovery need it; see
-   [docs/operations.md](docs/operations.md#start-command).
+Running the script again updates the checkout and rewrites the unit. It
+keeps an existing `config.json`. If sign-in and API tokens are both off
+there, SurvNG would refuse to start, so the script stops before it changes
+the checkout, the Python packages, the web interface or the unit. Re-run it
+with `--enable-sign-in` (the next visit asks you to create the
+administrator), or turn on sign-in in **Admin → Users & Access** first. If
+HTTPS was turned on in the app, SurvNG serves HTTPS from this start on, on
+the **TLS port** if one is set.
 
 ## 1. Set these values
 

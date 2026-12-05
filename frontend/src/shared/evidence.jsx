@@ -1373,7 +1373,7 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
         setTrackingVisible((visible) => !visible);
       }}
       disabled={!storedTracks.length}
-      title={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}` : "No stored tracks for this event; run Compare to generate an offline replay"}
+      title={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}` : "No stored tracks for this event"}
       aria-label={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracks` : "Stored object tracks unavailable"}
       aria-pressed={trackingVisible}
     >

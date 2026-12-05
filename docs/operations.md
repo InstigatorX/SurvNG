@@ -11,7 +11,8 @@ container details are in [Docker deployment](docker.md).
 ## Start command
 
 Start SurvNG with `python -m survng.app` from the checkout's virtualenv. The
-container image and `deploy/survng.service` both use it.
+container image, the unit written by `scripts/install-ubuntu-lxc.sh` (the same
+unit as in README.install.systemd.md) and `deploy/survng.service` use it.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

@@ -74,7 +74,7 @@ export function LoginScreen({ session, onSignedIn }) {
         <p className="login-copy">
           {bootstrap
             ? session?.bootstrap_token_required
-              ? "This request is not from a private network. Create the first administrator, and paste the setup token from this server’s bootstrap.token file."
+              ? "This browser did not connect through the server’s own address, 127.0.0.1. Create the first administrator, and paste the setup token from the bootstrap.token file in the server’s recordings folder."
               : "Sign-in is on and this SurvNG host has no users yet. Create an administrator to lock the console to people you trust."
             : "Enter your SurvNG credentials to watch live cameras, review incidents, and manage the site."}
         </p>
@@ -142,7 +142,7 @@ export function LoginScreen({ session, onSignedIn }) {
         <p className="login-foot">
           <ShieldCheck size={14} />
           {bootstrap
-            ? "Passwords are hashed on this server. From the internet, the first administrator also needs the setup token stored on the server."
+            ? "Passwords are hashed on this server. From any other computer, the first administrator also needs the setup token stored on the server."
             : "Sessions stay on this device. Ask an administrator for an account."}
         </p>
       </main>

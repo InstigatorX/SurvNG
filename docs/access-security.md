@@ -24,7 +24,9 @@ Password hashes, the session signing key and API-token hashes are stored in the 
 
 To start anyway, set `SURVNG_ALLOW_OPEN_BIND` to `1`, `true`, `yes` or `on`. Do this only on an isolated, trusted lab network. The Docker Compose file passes this variable through from the host environment; it is empty by default.
 
-The check, and built-in TLS, run only through `python -m survng.app`, which the Docker image and `deploy/survng.service` use. Starting the app directly with `uvicorn survng.app.main:app` skips both. The unit written by `scripts/install-ubuntu-lxc.sh` starts uvicorn directly; to get the check and built-in HTTPS there, replace `.venv/bin/uvicorn survng.app.main:app` in its `ExecStart` with `.venv/bin/python -m survng.app` (same directory and arguments) and reload systemd.
+The check, and built-in TLS, run only through `python -m survng.app`, which the Docker image, the unit written by `scripts/install-ubuntu-lxc.sh` and `deploy/survng.service` use. Starting the app directly with `uvicorn survng.app.main:app` skips both. A unit that still starts `.venv/bin/uvicorn survng.app.main:app` gets them when its `ExecStart` is changed to `.venv/bin/python -m survng.app` (same directory and arguments) and systemd is reloaded. Turn on sign-in or API tokens first, or the service refuses to start.
+
+A new `config.json` written by `scripts/install-ubuntu-lxc.sh` has `web_auth.enabled` set to `true`. On an existing configuration, the script reads `config.json` before it updates the checkout, the Python packages and the web interface, and stops if SurvNG would refuse to start. It checks the rule again with the new code before it replaces the unit. `--enable-sign-in` sets `web_auth.enabled` to `true` instead of stopping. A `SURVNG_ALLOW_OPEN_BIND` value in a systemd drop-in for `survng.service` counts in that check. The script never sets it.
 
 ## Roles and API scopes
 

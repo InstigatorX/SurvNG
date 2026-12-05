@@ -6,7 +6,7 @@
 # here. Nothing else is expected to exist. Debian 12's default Python is too
 # old; Debian 13 and Ubuntu 24.04 supply Python 3.12 or newer.
 #
-#   curl -fsSL https://raw.githubusercontent.com/InstigatorX/SurvNG/v1.2/scripts/install-ubuntu-lxc.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/InstigatorX/SurvNG/v2.1/scripts/install-ubuntu-lxc.sh | bash
 #   bash scripts/install-ubuntu-lxc.sh --gpu --media-dir /srv/survng/media
 set -euo pipefail
 
@@ -16,11 +16,12 @@ SURVNG_TZ="${SURVNG_TZ:-America/New_York}"
 SURVNG_ROOT="${SURVNG_ROOT:-/opt/survng}"
 SURVNG_MEDIA_DIR="${SURVNG_MEDIA_DIR:-/srv/survng/media}"
 SURVNG_GIT_URL="${SURVNG_GIT_URL:-https://github.com/InstigatorX/SurvNG.git}"
-SURVNG_GIT_BRANCH="${SURVNG_GIT_BRANCH:-v1.2.0}"
+SURVNG_GIT_BRANCH="${SURVNG_GIT_BRANCH:-v2.1}"
 DEVICE="CPU"
 SKIP_MODELS=0
 SKIP_GO2RTC=0
 SKIP_START=0
+ENABLE_SIGN_IN=0
 
 GO2RTC_VERSION="1.9.15"
 GO2RTC_SHA256="20b46c6910734cb05ecefb234066f36868ff19b42ba1418a7a32e13a3e035712"
@@ -40,11 +41,13 @@ Options:
   --root PATH        Checkout directory (default: /opt/survng)
   --media-dir PATH   Recording and snapshot storage (default: /srv/survng/media)
   --url URL          Git remote (default: https://github.com/InstigatorX/SurvNG.git)
-  --branch REF       Branch or tag to check out (default: v1.2.0)
+  --branch REF       Branch or tag to check out (default: v2.1)
   --gpu              Install models for an Intel GPU and require /dev/dri
   --skip-models      Boot with detection off
   --skip-go2rtc      Do not install the local go2rtc restreamer
   --no-start         Write the unit but do not start it
+  --enable-sign-in   Turn on browser sign-in in an existing config.json
+                     (a new config.json always has sign-in on)
   -h, --help         Show this help
 EOF
 }
@@ -65,6 +68,7 @@ while [[ $# -gt 0 ]]; do
     --skip-models) SKIP_MODELS=1; shift ;;
     --skip-go2rtc) SKIP_GO2RTC=1; shift ;;
     --no-start) SKIP_START=1; shift ;;
+    --enable-sign-in) ENABLE_SIGN_IN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option: $1" ;;
   esac
@@ -127,17 +131,18 @@ if [[ -z "$PYTHON_BIN" ]]; then
 fi
 log "Using $($PYTHON_BIN -c 'import sys; print(sys.version.split()[0])') ($PYTHON_BIN)"
 
-node_major=0
-if command -v node >/dev/null 2>&1; then
-  node_major="$(node -p 'process.versions.node.split(".")[0]')"
-fi
-if [[ "$node_major" -lt 20 ]]; then
-  log "Installing Node.js 20"
-  curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+# The web interface build needs Node.js 22.12 or newer. Node.js 24 also covers
+# the optional HomeKit worker.
+node_is_new_enough() {
+  command -v node >/dev/null 2>&1 \
+    && node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 12) ? 0 : 1)'
+}
+if ! node_is_new_enough; then
+  log "Installing Node.js 24"
+  curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
   apt-get install -y nodejs
 fi
-node_major="$(node -p 'process.versions.node.split(".")[0]')"
-[[ "$node_major" -ge 20 ]] || die "Node.js 20 or newer is required"
+node_is_new_enough || die "Node.js 22.12 or newer is required"
 
 if [[ "$DEVICE" == "GPU" && ! -d /dev/dri ]]; then
   die "--gpu needs /dev/dri inside this LXC. Pass the host GPU through, or omit --gpu."
@@ -177,6 +182,77 @@ mkdir -p "$SURVNG_ROOT" "$SURVNG_MEDIA_DIR" /var/lib/survng
 chown survng:survng "$SURVNG_ROOT" "$SURVNG_MEDIA_DIR" /var/lib/survng
 chmod 700 /var/lib/survng
 
+config_path="$SURVNG_ROOT/config.json"
+
+# survng.app refuses to listen on 0.0.0.0 while browser sign-in and API tokens
+# are both off. A SURVNG_ALLOW_OPEN_BIND value set in a drop-in for
+# survng.service counts; the installer never sets it.
+unit_open_bind="$(systemctl show --property=Environment --value survng.service 2>/dev/null \
+  | tr ' ' '\n' | sed -n 's/^SURVNG_ALLOW_OPEN_BIND=//p' | tail -n 1 || true)"
+
+# $1 is an extra choice to list, or empty.
+sign_in_refusal() {
+  printf '%s\n' "browser sign-in and API tokens are both off in $config_path, so SurvNG would refuse to start." \
+    "Choose one, then run this script again:" \
+    "  - re-run with --enable-sign-in; the next visit asks you to create the administrator"
+  if [[ -n "$1" ]]; then
+    printf '  - %s\n' "$1"
+  fi
+  printf '%s\n' "  - or, on an isolated lab network only, run 'systemctl edit survng.service' and add" \
+    "    [Service]" \
+    "    Environment=SURVNG_ALLOW_OPEN_BIND=1"
+}
+
+# An earlier install may have left sign-in off. Read its config.json before the
+# checkout, packages and web interface change, so a refusal leaves the running
+# install as it was. The check after the build loads the config with the new
+# code and stays the authoritative one.
+if [[ -f "$config_path" && "$ENABLE_SIGN_IN" -eq 0 ]]; then
+  log "Checking sign-in settings in $config_path"
+  preflight_status=0
+  "$PYTHON_BIN" -I - "$config_path" "$unit_open_bind" <<'PREFLIGHT_SIGN_IN' || preflight_status=$?
+import json
+import sys
+
+path, open_bind = sys.argv[1], sys.argv[2]
+try:
+    with open(path, encoding="utf-8") as handle:
+        raw = json.load(handle)
+except (OSError, ValueError) as exc:
+    print(f"config.json cannot be read: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+if not isinstance(raw, dict):
+    print("config.json does not hold a JSON object", file=sys.stderr)
+    raise SystemExit(2)
+
+OFF = {"", "0", "false", "f", "no", "n", "off"}
+
+
+def section_enabled(name):
+    # Anything but a clear "off" passes here; load_config decides later.
+    section = raw.get(name)
+    if not isinstance(section, dict):
+        return False
+    value = section.get("enabled", False)
+    if isinstance(value, str):
+        return value.strip().lower() not in OFF
+    return bool(value)
+
+
+if section_enabled("web_auth") or section_enabled("api_auth"):
+    raise SystemExit(0)
+if open_bind.strip().lower() in {"1", "true", "yes", "on"}:
+    raise SystemExit(0)
+raise SystemExit(3)
+PREFLIGHT_SIGN_IN
+  case "$preflight_status" in
+    0) ;;
+    3) die "$(sign_in_refusal "or turn on sign-in in Admin > Users & Access while SurvNG is still running")
+Nothing was changed: the checkout, Python packages, web interface and survng.service are as they were." ;;
+    *) die "could not read $config_path (see the message above). Nothing was changed." ;;
+  esac
+fi
+
 log "Checking out $SURVNG_GIT_BRANCH"
 if [[ ! -d "$SURVNG_ROOT/.git" ]]; then
   as_survng git clone --branch "$SURVNG_GIT_BRANCH" --single-branch \
@@ -184,6 +260,15 @@ if [[ ! -d "$SURVNG_ROOT/.git" ]]; then
 else
   if [[ -n "$(as_survng git -C "$SURVNG_ROOT" status --porcelain --untracked-files=no)" ]]; then
     die "tracked changes in $SURVNG_ROOT. Commit or stash them before re-running."
+  fi
+  # A checkout cloned with --single-branch fetches only its first branch or
+  # tag. Add the requested branch to the fetch list so it can be checked out.
+  if as_survng git -C "$SURVNG_ROOT" ls-remote --exit-code --heads origin "$SURVNG_GIT_BRANCH" >/dev/null; then
+    if ! as_survng git -C "$SURVNG_ROOT" config --get-all remote.origin.fetch \
+      | grep -Fx -e '+refs/heads/*:refs/remotes/origin/*' \
+          -e "+refs/heads/${SURVNG_GIT_BRANCH}:refs/remotes/origin/${SURVNG_GIT_BRANCH}" >/dev/null; then
+      as_survng git -C "$SURVNG_ROOT" remote set-branches --add origin "$SURVNG_GIT_BRANCH"
+    fi
   fi
   as_survng git -C "$SURVNG_ROOT" fetch --prune --tags origin
   as_survng git -C "$SURVNG_ROOT" checkout "$SURVNG_GIT_BRANCH"
@@ -201,15 +286,74 @@ as_survng "$SURVNG_ROOT/.venv/bin/pip" install --upgrade pip
 as_survng "$SURVNG_ROOT/.venv/bin/pip" install -r "$SURVNG_ROOT/requirements.txt"
 as_survng bash -lc "cd '$SURVNG_ROOT/frontend' && npm ci --no-audit --no-fund && npm run build"
 
-config_path="$SURVNG_ROOT/config.json"
+new_config=0
 if [[ ! -f "$config_path" ]]; then
   log "Writing $config_path"
   as_survng env PYTHONPATH="$SURVNG_ROOT" "$SURVNG_ROOT/.venv/bin/python" -m survng.app.config_init \
     --template "$SURVNG_ROOT/config.example.json" --config "$config_path" \
     --storage-dir "$SURVNG_MEDIA_DIR" --ffmpeg-path /usr/bin/ffmpeg
+  new_config=1
 fi
 chown survng:survng "$config_path"
 chmod 600 "$config_path"
+
+# A new config gets sign-in on and its databases under /var/lib/survng. Every
+# config is loaded with the new code and checked against the bind policy
+# before the unit is replaced, so a running install is not left with a
+# service that cannot start.
+log "Loading $config_path with the new code"
+config_status=0
+as_survng env PYTHONPATH="$SURVNG_ROOT" SURVNG_ALLOW_OPEN_BIND="$unit_open_bind" \
+  "$SURVNG_ROOT/.venv/bin/python" - "$config_path" "$new_config" "$ENABLE_SIGN_IN" <<'PREPARE_CONFIG' || config_status=$?
+import json
+import os
+import sys
+
+from survng.app.bind_policy import assert_network_bind_allowed
+from survng.app.config import load_config
+
+path, new_config, enable_sign_in = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1"
+with open(path, encoding="utf-8") as handle:
+    original = handle.read()
+config = json.loads(original)
+if new_config:
+    config["database_dir"] = "/var/lib/survng/database"
+    config["recording_index_dir"] = "/var/lib/survng/recording-index"
+if new_config or enable_sign_in:
+    config.setdefault("web_auth", {})["enabled"] = True
+
+
+def write(text):
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(path, 0o600)
+
+
+changed = config != json.loads(original)
+if changed:
+    write(json.dumps(config, indent=2) + "\n")
+    print("Turned on browser sign-in in", path)
+try:
+    loaded = load_config(path)
+except Exception as exc:  # report any config the service could not load
+    if changed:
+        write(original)
+        print("Left", path, "unchanged", file=sys.stderr)
+    print(f"config.json cannot be loaded: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+try:
+    assert_network_bind_allowed("0.0.0.0", loaded)
+except SystemExit as exc:
+    print(exc, file=sys.stderr)
+    raise SystemExit(3)
+PREPARE_CONFIG
+case "$config_status" in
+  0) ;;
+  3) die "$(sign_in_refusal "")
+The checkout, Python packages and web interface were already updated; survng.service was not changed. A SurvNG that is still running may already serve the new web interface, and runs the new code once it restarts." ;;
+  *) die "could not load $config_path (see the message above).
+The checkout, Python packages and web interface were already updated; survng.service was not changed. A SurvNG that is still running may already serve the new web interface, and runs the new code once it restarts." ;;
+esac
 
 if [[ "$SKIP_GO2RTC" -eq 0 ]]; then
   log "Installing go2rtc $GO2RTC_VERSION"
@@ -226,7 +370,7 @@ if [[ "$SKIP_GO2RTC" -eq 0 ]]; then
 api:
   listen: "127.0.0.1:1984"
 rtsp:
-  listen: ":8554"
+  listen: "127.0.0.1:8554"
 webrtc:
   listen: ":8555"
 ffmpeg:
@@ -305,7 +449,7 @@ NoNewPrivileges=true
 RuntimeDirectory=survng
 RuntimeDirectoryMode=0700
 WorkingDirectory=${SURVNG_ROOT}
-ExecStart=${SURVNG_ROOT}/.venv/bin/uvicorn survng.app.main:app --host 0.0.0.0 --port 8088 --loop asyncio --timeout-graceful-shutdown 30
+ExecStart=${SURVNG_ROOT}/.venv/bin/python -m survng.app --host 0.0.0.0 --port 8088 --loop asyncio --timeout-graceful-shutdown 30
 ExecStop=-/bin/kill -USR1 \$MAINPID
 ExecStop=/bin/sleep 1
 ExecStop=/bin/kill -TERM \$MAINPID
@@ -334,12 +478,36 @@ EOF
 systemctl daemon-reload
 systemctl enable survng.service
 
+# Built-in HTTPS (tls.enabled) serves HTTPS only, on tls.port or 8088.
+config_view="$(as_survng "$SURVNG_ROOT/.venv/bin/python" - "$config_path" "$SURVNG_ROOT" <<'PY'
+import json, os, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    config = json.load(handle)
+tls = config.get("tls") or {}
+print("https" if tls.get("enabled") else "http")
+print(int(tls.get("port") or 8088))
+print(os.path.join(sys.argv[2], config.get("storage_dir") or "survng/storage"))
+PY
+)" || die "could not read the listen address from $config_path"
+web_scheme="$(sed -n 1p <<<"$config_view")"
+web_port="$(sed -n 2p <<<"$config_view")"
+storage_dir="$(sed -n 3p <<<"$config_view")"
+[[ "$web_scheme" =~ ^https?$ && "$web_port" =~ ^[0-9]+$ && -n "$storage_dir" ]] \
+  || die "could not read the listen address from $config_path"
+health_url="${web_scheme}://127.0.0.1:${web_port}/api/health"
+curl_health=(curl -fsS)
+if [[ "$web_scheme" == "https" ]]; then
+  # A self-signed certificate is expected; this only checks that SurvNG answers.
+  curl_health+=(-k)
+fi
+token_path="${storage_dir}/bootstrap.token"
+
 if [[ "$SKIP_START" -eq 0 ]]; then
   log "Starting SurvNG"
   systemctl restart survng.service
   ok=0
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    if curl -fsS http://127.0.0.1:8088/api/health >/dev/null; then
+    if "${curl_health[@]}" "$health_url" >/dev/null; then
       ok=1
       break
     fi
@@ -348,12 +516,26 @@ if [[ "$SKIP_START" -eq 0 ]]; then
   if [[ "$ok" -ne 1 ]]; then
     systemctl --no-pager --full status survng.service >&2 || true
     journalctl -u survng.service -n 80 --no-pager >&2 || true
-    die "SurvNG did not answer http://127.0.0.1:8088/api/health"
+    die "SurvNG did not answer $health_url"
   fi
-  curl -fsS http://127.0.0.1:8088/api/health
+  "${curl_health[@]}" "$health_url"
   printf '\n'
 fi
 
 log "SurvNG is installed at $SURVNG_ROOT"
-printf 'Open http://<this-lxc-ip>:8088/survng/\n'
-printf 'Add camera streams in /var/lib/survng/go2rtc.yaml, then use rtsp://127.0.0.1:8554/<name>\n'
+printf 'Open %s://<this-lxc-ip>:%s/survng/\n' "$web_scheme" "$web_port"
+if [[ "$web_scheme" == "https" ]]; then
+  printf 'A self-signed certificate makes the browser warn you until you trust it.\n'
+fi
+if [[ -f "$token_path" ]]; then
+  printf 'SurvNG asks you to create the first administrator. From a browser on another\n'
+  printf 'computer it also asks for a Setup token. Print it on this server with:\n'
+  printf '  sudo cat %s\n' "$token_path"
+else
+  printf 'If SurvNG asks for a Setup token when you create the first administrator,\n'
+  printf 'print it on this server with:\n'
+  printf '  sudo cat %s\n' "$token_path"
+fi
+if [[ "$SKIP_GO2RTC" -eq 0 ]]; then
+  printf 'Add camera streams in /var/lib/survng/go2rtc.yaml, then use rtsp://127.0.0.1:8554/<name>\n'
+fi

@@ -71,7 +71,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET | `/api/logs` | Recent logs (admin) |
 | GET | `/api/support-bundle` | Redacted troubleshooting bundle (admin) |
 | POST | `/api/system/restart` | Restart the process (admin) |
-| GET, POST | `/api/system/update` | Product update status (`refresh_remote`, `branch`); start an update (`{"branch": "v1.2"}`) (admin) |
+| GET, POST | `/api/system/update` | Product update status (`refresh_remote`, `branch`); start an update (`{"branch": "v2.1"}`) (admin) |
 | GET | `/api/integrations/home-assistant` | Metadata for the Home Assistant integration |
 | POST | `/api/mcp` | MCP endpoint for bots; see [Integrations reference](integrations-reference.md#grok-bot-mcp) |
 | GET | `/api/weather/conditions`, `/api/weather/radar` | Weather overlay data |
