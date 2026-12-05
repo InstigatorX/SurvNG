@@ -41,7 +41,7 @@ The Event Rail scrubs: scrolling, dragging, the wheel, or the arrow, Page and
 Home/End keys move time under the playhead line, and a scroll that settles
 commits a seek. The rail zoom (`rail` in the URL, in minutes) sets how much time
 one rail height shows. While scrubbing, the player shows the frame under the
-line (see [Recording frame API](recording-frame-api.md)).
+line (see [Recording frame API](../recording-frame-api.md)).
 
 `windowHours` (1, 2, 4, 8, 12, or 24 hours) is the visible window around the
 playhead used by the Cameras rows, the export bounds and the Nearby radius. It

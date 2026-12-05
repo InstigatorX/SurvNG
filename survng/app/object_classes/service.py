@@ -1,6 +1,6 @@
 """Background job: name Smart Search object crops with the user's classifiers.
 
-Design: docs/vehicle-classification-design.md. The job runs no image model. It
+Design: docs/engineering/vehicle-classification-design.md. The job runs no image model. It
 scores crop vectors Smart Search has already stored, with text prompts encoded
 by Smart Search's encoder and probes trained on the operator's tags, and writes
 one result per crop and classifier. An object's class is worked out from those

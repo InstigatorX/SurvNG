@@ -1,7 +1,7 @@
 # Face capture: picking the moment
 
 Status: proposal, 2026-11-24. Branch `claude/people-rebuild`, built on PR 370
-(timeline frame stepping). Evidence: [people-rebuild.md](people-rebuild.md).
+(timeline frame stepping). Evidence: [people-rebuild.md](../people-rebuild.md).
 
 ## Problem
 

@@ -6,7 +6,7 @@ A crop is scored two ways and assigned a class only when they allow it:
   encoded exactly as written); every "other" prompt stays its own vector. The
   margin is the best class similarity minus the best competitor (another
   prompted class or any "other" prompt). This is the rule measured in the
-  phase-1 study (docs/vehicle-classification-design.md).
+  phase-1 study (docs/engineering/vehicle-classification-design.md).
 * **Probe.** A small softmax over the classes tagged on at least two visits
   plus "other", trained on the user's tags and, in ``auto`` background mode,
   on recent crops the text puts clearly outside every class.

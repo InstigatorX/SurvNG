@@ -260,7 +260,7 @@
   `/api/cameras/{id}/recordings/mobile-window.mp4`.
 - Removed config fields `detector.depth.motion_evidence_enabled` and
   `cameras[].video_backend`; files that still contain them load unchanged.
-  See `docs/dead-code-cleanup-2026-11.md`.
+  See `docs/engineering/dead-code-cleanup-2026-11.md`.
 - Timeline: step the paused player one frame back or forward (buttons beside
   the ±10 s skips, or `,` and `.`), with exact server-decoded frames and their
   time to the millisecond. New endpoints `recordings/frames.json` and

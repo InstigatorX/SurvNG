@@ -1,6 +1,6 @@
 """Storage and read-time projection of user-trained object classifiers.
 
-Design: docs/vehicle-classification-design.md. Crop results and tagged samples
+Design: docs/engineering/vehicle-classification-design.md. Crop results and tagged samples
 are stored per scene observation; an object's class is worked out when it is
 read, from its displayable observations, so subject joins, splits and moves
 need no bookkeeping here (those paths bump the incident revision already).

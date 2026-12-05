@@ -8,7 +8,7 @@ out of scope.
 
 ## Protocol lab: implementation and acceptance
 
-The isolated [synthetic worker](../homekit-worker/README.md) uses Node.js 24,
+The isolated [synthetic worker](../../homekit-worker/README.md) uses Node.js 24,
 HAP-NodeJS `d0359d529de18ef318b09a74b71380a879023ec4`, and werift 0.24.4.
 It has no production camera input. Pairing state and controls are private, and
 status exposes allowlisted state without credentials, SDP, or transport keys.
@@ -46,7 +46,7 @@ controller-offer SRTP decryption, authenticated compound receiver feedback,
 SFrame/DTLS-SRTP peers without wire RID, and privacy teardown. The real-media
 suite and protocol tests passed. An independent FFmpeg SRTP receiver also decoded
 299 frames and about ten seconds of non-silent audio; peer tests alone did not
-establish Apple compatibility. See the [upstream investigation](../homekit-worker/UPSTREAM-NOTES.md)
+establish Apple compatibility. See the [upstream investigation](../../homekit-worker/UPSTREAM-NOTES.md)
 for the Scrypted PR comparison and the limitations of generic peer fixtures.
 
 Remaining lab acceptance: inspect an exported clip for absent audio tracks and

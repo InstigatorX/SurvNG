@@ -1133,13 +1133,13 @@ Chrome across repeated seeks and many segment boundaries.
 EMA is the only visual motion analysis. SurvNG does not calculate optical flow,
 use a KNN or MOG background model, or consume vendor motion bounding boxes
 beyond normalized ONVIF event signals. Optical flow is on the roadmap as an
-optional evidence source (`docs/motion-roadmap.md`); it would need a fusion
+optional evidence source (`docs/engineering/motion-roadmap.md`); it would need a fusion
 source contract again, which the current audit/bypass fusion stage does not
 provide.
 
 Recorded refinement cannot start until a segment closes, which adds up to one
 segment duration (10 s by default) of latency. See
-`docs/motion-pipeline-review-2026-11-22.md` for this and other open items.
+`docs/engineering/motion-pipeline-review-2026-11-22.md` for this and other open items.
 
 ## 15. MQTT Incident Lifecycle
 
