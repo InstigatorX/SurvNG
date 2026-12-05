@@ -78,6 +78,13 @@ structured logging extras are not exposed. The default socket is
 owner (or root). Use `--observability-socket /absolute/path.sock` when starting
 SurvNG if your service needs a different runtime directory.
 
+Smart Search scores the last `semantic_search.search_cache_days` (default 30)
+of vectors from memory. A search reaching further back also reads the older
+vectors from the database and takes longer; `search_cache` in
+`/api/semantic-search/status` shows the window's start, how many vectors are
+older, and an estimate of the time to read them. `0` keeps every vector in
+memory, within the cache's fixed memory limit.
+
 ## Database retention
 
 Recording and snapshot retention expire media files, but the working data

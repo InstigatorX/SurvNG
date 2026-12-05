@@ -108,6 +108,7 @@
     "attribute_calibration_path": "",
     "max_object_crops_per_event": 24,
     "max_results": 100,
+    "search_cache_days": 30,
     "backfill_batch_size": 25,
     "backfill_pause_seconds": 0.25,
     "worker_queue_size": 256

@@ -279,6 +279,11 @@ class SemanticSearchConfig(BaseModel):
     attribute_calibration_path: str = Field(default="", max_length=4096)
     max_object_crops_per_event: int = Field(default=24, ge=1, le=100)
     max_results: int = Field(default=100, ge=10, le=500)
+    # Days of recent vectors Smart Search scores from memory (float16, about
+    # 1.5 MB per 1,000 vectors). Searches reaching further back also read the
+    # older vectors from the database, which takes longer. 0 keeps every
+    # vector in memory, within the cache's fixed memory limit.
+    search_cache_days: int = Field(default=30, ge=0, le=3650)
     backfill_batch_size: int = Field(default=25, ge=1, le=250)
     backfill_pause_seconds: float = Field(default=0.25, ge=0.01, le=5.0)
     worker_queue_size: int = Field(default=256, ge=16, le=4096)

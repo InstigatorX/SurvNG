@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.client
 import json
@@ -8,6 +9,7 @@ import sqlite3
 import threading
 import logging
 import queue
+import re
 import itertools
 import multiprocessing
 import time
@@ -159,24 +161,35 @@ class SemanticQueryPlan:
 
 @dataclass
 class _SemanticVectorCache:
-    """Exact vectors for one model generation plus a bounded live delta."""
+    """Exact vectors for one model generation plus a bounded live delta.
+
+    Holds the rows captured at or after ``horizon`` (all rows when it is
+    empty), as stored: float16. ``captured`` is each row's capture time in
+    epoch seconds (NaN when it does not parse) for a date prefilter that SQL
+    then checks exactly. ``overrides`` are rows re-read after an in-process
+    write, at any capture time: (vector, captured).
+    """
 
     generation: str
     dimensions: int
     row_ids: np.ndarray
     vectors: np.ndarray
+    captured: np.ndarray
     positions: dict[int, int]
-    signature: tuple[int, int, str]
-    expected_signature: tuple[int, int, str]
+    signature: tuple[int, int]
+    expected_signature: tuple[int, int]
     built_monotonic: float
-    overrides: dict[int, np.ndarray] = field(default_factory=dict)
+    horizon: str = ""
+    window_days: int = 0
+    older_rows: int = 0
+    overrides: dict[int, tuple[np.ndarray, float]] = field(default_factory=dict)
     dirty_event_ids: set[int] = field(default_factory=set)
     force_rebuild: bool = False
 
     @property
     def bytes(self) -> int:
-        return int(self.row_ids.nbytes + self.vectors.nbytes) + sum(
-            int(vector.nbytes) for vector in self.overrides.values()
+        return int(self.row_ids.nbytes + self.vectors.nbytes + self.captured.nbytes) + sum(
+            int(vector.nbytes) for vector, _captured in self.overrides.values()
         )
 
 
@@ -360,6 +373,25 @@ def normalized_matrix(value: object, *, max_dimensions: int = 8192) -> np.ndarra
     return np.ascontiguousarray(matrix / norms, dtype=np.float32)
 
 
+_UTC_SECONDS = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)")
+
+
+def _utc_epoch(text: object) -> float | None:
+    """Epoch seconds of a UTC time written as SurvNG stores capture times.
+
+    That is ``YYYY-MM-DDTHH:MM:SS``, optional fraction, then "Z" or "+00:00";
+    anything else is None. SQL compares capture times as text. Between two
+    strings of this shape, text order is time order except within the same
+    second, which the cache's date prefilter allows for.
+    """
+    if not isinstance(text, str) or not _UTC_SECONDS.fullmatch(text):
+        return None
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
 class SemanticIndex:
     """Durable multi-generation semantic evidence index.
 
@@ -369,9 +401,20 @@ class SemanticIndex:
 
     VECTOR_CACHE_MAX_BYTES = 512 * 1024 * 1024
     VECTOR_CACHE_MAX_DELTA_ROWS = 4_096
+    # Also how often the window's start moves forward.
     VECTOR_CACHE_MAX_AGE_SECONDS = 6 * 60 * 60.0
     VECTOR_CACHE_RETRY_SECONDS = 5 * 60.0
     VECTOR_LOAD_BATCH_ROWS = 2_000
+    # float16 rows converted to float32 per block for scoring: numpy has no
+    # fast float16 matrix product, and a block stays in the CPU cache.
+    VECTOR_SCORE_BLOCK_ROWS = 8_192
+    # Database vector reads per second until one is measured; sets the time
+    # estimate shown before searching past the cached window.
+    SCAN_ROWS_PER_SECOND = 30_000.0
+    SCAN_RATE_MIN_ROWS = 10_000
+    CONCURRENT_VECTOR_READS = 2
+    # The cache's id -> position dict entry per row, roughly, in the budget.
+    VECTOR_CACHE_ROW_INDEX_BYTES = 128
     COVERAGE_CACHE_SECONDS = 30.0
 
     @staticmethod
@@ -403,7 +446,15 @@ class SemanticIndex:
         self._cache_lock = threading.RLock()
         self._vector_cache: _SemanticVectorCache | None = None
         self._vector_cache_disabled_until = 0.0
+        # The window that failed to load; a quarantine holds off only it.
+        self._vector_cache_disabled_window = 0
         self._vector_cache_error = ""
+        # Days of recent vectors the cache holds; 0 holds the whole generation.
+        self._cache_window_days = 0
+        # Database reads of vectors the cache does not hold, at once. Searches
+        # no longer wait in turn on the cache lock; these reads are large.
+        self._scan_slots = threading.BoundedSemaphore(self.CONCURRENT_VECTOR_READS)
+        self._scan_rows_per_second = self.SCAN_ROWS_PER_SECOND
         # The calling thread's stop check, set by the service's own threads so
         # a stop can abort the index's long reads on them (and nowhere else).
         self._thread_stop = threading.local()
@@ -721,11 +772,21 @@ class SemanticIndex:
     def _generation_signature(
         connection: sqlite3.Connection,
         identity: SemanticModelIdentity,
-    ) -> tuple[int, int, str]:
+    ) -> tuple[int, int]:
+        """Row count and newest id: a delete or insert by any connection.
+
+        Both come from the generation index. A rewrite in place keeps its id,
+        so this does not see it. This process publishes its own rewrites to
+        the cache with their events. The other writer,
+        scripts/build-semantic-index.py, rewrites the active generation only
+        when pointed at the active model, and then with the same vectors and
+        times; the rebuild every VECTOR_CACHE_MAX_AGE_SECONDS covers it.
+        Reading the newest write time as well took seconds on a large install,
+        since it is stored after each row's vector.
+        """
         row = connection.execute(
             """
-            select count(*) as row_count, coalesce(max(id), 0) as maximum_id,
-                coalesce(max(created_at), '') as newest_write
+            select count(*) as row_count, coalesce(max(id), 0) as maximum_id
             from semantic_embeddings
             where model_fingerprint = ? and preprocessing_fingerprint = ?
             """,
@@ -734,7 +795,6 @@ class SemanticIndex:
         return (
             int(row["row_count"] if row else 0),
             int(row["maximum_id"] if row else 0),
-            str(row["newest_write"] if row else ""),
         )
 
     def bind_thread_stop(self, should_stop: Callable[[], bool] | None) -> None:
@@ -758,7 +818,7 @@ class SemanticIndex:
                 if self._vector_cache is cache:
                     cache.force_rebuild = True
             return
-        # The signature is one statement that takes seconds on a large
+        # The signature is one statement that can take a while on a large
         # install; a stop must not wait for it. The write itself is committed.
         should_stop: Callable[[], bool] | None = getattr(self._thread_stop, "check", None)
         try:
@@ -790,25 +850,53 @@ class SemanticIndex:
         self,
         connection: sqlite3.Connection,
         identity: SemanticModelIdentity,
-        signature: tuple[int, int, str],
+        signature: tuple[int, int],
+        window_days: int | None = None,
     ) -> _SemanticVectorCache:
-        row_count = signature[0]
-        vector_bytes = row_count * identity.dimensions * np.dtype(np.float32).itemsize
-        id_bytes = row_count * np.dtype(np.int64).itemsize
-        if vector_bytes + id_bytes > self.VECTOR_CACHE_MAX_BYTES:
+        if window_days is None:
+            window_days = self._cache_window_days
+        horizon = (
+            datetime.fromtimestamp(time.time() - window_days * 86_400.0, timezone.utc)
+            .strftime("%Y-%m-%dT%H:%M:%S+00:00")
+            if window_days > 0 else ""
+        )
+        generation = (
+            "model_fingerprint = ? and preprocessing_fingerprint = ?"
+            + (" and captured_at >= ?" if horizon else "")
+        )
+        parameters: tuple[Any, ...] = (
+            identity.model_fingerprint, identity.preprocessing_fingerprint,
+            *((horizon,) if horizon else ()),
+        )
+        if horizon:
+            row = connection.execute(
+                f"select count(*) from semantic_embeddings where {generation}", parameters,
+            ).fetchone()
+            row_count = int(row[0] if row else 0)
+        else:
+            row_count = signature[0]
+        row_bytes = (
+            identity.dimensions * np.dtype(np.float16).itemsize
+            + np.dtype(np.int64).itemsize + np.dtype(np.float64).itemsize
+            + self.VECTOR_CACHE_ROW_INDEX_BYTES
+        )
+        if row_count * row_bytes > self.VECTOR_CACHE_MAX_BYTES:
             raise MemoryError(
+                f"the last {window_days} days of semantic vectors exceed the exact vector "
+                "cache memory budget; lower semantic_search.search_cache_days"
+                if horizon else
                 "semantic generation exceeds the exact vector cache memory budget"
             )
         row_ids = np.empty(row_count, dtype=np.int64)
-        vectors = np.empty((row_count, identity.dimensions), dtype=np.float32)
+        vectors = np.empty((row_count, identity.dimensions), dtype=np.float16)
+        captured = np.empty(row_count, dtype=np.float64)
         cursor = connection.execute(
-            """
-            select id, embedding_size, embedding_blob
-            from semantic_embeddings
-            where model_fingerprint = ? and preprocessing_fingerprint = ?
+            f"""
+            select id, captured_at, embedding_size, embedding_blob
+            from semantic_embeddings where {generation}
             order by id
             """,
-            (identity.model_fingerprint, identity.preprocessing_fingerprint),
+            parameters,
         )
         used = 0
         while True:
@@ -819,30 +907,38 @@ class SemanticIndex:
                 size = int(row["embedding_size"] or 0)
                 raw = row["embedding_blob"]
                 if (
-                    size != identity.dimensions
+                    used >= row_count
+                    or size != identity.dimensions
                     or not isinstance(raw, bytes)
                     or len(raw) != size * 2
                 ):
                     continue
-                vector = np.frombuffer(raw, dtype=np.float16).astype(np.float32)
+                vector = np.frombuffer(raw, dtype=np.float16)
                 if not np.all(np.isfinite(vector)):
                     continue
+                epoch = _utc_epoch(row["captured_at"])
                 row_ids[used] = int(row["id"])
                 vectors[used] = vector
+                captured[used] = np.nan if epoch is None else epoch
                 used += 1
         if used != row_count:
             row_ids = np.ascontiguousarray(row_ids[:used])
             vectors = np.ascontiguousarray(vectors[:used])
+            captured = np.ascontiguousarray(captured[:used])
         positions = {int(row_id): index for index, row_id in enumerate(row_ids)}
         cache = _SemanticVectorCache(
             generation=identity.generation,
             dimensions=identity.dimensions,
             row_ids=row_ids,
             vectors=vectors,
+            captured=captured,
             positions=positions,
             signature=signature,
             expected_signature=signature,
             built_monotonic=time.monotonic(),
+            horizon=horizon,
+            window_days=window_days,
+            older_rows=max(0, signature[0] - row_count) if horizon else 0,
         )
         self._vector_cache = cache
         self._vector_cache_error = ""
@@ -860,23 +956,62 @@ class SemanticIndex:
             chunk = event_ids[offset:offset + 250]
             placeholders = ",".join("?" for _ in chunk)
             rows = connection.execute(
-                "select id,embedding_size,embedding_blob from semantic_embeddings "
+                "select id,captured_at,embedding_size,embedding_blob from semantic_embeddings "
                 f"where event_id in ({placeholders}) and model_fingerprint=? "
                 "and preprocessing_fingerprint=?",
                 (*chunk, identity.model_fingerprint, identity.preprocessing_fingerprint),
             ).fetchall()
             for row in rows:
+                row_id = int(row["id"])
                 size = int(row["embedding_size"] or 0)
                 raw = row["embedding_blob"]
-                if (
-                    size != identity.dimensions
-                    or not isinstance(raw, bytes)
-                    or len(raw) != size * 2
-                ):
+                vector = (
+                    np.frombuffer(raw, dtype=np.float16).astype(np.float32)
+                    if size == identity.dimensions and isinstance(raw, bytes)
+                    and len(raw) == size * 2 else None
+                )
+                if vector is None or not np.all(np.isfinite(vector)):
+                    # Unusable now: its earlier vector must not be scored, as
+                    # the database read skips it. Only a loaded row needs a
+                    # rebuild to leave it out.
+                    cache.overrides.pop(row_id, None)
+                    if row_id in cache.positions:
+                        cache.force_rebuild = True
                     continue
-                vector = np.frombuffer(raw, dtype=np.float16).astype(np.float32)
-                if np.all(np.isfinite(vector)):
-                    cache.overrides[int(row["id"])] = vector
+                if (
+                    cache.horizon
+                    and str(row["captured_at"]) < cache.horizon
+                    and row_id not in cache.positions
+                ):
+                    # Before the window and not cached: searches read it from
+                    # the database. A cached row moved there stays, so its
+                    # cached copy is replaced.
+                    cache.overrides.pop(row_id, None)
+                    continue
+                epoch = _utc_epoch(row["captured_at"])
+                cache.overrides[row_id] = (
+                    vector, float("nan") if epoch is None else epoch,
+                )
+
+    def _quarantined(self, now: float, window_days: int) -> bool:
+        """Whether a recent failure to load this window holds off loading it."""
+        return (
+            now < self._vector_cache_disabled_until
+            and self._vector_cache_disabled_window == window_days
+        )
+
+    def set_cache_window_days(self, days: int) -> None:
+        """Hold the last ``days`` of vectors in the cache (0: the whole generation).
+
+        Searches reaching further back read the older vectors from the
+        database. A change rebuilds the cache on its next use and retries a
+        cache that did not fit the old window.
+        """
+        days = max(0, int(days))
+        # Without the cache lock: a cache load holds it for seconds, and the
+        # service applies its window while holding its own lifecycle locks.
+        # The next load compares the cache's window with this one.
+        self._cache_window_days = days
 
     def _vector_cache_locked(
         self,
@@ -886,7 +1021,9 @@ class SemanticIndex:
         should_stop: Callable[[], bool] | None = None,
     ) -> _SemanticVectorCache | None:
         now = time.monotonic()
-        if now < self._vector_cache_disabled_until:
+        # The window this load is for; it can change during the load.
+        window_days = self._cache_window_days
+        if self._quarantined(now, window_days):
             return None
         signature = self._generation_signature(connection, identity)
         cache = self._vector_cache
@@ -895,19 +1032,20 @@ class SemanticIndex:
             or cache.generation != identity.generation
             or cache.dimensions != identity.dimensions
             or cache.force_rebuild
+            or cache.window_days != window_days
             or signature != cache.expected_signature
             or now - cache.built_monotonic >= self.VECTOR_CACHE_MAX_AGE_SECONDS
         )
         try:
             if rebuild:
-                cache = self._build_vector_cache_locked(connection, identity, signature)
+                cache = self._build_vector_cache_locked(connection, identity, signature, window_days)
             else:
                 if cache.dirty_event_ids:
                     self._refresh_cache_events_locked(connection, cache, identity)
                 cache.signature = signature
                 cache.expected_signature = signature
-                if len(cache.overrides) > self.VECTOR_CACHE_MAX_DELTA_ROWS:
-                    cache = self._build_vector_cache_locked(connection, identity, signature)
+                if cache.force_rebuild or len(cache.overrides) > self.VECTOR_CACHE_MAX_DELTA_ROWS:
+                    cache = self._build_vector_cache_locked(connection, identity, signature, window_days)
         except (MemoryError, sqlite3.Error) as exc:
             if (
                 isinstance(exc, sqlite3.OperationalError)
@@ -924,6 +1062,9 @@ class SemanticIndex:
             repeat = message == self._vector_cache_error
             self._vector_cache = None
             self._vector_cache_error = message
+            # Recorded with its window: a window changed during the load is
+            # loaded next time, not held off by this failure.
+            self._vector_cache_disabled_window = window_days
             self._vector_cache_disabled_until = now + self.VECTOR_CACHE_RETRY_SECONDS
             # The quarantine supervisor retries this on a fixed interval. The
             # budget decision does not change until the generation shrinks.
@@ -941,10 +1082,10 @@ class SemanticIndex:
         *,
         should_stop: Callable[[], bool] | None = None,
     ) -> None:
-        """Load the complete active generation without delaying application startup.
+        """Load the active generation's cached window without delaying application startup.
 
         ``should_stop`` aborts the load between SQLite steps. The generation
-        signature alone can take seconds on a large install, and shutdown
+        signature alone can take a while on a large install, and shutdown
         allows the backfill thread only a few seconds to stop.
         """
         with self._cache_lock, self._connect() as connection:
@@ -971,19 +1112,35 @@ class SemanticIndex:
                 cache is not None
                 and (identity is None or cache.generation == identity.generation)
             )
+            ready = cache if matching else None
+            # Unknown without a loaded cache: then every search reads all
+            # vectors from the database.
+            older_rows = ready.older_rows if ready is not None else None
+            # The loaded cache's window until a changed one is loaded.
+            window_days = ready.window_days if ready is not None else self._cache_window_days
             return {
-                "mode": "exact_full_generation",
+                "mode": "exact_recent_window" if window_days else "exact_full_generation",
                 "state": (
                     "ready" if matching
-                    else "fallback" if time.monotonic() < self._vector_cache_disabled_until
+                    else "fallback" if self._quarantined(time.monotonic(), self._cache_window_days)
                     else "cold"
                 ),
-                "generation": cache.generation if matching and cache else "",
-                "rows": len(cache.row_ids) if matching and cache else 0,
-                "delta_rows": len(cache.overrides) if matching and cache else 0,
-                "bytes": cache.bytes if matching and cache else 0,
+                "generation": ready.generation if ready is not None else "",
+                "rows": len(ready.row_ids) if ready is not None else 0,
+                "delta_rows": len(ready.overrides) if ready is not None else 0,
+                "bytes": ready.bytes if ready is not None else 0,
                 "error": self._vector_cache_error,
                 "candidate_cap": None,
+                # Searches from ``horizon`` on are scored in memory; earlier
+                # vectors (``older_rows``, counted at the last rebuild) are
+                # read from the database, in about ``older_read_seconds``.
+                "window_days": window_days,
+                "horizon": ready.horizon if ready is not None else "",
+                "older_rows": older_rows,
+                "older_read_seconds": (
+                    None if older_rows is None
+                    else round(older_rows / self._scan_rows_per_second, 1)
+                ),
             }
 
     def search(
@@ -1082,7 +1239,25 @@ class SemanticIndex:
                 "else -1 end) >= ?"
             )
             parameters.append(max(1, int(attributes.min_crop_height)))
-        with self._cache_lock, self._connect() as connection:
+        # A range ending before the cache's window needs nothing from the
+        # cache (a text comparison, as SQL makes it), so it neither takes the
+        # cache lock nor waits for a load: it reads from the database like no
+        # cache. Only when the loaded cache is for the current window, else
+        # the search would never load a changed one.
+        current = self._vector_cache
+        skip_cache = bool(
+            end_at and current is not None and current.horizon
+            and current.generation == identity.generation
+            and not current.force_rebuild
+            and current.window_days == self._cache_window_days
+            and str(end_at) < current.horizon
+        )
+        with self._connect() as connection, contextlib.ExitStack() as cache_held:
+            # Hold the cache lock from before the snapshot's first read, so the
+            # cache is never refreshed from a snapshot older than writes it has
+            # been told of. It is let go once the cache is read (below).
+            if not skip_cache:
+                cache_held.enter_context(self._cache_lock)
             connection.execute("begin")
             effective_label, scope_clauses = self.evidence_scope(connection)
             # The vector read without the cache uses only filters SQLite can
@@ -1119,36 +1294,54 @@ class SemanticIndex:
             )
             where = " and ".join(clauses)
             prepared = time.perf_counter()
-            cache = self._vector_cache_locked(connection, identity)
+            # The lock covers loading the cache and taking a view of it.
+            cache = None if skip_cache else self._vector_cache_locked(connection, identity)
+            view = None if cache is None else replace(cache, overrides=dict(cache.overrides))
+            cache_held.close()
             marks["cache"] = time.perf_counter()
             marks["score"] = marks["database"] = marks["cache"]
+            horizon = view.horizon if view is not None else ""
+            # The cache holds rows captured at or after the horizon, so a
+            # range starting at or after it needs nothing older.
+            scan_older = view is None or bool(
+                horizon and not (start_at and str(start_at) >= horizon)
+            )
+            scored_ids = np.empty(0, dtype=np.int64)
+            all_components = np.empty((0, query.shape[0]), dtype=np.float32)
+            from_cache = view is not None
+            if view is not None:
+                scored_ids, all_components = self._cached_scores(view, query, start_at, end_at)
+            # Let a rebuild during a long database read free the old arrays.
+            view = cache = None
             candidates: list[sqlite3.Row | dict[str, Any]] = []
-            if cache is not None:
-                base_components = cache.vectors @ query.T
-                extra_ids: list[int] = []
-                extra_components: list[np.ndarray] = []
-                for row_id, override in cache.overrides.items():
-                    components = override @ query.T
-                    position = cache.positions.get(row_id)
-                    if position is None:
-                        extra_ids.append(row_id)
-                        extra_components.append(components)
-                    else:
-                        base_components[position] = components
-                scored_ids = cache.row_ids
-                all_components = base_components
-                if extra_ids:
-                    scored_ids = np.concatenate((
-                        scored_ids, np.asarray(extra_ids, dtype=np.int64),
-                    ))
-                    all_components = np.concatenate((
-                        all_components, np.stack(extra_components),
-                    ))
-            else:
+            if scan_older:
+                older_clauses = list(scan_clauses)
+                older_parameters = list(scan_parameters)
+                if horizon:
+                    older_clauses.append("captured_at < ?")
+                    older_parameters.append(horizon)
                 # Fetching the vectors is database time; scoring them is not.
-                scored_ids, all_components, scan_seconds = self._scan_scores_locked(
-                    connection, identity, query, " and ".join(scan_clauses), scan_parameters,
-                )
+                waiting = time.perf_counter()
+                with self._scan_slots:
+                    waited = time.perf_counter() - waiting
+                    older_ids, older_components, scan_seconds = self._scan_scores(
+                        connection, identity, query, " and ".join(older_clauses), older_parameters,
+                        # Only the read the estimate is for: every row before
+                        # the horizon. A filtered read walks rows it skips.
+                        measure_rate=bool(horizon) and len(scan_clauses) == 2,
+                    )
+                # Waiting for another search's read is database time too.
+                scan_seconds += waited
+                if from_cache:
+                    # A row rewritten since the cache was built can be in both;
+                    # the database's copy is current.
+                    keep = ~np.isin(scored_ids, older_ids)
+                    scored_ids = np.concatenate((scored_ids[keep], older_ids))
+                    all_components = np.concatenate((all_components[keep], older_components))
+                    order = np.argsort(scored_ids, kind="stable")
+                    scored_ids, all_components = scored_ids[order], all_components[order]
+                else:
+                    scored_ids, all_components = older_ids, older_components
             if filter_bank is not None:
                 # Drop rows without the requested attributes before the
                 # ranked walk, so the top-k is taken among matches only.
@@ -1361,26 +1554,96 @@ class SemanticIndex:
             tagged[position] = replace(tagged[position], attributes=attribute_tags(bank, scores, index))
         return tagged
 
-    def _scan_scores_locked(
+    def _cached_scores(
+        self,
+        cache: _SemanticVectorCache,
+        query: np.ndarray,
+        start_at: str,
+        end_at: str,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Score cached rows that may fall in the range; ids in id order.
+
+        Runs without the cache lock on a view taken under it: a rebuild
+        replaces the cache's arrays rather than changing them, and the view
+        has its own copy of the live delta.
+
+        The date check here only narrows: it keeps a second either side and
+        rows whose time does not parse, and is skipped for a bound that is
+        not UTC. The caller's SQL filter decides. Live rewrites replace their
+        cached row.
+        """
+        lower = _utc_epoch(start_at) if start_at else None
+        upper = _utc_epoch(end_at) if end_at else None
+
+        def in_range(captured: np.ndarray) -> np.ndarray:
+            # Comparisons with NaN are false, so unparsed times stay in.
+            keep = np.ones(captured.shape, dtype=bool)
+            if lower is not None:
+                keep &= ~(captured < lower - 1.0)
+            if upper is not None:
+                keep &= ~(captured > upper + 1.0)
+            return keep
+
+        override_ids = np.fromiter(cache.overrides, dtype=np.int64, count=len(cache.overrides))
+        keep = in_range(cache.captured)
+        replaced = [cache.positions[row_id] for row_id in cache.overrides if row_id in cache.positions]
+        if replaced:
+            keep[replaced] = False
+        positions = None if keep.all() else np.flatnonzero(keep)
+        total = len(cache.row_ids) if positions is None else len(positions)
+        blocks: list[np.ndarray] = []
+        for start in range(0, total, self.VECTOR_SCORE_BLOCK_ROWS):
+            end = min(total, start + self.VECTOR_SCORE_BLOCK_ROWS)
+            rows = cache.vectors[start:end] if positions is None else cache.vectors[positions[start:end]]
+            blocks.append(rows.astype(np.float32) @ query.T)
+        ids = cache.row_ids if positions is None else cache.row_ids[positions]
+        components = (
+            np.concatenate(blocks) if blocks
+            else np.empty((0, query.shape[0]), dtype=np.float32)
+        )
+        if len(override_ids):
+            override_captured = np.fromiter(
+                (captured for _vector, captured in cache.overrides.values()),
+                dtype=np.float64, count=len(override_ids),
+            )
+            current = in_range(override_captured)
+            if current.any():
+                vectors = np.stack([
+                    vector for (vector, _captured), wanted
+                    in zip(cache.overrides.values(), current, strict=True) if wanted
+                ])
+                ids = np.concatenate((ids, override_ids[current]))
+                components = np.concatenate((components, vectors @ query.T))
+                order = np.argsort(ids, kind="stable")
+                ids, components = ids[order], components[order]
+        return ids, components
+
+    def _scan_scores(
         self,
         connection: sqlite3.Connection,
         identity: SemanticModelIdentity,
         query: np.ndarray,
         where: str,
         parameters: Sequence[Any],
+        *,
+        measure_rate: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, float]:
-        """Score every vector the row-only filters admit, without the cache.
+        """Score every vector the row-only filters admit, from the database.
 
-        Reads only ids and vectors, so a generation larger than the cache
-        budget costs one read of its vectors instead of a correlated lookup
-        per row. The caller validates the ranked ids with the full filter, as
-        it does for cached scores. Vectors are checked like the cache loader
-        checks them. Also returns the seconds spent fetching rows from
-        SQLite; decoding and scoring are not counted.
+        Used for vectors the cache does not hold: those older than its
+        window, or all of them when there is no cache. Reads only ids and
+        vectors, so it costs one read of the vectors instead of a correlated
+        lookup per row. The caller validates the ranked ids with the full
+        filter, as it does for cached scores. Vectors are checked like the
+        cache loader checks them. Also returns the seconds spent fetching
+        rows from SQLite; decoding and scoring are not counted. Runs without
+        the cache lock. ``measure_rate`` (a read filtered by time at most)
+        updates the estimate status gives for reading the older vectors.
         """
         expected_bytes = identity.dimensions * 2
         id_batches: list[np.ndarray] = []
         score_batches: list[np.ndarray] = []
+        read_rows = 0
         fetching = time.perf_counter()
         cursor = connection.execute(
             f"select id, embedding_size, embedding_blob from semantic_embeddings where {where}",
@@ -1393,6 +1656,7 @@ class SemanticIndex:
             read_seconds += time.perf_counter() - fetching
             if not batch:
                 break
+            read_rows += len(batch)
             rows = [
                 row for row in batch
                 if int(row["embedding_size"] or 0) == identity.dimensions
@@ -1411,6 +1675,9 @@ class SemanticIndex:
                 row_ids = row_ids[finite]
             id_batches.append(row_ids)
             score_batches.append(vectors @ query.T)
+        if measure_rate and read_rows >= self.SCAN_RATE_MIN_ROWS and read_seconds > 0:
+            # SQLite's part, most of the wait: the next estimate.
+            self._scan_rows_per_second = read_rows / read_seconds
         if not id_batches:
             empty = np.empty((0, query.shape[0]), dtype=np.float32)
             return np.empty(0, dtype=np.int64), empty, read_seconds
@@ -3279,6 +3546,10 @@ class SemanticSearchService(DisabledSemanticSearch):
             self._bootstrap_thread.start()
 
     def _initialize(self, event_store: Any) -> None:
+        # Here, not at construction: a replacement rejected before it starts
+        # must not change the index the running service uses. First, so this
+        # service's loads are for its own window.
+        self.index.set_cache_window_days(self.config.search_cache_days)
         self.index.bind_thread_stop(self._stop.is_set)
         retry_seconds = SEMANTIC_WORKER_RETRY_INITIAL_SECONDS
         configured_device = str(self.config.device)

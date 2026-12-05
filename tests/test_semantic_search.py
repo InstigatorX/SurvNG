@@ -1442,8 +1442,9 @@ class SemanticIndexTest(unittest.TestCase):
         cache = SimpleNamespace(
             generation=self.identity.generation,
             force_rebuild=False,
-            expected_signature=(0, 0, ""),
+            expected_signature=(0, 0),
             dirty_event_ids=set(),
+            window_days=0,
         )
         self.index._vector_cache = cache
         return cache
@@ -1475,9 +1476,9 @@ class SemanticIndexTest(unittest.TestCase):
 
     def test_signature_read_after_a_write_is_unchanged_without_a_bound_stop(self) -> None:
         cache = self._loaded_cache()
-        with patch.object(SemanticIndex, "_generation_signature", return_value=(3, 9, "now")):
+        with patch.object(SemanticIndex, "_generation_signature", return_value=(3, 9)):
             self.index._record_cache_mutation(self.identity, [1, 2])
-        self.assertEqual(cache.expected_signature, (3, 9, "now"))
+        self.assertEqual(cache.expected_signature, (3, 9))
         self.assertEqual(cache.dirty_event_ids, {1, 2})
         self.assertFalse(cache.force_rebuild)
 
@@ -1497,7 +1498,7 @@ class SemanticIndexTest(unittest.TestCase):
             raise sqlite3.OperationalError("interrupted")
 
         with (
-            patch.object(SemanticIndex, "_generation_signature", return_value=(0, 0, "")),
+            patch.object(SemanticIndex, "_generation_signature", return_value=(0, 0)),
             patch.object(self.index, "_refresh_cache_events_locked", side_effect=interrupted),
         ):
             self.index.warm_search_cache(self.identity, should_stop=stop.is_set)
@@ -1814,6 +1815,288 @@ class SemanticIndexTest(unittest.TestCase):
         set_name.assert_called_once_with("semantic")
         self.assertEqual(connection.sent[0]["type"], "ready")
         self.assertEqual(connection.sent[-1], {"id": 1, "type": "stopped"})
+
+
+class SemanticCacheWindowTest(unittest.TestCase):
+    """The cache holds recent vectors; older ones are read from the database."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.database_path = Path(self.temporary.name) / "events.db"
+        with sqlite3.connect(self.database_path) as connection:
+            connection.execute("create table events (id integer primary key)")
+            connection.executemany("insert into events(id) values (?)", [(1,), (2,), (3,), (4,)])
+        self.index = SemanticIndex(self.database_path)
+        self.identity = SemanticModelIdentity("test", "model-a", "prep-a", 3)
+        now = time.time()
+        self.old = self._iso(now - 40 * 86_400)
+        self.recent = self._iso(now - 86_400)
+        evidence = [
+            SemanticEvidence(1, "gate", self.old, "full_frame", "frame", "one.webp"),
+            SemanticEvidence(2, "gate", self.recent, "full_frame", "frame", "two.webp"),
+            SemanticEvidence(3, "gate", self.recent, "full_frame", "frame", "three.webp"),
+            SemanticEvidence(4, "gate", self.old, "full_frame", "frame", "four.webp"),
+        ]
+        self.index.upsert(
+            evidence, [[1, 0, 0], [0.9, 0.1, 0], [0, 1, 0], [0.8, 0.2, 0]], self.identity,
+        )
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    @staticmethod
+    def _iso(epoch: float, suffix: str = "+00:00") -> str:
+        from datetime import datetime, timezone
+
+        text = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
+        return text + suffix
+
+    def _ranked(self, **filters: object) -> list[tuple[int, float]]:
+        hits = self.index.search([1, 0, 0], self.identity, limit=10, **filters)
+        return [(hit.event_id, round(hit.score, 4)) for hit in hits]
+
+    def _traced(self) -> tuple[list[str], object]:
+        executed: list[str] = []
+        connect = self.index._connect
+
+        def traced():
+            connection = connect()
+            connection.set_trace_callback(executed.append)
+            return connection
+
+        return executed, patch.object(self.index, "_connect", traced)
+
+    @staticmethod
+    def _vector_reads(executed: list[str]) -> list[str]:
+        return [sql for sql in executed if sql.startswith("select id, embedding_size, embedding_blob")]
+
+    def test_window_results_match_the_whole_generation_and_no_cache(self) -> None:
+        whole = self._ranked()
+        self.assertEqual([event_id for event_id, _score in whole], [1, 2, 4, 3])
+        with patch.object(self.index, "_vector_cache_locked", return_value=None):
+            self.assertEqual(self._ranked(), whole)
+        self.index.set_cache_window_days(30)
+        self.assertEqual(self._ranked(), whole)
+        status = self.index.search_cache_status(self.identity)
+        self.assertEqual(status["mode"], "exact_recent_window")
+        self.assertEqual((status["window_days"], status["rows"], status["older_rows"]), (30, 2, 2))
+        self.assertTrue(self.old < status["horizon"] < self.recent)
+
+    def test_a_range_inside_the_window_reads_no_vectors_from_the_database(self) -> None:
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        executed, traced = self._traced()
+        with traced:
+            ranked = self._ranked(start_at=self._iso(time.time() - 5 * 86_400, "Z"))
+        self.assertEqual([event_id for event_id, _score in ranked], [2, 3])
+        self.assertEqual(self._vector_reads(executed), [])
+
+    def test_a_search_past_the_window_reads_only_the_older_vectors(self) -> None:
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        executed, traced = self._traced()
+        with traced:
+            self._ranked()
+        reads = self._vector_reads(executed)
+        self.assertEqual(len(reads), 1)
+        self.assertIn("and captured_at < '", reads[0])
+
+    def test_a_range_before_the_window_does_not_use_the_cache(self) -> None:
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        with patch.object(self.index, "_cached_scores") as cached, \
+                patch.object(self.index, "_vector_cache_locked") as load:
+            # Nor does it wait for a load another search is making.
+            held = threading.Event()
+            release = threading.Event()
+
+            def loading() -> None:
+                with self.index._cache_lock:
+                    held.set()
+                    release.wait(10)
+
+            other = threading.Thread(target=loading)
+            other.start()
+            held.wait(5)
+            try:
+                ranked = self._ranked(end_at=self._iso(time.time() - 35 * 86_400, "Z"))
+            finally:
+                release.set()
+                other.join()
+        cached.assert_not_called()
+        load.assert_not_called()
+        self.assertEqual([event_id for event_id, _score in ranked], [1, 4])
+
+    def test_a_row_moved_before_the_window_is_counted_once(self) -> None:
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        # A live rewrite of a cached row with an older time: it is in the
+        # cache's live delta and in the older database read.
+        self.index.upsert(
+            [SemanticEvidence(2, "gate", self.old, "full_frame", "frame", "two.webp")],
+            [[0.7, 0.3, 0]], self.identity,
+        )
+        ranked = self._ranked()
+        self.assertEqual([event_id for event_id, _score in ranked], [1, 4, 2, 3])
+        self.assertEqual([event_id for event_id, _score in self._ranked(end_at=self.old)], [1, 4, 2])
+
+    def test_scoring_does_not_hold_the_cache_lock(self) -> None:
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        scan = self.index._scan_scores
+        acquired: list[bool] = []
+
+        def take_the_lock() -> None:
+            got = self.index._cache_lock.acquire(timeout=5)
+            acquired.append(got)
+            if got:
+                self.index._cache_lock.release()
+
+        def scan_while_another_search_takes_the_lock(*args, **kwargs):
+            other = threading.Thread(target=take_the_lock)
+            other.start()
+            other.join()
+            return scan(*args, **kwargs)
+
+        cached = self.index._cached_scores
+
+        def score_while_another_search_takes_the_lock(*args, **kwargs):
+            other = threading.Thread(target=take_the_lock)
+            other.start()
+            other.join()
+            return cached(*args, **kwargs)
+
+        with patch.object(self.index, "_scan_scores", side_effect=scan_while_another_search_takes_the_lock), \
+                patch.object(self.index, "_cached_scores", side_effect=score_while_another_search_takes_the_lock):
+            self._ranked()
+        # Neither scoring the cache nor reading older vectors holds the lock.
+        self.assertEqual(acquired, [True, True])
+
+    def test_changing_the_window_rebuilds_the_cache(self) -> None:
+        self._ranked()
+        self.assertEqual(self.index.search_cache_status(self.identity)["rows"], 4)
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        self.assertEqual(self.index.search_cache_status(self.identity)["rows"], 2)
+        self.index.set_cache_window_days(0)
+        self._ranked()
+        status = self.index.search_cache_status(self.identity)
+        self.assertEqual((status["mode"], status["rows"], status["horizon"]), ("exact_full_generation", 4, ""))
+
+    def test_a_bound_in_another_layout_keeps_what_sql_keeps(self) -> None:
+        # SQL compares times as text: "…T17:04:30…" <= "…T17:04Z". The
+        # cache's date prefilter must not drop what that comparison keeps.
+        minute = self.recent[:16] + "Z"
+        with patch.object(self.index, "_vector_cache_locked", return_value=None):
+            expected = self._ranked(end_at=minute)
+        self.assertIn(2, [event_id for event_id, _score in expected])
+        self.index.set_cache_window_days(30)
+        self.assertEqual(self._ranked(end_at=minute), expected)
+
+    def test_a_late_write_before_the_window_is_read_from_the_database(self) -> None:
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        self.index.upsert(
+            [SemanticEvidence(4, "gate", self.old, "object_crop", "car:0", "car.webp", "car")],
+            [[0.95, 0.05, 0]], self.identity,
+        )
+        ranked = self._ranked()
+        self.assertEqual([event_id for event_id, _score in ranked], [1, 4, 2, 4, 3])
+        self.assertEqual(self.index.search_cache_status(self.identity)["delta_rows"], 0)
+
+    def test_status_describes_the_loaded_cache_until_a_new_window_loads(self) -> None:
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        self.index.set_cache_window_days(0)
+        status = self.index.search_cache_status(self.identity)
+        self.assertEqual((status["mode"], status["window_days"], status["older_rows"]),
+                         ("exact_recent_window", 30, 2))
+
+    def test_the_service_applies_its_window_when_its_loader_runs(self) -> None:
+        from survng.app.config import SemanticSearchConfig
+
+        service = SemanticSearchService(
+            SemanticSearchConfig(enabled=True, search_cache_days=7), self.index, Path(), {},
+        )
+        self.assertEqual(self.index._cache_window_days, 0)
+        service._stop.set()
+        service._initialize(Mock())
+        self.assertEqual(self.index._cache_window_days, 7)
+
+    def test_a_changed_window_loads_even_for_a_range_before_the_old_one(self) -> None:
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        self.index.set_cache_window_days(365)
+        self._ranked(end_at=self._iso(time.time() - 35 * 86_400, "Z"))
+        status = self.index.search_cache_status(self.identity)
+        self.assertEqual((status["window_days"], status["rows"]), (365, 4))
+
+    def test_a_rewrite_with_an_unusable_vector_is_not_scored_from_memory(self) -> None:
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        with self.index._connect() as connection:
+            connection.execute("update semantic_embeddings set embedding_blob=x'00' where event_id=2")
+        self.index._record_cache_mutation(self.identity, [2])
+        self.assertNotIn(2, [event_id for event_id, _score in self._ranked()])
+
+    def test_an_unusable_row_that_was_never_loaded_does_not_rebuild(self) -> None:
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        with self.index._connect() as connection:
+            connection.execute("update semantic_embeddings set embedding_blob=x'00' where event_id=1")
+        self.index._record_cache_mutation(self.identity, [1])
+        with patch.object(
+            self.index, "_build_vector_cache_locked", wraps=self.index._build_vector_cache_locked,
+        ) as build:
+            ranked = self._ranked()
+        build.assert_not_called()
+        self.assertEqual([event_id for event_id, _score in ranked], [2, 4, 3])
+
+    def test_a_failed_load_for_a_replaced_window_does_not_hold_off_the_new_one(self) -> None:
+        self.index.set_cache_window_days(365)
+
+        def changed_during_the_load(*_args: object) -> None:
+            self.index.set_cache_window_days(30)
+            raise MemoryError("the last 365 days of semantic vectors exceed the budget")
+
+        with patch.object(self.index, "_build_vector_cache_locked", side_effect=changed_during_the_load):
+            self._ranked()
+        self.assertFalse(self.index._quarantined(time.monotonic(), 30))
+        self._ranked()
+        status = self.index.search_cache_status(self.identity)
+        self.assertEqual((status["state"], status["window_days"], status["rows"]), ("ready", 30, 2))
+
+    def test_at_most_two_database_vector_reads_run_at_once(self) -> None:
+        self.index.set_cache_window_days(30)
+        self._ranked()
+        scan = self.index._scan_scores
+        lock = threading.Lock()
+        running = [0]
+        peak = [0]
+        release = threading.Event()
+
+        def slow_scan(*args, **kwargs):
+            with lock:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            release.wait(0.3)
+            with lock:
+                running[0] -= 1
+            return scan(*args, **kwargs)
+
+        with patch.object(self.index, "_scan_scores", side_effect=slow_scan):
+            searches = [threading.Thread(target=self._ranked) for _ in range(4)]
+            for search in searches:
+                search.start()
+            for search in searches:
+                search.join()
+        self.assertEqual(peak[0], 2)
+
+    def test_a_window_too_large_for_memory_falls_back_to_the_database(self) -> None:
+        self.index.set_cache_window_days(30)
+        self.index.VECTOR_CACHE_MAX_BYTES = 1
+        self.assertEqual([event_id for event_id, _score in self._ranked()], [1, 2, 4, 3])
+        self.assertEqual(self.index.search_cache_status(self.identity)["state"], "fallback")
 
 
 if __name__ == "__main__":
