@@ -10126,6 +10126,23 @@ html.zone-vertex-dragging .zone-canvas-media circle {
   color: var(--text);
 }
 
+.semantic-search-period {
+  min-height: 44px;
+  border: 1px solid var(--line);
+  background: var(--panel-soft);
+  color: var(--text);
+  padding: 0 8px;
+}
+
+.semantic-search-older-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
 .semantic-search-results {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));

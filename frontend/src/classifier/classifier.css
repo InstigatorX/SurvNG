@@ -104,4 +104,7 @@
   .classifier-toolbar { flex-wrap: wrap; }
   .classifier-status { padding: 0.3rem 0.6rem; }
   .classifier-tiles.bulk { flex-basis: 100%; justify-content: flex-start; }
+  .classifier-search { flex-wrap: wrap; }
+  .classifier-search input { flex-basis: 100%; }
+  .classifier-search-period { flex: 1; }
 }

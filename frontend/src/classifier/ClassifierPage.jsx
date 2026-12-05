@@ -6,6 +6,7 @@ import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { useRuntimeState } from "../shared/runtimeState.jsx";
 import { useIncidentDetails } from "../shared/polling.js";
 import { EventOverlay } from "../shared/evidence.jsx";
+import { effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt } from "../semanticSearchState.mjs";
 import {
   IGNORED, addProgressSample, classifierSections, liveStatus, mergeVisitPages, trainingBar, visitCrops, visitErrors, visitObjectIds, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
   selectedObjectIds, tickedText, trainingStatusLine, visitState, withoutTagged,
@@ -426,19 +427,48 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // Smart Search status, for the default period (its in-memory window):
+  // undefined while loading, null if unavailable.
+  const [semanticStatus, setSemanticStatus] = useState(undefined);
+  const [period, setPeriod] = useState(null);
+  // The days of the results on screen, put back when a later search fails.
+  const shownDays = useRef(null);
+  // The input as typed, for a Find more that waited for the status.
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  useEffect(() => {
+    let current = true;
+    call("/api/semantic-search/status")
+      .then((value) => { if (current) setSemanticStatus(value); })
+      .catch(() => { if (current) setSemanticStatus(null); });
+    // A slow status must not hold searches: then they use the default period.
+    const timer = window.setTimeout(() => {
+      if (current) setSemanticStatus((value) => (value === undefined ? null : value));
+    }, 3000);
+    return () => { current = false; window.clearTimeout(timer); };
+  }, []);
+  const searchPeriod = effectiveSemanticSearchPeriod(period, semanticStatus);
+  const noteNow = Date.now();
+  const olderReadNote = query.trim() || result
+    ? semanticOlderReadText(
+      semanticSearchOlderRead(semanticStatus, searchPeriod ? noteNow - searchPeriod * 86_400_000 : null, noteNow),
+      (ms) => semanticHorizonDate(ms, timeZone),
+    )
+    : "";
 
   // Searches can overlap (Find more while one runs, a tag's search again): only
   // the latest may show its results, or a stale query's visits would sit under
   // the newer query and target class.
   const latest = useRef(0);
-  const search = useCallback(async (text, { fresh = true } = {}) => {
+  const search = useCallback(async (text, { fresh = true, days = searchPeriod } = {}) => {
     const value = text.trim();
     if (!value) return;
     const request = ++latest.current;
+    const startAt = semanticSearchStartAt(days, Date.now(), semanticStatus);
     setBusy(true);
     try {
       const found = await call("/api/semantic-search", {
-        method: "POST", body: { query: value, object_labels: classifier.labels, limit: SEARCH_LIMIT },
+        method: "POST", body: { query: value, object_labels: classifier.labels, limit: SEARCH_LIMIT, ...(startAt ? { start_at: startAt } : {}) },
       });
       const ids = hitObservationIds(found.results, classifier.labels);
       const grouped = ids.length
@@ -451,25 +481,44 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
       // a tag keeps the user's (selection stays the same key).
       setResult((current) => ({ query: value, hits: ids.length, visits, hidden,
         selection: fresh || !current ? request : current.selection }));
+      // The days searched become the period shown and used again after a tag,
+      // even if the server's default arrives later.
+      setPeriod(days);
+      shownDays.current = days;
       setError("");
     } catch (reason) {
-      if (request === latest.current) setError(reason.message);
+      // Superseded: the newer search decides what is shown.
+      if (request !== latest.current) return;
+      setError(reason.message);
+      // The results on screen are still the earlier period's.
+      setPeriod(shownDays.current);
     } finally {
       if (request === latest.current) setBusy(false);
     }
-  }, [classifier.key, classifier.labels]);
+  }, [classifier.key, classifier.labels, searchPeriod, semanticStatus]);
   // "Find more" on the strip: search for that class at once, once per click (a tag
   // refreshes the classifier, which must not repeat the search).
   const searchRef = useRef(search);
   searchRef.current = search;
+  const appliedRequest = useRef(null);
   useEffect(() => {
     if (!request?.query) return;
-    setQuery(request.query);
-    setClassKey(request.classKey || "");
-    void searchRef.current(request.query);
+    // Once per request: an edit made while the status loads is kept, and
+    // searched.
+    let text = request.query;
+    if (appliedRequest.current !== request) {
+      appliedRequest.current = request;
+      setQuery(request.query);
+      setClassKey(request.classKey || "");
+    } else if (queryRef.current.trim()) {
+      text = queryRef.current;
+    }
+    // Wait for the status (3 s at most), so the search covers the default period.
+    if (semanticStatus === undefined) return;
+    void searchRef.current(text);
     // Once per click: a return to this tab must not run it again over a newer search.
     onRequestConsumed?.();
-  }, [request, onRequestConsumed]);
+  }, [request, onRequestConsumed, semanticStatus]);
 
   async function tagged(tagResult) {
     onChanged(tagResult.classifier);
@@ -479,8 +528,17 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
   return <section>
     <form className="classifier-search" onSubmit={(event) => { event.preventDefault(); setClassKey(""); void search(query); }}>
       <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Describe it, e.g. a brown UPS truck" maxLength={500} aria-label="Smart Search" disabled={busy} />
-      <button type="submit" className="primary" disabled={busy || !query.trim()}><Search size={14} />Search</button>
+      <select value={searchPeriod} onChange={(event) => {
+        const days = normalizeSemanticSearchPeriod(event.target.value);
+        setPeriod(days);
+        // Like a tag: the search on screen is run again, here for the new period.
+        if (result?.query) void search(result.query, { days: effectiveSemanticSearchPeriod(days, semanticStatus) });
+      }} disabled={busy} aria-label="Search period" className="classifier-search-period">
+        {semanticSearchPeriods(semanticStatus, period).map((days) => <option key={days} value={days}>{semanticSearchPeriodLabel(days)}</option>)}
+      </select>
+      <button type="submit" className="primary" disabled={busy || !query.trim() || semanticStatus === undefined}><Search size={14} />Search</button>
     </form>
+    {olderReadNote ? <p className="settings-help">{olderReadNote}</p> : null}
     {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
     {busy ? <p className="classifier-summary" role="status"><LoaderCircle size={13} className="spinning" /> Searching…</p> : null}
     {result ? <>

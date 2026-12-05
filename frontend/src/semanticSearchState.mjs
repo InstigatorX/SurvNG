@@ -131,17 +131,24 @@ export function writeSemanticSearchHistory(storage, history) {
   }
 }
 
-export function readSemanticSearchSession(storage, query, cameraId, attributes = []) {
+// ``period`` is the search period in days (0: all time) a link asks for:
+// the session is restored only for that period. Null (a link without one)
+// restores any; the session's period comes back with it. Sessions saved
+// before periods searched all time.
+export function readSemanticSearchSession(storage, query, cameraId, attributes = [], period = null) {
   const expectedQuery = String(query || "").trim();
   const expectedAttributes = normalizeSemanticAttributes(attributes);
+  const expectedPeriod = normalizeSemanticSearchPeriod(period);
   if (!expectedQuery && !expectedAttributes.length) return null;
   try {
     const parsed = JSON.parse(storage?.getItem(SEMANTIC_SEARCH_SESSION_KEY) || "null");
     if (!parsed || String(parsed.query || "").trim() !== expectedQuery) return null;
     if (String(parsed.cameraId || "") !== String(cameraId || "")) return null;
     if (normalizeSemanticAttributes(parsed.attributes).join(",") !== expectedAttributes.join(",")) return null;
+    const savedPeriod = "period" in parsed ? normalizeSemanticSearchPeriod(parsed.period) : 0;
+    if (expectedPeriod !== null && savedPeriod !== expectedPeriod) return null;
     if (!Array.isArray(parsed.results)) return null;
-    return { query: expectedQuery, cameraId: String(cameraId || ""), attributes: expectedAttributes, results: parsed.results };
+    return { query: expectedQuery, cameraId: String(cameraId || ""), attributes: expectedAttributes, period: savedPeriod, results: parsed.results };
   } catch {
     return null;
   }
@@ -156,6 +163,7 @@ export function writeSemanticSearchSession(storage, value) {
       query,
       cameraId: String(value.cameraId || ""),
       attributes,
+      period: normalizeSemanticSearchPeriod(value.period),
       results: value.results,
     }));
     return true;
@@ -170,5 +178,105 @@ export function clearSemanticSearchSession(storage) {
     return true;
   } catch {
     return false;
+  }
+}
+
+// Search periods offered, in days; 0 is all time. The server keeps the last
+// search_cache.window_days of vectors in memory: a search reaching further
+// back also reads older vectors from the database and takes longer.
+export const SEMANTIC_SEARCH_PERIODS = [7, 30, 90, 365, 0];
+const DAY_MS = 86_400_000;
+
+export function normalizeSemanticSearchPeriod(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const days = Number(value);
+  return Number.isInteger(days) && days >= 0 && days <= 3650 ? days : null;
+}
+
+// Days the server scores from memory, or 0 when it keeps every vector there
+// (or does not say).
+export function semanticCacheWindowDays(status) {
+  const days = Number(status?.search_cache?.window_days);
+  return Number.isInteger(days) && days > 0 ? days : 0;
+}
+
+// The offered periods, with the server's window and the current choice
+// (from a link, or an earlier window) among them.
+export function semanticSearchPeriods(status, chosen = null) {
+  const windowDays = semanticCacheWindowDays(status);
+  const days = new Set(SEMANTIC_SEARCH_PERIODS.filter(Boolean));
+  if (windowDays) days.add(windowDays);
+  const period = normalizeSemanticSearchPeriod(chosen);
+  if (period) days.add(period);
+  return [...[...days].sort((a, b) => a - b), 0];
+}
+
+// The server's default window, used until its status says otherwise (or
+// when the status cannot be read), so a search never quietly covers all time.
+export const DEFAULT_SEMANTIC_SEARCH_PERIOD = 30;
+
+// A chosen period, else the server's window (0, all time, when it keeps
+// every vector in memory).
+export function effectiveSemanticSearchPeriod(period, status) {
+  const chosen = normalizeSemanticSearchPeriod(period);
+  if (chosen !== null) return chosen;
+  return status?.search_cache ? semanticCacheWindowDays(status) : DEFAULT_SEMANTIC_SEARCH_PERIOD;
+}
+
+export function semanticSearchPeriodLabel(days) {
+  if (!days) return "All time";
+  if (days === 365) return "Last year";
+  return days === 1 ? "Last day" : `Last ${days} days`;
+}
+
+// The start_at to send for a period, or "" for all time. For the server's
+// own window, not before the window's start as the server last reported
+// it: the browser's clock can be behind, and a start a moment before the
+// window also reads the database. A reported start can be hours old (the
+// window moves on at each rebuild), so the later of the two is sent.
+export function semanticSearchStartAt(days, nowMs = Date.now(), status = null) {
+  if (!(days > 0)) return "";
+  const computed = nowMs - days * DAY_MS;
+  const horizon = String(status?.search_cache?.horizon || "");
+  const reported = Date.parse(horizon);
+  if (days === semanticCacheWindowDays(status) && Number.isFinite(reported) && reported >= computed) return horizon;
+  return new Date(computed).toISOString();
+}
+
+// Whether a search starting at ``startMs`` (null: no start) also reads
+// vectors older than the server's window: { horizonMs, seconds } or null.
+// ``seconds`` is the server's estimate for reading all of them, if known.
+// While the cache is unavailable ("fallback"), every search reads the
+// database: { horizonMs: null, seconds: null }.
+export function semanticSearchOlderRead(status, startMs, nowMs = Date.now()) {
+  const cache = status?.search_cache;
+  if (cache?.state === "fallback") return { horizonMs: null, seconds: null };
+  const windowDays = semanticCacheWindowDays(status);
+  // Nothing before the window: nothing extra to read.
+  if (!windowDays || cache?.older_rows === 0) return null;
+  const parsed = Date.parse(String(status?.search_cache?.horizon || ""));
+  const horizonMs = Number.isFinite(parsed) ? parsed : nowMs - windowDays * DAY_MS;
+  if (startMs !== null && startMs !== undefined && startMs >= horizonMs) return null;
+  const seconds = Number(status?.search_cache?.older_read_seconds);
+  return { horizonMs, seconds: Number.isFinite(seconds) && seconds > 0 ? seconds : null };
+}
+
+export function semanticOlderReadText(older, formatDate) {
+  if (!older) return "";
+  if (older.horizonMs === null) return "Smart Search is reading every match from the database for now, so searches take longer.";
+  const seconds = older.seconds;
+  const estimate = seconds
+    ? ` (up to about ${seconds >= 90 ? `${Math.round(seconds / 60)} min` : `${Math.max(1, Math.round(seconds))} s`})`
+    : "";
+  return `Matches from before ${formatDate(older.horizonMs)} are read from the database, so this search takes longer${estimate}.`;
+}
+
+// The window's start as a short date in the site's time zone.
+export function semanticHorizonDate(ms, timeZone) {
+  const options = { month: "short", day: "numeric", year: "numeric" };
+  try {
+    return new Date(ms).toLocaleDateString(undefined, timeZone ? { ...options, timeZone } : options);
+  } catch {
+    return new Date(ms).toLocaleDateString(undefined, options);
   }
 }
