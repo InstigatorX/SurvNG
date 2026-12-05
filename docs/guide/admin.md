@@ -4,6 +4,8 @@
 
 ## Overview
 
+![Admin Overview](images/admin-overview.png)
+
 **Overview** is the first section. Admin then reopens whichever section you used last. Overview shows what needs attention, how many cameras are recording, and recently saved changes. It also has **Add camera** and **Download support bundle**.
 
 ## Setup

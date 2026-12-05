@@ -35,6 +35,8 @@ Tick the mark on a picture once you have looked at it. It leaves the list at the
 
 ## The incident page
 
+![An incident page: the best frame with its boxes, why it is an incident, the sightings and the storyline](images/incident-page.png)
+
 The page title says what happened, for example "Car arrives, person walks to Front Door".
 
 1. **Play incident** plays every camera in order. Scroll over the picture to zoom, drag to move, and double-click to reset.

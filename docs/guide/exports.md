@@ -17,6 +17,8 @@ A video clip is an MP4 file that plays on almost any device. Gaps in the recordi
 
 ## The Exports page
 
+![The Exports page with a saved clip open](images/exports.png)
+
 - The list at the bottom shows every export with its camera, type, time, length, size and status: **Queued**, **Creating**, **Ready**, **Failed** or **Cancelled**.
 - Select one to play it and see its details.
 - Filter by camera, **Type** (**Video clips** or **Timelapses**), **Status**, or **Protected**.

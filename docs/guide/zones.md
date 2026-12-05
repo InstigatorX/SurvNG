@@ -18,6 +18,8 @@ Once a camera has at least one **Incident** zone, only objects inside an Inciden
 
 ## Draw a zone
 
+![The zone editor with a driveway zone and an ignored tree](images/zones-editor.png)
+
 1. Open **Admin → Cameras**, pick the camera, and open its **Zones** tab.
 2. Choose **Add Zone**.
 3. Click on the picture to place at least three corners. After that, each click adds a corner on the nearest edge. Drag a corner to move it. **Undo Point** removes the last corner you added.

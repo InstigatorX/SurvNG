@@ -2,6 +2,8 @@
 
 **People** lets you put names to the faces your cameras see, so incidents can say who was there. Only administrators can use it, because faces are personal information; other accounts see a notice instead.
 
+![People: groups of faces waiting for a name](images/people-workspace.png)
+
 ## Turn it on
 
 Face capture is off until an administrator turns it on:

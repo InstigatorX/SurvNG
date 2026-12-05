@@ -4,6 +4,8 @@
 
 Everyone can look at Property. Only administrators can download the photo, place cameras and zones, or change notifications.
 
+![Property: cameras and zones on the aerial photo](images/property.png)
+
 ## Get the aerial photo
 
 1. Open **Property**.

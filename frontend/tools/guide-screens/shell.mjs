@@ -127,8 +127,10 @@ function cameraConfig({ id, name }) {
     homekit: structuredClone(CAMERA_DEFAULTS.homekit),
     incident_notifications_enabled: true,
     id, name,
-    stream_url: `rtsp://survng:__SURVNG_SECRET_SET__@${host}:554/h264Preview_01_main`,
-    live_stream_url: `rtsp://survng:__SURVNG_SECRET_SET__@${host}:554/h264Preview_01_sub`,
+    // Streams come through the go2rtc relay, as the install guides recommend,
+    // so no camera password is part of the address.
+    stream_url: `rtsp://127.0.0.1:8554/${id.replace(/-/g, "_")}_main`,
+    live_stream_url: `rtsp://127.0.0.1:8554/${id.replace(/-/g, "_")}_sub`,
     ...structuredClone(Object.fromEntries(Object.entries(CAMERA_DEFAULTS).filter(([key]) => key !== "homekit" && key !== "incident_notifications_enabled"))),
     onvif: { enabled: true, host, port: 8000, username: "survng", password: "__SURVNG_SECRET_SET__" },
     doorbell: { enabled: doorbell, topics: ["RuleEngine/MyRuleDetector/Visitor"], cooldown_seconds: 30.0, max_per_5m: 5, notify: "always" },

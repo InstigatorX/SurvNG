@@ -8,6 +8,8 @@ The classifier uses Smart Search's pictures, so [Smart Search](search.md) must b
 
 ## What you see
 
+![The Classifier with the Delivery vehicle classifier open](images/classifier.png)
+
 - The list on the left shows every classifier, grouped by the kind of object it names (such as **car**). **New classifier** adds one.
 - A row of classes along the top shows, for each class, an example picture, how many visits you have tagged and how many objects it has named. A tick means the class has enough tags to learn from. The search icon on a class finds more examples of it.
 - The status line says whether SurvNG is waiting to train, updating past visits, or **Up to date**. **Train now** starts training straight away instead of waiting.
