@@ -113,6 +113,26 @@ class ObjectClassStoreTest(unittest.TestCase):
                          [incident["id"]])
         self.assertEqual(self.store.scene_incident_facets()["object_classes"], ["delivery_vehicle:fedex"])
 
+    def test_zones_and_people_offered_follow_a_chosen_class(self):
+        from types import SimpleNamespace
+        from survng.app.incident_queries import IncidentQueryService
+        fedex = self.add(objects=[car(zones=["Curb"])])
+        other = self.add(600, objects=[car(400, zones=["Driveway"])])
+        self.result(self.observations(fedex)[0], "fedex")
+        window = {"start_epoch": BASE - 10, "end_epoch": BASE + 3600}
+        self.assertEqual(self.store.scene_incident_facets(**window)["zones"], ["Curb", "Driveway"])
+        chosen = self.store.scene_incident_facets(**window, object_class="delivery_vehicle:fedex")
+        self.assertEqual(chosen["zones"], ["Curb"])
+        # Classes stay whole, so a choice never hides its alternatives.
+        self.assertEqual(chosen["object_classes"], ["delivery_vehicle:fedex"])
+        named = {fedex["id"]: 7, other["id"]: 9}
+        manager = SimpleNamespace(events=self.store, face_identity_observations=lambda ids: [
+            {"event_id": event_id, "person_id": named[event_id]} for event_id in ids if event_id in named])
+        day = datetime.fromtimestamp(BASE, timezone.utc).date().isoformat()
+        people = lambda **chosen: IncidentQueryService.people_facet(manager, day=day, time_zone="UTC", **chosen)["person_ids"]
+        self.assertEqual(people(), [7, 9])
+        self.assertEqual(people(object_class="delivery_vehicle:fedex"), [7])
+
     def test_bounded_facets_list_only_classes_in_the_window(self):
         early, late = self.add(), self.add(86400)
         self.result(self.observations(early)[0], "fedex")

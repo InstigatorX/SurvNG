@@ -796,6 +796,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     const query = new URLSearchParams({ ...incidentWindowParams(incidentRangeStart, incidentDay || today), time_zone: timeZone });
     if (incidentCameraFilter !== "all") query.set("camera_id", incidentCameraFilter);
     if (incidentObjectFilter !== "all") query.set("object_label", incidentObjectFilter);
+    if (incidentClassFilter !== "all") query.set("object_class", incidentClassFilter);
     fetch(`/api/incidents/people?${query}`, { signal: controller.signal })
       .then((response) => response.ok ? response.json() : null)
       .then((payload) => {
@@ -806,7 +807,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         if (!controller.signal.aborted) setIncidentPeopleInScope(null);
       });
     return () => controller.abort();
-  }, [incidentDay, incidentRangeStart, today, timeZone, incidentCameraFilter, incidentObjectFilter]);
+  }, [incidentDay, incidentRangeStart, today, timeZone, incidentCameraFilter, incidentObjectFilter, incidentClassFilter]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1214,6 +1215,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   );
   // Offered attributes, plus any ticked one not offered now so it can be cleared.
   const attributeSectionGroups = personAttributeGroupsWithSelection(attributeGroups, incidentAttributes, attributeLabels);
+  const onTheseDays = incidentRangeActive ? "in these days" : "on this day";
   // Named people seen with the chosen cameras and objects, and any already chosen.
   const chosenPeople = new Set(incidentFilterValues(incidentPersonFilter));
   const offeredIncidentPeople = incidentPeopleInScope
@@ -1222,14 +1224,14 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const filterLists = (
     <>
       <IncidentFilterChecks title="Cameras" filter={incidentCameraFilter} onChange={setIncidentCameraFilter}
-        options={incidentCameraOptions.map((id) => ({ value: id, label: cameraNameById.get(id) || id }))} empty="No cameras on this day." />
+        options={incidentCameraOptions.map((id) => ({ value: id, label: cameraNameById.get(id) || id }))} empty={`No cameras ${onTheseDays}.`} />
       <IncidentFilterChecks title="Objects" filter={incidentObjectFilter} onChange={changeIncidentObjectFilter} columns
-        options={incidentObjectOptions.map((label) => ({ value: label, label: label.replaceAll("_", " "), icon: <IncidentObjectIcon label={label} size={19} /> }))} empty="No objects on this day." />
+        options={incidentObjectOptions.map((label) => ({ value: label, label: label.replaceAll("_", " "), icon: <IncidentObjectIcon label={label} size={19} /> }))} empty={`No objects ${onTheseDays}.`} />
       {confidenceControl}
       <IncidentFilterChecks title="Class" filter={incidentClassFilter} onChange={setIncidentClassFilter} columns
-        options={incidentClassFilterOptions} empty={incidentObjectFilter === "all" ? "No classes on this day." : "No classes for these objects on this day."} />
+        options={incidentClassFilterOptions} empty={incidentObjectFilter === "all" ? `No classes ${onTheseDays}.` : `No classes for these objects ${onTheseDays}.`} />
       <IncidentFilterChecks title="Zones" collapsed filter={incidentZoneFilter} onChange={setIncidentZoneFilter}
-        options={incidentZoneOptions.map((zone) => ({ value: zone, label: zone }))} empty="No zones on this day." />
+        options={incidentZoneOptions.map((zone) => ({ value: zone, label: zone }))} empty={`No zones ${onTheseDays}.`} />
       <IncidentFilterChecks title="People" collapsed filter={incidentPersonFilter} onChange={setIncidentPersonFilter}
         options={offeredIncidentPeople.map((person) => ({ value: String(person.id), label: person.name }))}
         empty={incidentPeople.length ? "No named people in these incidents." : "No named people yet."} />

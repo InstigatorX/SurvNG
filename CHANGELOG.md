@@ -19,12 +19,12 @@
   visual search finds objects only, so showing motion as well ends it, as
   switching to Motion did. On a phone the Activity list has **Objects and
   motion**.
-- **Incidents: Zones and People follow the chosen cameras and objects.**
-  Zones lists the zones of the chosen cameras, in incidents with the chosen
-  objects; People lists the named people seen in those incidents (new
-  `/api/incidents/people`). Cameras and Objects still list everything in the
-  days shown, and a zone or person already chosen stays listed so it can be
-  cleared.
+- **Incidents: Zones and People follow the chosen cameras, objects and
+  classes.** Zones lists the zones of the chosen cameras, in incidents with
+  the chosen objects and classes; People lists the named people seen in
+  those incidents (new `/api/incidents/people`). Cameras, Objects and Class
+  still list everything in the days shown, and a zone or person already
+  chosen stays listed so it can be cleared.
 - **Incidents: the visual search box says "Describe what to find"** and
   searches on Enter; the Search button is gone.
 - **Double-check a parked car before alerting.** In falling snow, or when a

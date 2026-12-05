@@ -503,7 +503,6 @@ class IncidentQueryService:
         # A range of one day still answers as a range, with its count.
         ranged = bool(start_day or end_day)
         bounds = {"start_epoch":day_start.timestamp(), "end_epoch":day_end.timestamp()}
-        facets = manager.events.scene_incident_facets(**bounds, camera_id=camera_id, object_label=object_label)
         filters = {**bounds, "event_type":event_type, "camera_id":camera_id, "object_label":object_label, "zone":zone}
         if math.isfinite(min_confidence) and min_confidence > 0:
             filters["min_confidence"] = min(float(min_confidence), 1.0)
@@ -516,6 +515,7 @@ class IncidentQueryService:
             if len(filter_values(object_class)) > MAX_OBJECT_CLASS_VALUES:
                 raise HTTPException(status_code=422, detail=f"at most {MAX_OBJECT_CLASS_VALUES} object_class values")
             filters["object_class"] = object_class
+        facets = manager.events.scene_incident_facets(**bounds, camera_id=camera_id, object_label=object_label, object_class=filters.get("object_class", ""))
         # One id, or several separated by commas; an incident with any of them matches.
         selected_person_id = _person_ids(person_id)
         bounded_limit = max(1, min(limit, 100))
@@ -582,16 +582,19 @@ class IncidentQueryService:
         time_zone: str = "America/New_York",
         camera_id: str = "",
         object_label: str = "",
+        object_class: str = "",
     ) -> dict[str, Any]:
-        """Named people seen in the window's incidents with these cameras and labels.
+        """Named people seen in the window's incidents with these cameras, labels and classes.
 
         Uses the same face evidence as the person filter, so every person
         offered matches at least one incident. complete is false when the window
         holds more incidents than are scanned; then person_ids is partial.
         """
         day_start, day_end, first_day, last_day = _local_window(day, start_day, end_day, time_zone)
+        if len(filter_values(object_class)) > MAX_OBJECT_CLASS_VALUES:
+            raise HTTPException(status_code=422, detail=f"at most {MAX_OBJECT_CLASS_VALUES} object_class values")
         filters = {"start_epoch": day_start.timestamp(), "end_epoch": day_end.timestamp(),
-                   "camera_id": camera_id, "object_label": object_label}
+                   "camera_id": camera_id, "object_label": object_label, "object_class": object_class}
         people: set[int] = set()
         cursor = 0
         complete = True
@@ -911,10 +914,11 @@ def create_incident_query_router(
         time_zone: str = "America/New_York",
         camera_id: str = "",
         object_label: str = "",
+        object_class: str = "",
     ) -> dict[str, Any]:
         return with_manager(lambda active: service.people_facet(
             active, day=day, start_day=start_day, end_day=end_day, time_zone=time_zone,
-            camera_id=camera_id, object_label=object_label))
+            camera_id=camera_id, object_label=object_label, object_class=object_class))
 
     @router.get("/api/incidents/review-queue")
     def incident_review_queue(

@@ -1464,25 +1464,25 @@ class EventStoreSceneMixin:
         return ("coalesce(s.label_override,(select json_extract(first.payload_json,'$.label') from scene_observations first "
                 "where first.object_id=o.object_id order by first.captured_epoch,first.id limit 1))")
 
-    def scene_incident_facets(self, *, start_epoch=None, end_epoch=None, camera_id="", object_label=""):
-        """Cameras, labels and zones of the incidents in a window.
+    def scene_incident_facets(self, *, start_epoch=None, end_epoch=None, camera_id="", object_label="", object_class=""):
+        """Cameras, labels, classes and zones of the incidents in a window.
 
-        Cameras and labels cover the whole window, so a choice never hides its
-        alternatives. Zones narrow to the chosen cameras and labels: the zones
-        of those cameras, in incidents with those labels.
+        Cameras, labels and classes cover the whole window, so a choice never
+        hides its alternatives. Zones narrow to the chosen cameras, labels and
+        classes: the zones of those cameras, in incidents with those objects.
         """
         bounds = (
             None if start_epoch is None else float(start_epoch),
             None if end_epoch is None else float(end_epoch),
         )
-        cameras, labels = tuple(filter_values(camera_id)), tuple(filter_values(object_label))
+        cameras, labels, classes = tuple(filter_values(camera_id)), tuple(filter_values(object_label)), tuple(filter_values(object_class))
         # The window's facets are kept once; narrowed zones per choice, so a
         # new choice of cameras or objects asks only for its zones.
         result = self._cached_scene_facet(bounds, lambda: self._query_scene_incident_facets(
             start_epoch=start_epoch, end_epoch=end_epoch))
-        if cameras or labels:
-            result = {**result, "zones": self._cached_scene_facet((*bounds, cameras, labels), lambda: self._query_scene_incident_zones(
-                start_epoch=start_epoch, end_epoch=end_epoch, camera_id=camera_id, object_label=object_label))}
+        if cameras or labels or classes:
+            result = {**result, "zones": self._cached_scene_facet((*bounds, cameras, labels, classes), lambda: self._query_scene_incident_zones(
+                start_epoch=start_epoch, end_epoch=end_epoch, camera_id=camera_id, object_label=object_label, object_class=object_class))}
         return {name: list(values) for name, values in result.items()}
 
     def _cached_scene_facet(self, key, query):
@@ -1525,8 +1525,8 @@ class EventStoreSceneMixin:
             zones=[r[0] for r in conn.execute("select value from scene_facet_zones order by value") if r[0]]
         return {"camera_ids":cameras,"labels":labels,"zones":zones,"object_classes":self.object_class_facet_values()}
 
-    def _query_scene_incident_zones(self, *, start_epoch=None, end_epoch=None, camera_id="", object_label=""):
-        where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,object_label=object_label)
+    def _query_scene_incident_zones(self, *, start_epoch=None, end_epoch=None, camera_id="", object_label="", object_class=""):
+        where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,object_label=object_label,object_class=object_class)
         cameras=filter_values(camera_id)
         # Only the chosen cameras' episodes: a cross-camera incident does not
         # offer the zones of a camera that was not chosen.
