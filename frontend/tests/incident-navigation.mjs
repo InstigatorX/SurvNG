@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { incidentClassOptions, pruneIncidentClassFilter } from "../src/incidentNavigation.mjs";
 import { PICTURE_ZOOM_RESET, clampPictureZoom, zoomPictureAt, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentEvidenceTimeline, incidentImageRenderRect, incidentIndexForEvent, incidentMosaicEvents, incidentMosaicPage, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentTrackingFrameSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident, showIncidentCardAnnotations } from "../src/incidentNavigation.mjs";
 
 const incidents = [
@@ -359,3 +360,20 @@ assert.ok(zoomedIn.scale > 1 && zoomedIn.scale < 1.3, "one wheel step zooms in a
 assert.ok(Math.abs(zoomedIn.x - (100 - 100 * zoomedIn.scale)) < 1e-9, "the point under the pointer stays put");
 assert.deepEqual(zoomPictureAt(zoomedIn, 10000, 0, 0), PICTURE_ZOOM_RESET, "zooming out past 1x resets");
 assert.equal(zoomPictureAt({ scale: 6, x: 0, y: 0 }, -120, 0, 0).scale, 6, "6x is the limit");
+
+// Class filter: the day's classes, narrowed to the chosen objects' classifiers.
+const CLASSIFIERS = [
+  { key: "delivery_vehicle", name: "Delivery vehicle", labels: ["car"], classes: [{ key: "ups", label: "UPS" }, { key: "fedex", label: "FedEx" }] },
+  { key: "pets", name: "Pet", labels: ["cat", "dog"], classes: [{ key: "tom", label: "Tom" }] },
+];
+const DAY_CLASSES = ["delivery_vehicle:fedex", "delivery_vehicle:ups", "pets:tom"];
+assert.deepEqual(incidentClassOptions(DAY_CLASSES, CLASSIFIERS, "all").map((item) => item.label),
+  ["FedEx · Delivery vehicle", "UPS · Delivery vehicle", "Tom · Pet"], "no object chosen: every class, with its classifier when several");
+assert.deepEqual(incidentClassOptions(DAY_CLASSES, CLASSIFIERS, "Car").map((item) => item.value), ["delivery_vehicle:fedex", "delivery_vehicle:ups"]);
+assert.deepEqual(incidentClassOptions(DAY_CLASSES, CLASSIFIERS, "cat,person").map((item) => item.value), ["pets:tom"]);
+assert.deepEqual(incidentClassOptions(DAY_CLASSES, CLASSIFIERS, "person"), []);
+assert.deepEqual(incidentClassOptions(["delivery_vehicle:ups"], CLASSIFIERS, "car"), [{ value: "delivery_vehicle:ups", label: "UPS" }], "one classifier: the class name alone");
+assert.deepEqual(incidentClassOptions(["delivery_vehicle:dhl_express"], [], "person"), [{ value: "delivery_vehicle:dhl_express", label: "dhl express" }], "unknown classifiers always apply");
+assert.equal(pruneIncidentClassFilter("delivery_vehicle:ups,pets:tom", CLASSIFIERS, "dog"), "pets:tom");
+assert.equal(pruneIncidentClassFilter("delivery_vehicle:ups", CLASSIFIERS, "person"), "all");
+assert.equal(pruneIncidentClassFilter("delivery_vehicle:ups", CLASSIFIERS, "all"), "delivery_vehicle:ups");

@@ -58,7 +58,7 @@ Filters sit in a pane left of the gallery:
 - **Objects** or **Motion**
 - **Unreviewed** and **Reviewed**. Turn both on to see every incident.
 - Search (describe what you are looking for). Matches follow the camera,
-  object, zone, people, review and confidence filters.
+  object, zone, people, class, review and confidence filters.
 - Day
 - Cameras, object types, zones and known people. Each is a list of checkboxes:
   check any number, and an incident matches when it has any checked value.
@@ -68,6 +68,10 @@ Filters sit in a pane left of the gallery:
 - **Confidence threshold**: keep incidents with at least one detection at or
   above the chosen confidence. With object types checked, one of those objects
   must reach it. It does not apply to motion-only incidents.
+- **Class**, below the confidence threshold, lists the classes an object classifier
+  named that day, such as UPS or FedEx (see **Classifier**). With object
+  types checked, it lists only the classes of classifiers that work on those
+  objects, and a checked class that no longer applies is cleared.
 
 Open an incident to see:
 

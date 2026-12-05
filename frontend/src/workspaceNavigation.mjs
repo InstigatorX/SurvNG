@@ -7,6 +7,7 @@ export const WORKSPACES = Object.freeze([
   Object.freeze({ id: "exports", label: "Exports", path: "/exports", paths: ["/exports"], legacyRoutes: { "/timeline/exports": "/exports", "/recordings/exports": "/exports" } }),
   Object.freeze({ id: "search", label: "Search", path: "/search", paths: ["/search"], legacyRoutes: { "/recordings/search": "/search" } }),
   Object.freeze({ id: "people", label: "People", path: "/people", paths: ["/people"], legacyRoutes: { "/faces": "/people" } }),
+  Object.freeze({ id: "classifier", label: "Classifier", path: "/classifier", paths: ["/classifier"], legacyRoutes: {} }),
   Object.freeze({ id: "admin", label: "Admin", path: "/admin", paths: ["/admin"], legacyRoutes: { "/config": "/admin" } }),
 ]);
 
@@ -18,7 +19,17 @@ export const DESKTOP_PRIMARY_WORKSPACES = Object.freeze([
   "exports",
   "search",
   "people",
+  "classifier",
 ]);
+
+// Workspaces only an administrator can use: a viewer gets no link to them.
+export const ADMIN_WORKSPACES = Object.freeze(["classifier", "admin"]);
+
+/** The top bar's workspace ids for a role: a viewer's leave out the administrators' workspaces. */
+export function desktopWorkspacesFor(role) {
+  const ids = [...DESKTOP_PRIMARY_WORKSPACES, "admin"];
+  return role === "viewer" ? ids.filter((id) => !ADMIN_WORKSPACES.includes(id)) : ids;
+}
 
 // Laptop-width top bar: these stay inline, the other desktop workspaces move
 // under "More". The active workspace is always kept inline.

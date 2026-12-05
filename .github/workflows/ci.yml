@@ -126,7 +126,8 @@ jobs:
             tests/test_evidence_gallery.py \
             tests/test_best_cover_pass.py \
             tests/test_face_reference_retention.py \
-            tests/test_face_review_decisions.py
+            tests/test_face_review_decisions.py \
+            tests/test_object_classes*.py
       - name: Run motion subsystem regression tests
         run: |
           scripts/run-tests.sh \

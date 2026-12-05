@@ -6,6 +6,7 @@ import {
   compactDesktopNavigation,
   DESKTOP_COMPACT_WORKSPACES,
   DESKTOP_PRIMARY_WORKSPACES,
+  desktopWorkspacesFor,
   MOBILE_PRIMARY_WORKSPACES,
   resolveWorkspace,
   timelineHref,
@@ -69,7 +70,7 @@ assert.equal(
 );
 assert.equal(timelineHref({ epoch: Number.NaN }), "/timeline");
 
-assert.deepEqual(DESKTOP_PRIMARY_WORKSPACES, ["live", "property", "incidents", "timeline", "exports", "search", "people"]);
+assert.deepEqual(DESKTOP_PRIMARY_WORKSPACES, ["live", "property", "incidents", "timeline", "exports", "search", "people", "classifier"]);
 assert.deepEqual(MOBILE_PRIMARY_WORKSPACES, ["live", "incidents", "timeline", "search", "more"]);
 
 const stylesSource = [
@@ -83,14 +84,17 @@ assert.equal(stylesSource.includes("--workspace-rail-width"), false);
 
 assert.deepEqual(DESKTOP_COMPACT_WORKSPACES, ["live", "incidents", "timeline", "search", "admin"]);
 const desktopIds = [...DESKTOP_PRIMARY_WORKSPACES, "admin"];
+// A viewer gets no link to the administrators' workspaces (Classifier, Admin).
+assert.deepEqual(desktopWorkspacesFor("admin"), desktopIds);
+assert.deepEqual(desktopWorkspacesFor("viewer"), ["live", "property", "incidents", "timeline", "exports", "search", "people"]);
 assert.deepEqual(compactDesktopNavigation(desktopIds, "live"), {
   inline: ["live", "incidents", "timeline", "search", "admin"],
-  overflow: ["property", "exports", "people"],
+  overflow: ["property", "exports", "people", "classifier"],
 });
 // The active workspace stays inline in its usual position even when it normally sits under More.
 assert.deepEqual(compactDesktopNavigation(desktopIds, "people"), {
   inline: ["live", "incidents", "timeline", "search", "people", "admin"],
-  overflow: ["property", "exports"],
+  overflow: ["property", "exports", "classifier"],
 });
 // Viewers have no Admin link; nothing is invented.
 assert.deepEqual(compactDesktopNavigation(DESKTOP_PRIMARY_WORKSPACES, "exports").inline, ["live", "incidents", "timeline", "exports", "search"]);

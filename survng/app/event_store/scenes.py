@@ -50,11 +50,18 @@ _DISPLAY_CONFIDENCE_SQL = (
 )
 
 
+def _summary_key(item):
+    """What the summary calls an object: its first object class ("FedEx vehicle"), else its label."""
+    for classification in item.get("classifications") or ():
+        return " ".join(part for part in (classification["label"], classification.get("noun") or "") if part)
+    return item["label"]
+
+
 def _incident_display_summary(objects):
     names = []
-    for label in sorted({item["label"] for item in objects} - {"face"}):
-        possible = all(item["certainty"] == "possible" for item in objects if item["label"] == label)
-        names.append(("possible " if possible else "") + label.replace("_", " "))
+    for key in sorted({_summary_key(item) for item in objects if item["label"] != "face"}):
+        possible = all(item["certainty"] == "possible" for item in objects if _summary_key(item) == key)
+        names.append(("possible " if possible else "") + key.replace("_", " "))
     if not names:
         return "Activity observed"
     text = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]
@@ -1157,6 +1164,18 @@ class EventStoreSceneMixin:
             if len(strong_times)>=2:
                 subject["certainty"]="observed"
         scene_objects = list(grouped.values())
+        # Object classes are worked out on read from the displayed observations
+        # (docs/vehicle-classification-design.md); no score, so a cached
+        # notification payload cannot go stale between revisions.
+        if scene_objects:
+            by_object = {}
+            for row in observations:
+                by_object.setdefault(row["object_id"], []).append(row)
+            classified = self.scene_object_classifications(conn, by_object, {s["id"]: s["label"] for s in scene_objects})
+            for subject in scene_objects:
+                if subject["id"] in classified:
+                    subject["classifications"] = classified[subject["id"]]
+        object_classes = sorted({c["value"] for s in scene_objects for c in s.get("classifications", ())})
         # Distinct supported tracks need not mean distinct physical people.
         # Nonconcurrent sightings with unresolved identity remain accessible,
         # without turning them into a confident count of unique subjects.
@@ -1217,7 +1236,8 @@ class EventStoreSceneMixin:
                        duration_seconds=incident["end_epoch"]-incident["start_epoch"],event_ids=[r["id"] for r in rows],
                        camera_ids=cameras,scene_objects=scene_objects,episodes=episode_payloads,labels=labels,zones=zones,has_objects=bool(scene_objects),
                        summary=_incident_display_summary(scene_objects),
-                       continuity_uncertain=bool(uncertain_labels),activity=activity,coverage=coverage,alert_decisions=alerts,identities=identities)
+                       continuity_uncertain=bool(uncertain_labels),activity=activity,coverage=coverage,alert_decisions=alerts,identities=identities,
+                       object_classes=object_classes)
         representative_event = next(
             (event for event in rows if int(event["id"]) == int(payload.get("representative_event_id") or 0)),
             None,
@@ -1381,7 +1401,7 @@ class EventStoreSceneMixin:
         return result
 
     @staticmethod
-    def _scene_query_where(*, start_epoch=None, end_epoch=None, camera_id="", event_type="all", object_label="", zone="", min_confidence=0.0, review=""):
+    def _scene_query_where(*, start_epoch=None, end_epoch=None, camera_id="", event_type="all", object_label="", zone="", min_confidence=0.0, review="", object_class=""):
         clauses=["i.state != 'unconfirmed'", "exists(select 1 from scene_episodes p join scene_event_membership m on m.episode_id=p.id where p.incident_id=i.id)"]
         args=[]
         if start_epoch is not None:
@@ -1421,6 +1441,11 @@ class EventStoreSceneMixin:
                            "cross join scene_observation_zones z on z.episode_id=p.id "
                            "where p.incident_id=i.id and z.zone in ("+",".join("?"*len(zones))+"))")
             args.extend(zones)
+        object_classes=chosen(object_class)
+        if object_classes:
+            from .object_classes import object_class_filter_sql
+            clause,class_args=object_class_filter_sql(object_classes)
+            clauses.append(clause); args.extend(class_args)
         # "reviewed" means a person recorded Reviewed or Nothing here; an incident
         # kept for later still needs looking at.
         if review in {"reviewed","unreviewed"}:
@@ -1469,14 +1494,15 @@ class EventStoreSceneMixin:
                     scope+"select distinct z.zone from episodes p "
                     "cross join scene_observation_zones z on z.episode_id=p.id "
                     "where z.zone!='' order by z.zone", args) if r[0]]
-                return {"camera_ids":cameras,"labels":labels,"zones":zones}
+                classes=self.object_class_facet_values(conn, scope, args)
+                return {"camera_ids":cameras,"labels":labels,"zones":zones,"object_classes":classes}
             cameras=[r[0] for r in conn.execute("select value from scene_facet_cameras order by value") if r[0]]
             # The live feed asks for every incident. Display labels live on the
             # object, and zone names are inserted as observations arrive, so this
             # does not walk historical observation payloads.
             labels=[r[0] for r in conn.execute("select value from scene_facet_labels order by value") if r[0]]
             zones=[r[0] for r in conn.execute("select value from scene_facet_zones order by value") if r[0]]
-        return {"camera_ids":cameras,"labels":labels,"zones":zones}
+        return {"camera_ids":cameras,"labels":labels,"zones":zones,"object_classes":self.object_class_facet_values()}
 
     def count_scene_incidents(self, **filters):
         where,args=self._scene_query_where(**filters)
@@ -1484,13 +1510,13 @@ class EventStoreSceneMixin:
             return conn.execute("select count(*) from scene_incidents i where "+where,args).fetchone()[0]
 
     def list_scene_incidents(self,*,start_epoch=None,end_epoch=None,start_at=None,end_at=None,camera_id="",limit=200,offset=0,
-                             event_type="all",object_label="",zone="",summary_only=False,min_confidence=0.0,review=""):
+                             event_type="all",object_label="",zone="",summary_only=False,min_confidence=0.0,review="",object_class=""):
         if start_at is not None:
             start_epoch=_epoch(start_at)
         if end_at is not None:
             end_epoch=_epoch(end_at)
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,
-                                          event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review)
+                                          event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review,object_class=object_class)
         with self._connect() as conn:
             ids=conn.execute("select i.id from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ? offset ?",
                              (*args,max(1,min(int(limit),1000)),max(0,int(offset)))).fetchall()
@@ -1540,7 +1566,7 @@ class EventStoreSceneMixin:
         return found[0], dict(found[1])
 
     def list_scene_incident_cards(self,*,start_epoch=None,end_epoch=None,start_at=None,end_at=None,camera_id="",limit=200,offset=0,
-                                  event_type="all",object_label="",zone="",min_confidence=0.0,review=""):
+                                  event_type="all",object_label="",zone="",min_confidence=0.0,review="",object_class=""):
         """Page rows for the incident rail: cover, labels, and time, without observation history."""
         from ..incident_presenter import _best_incident_event, _event_row
         if start_at is not None:
@@ -1548,7 +1574,7 @@ class EventStoreSceneMixin:
         if end_at is not None:
             end_epoch=_epoch(end_at)
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,
-                                          event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review)
+                                          event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review,object_class=object_class)
         with self._connect() as conn:
             ids=[row[0] for row in conn.execute(
                 "select i.id from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ? offset ?",

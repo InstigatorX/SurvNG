@@ -79,6 +79,7 @@ from .motion_pipeline import (
 from .motion_pipeline.recorded_decode_budget import RecordedDecodeBudget
 from .database_retention import DatabaseRetention
 from .face_capture.service import FaceCaptureService
+from .object_classes.service import ObjectClassificationService
 from .evidence_projection import EvidenceProjection
 from .motion_analysis import FairMotionAnalysisLimiter
 from .recording_lifecycle import RecordingLifecycle
@@ -407,6 +408,17 @@ class AppManager:
             recording_rows=lambda *args, **kwargs: self.recorder.recording_rows_between(*args, **kwargs),
             on_identities=self._face_capture_identities,
             on_sync_queued=self._start_identity_sync,
+        )
+        # Names Smart Search crops with the operator's object classifiers
+        # (docs/vehicle-classification-design.md). Reads the config each pass.
+        self.object_classes = ObjectClassificationService(
+            events=self.events,
+            semantic_index=self.semantic_index,
+            semantic_search=lambda: self.semantic_search,
+            enabled=lambda: bool(self.config.semantic_search.enabled and self.config.semantic_search.object_classifiers),
+            storage_dir=self.storage_dir,
+            media_storage=self.media_storage,
+            on_changes=self._object_class_changes,
         )
         self.database_retention = DatabaseRetention(
             self.events, lambda: self.config.database_retention,
@@ -896,6 +908,8 @@ class AppManager:
                 if getattr(self, "face_capture", None) is not None:
                     self.face_capture.start()
                     self._resume_identity_sync()
+                if getattr(self, "object_classes", None) is not None:
+                    self.object_classes.start()
                 self.camera_fleet.start_admission(
                     startup_tasks,
                     on_complete=self._camera_startup_completed,
@@ -1164,6 +1178,8 @@ class AppManager:
             attempt("database retention", self.database_retention.stop)
         if getattr(self, "face_capture", None) is not None:
             attempt("face capture", self.face_capture.stop)
+        if getattr(self, "object_classes", None) is not None:
+            attempt("object classification", self.object_classes.stop)
         speech_swap_lock = getattr(self, "_speech_swap_lock", None)
         if speech_swap_lock is not None:
             # Waits for a replacement in progress, then stops whichever runs.
@@ -1897,6 +1913,19 @@ class AppManager:
                 return []  # never captured here: leave nothing on disk
             return self.face_capture.groups.identity_observations(list(event_ids))
         return list(self.faces.for_event_ids(list(event_ids)))
+
+    def _object_class_changes(self, payloads: list[dict]) -> None:
+        """Object classes that changed on live incidents: MQTT events/object_class
+        ('assigned' or 'cleared', best-effort like events/identity), and the
+        incident's notification refreshed with its new summary. The incident
+        itself was already re-published through the scene outbox."""
+        refreshed: set[tuple[str, int]] = set()
+        for payload in payloads:
+            self.state_events.publish("object_class_update", payload)
+            self.mqtt.publish("events/object_class", payload)
+            refreshed.add((str(payload["camera_id"]), int(payload["event_id"])))
+        for camera_id, event_id in sorted(refreshed):
+            self._refresh_incident_notification(camera_id, event_id)
 
     def _face_capture_identities(self, event_id: int, camera_id: str, epoch: float) -> None:
         """Names face capture found in an event reach its incident.

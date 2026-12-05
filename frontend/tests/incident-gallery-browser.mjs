@@ -331,7 +331,8 @@ try {
   await page.waitForFunction(() => document.querySelector(".incident-filter-pane-foot button").innerText.includes("(3)"));
   await page.waitForTimeout(300);
   assert.deepEqual([searches.at(-1).camera, searches.at(-1).zone, searches.at(-1).person], ["driveway,front-door", "Entry", "7,9"]);
-  assert.deepEqual(await pane.locator(".incident-filter-count").allInnerTexts(), ["2 selected", "All", "1 selected", "2 selected"]);
+  // Cameras, Objects, Class (object classifiers; none chosen), Zones, People.
+  assert.deepEqual(await pane.locator(".incident-filter-count").allInnerTexts(), ["2 selected", "All", "All", "1 selected", "2 selected"]);
   await pane.getByRole("button", { name: "Clear filters (3)" }).click();
   await page.waitForFunction(() => !document.querySelector(".incident-filter-pane input[type=checkbox]:checked"));
   assert.deepEqual([searches.at(-1).camera, searches.at(-1).zone, searches.at(-1).person], [null, null, null]);

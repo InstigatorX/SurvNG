@@ -8,7 +8,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
-import { incidentDetailQuery, incidentReturnPath, incidentGalleryColumns, INCIDENT_GALLERY_CHUNK, incidentFilterValues, keepIncidentIdentity, mergeIncidentHead, toggleIncidentFilterValue, linkedIncidentEventFilter } from "../incidentNavigation.mjs";
+import { incidentDetailQuery, incidentReturnPath, incidentGalleryColumns, INCIDENT_GALLERY_CHUNK, incidentClassOptions, incidentFilterValues, keepIncidentIdentity, pruneIncidentClassFilter, mergeIncidentHead, toggleIncidentFilterValue, linkedIncidentEventFilter } from "../incidentNavigation.mjs";
 import { keepListedIncidents, mapWithConcurrency, rankSemanticIncidentDetails, semanticIncidentRequest } from "../incidentSemanticSearch.mjs";
 import { appUrl, incidentRecordingContext, fetch } from "../shared/api.js";
 import { eventThumbnailUrl, thumbnailWidthFor } from "../shared/mediaUrls.js";
@@ -95,6 +95,9 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const [incidentCameraFilter, setIncidentCameraFilter] = useState("all");
   const [incidentObjectFilter, setIncidentObjectFilter] = useState("all");
   const [incidentZoneFilter, setIncidentZoneFilter] = useState("all");
+  const [incidentClassFilter, setIncidentClassFilter] = useState("all");
+  // Object classifiers, for the Class filter's names and which objects they work on.
+  const [objectClassifiers, setObjectClassifiers] = useState([]);
   const [incidentPersonFilter, setIncidentPersonFilter] = useState("all");
   // Percent. The slider moves the draft; the search follows once it settles.
   const [incidentMinConfidence, setIncidentMinConfidence] = useState(0);
@@ -150,7 +153,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   // The count belongs to one set of filters. Under any other it starts over, in
   // the same render as the filter change, so a change costs one search and not
   // a first one for the old count followed by a second for the reset.
-  const galleryScope = [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter,
+  const galleryScope = [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, incidentPersonFilter,
     incidentMinConfidence, reviewFilter, incidentDay, semanticIncidentActiveQuery, incidentAttributes.join(",")].join("\u0001");
   const [galleryWantedState, setGalleryWantedState] = useState({ scope: galleryScope, count: INCIDENT_GALLERY_CHUNK });
   const galleryWanted = galleryWantedState.scope === galleryScope ? galleryWantedState.count : INCIDENT_GALLERY_CHUNK;
@@ -179,6 +182,8 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const incidentCameraOptions = incidentFacets.camera_ids || [];
   const incidentObjectOptions = incidentFacets.labels || [];
   const incidentZoneOptions = incidentFacets.zones || [];
+  const incidentClassFilterOptions = useMemo(() => incidentClassOptions(incidentFacets.object_classes || [], objectClassifiers, incidentObjectFilter),
+    [incidentFacets.object_classes, objectClassifiers, incidentObjectFilter]);
   const semanticIncidentActive = Boolean(semanticIncidentActiveQuery) || incidentAttributes.length > 0;
   // Groups change identity only when their content does, so a new status
   // object (polling, resync) does not rebuild chips or re-render tiles.
@@ -194,7 +199,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   }, [attributeGroups]);
   const attributesSettled = semanticAttributesSettled(semanticStatus);
   const confidenceApplies = eventFilter !== "motion";
-  const activeIncidentFilterCount = [incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter].filter((value) => value !== "all").length
+  const activeIncidentFilterCount = [incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, incidentPersonFilter].filter((value) => value !== "all").length
     + (confidenceApplies && incidentMinConfidence > 0 ? 1 : 0) + (incidentAttributes.length ? 1 : 0);
   const incidentResultSource = semanticIncidentActive ? semanticIncidentResults : incidents;
   const displayedIncidentTotal = semanticIncidentActive ? semanticIncidentResults.length : incidentTotal;
@@ -570,17 +575,18 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       const listFilters = new URLSearchParams({ day: incidentDay || today, time_zone: timeZone, event_type: "object", gap_seconds: "45", compact: "true", limit: "100" });
       if (reviewFilter !== "all") listFilters.set("review", reviewFilter);
       if (incidentPersonFilter !== "all") listFilters.set("person_id", incidentPersonFilter);
+      if (incidentClassFilter !== "all") listFilters.set("object_class", incidentClassFilter);
       for (let offset = 0; hydrated.some(Boolean) && offset < 1000; offset += 100) {
         listFilters.set("offset", String(offset));
         const listResponse = await fetch(`/api/incidents/search?${listFilters}`, { signal: controller.signal });
-        if (!listResponse.ok) throw new Error("Could not apply the review and people filters to the matches.");
+        if (!listResponse.ok) throw new Error("Could not apply the review, people and class filters to the matches.");
         const page = (await listResponse.json()).items || [];
         for (const item of page) listed.set(String(item.incident_id || item.id), item.review_verdict ?? null);
         if (page.length < 100) break;
       }
       if (semanticIncidentRequestRef.current !== controller) return;
-      // With no review or people filter the list only supplies marks, so a match it did not reach is kept.
-      const unfiltered = reviewFilter === "all" && incidentPersonFilter === "all";
+      // With no review, people or class filter the list only supplies marks, so a match it did not reach is kept.
+      const unfiltered = reviewFilter === "all" && incidentPersonFilter === "all" && incidentClassFilter === "all";
       setSemanticIncidentResults(rankSemanticIncidentDetails(keepListedIncidents(hydrated, listed, { keepUnlisted: unfiltered }), incidentZoneFilter, {
         minConfidence: incidentMinConfidence / 100, labels: incidentFilterValues(incidentObjectFilter),
       }));
@@ -630,10 +636,17 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     setIncidentAttributes((current) => toggleSemanticAttribute(current, key));
   }
 
+  // A class that cannot apply to the newly chosen objects is dropped with the change.
+  function changeIncidentObjectFilter(next) {
+    setIncidentObjectFilter(next);
+    setIncidentClassFilter((current) => pruneIncidentClassFilter(current, objectClassifiers, next));
+  }
+
   function clearIncidentFilters() {
     setIncidentAttributes([]);
     setIncidentCameraFilter("all");
     setIncidentObjectFilter("all");
+    setIncidentClassFilter("all");
     setIncidentZoneFilter("all");
     setIncidentPersonFilter("all");
     setConfidenceDraft(0);
@@ -643,13 +656,24 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   useEffect(() => () => semanticIncidentRequestRef.current?.abort(), []);
 
   useEffect(() => {
+    let cancelled = false;
+    // Only names and objects come from here: without it the Class filter
+    // still lists the day's classes, by key and for every object.
+    fetch("/api/object-classifiers")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((payload) => { if (!cancelled && payload) setObjectClassifiers(payload.classifiers || []); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
     if (semanticIncidentActiveQuery || incidentAttributes.length) {
       runSemanticIncidentSearch(null, semanticIncidentActiveQuery, incidentAttributes);
       return;
     }
     // The last attribute was unticked with nothing typed: back to the list.
     if (semanticIncidentRequestRef.current || semanticIncidentResults.length || semanticIncidentError) clearSemanticIncidentResults();
-  }, [incidentAttributes, incidentCameraFilter, incidentDay, incidentObjectFilter, incidentZoneFilter, incidentMinConfidence, incidentPersonFilter, reviewFilter]);
+  }, [incidentAttributes, incidentCameraFilter, incidentDay, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, incidentMinConfidence, incidentPersonFilter, reviewFilter]);
 
   useEffect(() => {
     void loadSemanticStatus();
@@ -878,6 +902,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       if (incidentObjectFilter !== "all") filters.set("object_label", incidentObjectFilter);
       if (incidentZoneFilter !== "all") filters.set("zone", incidentZoneFilter);
       if (incidentPersonFilter !== "all") filters.set("person_id", incidentPersonFilter);
+      if (incidentClassFilter !== "all") filters.set("object_class", incidentClassFilter);
       if (confidenceApplies && incidentMinConfidence > 0) filters.set("min_confidence", String(incidentMinConfidence / 100));
       if (reviewFilter !== "all") filters.set("review", reviewFilter);
       // Gallery tiles do not draw the per-event list, which is most of a busy incident's card.
@@ -889,12 +914,12 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       cancelled = true;
       superseded.abort();
     };
-  }, [incidentDay, today, timeZone, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, confidenceApplies, reviewFilter, galleryWanted, incidentRefreshToken]);
+  }, [incidentDay, today, timeZone, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, confidenceApplies, reviewFilter, galleryWanted, incidentRefreshToken]);
 
   useEffect(() => {
     const list = incidentRailListRef.current || document.getElementById("incident-results");
     if (list) list.scrollTop = 0;
-  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, reviewFilter, incidentDay]);
+  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, reviewFilter, incidentDay]);
 
   useEffect(() => {
     const context = incidentRecordingContext(selectedEvent);
@@ -1047,9 +1072,11 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     <>
       <IncidentFilterChecks title="Cameras" filter={incidentCameraFilter} onChange={setIncidentCameraFilter}
         options={incidentCameraOptions.map((id) => ({ value: id, label: cameraNameById.get(id) || id }))} empty="No cameras on this day." />
-      <IncidentFilterChecks title="Objects" filter={incidentObjectFilter} onChange={setIncidentObjectFilter} columns
+      <IncidentFilterChecks title="Objects" filter={incidentObjectFilter} onChange={changeIncidentObjectFilter} columns
         options={incidentObjectOptions.map((label) => ({ value: label, label: label.replaceAll("_", " "), icon: <IncidentObjectIcon label={label} size={19} /> }))} empty="No objects on this day." />
       {confidenceControl}
+      <IncidentFilterChecks title="Class" filter={incidentClassFilter} onChange={setIncidentClassFilter} columns
+        options={incidentClassFilterOptions} empty={incidentObjectFilter === "all" ? "No classes on this day." : "No classes for these objects on this day."} />
       <IncidentFilterChecks title="Zones" collapsed filter={incidentZoneFilter} onChange={setIncidentZoneFilter}
         options={incidentZoneOptions.map((zone) => ({ value: zone, label: zone }))} empty="No zones on this day." />
       <IncidentFilterChecks title="People" collapsed filter={incidentPersonFilter} onChange={setIncidentPersonFilter}

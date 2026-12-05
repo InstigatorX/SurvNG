@@ -411,7 +411,35 @@ class SemanticIndex:
         self._coverage_cache: dict[
             tuple[str, str] | None, tuple[float, int, dict[str, int]]
         ] = {}
+        self._write_listeners: list[Callable[[SemanticModelIdentity | None, frozenset[int]], None]] = []
         self._init_db()
+
+    def add_write_listener(
+        self, listener: Callable[[SemanticModelIdentity | None, frozenset[int]], None],
+    ) -> None:
+        """Call ``listener(identity, event_ids)`` after vectors of those events
+        were written or deleted; ``identity`` is None for every generation."""
+        with self._cache_lock:
+            if listener not in self._write_listeners:
+                self._write_listeners.append(listener)
+
+    def remove_write_listener(
+        self, listener: Callable[[SemanticModelIdentity | None, frozenset[int]], None],
+    ) -> None:
+        with self._cache_lock:
+            if listener in self._write_listeners:
+                self._write_listeners.remove(listener)
+
+    def _notify_write_listeners(self, identity: SemanticModelIdentity | None, event_ids: Iterable[int]) -> None:
+        with self._cache_lock:
+            listeners = list(self._write_listeners)
+        for listener in listeners:
+            try:
+                listener(identity, frozenset(event_ids))
+            except Exception:
+                # A listener only wakes a background job; its failure must not
+                # fail indexing, which has already committed.
+                LOGGER.exception("semantic index write listener failed")
 
     def _connect(self) -> sqlite3.Connection:
         connection = connect_main_database(
@@ -674,6 +702,8 @@ class SemanticIndex:
                      receipt["plan_key"], json.dumps(receipt)),
                 )
         self._record_cache_mutation(identity, mutation_event_ids)
+        if prepared or reconcile_sources:
+            self._notify_write_listeners(identity, mutation_event_ids)
         return len(prepared)
 
     def projection_receipt(self, event: dict[str, Any], identity: SemanticModelIdentity, plan_key: str):
@@ -1696,6 +1726,8 @@ class SemanticIndex:
         deleted = max(0, int(cursor.rowcount or 0))
         if deleted:
             self._record_cache_mutation(identity, force_rebuild=True)
+            # No event ids: every event of the generation may have lost vectors.
+            self._notify_write_listeners(identity, ())
         return deleted
 
     def delete_event(
@@ -1728,6 +1760,7 @@ class SemanticIndex:
         deleted = max(0, int(cursor.rowcount or 0))
         if deleted:
             self._record_cache_mutation(None, force_rebuild=True)
+            self._notify_write_listeners(None, {int(event_id)})
         return deleted
 
     def indexed_observation_keys(self, event_id: int, identity: SemanticModelIdentity) -> set[tuple[str, str]]:
@@ -1768,6 +1801,7 @@ class SemanticIndex:
             )
         if retired:
             self._record_cache_mutation(identity, [event_id])
+            self._notify_write_listeners(identity, {event_id})
         return len(retired)
 
     def indexed_event_ids(self) -> set[int]:
@@ -2362,6 +2396,13 @@ class DisabledSemanticSearch:
         return self.queue_event(event)
 
     def search_text(self, query: str, **filters: Any) -> list[SemanticSearchHit]:
+        raise RuntimeError("semantic search is disabled")
+
+    def current_identity(self) -> SemanticModelIdentity | None:
+        """The generation of the loaded encoder, or None while none is loaded."""
+        return None
+
+    def encode_text_vectors(self, texts: Sequence[str]) -> tuple[SemanticModelIdentity, np.ndarray]:
         raise RuntimeError("semantic search is disabled")
 
     def search_image(
@@ -4152,6 +4193,17 @@ class SemanticSearchService(DisabledSemanticSearch):
             self._object_crop_from_event(event, object_index),
             **filters,
         )
+
+    def current_identity(self) -> SemanticModelIdentity | None:
+        encoder = self.encoder
+        return None if encoder is None else encoder.identity
+
+    def encode_text_vectors(self, texts: Sequence[str]) -> tuple[SemanticModelIdentity, np.ndarray]:
+        """Raw text embeddings (no templates) with the generation that made them."""
+        with self._encoder_lock:
+            if self.encoder is None:
+                raise RuntimeError(self._error or "semantic search is unavailable")
+            return self.encoder.identity, np.asarray(self.encoder.encode_text(list(texts)), dtype=np.float32)
 
     def search_text(
         self, query: str, attributes: Sequence[str] = (), **filters: Any,

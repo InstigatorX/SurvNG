@@ -1,0 +1,655 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { Ban, Check, CircleAlert, EyeOff, PlayCircle, Upload, Zap, ListChecks, LoaderCircle, ScanSearch, Search, Tag, X } from "lucide-react";
+import { appUrl, fetch } from "../shared/api.js";
+import { formatDateTime, formatHudDateTime, formatTimeOnly } from "../shared/format.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
+import { useRuntimeState } from "../shared/runtimeState.jsx";
+import { useIncidentDetails } from "../shared/polling.js";
+import { EventOverlay } from "../shared/evidence.jsx";
+import {
+  IGNORED, addProgressSample, classifierSections, liveStatus, mergeVisitPages, trainingBar, visitCrops, visitErrors, visitObjectIds, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
+  selectedObjectIds, tickedText, trainingStatusLine, visitState, withoutTagged,
+} from "../classifierPage.mjs";
+
+const PAGE_SIZE = 24;
+const MAX_PAGE = 100; // the API's largest page
+const SEARCH_LIMIT = 200; // the server caps it at Smart Search's result limit
+const BULK_LIMIT = 100; // objects per tag request
+const NOT_ANY = ""; // class key of "Not any of these"
+const TABS = [
+  ["review", "To review", ListChecks],
+  ["search", "Search", ScanSearch],
+  ["tagged", "Tagged", Tag],
+];
+
+async function call(path, { method = "GET", body } = {}) {
+  const response = await fetch(path, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const payload = await response.json().catch(() => ({}));
+  // Only a missing role ("requires admin scope") means "not an administrator"; any
+  // other 403 (an expired CSRF token, for example) keeps the server's own reason.
+  if (response.status === 401 || (response.status === 403 && /^requires .* scope$/.test(String(payload?.detail || "")))) {
+    throw Object.assign(new Error("Only administrators can train classifiers."), { forbidden: true });
+  }
+  if (!response.ok) throw new Error(apiErrorDetail(payload, "The request failed."));
+  return payload;
+}
+
+// Opens an incident in the same preview overlay as Live and the Incidents gallery.
+const OpenIncidentContext = createContext(null);
+
+/** A plain click previews in the overlay; a modified or middle click still opens the page. */
+function previewClick(event, open) {
+  if (!open || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  open();
+}
+
+function logoUrl(classifierKey, classKey, version) {
+  return appUrl(`/api/object-classifiers/${encodeURIComponent(classifierKey)}/classes/${encodeURIComponent(classKey)}/logo?v=${encodeURIComponent(version)}`);
+}
+
+function cropUrl(observationId) {
+  return appUrl(`/api/object-classifiers/crops/${encodeURIComponent(observationId)}`);
+}
+
+function useCameraName() {
+  const cameras = useRuntimeState()?.cameras;
+  return useMemo(() => {
+    const names = new Map((cameras || []).map((camera) => [camera.id, camera.name || camera.id]));
+    return (id) => names.get(id) || id;
+  }, [cameras]);
+}
+
+/** Tags (or ignores, with path "ignored") in chunks the API accepts; one result for all of them. */
+async function tagObjects(classifierKey, objectIds, body, path = "tags") {
+  const result = { tagged: [], failed: [], classifier: null };
+  for (let start = 0; start < objectIds.length; start += BULK_LIMIT) {
+    const part = await call(`/api/object-classifiers/${encodeURIComponent(classifierKey)}/${path}`, {
+      method: "POST", body: { ...body, objects: objectIds.slice(start, start + BULK_LIMIT) },
+    });
+    result.tagged.push(...part.tagged);
+    result.failed.push(...part.failed);
+    result.classifier = part.classifier;
+  }
+  return result;
+}
+
+const tagBody = (classKey) => ({ class: classKey === NOT_ANY ? null : classKey });
+
+// Progress strip ------------------------------------------------------------
+
+function ProgressStrip({ classifier, named, activeKey, onFind, onShowTagged }) {
+  return <ol className="classifier-progress" aria-label="Classes">
+    {progressChips(classifier, named).map((chip) => <li key={chip.key || "none"} className={`${chip.learned ? "learned" : ""}${chip.key === activeKey ? " active" : ""}`}>
+      <button type="button" className="classifier-progress-main" onClick={() => onShowTagged(chip.key)} title={chip.key === IGNORED ? "Show the visits you ignored" : `Show the visits tagged ${chip.label}`}>
+        <ChipPicture chip={chip} classifierKey={classifier.key} />
+        <span className="classifier-progress-text">
+          <strong>{chip.label}{chip.learned ? <Check size={13} aria-label="learning" /> : null}</strong>
+          <small>{[chip.text, chip.named].filter(Boolean).join(" · ")}</small>
+        </span>
+      </button>
+      {chip.prompt ? <button type="button" className="icon-button classifier-find" onClick={() => onFind(chip)} title={`Find more ${chip.label}`} aria-label={`Find more ${chip.label}`}><Search size={14} /></button> : null}
+    </li>)}
+  </ol>;
+}
+
+function ChipPicture({ chip, classifierKey }) {
+  if (chip.logo) return <img className="classifier-chip-picture logo" src={logoUrl(classifierKey, chip.key, chip.logo)} alt="" loading="lazy" />;
+  if (chip.example) return <img className="classifier-chip-picture" src={cropUrl(chip.example)} alt="" loading="lazy" />;
+  const Icon = chip.key === IGNORED ? EyeOff : chip.key === NOT_ANY ? Ban : Tag;
+  return <span className="classifier-chip-picture empty" aria-hidden="true"><Icon size={16} /></span>;
+}
+
+const HIDDEN_POLL_MS = 60000; // a background tab checks less often
+
+/**
+ * Polls the classifier's training status: countdown to the retrain, re-walk
+ * progress (with an estimate from its recent pace) and objects named per class.
+ * ``poke`` checks at once (after a tag); ``onTrained`` runs when a retrain lands.
+ */
+function useTrainingStatus(classifierKey, onTrained) {
+  const [status, setStatus] = useState(null);
+  const [readAt, setReadAt] = useState(0);
+  const [secondsLeft, setSecondsLeft] = useState(null);
+  const [error, setError] = useState("");
+  // When checks began failing since the last good read: the countdown freezes there.
+  const [errorAt, setErrorAt] = useState(0);
+  const pokeRef = useRef(() => {});
+  const trainedRef = useRef(onTrained);
+  trainedRef.current = onTrained;
+  useEffect(() => {
+    setStatus(null);
+    setSecondsLeft(null);
+    setError("");
+    setErrorAt(0);
+    if (!classifierKey) return undefined;
+    let cancelled = false;
+    let timer = null;
+    let samples = [];
+    let trainedAt;
+    const poll = async () => {
+      clearTimeout(timer);
+      let next = 15000;
+      try {
+        const body = await call(`/api/object-classifiers/${encodeURIComponent(classifierKey)}/status`);
+        if (cancelled) return;
+        samples = body.scoring && !body.scoring.done ? addProgressSample(samples, Number(body.scoring.fraction), Date.now()) : [];
+        if (trainedAt !== undefined && body.trained_at !== trainedAt) trainedRef.current?.();
+        trainedAt = body.trained_at;
+        setStatus(body);
+        setReadAt(Date.now());
+        setSecondsLeft(remainingSeconds(samples));
+        setError("");
+        setErrorAt(0);
+        next = nextStatusPoll(body);
+      } catch (reason) {
+        if (cancelled) return;
+        setError(reason.message || "Could not check training status.");
+        setErrorAt((current) => current || Date.now());
+      }
+      if (typeof document !== "undefined" && document.hidden) next = Math.max(next, HIDDEN_POLL_MS);
+      if (!cancelled) timer = setTimeout(poll, next);
+    };
+    pokeRef.current = () => { if (!cancelled) void poll(); };
+    void poll();
+    return () => { cancelled = true; clearTimeout(timer); pokeRef.current = () => {}; };
+  }, [classifierKey]);
+  const poke = useCallback(() => pokeRef.current(), []);
+  return { status, readAt, secondsLeft, error, errorAt, poke };
+}
+
+/** One second ticks while a countdown runs, so it moves between polls. */
+function useTicking(active) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return undefined;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+/** Status text and "Train now" for the tab row, and the colour-coded bar beneath it. */
+function useTrainingControls({ classifier, training, timeZone }) {
+  const [busy, setBusy] = useState(false);
+  const [trainError, setTrainError] = useState("");
+  // A Train now failure is news until the next status read, or another classifier.
+  // The page renders before any classifier is loaded (and with none enabled).
+  useEffect(() => { setTrainError(""); }, [training.readAt, classifier?.key]);
+  const counting = training.status?.training_in !== null && training.status?.training_in !== undefined;
+  // After a failed check the last read is stale: its countdown must not run on as if live.
+  const stale = Boolean(training.error);
+  const now = useTicking(counting && !stale);
+  // Frozen where it stood when checks began failing, not back at the last read.
+  const shownAt = stale ? training.errorAt || now : now;
+  const status = liveStatus(training.status, training.readAt ? (shownAt - training.readAt) / 1000 : 0);
+  const timeText = (value) => {
+    const age = Date.now() - new Date(value).getTime();
+    return Number.isFinite(age) && age < 20 * 3600 * 1000 ? formatTimeOnly(value, timeZone) : formatDateTime(value, timeZone);
+  };
+  const line = trainingStatusLine(status, { secondsLeft: training.secondsLeft, timeText });
+  const bar = trainingBar(status);
+  async function trainNow() {
+    setBusy(true);
+    try {
+      await call(`/api/object-classifiers/${encodeURIComponent(classifier.key)}/train`, { method: "POST" });
+      setTrainError("");
+      training.poke();
+    } catch (reason) {
+      setTrainError(reason.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const text = trainError ? `Could not train now: ${trainError}`
+    : stale ? (line ? `${line.text} · last checked before an error: ${training.error}` : `Could not check training: ${training.error}`)
+      : line?.text || "Checking training…";
+  return { bar, controls: <span className={`classifier-status ${trainError || stale ? "warn" : bar.kind}`} role="status" aria-live="polite">
+    <span className="classifier-status-text">{text}</span>
+    {counting && !stale && status.training_in >= 1 ? <button type="button" className="classifier-train" disabled={busy} onClick={() => void trainNow()}>
+      {busy ? <LoaderCircle size={13} className="spinning" /> : <Zap size={13} />}Train now</button> : null}
+  </span> };
+}
+
+function TrainingBar({ bar }) {
+  return <div className={`classifier-bar ${bar.kind}`} aria-hidden="true"><span style={{ width: `${Math.round(bar.fraction * 1000) / 10}%` }} /></div>;
+}
+
+// Cards ---------------------------------------------------------------------
+
+/** The classes as picture tiles (a tagged example of each), then "Not" and "Ignore"; a click tags. */
+function ClassTiles({ classifier, classes, guess, busy, onTag, onIgnore, count = 0 }) {
+  const many = count > 1 ? ` the ${count} selected` : "";
+  return <div className={`classifier-tiles${count ? " bulk" : ""}`} role="group" aria-label={count ? `Tag${many} as` : "Tag as"}>
+    {classes.map((item) => <button type="button" key={item.key} className={`classifier-tile${item.logo ? " has-logo" : ""}${item.key === guess ? " guess" : ""}`} disabled={busy}
+      onClick={() => onTag(item.key)} title={`Tag${many} as ${item.label}`} aria-label={`Tag${many} as ${item.label}`}>
+      {/* A logo when one was uploaded (carriers); otherwise the class's name. */}
+      {item.logo ? <img className="logo" src={logoUrl(classifier.key, item.key, item.logo)} alt="" loading="lazy" />
+        : <span className="classifier-tile-name">{item.label}</span>}
+    </button>)}
+    <button type="button" className="classifier-tile none" disabled={busy} onClick={() => onTag(NOT_ANY)} title={`Tag${many} as ${notLabel(classifier).toLowerCase()}`}
+      aria-label={`Tag${many} as ${notLabel(classifier).toLowerCase()}`}>
+      <Ban size={14} />{count ? <span className="classifier-tile-name">Not</span> : null}
+    </button>
+    {onIgnore ? <button type="button" className="classifier-tile ignore" disabled={busy} onClick={onIgnore} title={`Ignore${many}: can't tell, so leave out of review and training`}
+      aria-label={`Ignore${many}`}>
+      <EyeOff size={14} />{count ? <span className="classifier-tile-name">Ignore</span> : null}
+    </button> : null}
+  </div>;
+}
+
+function VisitCard({ visit, classifier, classes, cameraName, timeZone, selected, onToggle, busy, onTag, onIgnore, onClear, clearLabel, error }) {
+  const state = visitState(visit, classes, classifier);
+  const openIncident = useContext(OpenIncidentContext);
+  const href = appUrl(`/incidents/${encodeURIComponent(visit.incident_id)}`);
+  const open = openIncident ? () => openIncident(visit.incident_id) : null;
+  const crops = visitCrops(visit);
+  // Objects past the pictures are not tagged by this card's answer; they show after it.
+  const unpictured = (visit.objects || []).length - visitObjectIds(visit).length;
+  const where = `${visit.camera_ids.map(cameraName).join(", ")} · ${formatHudDateTime(visit.start_epoch, timeZone)}`;
+  return <article className={`classifier-visit${selected ? " selected" : ""}`}>
+    <header>
+      <label className="classifier-select">
+        <input type="checkbox" checked={selected} onChange={onToggle} aria-label="Select this visit" />
+      </label>
+      {state.text ? <span className={`classifier-state ${state.kind}`}>{state.text}</span> : null}
+      <small className="classifier-when" title={where}>{where}</small>
+      <a className="classifier-incident" href={href} onClick={(event) => previewClick(event, open)}
+        aria-label="Preview the incident" title="Preview the incident (Ctrl-click opens its page)"><PlayCircle size={15} /></a>
+    </header>
+    <a className={`classifier-media count-${crops.length}`} href={href} onClick={(event) => previewClick(event, open)} aria-label="Preview the incident">
+      {crops.map((crop) => <img key={crop.observation_id} src={cropUrl(crop.observation_id)} alt="" loading="lazy" />)}
+    </a>
+    {onTag && unpictured > 0 ? <small className="classifier-more" title="An answer here tags the pictured objects; the others are listed after it">
+      +{unpictured} more {unpictured === 1 ? "object" : "objects"} after this answer</small> : null}
+    {onTag ? <ClassTiles classifier={classifier} classes={classes} guess={state.guess} busy={busy} onTag={onTag} onIgnore={onIgnore} /> : null}
+    {onClear ? <button type="button" className="link-button" disabled={busy} onClick={onClear}><X size={14} />{clearLabel}</button> : null}
+    {error ? <p className="classifier-card-error" role="alert"><CircleAlert size={14} /> {error}</p> : null}
+  </article>;
+}
+
+function BulkBar({ count, classifier, classes, defaultClass, busy, onTag, onIgnore, onClear, clearLabel, onAll, onNone }) {
+  return <div className="classifier-bulk" role="toolbar" aria-label="Selected visits">
+    <strong>{count} selected</strong>
+    <button type="button" className="link-button" disabled={busy} onClick={onAll}>All</button>
+    <button type="button" className="link-button" disabled={busy} onClick={onNone}>None</button>
+    {onTag ? <ClassTiles classifier={classifier} classes={classes} guess={defaultClass} busy={busy} onTag={onTag} onIgnore={onIgnore} count={count} /> : null}
+    {onClear ? <button type="button" disabled={busy} onClick={onClear}><X size={14} />{clearLabel(count)}</button> : null}
+    {busy ? <LoaderCircle size={16} className="spinning" aria-label="Working" /> : null}
+  </div>;
+}
+
+/** Visit cards with ticks; the bulk bar shows once something is ticked. */
+function VisitGrid({ classifier, classes, visits, cameraName, timeZone, initialSelection, selectionKey, defaultClass, onTagged, mode = "tag", empty }) {
+  const [selected, setSelected] = useState(() => new Set());
+  const [busy, setBusy] = useState(null);
+  const [error, setError] = useState("");
+  // Why a card's last tag failed, by incident: shown on the card, where the click was.
+  const [cardErrors, setCardErrors] = useState(() => new Map());
+  // A new search (selectionKey) starts from its own selection; a reload, including
+  // the search run again after a tag, keeps the ticks of what is still listed, so a
+  // visit the user unticked as wrong is not ticked again behind their back.
+  const appliedSelection = useRef(undefined);
+  useEffect(() => {
+    if (initialSelection && selectionKey !== appliedSelection.current) {
+      appliedSelection.current = selectionKey;
+      setSelected(initialSelection(visits));
+      return;
+    }
+    const listed = new Set(visits.map((visit) => visit.incident_id));
+    setSelected((current) => new Set([...current].filter((id) => listed.has(id))));
+  }, [visits, initialSelection, selectionKey]);
+
+  async function run(objectIds, body, key, path = "tags") {
+    setBusy(key);
+    const bulk = key === "bulk";
+    const touched = bulk ? visits.filter((visit) => visit.objects.some((item) => objectIds.includes(item.object_id))) : visits.filter((visit) => visit.incident_id === key);
+    try {
+      const result = await tagObjects(classifier.key, objectIds, body, path);
+      // A visit still listed after an answer now pictures objects nobody ticked it
+      // for (those past its pictures, or one that failed): it starts unticked again.
+      const answered = new Set(touched.map((visit) => visit.incident_id));
+      setSelected((current) => new Set([...current].filter((id) => !answered.has(id))));
+      setCardErrors((current) => visitErrors(current, touched, result.failed));
+      setError(bulk && result.failed.length ? `${result.failed.length} could not be tagged: ${result.failed[0].detail}` : "");
+      await onTagged(result);
+    } catch (reason) {
+      if (bulk) setError(reason.message);
+      else setCardErrors((current) => new Map(current).set(key, reason.message));
+    } finally {
+      setBusy(null);
+    }
+  }
+  // "clear" removes tags; "ignored" lists ignored visits, and clearing stops ignoring them.
+  const clear = (objectIds, key) => (mode === "ignored" ? run(objectIds, { ignored: false }, key, "ignored") : run(objectIds, { clear: true }, key));
+  if (!visits.length) return <p className="settings-help">{empty}</p>;
+  // A new answer tags only what the cards picture; removing one reaches every object.
+  const chosen = selectedObjectIds(visits, selected, { pictured: mode === "tag" });
+  const count = visits.filter((visit) => selected.has(visit.incident_id)).length;
+  return <>
+    {count ? <BulkBar count={count} classifier={classifier} classes={classes} defaultClass={defaultClass} busy={busy === "bulk"}
+      onAll={() => setSelected(new Set(visits.map((visit) => visit.incident_id)))} onNone={() => setSelected(new Set())}
+      onTag={mode === "tag" ? (classKey) => run(chosen, tagBody(classKey), "bulk") : null}
+      onIgnore={mode === "tag" ? () => run(chosen, { ignored: true }, "bulk", "ignored") : null}
+      onClear={mode === "tag" ? null : () => clear(chosen, "bulk")}
+      clearLabel={(n) => (mode === "ignored" ? `Stop ignoring ${n}` : `Remove ${n} ${n === 1 ? "tag" : "tags"}`)} /> : null}
+    {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
+    <div className="classifier-grid">
+      {visits.map((visit) => {
+        const objects = mode === "tag" ? visitObjectIds(visit) : visit.objects.map((item) => item.object_id);
+        return <VisitCard key={visit.incident_id} visit={visit} classifier={classifier} classes={classes} cameraName={cameraName} timeZone={timeZone}
+          selected={selected.has(visit.incident_id)} busy={Boolean(busy)}
+          onToggle={() => setSelected((current) => {
+            const next = new Set(current);
+            if (next.has(visit.incident_id)) next.delete(visit.incident_id); else next.add(visit.incident_id);
+            return next;
+          })}
+          onTag={mode === "tag" ? (classKey) => run(objects, tagBody(classKey), visit.incident_id) : null}
+          onIgnore={mode === "tag" ? () => run(objects, { ignored: true }, visit.incident_id, "ignored") : null}
+          onClear={mode === "tag" ? null : () => clear(objects, visit.incident_id)}
+          clearLabel={mode === "ignored" ? "Stop ignoring" : "Remove tag"}
+          error={cardErrors.get(visit.incident_id) || ""} />;
+      })}
+    </div>
+  </>;
+}
+
+/** A paged listing that loads more as its end scrolls into view. */
+function usePagedListing(path) {
+  const [listing, setListing] = useState(null);
+  // Visits wanted so far: scrolling asks for more, fetched by offset in pages of
+  // at most MAX_PAGE, so every visit can be reached (a wrong tag past the newest
+  // hundred can still be found and removed).
+  const [wanted, setWanted] = useState(PAGE_SIZE);
+  const [error, setError] = useState("");
+  const sentinel = useRef(null);
+  const latest = useRef(0);
+  const load = useCallback(async () => {
+    const request = ++latest.current;
+    const separator = path.includes("?") ? "&" : "?";
+    try {
+      const pages = [];
+      for (let offset = 0; offset < wanted; offset += MAX_PAGE) {
+        const page = await call(`${path}${separator}limit=${Math.min(MAX_PAGE, wanted - offset)}&offset=${offset}`);
+        pages.push(page);
+        if (!page.has_more) break;
+      }
+      if (request !== latest.current) return; // a newer load (a tag, more scrolling) supersedes this one
+      setListing(mergeVisitPages(pages));
+      setError("");
+    } catch (reason) {
+      if (request === latest.current) setError(reason.message);
+    }
+  }, [path, wanted]);
+  useEffect(() => { void load(); }, [load]);
+  // Re-observed after every response, so a page that added no cards still asks for the next.
+  useEffect(() => {
+    const element = sentinel.current;
+    if (!element || !listing?.has_more) return undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) setWanted((current) => Math.max(current, listing.visits.length) + PAGE_SIZE);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [listing]);
+  const more = listing?.has_more ? <div ref={sentinel} className="people-more">Loading more…</div> : null;
+  return { listing, setListing, load, error, more };
+}
+
+// Tabs ----------------------------------------------------------------------
+
+function ReviewTab({ classifier, classes, cameraName, timeZone, onChanged, onCount }) {
+  const { listing, setListing, load, error, more } = usePagedListing(`/api/object-classifiers/${encodeURIComponent(classifier.key)}/review`);
+  useEffect(() => { onCount?.(listing ? listing.total : null); }, [listing, onCount]);
+  async function tagged(result) {
+    // The tagged cards go at once; the reload brings in the next ones.
+    setListing((current) => ({ ...current, visits: withoutTagged(current.visits, result.tagged) }));
+    onChanged(result.classifier);
+    await load();
+  }
+  return <section>
+    {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
+    {listing ? <VisitGrid classifier={classifier} classes={classes} visits={listing.visits} cameraName={cameraName} timeZone={timeZone}
+      onTagged={tagged} empty="Nothing to review. Use the search button on a class to find more." />
+      : <p className="settings-help">Loading…</p>}
+    {more}
+  </section>;
+}
+
+function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, request, onRequestConsumed }) {
+  const [query, setQuery] = useState(request?.query || "");
+  const [classKey, setClassKey] = useState(request?.classKey || "");
+  const [result, setResult] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  // Searches can overlap (Find more while one runs, a tag's search again): only
+  // the latest may show its results, or a stale query's visits would sit under
+  // the newer query and target class.
+  const latest = useRef(0);
+  const search = useCallback(async (text, { fresh = true } = {}) => {
+    const value = text.trim();
+    if (!value) return;
+    const request = ++latest.current;
+    setBusy(true);
+    try {
+      const found = await call("/api/semantic-search", {
+        method: "POST", body: { query: value, object_labels: classifier.labels, limit: SEARCH_LIMIT },
+      });
+      const ids = hitObservationIds(found.results, classifier.labels);
+      const grouped = ids.length
+        ? await call(`/api/object-classifiers/${encodeURIComponent(classifier.key)}/visits`, { method: "POST", body: { observation_ids: ids } })
+        : { visits: [] };
+      if (request !== latest.current) return;
+      // Already tagged or ignored: answered, so not offered again.
+      const { visits, hidden } = withoutAnswered(grouped.visits);
+      // A new search starts from its default ticks; the same one run again after
+      // a tag keeps the user's (selection stays the same key).
+      setResult((current) => ({ query: value, hits: ids.length, visits, hidden,
+        selection: fresh || !current ? request : current.selection }));
+      setError("");
+    } catch (reason) {
+      if (request === latest.current) setError(reason.message);
+    } finally {
+      if (request === latest.current) setBusy(false);
+    }
+  }, [classifier.key, classifier.labels]);
+  // "Find more" on the strip: search for that class at once, once per click (a tag
+  // refreshes the classifier, which must not repeat the search).
+  const searchRef = useRef(search);
+  searchRef.current = search;
+  useEffect(() => {
+    if (!request?.query) return;
+    setQuery(request.query);
+    setClassKey(request.classKey || "");
+    void searchRef.current(request.query);
+    // Once per click: a return to this tab must not run it again over a newer search.
+    onRequestConsumed?.();
+  }, [request, onRequestConsumed]);
+
+  async function tagged(tagResult) {
+    onChanged(tagResult.classifier);
+    await search(result.query, { fresh: false }); // the same hits again, each with its new tag
+  }
+  const target = classes.find((item) => item.key === classKey);
+  return <section>
+    <form className="classifier-search" onSubmit={(event) => { event.preventDefault(); setClassKey(""); void search(query); }}>
+      <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Describe it, e.g. a brown UPS truck" maxLength={500} aria-label="Smart Search" disabled={busy} />
+      <button type="submit" className="primary" disabled={busy || !query.trim()}><Search size={14} />Search</button>
+    </form>
+    {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
+    {busy ? <p className="classifier-summary" role="status"><LoaderCircle size={13} className="spinning" /> Searching…</p> : null}
+    {result ? <>
+      {busy ? null : <p className="classifier-summary">
+        {result.visits.length} to tag for “{result.query}”{result.hidden ? ` · ${result.hidden} already answered, hidden` : ""}
+        {tickedText(result.visits, target)}
+      </p>}
+      <VisitGrid classifier={classifier} classes={classes} visits={result.visits} cameraName={cameraName} timeZone={timeZone}
+        initialSelection={defaultSelection} selectionKey={result.selection} defaultClass={classKey} onTagged={tagged}
+        empty={result.hidden ? "Everything this search found is already tagged or ignored. Try other words." : "No visits matched. Try other words."} />
+    </> : null}
+  </section>;
+}
+
+/** Upload or remove a class's logo (PNG, JPEG, WebP or SVG up to 256 KB). */
+function LogoControl({ classifier, item, onChanged }) {
+  const input = useRef(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const path = `/api/object-classifiers/${encodeURIComponent(classifier.key)}/classes/${encodeURIComponent(item.key)}/logo`;
+  async function send(method, file = null) {
+    setBusy(true);
+    try {
+      const response = await fetch(path, { method, headers: file ? { "Content-Type": file.type || "application/octet-stream" } : undefined, body: file || undefined });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "The logo could not be saved."));
+      setError("");
+      onChanged(payload);
+    } catch (reason) {
+      setError(reason.message);
+    } finally {
+      setBusy(false);
+      if (input.current) input.current.value = "";
+    }
+  }
+  return <div className="classifier-logo-row">
+    {item.logo ? <img className="classifier-chip-picture logo" src={logoUrl(classifier.key, item.key, item.logo)} alt={`${item.label} logo`} /> : null}
+    <button type="button" disabled={busy} onClick={() => input.current?.click()}><Upload size={13} />{item.logo ? "Replace logo" : "Add logo"}</button>
+    {item.logo ? <button type="button" className="link-button" disabled={busy} onClick={() => void send("DELETE")}>Remove logo</button> : null}
+    <input ref={input} type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" hidden
+      onChange={(event) => { const file = event.target.files?.[0]; if (file) void send("PUT", file); }} />
+    {error ? <span className="classifier-card-error" role="alert"><CircleAlert size={13} /> {error}</span> : null}
+  </div>;
+}
+
+function TaggedTab({ classifier, classes, cameraName, timeZone, onChanged, classKey }) {
+  const base = `/api/object-classifiers/${encodeURIComponent(classifier.key)}`;
+  const ignored = classKey === IGNORED;
+  const path = ignored ? `${base}/ignored` : `${base}/tagged?class=${encodeURIComponent(classKey)}`;
+  const { listing, load, error, more } = usePagedListing(path);
+  if (ignored) {
+    return <section>
+      {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
+      {listing ? <VisitGrid classifier={classifier} classes={classes} visits={listing.visits} cameraName={cameraName} timeZone={timeZone} mode="ignored"
+        onTagged={async (result) => { onChanged(result.classifier); await load(); }} empty="Nothing is ignored. Ignore a visit you can't tell, to leave it out of review and training." />
+        : <p className="settings-help">Loading…</p>}
+      {more}
+    </section>;
+  }
+  const item = classes.find((entry) => entry.key === classKey);
+  return <section>
+    {item ? <LogoControl classifier={classifier} item={item} onChanged={onChanged} /> : null}
+    {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
+    {listing ? <VisitGrid classifier={classifier} classes={classes} visits={listing.visits} cameraName={cameraName} timeZone={timeZone} mode="clear"
+      onTagged={async (result) => { onChanged(result.classifier); await load(); }} empty={`Nothing is tagged with this yet. A class learns once it has tags from ${classifier.min_visits} visits at least 20 minutes apart.`} />
+      : <p className="settings-help">Loading…</p>}
+    {more}
+  </section>;
+}
+
+// Page ----------------------------------------------------------------------
+
+export function ClassifierPage({ timeZone, canEdit = true }) {
+  const [classifiers, setClassifiers] = useState([]);
+  const [selectedKey, setSelectedKey] = useState("");
+  const [tab, setTab] = useState("review");
+  const [searchRequest, setSearchRequest] = useState(null);
+  const [taggedClass, setTaggedClass] = useState(null);
+  const [reviewCount, setReviewCount] = useState(null);
+  const [error, setError] = useState("");
+  const [forbidden, setForbidden] = useState(false);
+  const cameraName = useCameraName();
+  const { selectedEvent, incidentPreviewLoading, openIncidentOverlay, closeIncidentOverlay } = useIncidentDetails();
+  const [previewError, setPreviewError] = useState("");
+  // The hook's functions are new each render; the cards get one stable opener.
+  const overlayRef = useRef({ openIncidentOverlay, closeIncidentOverlay });
+  overlayRef.current = { openIncidentOverlay, closeIncidentOverlay };
+  const openIncident = useCallback((incidentId) => {
+    setPreviewError("");
+    void overlayRef.current.openIncidentOverlay({ incident_id: incidentId, revision: 0 });
+  }, []);
+  // The stub is replaced by the incident once it loads; a failed load leaves the stub.
+  const previewReady = Boolean(selectedEvent?.events) && !incidentPreviewLoading;
+  useEffect(() => {
+    if (selectedEvent && !incidentPreviewLoading && !selectedEvent.events) {
+      closeIncidentOverlay();
+      setPreviewError("Could not open that incident.");
+    }
+  }, [selectedEvent, incidentPreviewLoading, closeIncidentOverlay]);
+
+  const load = useCallback(async () => {
+    try {
+      const listing = await call("/api/object-classifiers");
+      setClassifiers(listing.classifiers || []);
+      setError("");
+    } catch (reason) {
+      setForbidden(Boolean(reason.forbidden));
+      setError(reason.message);
+    }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const usable = classifiers.filter((item) => item.enabled);
+  const classifier = usable.find((item) => item.key === selectedKey) || usable[0] || null;
+  const classes = useMemo(() => (classifier?.classes || []).filter((item) => !item.archived), [classifier]);
+  const sections = classifierSections(usable);
+  const training = useTrainingStatus(classifier?.key || "", load);
+  const { poke } = training;
+  const onChanged = useCallback((updated) => {
+    if (updated) setClassifiers((current) => current.map((item) => (item.key === updated.key ? updated : item)));
+    poke(); // a tag schedules a retrain: show its countdown now
+  }, [poke]);
+
+  const consumeSearchRequest = useCallback(() => setSearchRequest(null), []);
+  const status = useTrainingControls({ classifier, training, timeZone }); // before any return: it holds hooks
+  if (!canEdit || forbidden) {
+    return <main className="people-page"><p className="settings-help" role="alert"><CircleAlert size={14} /> {error || "Only administrators can train classifiers."}</p></main>;
+  }
+  const shownTagged = taggedClass ?? classes[0]?.key ?? NOT_ANY;
+  const props = { classifier, classes, cameraName, timeZone, onChanged };
+  const tabLabel = (value, label) => (value === "review" && reviewCount ? `${label} · ${reviewCount}` : label);
+  return <main className="people-page classifier-page">
+    <header className="classifier-head">
+      <div className="classifier-title">
+        <h1>Classifier</h1>
+        {sections.length > 1 || sections[0]?.classifiers.length > 1 ? <nav className="classifier-sections" aria-label="Classifiers">
+          {sections.map((section) => <div key={section.label} className="classifier-section">
+            <span>{section.title}</span>
+            {section.classifiers.map((item) => <button type="button" key={item.key} className={item.key === classifier?.key ? "active" : ""}
+              aria-pressed={item.key === classifier?.key} onClick={() => { setSelectedKey(item.key); setTaggedClass(null); setSearchRequest(null); setReviewCount(null); }}>{item.name}</button>)}
+          </div>)}
+        </nav> : classifier ? <span className="classifier-crumb">{sections[0]?.title} › <strong>{classifier.name}</strong></span> : null}
+      </div>
+      {classifier && classifier.state !== "active" ? <p className="settings-help" role="status"><CircleAlert size={14} /> {classifier.state === "smart_search_off"
+        ? "Smart Search or object classifiers are turned off, so nothing is named until they are on again."
+        : "This classifier is turned off."}</p> : null}
+      {classifier ? <ProgressStrip classifier={classifier} named={training.status?.named} activeKey={tab === "tagged" ? shownTagged : null}
+        onFind={(chip) => { setSearchRequest({ query: chip.prompt, classKey: chip.key, at: Date.now() }); setTab("search"); }}
+        onShowTagged={(key) => { setTaggedClass(key); setTab("tagged"); }} /> : null}
+      <div className="classifier-toolbar">
+        <nav className="people-mode-tabs" aria-label="Classifier views">
+          {TABS.map(([value, label, Icon]) => <button type="button" key={value} className={tab === value ? "active" : ""} aria-pressed={tab === value} onClick={() => setTab(value)}>
+            <Icon size={15} />{tabLabel(value, label)}
+          </button>)}
+        </nav>
+        {status ? status.controls : null}
+      </div>
+      <TrainingBar bar={status ? status.bar : { kind: "idle", fraction: 0 }} />
+    </header>
+    {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
+    {previewError ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {previewError}</p> : null}
+    {selectedEvent && !previewReady ? <p className="settings-help" role="status"><LoaderCircle size={14} className="spinning" /> Opening the incident…</p> : null}
+    <OpenIncidentContext.Provider value={openIncident}>
+      {!classifier ? <p className="settings-help">No classifier is set up.</p>
+        : tab === "review" ? <ReviewTab key={classifier.key} {...props} onCount={setReviewCount} />
+          : tab === "search" ? <SearchTab key={classifier.key} {...props} request={searchRequest} onRequestConsumed={consumeSearchRequest} />
+            : <TaggedTab key={`${classifier.key}:${shownTagged}`} {...props} classKey={shownTagged} />}
+    </OpenIncidentContext.Provider>
+    {previewReady ? <EventOverlay livePreview cameraNameById={{ get: cameraName }} event={selectedEvent} events={[selectedEvent]}
+      timeZone={timeZone} canCorrectIncident={canEdit} onClose={closeIncidentOverlay} onSelect={() => {}} onRefresh={() => {}} /> : null}
+  </main>;
+}

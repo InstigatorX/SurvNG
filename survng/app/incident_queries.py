@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, HTTPException, Body, Request
+from fastapi import APIRouter, HTTPException, Body, Query, Request
 from .event_store.scenes import SceneConflict, filter_values
 from .image_cache import image_version, revalidated_image_response
 from .incident_utils import snapshot_media_type
@@ -32,6 +32,10 @@ from .identity_projection import apply_incident_identities
 from .incident_titles import IncidentTitleGenerator
 from .manager import AppManager
 from .manager_access import ManagerAccessCoordinator, manager_generation_lease
+
+# Object class filter values per search: each is a sizeable SQL clause, and
+# past a few hundred SQLite refuses the query (a classifier has at most 64 classes).
+MAX_OBJECT_CLASS_VALUES = 128
 
 
 LOGGER = logging.getLogger(__name__)
@@ -453,6 +457,7 @@ class IncidentQueryService:
         min_confidence: float = 0.0,
         compact: bool = False,
         review: str = "",
+        object_class: str = "",
     ) -> dict[str, Any]:
         if review not in {"", "all", "reviewed", "unreviewed"}:
             raise HTTPException(status_code=422, detail="review must be reviewed, unreviewed or all")
@@ -465,6 +470,13 @@ class IncidentQueryService:
             filters["min_confidence"] = min(float(min_confidence), 1.0)
         if review in {"reviewed", "unreviewed"}:
             filters["review"] = review
+        if object_class:
+            # classifier:class, several separated by commas (any matches). Each
+            # value is a sizeable SQL clause: past a few hundred SQLite refuses
+            # the query, so the list is bounded (a classifier has at most 64 classes).
+            if len(filter_values(object_class)) > MAX_OBJECT_CLASS_VALUES:
+                raise HTTPException(status_code=422, detail=f"at most {MAX_OBJECT_CLASS_VALUES} object_class values")
+            filters["object_class"] = object_class
         # One id, or several separated by commas; an incident with any of them matches.
         selected_person_id = _person_ids(person_id)
         bounded_limit = max(1, min(limit, 100))
@@ -775,6 +787,7 @@ def create_incident_query_router(
         min_confidence: float = 0.0,
         compact: bool = False,
         review: str = "",
+        object_class: str = "",
     ) -> dict[str, Any]:
         return with_manager(
             lambda active: service.search(
@@ -792,6 +805,7 @@ def create_incident_query_router(
                 min_confidence=min_confidence,
                 compact=compact,
                 review=review,
+                object_class=object_class,
             )
         )
 
@@ -978,6 +992,43 @@ def create_incident_query_router(
             })
             return service.with_faces(active, [result])[0]
         return with_manager(correct)
+
+    def _object_class_tag(incident_id: str, object_id: str, classifier: str, class_key: str | None,
+                          revision: Any, clear: bool) -> dict[str, Any]:
+        from .object_classes.routes import tag_object_class
+
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+            raise HTTPException(status_code=422, detail="expected_revision is required")
+        if not isinstance(classifier, str) or not classifier:
+            raise HTTPException(status_code=422, detail="classifier is required")
+        if class_key is not None and not isinstance(class_key, str):
+            raise HTTPException(status_code=422, detail="class must be a class key or null")
+        def tag(active):
+            new_revision = tag_object_class(active, incident_id, object_id, classifier, class_key or None,
+                                            revision, clear=clear)
+            incident = active.events.scene_incident(incident_id)
+            if incident is None:
+                raise HTTPException(status_code=404, detail="incident was not found")
+            active.state_events.publish("incident", {
+                "incident_id": incident["id"], "revision": new_revision,
+                "updated": True, "reason": "operator_correction",
+            })
+            return service.with_faces(active, [incident])[0]
+        return with_manager(tag)
+
+    @router.post("/api/incidents/{incident_id}/objects/{object_id}/class")
+    def tag_object_class_route(incident_id: str, object_id: str, body: dict[str, Any] = Body(...)):
+        # {"classifier", "class": key | null ("Not any of these"), "expected_revision"}
+        if "class" not in body:
+            # A missing or misnamed field must not train "Not any of these".
+            raise HTTPException(status_code=422, detail="class is required: a class key, or null for Not any of these")
+        return _object_class_tag(incident_id, object_id, body.get("classifier"), body.get("class"),
+                                 body.get("expected_revision"), False)
+
+    @router.delete("/api/incidents/{incident_id}/objects/{object_id}/class")
+    def clear_object_class_route(incident_id: str, object_id: str, classifier: str = Query(...),
+                                 expected_revision: int = Query(..., ge=0)):
+        return _object_class_tag(incident_id, object_id, classifier, None, expected_revision, True)
 
     titles = IncidentTitleGenerator()
 
