@@ -92,8 +92,12 @@ def test_confidence_floor_filters_incident_search(tmp_path):
     # A label and a floor must hold for the same observation.
     assert store.count_scene_incidents(object_label='car', min_confidence=.58) == 1
     assert store.count_scene_incidents(object_label='car', min_confidence=.8) == 0
-    assert len(store.list_scene_incident_cards(min_confidence=.8)) == 1
-    assert len(store.list_scene_incidents(min_confidence=.8, summary_only=True)) == 1
+    assert len(store.list_scene_incident_cards(event_type='object', min_confidence=.8)) == 1
+    assert len(store.list_scene_incidents(event_type='object', min_confidence=.8, summary_only=True)) == 1
+    # Objects and motion together: the floor sorts detections and leaves
+    # motion-only incidents, which have no confidence, in the list.
+    assert store.count_scene_incidents(event_type='all', min_confidence=.8) == 2
+    assert len(store.list_scene_incident_cards(min_confidence=.8)) == 2
     # Several labels: any one of them matches, and blanks are ignored.
     add(store, 4000, [observation(4000, 'dog', confidence=.7, temporal_observations=2)])
     assert store.count_scene_incidents(object_label='car') == 2

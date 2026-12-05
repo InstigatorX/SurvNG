@@ -1429,8 +1429,13 @@ class EventStoreSceneMixin:
             args.extend(labels)
             if floor>0:
                 args.append(floor)
-        elif floor>0:
+        elif floor>0 and event_type=="object":
             clauses.append("exists("+observed+confident+")")
+            args.append(floor)
+        elif floor>0:
+            # Objects and motion together: the floor applies to incidents with
+            # detections; motion-only incidents have no confidence to compare.
+            clauses.append("(not exists("+observed+") or exists("+observed+confident+"))")
             args.append(floor)
         zones=chosen(zone)
         if zones:
@@ -1459,15 +1464,26 @@ class EventStoreSceneMixin:
         return ("coalesce(s.label_override,(select json_extract(first.payload_json,'$.label') from scene_observations first "
                 "where first.object_id=o.object_id order by first.captured_epoch,first.id limit 1))")
 
-    def scene_incident_facets(self, *, start_epoch=None, end_epoch=None):
+    def scene_incident_facets(self, *, start_epoch=None, end_epoch=None, camera_id="", object_label=""):
+        """Cameras, labels and zones of the incidents in a window.
+
+        Cameras and labels cover the whole window, so a choice never hides its
+        alternatives. Zones narrow to the chosen cameras and labels: the zones
+        of those cameras, in incidents with those labels.
+        """
         key = (
             None if start_epoch is None else float(start_epoch),
             None if end_epoch is None else float(end_epoch),
+            tuple(filter_values(camera_id)),
+            tuple(filter_values(object_label)),
         )
         cache = getattr(self, "_scene_facet_cache", None)
         if isinstance(cache, dict) and key in cache:
             return {name: list(values) for name, values in cache[key].items()}
         result = self._query_scene_incident_facets(start_epoch=start_epoch, end_epoch=end_epoch)
+        if key[2] or key[3]:
+            result = {**result, "zones": self._query_scene_incident_zones(
+                start_epoch=start_epoch, end_epoch=end_epoch, camera_id=camera_id, object_label=object_label)}
         if not isinstance(cache, dict):
             cache = {}
             self._scene_facet_cache = cache
@@ -1503,6 +1519,25 @@ class EventStoreSceneMixin:
             labels=[r[0] for r in conn.execute("select value from scene_facet_labels order by value") if r[0]]
             zones=[r[0] for r in conn.execute("select value from scene_facet_zones order by value") if r[0]]
         return {"camera_ids":cameras,"labels":labels,"zones":zones,"object_classes":self.object_class_facet_values()}
+
+    def _query_scene_incident_zones(self, *, start_epoch=None, end_epoch=None, camera_id="", object_label=""):
+        where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,object_label=object_label)
+        cameras=filter_values(camera_id)
+        # Only the chosen cameras' episodes: a cross-camera incident does not
+        # offer the zones of a camera that was not chosen.
+        on_camera=(" where p.camera_id in ("+",".join("?"*len(cameras))+")") if cameras else ""
+        with self._connect() as conn:
+            return [r[0] for r in conn.execute(
+                "with scoped as materialized (select i.id from scene_incidents i where "+where+") , "
+                "episodes as materialized (select p.id from scoped cross join scene_episodes p on p.incident_id=scoped.id"+on_camera+") "
+                "select distinct z.zone from episodes p cross join scene_observation_zones z on z.episode_id=p.id "
+                "where z.zone!='' order by z.zone", (*args, *cameras)) if r[0]]
+
+    def scene_incident_start_epochs(self, **filters):
+        """When each matching incident starts, for counting them per day."""
+        where,args=self._scene_query_where(**filters)
+        with self._connect() as conn:
+            return [float(row[0]) for row in conn.execute("select i.start_epoch from scene_incidents i where "+where,args)]
 
     def count_scene_incidents(self, **filters):
         where,args=self._scene_query_where(**filters)
