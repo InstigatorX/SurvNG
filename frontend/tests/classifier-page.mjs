@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   IGNORED, addProgressSample, classifierSections, countdownText, liveStatus, trainingBar, visitCrops, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
-  selectedObjectIds, timeLeftText, trainingStatusLine, visitErrors, visitState, withoutAnswered, withoutTagged,
+  selectedObjectIds, timeLeftText, trainingStatusLine, visitErrors, visitObjectIds, visitState, withoutAnswered, withoutTagged,
 } from "../src/classifierPage.mjs";
 
 const CLASSES = [{ key: "ups", label: "UPS" }, { key: "fedex", label: "FedEx" }];
@@ -22,7 +22,7 @@ assert.equal(notLabel({ name: "Animal" }), "Not an animal");
 assert.equal(notLabel({}), "None of these");
 
 // One line per visit: tag, then class, then hint; the guess is the one-click answer.
-const object = (extra) => ({ object_id: "a", tag: null, class: null, status: null, ...extra });
+const object = (extra) => ({ object_id: "a", tag: null, class: null, status: null, crops: [{ observation_id: `${extra.object_id || "a"}-1` }], ...extra });
 assert.deepEqual(visitState({ objects: [object({ tag: "ups" })] }, CLASSES, DELIVERY), { kind: "tagged", key: "ups", guess: null, text: "Tagged UPS" });
 assert.equal(visitState({ objects: [object({ tag: "" })] }, CLASSES, DELIVERY).text, "Tagged: not a delivery vehicle");
 assert.deepEqual(visitState({ objects: [object({ class: "fedex", status: "automatic" })] }, CLASSES).text, "Probably FedEx");
@@ -113,15 +113,22 @@ assert.deepEqual([...errors], [["i9", "old"], ["i1", "Could not tag: this object
 assert.deepEqual([...visitErrors(errors, [visits[0]], [])], [["i9", "old"]]);
 
 // Search shows only what is still to answer: tagged and ignored objects go, and so do emptied visits.
+// The server marks a visit answered when any of its objects has an answer, as it does for "mixed".
 const answered = withoutAnswered([
   { incident_id: "fresh", objects: [object({ object_id: "a" })] },
-  { incident_id: "mixed", objects: [object({ object_id: "b", tag: "ups" }), object({ object_id: "c" })] },
-  { incident_id: "tagged", objects: [object({ object_id: "d", tag: "" })] },
-  { incident_id: "ignored", objects: [object({ object_id: "e", ignored: true })] },
-  { incident_id: "sibling", answered: true, objects: [object({ object_id: "f" })] }, // another object was tagged
+  { incident_id: "mixed", answered: true, objects: [object({ object_id: "b", tag: "ups" }), object({ object_id: "c" })] },
+  { incident_id: "tagged", answered: true, objects: [object({ object_id: "d", tag: "" })] },
+  { incident_id: "ignored", answered: true, objects: [object({ object_id: "e", ignored: true })] },
+  // Another object of the incident (perhaps a different vehicle) was tagged: this one stays taggable.
+  { incident_id: "sibling", answered: true, objects: [object({ object_id: "f" })] },
 ]);
-assert.deepEqual(answered.visits.map((visit) => [visit.incident_id, visit.objects.map((item) => item.object_id)]), [["fresh", ["a"]], ["mixed", ["c"]]]);
-assert.equal(answered.hidden, 3);
+assert.deepEqual(answered.visits.map((visit) => [visit.incident_id, visit.objects.map((item) => item.object_id)]),
+  [["fresh", ["a"]], ["mixed", ["c"]], ["sibling", ["f"]]]);
+assert.equal(answered.hidden, 2);
+// ...but only a visit with no answer anywhere starts ticked for a bulk tag.
+assert.deepEqual([...defaultSelection(answered.visits)], ["fresh"]);
+assert.equal(visitState(answered.visits[2], CLASSES).text, "Another object here is answered");
+assert.equal(visitState({ ...answered.visits[2], hint: "ups" }, CLASSES).text, "Looks like UPS · another object here is answered");
 
 // The bar: countdown fills toward the retrain, then training, re-walk progress, done.
 assert.deepEqual(trainingBar({ state: "idle", training_in: 90, training_delay: 120 }), { kind: "wait", fraction: 0.25 });
@@ -141,5 +148,10 @@ const crop = (id) => ({ observation_id: id });
 assert.deepEqual(visitCrops({ objects: [{ crops: [crop("a1"), crop("a2"), crop("a3")] }, { crops: [crop("b1")] }] }).map((item) => item.observation_id),
   ["a1", "b1", "a2", "a3"]);
 assert.equal(visitCrops({ objects: [{ crops: Array.from({ length: 9 }, (_, n) => crop(n)) }] }).length, 4);
+// A card's answer applies only to the objects it pictures: a fifth object waits to be shown.
+const crowded = { incident_id: "busy", objects: ["p", "q", "r", "s", "t"].map((id) => ({ object_id: id, crops: [crop(`${id}1`), crop(`${id}2`)] })) };
+assert.deepEqual(visitObjectIds(crowded), ["p", "q", "r", "s"]);
+assert.deepEqual(selectedObjectIds([crowded], new Set(["busy"])), ["p", "q", "r", "s"]);
+assert.deepEqual(visitObjectIds({ objects: [{ object_id: "u", crops: [crop("u1"), crop("u2")] }, { object_id: "v", crops: [crop("v1")] }] }), ["u", "v"]);
 
 console.log("classifier page tests passed");

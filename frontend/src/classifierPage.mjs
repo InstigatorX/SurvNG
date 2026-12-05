@@ -37,26 +37,66 @@ export function visitState(visit, classes, classifier = null) {
     return { kind: "tagged", key: tagged.tag, guess: null, text: tagged.tag ? `Tagged ${name(tagged.tag)}` : `Tagged: ${notLabel(classifier).toLowerCase()}` };
   }
   if (objects.some((item) => item.ignored)) return { kind: "ignored", key: null, guess: null, text: "Ignored" };
+  // Another object of the visit has an answer: maybe this same vehicle, maybe not.
+  const other = visit?.answered ? "another object here is answered" : "";
+  const withOther = (state) => (other ? { ...state, text: state.text ? `${state.text} · ${other}` : other.charAt(0).toUpperCase() + other.slice(1) } : state);
   const named = objects.find((item) => item.class && labels.has(item.class));
   if (named) {
-    return { kind: "named", key: named.class, guess: named.class, text: named.status === "confirmed" ? `Named ${name(named.class)}` : `Probably ${name(named.class)}` };
+    return withOther({ kind: "named", key: named.class, guess: named.class, text: named.status === "confirmed" ? `Named ${name(named.class)}` : `Probably ${name(named.class)}` });
   }
-  if (visit?.hint && labels.has(visit.hint)) return { kind: "hint", key: visit.hint, guess: visit.hint, text: `Looks like ${name(visit.hint)}` };
-  return { kind: "none", key: null, guess: null, text: "" };
+  if (visit?.hint && labels.has(visit.hint)) return withOther({ kind: "hint", key: visit.hint, guess: visit.hint, text: `Looks like ${name(visit.hint)}` });
+  return withOther({ kind: "none", key: null, guess: null, text: "" });
 }
 
-/** Visits a search starts with ticked: those not tagged or ignored yet, so an answer is never replaced by accident. */
+const hasAnswer = (item) => (item.tag !== null && item.tag !== undefined) || Boolean(item.ignored);
+
+/**
+ * Visits a search starts with ticked: none of their objects answered yet, so an
+ * answer is never replaced by accident. A visit where another object has an
+ * answer (``answered``: perhaps the same vehicle) is left for a deliberate tick.
+ */
 export function defaultSelection(visits) {
-  return new Set((visits || []).filter((visit) => !(visit.objects || []).some((item) => (item.tag !== null && item.tag !== undefined) || item.ignored))
+  return new Set((visits || []).filter((visit) => !visit.answered && !(visit.objects || []).some(hasAnswer))
     .map((visit) => visit.incident_id));
 }
 
-/** Object ids of the selected visits, once each. */
+/** Up to ``count`` pictures of a visit, across its objects, largest first per object. */
+export function visitCrops(visit, count = 4) {
+  return pictured(visit, count).crops;
+}
+
+/**
+ * Object ids a card's answer applies to: those with a picture on the card. A
+ * visit with more objects than pictures leaves the rest for after the tag,
+ * when they are listed again; nothing is tagged unseen.
+ */
+export function visitObjectIds(visit, count = 4) {
+  return pictured(visit, count).objectIds;
+}
+
+function pictured(visit, count) {
+  const crops = [];
+  const objectIds = [];
+  const objects = visit?.objects || [];
+  const lists = objects.map((item) => [...(item.crops || [])]);
+  // One from each object in turn, so a second vehicle is not pushed out by the first.
+  while (crops.length < count && lists.some((list) => list.length)) {
+    lists.forEach((list, position) => {
+      if (!list.length || crops.length >= count) return;
+      crops.push(list.shift());
+      const id = objects[position].object_id;
+      if (!objectIds.includes(id)) objectIds.push(id);
+    });
+  }
+  return { crops, objectIds };
+}
+
+/** Object ids the selected visits' pictures show, once each (what a bulk tag applies to). */
 export function selectedObjectIds(visits, selected) {
   const ids = [];
   for (const visit of visits || []) {
     if (!selected?.has(visit.incident_id)) continue;
-    for (const item of visit.objects || []) if (!ids.includes(item.object_id)) ids.push(item.object_id);
+    for (const id of visitObjectIds(visit)) if (!ids.includes(id)) ids.push(id);
   }
   return ids;
 }
@@ -181,18 +221,17 @@ export function visitErrors(current, touchedVisits, failed) {
 }
 
 /**
- * Search results without what is already answered: a visit goes when the server
- * says another of its objects is tagged or ignored (``answered``: the same
- * vehicle on another camera, or a split track); otherwise objects tagged or
- * ignored are dropped, and a visit with nothing left goes. ``hidden`` counts the
- * visits that went.
+ * Search results without what is already answered: objects tagged or ignored are
+ * dropped, and a visit with nothing left goes. A visit whose other objects are
+ * answered (``answered``) keeps its unanswered ones: they may be a different
+ * vehicle, so they stay taggable (defaultSelection leaves them unticked).
+ * ``hidden`` counts the visits that went.
  */
 export function withoutAnswered(visits) {
-  const answered = (item) => (item.tag !== null && item.tag !== undefined) || Boolean(item.ignored);
   const kept = [];
   let hidden = 0;
   for (const visit of visits || []) {
-    const objects = visit.answered ? [] : (visit.objects || []).filter((item) => !answered(item));
+    const objects = (visit.objects || []).filter((item) => !hasAnswer(item));
     if (objects.length) kept.push(objects.length === (visit.objects || []).length ? visit : { ...visit, objects });
     else hidden += 1;
   }
@@ -229,13 +268,3 @@ export function trainingBar(status) {
   return { kind: "done", fraction: 1 };
 }
 
-/** Up to ``count`` pictures of a visit, across its objects, largest first per object. */
-export function visitCrops(visit, count = 4) {
-  const crops = [];
-  const lists = (visit?.objects || []).map((item) => [...(item.crops || [])]);
-  // One from each object in turn, so a second vehicle is not pushed out by the first.
-  while (crops.length < count && lists.some((list) => list.length)) {
-    for (const list of lists) if (list.length && crops.length < count) crops.push(list.shift());
-  }
-  return crops;
-}

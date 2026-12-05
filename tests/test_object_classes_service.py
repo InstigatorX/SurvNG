@@ -444,5 +444,67 @@ class ObjectClassServiceTest(unittest.TestCase):
         self.assertIsNone(self.service.training_status(1)["training_in"])
         self.assertEqual(self.service.training_status(1)["scoring"], {"done": True, "fraction": 1.0})
 
+    # Regressions: deleted classifiers, the loop's waits, per-classifier countdowns.
+
+    def delivery_id(self):
+        return next(int(row["id"]) for row, _ in self.store.object_classifier_rows() if row["key"] == "delivery_vehicle")
+
+    def test_a_classifier_deleted_before_the_reload_breaks_no_other_write(self):
+        other = self.store.create_object_classifier({
+            "key": "trucks", "name": "Trucks", "labels": ["car"], "classes": [{"key": "dhl", "label": "DHL"}]})
+        self.service.run_once()  # loads both classifiers
+        self.assertTrue(self.store.delete_object_classifier("delivery_vehicle"))
+        event = self.add()
+        self.index_event(event, self.fedex())
+        self.service.run_once()  # still scores with the deleted one: its rows are dropped, not fatal
+        self.assertNotEqual(self.service.state, "error")
+        observation = self.observations(event)[0]
+        self.assertEqual(set(self.store.object_crop_results([observation])), {(observation, other)})
+
+    def run_counting(self, service, seconds=0.5, writes=1):
+        calls = []
+        real = service.run_once
+
+        def counted():
+            calls.append(time.monotonic())
+            return real()
+        service.run_once = counted
+        service.start()
+        self.addCleanup(service.stop)
+        for count in range(writes):  # woken events the pass never drains, each setting _wake
+            event = self.add(seconds=count)
+            self.index_event(event, self.fedex())
+            time.sleep(seconds / writes)
+        service.stop()
+        return calls
+
+    def test_loop_waits_while_scoring_cannot_run(self):
+        self.search.identity = None  # Smart Search not loaded: woken events and a due refresh stay
+        service = ObjectClassificationService(
+            events=self.store, semantic_index=self.index, semantic_search=lambda: self.search,
+            enabled=lambda: True, storage_dir=self.root, read_frame=lambda path: None)
+        calls = self.run_counting(service)
+        self.assertEqual(service.state, "stopped")
+        self.assertLessEqual(len(calls), 3, "the loop spun while Smart Search was not loaded")
+
+    def test_loop_pauses_after_a_failed_pass_despite_woken_events(self):
+        service = ObjectClassificationService(
+            events=self.store, semantic_index=self.index, semantic_search=lambda: self.search,
+            enabled=lambda: True, storage_dir=self.root, read_frame=lambda path: None)
+        service._tail_walk = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("bad blob"))
+        calls = self.run_counting(service, writes=10)  # indexing goes on while every pass fails
+        self.assertLessEqual(len(calls), 2, "a persistent failure re-ran at once")
+        self.assertIn("bad blob", service.last_error)
+
+    def test_only_the_tagged_classifiers_page_counts_down(self):
+        self.service.run_once()  # the first load takes the refresh due for every classifier
+        self.assertIsNone(self.service.training_status(self.delivery_id())["training_in"])
+        self.service.request_refresh(classifier_id=self.delivery_id())
+        self.assertGreater(self.service.training_status(self.delivery_id())["training_in"], 100)
+        self.assertIsNone(self.service.training_status(self.delivery_id() + 1)["training_in"])
+        self.service.request_refresh(delay=service_module.EDIT_REFRESH_DELAY_SECONDS)  # an edit: every page
+        self.assertLessEqual(self.service.training_status(self.delivery_id() + 1)["training_in"], 5.0)
+
+
 if __name__ == "__main__":
     unittest.main()

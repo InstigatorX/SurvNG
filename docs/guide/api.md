@@ -342,7 +342,7 @@ once. A visit is an incident, with the classifier's objects in it:
 | POST | `/api/object-classifiers/{key}/tags` | `{"class": key or null, "clear": false, "objects": [object_id, ...]}`, up to 100 objects |
 | GET | `/api/object-classifiers/crops/{observation_id}` | An object's picture as JPEG |
 | GET | `/api/object-classifiers/{key}/status` | Training status for the page's status line |
-| POST | `/api/object-classifiers/{key}/train` | Retrain on the tags now instead of after the 2-minute pause; answers the status |
+| POST | `/api/object-classifiers/{key}/train` | Retrain on the tags now instead of after the 2-minute pause; answers the status (409 while Smart Search or object classifiers are off or loading) |
 | GET | `/api/object-classifiers/{key}/classes/{class}/logo` | The class's logo image |
 | PUT | `/api/object-classifiers/{key}/classes/{class}/logo` | Upload a logo: the request body is a PNG, JPEG, WebP or SVG image, up to 256 KB |
 | DELETE | `/api/object-classifiers/{key}/classes/{class}/logo` | Remove the logo |
@@ -351,7 +351,9 @@ once. A visit is an incident, with the classifier's objects in it:
 
 Each visit is `{incident_id, start_epoch, end_epoch, camera_ids, hint,
 hint_score, answered, objects}`. `answered` is true when any object of the
-incident is tagged or ignored for the classifier, including objects not listed. Each object is `{object_id, crops, tag, class,
+incident is tagged or ignored for the classifier, including objects not listed: perhaps the
+same vehicle, perhaps another, so the page keeps the visit's unanswered objects but does not
+tick it for a bulk tag. Each object is `{object_id, crops, tag, class,
 status, hint, hint_score}`, where `tag` is null when the object is untagged
 and `""` for "Not any of these". A bulk tag needs no `expected_revision`. It
 answers with `tagged` (object ids), `failed` (`{object_id, detail}`) and the
@@ -364,8 +366,9 @@ classifier in the list carries `ignored: {visits}`. The ignore route answers
 like a bulk tag.
 
 The status answers `{state, training_in, training_delay, scoring, trained_at, named}`.
-`training_in` is the number of seconds until new tags are trained on, or null
-when nothing waits. `scoring` is `{done, fraction}` for the re-walk of past
+`training_in` is the number of seconds until this classifier's new tags are
+trained on, or null when nothing of this classifier waits. Tags wait for a
+2-minute pause in tagging; a classifier edit applies after 5 seconds. `scoring` is `{done, fraction}` for the re-walk of past
 crops (estimated by embedding id), or null before the classifier is prepared.
 `named` counts the objects the classifier names per class, without tags, and
 is refreshed at most once a minute.

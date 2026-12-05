@@ -5,9 +5,10 @@ mutating routes (``security.required_api_scope``).
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
-import hashlib
 import re
 import threading
 import time
@@ -19,7 +20,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator
 
 from .model import MIN_VISITS, OTHER, spec_from_rows, visit_count
-from .service import REFRESH_DELAY_SECONDS
+from .service import EDIT_REFRESH_DELAY_SECONDS, REFRESH_DELAY_SECONDS
 
 LOGGER = logging.getLogger(__name__)
 _KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -40,6 +41,11 @@ _LOGO_HEADERS = {"Content-Security-Policy": "default-src 'none'; img-src data:; 
                  "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400"}
 
 
+# What may come before an SVG's root element: an XML declaration, comments,
+# processing instructions and a DOCTYPE (editors write all of these).
+_SVG_PROLOG = re.compile(rb"\s*(?:<\?.*?\?>|<!--.*?-->|<!doctype[^>]*>)", re.DOTALL)
+
+
 def _logo_type(data: bytes) -> str | None:
     """The image type of an uploaded logo, from its bytes; None if not an accepted image."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -48,8 +54,13 @@ def _logo_type(data: bytes) -> str | None:
         return "image/jpeg"
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
-    head = data[:2048].lstrip().lower()
-    if (head.startswith(b"<svg") or head.startswith(b"<?xml")) and b"<svg" in head:
+    text = data.removeprefix(b"\xef\xbb\xbf").lower()
+    position = 0
+    while match := _SVG_PROLOG.match(text, position):
+        if match.end() == position:
+            break
+        position = match.end()
+    if text[position:].lstrip().startswith(b"<svg"):
         return "image/svg+xml"
     return None
 
@@ -159,9 +170,10 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
         return getattr(active, "object_classes", None)
 
     def refresh(active: Any) -> None:
+        """A classifier edit: scoring under the old definition ends after a short settle."""
         job = service(active)
         if job is not None:
-            job.request_refresh()
+            job.request_refresh(delay=EDIT_REFRESH_DELAY_SECONDS)
 
     def describe(active: Any) -> list[dict[str, Any]]:
         job = service(active)
@@ -282,6 +294,10 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
         job = service(active)
         if job is None:
             raise HTTPException(status_code=503, detail="object classification is not running")
+        if not job.ready:
+            # A refresh it cannot take would sit due, and the page would show
+            # training that never starts.
+            raise HTTPException(status_code=409, detail="training waits until Smart Search and object classifiers are on and loaded")
         job.request_refresh(delay=0.0)
         return training_status(key)
 
@@ -440,21 +456,32 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
     @router.put("/api/object-classifiers/{key}/classes/{class_key}/logo")
     async def upload_class_logo(key: str, class_key: str, request: Request) -> dict[str, Any]:
         """The request body is the image itself (PNG, JPEG, WebP or SVG, up to 256 KB)."""
+        too_large = HTTPException(status_code=413, detail="the logo must be 256 KB or smaller")
         declared = request.headers.get("content-length", "")
         if declared.isdigit() and int(declared) > MAX_LOGO_BYTES:
-            raise HTTPException(status_code=413, detail="the logo must be 256 KB or smaller")
-        data = await request.body()
+            raise too_large
+        # Counted as it arrives: a chunked body has no length to check first.
+        received = bytearray()
+        async for chunk in request.stream():
+            received.extend(chunk)
+            if len(received) > MAX_LOGO_BYTES:
+                raise too_large
+        data = bytes(received)
         if not data:
             raise HTTPException(status_code=422, detail="send the logo image as the request body")
-        if len(data) > MAX_LOGO_BYTES:
-            raise HTTPException(status_code=413, detail="the logo must be 256 KB or smaller")
         content_type = _logo_type(data)
         if content_type is None:
             raise HTTPException(status_code=415, detail="the logo must be a PNG, JPEG, WebP or SVG image")
-        active = manager()
-        if not active.events.set_object_class_logo(key, class_key, content_type, data):
-            raise HTTPException(status_code=404, detail="class was not found")
-        return _one(describe(active), key)
+
+        def store() -> dict[str, Any]:
+            # The store's lock and SQLite wait, and describe()'s reads, belong
+            # off the event loop, like the sync routes that run in the threadpool.
+            active = manager()
+            if not active.events.set_object_class_logo(key, class_key, content_type, data):
+                raise HTTPException(status_code=404, detail="class was not found")
+            return _one(describe(active), key)
+
+        return await asyncio.to_thread(store)
 
     @router.delete("/api/object-classifiers/{key}/classes/{class_key}/logo")
     def remove_class_logo(key: str, class_key: str) -> dict[str, Any]:
@@ -515,7 +542,9 @@ def tag_object_class(
     if outcome == "not_applicable":
         raise HTTPException(status_code=422, detail="this classifier does not apply to the object's label")
     if job is not None:
-        job.request_refresh()
+        # Tags settle into a retrain once the tagging session pauses; only this
+        # classifier's page counts down to it.
+        job.request_refresh(classifier_id=spec.id)
     return revision
 
 

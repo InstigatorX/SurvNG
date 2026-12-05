@@ -256,6 +256,35 @@ class ObjectClassRoutesTest(unittest.TestCase):
         self.assertIsNone(next(c for c in removed["classes"] if c["key"] == "ups")["logo"])
         self.assertEqual(self.client.get(url).status_code, 404)
 
+    def test_train_now_waits_for_a_ready_service_and_edits_apply_soon(self):
+        job = self.manager.object_classes
+        job._enabled = lambda: False
+        body = self.client.post("/api/object-classifiers/delivery_vehicle/train")
+        self.assertEqual(body.status_code, 409, body.text)  # a refresh it cannot take would sit due
+        job._enabled = lambda: True
+        job._search = lambda: SimpleNamespace(current_identity=lambda: None)
+        self.assertEqual(self.client.post("/api/object-classifiers/delivery_vehicle/train").status_code, 409)
+        # A classifier edit settles for seconds, not the tags' 2-minute pause.
+        self.assertEqual(self.client.patch("/api/object-classifiers/delivery_vehicle", json={"name": "Deliveries"}).status_code, 200)
+        self.assertLessEqual(job.training_status(1)["training_in"], 5.0)
+
+    def test_class_logo_size_is_counted_as_it_arrives_and_svg_prologs_are_accepted(self):
+        url = "/api/object-classifiers/delivery_vehicle/classes/ups/logo"
+
+        def chunks():  # no Content-Length: sent chunked
+            for _ in range(80):
+                yield b"\0" * 4096
+        self.assertEqual(self.client.put(url, content=chunks()).status_code, 413)
+        rect = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>'
+        for svg in (b"\xef\xbb\xbf" + rect, b"<!-- Generator: an editor -->\n" + rect,
+                    b'<?xml version="1.0"?>\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x.dtd">\n' + rect,
+                    b'<?xml version="1.0"?><!--' + b"m" * 4000 + b"-->" + rect):
+            body = self.client.put(url, content=svg)
+            self.assertEqual(body.status_code, 200, (svg[:40], body.text))
+            self.assertEqual(self.client.get(url).headers["content-type"], "image/svg+xml")
+        for not_svg in (b"<html><svg/></html>", b"<?xml version='1.0'?><html/>", b"<!-- <svg"):
+            self.assertEqual(self.client.put(url, content=not_svg).status_code, 415, not_svg)
+
     def test_bulk_tag_rejects_an_unknown_classifier_or_class_up_front(self):
         _incident, object_id, _ = self.add_car()
         self.assertEqual(self.client.post("/api/object-classifiers/nope/tags",

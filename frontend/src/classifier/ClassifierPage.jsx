@@ -7,7 +7,7 @@ import { useRuntimeState } from "../shared/runtimeState.jsx";
 import { useIncidentDetails } from "../shared/polling.js";
 import { EventOverlay } from "../shared/evidence.jsx";
 import {
-  IGNORED, addProgressSample, classifierSections, liveStatus, trainingBar, visitCrops, visitErrors, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
+  IGNORED, addProgressSample, classifierSections, liveStatus, trainingBar, visitCrops, visitErrors, visitObjectIds, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
   selectedObjectIds, trainingStatusLine, visitState, withoutTagged,
 } from "../classifierPage.mjs";
 
@@ -172,9 +172,13 @@ function useTicking(active) {
 function useTrainingControls({ classifier, training, timeZone }) {
   const [busy, setBusy] = useState(false);
   const [trainError, setTrainError] = useState("");
+  // A Train now failure is news until the next status read, or another classifier.
+  useEffect(() => { setTrainError(""); }, [training.readAt, classifier.key]);
   const counting = training.status?.training_in !== null && training.status?.training_in !== undefined;
-  const now = useTicking(counting);
-  const status = liveStatus(training.status, training.readAt ? (now - training.readAt) / 1000 : 0);
+  // After a failed check the last read is stale: its countdown must not run on as if live.
+  const stale = Boolean(training.error);
+  const now = useTicking(counting && !stale);
+  const status = stale ? training.status : liveStatus(training.status, training.readAt ? (now - training.readAt) / 1000 : 0);
   const timeText = (value) => {
     const age = Date.now() - new Date(value).getTime();
     return Number.isFinite(age) && age < 20 * 3600 * 1000 ? formatTimeOnly(value, timeZone) : formatDateTime(value, timeZone);
@@ -193,10 +197,12 @@ function useTrainingControls({ classifier, training, timeZone }) {
       setBusy(false);
     }
   }
-  const text = trainError || (training.error && !line ? `Could not check training: ${training.error}` : line?.text || "Checking training…");
-  return { bar, controls: <span className={`classifier-status ${trainError || (training.error && !line) ? "warn" : bar.kind}`} role="status" aria-live="polite">
+  const text = trainError ? `Could not train now: ${trainError}`
+    : stale ? (line ? `${line.text} · last checked before an error: ${training.error}` : `Could not check training: ${training.error}`)
+      : line?.text || "Checking training…";
+  return { bar, controls: <span className={`classifier-status ${trainError || stale ? "warn" : bar.kind}`} role="status" aria-live="polite">
     <span className="classifier-status-text">{text}</span>
-    {counting && status.training_in >= 1 ? <button type="button" className="classifier-train" disabled={busy} onClick={() => void trainNow()}>
+    {counting && !stale && status.training_in >= 1 ? <button type="button" className="classifier-train" disabled={busy} onClick={() => void trainNow()}>
       {busy ? <LoaderCircle size={13} className="spinning" /> : <Zap size={13} />}Train now</button> : null}
   </span> };
 }
@@ -234,6 +240,8 @@ function VisitCard({ visit, classifier, classes, cameraName, timeZone, selected,
   const href = appUrl(`/incidents/${encodeURIComponent(visit.incident_id)}`);
   const open = openIncident ? () => openIncident(visit.incident_id) : null;
   const crops = visitCrops(visit);
+  // Objects past the pictures are not tagged by this card's answer; they show after it.
+  const unpictured = (visit.objects || []).length - visitObjectIds(visit).length;
   const where = `${visit.camera_ids.map(cameraName).join(", ")} · ${formatHudDateTime(visit.start_epoch, timeZone)}`;
   return <article className={`classifier-visit${selected ? " selected" : ""}`}>
     <header>
@@ -248,6 +256,8 @@ function VisitCard({ visit, classifier, classes, cameraName, timeZone, selected,
     <a className={`classifier-media count-${crops.length}`} href={href} onClick={(event) => previewClick(event, open)} aria-label="Preview the incident">
       {crops.map((crop) => <img key={crop.observation_id} src={cropUrl(crop.observation_id)} alt="" loading="lazy" />)}
     </a>
+    {unpictured > 0 ? <small className="classifier-more" title="An answer here tags the pictured objects; the others are listed after it">
+      +{unpictured} more {unpictured === 1 ? "object" : "objects"} after this answer</small> : null}
     {onTag ? <ClassTiles classifier={classifier} classes={classes} guess={state.guess} busy={busy} onTag={onTag} onIgnore={onIgnore} /> : null}
     {onClear ? <button type="button" className="link-button" disabled={busy} onClick={onClear}><X size={14} />{clearLabel}</button> : null}
     {error ? <p className="classifier-card-error" role="alert"><CircleAlert size={14} /> {error}</p> : null}
@@ -312,7 +322,7 @@ function VisitGrid({ classifier, classes, visits, cameraName, timeZone, initialS
     {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
     <div className="classifier-grid">
       {visits.map((visit) => {
-        const objects = visit.objects.map((item) => item.object_id);
+        const objects = visitObjectIds(visit); // only what the card pictures
         return <VisitCard key={visit.incident_id} visit={visit} classifier={classifier} classes={classes} cameraName={cameraName} timeZone={timeZone}
           selected={selected.has(visit.incident_id)} busy={Boolean(busy)}
           onToggle={() => setSelected((current) => {
@@ -432,10 +442,10 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
     {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
     {busy ? <p className="classifier-summary" role="status"><LoaderCircle size={13} className="spinning" /> Searching…</p> : null}
     {result ? <>
-      <p className="classifier-summary" hidden={busy}>
+      {busy ? null : <p className="classifier-summary">
         {result.visits.length} to tag for “{result.query}”{result.hidden ? ` · ${result.hidden} already answered, hidden` : ""}
-        {result.visits.length ? ` · all ticked: untick any that ${target ? `are not ${target.label}` : "are wrong"}` : ""}
-      </p>
+        {result.visits.length ? ` · ticked: untick any that ${target ? `are not ${target.label}` : "are wrong"}` : ""}
+      </p>}
       <VisitGrid classifier={classifier} classes={classes} visits={result.visits} cameraName={cameraName} timeZone={timeZone}
         initialSelection={defaultSelection} defaultClass={classKey} onTagged={tagged}
         empty={result.hidden ? "Everything this search found is already tagged or ignored. Try other words." : "No visits matched. Try other words."} />

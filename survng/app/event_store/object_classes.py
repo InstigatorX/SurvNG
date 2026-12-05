@@ -642,8 +642,10 @@ class EventStoreObjectClassMixin:
             if not objects:
                 continue
             best = max(objects, key=lambda item: item["hint_score"])
-            # Another object of the visit (the same vehicle on another camera, or
-            # a split track) may carry the answer: the visit itself is answered.
+            # Some object of the visit is tagged or ignored. It may be the same
+            # vehicle on another camera or a split track, or a different vehicle:
+            # nothing here tells them apart, so the page keeps the visit's
+            # unanswered objects but does not tick it for a bulk tag.
             answered = conn.execute(
                 "select 1 from scene_episodes p join scene_observations o on o.episode_id=p.id "
                 "join object_classifier_samples t on t.observation_id=o.id where p.incident_id=? and +t.classifier_id=? "
@@ -844,6 +846,12 @@ class EventStoreObjectClassMixin:
         now_epoch = time.time() if now_epoch is None else now_epoch
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
+            # The job scores with the classifiers it last loaded: one deleted
+            # since then has no row left, and its results would fail the
+            # foreign key and with it every other classifier's results.
+            known = {int(row[0]) for row in conn.execute("select id from object_classifiers")}
+            rows = [row for row in rows if int(row["classifier_id"]) in known]
+            removed = [item for item in removed if int(item[1]) in known]
             # Only a named result, written or replaced, can change an object's
             # class: an empty ("none of these") result over an empty or missing
             # one cannot. Most crops are ordinary cars, so this keeps the write

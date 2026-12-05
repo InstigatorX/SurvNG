@@ -60,6 +60,12 @@ IDLE_SECONDS = 30.0
 # the classifier's crops: retrain once a tagging session has paused for two
 # minutes (or at once from the Classifier page's "Train now").
 REFRESH_DELAY_SECONDS = 120.0
+# A classifier edit (labels, prompts, classes, enable, delete) applies after a
+# short settle instead: scoring under a stale or deleted definition must end.
+EDIT_REFRESH_DELAY_SECONDS = 5.0
+# Polling while scoring cannot run (switched off, Smart Search not loaded):
+# nothing wakes the job when that changes.
+BLOCKED_POLL_SECONDS = 5.0
 # Newest tag samples per class a probe trains on (tags themselves are kept).
 MAX_TRAINING_SAMPLES_PER_CLASS = 400
 ERROR_LOG_INTERVAL_SECONDS = 300.0
@@ -125,6 +131,9 @@ class ObjectClassificationService:
         self._overflow = threading.Event()
         self._refresh_at: float | None = 0.0  # monotonic time a refresh is due
         self._refresh_lock = threading.Lock()
+        # Classifier ids whose tags wait for the pending refresh; None: all of
+        # them (the first load, due from the start like _refresh_at).
+        self._refresh_for: set[int | None] = {None}
         self._generation: tuple[str, str] | None = None
         self._prepared: dict[int, _Prepared] = {}
         self._text_cache: dict[tuple, TextBank] = {}
@@ -165,15 +174,25 @@ class ObjectClassificationService:
         self._thread = None
         self.state = "stopped"
 
-    def request_refresh(self, delay: float = REFRESH_DELAY_SECONDS) -> None:
-        """Reload classifiers and tags (after an edit or a tag), debounced."""
+    def request_refresh(self, delay: float = REFRESH_DELAY_SECONDS, classifier_id: int | None = None) -> None:
+        """Reload classifiers and tags (after an edit or a tag), debounced.
+
+        ``classifier_id`` names the classifier whose tags changed, so only its
+        page counts down to the retrain; None stands for every classifier.
+        """
         with self._refresh_lock:
             due = time.monotonic() + max(0.0, delay)
             if delay > 0 or self._refresh_at is None:
                 self._refresh_at = due  # a burst keeps pushing it back
             else:
                 self._refresh_at = min(self._refresh_at, due)
+            self._refresh_for.add(None if classifier_id is None else int(classifier_id))
         self._wake.set()
+
+    @property
+    def ready(self) -> bool:
+        """Whether scoring can run now: switched on and Smart Search loaded."""
+        return bool(self._enabled()) and self.generation is not None
 
     def _refresh_due(self) -> bool:
         with self._refresh_lock:
@@ -197,7 +216,18 @@ class ObjectClassificationService:
             except Exception as exc:  # the loop must survive one bad pass
                 self._log_error(f"object classification pass failed: {exc}")
                 self.state = "error"
-                self._wake.wait(IDLE_SECONDS)
+                # Index writes and refresh requests keep setting _wake, and woken
+                # events stay queued after a failed pass: only a stop may cut
+                # the pause short, or a persistent failure would spin.
+                self._stop.wait(IDLE_SECONDS)
+                self._wake.clear()
+                continue
+            if self.state in {"disabled", "waiting_for_smart_search"}:
+                # run_once returned before draining woken events or taking a
+                # due refresh; both wait until scoring can run.
+                self._wake.wait(BLOCKED_POLL_SECONDS)
+                self._wake.clear()
+                continue
             timeout = IDLE_SECONDS
             with self._refresh_lock:
                 if self._refresh_at is not None:
@@ -233,7 +263,8 @@ class ObjectClassificationService:
         """
         with self._refresh_lock:
             due = self._refresh_at
-        training_in = None if due is None else round(max(0.0, due - time.monotonic()), 1)
+            waiting = None in self._refresh_for or int(classifier_id) in self._refresh_for
+        training_in = None if due is None or not waiting else round(max(0.0, due - time.monotonic()), 1)
         prepared = self._prepared.get(int(classifier_id))
         generation = self._generation
         if prepared is None or generation is None:
@@ -277,6 +308,7 @@ class ObjectClassificationService:
             refresh_due = self._refresh_at is not None and time.monotonic() >= self._refresh_at
             if refresh_due:
                 self._refresh_at = None
+                self._refresh_for.clear()
         if refresh_due:
             self.state = "preparing"
             try:

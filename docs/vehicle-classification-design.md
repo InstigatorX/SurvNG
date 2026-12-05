@@ -238,9 +238,10 @@ only when a classifier changes or a tag is saved.
   (`FACE_IDENTITY_LIVE_SECONDS`). Backfill and older incidents bump the
   revision silently. Score changes alone never bump it.
 - **Archive backfill.** First enable walks from cursor 0 silently.
-- **Rescore.** A classifier edit, or tags once a tagging session has paused
-  for 2 minutes (or at once with **Train now** on the Classifier page),
-  re-walks that classifier's crops. New crops are scored between its
+- **Rescore.** A classifier edit (after a 5-second settle), or tags once a
+  tagging session has paused for 2 minutes (or at once with **Train now** on
+  the Classifier page), re-walks that classifier's crops. Results of a
+  classifier deleted before the job reloads are dropped, not written. New crops are scored between its
   batches, and the live rule applies, so only recent incidents publish. A
   retrain that falls due during a re-walk interrupts it: the walk under the
   old training would only be redone, so it resumes after, or restarts under
@@ -359,9 +360,12 @@ teaches nothing: its tags are removed, and it is kept in
 stops ignoring it. The strip's last chip, **Ignored**, lists these visits so
 they can be handed back.
 
-Search shows only visits still to answer. It hides a visit when any of
-its objects is tagged or ignored, because the same vehicle is often several
-objects in one incident (another camera, or a split track).
+Search shows only objects still to answer: tagged and ignored objects are
+dropped, and a visit with none left is hidden. When another object of the
+visit has an answer, the visit stays (that object may be a different vehicle)
+but it is not ticked for a bulk tag, since it may also be the same vehicle on
+another camera or a split track, and its card says so. A card's answer tags
+the objects it pictures (up to four); any others are listed after it.
 
 The page keeps help text to a minimum. Each class chip shows a tagged picture
 of the class, its visits, and the objects it names. The tab row shows the
