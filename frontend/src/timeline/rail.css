@@ -1,6 +1,7 @@
 /* Event Rail (A), edge rail (B), camera lanes (C) and catch-up story (D). */
 .recordings-v2-page {
-  --rail-playhead: #0f766e;
+  /* Neutral, so it never reads as a "person" (blue) event. */
+  --rail-playhead: #14202a;
   --rail-playhead-ink: #ffffff;
   --rail-person: #2563eb;
   --rail-vehicle: #7c3aed;
@@ -8,37 +9,37 @@
   --rail-motion: #b45309;
   --rail-coverage: #b6c3c8;
   --rail-gridline: rgba(21, 32, 37, 0.07);
-  --rail-selected-bg: #e3f3f1;
+  --rail-selected-bg: #e7efff;
   --rail-person-bg: #dbe7fb;
   --rail-person-ink: #1d4ed8;
   --event-rail-width: 400px;
 }
 
 :root[data-theme="dark"] .recordings-v2-page {
-  --rail-playhead: #2dd4bf;
-  --rail-playhead-ink: #04201d;
+  --rail-playhead: #e8edf2;
+  --rail-playhead-ink: #0b0d10;
   --rail-person: #5aa9f0;
   --rail-vehicle: #c4a5f5;
   --rail-object: #67d0e4;
   --rail-motion: #f0b04a;
   --rail-coverage: #3a4a4f;
   --rail-gridline: rgba(255, 255, 255, 0.05);
-  --rail-selected-bg: #10292a;
+  --rail-selected-bg: #1c2633;
   --rail-person-bg: #10263a;
   --rail-person-ink: #9ccdf7;
 }
 
 @media (prefers-color-scheme: dark) {
   :root[data-theme="auto"] .recordings-v2-page {
-    --rail-playhead: #2dd4bf;
-    --rail-playhead-ink: #04201d;
+    --rail-playhead: #e8edf2;
+    --rail-playhead-ink: #0b0d10;
     --rail-person: #5aa9f0;
     --rail-vehicle: #c4a5f5;
     --rail-object: #67d0e4;
     --rail-motion: #f0b04a;
     --rail-coverage: #3a4a4f;
     --rail-gridline: rgba(255, 255, 255, 0.05);
-    --rail-selected-bg: #10292a;
+    --rail-selected-bg: #1c2633;
     --rail-person-bg: #10263a;
     --rail-person-ink: #9ccdf7;
   }
