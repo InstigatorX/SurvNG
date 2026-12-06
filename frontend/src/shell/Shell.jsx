@@ -10,6 +10,8 @@ import {
   Search,
   LogOut,
   ChevronDown,
+  Monitor,
+  Moon,
   UserRound,
   Siren,
   Sun,
@@ -65,6 +67,11 @@ export function accountInitialsFor(name = "") {
   return letters.toUpperCase();
 }
 
+const MENU_ITEMS = "[role=menuitem], [role=menuitemradio]";
+
+// Light, dark, or follow the device; the same choice as Admin › General › Theme.
+const THEME_CHOICES = [["light", "Light", Sun], ["dark", "Dark", Moon], ["auto", "Auto", Monitor]];
+
 /** Small disclosure menu for the top bar (More workspaces, account). Closes on outside click, Escape and selection. */
 function TopbarMenu({ className, label, buttonLabel = undefined, menuLabel, children }) {
   const [open, setOpen] = useState(false);
@@ -90,11 +97,11 @@ function TopbarMenu({ className, label, buttonLabel = undefined, menuLabel, chil
     };
   }, [open]);
   useEffect(() => {
-    if (open) rootRef.current?.querySelector("[role=menuitem]")?.focus();
+    if (open) rootRef.current?.querySelector(MENU_ITEMS)?.focus();
   }, [open]);
   function moveFocus(event) {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    const items = [...(rootRef.current?.querySelectorAll("[role=menuitem]") || [])];
+    const items = [...(rootRef.current?.querySelectorAll(MENU_ITEMS) || [])];
     if (!items.length) return;
     event.preventDefault();
     const current = items.indexOf(document.activeElement);
@@ -114,7 +121,7 @@ function TopbarMenu({ className, label, buttonLabel = undefined, menuLabel, chil
   );
 }
 
-export function Shell({ page, theme, textSize = "default", interfaceFont = "inter", recordingContext, session = null, onSignOut = null, children }) {
+export function Shell({ page, theme, setTheme = null, textSize = "default", interfaceFont = "inter", recordingContext, session = null, onSignOut = null, children }) {
   const shellRef = useRef(null);
   const topbarRef = useRef(null);
   const workspaceHeadingRef = useRef(null);
@@ -244,6 +251,10 @@ export function Shell({ page, theme, textSize = "default", interfaceFont = "inte
         <div className="workspace-system-bar" aria-label="System status"><RecordingHealthBar /></div>
         <TopbarMenu className="topbar-account" label={accountInitials} buttonLabel={session?.user ? `Account: ${accountName}` : "Account and help"} menuLabel="Account">
           {session?.user ? <div className="topbar-account-identity" role="none"><strong>{accountName}</strong><small>{session.user.role}</small></div> : null}
+          {setTheme ? <div className="topbar-theme" role="group" aria-label="Theme">
+            {/* Choosing keeps the menu open, so the change can be seen and undone. */}
+            {THEME_CHOICES.map(([value, label, Icon]) => <button type="button" role="menuitemradio" aria-checked={theme === value} className={theme === value ? "active" : ""} onClick={() => setTheme(value)} key={value}><Icon size={15} aria-hidden="true" /><span>{label}</span></button>)}
+          </div> : null}
           <a role="menuitem" href={appUrl("/help")}><CircleHelp size={16} aria-hidden="true" /><span>Help</span></a>
           {session?.user && onSignOut ? <button type="button" role="menuitem" onClick={onSignOut}><LogOut size={16} aria-hidden="true" /><span>Sign out</span></button> : null}
         </TopbarMenu>
