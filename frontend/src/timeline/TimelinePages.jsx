@@ -1713,7 +1713,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     currentEpoch: () => frameStep.epoch()
       ?? (heroSeeking && Number.isFinite(pendingSeekEpochRef.current) ? pendingSeekEpochRef.current : currentPlaybackEpoch()),
     detecting: heroPlaying && !heroSeeking && hasPlaybackMedia && !playbackError,
-    sharedDetections: aiOverlayActive,
+    // Enabled, not active: a pause must not hand the detections back and
+    // forth (and drop what was being followed).
+    sharedDetections: aiOverlayEnabled,
   });
   const followStatusText = {
     tracks: "Following the objects tracked in this footage",

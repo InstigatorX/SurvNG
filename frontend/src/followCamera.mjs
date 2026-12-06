@@ -25,6 +25,9 @@ export const FOLLOW_HOLD_SECONDS = 1.5;
 export const DETECTION_MOVING_HOLD_MS = 4000;
 // Stored tracks are known ahead of the picture: frame where each object is going too.
 export const FOLLOW_LOOKAHEAD_SECONDS = 0.6;
+// A stored track with no sample for this long was lost and found again:
+// nothing says where the object was in between, so nothing is followed there.
+export const FOLLOW_TRACK_GAP_SECONDS = 3;
 // Stored tracks start and end a little outside the incident's own times.
 export const FOLLOW_INCIDENT_MARGIN_SECONDS = 20;
 
@@ -214,10 +217,18 @@ export function followTrackSets(incident, cameraId) {
       const key = `${track.replay_key || track.trackId}:${history[0][0]}:${history.at(-1)[0]}:${history.length}`;
       if (seen.has(key)) return [];
       seen.add(key);
-      return [{
-        id: `stored:${key}`, label: String(track.label || "object"), boxHistory: history, trajectory: [], recoveryHistory: [],
-        start: history[0][0], end: history.at(-1)[0], moved: historyMoved(history),
-      }];
+      // One object, in the stretches it was really seen.
+      const stretches = [[]];
+      for (const sample of history) {
+        const stretch = stretches.at(-1);
+        if (stretch.length && sample[0] - stretch.at(-1)[0] > FOLLOW_TRACK_GAP_SECONDS) stretches.push([sample]);
+        else stretch.push(sample);
+      }
+      const moved = historyMoved(history);
+      return stretches.map((stretch) => ({
+        id: `stored:${key}`, label: String(track.label || "object"), boxHistory: stretch, trajectory: [], recoveryHistory: [],
+        start: stretch[0][0], end: stretch.at(-1)[0], moved,
+      }));
     });
     if (tracks.length) sets.push({ width, height, sampleFps: positive(tracking.sample_fps) || 2, tracks });
   }

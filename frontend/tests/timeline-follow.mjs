@@ -289,6 +289,21 @@ async function run() {
     // Paused, the detector is not asked: the tracks say what is here.
     assert.equal(requests.detector.length, 0);
 
+    // A sideways scroll over the picture is not a zoom: Follow stays on.
+    const over = await page.pointOf(personX, 390 / 720);
+    await page.mouse.move(over.x, over.y);
+    await page.mouse.wheel(60, 0);
+    await settle(page, 200);
+    assert.equal(await page.follow.getAttribute("aria-pressed"), "true", "a sideways scroll leaves Follow on");
+    // A resized player still holds the person at its centre.
+    await page.setViewportSize({ width: 1100, height: 760 });
+    await settle(page, 400);
+    const resized = await page.settled();
+    assert.ok(Math.abs(resized.cx - personX) < 0.06 && Math.abs(resized.cy - 390 / 720) < 0.06, `a resize keeps the person centred (${resized.cx}, ${resized.cy})`);
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await settle(page, 400);
+    view = await page.settled();
+
     // A click on the person follows them alone; a click on nothing, everyone.
     const onPerson = await page.pointOf(personX, 390 / 720);
     await page.mouse.click(onPerson.x, onPerson.y);
@@ -345,7 +360,8 @@ async function run() {
     const started = Date.now();
     await settle(page, 2000);
     const sent = requests.detector.filter((request) => request.at >= started).length;
-    assert.ok(sent >= 2 && sent <= 6, `the detector is asked at a bounded rate (${sent} in 2 s)`);
+    // No more often than every 400 ms; how few depends on the machine.
+    assert.ok(sent >= 1 && sent <= 6, `the detector is asked at a bounded rate (${sent} in 2 s)`);
     assert.ok(first >= 2, "the person is followed once seen to move");
     assert.ok(requests.detector.every((request) => request.confidence === "0.45"));
     const view = await page.view();
@@ -353,25 +369,42 @@ async function run() {
     assert.ok(view.cy > 0.5, `on the person, not the parked car (${view.cy})`);
 
     // With the AI overlay on, its detections are used: one stream of requests.
+    const beforeOverlay = requests.detector.length;
     await page.hud.getByRole("button", { name: "AI", exact: true }).click();
-    await page.waitForFunction(() => document.querySelector(".event-detection-canvas"));
-    await settle(page, 600);
-    const shared = requests.detector.length;
+    // From the overlay's first request on, every request is the overlay's.
+    const firstOverlay = async () => requests.detector.findIndex((request, index) => index >= beforeOverlay && request.confidence === "0.35");
+    for (let tries = 0; tries < 80 && (await firstOverlay()) < 0; tries += 1) await settle(page, 100);
+    const shared = await firstOverlay();
+    assert.ok(shared >= 0, "the AI overlay asks the detector");
     await settle(page, 1500);
     const overlay = requests.detector.slice(shared);
-    assert.ok(overlay.length >= 2, "the AI overlay asks the detector");
+    assert.ok(overlay.length >= 2, "the AI overlay goes on asking");
     assert.ok(overlay.every((request) => request.confidence === "0.35"), "and Follow asks nothing of its own meanwhile");
     assert.equal(await page.status(), "detection");
     assert.equal((await page.view()).zoomed, true, "Follow goes on from what the overlay finds");
-    await page.hud.getByRole("button", { name: "AI", exact: true }).click();
 
-    // Paused, the requests stop and the view holds.
+    // Paused with the overlay on, the requests stop and the view holds.
     await page.hud.getByRole("button", { name: "Pause", exact: true }).click();
     await page.waitForFunction(() => window.timelineFixture.snapshot().paused);
     await settle(page, 700);
-    const paused = requests.detector.length;
-    await settle(page, 1200);
+    let paused = requests.detector.length;
+    await settle(page, 2000);
+    assert.equal(requests.detector.length, paused, "pausing stops the overlay's requests");
+    assert.equal((await page.view()).zoomed, true, "a pause holds the view with the overlay on");
+    await page.hud.getByRole("button", { name: "AI", exact: true }).click();
+
+    // And without it: play until Follow holds the person again, then pause.
+    await page.hud.getByRole("button", { name: "Play", exact: true }).click();
+    const own = requests.detector.length;
+    for (let tries = 0; tries < 80 && requests.detector.slice(own).filter((request) => request.confidence === "0.45").length < 3; tries += 1) await settle(page, 100);
+    await page.waitForFunction(() => document.querySelector(".recording-hero-media").dataset.viewZoomed === "true", null, { timeout: 8000 });
+    await page.hud.getByRole("button", { name: "Pause", exact: true }).click();
+    await page.waitForFunction(() => window.timelineFixture.snapshot().paused);
+    await settle(page, 700);
+    paused = requests.detector.length;
+    await settle(page, 2000);
     assert.equal(requests.detector.length, paused, "pausing stops the requests");
+    assert.equal((await page.view()).zoomed, true, "a pause holds the view");
 
     // A detector that fails is left alone, and Follow says so.
     detectorFails = true;

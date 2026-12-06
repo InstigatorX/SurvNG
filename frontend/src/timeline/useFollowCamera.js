@@ -23,11 +23,17 @@ const SEEK_SECONDS = 3;
 // A locked object that has been gone this long is given up.
 const LOCK_LOST_MS = 3000;
 const TRACK_CACHE_LIMIT = 40;
+// An incident whose tracks could not be loaded is not asked for again sooner
+// than this, nor waited for longer than the timeout.
+const TRACK_RETRY_MS = 60_000;
+const TRACK_TIMEOUT_MS = 15_000;
 
 const incidentKey = (incident) => {
   const eventId = timelineIdentityDetailEventId(incident);
   return eventId ? `${eventId}:${incident.last_epoch ?? ""}:${incident.event_count ?? ""}:${incident.revision ?? ""}` : "";
 };
+const sameLayout = (a, b) => Boolean(a && b) && a.stageWidth === b.stageWidth && a.stageHeight === b.stageHeight
+  && a.pictureWidth === b.pictureWidth && a.pictureHeight === b.pictureHeight;
 
 // A gesture on the picture itself, not on a control drawn over it.
 const onPicture = (event, stage) => event.target === stage || ["VIDEO", "CANVAS", "IMG"].includes(event.target?.tagName);
@@ -69,8 +75,13 @@ export function useFollowCamera({
   const loadingRef = useRef(false);
   const frameRef = useRef(null);
   const wantedRef = useRef([]);
-  const abortRef = useRef(null);
-  const detectionRef = useRef({ tracks: [], subjects: [], gate: new Map(), nextId: 1, failures: 0, unavailable: false, denied: false });
+  const requestsRef = useRef(new Set());
+  const trackFailuresRef = useRef({ at: new Map(), warned: false });
+  const shownLayoutRef = useRef(null);
+  const reportedRef = useRef({ zoomed: false, status: "off" });
+  // `clears` counts each time what the detector saw stopped applying, so an
+  // answer still on its way from before is recognised and dropped.
+  const detectionRef = useRef({ tracks: [], subjects: [], gate: new Map(), nextId: 1, failures: 0, unavailable: false, denied: false, clears: 0 });
   const live = useRef({});
   live.current = { following, onManual, cameraId, incidents, currentEpoch, detecting, sharedDetections };
 
@@ -91,6 +102,7 @@ export function useFollowCamera({
     if (!stage) return;
     const { scale, x, y } = viewTransform(view, currentLayout);
     shownRef.current = view;
+    shownLayoutRef.current = currentLayout;
     if (scale > 1) {
       stage.style.setProperty("--timeline-view-scale", scale.toFixed(4));
       stage.style.setProperty("--timeline-view-x", `${x.toFixed(2)}px`);
@@ -102,8 +114,17 @@ export function useFollowCamera({
       stage.style.removeProperty("--timeline-view-y");
       delete stage.dataset.viewZoomed;
     }
-    setZoomed(scale > 1);
+    if (reportedRef.current.zoomed !== scale > 1) {
+      reportedRef.current.zoomed = scale > 1;
+      setZoomed(scale > 1);
+    }
   }, [stageRef]);
+
+  const report = useCallback((next) => {
+    if (reportedRef.current.status === next) return;
+    reportedRef.current.status = next;
+    setStatus(next);
+  }, []);
 
   const clearLock = useCallback(() => {
     lockRef.current = { id: null, lostAt: null };
@@ -115,6 +136,7 @@ export function useFollowCamera({
     detection.tracks = [];
     detection.subjects = [];
     detection.gate.clear();
+    detection.clears += 1;
   }, []);
 
   const resetView = useCallback(() => {
@@ -138,23 +160,26 @@ export function useFollowCamera({
   // moves on and comes back), so only leaving the page abandons one.
   const incidentKeys = (incidents || []).map(incidentKey).filter(Boolean).join(",");
   useEffect(() => {
-    const controller = new AbortController();
-    abortRef.current = controller;
-    return () => controller.abort();
+    const requests = requestsRef.current;
+    return () => {
+      for (const request of requests) request.abort();
+      requests.clear();
+    };
   }, []);
   useEffect(() => {
     const cache = cacheRef.current;
+    const failures = trackFailuresRef.current;
     const wanted = !following || !available || !cameraId ? [] : (live.current.incidents || []).flatMap((incident) => {
       const key = incidentKey(incident);
-      return key ? [{ incident, key: `${cameraId}:${key}` }] : [];
+      return key ? [{ incident, key: `${cameraId}:${key}`, eventKey: `${cameraId}:${timelineIdentityDetailEventId(incident)}` }] : [];
     });
     wantedRef.current = wanted;
     const refresh = () => {
       setsRef.current = wantedRef.current.flatMap(({ key }) => cache.get(key)?.sets || []);
       loadingRef.current = wantedRef.current.some(({ key }) => cache.get(key)?.loading);
     };
-    const controller = abortRef.current;
-    for (const { incident, key } of wanted) {
+    const now = Date.now();
+    for (const { incident, key, eventKey } of wanted) {
       if (cache.has(key)) continue;
       // The Timeline's own copy of the incident may already hold its tracks.
       const local = followTrackSets(incident, cameraId);
@@ -162,9 +187,16 @@ export function useFollowCamera({
         cache.set(key, { sets: local });
         continue;
       }
+      // Its tracks could not be loaded a moment ago: leave it be for now.
+      // (A running incident is a new key at every update, so this is by event.)
+      if (now - (failures.at.get(eventKey) ?? -Infinity) < TRACK_RETRY_MS) continue;
       const entry = { sets: null, loading: true };
       cache.set(key, entry);
-      fetch(`/api/incidents/by-event/${encodeURIComponent(timelineIdentityDetailEventId(incident))}`, { signal: controller?.signal })
+      const request = new AbortController();
+      let timedOut = false;
+      const timeout = window.setTimeout(() => { timedOut = true; request.abort(); }, TRACK_TIMEOUT_MS);
+      requestsRef.current.add(request);
+      fetch(`/api/incidents/by-event/${encodeURIComponent(timelineIdentityDetailEventId(incident))}`, { signal: request.signal })
         .then((response) => {
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           return response.json();
@@ -172,16 +204,32 @@ export function useFollowCamera({
         .then((detail) => {
           entry.sets = followTrackSets(detail, cameraId);
           entry.loading = false;
+          failures.at.delete(eventKey);
+          failures.warned = false;
         })
         .catch((error) => {
           // Left out of the cache, so that the incident is asked for again
-          // when the picture next comes near it.
+          // once the picture is near it after the wait above.
           cache.delete(key);
-          if (error.name !== "AbortError") console.warn("Follow could not load an incident's stored tracks", error);
+          if (error.name === "AbortError" && !timedOut) return;
+          failures.at.set(eventKey, Date.now());
+          // Said once per run of failures: Follow goes on without these tracks.
+          if (!failures.warned) console.warn("Follow could not load an incident's stored tracks", timedOut ? "timed out" : error);
+          failures.warned = true;
         })
-        .finally(() => { if (!controller?.signal.aborted) refresh(); });
+        .finally(() => {
+          window.clearTimeout(timeout);
+          requestsRef.current.delete(request);
+          if (!request.signal.aborted || timedOut) refresh();
+        });
     }
-    while (cache.size > TRACK_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+    // Forget the oldest tracks, never ones the picture is at.
+    const keep = new Set(wanted.map(({ key }) => key));
+    for (const key of cache.keys()) {
+      if (cache.size <= TRACK_CACHE_LIMIT) break;
+      if (!keep.has(key)) cache.delete(key);
+    }
+    while (failures.at.size > TRACK_CACHE_LIMIT) failures.at.delete(failures.at.keys().next().value);
     refresh();
   }, [available, cameraId, following, incidentKeys]);
 
@@ -220,6 +268,7 @@ export function useFollowCamera({
         return;
       }
       const startedAt = performance.now();
+      const clears = detection.clears;
       const width = Math.min(DETECTION_FRAME_WIDTH, video.videoWidth || DETECTION_FRAME_WIDTH);
       const height = Math.max(1, Math.round(width * (video.videoHeight || 9) / (video.videoWidth || 16)));
       capture.width = width;
@@ -245,6 +294,12 @@ export function useFollowCamera({
         if (disposed) return;
         detection.failures = 0;
         detection.unavailable = false;
+        // The picture has moved on since this frame was sent (a seek, or
+        // stored tracks took over): what was in it no longer applies.
+        if (detection.clears !== clears) {
+          again(0);
+          return;
+        }
         const tracks = updateDebugDetectionTracks(detection.tracks, payload.objects || [], startedAt, () => detection.nextId++);
         noteDetections(tracks, { width: payload.width || width, height: payload.height || height }, startedAt);
       } catch (error) {
@@ -272,7 +327,7 @@ export function useFollowCamera({
   // Follow: every frame, move the view toward the objects in the picture.
   useEffect(() => {
     if (!following || !available) {
-      setStatus("off");
+      report("off");
       return undefined;
     }
     let frameId = null;
@@ -301,7 +356,7 @@ export function useFollowCamera({
         ? withLookahead(storedSubjectsAt(sets, epoch), storedSubjectsAt(sets, epoch + FOLLOW_LOOKAHEAD_SECONDS))
         : detection.subjects;
       subjectsRef.current = subjects;
-      setStatus(stored ? "tracks" : detection.denied ? "denied" : detection.unavailable ? "unavailable"
+      report(stored ? "tracks" : detection.denied ? "denied" : detection.unavailable ? "unavailable"
         : live.current.detecting && !loadingRef.current ? "detection" : "waiting");
       const lock = lockRef.current;
       if (lock.id !== null) {
@@ -323,7 +378,9 @@ export function useFollowCamera({
       }
       viewRef.current = advanceView(viewRef.current, target, seconds);
       const shown = clampView(viewRef.current, currentLayout, FOLLOW_MAX_SCALE);
-      if (!sameView(shown, shownRef.current)) show(shown, currentLayout);
+      // The transform is in the player's pixels: a resized player needs it
+      // again even where the view itself has not moved.
+      if (!sameView(shown, shownRef.current) || !sameLayout(currentLayout, shownLayoutRef.current)) show(shown, currentLayout);
     }
     frameId = window.requestAnimationFrame(tick);
     return () => {
@@ -335,7 +392,7 @@ export function useFollowCamera({
       if (keepViewRef.current) keepViewRef.current = false;
       else resetView();
     };
-  }, [available, clearDetections, clearLock, following, layout, resetView, scope, show]);
+  }, [available, clearDetections, clearLock, following, layout, report, resetView, scope, show]);
 
   // By hand: wheel, pinch, drag, double-click; and a click to choose an object.
   useEffect(() => {
@@ -361,9 +418,16 @@ export function useFollowCamera({
     const wheel = (event) => {
       if (!onPicture(event, stage)) return;
       const currentLayout = layout();
+      // A sideways scroll is not a zoom.
+      if (!currentLayout || !event.deltaY) return;
       const factor = Math.exp(-Math.max(-120, Math.min(120, event.deltaY)) * 0.0017);
-      // Nothing to zoom out of: leave the wheel to the page.
-      if (!currentLayout || (factor < 1 && shownRef.current.scale <= 1)) return;
+      if (shownRef.current.scale <= 1) {
+        // Nothing to zoom out of: leave the wheel to the page. And a page
+        // scrolled down is being scrolled back up, not zoomed, unless the
+        // wheel is a pinch (which arrives with Ctrl held).
+        if (factor < 1) return;
+        if (!event.ctrlKey && (document.scrollingElement?.scrollTop || 0) > 0) return;
+      }
       event.preventDefault();
       takeOver();
       setView(zoomViewAround(viewRef.current, currentLayout, pointOf(event), factor));
@@ -468,11 +532,17 @@ export function useFollowCamera({
       resetView();
     };
     // A view by hand is in the player's pixels: keep it inside a resized player.
-    const resized = new ResizeObserver(() => {
+    // (Follow sees a resize itself, on its next frame.)
+    const refit = () => {
       if (live.current.following || shownRef.current.scale <= 1) return;
       setView(clampView(viewRef.current, layout(), MANUAL_MAX_SCALE));
-    });
+    };
+    const resized = new ResizeObserver(refit);
     resized.observe(stage);
+    // The picture itself changed shape (another stream of the camera).
+    // Media events do not bubble, so they are caught on the way down.
+    stage.addEventListener("resize", refit, true);
+    stage.addEventListener("loadedmetadata", refit, true);
     stage.addEventListener("wheel", wheel, { passive: false });
     stage.addEventListener("pointerdown", pointerDown);
     stage.addEventListener("pointermove", pointerMove);
@@ -486,6 +556,8 @@ export function useFollowCamera({
     stage.addEventListener("dblclick", doubleClick);
     return () => {
       resized.disconnect();
+      stage.removeEventListener("resize", refit, true);
+      stage.removeEventListener("loadedmetadata", refit, true);
       stage.removeEventListener("wheel", wheel);
       stage.removeEventListener("pointerdown", pointerDown);
       stage.removeEventListener("pointermove", pointerMove);

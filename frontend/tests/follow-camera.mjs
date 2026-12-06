@@ -154,6 +154,20 @@ const long = followTrackSets({
 }, "gate");
 assert.equal(long.flatMap((set) => set.tracks).length, 2, "tracks repeated across an episode's clips are kept once");
 
+// A track lost and found again is followed where it was seen, not across the gap.
+const resumed = followTrackSets({
+  ...incident,
+  object_tracking: { ...incident.object_tracking, tracks: [{
+    track_id: 7, label: "person", box: { x1: 900, y1: 300, x2: 960, y2: 480 },
+    box_history: [...walk.slice(0, 3), [T + 20, 900, 300, 960, 480], [T + 20.5, 930, 300, 990, 480]],
+  }] },
+}, "gate");
+assert.equal(resumed[0].tracks.length, 2, "a long gap splits a track into the stretches it was seen");
+assert.equal(new Set(resumed[0].tracks.map(({ id }) => id)).size, 1, "which stay one object");
+assert.equal(storedTracksCover(resumed, T + 10), false, "the gap is not covered, so the detector may look");
+assert.deepEqual(storedSubjectsAt(resumed, T + 10), [], "and nothing is followed across it");
+assert.equal(storedSubjectsAt(resumed, T + 20.25).length, 1);
+
 // The detector's tracks: only what has moved is followed.
 const gate = new Map();
 const frame = { width: 960, height: 540 };
