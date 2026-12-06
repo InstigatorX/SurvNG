@@ -107,6 +107,9 @@ try {
       return [height(hud.querySelector(".timeline-hud-rate select")), height(hud.querySelector(".timeline-hud-follow"))];
     });
     assert.equal(...(await speedListHeights(page)), "on a phone the speed list is as tall as the buttons beside it");
+    // The page keeps a phone's own overscroll (pull to refresh).
+    const pageOverscroll = (target) => target.evaluate(() => getComputedStyle(document.documentElement).overscrollBehaviorY);
+    assert.equal(await pageOverscroll(page), "auto");
     if (process.env.TIMELINE_INTERACTIONS_SCREENSHOT) await page.screenshot({ path: process.env.TIMELINE_INTERACTIONS_SCREENSHOT });
     await runInteractions(page, url, engine);
     assert.deepEqual(errors, [], "full mobile page must not raise JavaScript errors");
@@ -125,6 +128,9 @@ try {
       return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === select;
     }), true, "a click on the speed list lands on it, not on the video behind");
     assert.equal(...(await speedListHeights(desktop)), "the speed list is as tall as the buttons beside it");
+    // With a mouse, a wheel where nothing scrolls does not drag the page:
+    // the workspace fills the window and the page does not overscroll.
+    assert.deepEqual(await desktop.evaluate(() => [document.scrollingElement.scrollHeight - document.scrollingElement.clientHeight, getComputedStyle(document.documentElement).overscrollBehaviorY]), [0, "none"]);
     await speed.selectOption("2");
     await desktop.waitForFunction(() => window.timelineFixture.video().playbackRate === 2 && new URL(location.href).searchParams.get("speed") === "2");
     await speed.selectOption("1");

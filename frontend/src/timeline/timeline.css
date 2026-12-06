@@ -1,4 +1,12 @@
 /* Timeline workspace */
+/* The workspace fills the window, so the page itself has nothing to scroll.
+   Without this a mouse wheel over the player or the controls drags the whole
+   page and it springs back (the elastic overscroll of macOS browsers). Touch
+   screens keep theirs: there it is also the pull to refresh. */
+@media (hover: hover) and (pointer: fine) {
+  html:has(.recordings-v2-page) { overscroll-behavior: none; }
+}
+
 .recordings-v2-page {
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: var(--timeline-command-height) minmax(0, 1fr) auto;
