@@ -21,7 +21,9 @@
   longer keeps images those rows pinned, so they now expire with the rest of
   incident history. Storage repair no longer counts or clears face-image
   links, and the `missing_face_snapshots` and `face_media_references_cleared`
-  fields are gone from its results. `face-detection-dataset.sqlite3` and
+  fields are gone from its results. Face crops the old pipeline saved in the
+  snapshot folder now show up as unlinked media in a full storage scan.
+  `face-detection-dataset.sqlite3` and
   `face-detection-crops/` in the database folder are no longer used by
   anything and can be deleted.
 - **Admin settings share one layout.** Every Admin settings section uses the

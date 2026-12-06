@@ -352,8 +352,8 @@ class StorageReconciler:
     ) -> None:
         """Keep scene, gallery, and acquisition images out of orphan reclaim.
 
-        Repair candidate lists stay limited to events, motion audits, and
-        faces. These extra tables only protect files from deletion.
+        Repair candidate lists stay limited to events and motion audits.
+        These extra tables only protect files from deletion.
         """
         existing = {
             str(row[0])
