@@ -3,6 +3,7 @@ import { Activity, Cpu, Gauge, X } from "lucide-react";
 import { appUrl, fetch } from "../shared/api.js";
 import { modelEvaluationCoverage } from "../modelEvaluation.mjs";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
+import { SettingsCard } from "./SettingsCard.jsx";
 
 function normalizeDetectorModelPath(value) {
   return String(value || "").replaceAll("\\", "/").replace(/\/+/g, "/");
@@ -142,27 +143,22 @@ export function ModelsAndHardwarePanel({ config, updateConfig, detectorModels = 
   }
 
   return (
-    <section className="telemetry-section models-hardware-panel">
-      <div className="telemetry-section-head"><div><h3 className="section-heading-with-icon"><span className="section-heading-icon"><Cpu size={16} /></span>Models &amp; Hardware</h3><p>Compare detector models and inspect accelerator readiness.</p></div></div>
-      <section className="detection-settings-card wide-card model-evaluation-card">
-        <header className="detection-settings-card-head">
-          <div className="detection-settings-card-icon"><Gauge size={18} /></div>
-          <div><h3>Model Evaluation</h3><p>Compare two models on the same recent clean incident images without changing production detection.</p></div>
-        </header>
+    <>
+      <SettingsCard icon={Gauge} title="Model evaluation" className="model-evaluation-card">
+        <p className="settings-note">Runs in the background on recent incident images; production detection is unchanged.</p>
         <div className="detection-field-grid">
-          <label>Baseline model<select value={modelEvaluationDraft.baseline_path} onChange={(event) => setModelEvaluationDraft((current) => ({ ...current, baseline_path: event.target.value }))}>
+          <label className="wide-field">Baseline model<select value={modelEvaluationDraft.baseline_path} onChange={(event) => setModelEvaluationDraft((current) => ({ ...current, baseline_path: event.target.value }))}>
             <option value="">Select model</option>
             {detectorModels.filter((model) => model.valid).map((model) => <option key={model.path} value={model.path}>{String(model.path).split("/").slice(-2, -1)[0] || model.name}</option>)}
           </select></label>
-          <label>Candidate model<select value={modelEvaluationDraft.candidate_path} onChange={(event) => setModelEvaluationDraft((current) => ({ ...current, candidate_path: event.target.value }))}>
+          <label>Recent images<input type="number" min="10" max="500" step="10" value={modelEvaluationDraft.sample_count} onChange={(event) => setModelEvaluationDraft((current) => ({ ...current, sample_count: Number(event.target.value) }))} /><small>Round-robin sampled across cameras; 200 is a useful first pass.</small></label>
+          <label className="wide-field">Candidate model<select value={modelEvaluationDraft.candidate_path} onChange={(event) => setModelEvaluationDraft((current) => ({ ...current, candidate_path: event.target.value }))}>
             <option value="">Select model</option>
             {detectorModels.filter((model) => model.valid).map((model) => <option key={model.path} value={model.path}>{String(model.path).split("/").slice(-2, -1)[0] || model.name}{model.path === activeModelPath ? " (active)" : ""}</option>)}
           </select></label>
-          <label>Recent images<input type="number" min="10" max="500" step="10" value={modelEvaluationDraft.sample_count} onChange={(event) => setModelEvaluationDraft((current) => ({ ...current, sample_count: Number(event.target.value) }))} /><small>Round-robin sampled across cameras; 200 is a useful first pass.</small></label>
           <label>Candidate threshold<input type="number" min="0.01" max="0.99" step="0.01" value={modelEvaluationDraft.confidence} onChange={(event) => setModelEvaluationDraft((current) => ({ ...current, confidence: Number(event.target.value) }))} /><small>Use the same low evidence threshold for both models.</small></label>
         </div>
         <div className="model-evaluation-actions">
-          <span className="admin-action-kind">Background task · does not change production</span>
           <button type="button" className="primary" onClick={() => void startModelEvaluation()} disabled={!modelEvaluationDraft.baseline_path || !modelEvaluationDraft.candidate_path || ["queued", "running", "cancelling"].includes(modelEvaluation.status)}><Activity size={15} />Run comparison</button>
           {["queued", "running", "cancelling"].includes(modelEvaluation.status) ? <button type="button" onClick={() => void cancelModelEvaluation()} disabled={modelEvaluation.status === "cancelling"}><X size={15} />Cancel</button> : null}
           <span className={`model-evaluation-state ${modelEvaluation.status}`}>{String(modelEvaluation.status || "idle").replaceAll("_", " ")}{modelEvaluation.progress?.total ? ` · ${modelEvaluation.progress.completed}/${modelEvaluation.progress.total}` : ""}</span>
@@ -194,10 +190,9 @@ export function ModelsAndHardwarePanel({ config, updateConfig, detectorModels = 
             <img src={appUrl(modelEvaluationPreview.image_url)} alt={`${modelEvaluationPreview.camera_id} model comparison source`} />
           </section>
         </div> : null}
-      </section>
-      <details className="detection-settings-card detection-feature-card diagnostics-card wide-card" open>
-        <summary><span className="detection-settings-card-icon"><Cpu size={18} /></span><span><strong>Model &amp; accelerator diagnostics</strong><small>Loaded model metadata and available processing hardware.</small></span></summary>
-        <div className="detection-feature-body diagnostics-grid">
+      </SettingsCard>
+      <SettingsCard icon={Cpu} title="Model & accelerator" className="diagnostics-card">
+        <div className="diagnostics-grid">
           {activeModel ? (
             <div className={`probe-result ${activeModel.valid ? "ok" : "bad"}`}>
               <strong>{activeModel.valid ? "OpenVINO IR ready" : "OpenVINO IR incomplete"}</strong>
@@ -239,7 +234,7 @@ export function ModelsAndHardwarePanel({ config, updateConfig, detectorModels = 
             {accelerator?.openvino_error ? <span>{accelerator.openvino_error}</span> : null}
           </div>
         </div>
-      </details>
-    </section>
+      </SettingsCard>
+    </>
   );
 }

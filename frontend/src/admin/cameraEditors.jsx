@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Camera } from "lucide-react";
+import { Camera, Crop, Radio } from "lucide-react";
 import { liveFramingStyle, normalizedLiveFraming } from "../liveFraming.mjs";
 import { appUrl } from "../shared/api.js";
 import { clearMaskedUrlPassword, clearMaskedSecret, secretInputValue, secretInputHint } from "../shared/secrets.js";
@@ -89,7 +89,7 @@ export function CameraOnvifEditor({ camera, onChange }) {
 
   return <section className="sub-panel camera-onvif-panel" aria-labelledby={`camera-onvif-title-${camera.id}`}>
     <div className="camera-onvif-heading">
-      <h3 id={`camera-onvif-title-${camera.id}`}>ONVIF</h3>
+      <h3 id={`camera-onvif-title-${camera.id}`} className="section-heading-with-icon"><Radio size={16} />ONVIF</h3>
       <label className="check-field"><input type="checkbox" checked={camera.onvif?.enabled || false} onChange={(event) => update("enabled", event.target.checked)} /> Enabled</label>
     </div>
     <div className="onvif-field-grid">
@@ -132,8 +132,7 @@ export function LiveViewFramingEditor({ camera, onChange }) {
   return <section className="live-framing-editor" aria-labelledby={`live-framing-title-${camera.id}`}>
     <div className="live-framing-heading">
       <div>
-        <h3 id={`live-framing-title-${camera.id}`}>Live view framing</h3>
-        <p>Tile presentation only · recordings and detection are unchanged.</p>
+        <h3 id={`live-framing-title-${camera.id}`} className="section-heading-with-icon"><Crop size={16} />Live view framing</h3>
       </div>
     </div>
     <div className="live-framing-workspace">

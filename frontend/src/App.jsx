@@ -19,6 +19,7 @@ import "./property/property.css";
 import "./admin/admin.css";
 import "./shell/responsive.css";
 import "./admin/workspace.css";
+import "./admin/settings-system.css";
 import "./shell/mobile.css";
 
 import "./auth/login.css";
