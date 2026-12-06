@@ -13995,6 +13995,12 @@ video.recording-startup-pending {
   bottom: auto;
 }
 
+/* The live view's header bar (z-index 5) spans the top of the picture;
+   above it, or the header takes every click on these controls. */
+.live-overlay-media .fisheye-view-controls {
+  z-index: 6;
+}
+
 .fisheye-view-controls {
   position: absolute;
   z-index: 4;
