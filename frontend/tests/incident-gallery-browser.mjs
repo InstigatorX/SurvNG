@@ -452,7 +452,7 @@ try {
   await phone.waitForFunction((count) => document.querySelectorAll("#incident-results .live-activity-item").length >= count, 2 * INCIDENT_GALLERY_CHUNK);
   await phone.evaluate(() => { document.querySelector("#incident-results").scrollTop = 0; window.scrollTo(0, 0); });
   // The filter sheet has the same lists and the confidence threshold.
-  await phone.getByRole("button", { name: "Filters", exact: true }).click();
+  await phone.getByRole("button", { name: "Menu", exact: true }).click();
   await phone.getByRole("checkbox", { name: "Front Driveway", exact: true }).check();
   await phone.getByRole("checkbox", { name: "Front Door", exact: true }).check();
   await phone.waitForFunction(() => document.querySelector(".incident-gallery-status")?.innerText.includes("of 150"));

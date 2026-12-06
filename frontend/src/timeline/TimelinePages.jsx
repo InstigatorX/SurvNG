@@ -27,6 +27,7 @@ import {
   VolumeX,
   X,
   Mic,
+  PanelLeftOpen,
   Rows3,
   Columns3,
   FastForward,
@@ -489,6 +490,8 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   const [speechStatus, setSpeechStatus] = useState(null);
   const [cameras, setCameras] = useState([]);
   const [cameraId, setCameraId] = useState(initialCameraId);
+  // Phones: cameras, mode, period, attributes and recent searches open in a side menu.
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
   const [period, setPeriod] = useState(() => initialPeriod ?? restoredSearch?.period ?? null);
   const [query, setQuery] = useState(initialQueryText);
   const [submittedQuery, setSubmittedQuery] = useState(initialQueryText);
@@ -937,7 +940,23 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       />
       {mode === "speech" ? <span className={`semantic-status ${speechStatus?.enabled ? "ready" : "disabled"}`}>{speechStatus?.enabled ? `Speech ${speechStatus.state || "on"}` : "Speech off"}</span> : setupError ? <button type="button" className="search-setup-retry" onClick={() => void loadSearchSetup()}><RefreshCcw size={15} />Retry status</button> : <span className={`semantic-status ${status?.state || ""}`}>{status?.state === "ready" ? `${Number(status.event_count || 0).toLocaleString()} incidents indexed` : status?.state || "Loading"}</span>}
     </header>
-    <aside className="search-scope-panel">
+    <header className="search-mobile-toolbar">
+      <button type="button" aria-expanded={scopeMenuOpen} aria-controls="search-scope-menu" onClick={() => setScopeMenuOpen(true)}>
+        <PanelLeftOpen size={18} aria-hidden="true" />Menu{cameraId || attributes.length || period !== null || mode === "speech" ? <span className="mobile-filter-active" aria-label="Filters active" /> : null}
+      </button>
+      <span><strong>Smart Search</strong><small>{mode === "speech" ? "Speech" : cameraId ? cameras.find((camera) => camera.id === cameraId)?.name || cameraId : "All cameras"}</small></span>
+    </header>
+    <button type="button" className={`search-scope-backdrop${scopeMenuOpen ? " open" : ""}`} aria-label="Close search menu" tabIndex={-1} onClick={() => setScopeMenuOpen(false)} />
+    <aside id="search-scope-menu" className={`search-scope-panel${scopeMenuOpen ? " open" : ""}`} onKeyDown={(event) => { if (event.key === "Escape") setScopeMenuOpen(false); }}>
+      <div className="search-drawer-head"><strong>Smart Search</strong><button type="button" aria-label="Close search menu" onClick={() => setScopeMenuOpen(false)}><X size={18} /></button></div>
+      <div className="search-drawer-options">
+        {speechStatus?.enabled || mode === "speech" ? <div className="search-mode-switch" role="group" aria-label="Search type">
+          <button type="button" aria-pressed={mode === "visual"} className={mode === "visual" ? "active" : ""} onClick={() => selectMode("visual")} disabled={loading}><Search size={14} />Visual</button>
+          <button type="button" aria-pressed={mode === "speech"} className={mode === "speech" ? "active" : ""} onClick={() => selectMode("speech")} disabled={loading}><Mic size={14} />Speech</button>
+        </div> : null}
+        {mode === "visual" ? <select className="semantic-search-period" value={searchPeriod} onChange={(event) => selectPeriod(event.target.value)} disabled={loading} aria-label="Search period">{semanticSearchPeriods(status, period).map((days) => <option key={days} value={days}>{semanticSearchPeriodLabel(days)}</option>)}</select> : null}
+        {mode === "visual" ? <button type="button" className="secondary" onClick={resetSearch} disabled={!query && !cameraId && period === null && !attributes.length && !results.length && !error}>Reset</button> : null}
+      </div>
       <div className="search-scope-heading"><strong>Camera</strong><small>Refine current results</small></div>
       <div className="search-camera-list">
         <button type="button" className={!cameraId ? "active" : ""} onClick={() => selectCamera("")} disabled={loading} aria-pressed={!cameraId}><Search size={16} /><span>All cameras</span><i /></button>
@@ -959,7 +978,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
         <div id="search-history-title"><Clock3 size={15} /><strong>Recent searches</strong></div>
         {visibleHistory.map((item) => {
           const cameraName = item.cameraId ? cameras.find((camera) => camera.id === item.cameraId)?.name || item.cameraId : "All cameras";
-          return <button type="button" key={`${item.query.toLocaleLowerCase()}-${item.cameraId}-${(item.attributes || []).join(",")}`} onClick={() => void runSearch(null, item.query, item.cameraId, item.attributes || [])} disabled={loading} title={`Search ${cameraName}`}><strong>{semanticSearchSummary(item.query, item.attributes, displayAttributeLabels).replace(/^“(.*)”$/, "$1")}</strong><small>{cameraName}</small></button>;
+          return <button type="button" key={`${item.query.toLocaleLowerCase()}-${item.cameraId}-${(item.attributes || []).join(",")}`} onClick={() => { setScopeMenuOpen(false); void runSearch(null, item.query, item.cameraId, item.attributes || []); }} disabled={loading} title={`Search ${cameraName}`}><strong>{semanticSearchSummary(item.query, item.attributes, displayAttributeLabels).replace(/^“(.*)”$/, "$1")}</strong><small>{cameraName}</small></button>;
         })}
       </section> : null}
     </aside>
