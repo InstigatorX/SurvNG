@@ -391,11 +391,12 @@ async function run() {
     for (let tries = 0; tries < 80 && (await firstOverlay()) < 0; tries += 1) await settle(page, 100);
     const shared = await firstOverlay();
     assert.ok(shared >= 0, "the AI overlay asks the detector");
-    await settle(page, 1500);
+    // (However slow the machine: wait for the overlay's next requests.)
+    for (let tries = 0; tries < 100 && requests.detector.length - shared < 3; tries += 1) await settle(page, 100);
     const overlay = requests.detector.slice(shared);
-    assert.ok(overlay.length >= 2, "the AI overlay goes on asking");
+    assert.ok(overlay.length >= 3, "the AI overlay goes on asking");
     assert.ok(overlay.every((request) => request.confidence === "0.35"), "and Follow asks nothing of its own meanwhile");
-    assert.equal(await page.status(), "detection");
+    await page.waitForFunction(() => document.querySelector(".timeline-hud-follow")?.dataset.followStatus === "detection", null, { timeout: 10000 });
     assert.equal((await page.view()).zoomed, true, "Follow goes on from what the overlay finds");
 
     // Paused with the overlay on, the requests stop and the view holds.

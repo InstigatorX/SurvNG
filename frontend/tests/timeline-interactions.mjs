@@ -128,8 +128,9 @@ try {
       return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === select;
     }), true, "a click on the speed list lands on it, not on the video behind");
     assert.equal(...(await speedListHeights(desktop)), "the speed list is as tall as the buttons beside it");
-    // With a mouse, a wheel where nothing scrolls does not drag the page:
-    // the workspace fills the window and the page does not overscroll.
+    // With a mouse, a wheel where nothing scrolls does not drag the page
+    // (an app-wide rule): the workspace fills the window and the page does
+    // not overscroll.
     assert.deepEqual(await desktop.evaluate(() => [document.scrollingElement.scrollHeight - document.scrollingElement.clientHeight, getComputedStyle(document.documentElement).overscrollBehaviorY]), [0, "none"]);
     await speed.selectOption("2");
     await desktop.waitForFunction(() => window.timelineFixture.video().playbackRate === 2 && new URL(location.href).searchParams.get("speed") === "2");

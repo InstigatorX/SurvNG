@@ -19,8 +19,11 @@
   **Vehicles** / **Motion** filter instead of under the video. The
   **Cameras** view keeps them under the video. **AI** is filled blue while it
   is on, like **Follow**.
-- **Timeline: the page no longer springs when you scroll with a mouse where
-  nothing scrolls** (over the player or its controls, on macOS browsers).
+- **Pages no longer spring when you scroll with a mouse where nothing
+  scrolls.** On macOS browsers a wheel over a screen that fills the window
+  (Timeline, Live and others) dragged the whole page and let it spring back.
+  Lists and panels inside a page scroll as before, and touch screens keep
+  their pull to refresh.
 - **The previous face pipeline is removed.** Face capture (YuNet and AdaFace,
   the People page) is the only face pipeline. Gone: the retail-0004 face
   detector and ArcFace recognizer in the face worker, refinement's face

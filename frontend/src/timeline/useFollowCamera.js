@@ -595,5 +595,6 @@ export function useFollowCamera({
     };
   }, [available, clearLock, layout, resetView, show, stageRef]);
 
-  return { zoomed, status, lockedLabel, resetView, acceptDetections };
+  // Off is known at once; the stored status follows a render later.
+  return { zoomed, status: following && available ? status : "off", lockedLabel, resetView, acceptDetections };
 }

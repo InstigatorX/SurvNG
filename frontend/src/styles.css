@@ -148,6 +148,16 @@ body {
   -webkit-text-size-adjust: 100%;
 }
 
+/* With a mouse, the page itself never overscrolls. Many screens fill the
+   window and have nothing to scroll, yet a wheel over them dragged the whole
+   page and let it spring back (the elastic overscroll of macOS browsers);
+   where a page does scroll it now simply stops at its ends. Lists and panels
+   inside the page scroll as before. Touch screens keep theirs: there it is
+   also the pull to refresh. */
+@media (hover: hover) and (pointer: fine) {
+  html { overscroll-behavior: none; }
+}
+
 button,
 select,
 input {
