@@ -1,7 +1,6 @@
 """Regression coverage for audited workflow failures using real stores/queues."""
 import json
 import sqlite3
-import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +13,6 @@ import yaml
 from survng.app.appearance_backfill import DeferredAppearanceBackfill
 from survng.app.appearance_index import AppearanceIndex
 from survng.app.config import ObjectTrackingConfig
-from survng.app.face_store import FaceStore
 from survng.app.inference import InferenceUnavailable
 from survng.app.security import required_api_scope
 from survng.app.support_bundle import _safe_value
@@ -54,42 +52,6 @@ def test_both_compose_examples_forward_go2rtc_settings():
             resolved = {key: re.sub(r'\$\{([^:}]+):-([^}]+)\}', lambda m: selected.get(m[1]) or m[2], value) for key, value in env.items() if key.startswith('SURVNG_GO2RTC')}
             assert resolved['SURVNG_GO2RTC'] == selected.get('SURVNG_GO2RTC', '1')
             assert resolved['SURVNG_GO2RTC_CONFIG'] == selected.get('SURVNG_GO2RTC_CONFIG', '/config/go2rtc.yaml')
-
-
-def test_face_shutdown_joins_when_real_ingestion_fills_queue(tmp_path, monkeypatch):
-    snapshot = tmp_path / 'candidate.jpg'
-    snapshot.write_bytes(b'candidate')
-    recognizer = SimpleNamespace(enabled=True, config=SimpleNamespace(face_auto_identify_enabled=False), status=lambda: {'ready': True, 'model_fingerprint': 'test'})
-    store = FaceStore(tmp_path, max_observations=100, recognizer=recognizer, start_recognition=False)
-    entered, release = threading.Event(), threading.Event()
-    def recognize(_):
-        entered.set()
-        assert release.wait(10)
-        return False
-    monkeypatch.setattr(store, '_recognize_observation', recognize)
-    store.start()
-    thread = store._recognition_thread
-    try:
-        candidates = [{'snapshot_path': str(snapshot), 'box': {'x1': 1, 'y1': 1, 'x2': 30, 'y2': 30}, 'confidence': .9, 'track_id': 'track', 'rank': rank, 'offset_seconds': float(rank), 'quality_score': .8} for rank in range(1, 5)]
-        for event_id in range(1, 27):
-            store.ingest_candidates(event_id, 'gate', '2026-09-07T00:00:00+00:00', candidates)
-            assert entered.wait(1)
-        assert store._recognition_queue.full()
-        put = store._recognition_queue.put_nowait
-        def put_and_release(value):
-            try:
-                return put(value)
-            finally:
-                if value is None:
-                    release.set()
-        monkeypatch.setattr(store._recognition_queue, 'put_nowait', put_and_release)
-        store.close()
-        assert not thread.is_alive()
-        assert store._recognition_thread is None
-    finally:
-        store._recognition_stop.set()
-        release.set()
-        thread.join(3)
 
 
 @pytest.mark.parametrize('failure', ['unready', 'identity', 'shed', 'partial'])

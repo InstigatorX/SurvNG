@@ -87,7 +87,7 @@ scripts/install-docker-models.sh --device GPU \
 | Option | Effect |
 | --- | --- |
 | `--device CPU` or `GPU` | Device written for detection and Smart Search. Default `CPU` |
-| `--skip-detector`, `--skip-depth`, `--skip-reid`, `--skip-face`, `--skip-semantic` | Leave out that package |
+| `--skip-detector`, `--skip-depth`, `--skip-reid`, `--skip-semantic` | Leave out that package (`--skip-face` is still accepted and does nothing) |
 | `--speech` | Also install the speech models; does not turn speech listening on |
 | `--no-enable` | Write paths without turning the features on |
 | `--force` | Download and convert again even if files exist |
@@ -103,9 +103,6 @@ one package fails, the paths of those that installed are still written.
 | `yolo26n-depth_openvino_model/yolo26n-depth.xml` | `/models/yolo26n-depth_openvino_model/yolo26n-depth.xml` | Ultralytics AGPL-3.0 |
 | `person_reid_model/person-reidentification-retail-0286.xml` | `/models/person_reid_model/...` | Intel Open Model Zoo, Apache-2.0 |
 | `vehicle_reid_model/vehicle-reid-0001.onnx` | `/models/vehicle_reid_model/...` | MIT |
-| `face_model/face-recognition-resnet100-arcface-onnx.xml` | `/models/face_model/...` | Intel Open Model Zoo |
-| `face_model/landmarks-regression-retail-0009.xml` | `/models/face_model/...` | Intel Open Model Zoo, Apache-2.0 |
-| `face_detector/face-detection-retail-0004.xml` | `/models/face_detector/...` | Intel Open Model Zoo, Apache-2.0 |
 | `mobileclip2-b-openvino-fp16/` | `/models/mobileclip2-b-openvino-fp16` | Apple ML Research, non-commercial |
 
 A detector folder name must end in `_openvino_model`. Full licence notes are

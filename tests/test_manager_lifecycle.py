@@ -65,11 +65,8 @@ def manager_with_mocks() -> AppManager:
         poll_interval_seconds=0.01,
     )
     manager.detector = Mock()
-    manager.faces = Mock()
     manager.inference = Mock()
     manager.inference.detector = manager.detector
-    manager.inference.faces = manager.faces
-    manager.inference.face_recognizer = Mock()
     manager.inference.person_reidentifier = Mock()
     manager.inference.semantic_search = Mock()
     manager.inference.appearance_backfill = Mock()
@@ -92,7 +89,6 @@ def manager_with_mocks() -> AppManager:
     )
     manager.mqtt = Mock()
     manager.incidents = Mock()
-    manager.faces.for_event_ids.return_value = []
     manager.state_events = Mock()
     manager.detection_watch = Mock()
     manager.detection_watch.observe_incident.return_value = ()
@@ -748,7 +744,6 @@ class ManagerLifecycleTest(unittest.TestCase):
     def test_inference_reconfiguration_keeps_camera_capture_running(self) -> None:
         manager = manager_with_mocks()
         manager.detector.config = manager.config.detector
-        manager.face_recognizer = Mock()
         manager.person_reidentifier = Mock()
         manager._mqtt_connected = Mock()
         next_detector = manager.config.detector.model_copy(deep=True)
@@ -761,7 +756,6 @@ class ManagerLifecycleTest(unittest.TestCase):
             {"object"},
             refresh_tracking=False,
         )
-        manager.faces.close.assert_not_called()
         manager.workers["gate"].stop.assert_not_called()
         manager.workers["gate"].start.assert_not_called()
         manager.recorder.stop_all.assert_not_called()
@@ -770,7 +764,6 @@ class ManagerLifecycleTest(unittest.TestCase):
     def test_output_changing_inference_update_refreshes_tracking_sessions(self) -> None:
         manager = manager_with_mocks()
         manager.detector.config = manager.config.detector
-        manager.face_recognizer = Mock()
         manager.person_reidentifier = Mock()
         manager._mqtt_connected = Mock()
         next_detector = manager.config.detector.model_copy(deep=True)
@@ -810,13 +803,13 @@ class ManagerLifecycleTest(unittest.TestCase):
             refresh_tracking=True,
         )
 
-    def test_face_queue_is_restored_when_stopping_it_fails(self) -> None:
+    def test_failed_face_role_change_leaves_cameras_running(self) -> None:
         manager = manager_with_mocks()
-        manager.inference.reconfigure_roles.side_effect = RuntimeError("face queue busy")
+        manager.inference.reconfigure_roles.side_effect = RuntimeError("face worker busy")
         next_detector = manager.config.detector.model_copy(deep=True)
-        next_detector.face_recognition_enabled = True
+        next_detector.face_capture_enabled = True
 
-        with self.assertRaisesRegex(RuntimeError, "face queue busy"):
+        with self.assertRaisesRegex(RuntimeError, "face worker busy"):
             manager.reconfigure_inference(next_detector, {"face"})
 
         manager.inference.reconfigure_roles.assert_called_once_with(
@@ -962,8 +955,6 @@ class ManagerLifecycleTest(unittest.TestCase):
     def test_constructor_failure_closes_services_created_before_workers(self) -> None:
         inference = Mock()
         inference.detector = Mock()
-        inference.faces = Mock()
-        inference.face_recognizer = Mock()
         inference.person_reidentifier = Mock()
         inference.tracking_factory = Mock()
         recorder = Mock()
@@ -1020,7 +1011,6 @@ class ManagerLifecycleTest(unittest.TestCase):
             ))
 
             self.assertEqual(manager.events.db_path, Path(database) / "survng.sqlite3")
-            self.assertEqual(manager.faces.db_path, Path(database) / "survng.sqlite3")
             self.assertEqual(manager.database_dir, Path(database))
             self.assertEqual(manager.workers["gate"].onvif._cache_dir, Path(database) / "onvif")
             self.assertEqual(manager._capture_open_limiter.capacity, 2)

@@ -21,8 +21,6 @@ from ..evidence_work import (
 from ..config import CameraConfig, DetectorConfig
 from ..scene_activity_evidence import scene_sample_records as _scene_sample_records
 from ..evidence_gallery import GalleryBatch, encode_gallery
-from ..face_candidates import FaceCandidate, FaceCandidateSample, collect_face_candidates
-from ..face_detection_geometry import upper_body_window
 from ..object_activity import ObjectActivityAttributor
 from ..recorded_decoder import (
     build_decode_command,
@@ -240,7 +238,6 @@ class RecordedDetectionResult:
     recording_path: str
     timings_ms: dict[str, float]
     refinement_pending: bool = False
-    face_candidates: tuple[FaceCandidate, ...] = ()
     frame_captured_at_epoch: float | None = None
     frame_source: str = ""
     frame_timestamp_exact: bool = False
@@ -290,9 +287,6 @@ class MotionObjectDetectorBackend(Protocol):
         frame: Frame,
         confidence_threshold: float | None = None,
     ) -> list[dict[str, Any]]:
-        ...
-
-    def detect_faces(self, frame: Frame) -> list[dict[str, Any]]:
         ...
 
     def estimate_depth_for_objects(
@@ -779,7 +773,7 @@ class RecordedMotionObjectDetector:
         ):
             return None
         timing = {"detector_request_ms": 0.0, "detection_enrichment_ms": 0.0}
-        objects = self._detect_objects(sample.frame, timing=timing, enrich_faces=False, workload="refinement")
+        objects = self._detect_objects(sample.frame, timing=timing, workload="refinement")
         zone_geometry_required = any(
             zone.enabled and zone.behavior in {"incident", "ignore"} and len(zone.points) >= 3
             for zone in self.camera.zones
@@ -916,7 +910,6 @@ class RecordedMotionObjectDetector:
         objects = self._detect_objects(
             frame,
             timing=timing,
-            enrich_faces=False,
             workload="initial",
         )
         zone_geometry_required = any(
@@ -1037,10 +1030,6 @@ class RecordedMotionObjectDetector:
         budget = self.decode_budget
         if budget is not None:
             maximum_frames = refinement_frame_count(stages)
-            if (self.detector.config.face_recognition_enabled
-                    and self.detector.config.face_evidence_enabled
-                    and not getattr(self.detector.config, "face_capture_enabled", False)):
-                maximum_frames += self.detector.config.face_evidence_max_extra_frames
             # A job reading a segment that is not indexed yet has no rows; without
             # the camera's last decoded size it would reserve the 36 MiB
             # fallback per frame, every time, and shut every other job out of
@@ -1450,7 +1439,6 @@ class RecordedMotionObjectDetector:
                             objects = self._detect_objects(
                                 decoded.frame,
                                 timing=timing,
-                                enrich_faces=False,
                                 workload="refinement",
                             )
                             row_start = float(row.get("start_epoch") or 0.0)
@@ -1583,8 +1571,6 @@ class RecordedMotionObjectDetector:
                                 refinement_pending and representative_needs_refinement
                             ),
                             event_epoch=event_epoch,
-                            face_sampler=sampler,
-                            face_deadline=deadline,
                             confirmation_offsets=planned_offsets if scene_confirmation else None,
                             gallery_request=gallery_request,
                         )
@@ -1668,8 +1654,6 @@ class RecordedMotionObjectDetector:
                 workflow_started,
                 refinement_pending=refinement_pending,
                 event_epoch=event_epoch,
-                face_sampler=sampler,
-                face_deadline=deadline,
                 confirmation_offsets=planned_offsets if scene_confirmation else None,
                 gallery_request=gallery_request,
             )
@@ -1736,7 +1720,6 @@ class RecordedMotionObjectDetector:
                 timing,
                 workflow_started,
                 refinement_pending=refinement_pending,
-                face_candidates=(),
             )
         objects = self._detect_objects(
             fallback,
@@ -1768,20 +1751,6 @@ class RecordedMotionObjectDetector:
             frame_source="live_fallback",
         )
 
-    @staticmethod
-    def _face_candidates(
-        samples: list[_RecordedDetectionSample],
-    ) -> tuple[FaceCandidate, ...]:
-        return collect_face_candidates(
-            FaceCandidateSample(
-                offset_seconds=sample.offset,
-                frame=sample.frame,
-                objects=tuple(sample.objects),
-            )
-            for sample in samples
-            if sample.frame is not None
-        )
-
     def _recorded_result(
         self,
         selected: _RecordedDetectionSample,
@@ -1792,8 +1761,6 @@ class RecordedMotionObjectDetector:
         *,
         refinement_pending: bool,
         event_epoch: float,
-        face_sampler: _EventRecordedSampler | None = None,
-        face_deadline: float | None = None,
         confirmation_offsets: tuple[float, ...] | None = None,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
@@ -1832,10 +1799,9 @@ class RecordedMotionObjectDetector:
                     observation.update(trigger_evidence)
                     observation["snapshot_visible"] = sample is selected
                     observations.append(observation)
-        # Dedicated face enrichment runs only after consensus. Collect
-        # face_candidates afterward so persistence sees those faces.
+        # Depth enrichment runs only after consensus.
         if any(item.get("temporal_consensus") is True for item in objects):
-            objects = self._enrich_selected_faces(frame, objects, timing=timing)
+            objects = self._auxiliary_faces_last(objects)
             objects = self._enrich_depth(
                 frame,
                 objects,
@@ -1843,12 +1809,9 @@ class RecordedMotionObjectDetector:
                 timing=timing,
             )
             selected.objects = list(objects)
-            if face_sampler is not None:
-                self._refine_face_evidence(samples, face_sampler, event_epoch, face_deadline, timing)
-        # Optional face enrichment can discover more objects or decode extra
-        # frames. Those observations join the same ledger. Off-cover objects
-        # in the selected presentation projection already have their own
-        # source observations above and must not be attributed to this frame.
+        # Objects depth enrichment adds join the same ledger. Off-cover
+        # objects in the selected presentation projection already have their
+        # own source observations above and must not be attributed to this frame.
         acquired_keys = {item["observation_key"] for item in observations}
         for sample in samples:
             for detected in sample.objects:
@@ -1863,7 +1826,6 @@ class RecordedMotionObjectDetector:
                     observation["snapshot_visible"] = sample is selected
                     observations.append(observation)
                     acquired_keys.add(observation["observation_key"])
-        face_candidates = self._face_candidates(samples)
         for detected in objects:
             if detected.get("label"):
                 detected["frame_captured_at_epoch"] = event_epoch + float(
@@ -1895,7 +1857,6 @@ class RecordedMotionObjectDetector:
             timing,
             workflow_started,
             refinement_pending=refinement_pending,
-            face_candidates=face_candidates,
             frame_captured_at_epoch=event_epoch + selected.offset,
             frame_source="recorded_main",
             frame_timestamp_exact=selected.exact_timestamp,
@@ -1904,121 +1865,6 @@ class RecordedMotionObjectDetector:
             review_image=review_image,
             gallery=gallery,
         )
-
-    def _refine_face_evidence(
-        self,
-        samples: list[_RecordedDetectionSample],
-        sampler: _EventRecordedSampler,
-        event_epoch: float,
-        deadline: float | None,
-        timing: dict[str, float],
-    ) -> None:
-        """Spend a bounded part of the existing decode lease on identity evidence.
-
-        Samples remain at recording resolution. Extra detection results are used
-        only for face candidates; they cannot change event qualification/cover.
-        """
-        config = self.detector.config
-        if not config.face_recognition_enabled or not config.face_evidence_enabled:
-            return
-        # The deferred face capture job searches the whole person track instead.
-        if getattr(config, "face_capture_enabled", False):
-            return
-        started = time.monotonic()
-        deadline = min(
-            deadline if deadline is not None else started,
-            started + float(config.face_evidence_timeout_seconds),
-        )
-        max_extra = config.face_evidence_max_extra_frames
-        timing["face_evidence_samples"] = 0.0
-        timing["face_evidence_failed"] = 0.0
-
-        def usefulness(sample: _RecordedDetectionSample) -> float:
-            if sample.frame is None:
-                return 0.0
-            areas = []
-            height, width = sample.frame.shape[:2]
-            for item in sample.objects:
-                if item.get("label") not in {"person", "pedestrian"} or item.get("incident_eligible") is False:
-                    continue
-                box = _box(item)
-                if box is not None:
-                    x1, y1, x2, y2 = box
-                    crop = sample.frame[max(0, int(y1)):min(height, int(y2)), max(0, int(x1)):min(width, int(x2))]
-                    if crop.size:
-                        areas.append(crop.shape[0] * crop.shape[1] * _image_quality(crop).score)
-            return max(areas, default=0.0)
-
-        ranked = sorted(((usefulness(sample), sample) for sample in samples), key=lambda item: item[0], reverse=True)
-        anchors = [sample for value, sample in ranked if value > 0][:3]
-        if not anchors:
-            return
-        try:
-            # Existing full-resolution frames are cheaper than another decode.
-            for sample in anchors:
-                if self.stop_requested() or time.monotonic() >= deadline:
-                    break
-                check_evidence_cancellation()
-                if any(item.get("label") == "face" for item in sample.objects):
-                    continue
-                confirmed = [
-                    {**item, "temporal_consensus": True} for item in sample.objects
-                    if item.get("label") in {"person", "pedestrian"}
-                    and item.get("incident_eligible") is not False
-                ]
-                sample.objects = self._enrich_selected_faces(sample.frame, confirmed, timing=timing)
-                timing["face_evidence_samples"] += 1
-            existing = [sample.offset for sample in samples]
-            offsets = []
-            for delta in (-.4, .4, -.8, .8):
-                for anchor in anchors[:2]:
-                    target = round(anchor.offset + delta, 3)
-                    if all(abs(target - other) >= .15 for other in existing + offsets):
-                        offsets.append(target)
-            for target in offsets[:max_extra]:
-                if self.stop_requested() or time.monotonic() >= deadline:
-                    break
-                check_evidence_cancellation()
-                if event_epoch + target + RECORDED_EVENT_SETTLE_SECONDS > time.time():
-                    continue
-                row = sampler.recording_at(event_epoch + target)
-                if row is None or row.get("start_epoch") is None:
-                    timing["face_evidence_recording_unavailable"] = timing.get("face_evidence_recording_unavailable", 0) + 1
-                    continue
-                # A row returned for an index hole starts after the target.
-                relative = max(0.0, round(event_epoch + target - float(row["start_epoch"]), 3))
-                decode_started = time.monotonic()
-                frames, processes, fallbacks = sampler.frames_at(
-                    Path(str(row["path"])), [relative], deadline=deadline,
-                    **({"single_frame_fallback": False} if row.get("open") else {}),
-                )
-                timing["frame_decode_ms"] += (time.monotonic() - decode_started) * 1000
-                timing["recording_batch_processes"] += processes
-                timing["recording_fallback_samples"] += fallbacks
-                timing["recording_samples_requested"] += 1
-                timing["recording_samples_decoded"] += len(frames)
-                decoded = frames.get(relative)
-                # Nudged fallback frames do not establish independent timestamps.
-                if decoded is None or not decoded.exact_timestamp:
-                    timing["face_evidence_inexact_or_missing"] = timing.get("face_evidence_inexact_or_missing", 0) + 1
-                    continue
-                actual = float(row["start_epoch"]) + decoded.actual_offset - event_epoch
-                if any(abs(actual - sample.offset) < .15 for sample in samples):
-                    continue
-                if time.monotonic() >= deadline:
-                    break
-                detected = self._detect_objects(decoded.frame, timing=timing)
-                samples.append(_RecordedDetectionSample(
-                    actual, decoded.frame, detected, str(row["path"]), target, True,
-                ))
-                timing["face_evidence_samples"] += 1
-        except Exception:
-            check_evidence_cancellation()
-            timing["face_evidence_failed"] = 1.0
-            LOGGER.exception("Optional face evidence refinement failed for camera %s", self.camera.id)
-        finally:
-            timing["face_evidence_ms"] = (time.monotonic() - started) * 1000
-            timing["face_evidence_deadline_reached"] = float(time.monotonic() >= deadline)
 
     @staticmethod
     def _release_nonselected_frames(
@@ -2038,7 +1884,6 @@ class RecordedMotionObjectDetector:
         workflow_started: float,
         *,
         refinement_pending: bool,
-        face_candidates: tuple[FaceCandidate, ...] = (),
         frame_captured_at_epoch: float | None = None,
         frame_source: str = "",
         frame_timestamp_exact: bool = False,
@@ -2077,7 +1922,6 @@ class RecordedMotionObjectDetector:
             recording_path=recording_path,
             timings_ms=normalized,
             refinement_pending=refinement_pending,
-            face_candidates=face_candidates,
             frame_captured_at_epoch=frame_captured_at_epoch,
             frame_source=frame_source,
             frame_timestamp_exact=frame_timestamp_exact,
@@ -2090,7 +1934,6 @@ class RecordedMotionObjectDetector:
         frame: Frame,
         *,
         timing: dict[str, float] | None = None,
-        enrich_faces: bool = True,
         workload: str = "refinement",
     ) -> list[dict[str, Any]]:
         check_evidence_cancellation()
@@ -2116,16 +1959,6 @@ class RecordedMotionObjectDetector:
         if timing is not None:
             timing["detector_request_ms"] += detector_ms
         frame_height, frame_width = frame.shape[:2]
-        detect_faces = getattr(self.detector, "detect_faces", None)
-        if enrich_faces and callable(detect_faces):
-            dedicated_faces = self._detect_faces_in_people(
-                frame,
-                objects,
-                detect_faces,
-                max_people=8,
-                timing=timing,
-            )
-            objects = self._merge_dedicated_faces(objects, dedicated_faces)
         for detected in objects:
             if isinstance(detected, dict) and detected.get("label"):
                 detected["detection_frame_width"] = int(frame_width)
@@ -2165,8 +1998,6 @@ class RecordedMotionObjectDetector:
             if isinstance(detected, dict) and str(
                 detected.get("label") or ""
             ).strip().lower() == "face":
-                if detected.get("detection_source") == "dedicated_face":
-                    detected["confidence_eligible"] = True
                 detected["incident_eligible"] = False
                 detected["auxiliary_detection"] = True
         if timing is not None:
@@ -2176,75 +2007,28 @@ class RecordedMotionObjectDetector:
             )
         return objects
 
-    def _enrich_selected_faces(
-        self,
-        frame: Frame,
-        objects: list[dict[str, Any]],
-        *,
-        timing: dict[str, float] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Run bounded face enrichment only after recorded consensus."""
-        detect_faces = getattr(self.detector, "detect_faces", None)
-        if not callable(detect_faces):
-            return objects
-        check_evidence_cancellation()
-        report_evidence_stage("inference")
-        enrichment_started = time.monotonic()
-        confirmed_objects = [
-            item
-            for item in objects
-            if item.get("temporal_consensus") is True
-            and item.get("snapshot_visible") is not False
-        ]
-        dedicated_faces = self._detect_faces_in_people(
-            frame,
-            confirmed_objects,
-            detect_faces,
-            max_people=max(
-                1,
-                self.detector.config.face_enrich_max_people,
-            ),
-            timing=timing,
-        )
-        merged = self._merge_dedicated_faces(objects, dedicated_faces)
-        frame_height, frame_width = frame.shape[:2]
-        candidate_threshold = float(self.detector.config.event_candidate_confidence_threshold)
-        for detected in merged:
-            if (
-                not isinstance(detected, dict)
-                or str(detected.get("label") or "").strip().lower() != "face"
-            ):
+    @staticmethod
+    def _auxiliary_faces_last(objects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Faces the object model found stay supporting evidence after
+        consensus: never confirmed, zone- or temporally-eligible, and listed
+        after the subjects they belong to."""
+        subjects: list[dict[str, Any]] = []
+        faces: list[dict[str, Any]] = []
+        for item in objects:
+            if not isinstance(item, dict) or str(item.get("label") or "").strip().lower() != "face":
+                subjects.append(item)
                 continue
-            detected.setdefault("detection_source", "dedicated_face")
-            detected["detection_frame_width"] = int(frame_width)
-            detected["detection_frame_height"] = int(frame_height)
-            detected["confidence_eligible"] = True
-            detected["incident_eligible"] = False
-            detected["zone_eligible"] = False
-            detected["temporal_eligible"] = False
-            detected["temporal_consensus"] = False
-            detected["auxiliary_detection"] = True
-            detected["temporal_candidate_threshold"] = candidate_threshold
-            detected["temporal_candidate_eligible"] = bool(
-                _confidence(detected) >= candidate_threshold
-            )
-            box = _box(detected)
-            if box is None:
-                continue
-            x1, y1, x2, y2 = box
-            left = max(0, min(frame_width, int(math.floor(x1))))
-            top = max(0, min(frame_height, int(math.floor(y1))))
-            right = max(left, min(frame_width, int(math.ceil(x2))))
-            bottom = max(top, min(frame_height, int(math.ceil(y2))))
-            quality = _image_quality(frame[top:bottom, left:right])
-            detected["face_quality_score"] = round(quality.score, 4)
-            detected["face_sharpness_score"] = round(quality.sharpness, 4)
-            detected["face_exposure_score"] = round(quality.exposure, 4)
-        if timing is not None:
-            timing["detection_enrichment_ms"] += (
-                time.monotonic() - enrichment_started
-            ) * 1000.0
-        return merged
+            faces.append({
+                **item,
+                "detection_source": item.get("detection_source") or "object_detector",
+                "confidence_eligible": True,
+                "incident_eligible": False,
+                "zone_eligible": False,
+                "temporal_eligible": False,
+                "temporal_consensus": False,
+                "auxiliary_detection": True,
+            })
+        return [*subjects, *faces]
 
     def _enrich_depth(
         self,
@@ -2297,134 +2081,6 @@ class RecordedMotionObjectDetector:
             if metadata.get("inference_ms") is not None:
                 timing["depth_inference_ms"] = float(metadata["inference_ms"])
         return merged
-
-    @staticmethod
-    def _detect_faces_in_people(
-        frame: Frame,
-        objects: list[dict[str, Any]],
-        detect_faces: Callable[[Frame], list[dict[str, Any]]],
-        *,
-        max_people: int,
-        timing: dict[str, float] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Run the 300px face model where CCTV faces retain useful resolution."""
-
-        def count(stage: str, amount: int = 1) -> None:
-            # Funnel counters, stored with the event's detection phases and
-            # read by survng.app.face_funnel.
-            if timing is not None and amount:
-                key = f"face_search_{stage}"
-                timing[key] = timing.get(key, 0.0) + amount
-
-        frame_height, frame_width = frame.shape[:2]
-        detected_faces: list[dict[str, Any]] = []
-        people = [
-            item
-            for item in objects
-            if isinstance(item, dict)
-            and str(item.get("label") or "").strip().lower() == "person"
-            and _box(item) is not None
-        ]
-        count("people_over_cap", max(0, len(people) - max_people))
-        for person in sorted(people, key=_confidence, reverse=True)[:max_people]:
-            check_evidence_cancellation()
-            box = _box(person)
-            if box is None:
-                continue
-            count("people")
-            window = upper_body_window(box, frame_width, frame_height)
-            if window is None:
-                count("windows_too_small")
-                continue
-            left, top, right, bottom = window
-            count("crops")
-            found = 0
-            for detected in detect_faces(frame[top:bottom, left:right]):
-                if not isinstance(detected, dict):
-                    continue
-                face_box = _box(detected)
-                if face_box is None:
-                    continue
-                found += 1
-                fx1, fy1, fx2, fy2 = face_box
-                detected_faces.append(
-                    {
-                        **detected,
-                        "box": {
-                            "x1": fx1 + left,
-                            "y1": fy1 + top,
-                            "x2": fx2 + left,
-                            "y2": fy2 + top,
-                        },
-                        "parent_person_box": person.get("box"),
-                    }
-                )
-            count("faces", found)
-            if not found:
-                count("crops_empty")
-        return detected_faces
-
-    @staticmethod
-    def _merge_dedicated_faces(
-        objects: list[dict[str, Any]],
-        dedicated_faces: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Prefer dedicated face boxes while preserving unrelated detector output."""
-        merged = [
-            dict(item)
-            for item in objects
-            if isinstance(item, dict)
-            and str(item.get("label") or "").strip().lower() != "face"
-        ]
-        candidates = [
-            dict(item)
-            for item in dedicated_faces
-            if isinstance(item, dict) and _box(item) is not None
-        ]
-        valid_dedicated: list[dict[str, Any]] = []
-        for item in sorted(candidates, key=_confidence, reverse=True):
-            item_box = _box(item)
-            if item_box is None:
-                continue
-            if any(
-                RecordedMotionObjectDetector._box_iou(item_box, _box(existing)) >= 0.4
-                for existing in valid_dedicated
-            ):
-                continue
-            valid_dedicated.append(item)
-        merged.extend(valid_dedicated)
-        for item in objects:
-            if (
-                not isinstance(item, dict)
-                or str(item.get("label") or "").strip().lower() != "face"
-            ):
-                continue
-            generic_box = _box(item)
-            if generic_box is None:
-                continue
-            overlaps = [
-                RecordedMotionObjectDetector._box_iou(generic_box, _box(face))
-                for face in valid_dedicated
-                if _box(face) is not None
-            ]
-            if max(overlaps, default=0.0) < 0.25:
-                merged.append({**item, "detection_source": "object_detector"})
-        return merged
-
-    @staticmethod
-    def _box_iou(
-        first: tuple[float, float, float, float],
-        second: tuple[float, float, float, float] | None,
-    ) -> float:
-        if second is None:
-            return 0.0
-        ax1, ay1, ax2, ay2 = first
-        bx1, by1, bx2, by2 = second
-        intersection = max(0.0, min(ax2, bx2) - max(ax1, bx1)) * max(
-            0.0, min(ay2, by2) - max(ay1, by1)
-        )
-        union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - intersection
-        return intersection / union if union > 0 else 0.0
 
     def _acquire_decode_process(
         self,

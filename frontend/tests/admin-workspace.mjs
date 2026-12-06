@@ -73,12 +73,8 @@ assert.match(configPageSource, /detectionSection === "faces" \? <FaceCaptureSett
 const faceCaptureSource = readFileSync(new URL("../src/admin/FaceCaptureSettings.jsx", import.meta.url), "utf8");
 assert.match(faceCaptureSource, /Face capture enabled/);
 assert.match(faceCaptureSource, /Process previous incidents/);
-const facesBlock = configPageSource.match(/detectionSection === "faces" \? <SettingsCard[\s\S]*?: null\}/);
-assert.ok(facesBlock, "previous face detection settings block is present");
-assert.match(facesBlock[0], /Face detection enabled/);
-assert.match(facesBlock[0], /Face detector model/);
-assert.match(facesBlock[0], /Face detection confidence/);
-assert.doesNotMatch(facesBlock[0], /Embedding Model|Landmark Model|Suggestion Threshold|References Per Person|Automatically identify|visit_auto_link|Model input profile|Recognition enabled/);
+// The previous face pipeline and its settings card are gone.
+assert.doesNotMatch(configPageSource, /face_recognition_enabled|face_detection_model_path|Legacy face detection/);
 assert.doesNotMatch(configPageSource, /<h3>Face recognition<\/h3>/);
 assert.match(configPageSource, /\["faces", "Faces"/);
 

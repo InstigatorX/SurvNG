@@ -42,7 +42,18 @@ files.
   filter and scene identities read face capture's names through
   `AppManager.face_identity_observations` (the previous store only when face
   capture is off).
-- **Step 2 remains** for after the 14-day seed.
+- **Step 2 done** (branch `claude/remove-legacy-face-pipeline`, 2026-12-05):
+  the old pipeline's runtime path, store, visit projection, unknown-identity
+  clustering, the face worker's recognizer and retail detector, the retired
+  config fields and settings card, `face_funnel`, `face_frame_search` and the
+  installers' old face models are removed; `_padded_crop` moved to
+  `face_detection_geometry.padded_crop`. The event store drops the legacy
+  tables (`face_people`, `face_observations`, `face_unknown_members`,
+  `face_rejections`, `event_face_requirements`, `person_visit_decisions`) and
+  their `survng_metadata` keys at startup, and the retention, orphan-repair
+  and storage-repair checks that consulted `face_observations` are gone.
+  `face-detection-dataset.sqlite3` and `face-detection-crops/` (written by
+  code removed earlier) are left for the operator to delete.
 
 ## Proposed order
 

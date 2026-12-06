@@ -54,7 +54,7 @@ async function legacyChecks(width) {
   if (width < 500) {
     // On phones the list is the gallery, and a picture opens this page.
     await page.goto(`${origin}/survng/incidents`);
-    const filters = page.getByRole("button", { name: "Filters", exact: true });
+    const filters = page.getByRole("button", { name: "Menu", exact: true });
     await filters.waitFor();
     await filters.click();
     await page.getByRole("checkbox", { name: "Front Door", exact: true }).check();

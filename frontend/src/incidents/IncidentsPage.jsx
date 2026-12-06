@@ -2,10 +2,12 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "
 import {
   ChevronLeft,
   ChevronRight,
+  PanelLeftOpen,
   Radar,
   ScanSearch,
   Search,
   SlidersHorizontal,
+  X,
 } from "lucide-react";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { incidentDetailQuery, incidentReturnPath, incidentGalleryColumns, INCIDENT_GALLERY_CHUNK, incidentClassOptions, incidentFilterValues, keepIncidentIdentity, pruneIncidentClassFilter, mergeIncidentHead, toggleIncidentFilterValue, linkedIncidentEventFilter } from "../incidentNavigation.mjs";
@@ -1307,18 +1309,26 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     );
   }
 
+  const mobileFiltersActive = Boolean(activeIncidentFilterCount || incidentDay !== today || incidentRangeActive || eventFilter !== "object" || semanticIncidentActive);
   return (
     <main className="bento-grid incidents-grid">
       <section className="bento-card events-zone incidents-page-zone mobile-incidents">
-        <div className="section-head compact incident-head">
-          <div><h2>Incidents</h2></div>
-          <div className="incident-head-actions">
-            <button type="button" className="mobile-filter-button" aria-expanded={mobileFiltersOpen} aria-controls="mobile-incident-filters" onClick={() => setMobileFiltersOpen((open) => !open)}>
-              <SlidersHorizontal size={17} /> Filters{activeIncidentFilterCount || incidentDay !== today || incidentRangeActive || eventFilter !== "object" || semanticIncidentActive ? <span className="mobile-filter-active" aria-label="Filters active" /> : null}
-            </button>
+        {/* Like Admin on phones: one slim bar, with filters and bulk review in a side menu. */}
+        <header className="incident-mobile-toolbar">
+          <button type="button" className="mobile-filter-button" aria-expanded={mobileFiltersOpen} aria-controls="mobile-incident-filters" onClick={() => setMobileFiltersOpen(true)}>
+            <PanelLeftOpen size={18} aria-hidden="true" />Menu{mobileFiltersActive ? <span className="mobile-filter-active" aria-label="Filters active" /> : null}
+          </button>
+          <h2>Incidents</h2>
+          {displayedIncidentTotal ? <small>{displayedIncidentTotal}</small> : null}
+        </header>
+        <button type="button" className={`incident-mobile-backdrop${mobileFiltersOpen ? " open" : ""}`} aria-label="Close incident menu" tabIndex={-1} onClick={() => setMobileFiltersOpen(false)} />
+        <aside id="mobile-incident-filters" className={`incident-mobile-drawer${mobileFiltersOpen ? " open" : ""}`} aria-label="Incident filters" aria-hidden={!mobileFiltersOpen}
+          onKeyDown={(event) => { if (event.key === "Escape") setMobileFiltersOpen(false); }}>
+          <div className="incident-mobile-drawer-head">
+            <strong>Filters</strong>
+            <button type="button" aria-label="Close incident menu" onClick={() => setMobileFiltersOpen(false)}><X size={18} /></button>
           </div>
-        </div>
-        {mobileFiltersOpen ? <div id="mobile-incident-filters" className="event-filter incident-filter-panel" aria-label="Incident filters">
+        {mobileFiltersOpen ? <div className="event-filter incident-filter-panel">
           <div className="incident-filter-selects">
             <label><span>Activity</span><select value={eventFilter} aria-label="Incident type" onChange={(event) => { if (event.target.value !== "object") resetSemanticIncidentSearch(); setEventFilter(event.target.value); }}><option value="object">Objects</option><option value="motion">Motion</option><option value="all">Objects and motion</option></select></label>
             {incidentDayControl()}
@@ -1331,7 +1341,8 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           </div>
           <div className="mobile-filter-lists">{filterLists}</div>
         </div> : null}
-        {bulkReviewControl}
+        {mobileFiltersOpen && bulkReviewControl ? <div className="incident-mobile-drawer-review">{bulkReviewControl}</div> : null}
+        </aside>
         <div id="incident-results" className={`incident-gallery incident-phone-gallery${listUpdating ? " updating" : ""}`} aria-busy={listUpdating} aria-label="Incidents" onKeyDown={onGalleryKeyDown}>
           {displayedIncidentLoading && !visibleIncidents.length ? <div className="empty-state">{semanticIncidentActive ? "Searching indexed incidents..." : "Loading incidents..."}</div> : null}
           {!visibleIncidents.length && displayedIncidentError ? <div className="empty-state">{displayedIncidentError}</div> : null}

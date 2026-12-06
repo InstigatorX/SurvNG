@@ -206,8 +206,8 @@ class DockerPackagingTest(unittest.TestCase):
         self.assertIn("ensure_models_readable", text)
         self.assertIn("--skip-face", text)
         self.assertIn("--skip-depth", text)
-        self.assertIn("face-recognition-resnet100-arcface-onnx", text)
-        self.assertIn("face-detection-retail-0004", text)
+        self.assertNotIn("face-recognition-resnet100-arcface-onnx", text)
+        self.assertNotIn("face-detection-retail-0004", text)
         self.assertIn("THIRD_PARTY_MODELS.md", text)
         self.assertIn("quantize=16", text)
         self.assertNotIn("resolve_survng_root", text)
@@ -368,19 +368,10 @@ class DockerPackagingTest(unittest.TestCase):
                 "/models/mobileclip2-b-openvino-fp16",
             )
             self.assertEqual(updated["semantic_search"]["device"], "GPU")
-            self.assertTrue(updated["detector"]["face_recognition_enabled"])
-            self.assertEqual(
-                updated["detector"]["face_embedding_model_path"],
-                "/models/face_model/face-recognition-resnet100-arcface-onnx.xml",
-            )
-            self.assertEqual(
-                updated["detector"]["face_landmark_model_path"],
-                "/models/face_model/landmarks-regression-retail-0009.xml",
-            )
-            self.assertEqual(
-                updated["detector"]["face_detection_model_path"],
-                "/models/face_detector/face-detection-retail-0004.xml",
-            )
+            # Models of the retired face pipeline left on disk are not configured.
+            for retired in ("face_recognition_enabled", "face_embedding_model_path",
+                            "face_landmark_model_path", "face_detection_model_path"):
+                self.assertNotIn(retired, updated["detector"])
             mode = stat.S_IMODE(config_path.stat().st_mode)
             self.assertEqual(mode, 0o600)
 
@@ -454,7 +445,6 @@ class DockerPackagingTest(unittest.TestCase):
         self.assertTrue(models_doc.is_file())
         self.assertIn("vehicle-reid-0001", models_doc.read_text(encoding="utf-8"))
         self.assertIn("ONNX", models_doc.read_text(encoding="utf-8"))
-        self.assertIn("ArcFace", models_doc.read_text(encoding="utf-8"))
 
 
     def _lxc_installer_text(self) -> str:

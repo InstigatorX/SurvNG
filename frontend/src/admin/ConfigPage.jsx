@@ -780,7 +780,7 @@ export function MaintenanceViewer({ state }) {
   const result = state.result || {};
   const summary = result.summary || {};
   const repairs = result.repairs || {};
-  const missingReferences = (summary.missing_event_snapshots || 0) + (summary.missing_event_recordings || 0) + (summary.missing_motion_snapshots || 0) + (summary.missing_face_snapshots || 0);
+  const missingReferences = (summary.missing_event_snapshots || 0) + (summary.missing_event_recordings || 0) + (summary.missing_motion_snapshots || 0);
   const databaseIssues = (summary.missing_index_rows || 0) + (summary.unindexed_recording_files || 0) + missingReferences;
   const fullScan = result.full === true;
   const cameraRows = Object.entries(summary.per_camera || {});
@@ -794,12 +794,12 @@ export function MaintenanceViewer({ state }) {
       <div className="telemetry-summary-grid maintenance-summary-grid">
         <article><span>{fullScan ? "Recording files" : "Recent files checked"}</span><strong>{Number(summary.recording_files || 0).toLocaleString()}</strong><small>{Number(summary.indexed_recordings || 0).toLocaleString()} total indexed · {Number(summary.recent_recording_files || 0).toLocaleString()} active/recent protected</small></article>
         <article><span>Recording index</span><strong>{Number(summary.missing_index_rows || 0).toLocaleString()} missing</strong><small>{Number(summary.unindexed_recording_files || 0).toLocaleString()} files need indexing</small></article>
-        <article><span>Missing incident media</span><strong>{missingReferences.toLocaleString()}</strong><small>{summary.missing_event_snapshots || 0} incident · {summary.missing_motion_snapshots || 0} motion · {summary.missing_face_snapshots || 0} face images</small></article>
+        <article><span>Missing incident media</span><strong>{missingReferences.toLocaleString()}</strong><small>{summary.missing_event_snapshots || 0} incident · {summary.missing_motion_snapshots || 0} motion images</small></article>
         <article><span>Unlinked media</span><strong>{fullScan ? Number(summary.orphan_media_files || 0).toLocaleString() : "Full scan"}</strong><small>{fullScan ? `${formatBytes(summary.orphan_media_bytes)} reported only; never auto-deleted` : "Not walked during the bounded quick check"}</small></article>
         <article><span>Regenerable cache</span><strong>{fullScan ? formatBytes(summary.regenerable_cache_bytes) : "Full scan"}</strong><small>Playback, event clip, and HLS working files</small></article>
         <article><span>Storage free</span><strong>{formatBytes(summary.storage_free_bytes)}</strong><small>{formatBytes(summary.storage_used_bytes)} used of {formatBytes(summary.storage_total_bytes)}</small></article>
       </div>
-      {result.mode === "repair" ? <section className="telemetry-section"><div className="telemetry-section-head"><div><h3>Last repair</h3><p>{repaired.toLocaleString()} records updated; no incidents or media files were deleted.</p></div></div><dl className="telemetry-details maintenance-repair-details"><div><dt>Recording rows removed / added</dt><dd>{repairs.stale_index_rows_removed || 0} / {repairs.recordings_reindexed || 0}</dd></div><div><dt>Recordings validated / fingerprinted</dt><dd>{repairs.recordings_validated || 0} / {repairs.recording_fingerprints_added || 0}</dd></div><div><dt>Incident media links cleared</dt><dd>{repairs.event_media_references_cleared || 0}</dd></div><div><dt>Motion / face links cleared</dt><dd>{repairs.motion_sample_references_cleared || 0} / {repairs.face_media_references_cleared || 0}</dd></div></dl></section> : null}
+      {result.mode === "repair" ? <section className="telemetry-section"><div className="telemetry-section-head"><div><h3>Last repair</h3><p>{repaired.toLocaleString()} records updated; no incidents or media files were deleted.</p></div></div><dl className="telemetry-details maintenance-repair-details"><div><dt>Recording rows removed / added</dt><dd>{repairs.stale_index_rows_removed || 0} / {repairs.recordings_reindexed || 0}</dd></div><div><dt>Recordings validated / fingerprinted</dt><dd>{repairs.recordings_validated || 0} / {repairs.recording_fingerprints_added || 0}</dd></div><div><dt>Incident media links cleared</dt><dd>{repairs.event_media_references_cleared || 0}</dd></div><div><dt>Motion sample links cleared</dt><dd>{repairs.motion_sample_references_cleared || 0}</dd></div></dl></section> : null}
       {cameraRows.length ? <section className="telemetry-section"><div className="telemetry-section-head"><div><h3>Affected cameras</h3><p>Missing media references grouped by camera.</p></div></div><div className="maintenance-camera-list">{cameraRows.map(([cameraId, counts]) => <div key={cameraId}><strong>{cameraId}</strong><span>{Object.entries(counts).map(([kind, count]) => `${String(kind).replaceAll("_", " ")} ${count}`).join(" · ")}</span></div>)}</div></section> : null}
       {(summary.missing_reference_samples?.length || summary.orphan_media_samples?.length || summary.missing_index_samples?.length || summary.unindexed_samples?.length) ? <details className="maintenance-details"><summary>Technical details and sample paths</summary><div>{summary.missing_reference_samples?.length ? <><h4>Missing media references</h4><pre>{summary.missing_reference_samples.map((item) => `${item.camera_id} · ${item.kind} · ${item.path}`).join("\n")}</pre></> : null}{summary.missing_index_samples?.length ? <><h4>Missing recording files still indexed</h4><pre>{summary.missing_index_samples.join("\n")}</pre></> : null}{summary.unindexed_samples?.length ? <><h4>Recording files not indexed</h4><pre>{summary.unindexed_samples.join("\n")}</pre></> : null}{summary.orphan_media_samples?.length ? <><h4>Unlinked media (report only)</h4><pre>{summary.orphan_media_samples.join("\n")}</pre></> : null}</div></details> : null}
     </div>
@@ -1262,7 +1262,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
   }
 
   async function runRetention(apply = false) {
-    if (apply && !window.confirm("Apply the current retention plan? This deletes eligible continuous recordings and incident snapshots older than their configured retention. Pinned face references, databases, motion-audit evidence, and the newest five minutes of recordings remain protected.")) return;
+    if (apply && !window.confirm("Apply the current retention plan? This deletes eligible continuous recordings and incident snapshots older than their configured retention. People-page face pictures, databases, motion-audit evidence, and the newest five minutes of recordings remain protected.")) return;
     setRetentionError("");
     try {
       const response = await fetch("/api/retention/run", {
@@ -2082,14 +2082,14 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
               </>
             ) : (
               <>
-                <button type="button" onClick={startCameraOrderEdit}><GripVertical size={16} /> Edit Order</button>
-                <button type="button" onClick={() => addCamera()}><Plus size={16} /> Add</button>
+                <button type="button" onClick={startCameraOrderEdit} aria-label="Edit camera order" title="Edit camera order"><GripVertical size={16} aria-hidden="true" /><span className="camera-command-label">Edit Order</span></button>
+                <button type="button" onClick={() => addCamera()} aria-label="Add camera" title="Add camera"><Plus size={16} aria-hidden="true" /><span className="camera-command-label">Add</span></button>
               </>
             )}
             {selectedCamera ? <>
-              <button type="button" onClick={() => cloneCamera(selectedCamera)} disabled={cameraSaving}><Copy size={16} /> Clone</button>
-              <button type="button" onClick={() => probeCamera(selectedCamera)} disabled={cameraSaving}><Radar size={16} /> Auto-detect</button>
-              <button type="button" className="danger" onClick={() => deleteCamera(selectedCamera)} disabled={cameraSaving}><Trash2 size={16} /> Remove</button>
+              <button type="button" onClick={() => cloneCamera(selectedCamera)} disabled={cameraSaving} aria-label="Clone camera" title="Clone camera"><Copy size={16} aria-hidden="true" /><span className="camera-command-label">Clone</span></button>
+              <button type="button" onClick={() => probeCamera(selectedCamera)} disabled={cameraSaving} aria-label="Auto-detect camera settings" title="Auto-detect camera settings"><Radar size={16} aria-hidden="true" /><span className="camera-command-label">Auto-detect</span></button>
+              <button type="button" className="danger" onClick={() => deleteCamera(selectedCamera)} disabled={cameraSaving} aria-label="Remove camera" title="Remove camera"><Trash2 size={16} aria-hidden="true" /><span className="camera-command-label">Remove</span></button>
             </> : null}
           </div>
         ),
@@ -2239,7 +2239,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
         <span><small>Admin</small><strong>{activeAdminDestination.label}</strong></span>
         {currentAdminDirty ? <em>Unsaved</em> : null}
       </header>
-      <AdminCommandBar className={settingsTab === "telemetry" ? "admin-command-inline" : ""} scope={adminCommandBar?.scope} meta={adminCommandBar?.meta} actions={adminCommandBar?.actions} />
+      <AdminCommandBar className={settingsTab === "telemetry" ? "admin-command-inline" : settingsTab === "cameras" ? "admin-command-cameras" : ""} scope={adminCommandBar?.scope} meta={adminCommandBar?.meta} actions={adminCommandBar?.actions} />
 
       <div className={`admin-workspace-surface admin-workspace-${settingsTab}`}>
 
@@ -4342,7 +4342,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
               <button type="button" onClick={() => runRetention(false)}><RefreshCcw size={15} /> Recalculate</button>
               <button type="button" className="danger" onClick={() => runRetention(true)} disabled={["queued", "planning", "cleaning", "waiting"].includes(retentionStatus?.state)}><Trash2 size={15} /> Clean up now</button>
             </div>
-            <p className="settings-note retention-protection"><ShieldCheck size={15} /> Incident snapshots expire only after their configured history; face-reference images, incident clips, metadata databases, and the newest five minutes of recording remain protected.</p>
+            <p className="settings-note retention-protection"><ShieldCheck size={15} /> Incident snapshots expire only after their configured history; People-page face pictures, incident clips, metadata databases, and the newest five minutes of recording remain protected.</p>
           </SettingsCard>
           <SettingsCard icon={Database} title="Database cleanup" hidden={storageSection !== "retention"}>
             <div className="settings-fields">
@@ -4779,19 +4779,6 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
           </SettingsCard> : null}
 
           {detectionSection === "faces" ? <FaceCaptureSettings config={config} updateConfig={updateConfig} /> : null}
-          {detectionSection === "faces" ? <SettingsCard
-            icon={ScanFace}
-            title="Legacy face detection"
-            aside={<label className="check-field"><input type="checkbox" checked={config.detector?.face_recognition_enabled ?? false} onChange={(event) => updateConfig(["detector", "face_recognition_enabled"], event.target.checked)} aria-label="Face detection enabled" /> Enabled</label>}
-          >
-            <div className="detection-field-grid">
-              <label className="wide-field">Face detector model<input value={config.detector?.face_detection_model_path || ""} onChange={(event) => updateConfig(["detector", "face_detection_model_path"], event.target.value)} placeholder="face_detector/model.xml" /><small>OpenVINO XML for this pipeline only. Face capture above uses YuNet.</small></label>
-              <label>Face detector device<select value={config.detector?.face_recognition_device || "AUTO"} onChange={(event) => updateConfig(["detector", "face_recognition_device"], event.target.value)}>
-                {deviceOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-              </select></label>
-              <label>Face detection confidence<input type="number" min="0.01" max="0.99" step="0.01" value={config.detector?.face_detection_threshold ?? 0.6} onChange={(event) => updateConfig(["detector", "face_detection_threshold"], Number(event.target.value))} /><small>Live detections use this confidence. The default is 0.60.</small></label>
-            </div>
-          </SettingsCard> : null}
           </div>
         </div>
       ) : null}

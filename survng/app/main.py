@@ -126,10 +126,6 @@ config = load_config()
 MOTION_PIPELINE_REGISTRY = build_builtin_motion_registry()
 LOGGER = logging.getLogger(__name__)
 LOG_LINES: deque[dict] = deque(maxlen=1000)
-FACE_OBSERVATIONS_SYNCED = False
-FACE_OBSERVATIONS_SYNC_LOCK = threading.Lock()
-FACE_OBSERVATIONS_SYNC_THREAD_LOCK = threading.Lock()
-FACE_OBSERVATIONS_SYNC_THREAD: threading.Thread | None = None
 MANAGER_RELOAD_LOCK = threading.RLock()
 # Timed so the observability snapshot reports shared-writer wait/hold, and
 # which write statement's transaction held it for more than a second.
@@ -149,7 +145,6 @@ AI_ACTIVITY_CONDITION = threading.Condition(AI_ACTIVITY_LOCK)
 AI_ACTIVE_OPERATIONS: dict[str, int] = {}
 AI_SHUTDOWN_DRAIN_SECONDS = 30.0
 MANAGER_ACCESS_DRAIN_SECONDS = 15.0
-FACE_OBSERVATION_SYNC_STOP_SECONDS = 5.0
 SYSTEM_TELEMETRY = SystemTelemetryService()
 PROCESS_INSTANCE_ID = SYSTEM_TELEMETRY.process_instance_id
 INCIDENT_QUERIES = IncidentQueryService()
@@ -878,9 +873,6 @@ def reload_manager(
         manager = next_manager
 
     def refresh_runtime_caches() -> None:
-        global FACE_OBSERVATIONS_SYNCED
-        FACE_OBSERVATIONS_SYNCED = False
-        _start_face_observation_sync()
         _recording_media_runtime.rebind_media_exports()
         _recording_media_runtime.clear_runtime_caches()
 
@@ -1125,7 +1117,6 @@ async def lifespan(app: FastAPI):
         EARLY_SHUTDOWN_HOOK = release_onvif_before_server_drain
         media_exports = _recording_media_runtime._media_export_manager()
         media_exports.start()
-        _start_face_observation_sync()
         _recording_media_runtime._start_recording_prewarmer()
         calibration_monitor_task = asyncio.create_task(
             _intelligence_route_bundle.service._calibration_followup_monitor(),
@@ -1216,15 +1207,6 @@ async def lifespan(app: FastAPI):
                     finally:
                         if early_onvif_thread is not None and early_onvif_thread.is_alive():
                             early_onvif_thread.join()
-                        face_sync_thread = FACE_OBSERVATIONS_SYNC_THREAD
-                        if face_sync_thread is not None and face_sync_thread.is_alive():
-                            face_sync_thread.join(
-                                timeout=FACE_OBSERVATION_SYNC_STOP_SECONDS
-                            )
-                            if face_sync_thread.is_alive():
-                                logging.getLogger("uvicorn.error").warning(
-                                    "face observation sync did not stop before shutdown"
-                                )
                         try:
                             active = globals().get("manager")
                             if active is not None:
@@ -1373,49 +1355,6 @@ app.mount("/static", InterfaceStaticFiles(directory="survng/static"), name="stat
 
 
 
-
-
-def _sync_face_observations(limit: int = 5000) -> int:
-    global FACE_OBSERVATIONS_SYNCED
-    with FACE_OBSERVATIONS_SYNC_LOCK:
-        if FACE_OBSERVATIONS_SYNCED:
-            return 0
-        inserted = 0
-        while not APPLICATION_STOPPING.is_set():
-            with MANAGER_ACCESS.lease(
-                MANAGER_RELOAD_LOCK,
-                get_manager,
-            ) as active_manager:
-                inserted += active_manager.faces.ingest_events(
-                    active_manager.events.recent(max(1, min(limit, 20000)))
-                )
-            with MANAGER_RELOAD_LOCK:
-                if globals().get("manager") is active_manager:
-                    FACE_OBSERVATIONS_SYNCED = True
-                    return inserted
-        return inserted
-
-
-def _start_face_observation_sync() -> None:
-    global FACE_OBSERVATIONS_SYNC_THREAD
-    with FACE_OBSERVATIONS_SYNC_THREAD_LOCK:
-        if FACE_OBSERVATIONS_SYNCED:
-            return
-        if FACE_OBSERVATIONS_SYNC_THREAD is not None and FACE_OBSERVATIONS_SYNC_THREAD.is_alive():
-            return
-
-        def synchronize() -> None:
-            try:
-                _sync_face_observations()
-            except Exception:
-                logging.getLogger(__name__).exception("background face observation sync failed")
-
-        FACE_OBSERVATIONS_SYNC_THREAD = threading.Thread(
-            target=synchronize,
-            name="face-observation-sync",
-            daemon=True,
-        )
-        FACE_OBSERVATIONS_SYNC_THREAD.start()
 
 
 _recording_media_runtime = RecordingMediaRuntime(

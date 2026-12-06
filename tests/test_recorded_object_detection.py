@@ -454,7 +454,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
         self.assertEqual(recorder.range_calls, 1)
         self.assertEqual(recorder.point_calls, 0)
 
-    def test_dedicated_face_detector_replaces_generic_face_boxes_as_auxiliary_evidence(self) -> None:
+    def test_object_detector_faces_are_auxiliary_evidence(self) -> None:
         class Detector:
             config = detector_config(
                 confidence_threshold=0.45,
@@ -468,14 +468,6 @@ class RecordedObjectConsensusTest(unittest.TestCase):
                     detected("face", 0.8, (28, 12, 52, 40)),
                 ]
 
-            def detect_faces(self, _frame):
-                return [{
-                    "label": "face",
-                    "confidence": 0.75,
-                    "box": {"x1": 23, "y1": 10, "x2": 48, "y2": 38},
-                    "detection_source": "dedicated_face",
-                }]
-
         backend = RecordedMotionObjectDetector(
             CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main"),
             Detector(),
@@ -485,12 +477,26 @@ class RecordedObjectConsensusTest(unittest.TestCase):
 
         objects = backend._detect_objects(np.zeros((100, 100, 3), dtype=np.uint8))
 
-        faces = [item for item in objects if item["label"] == "face"]
-        self.assertEqual(len(faces), 1)
-        self.assertEqual(faces[0]["detection_source"], "dedicated_face")
-        self.assertFalse(faces[0]["incident_eligible"])
-        self.assertTrue(faces[0]["confidence_eligible"])
-        self.assertIn("face_quality_score", faces[0])
+        [face] = [item for item in objects if item["label"] == "face"]
+        self.assertFalse(face["incident_eligible"])
+        self.assertTrue(face["auxiliary_detection"])
+        self.assertIn("face_quality_score", face)
+        [person] = [item for item in objects if item["label"] == "person"]
+        self.assertNotIn("auxiliary_detection", person)
+
+    def test_object_detector_faces_never_count_as_confirmed_after_consensus(self) -> None:
+        face = {**detected("face", 0.8, (5, 3, 14, 13)), "temporal_consensus": True, "zone_eligible": True}
+        person = {**detected("person", 0.9, (2, 2, 25, 19)), "temporal_consensus": True}
+
+        objects = RecordedMotionObjectDetector._auxiliary_faces_last([face, person])
+
+        self.assertEqual([item["label"] for item in objects], ["person", "face"])
+        self.assertIs(objects[0], person)
+        self.assertFalse(objects[1]["temporal_consensus"])
+        self.assertFalse(objects[1]["zone_eligible"])
+        self.assertFalse(objects[1]["incident_eligible"])
+        self.assertTrue(objects[1]["auxiliary_detection"])
+        self.assertEqual(objects[1]["detection_source"], "object_detector")
 
     def test_auxiliary_faces_are_retained_only_alongside_confirmed_incident_objects(self) -> None:
         person = detected("person", 0.9, (2, 2, 25, 19))
@@ -672,35 +678,6 @@ class RecordedObjectConsensusTest(unittest.TestCase):
         self.assertEqual(enriched[0]["depth_stats"], {"median_m": 4.0})
         self.assertNotIn("depth_stats", enriched[1])
         self.assertFalse(enriched[1]["snapshot_visible"])
-
-    def test_selected_frame_face_enrichment_skips_off_frame_person(self) -> None:
-        detect_faces = Mock(return_value=[])
-        detector = SimpleNamespace(
-            config=detector_config(
-                confidence_threshold=0.5,
-                face_enrich_max_people=4,
-            ),
-            detect_faces=detect_faces,
-        )
-        backend = RecordedMotionObjectDetector(
-            CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main"),
-            detector,
-            SimpleNamespace(ffmpeg_path="ffmpeg", hardware_acceleration="off"),
-            lambda: None,
-        )
-        off_frame_person = {
-            **detected("person", 0.9, (20, 5, 40, 35)),
-            "temporal_consensus": True,
-            "snapshot_visible": False,
-        }
-
-        enriched = backend._enrich_selected_faces(
-            np.zeros((40, 60, 3), dtype=np.uint8),
-            [off_frame_person],
-        )
-
-        self.assertEqual(enriched, [off_frame_person])
-        detect_faces.assert_not_called()
 
     def test_representative_prefers_close_fully_framed_subject_over_tiny_centered_subject(self) -> None:
         """Gate-like approach should favor useful detail after framing is safe."""
@@ -1839,81 +1816,6 @@ class RecordedObjectConsensusTest(unittest.TestCase):
         self.assertEqual(requested_offsets, [0.0, 0.5, -0.5])
         self.assertTrue(result.objects[0]["temporal_consensus"])
 
-    def test_recorded_face_enrichment_runs_after_consensus_with_cap(self) -> None:
-        event_epoch = 1_800_000_000.0
-
-        class Recorder:
-            ffmpeg_path = "ffmpeg"
-            hardware_acceleration = "none"
-
-            def recording_at(self, _camera_id: str, epoch: float):
-                offset = round(epoch - event_epoch, 1)
-                return {"path": f"sample-{offset}.mp4", "start_epoch": epoch}
-
-        class Detector:
-            config = detector_config(
-                confidence_threshold=0.5,
-                event_candidate_confidence_threshold=0.25,
-                require_incident_zone=False,
-                event_confirmation_frames=2,
-                event_class_confirmation_frames={},
-                recorded_adaptive_sampling=True,
-                face_enrich_max_people=2,
-            )
-
-            def __init__(self) -> None:
-                self.object_calls = 0
-                self.face_calls = 0
-
-            def detect(self, _frame, confidence_threshold=None):
-                self.object_calls += 1
-                return [
-                    detected(
-                        "person",
-                        0.9 - index * 0.01,
-                        (index * 30 + 5, 10, index * 30 + 31, 90),
-                    )
-                    for index in range(6)
-                ]
-
-            def detect_faces(self, _frame):
-                self.face_calls += 1
-                return [detected("face", 0.8, (2, 2, 15, 15))]
-
-        detector = Detector()
-        backend = RecordedMotionObjectDetector(
-            CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main"),
-            detector,
-            Recorder(),
-            lambda: None,
-        )
-        rows, columns = np.indices((100, 200))
-        checker = (((rows // 4) + (columns // 4)) % 2 * 200).astype(np.uint8)
-        frame = np.repeat(checker[..., None], 3, axis=2)
-        with (
-            patch(
-                "survng.app.motion_pipeline.object_detection.time.time",
-                return_value=event_epoch + 20.0,
-            ),
-            patch.object(
-                backend,
-                "_read_recorded_frame",
-                return_value=frame,
-            ),
-        ):
-            result = backend.detect(datetime.fromtimestamp(event_epoch, timezone.utc))
-
-        self.assertEqual(detector.object_calls, 3)
-        self.assertEqual(detector.face_calls, 2)
-        self.assertTrue(any(item.get("label") == "face" for item in result.objects))
-        self.assertTrue(
-            any(
-                candidate.detection_source == "dedicated_face"
-                for candidate in result.face_candidates
-            ),
-            "post-consensus dedicated faces must be included in face_candidates",
-        )
-
     def test_detector_uses_sparse_late_stage_when_object_appears_after_trigger(self) -> None:
         event_epoch = 1_800_000_000.0
         requested_offsets: list[float] = []
@@ -2234,7 +2136,6 @@ class RecordedObjectConsensusTest(unittest.TestCase):
                 event_confirmation_frames=1,
                 event_class_confirmation_frames={},
                 event_class_confidence_thresholds={},
-                face_recognition_enabled=False,
             )
 
             def detect_initial(self, _frame, confidence_threshold=None):

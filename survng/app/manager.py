@@ -29,7 +29,6 @@ from .camera_startup import (
 )
 from .appearance_backfill import DeferredAppearanceBackfill
 from .appearance_index import AppearanceIndex
-from .person_visits import PersonVisitStore
 from .config import (
     AppConfig,
     CameraConfig,
@@ -382,14 +381,10 @@ class AppManager:
         # lifecycle replaces generations behind these supervisors, not the
         # supervisor objects themselves.
         self.detector = self.inference.detector
-        self.face_recognizer = self.inference.face_recognizer
         self.person_reidentifier = self.inference.person_reidentifier
-        self.faces = self.inference.faces
-        self.person_visits = PersonVisitStore(self.events.db_path, self.database_write_lock)
         self.motion_decision_handler_factory = MotionDecisionHandlerFactory(
             events=self.events,
             object_serializer=objects_to_json,
-            face_candidate_sink=self.faces.ingest_candidates,
         )
         self.motion_object_detector_factory = RecordedMotionObjectDetectorFactory(
             detector=self.detector,
@@ -441,9 +436,6 @@ class AppManager:
                         redact_secret_text(error),
                     )
             raise
-        self.faces.set_identity_event_publisher(
-            self._publish_identity_update
-        )
         # One worker records names changed on the People page (queued in the
         # face capture store).
         self._identity_sync_lock = threading.Lock()
@@ -545,19 +537,6 @@ class AppManager:
                 payload,
                 retain=True,
             )
-
-    def _publish_identity_update(self, payload: dict) -> None:
-        event = dict(payload)
-        event.setdefault(
-            "published_at", datetime.now(timezone.utc).isoformat()
-        )
-        if self.names_from_face_capture():
-            # The previous recognizer's names are not what incidents show
-            # now; refreshing would overwrite face capture's names with its.
-            return
-        self.state_events.publish("identity_update", event)
-        self.mqtt.publish("events/identity", event)
-        self._refresh_incident_notification(str(event.get("camera_id") or ""), int(event.get("event_id") or 0))
 
     def _tracking_burst_available(self) -> bool:
         """Allow the optional extra tracker only while inference and memory are healthy."""
@@ -1883,36 +1862,21 @@ class AppManager:
             return camera.speech.notify == "always"
         return not self.config.integration_notifications.exclude_motion
 
-    def names_from_face_capture(self) -> bool:
-        """Names come from face capture unless only the previous recognizer is
-        on (capture off, recognition on). Its People page and the incident
-        person filter use the same people. The two number people separately,
-        so never both."""
-        face_capture = getattr(self, "face_capture", None)
-        if face_capture is None:
-            return False
-        detector = self.config.detector
-        return bool(detector.face_capture_enabled or not detector.face_recognition_enabled)
-
     def identity_people(self) -> list[dict]:
-        """Named people (id, name) from the source that names incidents: the
-        incident person filter and the Assistant's catalog use these."""
-        if self.names_from_face_capture():
-            if not self.face_capture.has_store():
-                return []
-            people = self.face_capture.groups.people()
-        else:
-            people = self.faces.people()
+        """People named on the People page (id, name): the incident person
+        filter and the Assistant's catalog use these."""
+        face_capture = getattr(self, "face_capture", None)
+        if face_capture is None or not face_capture.has_store():
+            return []
         return [{"id": int(person["id"]), "name": str(person.get("name") or "")}
-                for person in people if person.get("id") is not None]
+                for person in face_capture.groups.people() if person.get("id") is not None]
 
     def face_identity_observations(self, event_ids: list[int]) -> list[dict]:
-        """Named faces of these events, from the source names_from_face_capture picks."""
-        if self.names_from_face_capture():
-            if not self.face_capture.has_store():
-                return []  # never captured here: leave nothing on disk
-            return self.face_capture.groups.identity_observations(list(event_ids))
-        return list(self.faces.for_event_ids(list(event_ids)))
+        """Named faces of these events, from face capture."""
+        face_capture = getattr(self, "face_capture", None)
+        if face_capture is None or not face_capture.has_store():
+            return []  # never captured here: leave nothing on disk
+        return face_capture.groups.identity_observations(list(event_ids))
 
     def _object_class_changes(self, payloads: list[dict]) -> None:
         """Object classes that changed on live incidents: MQTT events/object_class
@@ -2233,7 +2197,6 @@ class AppManager:
             if event_id:
                 event = self.events.get(int(event_id))
                 if event:
-                    self.faces.ingest_events([event])
                     self.semantic_search.queue_event(event)
                     self.appearance_backfill.enqueue(int(event_id), camera_id)
             payload = {

@@ -56,8 +56,7 @@ Turning face capture on or off, the two model paths and the detection
 threshold restart the face worker; the other settings apply live.
 
 No installer provides the YuNet and AdaFace models: the model installer
-(`scripts/install-docker-models.sh`) and `scripts/install-face-model.sh` do not
-download them. Place both files at the two default paths, or set the paths to
+(`scripts/install-docker-models.sh`) does not download them. Place both files at the two default paths, or set the paths to
 where you keep them, before turning face capture on. The AdaFace file must be
 an OpenVINO export with both the embedding and the norm outputs.
 
@@ -105,33 +104,12 @@ read these names.
 
 ## Previous face pipeline
 
-**Admin → Detection → Faces → Previous face detection** holds the earlier
-pipeline, off by default (the model installer turns it on; see below) and
-replaced by face capture. The card shows **Face detection enabled**
-(`detector.face_recognition_enabled`), **Face Detector Model**
-(`face_detection_model_path`), **Face detector device**
-(`face_recognition_device`) and **Face Detection Confidence**
-(`face_detection_threshold`). Configuration only: `face_embedding_model_path`
-and `face_landmark_model_path` (its ArcFace embedding and five-point landmark
-models, both empty by default), `face_min_size` (48), `face_match_threshold`
-(0.30), `face_max_observations` (1000), `face_evidence_enabled`,
-`face_evidence_max_extra_frames` (4), `face_evidence_timeout_seconds` (4) and
-`face_embedding_profile`. Its model contract is in
-[Face detector model](face-detection-training.md).
-
-`scripts/install-docker-models.sh` installs
-`face_model/face-recognition-resnet100-arcface-onnx.xml`,
-`face_model/landmarks-regression-retail-0009.xml` and
-`face_detector/face-detection-retail-0004.xml` for this pipeline. It writes
-their paths and sets `face_recognition_enabled` on unless `--no-enable` is
-given. `--skip-face` leaves these models out. Turn the setting off if you use
-face capture only. In a Git checkout,
-`scripts/install-face-model.sh [face_model_dir] [face_detector_dir]` installs
-the same three models but writes no configuration.
-
-`face_embedding_profile` is `openvino_raw` (unnormalized OpenVINO input,
-default), `adaface` (aligned 112×112 BGR, `(pixel - 127.5) / 127.5`) or
-`arcface` (the same normalization, RGB). No weights are bundled or downloaded.
+The earlier face pipeline (the retail-0004 face detector, ArcFace recognition
+and the old People page) has been removed. A configuration file that still has
+its `detector` settings (`face_recognition_enabled`, `face_detection_model_path`,
+`face_match_threshold` and the rest) loads as before; those settings are
+ignored and dropped the next time the configuration is saved. Its tables are
+dropped from `survng.sqlite3` at startup.
 
 ## Checking face capture on your cameras
 
@@ -150,28 +128,3 @@ nice -n 19 .venv/bin/python -m survng.app.face_capture runtime/database \
 Options include `--hours` (default 72), `--device`, `--hw-decode`,
 `--threads`, `--json FILE` and `--store-dir DIR` (write the faces to a
 separate store).
-
-**Face funnel.** Counts, per camera, the recorded person events that reached
-each stage (a person large enough for a face, a face found, kept, embedded,
-suggested and named), with person and face sizes:
-
-```bash
-.venv/bin/python -m survng.app.face_funnel /path/to/database-dir --days 14
-```
-
-`--json` prints JSON; `--face-min-size` sets the size used for the estimate.
-"Large enough" assumes a face about 9% as wide as a standing person is tall.
-
-**Every-frame comparison.** Decodes every frame of recent person events from
-the main recording and reports the best face found by the frame choice versus
-every frame. It is CPU-heavy:
-
-```bash
-nice -n 19 ionice -c3 .venv/bin/python -m survng.app.face_frame_search \
-    runtime/database --cameras gate --events-per-camera 10 --margin 3
-```
-
-A face counts as recognisable from `--min-norm` (default 13). `--yunet` also
-runs YuNet for comparison, `--device` and `--hw-decode` choose the hardware,
-`--sheets DIR` writes contact sheets, `--json FILE` the full report, and
-`--embeddings FILE.npz` the AdaFace embeddings keyed by face id.

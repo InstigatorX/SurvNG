@@ -76,10 +76,22 @@ PRUNE_EXPIRED_DISCOVERY_JOBS_SQL = (
 # Rows per orphan-repair transaction (a rowid window, not a row count). A
 # 20,000-row window held the write lock for 1.3 s on a production database.
 ORPHAN_REPAIR_BATCH_ROWS = 5_000
+# Tables of the removed face pipeline, children before parents.
+_RETIRED_FACE_TABLES = (
+    "face_rejections",
+    "face_unknown_members",
+    "face_observations",
+    "face_people",
+    "event_face_requirements",
+    "person_visit_decisions",
+)
+_RETIRED_FACE_METADATA_KEYS = (
+    "face_people_directory_revision_v1",
+    "face_unknown_clusters_revision_v1",
+    "face_requirements_migrated",
+    "face_storage_root",
+)
 _ORPHAN_REPAIRS = (
-    ("face_observations", "face_observations_deleted",
-     "delete from face_observations where rowid between ? and ? "
-     "and not exists (select 1 from events where events.id = face_observations.event_id)"),
     ("motion_audits", "motion_audits_event_nulled",
      "update motion_audits set event_id = null where rowid between ? and ? "
      "and event_id is not null "
@@ -358,6 +370,17 @@ class EventStoreJobsMixin:
             conn.execute(
                 "create table if not exists survng_metadata (key text primary key, value text not null)"
             )
+            # The previous face pipeline's tables and bookkeeping; nothing reads
+            # them now. Children go first: with foreign keys on, DROP TABLE
+            # deletes the rows first, and a parent cannot go while children
+            # still reference it. Indexes and triggers go with their table.
+            for table in _RETIRED_FACE_TABLES:
+                conn.execute(f"drop table if exists {table}")
+            conn.execute(
+                "delete from survng_metadata where key in ("
+                + ",".join("?" for _key in _RETIRED_FACE_METADATA_KEYS) + ")",
+                _RETIRED_FACE_METADATA_KEYS,
+            )
             conn.execute(
                 "create table if not exists snapshot_size_migration ("
                 "snapshot_path text primary key, checked_at text not null)"
@@ -574,7 +597,7 @@ class EventStoreJobsMixin:
     def _repair_orphan_event_references_in_batches(self) -> dict[str, int]:
         """Clear soft-linked child rows whose parent events no longer exist.
 
-        Deployed databases grew without hard FKs on face/audit tables. New
+        Deployed databases grew without hard FKs on the audit table. New
         CREATE TABLE statements declare FKs for fresh installs; this repair
         covers legacy rows left by event deletes (for example route-admission
         rollback). Motion-audit links are nulled so training negatives

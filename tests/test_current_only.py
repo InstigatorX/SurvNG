@@ -9,7 +9,7 @@ from datetime import datetime
 import pytest
 
 from survng.app.config import (
-    AppConfig, CameraMotionQualificationConfig, DetectorConfig,
+    AppConfig, CameraMotionQualificationConfig,
     MotionQualificationConfig, ObjectTrackingConfig, PropertyZoneOverlay,
     load_config, save_config,
 )
@@ -64,10 +64,16 @@ def test_retired_graphs_are_not_rewritten(implementation):
         validate_motion_pipeline_configuration(config)
 
 
-def test_face_profile_rename_has_no_alias():
-    assert DetectorConfig().face_embedding_profile == 'openvino_raw'
-    with pytest.raises(ValueError):
-        DetectorConfig(face_embedding_profile='legacy_openvino')
+def test_config_with_retired_face_pipeline_fields_still_loads():
+    retired = {
+        'face_recognition_enabled': True, 'face_embedding_profile': 'adaface',
+        'face_detection_model_path': '/models/face_detector/face-detection-retail-0004.xml',
+        'face_recognition_device': 'GPU', 'face_match_threshold': 0.3, 'face_max_observations': 1000,
+        'face_evidence_enabled': True, 'face_auto_identify_enabled': False,
+    }
+    config = AppConfig.model_validate({'detector': {**retired, 'face_capture_enabled': True}})
+    assert config.detector.face_capture_enabled
+    assert not set(retired) & set(config.model_dump()['detector'])
 
 
 def test_initialize_creates_private_artifacts_and_applies_overrides(tmp_path):

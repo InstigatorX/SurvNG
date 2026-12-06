@@ -92,7 +92,8 @@ class _InferenceWorker:
     @property
     def configured_device(self) -> str:
         if self.role == "face":
-            return self.config.face_recognition_device
+            # Face capture compiles its models for the CPU.
+            return "CPU"
         if self.role == "depth":
             return self.config.depth.device
         if self.role == "reid":
@@ -233,21 +234,16 @@ class _InferenceWorker:
     def _active_config_payload(self) -> dict[str, Any]:
         payload = self.config.model_dump(mode="json")
         if self.role == "object":
-            payload["face_recognition_enabled"] = False
             if time.monotonic() < self._fallback_until:
                 payload["device"] = "CPU"
         elif self.role == "face":
             payload["enabled"] = False
-            if time.monotonic() < self._fallback_until:
-                payload["face_recognition_device"] = "CPU"
         elif self.role == "depth":
             payload["enabled"] = False
-            payload["face_recognition_enabled"] = False
             if time.monotonic() < self._fallback_until:
                 payload["depth"]["device"] = "CPU"
         else:
             payload["enabled"] = False
-            payload["face_recognition_enabled"] = False
             if time.monotonic() < self._fallback_until:
                 payload["tracking"]["reid_device"] = "CPU"
                 payload["tracking"]["vehicle_reid_device"] = "CPU"

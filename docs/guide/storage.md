@@ -40,7 +40,7 @@ To keep one camera's video for a different time, open **Admin → Cameras**, cho
 
 - The newest five minutes of every recording.
 - Recordings that belong to an incident.
-- Incident clips, face reference pictures and SurvNG's databases.
+- Incident clips, the People page's face pictures and SurvNG's databases.
 - Exports. They expire on their own schedule unless you protect them; see [Exports](exports.md).
 
 Incident snapshots are removed only when they are older than **Incident snapshot history**, never to make room.
