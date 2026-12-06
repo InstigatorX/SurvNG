@@ -939,8 +939,11 @@
   .timeline-hud-break { display: none; }
   .timeline-hud-label { display: none; }
 
+  /* Never shrink under a long list: the zoom and filter row keeps its height
+     and the list above it scrolls instead. */
   .event-rail-controls {
     order: 2;
+    flex: none;
     display: flex;
     gap: 8px;
     align-items: center;
