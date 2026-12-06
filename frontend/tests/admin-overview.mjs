@@ -129,6 +129,17 @@ import("../src/adminOverview.mjs").then(({ formatRelativeTime, recentChangeRows 
     ["Porch › Camera", "removed", "", "API token HA · 2 days ago"],
   ]);
   assert.equal(recentChangeRows(new Array(9).fill({ id: "x", at: "2026-11-21T10:00:00Z", changes: [{ label: "A", kind: "value", before: "1", after: "2" }] }), NOW).length, 5);
+  // Older log entries carry the editor's secret placeholder, sometimes cut at 120 characters.
+  const secretRows = recentChangeRows([
+    { id: "s", at: "2026-11-21T10:00:00Z", changes: [{
+      label: "Driveway › Stream URL", kind: "value",
+      before: "rtsp://admin:__SURVNG_SECRET_SET__@cam/main?token=__SURVNG_SECRET_SET__",
+      after: "rtsp://admin:__SURVNG_SECRET_SET__@cam/main2?password=__SURVNG_SECRET_S…",
+    }] },
+  ], NOW);
+  assert.equal(secretRows[0].values, "rtsp://admin:***@cam/main?token=*** → rtsp://admin:***@cam/main2?password=***…");
+  assert.ok(!secretRows[0].values.includes("SURVNG"));
+  assert.equal(recentChangeRows([{ id: "t", at: "2026-11-21T10:00:00Z", changes: [{ label: "Name", kind: "value", before: "my__…", after: "a_" }] }], NOW)[0].values, "my__… → a_");
   console.log("recently changed tests passed");
 });
 

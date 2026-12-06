@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import AppConfig, config_path
-from .config_secrets import mask_url_password
+from .config_secrets import SECRET_PLACEHOLDER, mask_url_password
 
 LOGGER = logging.getLogger(__name__)
 
@@ -30,6 +30,7 @@ LOG_FILENAME = "config-changes.jsonl"
 MAX_ENTRIES = 200
 MAX_CHANGES_PER_ENTRY = 40
 MAX_VALUE_LENGTH = 120
+MASKED_SECRET = "***"
 PRIVATE_FILE_MODE = 0o600
 
 _SECRET_KEY = re.compile(
@@ -73,7 +74,9 @@ def _display(value: Any, path: tuple[str, ...]) -> str:
         if not value:
             return "empty"
         text = mask_url_password(value) if "://" in value else value
-        text = str(text)
+        # The placeholder is a wire token for the editor's round-trip, not
+        # something to show a person; replace it before truncation can split it.
+        text = str(text).replace(SECRET_PLACEHOLDER, MASKED_SECRET)
         return text if len(text) <= MAX_VALUE_LENGTH else f"{text[:MAX_VALUE_LENGTH - 1]}…"
     if isinstance(value, list):
         if not value:
