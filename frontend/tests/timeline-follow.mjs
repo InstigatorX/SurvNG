@@ -276,13 +276,18 @@ async function run() {
     const page = await open(noon + 34);
     const at = (await page.read()).playhead;
     assert.equal(await page.follow.getAttribute("aria-pressed"), "false");
+    const shade = () => page.follow.evaluate((button) => getComputedStyle(button).backgroundColor);
+    const off = await shade();
     await page.follow.click();
     await page.waitForFunction(() => document.querySelector(".timeline-hud-follow")?.dataset.followStatus === "tracks");
+    assert.equal(await page.follow.getAttribute("aria-pressed"), "true");
+    assert.equal(await shade(), "rgb(31, 95, 191)", "Follow is filled while it is on");
+    assert.notEqual(off, "rgb(31, 95, 191)", "and not while it is off");
     assert.equal(requests.detail, 1, "the incident's tracks are asked for once");
     let view = await page.settled();
     const person = personAt(at);
     const personX = (person[0] + person[2]) / 2 / 1280;
-    if (process.env.FOLLOW_SCREENSHOTS) await page.screenshot({ path: join(process.env.FOLLOW_SCREENSHOTS, "follow-tracks.png") });
+    if (process.env.FOLLOW_SCREENSHOTS) await page.hud.screenshot({ path: join(process.env.FOLLOW_SCREENSHOTS, "follow-on.png") });
     assert.ok(view.zoomed && view.scale > 1.8, `Follow zooms in on the person (${view.scale})`);
     assert.ok(Math.abs(view.cx - personX) < 0.06, `the person is at the centre (${view.cx}, person ${personX})`);
     assert.ok(Math.abs(view.cy - 390 / 720) < 0.06, `the person is at the centre (${view.cy})`);
@@ -330,6 +335,7 @@ async function run() {
     await page.mouse.wheel(0, -200);
     await page.waitForFunction(() => document.querySelector(".timeline-hud-follow").getAttribute("aria-pressed") === "false");
     await settle(page, 300);
+    assert.equal(await shade(), off, "Follow looks off again once a gesture has turned it off");
     view = await page.view();
     assert.ok(view.zoomed && view.scale > later.scale, "the view the person made is kept");
     // Follow again, then off by its control: the whole picture.

@@ -162,6 +162,15 @@
 
 .timeline-hud-break { flex-basis: 100%; height: 0; }
 
+/* Follow is a switch: filled while it is on, like the other HUD buttons
+   while it is off. */
+.recording-hero-controls .timeline-hud-follow[aria-pressed="true"] {
+  border-color: #9cc4f2;
+  background: #1f5fbf;
+  color: #fff;
+  font-weight: 700;
+}
+
 /* HUD rows read left to right; the status sits in Find similar's tooltip. */
 .recording-hero-controls:has(.timeline-hud-day) { justify-content: flex-start; row-gap: 6px; }
 .recording-hero-controls:has(.timeline-hud-day) .recording-frame-search-status { display: none; }
