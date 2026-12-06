@@ -19,6 +19,7 @@ From left to right:
 
 - Back 10 seconds, **Play** / **Pause**, forward 10 seconds.
 - **Previous frame** and **Next frame** (see below), sound on or off, and **AI**, which draws detection boxes over the playing recording (administrators only).
+- **Follow**, which zooms in on moving objects and keeps them in view (see below).
 - **Today**, the playback speed (**0.5x** to **4x**), and the date and time of what you are watching.
 - **Find similar**, to search for something you see in the picture (see below).
 - **Previous** and **Next** jump to the event before or after. **Nearby** opens the incidents close to this time. **Export** saves a clip (see [Exports](exports.md)).
@@ -44,6 +45,23 @@ Use this to find the one frame where a face or licence plate is clearest.
 
 Each step shows the exact recorded frame. The first step into a new second can take a moment. Where the recording stops, you see **No recording after this frame** or **No recording before this frame**. Frame stepping is not available in **All cameras**.
 
+## Zoom in and follow
+
+To look closer at part of the picture:
+
+- Scroll or pinch on the video to zoom in, up to 6x. Drag to move the zoomed picture.
+- Double-click the video, or press **Whole picture**, to see all of it again.
+
+To have the picture follow what moves, press **Follow**:
+
+- The view zooms in on the moving objects and moves with them. Objects that stay still, such as a parked car, are left out while something else moves.
+- With several objects it keeps them all in view. Click one to follow it alone; click away from any object to follow them all again.
+- Zooming or dragging yourself turns **Follow** off and keeps the view you made.
+
+**Follow** uses the tracks SurvNG saved with each incident. For footage with no saved tracks it runs object detection on the recording as it plays; that takes a moment to lock on, uses the detector the cameras share, and is for administrators only. Hover over **Follow** to see which of the two it is using.
+
+Zooming enlarges the recording you are watching, so **Main** shows more detail than **Sub**. Zoom and **Follow** are not available in **All cameras**, or on a flattened fisheye picture, which has its own **Pan** view.
+
 ## Other views
 
 The buttons next to the camera picker change the view:
@@ -56,7 +74,7 @@ The buttons next to the camera picker change the view:
 
 Pick **All cameras** to play every camera at the same moment in a grid. The grid has the same layout choices as Live: the camera count per page, **Automatic**, **Focus** and **Custom**. In **Custom**, tick the cameras you want to see. Click a tile to make it the large one in **Focus**.
 
-To export or step frames, pick a single camera.
+To export, step frames, zoom or follow, pick a single camera.
 
 ## Find similar
 

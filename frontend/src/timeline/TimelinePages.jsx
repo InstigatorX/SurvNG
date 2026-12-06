@@ -32,6 +32,8 @@ import {
   Columns3,
   FastForward,
   RotateCcw,
+  Focus,
+  Minimize2,
 } from "lucide-react";
 import { liveFramingStyle } from "../liveFraming.mjs";
 import { FisheyeView } from "../shared/FisheyeView.jsx";
@@ -44,6 +46,9 @@ import { useScrubStrips } from "./useScrubStrips.js";
 import { ScrubFrameOverlay } from "./ScrubFrameOverlay.jsx";
 import { useFrameStepper } from "./useFrameStepper.js";
 import { FrameStepButtons, FrameStepOverlay, FrameStepTime } from "./FrameStepOverlay.jsx";
+import { useFollowCamera } from "./useFollowCamera.js";
+import { followIncidentsAt } from "../followCamera.mjs";
+import { cameraFisheyeLens } from "../fisheyeView.mjs";
 import { ALL_CAMERAS_LIVE_DELAY_SECONDS, allCamerasCustomIds, allCamerasGridSelection, allCamerasWindowStart, recordingGridBestEpoch } from "../recordingGrid.mjs";
 import { CameraDensityControl, CameraLayoutModeControl } from "../shared/CameraLayoutControls.jsx";
 import { useStoredState, useViewportQuery } from "../shared/hooks.js";
@@ -1107,6 +1112,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   );
   const [heroMuted, setHeroMuted] = useState(false);
   const [aiOverlayEnabled, setAiOverlayEnabled] = useState(false);
+  const [followEnabled, setFollowEnabled] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(initialView.speed);
   const [timelineLayout, setTimelineLayout] = useState(initialView.view);
   const [railMinutes, setRailMinutes] = useState(initialView.railMinutes);
@@ -1685,6 +1691,37 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     onSettle: (epoch) => seekToSteppedFrame(epoch, false),
     measure: () => heroMediaRef.current?.clientWidth,
   });
+  // Zoom and pan of the selected camera's picture, by hand or following its
+  // objects. A flattened fisheye picture has its own view (FisheyeView).
+  const followCameraConfig = cameras.find((camera) => camera.id === activeCameraId);
+  const viewZoomAvailable = !isAllCameras && Boolean(activeCameraId) && !Number.isFinite(frameSearchEpoch)
+    && !cameraFisheyeLens(followCameraConfig);
+  const followIncidents = useMemo(
+    () => (followEnabled && viewZoomAvailable ? followIncidentsAt(events, activeCameraId, playhead) : []),
+    [activeCameraId, events, followEnabled, playhead, viewZoomAvailable],
+  );
+  const followCamera = useFollowCamera({
+    stageRef: heroMediaRef,
+    videoRef,
+    available: viewZoomAvailable,
+    following: followEnabled,
+    onManual: () => setFollowEnabled(false),
+    cameraId: activeCameraId,
+    scope: activeCameraId,
+    incidents: followIncidents,
+    // The stepped frame while stepping, the time asked for while seeking.
+    currentEpoch: () => frameStep.epoch()
+      ?? (heroSeeking && Number.isFinite(pendingSeekEpochRef.current) ? pendingSeekEpochRef.current : currentPlaybackEpoch()),
+    detecting: heroPlaying && !heroSeeking && hasPlaybackMedia && !playbackError,
+    sharedDetections: aiOverlayActive,
+  });
+  const followStatusText = {
+    tracks: "Following the objects tracked in this footage",
+    detection: "No stored tracks here: following what the detector finds as it plays",
+    waiting: "No stored tracks here: play to follow what the detector finds",
+    unavailable: "No stored tracks here, and the detector could not be used",
+    denied: "No stored tracks here: only an administrator can follow footage without them",
+  }[followCamera.status] || "Zoom in on moving objects and follow them";
   const timelineScrub = useCallback((epoch, options) => {
     if (Number.isFinite(epoch)) frameStep.leave();
     scrubPlayer(epoch, options);
@@ -3535,6 +3572,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
             videoRef={videoRef}
             active={aiOverlayActive}
             confidence={0.35}
+            onTracks={followCamera.acceptDetections}
           />
           {Number.isFinite(frameSearchEpoch) ? (
             <div className="recording-frame-search-overlay">
@@ -3629,6 +3667,24 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
               >
                 <Sparkles size={15} />AI
               </button>
+              {viewZoomAvailable ? <button
+                type="button"
+                className={`timeline-hud-follow${followEnabled ? " active" : ""}`}
+                aria-pressed={followEnabled}
+                data-follow-status={followCamera.status}
+                onClick={() => setFollowEnabled((current) => !current)}
+                title={`${followStatusText}. Click an object to follow it alone.`}
+              >
+                <Focus size={15} />{followCamera.lockedLabel ? `Follow · ${followCamera.lockedLabel}` : "Follow"}
+              </button> : null}
+              {followCamera.zoomed && !followEnabled ? <button
+                type="button"
+                className="timeline-hud-reset-view"
+                onClick={followCamera.resetView}
+                title="Show the whole picture (or double-click it)"
+              >
+                <Minimize2 size={15} />Whole picture
+              </button> : null}
               </> : null}
               {hudPlayExtras()}
               {hudDayControls()}

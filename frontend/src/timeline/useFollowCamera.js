@@ -1,0 +1,504 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { fetch } from "../shared/api.js";
+import { updateDebugDetectionTracks } from "../debugDetectionTracks.mjs";
+import {
+  FOLLOW_HOLD_SECONDS, FOLLOW_LOOKAHEAD_SECONDS, FOLLOW_MAX_SCALE, FULL_VIEW, MANUAL_MAX_SCALE,
+  advanceView, clampView, followLayout, followTargetView, followTrackSets, followedSubjects,
+  movingDetectionSubjects, panView, sameView, stagePointToFrame, storedSubjectsAt, storedTracksCover,
+  subjectAtPoint, viewTransform, withLookahead, zoomViewAround,
+} from "../followCamera.mjs";
+import { timelineIdentityDetailEventId } from "../timelineWorkspace.mjs";
+
+// Detector requests while following footage that has no stored tracks: one
+// at a time, and no more often than this. The detector is shared with the
+// cameras' own analysis, so this stays slower than the AI overlay.
+const DETECTION_SAMPLE_MS = 400;
+const DETECTION_CONFIDENCE = 0.45;
+const DETECTION_FRAME_WIDTH = 960;
+// After this many failures in a row the detector is left alone for a while.
+const DETECTION_FAILURE_LIMIT = 3;
+const DETECTION_RETRY_MS = 15_000;
+// A jump in the picture's time this large is a seek: earlier detections are of other footage.
+const SEEK_SECONDS = 3;
+// A locked object that has been gone this long is given up.
+const LOCK_LOST_MS = 3000;
+const TRACK_CACHE_LIMIT = 40;
+
+const incidentKey = (incident) => {
+  const eventId = timelineIdentityDetailEventId(incident);
+  return eventId ? `${eventId}:${incident.last_epoch ?? ""}:${incident.event_count ?? ""}:${incident.revision ?? ""}` : "";
+};
+
+// A gesture on the picture itself, not on a control drawn over it.
+const onPicture = (event, stage) => event.target === stage || ["VIDEO", "CANVAS", "IMG"].includes(event.target?.tagName);
+
+/**
+ * Zoom and pan of the Timeline player's picture (the camera selected, not
+ * the grid). By hand: wheel or pinch to zoom, drag to move, double-click for
+ * the whole picture. With `following`, the view frames the objects in the
+ * picture and moves with them: from the tracks stored with the camera's
+ * incidents where there are any, else from the detector run on the playing
+ * picture. A click on an object follows that one alone.
+ *
+ * The view is written to the player element as CSS variables (timeline.css
+ * moves the picture), so playback does not render the page.
+ *
+ * `available`     the picture can be zoomed here
+ * `following`     Follow is on
+ * `onManual()`    a person moved the view themselves: Follow should go off
+ * `scope`         changes when the picture becomes another (camera, stream)
+ * `incidents`     the camera's incidents near the picture's time
+ * `currentEpoch()` the time of the picture on show
+ * `detecting`     the picture is playing, so the detector may be asked
+ * `sharedDetections` the AI overlay is asking the detector already and
+ *                 passes what it finds to `acceptDetections`
+ */
+export function useFollowCamera({
+  stageRef, videoRef, available, following, onManual, cameraId, scope, incidents, currentEpoch, detecting, sharedDetections,
+}) {
+  const [zoomed, setZoomed] = useState(false);
+  const [status, setStatus] = useState("off");
+  const [lockedLabel, setLockedLabel] = useState("");
+  const viewRef = useRef({ ...FULL_VIEW });
+  const shownRef = useRef({ ...FULL_VIEW });
+  const subjectsRef = useRef([]);
+  const lockRef = useRef({ id: null, lostAt: null });
+  const keepViewRef = useRef(false);
+  const cacheRef = useRef(new Map());
+  const setsRef = useRef([]);
+  const loadingRef = useRef(false);
+  const frameRef = useRef(null);
+  const wantedRef = useRef([]);
+  const abortRef = useRef(null);
+  const detectionRef = useRef({ tracks: [], subjects: [], gate: new Map(), nextId: 1, failures: 0, unavailable: false, denied: false });
+  const live = useRef({});
+  live.current = { following, onManual, cameraId, incidents, currentEpoch, detecting, sharedDetections };
+
+  const layout = useCallback(() => {
+    const stage = stageRef.current;
+    const video = videoRef.current;
+    if (!stage) return null;
+    // The player has no size of its own while it loads the next stretch of
+    // the recording: the picture is then the size it last was.
+    if (video?.videoWidth > 0 && video?.videoHeight > 0) frameRef.current = { width: video.videoWidth, height: video.videoHeight };
+    const stored = setsRef.current[0];
+    const frame = frameRef.current || (stored ? { width: stored.width, height: stored.height } : null);
+    return followLayout({ width: stage.clientWidth, height: stage.clientHeight }, frame);
+  }, [stageRef, videoRef]);
+
+  const show = useCallback((view, currentLayout) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const { scale, x, y } = viewTransform(view, currentLayout);
+    shownRef.current = view;
+    if (scale > 1) {
+      stage.style.setProperty("--timeline-view-scale", scale.toFixed(4));
+      stage.style.setProperty("--timeline-view-x", `${x.toFixed(2)}px`);
+      stage.style.setProperty("--timeline-view-y", `${y.toFixed(2)}px`);
+      stage.dataset.viewZoomed = "true";
+    } else {
+      stage.style.removeProperty("--timeline-view-scale");
+      stage.style.removeProperty("--timeline-view-x");
+      stage.style.removeProperty("--timeline-view-y");
+      delete stage.dataset.viewZoomed;
+    }
+    setZoomed(scale > 1);
+  }, [stageRef]);
+
+  const clearLock = useCallback(() => {
+    lockRef.current = { id: null, lostAt: null };
+    setLockedLabel("");
+  }, []);
+
+  const clearDetections = useCallback(() => {
+    const detection = detectionRef.current;
+    detection.tracks = [];
+    detection.subjects = [];
+    detection.gate.clear();
+  }, []);
+
+  const resetView = useCallback(() => {
+    viewRef.current = { ...FULL_VIEW };
+    show(viewRef.current, layout());
+  }, [layout, show]);
+
+  // Another picture: its view starts whole, and nothing seen before applies.
+  useEffect(() => {
+    clearLock();
+    clearDetections();
+    detectionRef.current.failures = 0;
+    detectionRef.current.unavailable = false;
+    subjectsRef.current = [];
+    frameRef.current = null;
+    resetView();
+  }, [available, scope, clearDetections, clearLock, resetView]);
+
+  // Stored tracks of the incidents near the picture's time.
+  // A request outlives the incidents wanted when it was made (the picture
+  // moves on and comes back), so only leaving the page abandons one.
+  const incidentKeys = (incidents || []).map(incidentKey).filter(Boolean).join(",");
+  useEffect(() => {
+    const controller = new AbortController();
+    abortRef.current = controller;
+    return () => controller.abort();
+  }, []);
+  useEffect(() => {
+    const cache = cacheRef.current;
+    const wanted = !following || !available || !cameraId ? [] : (live.current.incidents || []).flatMap((incident) => {
+      const key = incidentKey(incident);
+      return key ? [{ incident, key: `${cameraId}:${key}` }] : [];
+    });
+    wantedRef.current = wanted;
+    const refresh = () => {
+      setsRef.current = wantedRef.current.flatMap(({ key }) => cache.get(key)?.sets || []);
+      loadingRef.current = wantedRef.current.some(({ key }) => cache.get(key)?.loading);
+    };
+    const controller = abortRef.current;
+    for (const { incident, key } of wanted) {
+      if (cache.has(key)) continue;
+      // The Timeline's own copy of the incident may already hold its tracks.
+      const local = followTrackSets(incident, cameraId);
+      if (local) {
+        cache.set(key, { sets: local });
+        continue;
+      }
+      const entry = { sets: null, loading: true };
+      cache.set(key, entry);
+      fetch(`/api/incidents/by-event/${encodeURIComponent(timelineIdentityDetailEventId(incident))}`, { signal: controller?.signal })
+        .then((response) => {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          return response.json();
+        })
+        .then((detail) => {
+          entry.sets = followTrackSets(detail, cameraId);
+          entry.loading = false;
+        })
+        .catch((error) => {
+          // Left out of the cache, so that the incident is asked for again
+          // when the picture next comes near it.
+          cache.delete(key);
+          if (error.name !== "AbortError") console.warn("Follow could not load an incident's stored tracks", error);
+        })
+        .finally(() => { if (!controller?.signal.aborted) refresh(); });
+    }
+    while (cache.size > TRACK_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+    refresh();
+  }, [available, cameraId, following, incidentKeys]);
+
+  const noteDetections = useCallback((tracks, frame, now) => {
+    const detection = detectionRef.current;
+    detection.tracks = tracks;
+    detection.subjects = movingDetectionSubjects(detection.gate, tracks, frame, now);
+  }, []);
+
+  /** What the AI overlay found in the picture (its tracks, in pixels of `frame`). */
+  const acceptDetections = useCallback((tracks, frame) => {
+    if (!live.current.following || !live.current.sharedDetections || !frame) return;
+    detectionRef.current.failures = 0;
+    detectionRef.current.unavailable = false;
+    noteDetections(tracks, frame, performance.now());
+  }, [noteDetections]);
+
+  // The detector, for footage that has no stored tracks.
+  useEffect(() => {
+    // The overlay's tracks and this hook's own are numbered apart.
+    if (following) clearDetections();
+    const detection = detectionRef.current;
+    // Asking again would only be refused again.
+    if (!following || !available || sharedDetections || detection.denied) return undefined;
+    const capture = document.createElement("canvas");
+    let disposed = false;
+    let timer = null;
+    let controller = null;
+    const again = (delay) => { if (!disposed) timer = window.setTimeout(sample, delay); };
+    async function sample() {
+      const video = videoRef.current;
+      const epoch = live.current.currentEpoch?.();
+      if (!live.current.detecting || !video || video.readyState < 2 || video.paused || document.hidden
+        || loadingRef.current || storedTracksCover(setsRef.current, epoch)) {
+        again(DETECTION_SAMPLE_MS);
+        return;
+      }
+      const startedAt = performance.now();
+      const width = Math.min(DETECTION_FRAME_WIDTH, video.videoWidth || DETECTION_FRAME_WIDTH);
+      const height = Math.max(1, Math.round(width * (video.videoHeight || 9) / (video.videoWidth || 16)));
+      capture.width = width;
+      capture.height = height;
+      try {
+        capture.getContext("2d").drawImage(video, 0, 0, width, height);
+        const blob = await new Promise((resolve) => capture.toBlob(resolve, "image/jpeg", 0.78));
+        if (disposed) return;
+        if (!blob) throw new Error("the picture could not be read");
+        controller = new AbortController();
+        const response = await fetch(`/api/detector/frame?confidence=${DETECTION_CONFIDENCE.toFixed(2)}`, {
+          method: "POST", headers: { "Content-Type": "image/jpeg" }, body: blob, signal: controller.signal,
+        });
+        if (response.status === 401 || response.status === 403) {
+          // The detector is an administrator's to use (as the AI overlay
+          // is): this account follows stored tracks only.
+          detection.denied = true;
+          clearDetections();
+          return;
+        }
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const payload = await response.json();
+        if (disposed) return;
+        detection.failures = 0;
+        detection.unavailable = false;
+        const tracks = updateDebugDetectionTracks(detection.tracks, payload.objects || [], startedAt, () => detection.nextId++);
+        noteDetections(tracks, { width: payload.width || width, height: payload.height || height }, startedAt);
+      } catch (error) {
+        if (disposed || error.name === "AbortError") return;
+        detection.failures += 1;
+        if (detection.failures >= DETECTION_FAILURE_LIMIT) {
+          // Said once per run of failures, and shown on the Follow control.
+          if (!detection.unavailable) console.warn("Follow could not use the detector on this recording", error);
+          detection.unavailable = true;
+          clearDetections();
+          again(DETECTION_RETRY_MS);
+          return;
+        }
+      }
+      again(Math.max(0, DETECTION_SAMPLE_MS - (performance.now() - startedAt)));
+    }
+    sample();
+    return () => {
+      disposed = true;
+      controller?.abort();
+      window.clearTimeout(timer);
+    };
+  }, [available, clearDetections, following, noteDetections, sharedDetections, videoRef]);
+
+  // Follow: every frame, move the view toward the objects in the picture.
+  useEffect(() => {
+    if (!following || !available) {
+      setStatus("off");
+      return undefined;
+    }
+    let frameId = null;
+    let last = performance.now();
+    let lastEpoch = null;
+    let lastSubjectAt = -Infinity;
+    let target = { ...FULL_VIEW };
+    viewRef.current = shownRef.current;
+    function tick(now) {
+      frameId = window.requestAnimationFrame(tick);
+      const seconds = Math.min(0.1, Math.max(0, (now - last) / 1000));
+      last = now;
+      // A person has just taken the view: Follow is about to go off.
+      if (keepViewRef.current) return;
+      const currentLayout = layout();
+      const epoch = live.current.currentEpoch?.();
+      if (!currentLayout || !Number.isFinite(epoch)) return;
+      if (lastEpoch !== null && Math.abs(epoch - lastEpoch) > SEEK_SECONDS) clearDetections();
+      lastEpoch = epoch;
+      const sets = setsRef.current;
+      const detection = detectionRef.current;
+      const stored = storedTracksCover(sets, epoch);
+      // What the detector saw before these tracks began is not what follows them.
+      if (stored && detection.tracks.length) clearDetections();
+      const subjects = stored
+        ? withLookahead(storedSubjectsAt(sets, epoch), storedSubjectsAt(sets, epoch + FOLLOW_LOOKAHEAD_SECONDS))
+        : detection.subjects;
+      subjectsRef.current = subjects;
+      setStatus(stored ? "tracks" : detection.denied ? "denied" : detection.unavailable ? "unavailable"
+        : live.current.detecting && !loadingRef.current ? "detection" : "waiting");
+      const lock = lockRef.current;
+      if (lock.id !== null) {
+        if (subjects.some((subject) => subject.id === lock.id)) lock.lostAt = null;
+        else if (lock.lostAt === null) lock.lostAt = now;
+        else if (now - lock.lostAt > LOCK_LOST_MS) clearLock();
+      }
+      // While a locked object is out of sight for a moment, wait for it
+      // rather than swing to the others.
+      const chosen = lock.id !== null && lock.lostAt !== null ? [] : followedSubjects(subjects, lock.id);
+      if (chosen.length) {
+        lastSubjectAt = now;
+        const next = followTargetView(chosen.map((subject) => subject.box), currentLayout, { maxScale: FOLLOW_MAX_SCALE });
+        // A box breathes a little between samples: do not zoom for that.
+        if (target.scale > 1 && next.scale > 1 && Math.abs(Math.log(next.scale / target.scale)) < 0.06) next.scale = target.scale;
+        target = next;
+      } else if (now - lastSubjectAt > FOLLOW_HOLD_SECONDS * 1000) {
+        target = { ...FULL_VIEW };
+      }
+      viewRef.current = advanceView(viewRef.current, target, seconds);
+      const shown = clampView(viewRef.current, currentLayout, FOLLOW_MAX_SCALE);
+      if (!sameView(shown, shownRef.current)) show(shown, currentLayout);
+    }
+    frameId = window.requestAnimationFrame(tick);
+    return () => {
+      window.cancelAnimationFrame(frameId);
+      subjectsRef.current = [];
+      clearLock();
+      // Follow switched off shows the whole picture again; a person who
+      // moved the view themselves keeps the view they made.
+      if (keepViewRef.current) keepViewRef.current = false;
+      else resetView();
+    };
+  }, [available, clearDetections, clearLock, following, layout, resetView, scope, show]);
+
+  // By hand: wheel, pinch, drag, double-click; and a click to choose an object.
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!available || !stage) return undefined;
+    const gesture = { mode: null, pointerId: null, x: 0, y: 0, distance: 0, moved: false };
+    const pointOf = (source) => {
+      const box = stage.getBoundingClientRect();
+      return { x: source.clientX - box.left, y: source.clientY - box.top };
+    };
+    // The view a gesture starts from is the one on show; Follow lets go of it.
+    const takeOver = () => {
+      viewRef.current = shownRef.current;
+      if (live.current.following) {
+        keepViewRef.current = true;
+        live.current.onManual?.();
+      }
+    };
+    const setView = (view) => {
+      viewRef.current = view;
+      show(view, layout());
+    };
+    const wheel = (event) => {
+      if (!onPicture(event, stage)) return;
+      const currentLayout = layout();
+      const factor = Math.exp(-Math.max(-120, Math.min(120, event.deltaY)) * 0.0017);
+      // Nothing to zoom out of: leave the wheel to the page.
+      if (!currentLayout || (factor < 1 && shownRef.current.scale <= 1)) return;
+      event.preventDefault();
+      takeOver();
+      setView(zoomViewAround(viewRef.current, currentLayout, pointOf(event), factor));
+    };
+    const pointerDown = (event) => {
+      if (event.pointerType === "touch" || event.button !== 0 || !onPicture(event, stage)) return;
+      gesture.moved = false;
+      if (shownRef.current.scale <= 1) return;
+      Object.assign(gesture, { mode: "drag", pointerId: event.pointerId, x: event.clientX, y: event.clientY });
+      try { stage.setPointerCapture(event.pointerId); } catch { /* not capturable */ }
+    };
+    const pointerMove = (event) => {
+      if (gesture.mode !== "drag" || gesture.pointerId !== event.pointerId) return;
+      const dx = event.clientX - gesture.x;
+      const dy = event.clientY - gesture.y;
+      if (!gesture.moved && Math.hypot(dx, dy) < 4) return;
+      if (!gesture.moved) takeOver();
+      gesture.moved = true;
+      gesture.x = event.clientX;
+      gesture.y = event.clientY;
+      setView(panView(viewRef.current, layout(), dx, dy));
+    };
+    const pointerUp = (event) => {
+      if (gesture.pointerId !== event.pointerId) return;
+      gesture.mode = null;
+      gesture.pointerId = null;
+    };
+    const touchDistance = (touches) => Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+    const touchCentre = (touches) => ({ clientX: (touches[0].clientX + touches[1].clientX) / 2, clientY: (touches[0].clientY + touches[1].clientY) / 2 });
+    const touchStart = (event) => {
+      if (!onPicture(event, stage)) return;
+      if (event.touches.length === 2) {
+        event.preventDefault();
+        const centre = touchCentre(event.touches);
+        Object.assign(gesture, { mode: "pinch", distance: touchDistance(event.touches), x: centre.clientX, y: centre.clientY, moved: true });
+        takeOver();
+      } else if (event.touches.length === 1 && shownRef.current.scale > 1) {
+        // One finger moves a zoomed picture; unzoomed it scrolls the page.
+        event.preventDefault();
+        Object.assign(gesture, { mode: "touch-pan", x: event.touches[0].clientX, y: event.touches[0].clientY, moved: false });
+      } else {
+        gesture.mode = null;
+        gesture.moved = false;
+      }
+    };
+    const touchMove = (event) => {
+      const currentLayout = layout();
+      if (gesture.mode === "pinch" && event.touches.length === 2 && gesture.distance > 0 && currentLayout) {
+        event.preventDefault();
+        const centre = touchCentre(event.touches);
+        const distance = touchDistance(event.touches);
+        const moved = panView(viewRef.current, currentLayout, centre.clientX - gesture.x, centre.clientY - gesture.y);
+        setView(zoomViewAround(moved, currentLayout, pointOf(centre), distance / gesture.distance));
+        Object.assign(gesture, { distance, x: centre.clientX, y: centre.clientY });
+      } else if (gesture.mode === "touch-pan" && event.touches.length === 1) {
+        event.preventDefault();
+        const touch = event.touches[0];
+        const dx = touch.clientX - gesture.x;
+        const dy = touch.clientY - gesture.y;
+        if (!gesture.moved && Math.hypot(dx, dy) < 4) return;
+        if (!gesture.moved) takeOver();
+        gesture.moved = true;
+        gesture.x = touch.clientX;
+        gesture.y = touch.clientY;
+        setView(panView(viewRef.current, currentLayout, dx, dy));
+      }
+    };
+    const touchEnd = (event) => {
+      if (event.touches.length === 1 && shownRef.current.scale > 1 && gesture.mode === "pinch") {
+        // One finger of a pinch stays down: it goes on to move the picture.
+        Object.assign(gesture, { mode: "touch-pan", x: event.touches[0].clientX, y: event.touches[0].clientY, moved: true });
+      } else if (!event.touches.length) {
+        // A tap on a zoomed picture: its touch was taken for a drag, so no
+        // click follows it.
+        if (gesture.mode === "touch-pan" && !gesture.moved && event.changedTouches[0]) choose(pointOf(event.changedTouches[0]));
+        gesture.mode = null;
+      }
+    };
+    // Follow the object under a click alone; a click on none follows them all again.
+    const choose = (point) => {
+      if (!live.current.following) return;
+      const subject = subjectAtPoint(subjectsRef.current, stagePointToFrame(point, shownRef.current, layout()));
+      if (subject) {
+        lockRef.current = { id: subject.id, lostAt: null };
+        setLockedLabel(subject.label);
+      } else {
+        clearLock();
+      }
+    };
+    const click = (event) => {
+      if (!onPicture(event, stage)) return;
+      if (gesture.moved) {
+        gesture.moved = false;
+        return;
+      }
+      choose(pointOf(event));
+    };
+    const doubleClick = (event) => {
+      if (!onPicture(event, stage)) return;
+      // The whole picture, and it stays: Follow would only zoom back in.
+      if (live.current.following) live.current.onManual?.();
+      resetView();
+    };
+    // A view by hand is in the player's pixels: keep it inside a resized player.
+    const resized = new ResizeObserver(() => {
+      if (live.current.following || shownRef.current.scale <= 1) return;
+      setView(clampView(viewRef.current, layout(), MANUAL_MAX_SCALE));
+    });
+    resized.observe(stage);
+    stage.addEventListener("wheel", wheel, { passive: false });
+    stage.addEventListener("pointerdown", pointerDown);
+    stage.addEventListener("pointermove", pointerMove);
+    stage.addEventListener("pointerup", pointerUp);
+    stage.addEventListener("pointercancel", pointerUp);
+    stage.addEventListener("touchstart", touchStart, { passive: false });
+    stage.addEventListener("touchmove", touchMove, { passive: false });
+    stage.addEventListener("touchend", touchEnd);
+    stage.addEventListener("touchcancel", touchEnd);
+    stage.addEventListener("click", click);
+    stage.addEventListener("dblclick", doubleClick);
+    return () => {
+      resized.disconnect();
+      stage.removeEventListener("wheel", wheel);
+      stage.removeEventListener("pointerdown", pointerDown);
+      stage.removeEventListener("pointermove", pointerMove);
+      stage.removeEventListener("pointerup", pointerUp);
+      stage.removeEventListener("pointercancel", pointerUp);
+      stage.removeEventListener("touchstart", touchStart);
+      stage.removeEventListener("touchmove", touchMove);
+      stage.removeEventListener("touchend", touchEnd);
+      stage.removeEventListener("touchcancel", touchEnd);
+      stage.removeEventListener("click", click);
+      stage.removeEventListener("dblclick", doubleClick);
+    };
+  }, [available, clearLock, layout, resetView, show, stageRef]);
+
+  return { zoomed, status, lockedLabel, resetView, acceptDetections };
+}

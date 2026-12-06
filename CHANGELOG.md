@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Timeline can zoom into the recording and follow what moves.** On a single
+  camera, scroll or pinch on the video to zoom in (up to 6x), drag to move
+  the picture, and double-click or **Whole picture** to see all of it again.
+  **Follow** zooms in on the moving objects and moves with them, from the
+  tracks saved with each incident; click an object to follow it alone. For
+  footage with no saved tracks, **Follow** runs object detection on the
+  recording as it plays (administrators only, at most one request at a time
+  and about two a second). Zooming or dragging by hand turns **Follow** off.
+  Not available in **All cameras** or on a flattened fisheye picture.
 - **The previous face pipeline is removed.** Face capture (YuNet and AdaFace,
   the People page) is the only face pipeline. Gone: the retail-0004 face
   detector and ArcFace recognizer in the face worker, refinement's face
