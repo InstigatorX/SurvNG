@@ -99,7 +99,6 @@ class StorageReconciler:
             "recording_fingerprints_added": 0,
             "event_media_references_cleared": 0,
             "motion_sample_references_cleared": 0,
-            "face_media_references_cleared": 0,
             "media_references_skipped": 0,
             "orphan_media_reclaim_candidates": 0,
             "orphan_media_reclaim_candidate_bytes": 0,
@@ -343,20 +342,6 @@ class StorageReconciler:
                     "table": "motion_audits", "id": int(row["id"]), "camera_id": str(row["camera_id"]),
                     "kind": "motion_snapshot", "column": "snapshot_path", "path": path,
                 })
-            face_table = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'face_observations'"
-            ).fetchone()
-            if face_table:
-                for row in connection.execute(
-                    f"SELECT id, camera_id, snapshot_path FROM face_observations WHERE snapshot_path != ''{suffix}"
-                ):
-                    self._raise_if_cancelled()
-                    path = str(row["snapshot_path"] or "")
-                    known_paths.add(self._path_key(path))
-                    references.append({
-                        "table": "face_observations", "id": int(row["id"]), "camera_id": str(row["camera_id"]),
-                        "kind": "face_snapshot", "column": "snapshot_path", "path": path,
-                    })
             self._add_durable_snapshot_paths(connection, known_paths)
         return references, known_paths
 
@@ -367,8 +352,8 @@ class StorageReconciler:
     ) -> None:
         """Keep scene, gallery, and acquisition images out of orphan reclaim.
 
-        Repair candidate lists stay limited to events, motion audits, and
-        faces. These extra tables only protect files from deletion.
+        Repair candidate lists stay limited to events and motion audits.
+        These extra tables only protect files from deletion.
         """
         existing = {
             str(row[0])
@@ -469,7 +454,6 @@ class StorageReconciler:
             "event_snapshot": 0,
             "event_recording": 0,
             "motion_snapshot": 0,
-            "face_snapshot": 0,
         }
         for reference in references:
             kind = str(reference["kind"])
@@ -516,7 +500,6 @@ class StorageReconciler:
             "missing_event_snapshots": counts["event_snapshot"],
             "missing_event_recordings": counts["event_recording"],
             "missing_motion_snapshots": counts["motion_snapshot"],
-            "missing_face_snapshots": counts["face_snapshot"],
             "orphan_media_files": len(orphan_files),
             "orphan_media_bytes": orphan_bytes,
             "regenerable_cache_bytes": cache_bytes,
@@ -643,7 +626,7 @@ class StorageReconciler:
                 skipped += 1
             if index % 100 == 0:
                 self._report("Checking repair candidates", index, len(references))
-        counts = {"events": 0, "motion_audits": 0, "face_observations": 0}
+        counts = {"events": 0, "motion_audits": 0}
         with self._connect() as connection:
             for reference in missing:
                 self._raise_if_cancelled()
@@ -659,7 +642,6 @@ class StorageReconciler:
         return {
             "event_media_references_cleared": counts["events"],
             "motion_sample_references_cleared": counts["motion_audits"],
-            "face_media_references_cleared": counts["face_observations"],
             "media_references_skipped": skipped,
         }
 

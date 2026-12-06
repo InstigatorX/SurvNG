@@ -14,7 +14,6 @@ from pathlib import Path
 
 from survng.app.config import CameraConfig, RecordingRetentionConfig
 from survng.app.event_store import EventStore
-from survng.app.face_store.store import FaceStore
 from survng.app.recording_process.index import RecordingIndexMixin
 from survng.app.recording_retention import (
     GROUP_TOTALS_SQL,
@@ -119,16 +118,10 @@ def test_recording_plan_splits_expired_segments_by_protection(tmp_path: Path) ->
     assert groups[("yard", "main")]["protected_expired_files"] == 0  # protected but not expired
 
 
-def test_snapshot_planning_reads_covering_and_pinned_indexes(tmp_path: Path) -> None:
+def test_snapshot_planning_reads_covering_index(tmp_path: Path) -> None:
     store = EventStore(tmp_path)
-    FaceStore(tmp_path, start_recognition=False)
     ranked = EventStore._latest_snapshot_refs_cte()
     connection = sqlite3.connect(store.db_path)
     plan = _plan_steps(connection, ranked + " select count(*) from ranked where snapshot_rank = 1")
-    pinned = _plan_steps(
-        connection,
-        "select distinct snapshot_path from face_observations where reference_pinned = 1",
-    )
 
     assert any(step.startswith("SCAN events USING COVERING INDEX") for step in plan), plan
-    assert any("idx_face_observations_pinned_snapshot" in step for step in pinned), pinned

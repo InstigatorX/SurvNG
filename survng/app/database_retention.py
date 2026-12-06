@@ -71,7 +71,6 @@ IMAGE_OWNERS = (
     ("incidents", "snapshot_path"),
     ("incident_observations", "snapshot_path"),
     ("event_source_observations", "snapshot_path"),
-    ("face_observations", "snapshot_path"),
     ("scene_observations", "snapshot_path"),
     ("scene_evidence_images", "snapshot_path"),
     ("acquired_samples", "snapshot_path"),

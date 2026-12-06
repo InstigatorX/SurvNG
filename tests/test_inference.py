@@ -19,7 +19,6 @@ from survng.app.inference import (
     InferenceWorkload,
     InferenceSupervisor,
     InferenceUnavailable,
-    IsolatedFaceRecognizer,
     IsolatedPersonReidentifier,
     PERSON_REID_REQUEST_TIMEOUT_SECONDS,
     _InferenceWorker,
@@ -652,14 +651,14 @@ class InferenceSupervisorTest(unittest.TestCase):
             enabled=False,
             confidence_threshold=0.67,
             event_confirmation_frames=3,
-            face_match_threshold=0.52,
+            face_capture_min_norm=14.0,
         )
 
         self.supervisor.update_runtime_config(updated)
 
         self.assertEqual(self.supervisor.config.confidence_threshold, 0.67)
         self.assertEqual(self.supervisor.config.event_confirmation_frames, 3)
-        self.assertEqual(self.supervisor.config.face_match_threshold, 0.52)
+        self.assertEqual(self.supervisor.config.face_capture_min_norm, 14.0)
         self.assertIs(self.supervisor._object.config, self.supervisor.config)
         self.assertIs(self.supervisor._face.config, self.supervisor.config)
         self.assertIs(self.supervisor._reid.config, self.supervisor.config)
@@ -887,15 +886,6 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertNotEqual(recovered_status["worker_pid"], first_pid)
         self.assertEqual(recovered_status["restart_count"], 1)
 
-    def test_face_proxy_reports_worker_status(self) -> None:
-        self.assertTrue(self.supervisor.start())
-        proxy = IsolatedFaceRecognizer(self.supervisor)
-
-        self.assertFalse(proxy.ready)
-        self.assertFalse(proxy.enabled)
-        self.assertEqual(proxy.status()["device"], "AUTO")
-        self.assertFalse(proxy.status()["isolation"]["enabled"])
-
     def test_reid_proxy_only_supports_labels_with_a_ready_model(self) -> None:
         config = DetectorConfig.model_validate({
             "tracking": {
@@ -1093,7 +1083,7 @@ class InferenceSupervisorTest(unittest.TestCase):
 
     def test_face_worker_crash_does_not_restart_object_worker(self) -> None:
         supervisor = InferenceSupervisor(
-            DetectorConfig(enabled=False, face_recognition_enabled=True)
+            DetectorConfig(enabled=False, face_capture_enabled=True)
         )
         self.addCleanup(supervisor.stop)
         self.assertTrue(supervisor.start())
@@ -1112,13 +1102,13 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertIsNotNone(face_process)
         face_process.join(timeout=3.0)
 
-        failed_face = supervisor.face_status()["isolation"]
+        failed_face = supervisor._face.status()["isolation"]
         self.assertFalse(failed_face["worker_alive"])
         self.assertEqual(failed_face["last_exit_code"], -signal.SIGKILL)
         self.assertEqual(supervisor.worker_status()["object"]["worker_pid"], object_pid)
 
         time.sleep(1.1)
-        recovered_face = supervisor.face_status()["isolation"]
+        recovered_face = supervisor._face.status()["isolation"]
         self.assertTrue(recovered_face["worker_alive"])
         self.assertNotEqual(recovered_face["worker_pid"], face_pid)
         self.assertEqual(recovered_face["restart_count"], 1)
@@ -1126,7 +1116,7 @@ class InferenceSupervisorTest(unittest.TestCase):
 
     def test_stop_reaps_both_workers(self) -> None:
         supervisor = InferenceSupervisor(
-            DetectorConfig(enabled=False, face_recognition_enabled=True)
+            DetectorConfig(enabled=False, face_capture_enabled=True)
         )
         self.assertTrue(supervisor.start())
         object_process = supervisor._object._process

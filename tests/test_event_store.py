@@ -1306,7 +1306,7 @@ class EventStoreTest(unittest.TestCase):
                     self.assertFalse(failures)
 
     def test_snapshot_cleanup_rechecks_candidates_before_claiming(self) -> None:
-        for change in ("event", "asset", "face", "cover", "removed"):
+        for change in ("event", "asset", "cover", "removed"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmpdir:
                 root = Path(tmpdir)
                 store = EventStore(root)
@@ -1330,9 +1330,6 @@ class EventStoreTest(unittest.TestCase):
                         elif change == "asset":
                             conn.execute("insert into scene_snapshot_assets values (?,?,?,?)",
                                          (path, "gate", "2024-01-01T00:00:00+00:00", 3))
-                        elif change == "face":
-                            conn.execute("create table face_observations (snapshot_path text, reference_pinned integer)")
-                            conn.execute("insert into face_observations values (?,1)", (path,))
                         elif change == "cover":
                             conn.execute(
                                 "insert into event_cover_requirements "
@@ -1489,7 +1486,7 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(fresh_plan["expired_files"], 0)
             self.assertEqual(fresh_candidates, [])
 
-    def test_snapshot_retention_protects_pinned_face_reference(self) -> None:
+    def test_reopening_store_drops_the_removed_face_pipeline_tables(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             snapshot = root / "snapshots" / "gate" / "reference.webp"
@@ -1502,31 +1499,84 @@ class EventStoreTest(unittest.TestCase):
                 snapshot_path=str(snapshot),
                 created_at="2020-01-01T00:00:00+00:00",
             )
+            # The old pipeline's schema as installs that ran it still have it:
+            # foreign keys between the tables, and triggers that bump a
+            # revision counter in survng_metadata.
             with store._connect() as connection:
-                connection.execute(
+                connection.executescript(
                     """
+                    create table face_people (id integer primary key, name text not null);
                     create table face_observations (
-                        id integer primary key, snapshot_path text not null,
-                        reference_pinned integer not null default 0
-                    )
+                        id integer primary key, event_id integer not null,
+                        person_id integer references face_people(id) on delete set null,
+                        snapshot_path text not null, reference_pinned integer not null default 0
+                    );
+                    create index idx_face_observations_pinned_snapshot
+                        on face_observations(snapshot_path) where reference_pinned = 1;
+                    create table face_unknown_members (
+                        observation_id integer primary key
+                            references face_observations(id) on delete cascade,
+                        cluster_id integer not null
+                    );
+                    create table face_rejections (
+                        observation_id integer not null references face_observations(id) on delete cascade,
+                        person_id integer not null references face_people(id) on delete cascade,
+                        primary key(observation_id, person_id)
+                    );
+                    create table event_face_requirements (
+                        event_id integer primary key references events(id) on delete cascade,
+                        state text not null
+                    );
+                    create table person_visit_decisions (
+                        left_id text not null, right_id text not null,
+                        left_event integer not null references events(id) on delete cascade,
+                        primary key(left_id, right_id)
+                    );
+                    insert into survng_metadata (key, value) values
+                        ('face_people_directory_revision_v1', '1'),
+                        ('face_unknown_clusters_revision_v1', '1'),
+                        ('face_requirements_migrated', '1'),
+                        ('face_storage_root', '/media');
+                    create trigger face_people_directory_insert_revision
+                    after insert on face_people begin
+                        update survng_metadata set value = cast(value as integer) + 1
+                        where key = 'face_people_directory_revision_v1';
+                    end;
                     """
                 )
+                connection.execute("insert into face_people (id, name) values (1, 'Alex')")
                 connection.execute(
-                    "insert into face_observations(snapshot_path, reference_pinned) values (?, 1)",
-                    (event["snapshot_path"],),
+                    "insert into face_observations values (1, ?, 1, ?, 1)",
+                    (event["id"], event["snapshot_path"]),
+                )
+                connection.execute("insert into face_unknown_members values (1, 1)")
+                connection.execute("insert into face_rejections values (1, 1)")
+                connection.execute(
+                    "insert into event_face_requirements values (?, 'complete')", (event["id"],)
+                )
+                connection.execute(
+                    "insert into person_visit_decisions values ('a', 'b', ?)", (event["id"],)
                 )
 
-            plan = store.snapshot_retention_plan(
-                datetime(2023, 1, 1, tzinfo=timezone.utc).timestamp()
-            )
-            result = store.apply_snapshot_retention(
-                datetime(2023, 1, 1, tzinfo=timezone.utc).timestamp(),
-                100,
-            )
+            store = EventStore(root)
 
-            self.assertEqual(plan["expired_files"], 0)
-            self.assertEqual(result["selected_files"], 0)
-            self.assertTrue(snapshot.exists())
+            with store._connect() as connection:
+                remaining = {
+                    str(row[0])
+                    for row in connection.execute("select name from sqlite_master")
+                    if str(row[0]).startswith(("face_", "idx_face_", "person_visit_", "event_face_"))
+                }
+                metadata = connection.execute(
+                    "select count(*) from survng_metadata where key like 'face_%'"
+                ).fetchone()[0]
+                events = connection.execute("select count(*) from events").fetchone()[0]
+            self.assertEqual(remaining, set())
+            self.assertEqual(metadata, 0)
+            self.assertEqual(events, 1)
+            # The image the old pipeline had pinned now ages out like any other.
+            cutoff = datetime(2023, 1, 1, tzinfo=timezone.utc).timestamp()
+            self.assertEqual(store.snapshot_retention_plan(cutoff)["expired_files"], 1)
+            self.assertEqual(store.apply_snapshot_retention(cutoff, 100)["selected_files"], 1)
 
     def test_reopening_store_recovers_snapshot_claim_after_unlink_crash(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

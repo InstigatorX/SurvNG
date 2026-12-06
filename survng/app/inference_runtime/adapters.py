@@ -8,32 +8,6 @@ from ..config import DetectorConfig
 from .supervisor import InferenceSupervisor
 
 
-class IsolatedFaceRecognizer:
-    def __init__(self, supervisor: InferenceSupervisor) -> None:
-        self.supervisor = supervisor
-
-    @property
-    def config(self) -> DetectorConfig:
-        return self.supervisor.config
-
-    @property
-    def enabled(self) -> bool:
-        return bool(self.config.face_recognition_enabled)
-
-    @property
-    def ready(self) -> bool:
-        return bool(self.status().get("ready"))
-
-    @property
-    def model_fingerprint(self) -> str:
-        return str(self.status().get("model_fingerprint") or "")
-
-    def embed(self, face: np.ndarray) -> np.ndarray:
-        return self.supervisor.embed(face)
-
-    def status(self) -> dict[str, Any]:
-        return self.supervisor.face_status()
-
 class IsolatedPersonReidentifier:
     def __init__(self, supervisor: InferenceSupervisor) -> None:
         self.supervisor = supervisor

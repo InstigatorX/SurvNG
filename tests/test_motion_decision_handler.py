@@ -8,7 +8,6 @@ from unittest.mock import Mock
 import numpy as np
 
 from survng.app.config import CameraConfig, DetectionZone
-from survng.app.face_candidates import FaceCandidate
 from survng.app.object_activity import ObjectActivityAttributor
 from survng.app.stationary_policy import SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED
 from survng.app.motion_pipeline import MotionDecisionHandler
@@ -133,7 +132,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
         events = Mock()
         events.add_event.return_value = {"id": 42, "created": False}
         published: list[tuple[str, dict]] = []
-        face_sink = Mock()
         admitted = Mock()
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
         handler = MotionDecisionHandler(
@@ -147,7 +145,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             snapshot_writer=lambda _frame, _at: "alternate.webp",
             object_serializer=json.dumps,
             event_callback=lambda kind, payload: published.append((kind, payload)),
-            face_candidate_sink=face_sink,
             route_admission_callback=admitted,
         )
         qualification = {"features": {"route_detection_watch": {
@@ -172,7 +169,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
         self.assertEqual(add_kwargs["route_origin_camera_id"], "gate")
         self.assertEqual(add_kwargs["route_origin_event_id"], 10)
         admitted.assert_called_once_with("upper-garage", "gate", 10)
-        face_sink.assert_not_called()
         self.assertEqual(published, [])
 
     def test_same_intent_route_replay_recovers_canonical_event_refinement(self) -> None:
@@ -183,7 +179,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             "canonical_detection_intent_id": "route:gate:upper-garage:10",
         }
         published: list[tuple[str, dict]] = []
-        face_sink = Mock()
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
         result = RecordedDetectionResult(
             frame=frame,
@@ -199,7 +194,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             snapshot_writer=lambda _frame, _at: "replayed.webp",
             object_serializer=json.dumps,
             event_callback=lambda kind, payload: published.append((kind, payload)),
-            face_candidate_sink=face_sink,
         )
         qualification = {
             "detection_intent_id": "route:gate:upper-garage:10",
@@ -221,7 +215,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
         self.assertEqual(outcome.refinement_event_id, 42)
         self.assertTrue(outcome.refinement_pending)
         self.assertEqual(outcome.rejection_reason, "route_target_already_admitted")
-        face_sink.assert_not_called()
         self.assertEqual(published, [])
 
     def test_competing_route_duplicate_cannot_refine_winning_event(self) -> None:
@@ -495,88 +488,22 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             "refinement_cover_promotion_failed",
         )
 
-    def test_handler_persists_cropped_temporal_face_candidates(self) -> None:
-        events = RecordingEventStore()
-        frame = np.zeros((100, 160, 3), dtype=np.uint8)
-        frame[20:70, 30:80] = 255
-        result = RecordedDetectionResult(
-            frame=frame,
-            objects=[{"label": "person", "confidence": 0.9, "incident_eligible": True}],
-            recording_path="recording.mp4",
-            timings_ms={},
-            face_candidates=(FaceCandidate(
-                track_id="face-1",
-                rank=1,
-                offset_seconds=0.5,
-                frame=frame[10:80, 20:90].copy(),
-                box={"x1": 10, "y1": 10, "x2": 60, "y2": 60},
-                confidence=0.88,
-                quality_score=0.75,
-                sharpness_score=0.7,
-                exposure_score=0.8,
-                edge_clearance_ratio=0.1,
-                detection_source="dedicated_face",
-            ),),
-        )
-        writes = []
-        ingested = []
-        handler = MotionDecisionHandler(
-            camera_id="front-door",
-            events=events,
-            detection_provider=lambda _event_at, _qualification=None: result,
-            snapshot_writer=lambda value, at: (
-                writes.append((value.shape, at)) or f"snapshot-{len(writes)}.webp"
-            ),
-            object_serializer=json.dumps,
-            face_candidate_sink=lambda *args: ingested.append(args) or 1,
-        )
-        event_at = datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
-
-        outcome = handler.handle("onvif/motion", "motion", event_at, {})
-
-        self.assertEqual(outcome.event_id, 42)
-        self.assertEqual(writes[0][0], (100, 160, 3))
-        self.assertEqual(writes[1][0], (70, 70, 3))
-        self.assertEqual(writes[1][1], event_at.replace(microsecond=500000))
-        self.assertEqual(ingested[0][0:3], (42, "front-door", event_at.isoformat()))
-        self.assertEqual(ingested[0][3][0]["track_id"], "face-1")
-        self.assertEqual(
-            ingested[0][3][0]["box"],
-            {"x1": 10.0, "y1": 10.0, "x2": 60.0, "y2": 60.0},
-        )
-
-    def test_handler_retains_candidates_while_marking_provisional_face_evidence(self) -> None:
+    def test_handler_marks_evidence_pending_while_refinement_continues(self) -> None:
         events = RecordingEventStore()
         frame = np.zeros((40, 40, 3), dtype=np.uint8)
-        candidate = FaceCandidate(
-            track_id="face-1",
-            rank=1,
-            offset_seconds=0.0,
-            frame=frame,
-            box={"x1": 5, "y1": 5, "x2": 35, "y2": 35},
-            confidence=0.9,
-            quality_score=0.8,
-            sharpness_score=0.8,
-            exposure_score=0.8,
-            edge_clearance_ratio=0.1,
-            detection_source="dedicated_face",
-        )
         result = RecordedDetectionResult(
             frame=frame,
             objects=[{"label": "person", "confidence": 0.9, "incident_eligible": True}],
             recording_path="recording.mp4",
             timings_ms={},
             refinement_pending=True,
-            face_candidates=(candidate,),
         )
-        sink = Mock()
         handler = MotionDecisionHandler(
             camera_id="front-door",
             events=events,
             detection_provider=lambda _event_at, _qualification=None: result,
             snapshot_writer=lambda _frame, _at: "snapshot.webp",
             object_serializer=json.dumps,
-            face_candidate_sink=sink,
         )
 
         handler.handle(
@@ -586,7 +513,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             {},
         )
 
-        sink.assert_called_once()
         stored = json.loads(events.payload["objects_json"])
         self.assertIn("face_evidence_pending", {item.get("status") for item in stored})
 

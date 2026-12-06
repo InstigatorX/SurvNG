@@ -37,7 +37,7 @@ Incident snapshots are deleted only by age, never for space.
 
 - A continuous segment referenced by an incident, an incident observation or an acquired observation.
 - An active recording, or any segment from the newest five minutes.
-- Event clips, pinned face-reference images, motion-audit images and databases.
+- Event clips, People-page face pictures, motion-audit images and databases.
 - Files outside the configured recording and snapshot directories.
 
 Exports are expired by the export subsystem. Motion-audit images are removed with their audit rows by database cleanup.

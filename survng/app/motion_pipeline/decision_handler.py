@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import logging
 import math
 import time
@@ -10,7 +10,6 @@ from typing import Any, Callable, Protocol
 from ..detector import detection_failure
 from ..domain_events import IncidentCreated, ObjectDetected
 from ..evidence_work import check_evidence_cancellation
-from ..face_candidates import FaceCandidate
 from ..object_activity import AttributionMode, ObjectActivityAttributor
 from ..motion_correlation import assess_motion_objects
 from .context import Frame
@@ -24,7 +23,6 @@ MotionEvidenceDetectionProvider = Callable[[datetime, dict[str, Any]], Any]
 MotionSnapshotWriter = Callable[[Frame, datetime], str]
 MotionEventCallback = Callable[[str, dict[str, Any]], None]
 MotionObjectSerializer = Callable[[list[dict[str, Any]]], str]
-FaceCandidateSink = Callable[[int, str, str, list[dict[str, Any]]], int]
 RefinementCoverPromoter = Callable[..., dict[str, Any] | None]
 
 
@@ -336,7 +334,6 @@ class MotionDecisionHandler:
         initial_evidence_detection_provider: MotionEvidenceDetectionProvider | None = None,
         event_callback: MotionEventCallback | None = None,
         activity_attributor: ObjectActivityAttributor | None = None,
-        face_candidate_sink: FaceCandidateSink | None = None,
         spatial_alignment: dict[str, Any] | None = None,
         refinement_cover_promoter: RefinementCoverPromoter | None = None,
         route_admission_callback: Callable[[str, str, int], object] | None = None,
@@ -352,7 +349,6 @@ class MotionDecisionHandler:
         self.object_serializer = object_serializer
         self.event_callback = event_callback
         self.activity_attributor = activity_attributor
-        self.face_candidate_sink = face_candidate_sink
         self.spatial_alignment = dict(spatial_alignment or {"reliable": True})
         self.refinement_cover_promoter = refinement_cover_promoter
         self.route_admission_callback = route_admission_callback
@@ -1034,11 +1030,6 @@ class MotionDecisionHandler:
             finally:
                 gallery.close()
                 processing_timing["gallery_persist_ms"] = (time.monotonic()-started)*1000
-        self._persist_face_candidates(
-            event_id,
-            event_at,
-            tuple(getattr(provider_result, "face_candidates", ()) or ()),
-        )
         if self.event_callback and event_created:
             self._publish(
                 "incident",
@@ -1095,56 +1086,6 @@ class MotionDecisionHandler:
             object_activity=activity_summary,
             depth_attribution=depth_attribution,
         )
-
-    def _persist_face_candidates(
-        self,
-        event_id: int,
-        event_at: datetime,
-        candidates: tuple[FaceCandidate, ...],
-    ) -> None:
-        if self.face_candidate_sink is None or not candidates:
-            return
-        persisted: list[dict[str, Any]] = []
-        for candidate in candidates:
-            box = candidate.box
-            candidate_at = event_at + timedelta(seconds=candidate.offset_seconds)
-            path = self.snapshot_writer(candidate.frame, candidate_at)
-            if not path:
-                continue
-            persisted.append({
-                "snapshot_path": path,
-                "box": {
-                    "x1": float(box["x1"]),
-                    "y1": float(box["y1"]),
-                    "x2": float(box["x2"]),
-                    "y2": float(box["y2"]),
-                },
-                "confidence": candidate.confidence,
-                "track_id": candidate.track_id,
-                "rank": candidate.rank,
-                "offset_seconds": candidate.offset_seconds,
-                "quality_score": candidate.quality_score,
-                "quality": {
-                    "sharpness": candidate.sharpness_score,
-                    "exposure": candidate.exposure_score,
-                    "edge_clearance": candidate.edge_clearance_ratio,
-                },
-                "detection_source": candidate.detection_source,
-            })
-        if persisted:
-            try:
-                self.face_candidate_sink(
-                    event_id,
-                    self.camera_id,
-                    event_at.isoformat(),
-                    persisted,
-                )
-            except Exception:
-                LOGGER.exception(
-                    "face candidate persistence failed for camera %s event %s",
-                    self.camera_id,
-                    event_id,
-                )
 
     def record_audit(
         self,
@@ -1222,11 +1163,9 @@ class MotionDecisionHandlerFactory:
         self,
         events: MotionEventStore,
         object_serializer: MotionObjectSerializer,
-        face_candidate_sink: FaceCandidateSink | None = None,
     ) -> None:
         self.events = events
         self.object_serializer = object_serializer
-        self.face_candidate_sink = face_candidate_sink
 
     def create(
         self,
@@ -1251,7 +1190,6 @@ class MotionDecisionHandlerFactory:
             object_serializer=self.object_serializer,
             event_callback=event_callback,
             activity_attributor=activity_attributor,
-            face_candidate_sink=self.face_candidate_sink,
             spatial_alignment=spatial_alignment,
             route_admission_callback=route_admission_callback,
             establishment_zone_policy=establishment_zone_policy,

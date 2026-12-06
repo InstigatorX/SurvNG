@@ -1078,25 +1078,6 @@ class DetectorConfig(BaseModel):
     cache_enabled: bool = True
     cache_dir: str = ".cache/openvino"
     warmup_enabled: bool = True
-    face_max_observations: int = Field(default=1000, ge=100, le=100000)
-    face_recognition_enabled: bool = False
-    face_embedding_profile: Literal["openvino_raw", "adaface", "arcface"] = "openvino_raw"
-    face_evidence_enabled: bool = True
-    face_evidence_max_extra_frames: int = Field(default=4, ge=0, le=8)
-    face_evidence_timeout_seconds: float = Field(default=4.0, ge=0.5, le=10.0)
-    face_embedding_model_path: str = Field(default="", max_length=4096)
-    face_landmark_model_path: str = Field(default="", max_length=4096)
-    face_detection_model_path: str = Field(default="", max_length=4096)
-    face_recognition_device: str = Field(default="AUTO", min_length=1, max_length=64)
-    face_detection_threshold: float = Field(default=0.60, ge=0.01, le=0.99)
-    face_enrich_max_people: int = Field(default=4, ge=1, le=16)
-    face_match_threshold: float = Field(default=0.30, ge=0.0, le=1.0)
-    face_unknown_cluster_threshold: float = Field(default=0.55, ge=0.20, le=0.90)
-    face_auto_identify_enabled: bool = False
-    face_auto_identify_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
-    face_auto_identify_margin: float = Field(default=0.12, ge=0.0, le=1.0)
-    face_min_size: int = Field(default=48, ge=16, le=1024)
-    face_max_references: int = Field(default=20, ge=1, le=200)
     # Face capture: a deferred job per recorded person event that finds each
     # person's closest moments on the sub-stream and keeps the best faces
     # from the main stream around them (docs/engineering/face-capture-design.md).
@@ -1341,8 +1322,8 @@ class DetectorConfig(BaseModel):
         return self
 
     def face_worker_enabled(self) -> bool:
-        """The isolated face worker runs for recognition or for face capture."""
-        return bool(self.face_recognition_enabled or self.face_capture_enabled)
+        """The isolated face worker runs only for face capture."""
+        return bool(self.face_capture_enabled)
 
     def effective_object_worker_count(self) -> int:
         """Worker processes actually spawned for object inference."""
