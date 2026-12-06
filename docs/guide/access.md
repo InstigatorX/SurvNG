@@ -13,7 +13,7 @@ If SurvNG will not start while sign-in and API tokens are both off, a safety che
 | Role | Can do |
 | --- | --- |
 | **Admin** | Everything, including settings, users, exports, People, the assistant and the Classifier |
-| **Viewer** | Watch live video and look through Property, Incidents, Timeline, Exports and Search. A viewer cannot change anything, and does not see Admin, the Classifier or the assistant. People is only for administrators: a viewer who opens it sees just a message saying so |
+| **Viewer** | Watch live video and look through Incidents, Timeline, Exports, Search and Property. A viewer cannot change anything, and does not see Admin, the Classifier or the assistant. People is only for administrators: a viewer who opens it sees just a message saying so |
 
 Home Assistant and other automations do not use these accounts. They use API tokens; see [Integrations](integrations.md).
 

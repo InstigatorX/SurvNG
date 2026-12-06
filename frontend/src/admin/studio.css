@@ -1,4 +1,4 @@
-/* Camera Studio: camera list, camera heading, collapsed Admin rail, and the
+/* Camera Studio: camera list, camera heading, the collapsible Admin rail, and the
    "Review before saving" panel shared with the Settings workspace. */
 
 .camera-studio-list {
@@ -40,20 +40,36 @@
 
   .admin-rail-collapsed .admin-navigation nav button svg {
     display: block;
+    width: 19px;
+    height: 19px;
   }
 
+  /* At the foot of the rail on every Admin page: "Collapse" with its icon, or the
+     expand icon alone on the collapsed rail. */
   .admin-rail-toggle {
-    display: grid;
-    width: 40px;
+    display: flex;
+    width: auto;
     height: 40px;
+    min-height: 40px;
     flex: 0 0 auto;
-    margin: auto 8px 74px;
-    place-items: center;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 9px;
+    margin: auto 12px 74px;
     border: 0;
     border-radius: 6px;
     background: transparent;
     color: var(--muted);
+    font-size: var(--text-sm);
+    padding: 0 10px;
     cursor: pointer;
+  }
+
+  .admin-rail-collapsed .admin-rail-toggle {
+    width: 40px;
+    justify-content: center;
+    margin: auto 8px 74px;
+    padding: 0;
   }
 
   .admin-rail-toggle:hover {

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Admin settings share one layout.** Every Admin settings section uses the
+  same frame, so moving between sections no longer shifts or restyles the
+  content, and the layout is tuned for wide screens and phones.
+- **Account menu: Light, Dark or Auto.** The account menu has the same theme
+  choice as Admin > General > Theme, and stays open so the change can be seen
+  and undone.
+- **Property is hidden from the navigation for now.** The page still opens at
+  `/property` (for example `http://YOUR-SERVER:8088/survng/property`).
+
 - **Restart Server, Update and Restart with HTTPS restart SurvNG through its
   supervisor.** They no longer run `systemctl restart survng.service`, which
   a non-root service user such as the installer's `survng` may not be allowed

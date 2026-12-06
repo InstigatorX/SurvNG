@@ -680,6 +680,7 @@ a:focus-visible {
 .topbar-account .topbar-menu-panel {
   right: 0;
   left: auto;
+  min-width: 240px;
 }
 
 .topbar-menu-panel > a,
@@ -695,6 +696,7 @@ a:focus-visible {
   font: inherit;
   font-size: var(--text-md);
   padding: 0 10px;
+  justify-content: flex-start;
   text-align: left;
   text-decoration: none;
   cursor: pointer;
@@ -711,6 +713,52 @@ a:focus-visible {
   border-bottom: 1px solid var(--line);
   margin-bottom: 4px;
   padding: 6px 10px 10px;
+}
+
+/* Light / Dark / Auto as one segmented row under the account name. */
+.topbar-theme {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 0 2px 4px;
+  padding: 2px;
+}
+
+.topbar-theme button {
+  display: inline-flex;
+  min-height: 30px;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  padding: 0 6px;
+}
+
+.topbar-theme button svg {
+  flex: none;
+}
+
+.topbar-theme button:hover:not(.active) {
+  background: var(--control-muted);
+  color: var(--ink);
+}
+
+.topbar-theme button.active {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.topbar-theme button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .topbar-account-identity strong {

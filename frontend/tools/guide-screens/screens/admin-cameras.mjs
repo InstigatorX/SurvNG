@@ -6,10 +6,9 @@
 // The viewport is 1560 CSS px wide (not the usual 1440): at 1440 both stream
 // addresses and the ONVIF Password hint "Saved — type to replace" are cut off.
 // The guide's .help-figure img is width: 100%, so it displays at the same width
-// as the other shots. The height (760) ends the shot just below the Streams and
-// ONVIF panels, above the Live view framing / HomeKit row (which would otherwise
-// be cut through its preview and checkbox), and keeps the icon rail free of a
-// half-clipped icon.
+// as the other shots. The height (1180) shows the whole Settings tab of the
+// one-layout Admin (Streams, ONVIF, Live view framing, HomeKit) above the
+// fixed save bar, instead of cutting through the framing and HomeKit panels.
 // The fixtures (shell.mjs) use local go2rtc relay addresses, a common setup with
 // no credentials in the URL. A direct camera URL with a saved password would
 // show the API's literal __SURVNG_SECRET_SET__ token instead (mask_url_password,
@@ -87,7 +86,7 @@ export default async function ({ browser, origin, outdir, h }) {
     return false;
   };
   const { page, context, errors, unhandled } = await h.openPage(browser, origin, {
-    viewport: { width: 1560, height: 760 },
+    viewport: { width: 1560, height: 1180 },
     handler,
   });
   await page.goto(`${origin}/survng/admin?section=cameras&camera=front-door`);

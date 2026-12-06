@@ -434,24 +434,6 @@
   font-weight: 650;
 }
 
-.settings-grid .general-preferences-panel {
-  width: 50%;
-}
-
-.settings-grid .api-token-settings {
-  width: 50%;
-}
-
-@media (max-width: 900px) {
-  .settings-grid .general-preferences-panel {
-    width: 100%;
-  }
-
-  .settings-grid .api-token-settings {
-    width: 100%;
-  }
-}
-
 /* Keep the top-level subsection bars anchored identically to Camera settings. */
 .settings-grid .general-settings-content.subsection-settings-content {
   gap: 0;
@@ -551,10 +533,6 @@
 
 .settings-grid .health-subsection-workspace {
   padding: 0;
-}
-
-.settings-grid .health-subsection-workspace > .admin-section-tabs {
-  margin: var(--admin-panel-inset) var(--admin-panel-inset) 0;
 }
 
 .settings-grid .health-subsection-content {

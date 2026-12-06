@@ -4,11 +4,13 @@
 
 Everyone can look at Property. Only administrators can download the photo, place cameras and zones, or change notifications.
 
+Property is not in the top menu for now. Open it at `http://YOUR-SERVER:8088/survng/property` (change the address if yours differs), or bookmark that page.
+
 ![Property: cameras and zones on the aerial photo](images/property.png)
 
 ## Get the aerial photo
 
-1. Open **Property**.
+1. Open Property (see above).
 2. Under **Aerial photo**, enter an **Address**, or a **Latitude** and **Longitude**.
 3. Set **Width and height (meters)** to how much ground the photo should cover.
 4. Choose **Download image**.

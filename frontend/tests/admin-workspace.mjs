@@ -73,11 +73,11 @@ assert.match(configPageSource, /detectionSection === "faces" \? <FaceCaptureSett
 const faceCaptureSource = readFileSync(new URL("../src/admin/FaceCaptureSettings.jsx", import.meta.url), "utf8");
 assert.match(faceCaptureSource, /Face capture enabled/);
 assert.match(faceCaptureSource, /Process previous incidents/);
-const facesBlock = configPageSource.match(/detectionSection === "faces" \? <details[\s\S]*?: null\}/);
+const facesBlock = configPageSource.match(/detectionSection === "faces" \? <SettingsCard[\s\S]*?: null\}/);
 assert.ok(facesBlock, "previous face detection settings block is present");
 assert.match(facesBlock[0], /Face detection enabled/);
-assert.match(facesBlock[0], /Face Detector Model/);
-assert.match(facesBlock[0], /Face Detection Confidence/);
+assert.match(facesBlock[0], /Face detector model/);
+assert.match(facesBlock[0], /Face detection confidence/);
 assert.doesNotMatch(facesBlock[0], /Embedding Model|Landmark Model|Suggestion Threshold|References Per Person|Automatically identify|visit_auto_link|Model input profile|Recognition enabled/);
 assert.doesNotMatch(configPageSource, /<h3>Face recognition<\/h3>/);
 assert.match(configPageSource, /\["faces", "Faces"/);
@@ -88,7 +88,7 @@ assert.equal(cameraSpeechDirty([{ id: "gate", speech: { enabled: false }, name: 
 assert.equal(cameraSpeechDirty([], []), false);
 assert.match(configPageSource, /\["speech", "Speech", Mic\]/);
 // The best-cover switch sits with the tracking analysis setting, off by default.
-const trackingBlock = configPageSource.match(/detectionSection === "tracking" \? <section[\s\S]*?<\/section> : null\}/);
+const trackingBlock = configPageSource.match(/detectionSection === "tracking" \? <SettingsCard[\s\S]*?<\/SettingsCard> : null\}/);
 assert.ok(trackingBlock, "tracking settings block exists");
 assert.match(trackingBlock[0], /analysis_mode[\s\S]*best_cover_pass_enabled/);
 assert.match(trackingBlock[0], /checked=\{config\.detector\?\.best_cover_pass_enabled \?\? false\}/);
