@@ -2082,14 +2082,14 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
               </>
             ) : (
               <>
-                <button type="button" onClick={startCameraOrderEdit}><GripVertical size={16} /> Edit Order</button>
-                <button type="button" onClick={() => addCamera()}><Plus size={16} /> Add</button>
+                <button type="button" onClick={startCameraOrderEdit} aria-label="Edit camera order" title="Edit camera order"><GripVertical size={16} aria-hidden="true" /><span className="camera-command-label">Edit Order</span></button>
+                <button type="button" onClick={() => addCamera()} aria-label="Add camera" title="Add camera"><Plus size={16} aria-hidden="true" /><span className="camera-command-label">Add</span></button>
               </>
             )}
             {selectedCamera ? <>
-              <button type="button" onClick={() => cloneCamera(selectedCamera)} disabled={cameraSaving}><Copy size={16} /> Clone</button>
-              <button type="button" onClick={() => probeCamera(selectedCamera)} disabled={cameraSaving}><Radar size={16} /> Auto-detect</button>
-              <button type="button" className="danger" onClick={() => deleteCamera(selectedCamera)} disabled={cameraSaving}><Trash2 size={16} /> Remove</button>
+              <button type="button" onClick={() => cloneCamera(selectedCamera)} disabled={cameraSaving} aria-label="Clone camera" title="Clone camera"><Copy size={16} aria-hidden="true" /><span className="camera-command-label">Clone</span></button>
+              <button type="button" onClick={() => probeCamera(selectedCamera)} disabled={cameraSaving} aria-label="Auto-detect camera settings" title="Auto-detect camera settings"><Radar size={16} aria-hidden="true" /><span className="camera-command-label">Auto-detect</span></button>
+              <button type="button" className="danger" onClick={() => deleteCamera(selectedCamera)} disabled={cameraSaving} aria-label="Remove camera" title="Remove camera"><Trash2 size={16} aria-hidden="true" /><span className="camera-command-label">Remove</span></button>
             </> : null}
           </div>
         ),
@@ -2239,7 +2239,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
         <span><small>Admin</small><strong>{activeAdminDestination.label}</strong></span>
         {currentAdminDirty ? <em>Unsaved</em> : null}
       </header>
-      <AdminCommandBar className={settingsTab === "telemetry" ? "admin-command-inline" : ""} scope={adminCommandBar?.scope} meta={adminCommandBar?.meta} actions={adminCommandBar?.actions} />
+      <AdminCommandBar className={settingsTab === "telemetry" ? "admin-command-inline" : settingsTab === "cameras" ? "admin-command-cameras" : ""} scope={adminCommandBar?.scope} meta={adminCommandBar?.meta} actions={adminCommandBar?.actions} />
 
       <div className={`admin-workspace-surface admin-workspace-${settingsTab}`}>
 

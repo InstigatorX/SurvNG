@@ -292,7 +292,7 @@ try {
     const { page, posts } = harness;
     await page.goto(`${origin}/survng/incidents`);
     await tiles(page).first().waitFor();
-    await page.getByRole("button", { name: /Filters/ }).click();
+    await page.getByRole("button", { name: /^Menu/ }).click();
     await openSection(page);
     await page.getByRole("checkbox", { name: "Hat" }).check();
     await until(() => posts.length === 1, "mobile search");

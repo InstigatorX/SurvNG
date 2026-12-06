@@ -137,7 +137,7 @@ try {
   await phone.waitForFunction(() => document.querySelectorAll("#incident-results .live-activity-item").length >= 120);
   await toEnd();
   const phoneReview = phone.getByRole("group", { name: "Review filter" }).getByRole("button", { name: "Reviewed", exact: true });
-  if (!(await phoneReview.isVisible())) await phone.getByRole("button", { name: "Filters", exact: true }).click();
+  if (!(await phoneReview.isVisible())) await phone.getByRole("button", { name: "Menu", exact: true }).click();
   await phoneReview.click();
   const done = phone.getByRole("button", { name: "Done", exact: true });
   if (await done.isVisible()) await done.click();

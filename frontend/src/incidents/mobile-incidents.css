@@ -81,3 +81,116 @@
     padding-bottom: 72px;
   }
 }
+
+/* Phones: one slim bar like Admin's; filters and "Mark all shown" live in a
+   side menu that slides over the gallery. */
+.mobile-incidents .incident-mobile-toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  min-height: 45px;
+  border-bottom: 1px solid var(--line);
+  padding: 0 8px;
+}
+
+.mobile-incidents .incident-mobile-toolbar h2 {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 650;
+}
+
+.mobile-incidents .incident-mobile-toolbar small {
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.mobile-incidents .incident-mobile-toolbar .mobile-filter-button {
+  min-height: 36px;
+  padding: 4px 10px;
+}
+
+.incident-mobile-drawer {
+  position: fixed;
+  z-index: 61;
+  top: var(--topbar-height, 50px);
+  bottom: var(--mobile-nav-height, 62px);
+  left: 0;
+  display: flex;
+  width: min(92vw, 400px);
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-right: 1px solid var(--line);
+  background: var(--panel-solid);
+  box-shadow: 18px 0 44px rgba(0, 0, 0, .32);
+  transform: translateX(-102%);
+  visibility: hidden;
+  transition: transform .18s ease, visibility .18s ease;
+}
+
+.incident-mobile-drawer.open {
+  transform: translateX(0);
+  visibility: visible;
+}
+
+.incident-mobile-drawer-head {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  min-height: 52px;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-solid);
+  padding: 6px 8px 6px 14px;
+}
+
+.incident-mobile-drawer-head button {
+  display: grid;
+  width: 40px;
+  min-width: 40px;
+  padding: 0;
+  place-items: center;
+}
+
+.mobile-incidents .incident-mobile-drawer-review {
+  border-top: 1px solid var(--line);
+  padding: 6px 2px 14px;
+}
+
+.incident-mobile-backdrop {
+  position: fixed;
+  z-index: 60;
+  inset: var(--topbar-height, 50px) 0 var(--mobile-nav-height, 62px);
+  display: block;
+  visibility: hidden;
+  border: 0;
+  border-radius: 0;
+  background: rgba(2, 8, 9, .52);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .18s ease, visibility .18s ease;
+}
+
+.incident-mobile-backdrop.open {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* The menu is modal; the assistant returns when it closes. */
+body:has(.incident-mobile-drawer.open) .assistant-launcher-wrap {
+  display: none;
+}
+
+/* One column in the side menu so the day stepper and review toggle fit. */
+.incident-mobile-drawer .incident-filter-panel .incident-filter-selects {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.incident-mobile-drawer .incident-filter-toggle.compact {
+  flex: none;
+  width: 100%;
+}
