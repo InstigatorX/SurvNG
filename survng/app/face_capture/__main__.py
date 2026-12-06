@@ -122,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="process every person event in --hours, newest first, into --store-dir; events the "
                              "store already finished are skipped, so a stopped run resumes")
     parser.add_argument("--reference", type=Path,
-                        help="face_frame_search --json report (with --yunet) to compare against")
+                        help="a saved every-frame search --json report (from the since-removed face_frame_search) to compare against")
     args = parser.parse_args(argv)
 
     os.environ.setdefault("OV_CPU_THREADS_NUM", str(max(1, args.threads)))

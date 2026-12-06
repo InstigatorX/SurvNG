@@ -298,17 +298,15 @@ def test_the_read_role_gets_names_only_for_the_person_filter(setup):
 
     manager = AppManager.__new__(AppManager)
     manager.face_capture = SimpleNamespace(store=store, groups=groups, enabled=lambda: True, has_store=lambda: True)
-    manager.faces = SimpleNamespace(people=lambda: [{"id": 9, "name": "Previous", "notes": "x"}])
-    manager.config = SimpleNamespace(cameras=[], detector=SimpleNamespace(
-        face_capture_enabled=True, face_recognition_enabled=False))
+    manager.config = SimpleNamespace(cameras=[], detector=SimpleNamespace(face_capture_enabled=True))
     router = create_face_capture_router(FaceCaptureRouteDependencies(get_manager=lambda: manager))
     endpoint = next(r.endpoint for r in router.routes if r.path == "/api/face-names")
     [person] = endpoint()["people"]
     assert set(person) == {"id", "name"} and person["name"] == "Person A"
     assert required_api_scope("GET", "/api/face-names") == "read"
-    # Only the previous recognizer on: its people, as they name the incidents.
-    manager.config.detector = SimpleNamespace(face_capture_enabled=False, face_recognition_enabled=True)
-    assert endpoint()["people"] == [{"id": 9, "name": "Previous"}]
+    # Capture paused: the people already named still name the incidents.
+    manager.config.detector = SimpleNamespace(face_capture_enabled=False)
+    assert endpoint()["people"] == [{"id": person["id"], "name": "Person A"}]
 
 
 def test_an_unnamed_lookalike_group_keeps_a_track_from_the_only_named_person(setup):

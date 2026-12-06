@@ -70,7 +70,6 @@ class ConfigReloadTest(unittest.TestCase):
             patch("survng.app.main.AppManager", side_effect=[candidate_a, candidate_b]) as factory,
             patch.object(main, "_active_storage_tasks", return_value=[]),
             patch.object(main, "_active_ai_operations", return_value={}),
-            patch.object(main, "_start_face_observation_sync"),
             patch.object(main._recording_media_runtime, "prewarmer_running", return_value=False),
             patch.object(main._recording_media_runtime, "_stop_recording_prewarmer"),
             patch.object(main._recording_media_runtime, "rebind_media_exports"),
@@ -210,14 +209,14 @@ class ConfigReloadTest(unittest.TestCase):
             DETECTOR_OBJECT_ENGINE_FIELDS,
         )
 
-    def test_embedding_profile_restarts_only_face_engine(self) -> None:
+    def test_face_capture_engine_field_restarts_only_face_engine(self) -> None:
         active = Mock()
         current = AppConfig()
         active.config = current
         main.config = current
         main.manager = active
         incoming = current.model_copy(deep=True)
-        incoming.detector.face_embedding_profile = "adaface"
+        incoming.detector.face_capture_detection_threshold = 0.7
         with patch("survng.app.main.reload_manager") as reload, patch("survng.app.main.save_config"):
             effective, result = main.apply_config_update(incoming)
         reload.assert_not_called()
@@ -690,7 +689,6 @@ class ConfigReloadTest(unittest.TestCase):
                 patch.object(main, "prepare_bootstrap_token"),
                 patch.object(main, "_active_storage_tasks", return_value=[]),
                 patch.object(main, "_active_ai_operations", return_value={}),
-                patch.object(main, "_start_face_observation_sync"),
                 patch.object(main._recording_media_runtime, "prewarmer_running", return_value=True),
                 patch.object(main._recording_media_runtime, "_stop_recording_prewarmer") as stop_prewarmer,
                 patch.object(main._recording_media_runtime, "_start_recording_prewarmer") as start_prewarmer,
@@ -764,7 +762,6 @@ class ConfigReloadTest(unittest.TestCase):
             patch.object(main, "prepare_bootstrap_token"),
             patch.object(main, "_active_storage_tasks", return_value=[]),
             patch.object(main, "_active_ai_operations", return_value={}),
-            patch.object(main, "_start_face_observation_sync"),
             patch.object(main._recording_media_runtime, "prewarmer_running", return_value=False),
             patch.object(main._recording_media_runtime, "_stop_recording_prewarmer"),
             patch.object(main._recording_media_runtime, "rebind_media_exports"),
@@ -828,7 +825,6 @@ class ConfigReloadTest(unittest.TestCase):
                 patch.object(main, "prepare_bootstrap_token"),
                 patch.object(main, "_active_storage_tasks", return_value=[]),
                 patch.object(main, "_active_ai_operations", return_value={}),
-                patch.object(main, "_start_face_observation_sync"),
                 patch.object(runtime, "prewarmer_running", return_value=False),
                 patch.object(runtime, "_stop_recording_prewarmer"),
                 patch.object(runtime, "rebind_media_exports"),
@@ -960,8 +956,8 @@ class ConfigReloadTest(unittest.TestCase):
         incoming.detector.confidence_threshold = 0.61
         incoming.detector.event_confirmation_frames = 3
         incoming.detector.event_class_confidence_thresholds = {"car": 0.7}
-        incoming.detector.face_match_threshold = 0.55
-        incoming.detector.face_max_observations = 1500
+        incoming.detector.face_capture_min_norm = 14.0
+        incoming.detector.face_group_threshold = 0.5
 
         with (
             patch("survng.app.main.reload_manager") as reload,

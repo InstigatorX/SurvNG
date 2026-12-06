@@ -10,8 +10,7 @@
 #
 # None of these weights ship in the public MIT GHCR image. YOLO26s is
 # Ultralytics AGPL-3.0; MobileCLIP2-B is Apple ML Research (non-commercial);
-# person ReID is Intel Open Model Zoo Apache-2.0; vehicle ReID is MIT;
-# face ArcFace/landmarks/detector are Intel OMZ (Apache-2.0 / OMZ terms).
+# person ReID is Intel Open Model Zoo Apache-2.0; vehicle ReID is MIT.
 # License summaries: docker/model-installer/THIRD_PARTY_MODELS.md
 set -euo pipefail
 
@@ -34,7 +33,6 @@ DO_DEPTH=1
 DO_PERSON_REID=1
 DO_VEHICLE_REID=1
 DO_SEMANTIC=1
-DO_FACE=1
 DO_SPEECH=0
 PYTHON_BIN=""
 SEMANTIC_EXPORTER_REF="${SURVNG_INSTALLER_REF:-v2.1}"
@@ -46,12 +44,6 @@ PERSON_NAME="person-reidentification-retail-0286"
 PERSON_URL="https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/person-reidentification-retail-0286/FP16"
 VEHICLE_URL="https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/vehicle-reid-0001/osnet_ain_x1_0_vehicle_reid.onnx"
 VEHICLE_SHA256="4aaad3e5db648618b0df3d2ff21c61323985ff9e50194c3d2edd4fb87c92d91f"
-FACE_ARCFACE_NAME="face-recognition-resnet100-arcface-onnx"
-FACE_ARCFACE_ONNX_URL="https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/face-recognition-resnet100-arcface-onnx/arcfaceresnet100-8.onnx"
-FACE_LANDMARK_NAME="landmarks-regression-retail-0009"
-FACE_LANDMARK_URL="https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/${FACE_LANDMARK_NAME}/FP16"
-FACE_DETECTOR_NAME="face-detection-retail-0004"
-FACE_DETECTOR_URL="https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/${FACE_DETECTOR_NAME}/FP16"
 SILERO_VAD_VERSION="6.2.3"
 SILERO_VAD_MEMBER="silero_vad/data/silero_vad_openvino_16k.onnx"
 SILERO_VAD_SHA256="7776b81ad1b0350c15d7f1555943b9232eb53e9ca5d989c6d0cea9ebc8664d87"
@@ -61,8 +53,7 @@ usage() {
   cat <<'EOF'
 Usage: install-docker-models.sh [options]
 
-Download object-detection, person/vehicle ReID, face recognition, and Smart
-Search models into the Docker models directory, then patch config.json with
+Download object-detection, person/vehicle ReID, and Smart Search models into the Docker models directory, then patch config.json with
 container paths under /models. Existing cameras and unrelated settings are
 left untouched.
 
@@ -92,7 +83,7 @@ Options:
   --skip-person-reid   Skip person ReID only
   --skip-vehicle-reid  Skip vehicle ReID only
   --skip-semantic      Skip MobileCLIP2-B Smart Search export
-  --skip-face          Skip ArcFace embedding, landmarks, and face detector
+  --skip-face          Accepted and ignored: no face models are installed here
   --speech             Also install speech models (opt-in): Silero VAD plus
                        Whisper English (base.en for CPU; small.en and base.en
                        for GPU). Never enables speech listening in config.json.
@@ -109,7 +100,6 @@ Licenses (not SurvNG MIT; not baked into GHCR images):
   MobileCLIP2-B        Apple ML Research Model terms (research/non-commercial)
   person-reid-0286     Intel Open Model Zoo Apache-2.0
   vehicle-reid-0001    MIT (OSNet / Open Model Zoo public)
-  face ArcFace/landmarks/detector  Intel Open Model Zoo (Apache-2.0 / OMZ terms)
   Silero VAD (--speech)          MIT
   Whisper base.en/small.en       MIT (OpenAI); OpenVINO int8 packages
 
@@ -131,9 +121,6 @@ Default layout under the models directory (container /models):
   yolo26n-depth_openvino_model/yolo26n-depth.xml
   person_reid_model/person-reidentification-retail-0286.xml
   vehicle_reid_model/vehicle-reid-0001.onnx
-  face_model/face-recognition-resnet100-arcface-onnx.xml
-  face_model/landmarks-regression-retail-0009.xml
-  face_detector/face-detection-retail-0004.xml
   mobileclip2-b-openvino-fp16/
   speech/silero_vad_openvino_16k.onnx        (--speech)
   speech/whisper/whisper-base.en/            (--speech)
@@ -181,7 +168,6 @@ run_installer_container() {
   [[ "$DO_PERSON_REID" -eq 0 ]] && inner+=(--skip-person-reid)
   [[ "$DO_VEHICLE_REID" -eq 0 ]] && inner+=(--skip-vehicle-reid)
   [[ "$DO_SEMANTIC" -eq 0 ]] && inner+=(--skip-semantic)
-  [[ "$DO_FACE" -eq 0 ]] && inner+=(--skip-face)
   [[ "$DO_SPEECH" -eq 1 ]] && inner+=(--speech)
 
   log "Running installer container: $INSTALLER_IMAGE"
@@ -552,7 +538,7 @@ install_vehicle_reid() {
   need_cmd curl
   log "Downloading vehicle ReID vehicle-reid-0001.onnx (MIT)..."
   log "  OMZ publishes vehicle-reid-0001 as ONNX only; OpenVINO loads it directly."
-  log "  Person ReID uses pre-built IR (xml+bin). Face models convert ArcFace ONNX to IR."
+  log "  Person ReID uses pre-built IR (xml+bin)."
   mkdir -p "$model_dir"
   download_file "$VEHICLE_URL" "$onnx"
   local actual
@@ -656,61 +642,6 @@ PY
   done
 }
 
-install_face() {
-  local face_dir="$MODELS_DIR/face_model"
-  local detector_dir="$MODELS_DIR/face_detector"
-  local arcface_xml="$face_dir/${FACE_ARCFACE_NAME}.xml"
-  local arcface_bin="$face_dir/${FACE_ARCFACE_NAME}.bin"
-  local landmark_xml="$face_dir/${FACE_LANDMARK_NAME}.xml"
-  local landmark_bin="$face_dir/${FACE_LANDMARK_NAME}.bin"
-  local detector_xml="$detector_dir/${FACE_DETECTOR_NAME}.xml"
-  local detector_bin="$detector_dir/${FACE_DETECTOR_NAME}.bin"
-  if [[ -f "$arcface_xml" && -f "$arcface_bin" \
-      && -f "$landmark_xml" && -f "$landmark_bin" \
-      && -f "$detector_xml" && -f "$detector_bin" \
-      && "$FORCE" -eq 0 ]]; then
-    log "Face models already present: $face_dir and $detector_dir"
-    return
-  fi
-  need_cmd curl
-  log "Installing face recognition stack (Intel OMZ ArcFace + landmarks + detector)..."
-  mkdir -p "$face_dir" "$detector_dir" "$CACHE_DIR/face-export"
-  local onnx="$CACHE_DIR/face-export/arcfaceresnet100-8.onnx"
-  download_file "$FACE_ARCFACE_ONNX_URL" "$onnx"
-
-  local venv
-  venv="$(venv_root)/face-venv"
-  ensure_venv "$venv" 'openvino>=2026.4.1,<2026.5'
-  local ovc_bin="$venv/bin/ovc"
-  if [[ ! -x "$ovc_bin" ]]; then
-    err "OpenVINO converter (ovc) missing from $venv after openvino install"
-    exit 1
-  fi
-  (
-    cd "$face_dir"
-    "$ovc_bin" "$onnx" \
-      --output_model "${FACE_ARCFACE_NAME}.xml" \
-      --output fc1 \
-      --compress_to_fp16=True
-  )
-  rm -f "$onnx"
-  if [[ ! -f "$arcface_xml" || ! -f "$arcface_bin" ]]; then
-    err "ArcFace ovc conversion did not produce $arcface_xml / $arcface_bin"
-    exit 1
-  fi
-
-  download_file "${FACE_LANDMARK_URL}/${FACE_LANDMARK_NAME}.xml" "$landmark_xml"
-  download_file "${FACE_LANDMARK_URL}/${FACE_LANDMARK_NAME}.bin" "$landmark_bin"
-  download_file "${FACE_DETECTOR_URL}/${FACE_DETECTOR_NAME}.xml" "$detector_xml"
-  download_file "${FACE_DETECTOR_URL}/${FACE_DETECTOR_NAME}.bin" "$detector_bin"
-  require_openvino_ir "$arcface_xml"
-  require_openvino_ir "$landmark_xml"
-  require_openvino_ir "$detector_xml"
-  log "Installed face embedding: $arcface_xml"
-  log "Installed face landmarks: $landmark_xml"
-  log "Installed face detector: $detector_xml"
-}
-
 # Model packages must be readable by the SurvNG container user, which may differ
 # from the installer UID (e.g. root installer, SURVNG_UID=1000). mkdtemp-based
 # exports start as 0700 and would otherwise cause PermissionError on /models.
@@ -746,16 +677,12 @@ patch_config() {
   local person_xml="$MODELS_DIR/person_reid_model/${PERSON_NAME}.xml"
   local vehicle_onnx="$MODELS_DIR/vehicle_reid_model/vehicle-reid-0001.onnx"
   local semantic_dir="$MODELS_DIR/mobileclip2-b-openvino-fp16"
-  local face_embed="$MODELS_DIR/face_model/${FACE_ARCFACE_NAME}.xml"
-  local face_landmark="$MODELS_DIR/face_model/${FACE_LANDMARK_NAME}.xml"
-  local face_detector="$MODELS_DIR/face_detector/${FACE_DETECTOR_NAME}.xml"
   local depth_xml="$MODELS_DIR/${DEPTH_NAME}_openvino_model/${DEPTH_NAME}.xml"
   local speech_vad="$MODELS_DIR/speech/silero_vad_openvino_16k.onnx"
   local speech_whisper="$MODELS_DIR/speech/whisper"
 
   local detector_container="" labels_container="" person_container=""
   local vehicle_container="" semantic_container="" depth_container=""
-  local face_embed_container="" face_landmark_container="" face_detector_container=""
   [[ -f "$detector_xml" ]] && detector_container="$(container_path "$detector_xml")"
   [[ -f "$labels" ]] && labels_container="$(container_path "$labels")"
   [[ -f "$person_xml" ]] && person_container="$(container_path "$person_xml")"
@@ -763,9 +690,6 @@ patch_config() {
   if [[ -f "$semantic_dir/semantic_model.json" ]]; then
     semantic_container="$(container_path "$semantic_dir")"
   fi
-  [[ -f "$face_embed" ]] && face_embed_container="$(container_path "$face_embed")"
-  [[ -f "$face_landmark" ]] && face_landmark_container="$(container_path "$face_landmark")"
-  [[ -f "$face_detector" ]] && face_detector_container="$(container_path "$face_detector")"
   [[ -f "$depth_xml" ]] && depth_container="$(container_path "$depth_xml")"
   local speech_vad_container="" speech_whisper_container=""
   [[ -f "$speech_vad" ]] && speech_vad_container="$(container_path "$speech_vad")"
@@ -773,7 +697,7 @@ patch_config() {
     speech_whisper_container="$(container_path "$speech_whisper")"
   fi
 
-  if [[ -z "$detector_container$person_container$vehicle_container$semantic_container$face_embed_container$depth_container$speech_vad_container" ]]; then
+  if [[ -z "$detector_container$person_container$vehicle_container$semantic_container$depth_container$speech_vad_container" ]]; then
     err "No installed models found under $MODELS_DIR; not writing config.json"
     exit 1
   fi
@@ -792,7 +716,6 @@ patch_config() {
   "$PYTHON_BIN" - "$CONFIG_PATH" "$DEVICE" "$ENABLE" \
     "$detector_container" "$labels_container" "$person_container" \
     "$vehicle_container" "$semantic_container" \
-    "$face_embed_container" "$face_landmark_container" "$face_detector_container" \
     "$depth_container" "$speech_vad_container" "$speech_whisper_container" <<'PY' || return
 import json
 import os
@@ -808,13 +731,10 @@ enable = sys.argv[3] == "1"
     person_xml,
     vehicle_onnx,
     semantic_dir,
-    face_embed,
-    face_landmark,
-    face_detector,
     depth_xml,
     speech_vad,
     speech_whisper,
-) = sys.argv[4:15]
+) = sys.argv[4:12]
 
 payload = json.loads(config_path.read_text(encoding="utf-8"))
 
@@ -862,19 +782,6 @@ if semantic_dir:
     semantic.setdefault("implementation", "mobileclip2_openvino")
     if enable:
         semantic["enabled"] = True
-
-if face_embed or face_landmark or face_detector:
-    detector = section("detector")
-    if face_embed:
-        detector["face_embedding_model_path"] = face_embed
-    if face_landmark:
-        detector["face_landmark_model_path"] = face_landmark
-    if face_detector:
-        detector["face_detection_model_path"] = face_detector
-    detector.setdefault("face_recognition_device", "AUTO")
-    detector.setdefault("face_embedding_profile", "openvino_raw")
-    if enable and face_embed and face_landmark:
-        detector["face_recognition_enabled"] = True
 
 if depth_xml:
     depth = section("detector", "depth")
@@ -929,7 +836,7 @@ while [[ $# -gt 0 ]]; do
     --skip-person-reid) DO_PERSON_REID=0; shift ;;
     --skip-vehicle-reid) DO_VEHICLE_REID=0; shift ;;
     --skip-semantic) DO_SEMANTIC=0; shift ;;
-    --skip-face) DO_FACE=0; shift ;;
+    --skip-face) shift ;;  # kept for existing scripts; nothing to skip
     --speech) DO_SPEECH=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *)
@@ -988,9 +895,6 @@ if [[ "$DO_VEHICLE_REID" -eq 1 ]]; then
 fi
 if [[ "$DO_SEMANTIC" -eq 1 ]]; then
   install_semantic || note_step_failure "MobileCLIP2-B export"
-fi
-if [[ "$DO_FACE" -eq 1 ]]; then
-  install_face || note_step_failure "face model install"
 fi
 if [[ "$DO_SPEECH" -eq 1 ]]; then
   install_speech || note_step_failure "speech model install"

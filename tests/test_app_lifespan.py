@@ -195,7 +195,6 @@ def test_lifespan_starts_calibration_monitor_through_intelligence_owner() -> Non
         with (
             patch.object(main, "manager", active_manager),
             patch.object(main, "_record_process_lifecycle"),
-            patch.object(main, "_start_face_observation_sync"),
             patch.object(
                 main._recording_media_runtime,
                 "_media_export_manager",
@@ -234,7 +233,7 @@ def test_lifespan_starts_calibration_monitor_through_intelligence_owner() -> Non
     asyncio.run(exercise())
 
 
-def test_lifespan_drains_manager_lease_before_stop_and_joins_face_sync() -> None:
+def test_lifespan_drains_manager_lease_before_stop() -> None:
     async def exercise() -> None:
         async def monitor_forever() -> None:
             await asyncio.Event().wait()
@@ -246,9 +245,6 @@ def test_lifespan_drains_manager_lease_before_stop_and_joins_face_sync() -> None
             detector=SimpleNamespace(stop_resource_tracker=Mock()),
         )
         exports = SimpleNamespace(start=Mock(), stop=Mock(return_value=True))
-        face_sync = Mock()
-        face_sync.is_alive.side_effect = [True, False]
-        face_sync.join.side_effect = lambda **_kwargs: actions.append("face-join")
         monitor = AsyncMock(side_effect=monitor_forever)
 
         def wait_idle(manager, timeout: float) -> bool:
@@ -259,10 +255,8 @@ def test_lifespan_drains_manager_lease_before_stop_and_joins_face_sync() -> None
 
         with (
             patch.object(main, "manager", active_manager),
-            patch.object(main, "FACE_OBSERVATIONS_SYNC_THREAD", face_sync),
             patch.object(main.MANAGER_ACCESS, "wait_idle", side_effect=wait_idle),
             patch.object(main, "_record_process_lifecycle"),
-            patch.object(main, "_start_face_observation_sync"),
             patch.object(
                 main._recording_media_runtime,
                 "_media_export_manager",
@@ -280,9 +274,6 @@ def test_lifespan_drains_manager_lease_before_stop_and_joins_face_sync() -> None
             async with main.lifespan(main.app):
                 await asyncio.sleep(0)
 
-        assert actions == ["manager-drain", "manager-stop", "face-join"]
-        face_sync.join.assert_called_once_with(
-            timeout=main.FACE_OBSERVATION_SYNC_STOP_SECONDS
-        )
+        assert actions == ["manager-drain", "manager-stop"]
 
     asyncio.run(exercise())

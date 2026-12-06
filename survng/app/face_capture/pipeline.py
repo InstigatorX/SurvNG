@@ -20,8 +20,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from ..face_candidates import _padded_crop
-from ..face_detection_geometry import upper_body_window
+from ..face_detection_geometry import padded_crop, upper_body_window
 from .moments import Box, Track, choose_moments, iou, link_tracks, merge_windows
 
 # The old face-evidence step reached 0.8 s past the outermost plan offsets.
@@ -277,7 +276,7 @@ def capture_event(
                         result.candidates += 1
                         if face["norm"] < settings.min_norm or min(box[2] - box[0], box[3] - box[1]) < settings.min_size:
                             continue
-                        cropped = _padded_crop(frame, box)
+                        cropped = padded_crop(frame, box)
                         if cropped is None:
                             continue
                         landmarks = [[x + left, y + top] for x, y in face["landmarks"]]

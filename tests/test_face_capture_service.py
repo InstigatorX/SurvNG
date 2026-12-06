@@ -161,10 +161,9 @@ def test_a_rerun_replaces_the_event_faces_and_their_crops(tmp_path):
     assert store.attempts([7]) == {7: ("done", 2, 1)}
 
 
-def test_the_face_worker_runs_for_recognition_or_capture():
+def test_the_face_worker_runs_only_for_capture():
     assert not DetectorConfig().face_worker_enabled()
     assert DetectorConfig(face_capture_enabled=True).face_worker_enabled()
-    assert DetectorConfig(face_recognition_enabled=True).face_worker_enabled()
 
 
 def test_events_older_than_a_captured_batch_are_still_reached(tmp_path, monkeypatch):
@@ -607,7 +606,7 @@ def test_a_recapture_that_no_longer_decodes_a_moment_recaptures_who_skipped_it(t
     assert store.attempts([2])[2][2] == 0
 
 
-def test_names_come_from_face_capture_unless_only_the_previous_recognizer_is_on():
+def test_names_come_from_face_capture():
     from survng.app.manager import FACE_CAPTURE_IDENTITY_OFFSET, AppManager
 
     manager = AppManager.__new__(AppManager)
@@ -615,18 +614,16 @@ def test_names_come_from_face_capture_unless_only_the_previous_recognizer_is_on(
                      "auto_identified": True, "review_status": "auto_identified", "match_confidence": 0.6}]
     manager.face_capture = SimpleNamespace(groups=SimpleNamespace(identity_observations=lambda ids: capture_rows),
                                            has_store=lambda: True)
-    manager.faces = SimpleNamespace(for_event_ids=lambda ids: [{"event_id": 9, "person_id": 3, "person_name": "Old"}])
-    for capture_on, recognition_on, source in ((True, False, "capture"), (False, False, "capture"),
-                                                (True, True, "capture"), (False, True, "previous")):
-        manager.config = SimpleNamespace(detector=SimpleNamespace(
-            face_capture_enabled=capture_on, face_recognition_enabled=recognition_on))
-        rows = manager.face_identity_observations([9])
-        assert (rows[0]["person_name"] == "Person A") == (source == "capture")
+    assert manager.face_identity_observations([9])[0]["person_name"] == "Person A"
+    # A host that never captured has no store and no names.
+    manager.face_capture = SimpleNamespace(has_store=lambda: False)
+    assert manager.face_identity_observations([9]) == []
+    manager.face_capture = SimpleNamespace(groups=SimpleNamespace(identity_observations=lambda ids: capture_rows),
+                                           has_store=lambda: True)
     # Everywhere a person keeps their id; only scene identities, which join
     # episodes by id, give face capture's people ids of their own.
     manager.config = SimpleNamespace(detector=SimpleNamespace(
-        face_capture_enabled=True, face_recognition_enabled=False,
-        tracking=SimpleNamespace(camera_transition_routes=[])))
+        face_capture_enabled=True, tracking=SimpleNamespace(camera_transition_routes=[])))
     [face] = manager._event_identity_faces(9)
     assert face["identity_id"] == 3 and face["person_id"] == 3
     manager.events = SimpleNamespace(update_scene_identities=Mock())

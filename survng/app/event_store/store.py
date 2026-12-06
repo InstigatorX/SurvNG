@@ -57,9 +57,6 @@ SNAPSHOT_REFERENCE_SQL = """
         or exists(select 1 from event_cover_requirements where state='pending'
             and deadline_epoch > unixepoch() and json_extract(payload_json, '$.snapshot_path') = ?)
 """
-FACE_SNAPSHOT_REFERENCE_SQL = (
-    "select 1 from face_observations where snapshot_path = ? limit 1"
-)
 
 # Telemetry summaries read a few fields of each event's objects_json (about
 # 30 KB). SQLite parses each document once in C and caches the parse, so
@@ -1780,22 +1777,9 @@ class EventStore(
         cutoff = datetime.fromtimestamp(float(cutoff_epoch), timezone.utc).isoformat()
         ranked = self._latest_snapshot_refs_cte()
         with self._connect() as conn:
-            has_faces = conn.execute(
-                "select 1 from sqlite_master where type = 'table' and name = 'face_observations'"
-            ).fetchone() is not None
-            protected_join = (
-                "left join (select distinct snapshot_path from face_observations "
-                "where reference_pinned = 1) as pinned "
-                "on pinned.snapshot_path = ranked.snapshot_path"
-                if has_faces
-                else ""
-            )
-            unprotected_predicate = (
-                "and pinned.snapshot_path is null" if has_faces else ""
-            )
             cameras = conn.execute(
                 ranked
-                + f"""
+                + """
                 select camera_id,
                        count(*) as file_count,
                        coalesce(sum(snapshot_size_bytes), 0) as bytes,
@@ -1803,15 +1787,14 @@ class EventStore(
                                          and sized.snapshot_path is null
                                          then 1 else 0 end), 0)
                            as unindexed_files,
-                       coalesce(sum(case when created_at < ? {unprotected_predicate}
+                       coalesce(sum(case when created_at < ?
                                          then 1 else 0 end), 0) as expired_files,
-                       coalesce(sum(case when created_at < ? {unprotected_predicate}
+                       coalesce(sum(case when created_at < ?
                                          then snapshot_size_bytes else 0 end), 0)
                            as expired_bytes
                 from ranked
                 left join snapshot_size_migration as sized
                   on sized.snapshot_path = ranked.snapshot_path
-                {protected_join}
                 where snapshot_rank = 1
                 group by camera_id order by camera_id
                 """,
@@ -1900,14 +1883,6 @@ class EventStore(
             "update motion_audits set snapshot_path = '' where snapshot_path = ?",
             ((path,) for path in paths),
         )
-        has_faces = conn.execute(
-            "select 1 from sqlite_master where type = 'table' and name = 'face_observations'"
-        ).fetchone() is not None
-        if has_faces:
-            conn.executemany(
-                "update face_observations set snapshot_path = '' where snapshot_path = ?",
-                ((path,) for path in paths),
-            )
 
     def _snapshot_gate(self) -> VolumeGate:
         gate = getattr(self, "_snapshot_volume_gate", None)
@@ -1969,21 +1944,11 @@ class EventStore(
         # scan all retained history; eligibility is rechecked when claiming.
         ranked = self._latest_snapshot_refs_cte()
         with self._connect() as conn:
-            has_faces = conn.execute(
-                "select 1 from sqlite_master where type = 'table' and name = 'face_observations'"
-            ).fetchone() is not None
-            face_clause = (
-                "and not exists (select 1 from face_observations "
-                "where face_observations.snapshot_path = ranked.snapshot_path "
-                "and face_observations.reference_pinned = 1)"
-                if has_faces
-                else ""
-            )
             return conn.execute(
                 ranked
-                + f"""
+                + """
                 select snapshot_path, snapshot_size_bytes from ranked
-                where snapshot_rank = 1 and created_at < ? {face_clause}
+                where snapshot_rank = 1 and created_at < ?
                   and not exists(select 1 from event_cover_requirements r where r.state='pending'
                       and r.deadline_epoch>unixepoch() and json_extract(r.payload_json, '$.snapshot_path')=ranked.snapshot_path)
                 order by created_at asc limit ?
@@ -2009,9 +1974,6 @@ class EventStore(
                         "where role = 'snapshot' and claimed_at < ?",
                         ((datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),),
                     )
-                has_faces = conn.execute(
-                    "select 1 from sqlite_master where type='table' and name='face_observations'"
-                ).fetchone() is not None
                 claimed_at = datetime.now(timezone.utc).isoformat()
                 for candidate in candidates[offset : offset + self.SNAPSHOT_REFERENCE_WRITE_BATCH]:
                     path = str(candidate["snapshot_path"])
@@ -2025,11 +1987,6 @@ class EventStore(
                         (path, path),
                     ).fetchone()
                     if latest is None or str(latest["created_at"]) >= cutoff:
-                        continue
-                    if has_faces and conn.execute(
-                        "select 1 from face_observations where snapshot_path=? and reference_pinned=1 limit 1",
-                        (path,),
-                    ).fetchone() is not None:
                         continue
                     if conn.execute(
                         "select 1 from event_cover_requirements where state='pending' "
@@ -2107,15 +2064,6 @@ class EventStore(
             referenced = bool(conn.execute(
                 SNAPSHOT_REFERENCE_SQL, (portable,) * 7,
             ).fetchone()[0])
-            if not referenced:
-                has_faces = conn.execute(
-                    "select 1 from sqlite_master where type = 'table' and name = 'face_observations'"
-                ).fetchone() is not None
-                referenced = bool(
-                    has_faces
-                    and conn.execute(FACE_SNAPSHOT_REFERENCE_SQL, (portable,)).fetchone()
-                    is not None
-                )
         if referenced:
             return
         try:

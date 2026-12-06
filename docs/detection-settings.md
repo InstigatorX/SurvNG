@@ -9,7 +9,7 @@ This page lists the settings under **Admin → Detection** and the zone rules th
 | **Depth Estimation** | [Depth estimation](#depth-estimation) below |
 | **Smart Search** | [Smart Search](semantic-search.md), including [Fast search days](semantic-search.md#search-speed-and-memory) |
 | **Motion Validation** | [Motion triggers and validation](adaptive-motion.md) |
-| **Faces** | [People and face capture](people-rebuild.md#face-capture), including the [previous face pipeline](people-rebuild.md#previous-face-pipeline) |
+| **Faces** | [People and face capture](people-rebuild.md#face-capture) |
 | **Speech** | [Speech detection and transcription](speech-detection.md) |
 
 ## Object Detection

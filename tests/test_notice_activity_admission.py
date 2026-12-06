@@ -172,7 +172,6 @@ def test_recorded_scene_retains_arrival_and_entry_evidence(entry, monkeypatch):
         CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main"),
         SimpleNamespace(config=SimpleNamespace()), SimpleNamespace(), lambda: None,
     )
-    monkeypatch.setattr(backend, "_enrich_selected_faces", lambda frame, objects, timing: objects)
     monkeypatch.setattr(backend, "_enrich_depth", lambda frame, objects, offset, timing: objects)
     result = backend._recorded_result(selected, objects, samples, {}, time.monotonic(),
                                       refinement_pending=False, event_epoch=1001)

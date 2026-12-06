@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **The previous face pipeline is removed.** Face capture (YuNet and AdaFace,
+  the People page) is the only face pipeline. Gone: the retail-0004 face
+  detector and ArcFace recognizer in the face worker, refinement's face
+  search, the old face store and visit projection, the **Legacy face
+  detection** card under Admin > Detection > Faces, the `face_funnel` and
+  `face_frame_search` tools, and `scripts/install-face-model.sh`. The model
+  installer no longer downloads those three models or writes their settings;
+  `--skip-face` is still accepted and does nothing. Configuration files that
+  still hold the old `detector.face_*` settings (`face_recognition_enabled`,
+  `face_detection_model_path`, `face_match_threshold` and the rest) load as
+  before and drop them at the next save. System telemetry no longer reports a
+  `face_recognition` block.
+- **The previous face pipeline's tables are dropped.** At startup SurvNG
+  removes `face_people`, `face_observations`, `face_unknown_members`,
+  `face_rejections`, `event_face_requirements` and `person_visit_decisions`
+  from `survng.sqlite3`, with any rows they still hold. Snapshot retention no
+  longer keeps images those rows pinned, so they now expire with the rest of
+  incident history. Storage repair no longer counts or clears face-image
+  links, and the `missing_face_snapshots` and `face_media_references_cleared`
+  fields are gone from its results. `face-detection-dataset.sqlite3` and
+  `face-detection-crops/` in the database folder are no longer used by
+  anything and can be deleted.
 - **Admin settings share one layout.** Every Admin settings section uses the
   same frame, so moving between sections no longer shifts or restyles the
   content, and the layout is tuned for wide screens and phones.
