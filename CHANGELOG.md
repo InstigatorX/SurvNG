@@ -11,6 +11,14 @@
   recording as it plays (administrators only, at most one request at a time
   and about two a second). Zooming or dragging by hand turns **Follow** off.
   Not available in **All cameras** or on fisheye and panorama cameras.
+- **Timeline: the playback speed list can be clicked again.** It sat in the
+  part of the player that passes clicks through to the video, so a click or
+  tap never opened it (the keyboard still worked).
+- **Timeline: the day controls moved to the rail.** Previous day, the date
+  and time, next day and **Today** are now above the **All** / **People** /
+  **Vehicles** / **Motion** filter instead of under the video. The
+  **Cameras** view keeps them under the video. **AI** is filled blue while it
+  is on, like **Follow**.
 - **The previous face pipeline is removed.** Face capture (YuNet and AdaFace,
   the People page) is the only face pipeline. Gone: the retail-0004 face
   detector and ArcFace recognizer in the face worker, refinement's face

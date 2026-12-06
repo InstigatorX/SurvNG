@@ -202,7 +202,7 @@ function scrubKeyHandler(lineEpoch, spanSeconds, bottomEpoch, topEpoch, scrollTo
 export function EventRail({
   cameraId, source, dayStart, dayEnd, topEpoch, playhead, recordings, events, densityEvents,
   spanMinutes, onSpanChange, filter, onFilterChange, selectedEventId, onEventSelect, onSeek, timeZone,
-  onPreviousDay = null, onNextDay = null, cameraNames = null, onScrub = null,
+  onPreviousDay = null, onNextDay = null, cameraNames = null, onScrub = null, dayControls = null,
 }) {
   const spanSeconds = spanMinutes * 60;
   const scrub = useVerticalScrub({ topEpoch, bottomEpoch: dayStart, spanSeconds, playhead, onSeek, onScrub });
@@ -260,6 +260,7 @@ export function EventRail({
             ))}
           </div>
         </div>
+        {dayControls}
         <div className="event-rail-filters" role="group" aria-label="Event type">
           {filters.map(([value, label]) => (
             <button key={value} type="button" aria-pressed={filter === value} onClick={() => onFilterChange(value)}>{label}</button>
@@ -599,7 +600,7 @@ function CameraColumns({ lanes, byCamera, dayStart, topEpoch, playhead, onSeek, 
 /** Option D: the condensed story. Quiet stretches collapse; events come first. */
 export function CatchUpStory({
   events, dayStart, endEpoch, playhead, selectedEventId, onPlayEvent, onShowRealTime, cameraNames, timeZone,
-  quietMinutes, onQuietMinutesChange, filter = "all", onFilterChange = null,
+  quietMinutes, onQuietMinutesChange, filter = "all", onFilterChange = null, dayControls = null,
 }) {
   const items = useMemo(() => condenseStory(events, { quietSeconds: quietMinutes * 60, startEpoch: dayStart, endEpoch }), [dayStart, endEpoch, events, quietMinutes]);
   const short = useMemo(() => clockFormatter(timeZone, false), [timeZone]);
@@ -626,6 +627,7 @@ export function CatchUpStory({
             ))}
           </div>
         </div>
+        {dayControls}
         <div className="event-rail-filters" role="group" aria-label="Event type">
           {onFilterChange ? EVENT_FILTERS.map(([value, label]) => (
             <button key={value} type="button" aria-pressed={filter === value} onClick={() => onFilterChange(value)}>{label}</button>

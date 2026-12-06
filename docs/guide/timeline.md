@@ -7,7 +7,7 @@
 ## Watch a recording
 
 1. Open **Timeline** and pick a camera at the top, or **All cameras**.
-2. Choose the day with the date under the video. The arrows beside it go one day back or forward, and **Today** returns to today.
+2. Choose the day with the date at the top of the rail beside the video. The arrows beside it go one day back or forward, and **Today** returns to today. (In the **Cameras** view the date is under the video.)
 3. Scroll or drag the rail beside the video until the time you want is under the line. The newest time is at the top.
 4. Let go. Playback starts from that moment.
 
@@ -19,8 +19,8 @@ From left to right:
 
 - Back 10 seconds, **Play** / **Pause**, forward 10 seconds.
 - **Previous frame** and **Next frame** (see below), sound on or off, and **AI**, which draws detection boxes over the playing recording (administrators only).
-- **Follow**, which zooms in on moving objects and keeps them in view (see below).
-- **Today**, the playback speed (**0.5x** to **4x**), and the date and time of what you are watching.
+- **Follow**, which zooms in on moving objects and keeps them in view (see below). **AI** and **Follow** are filled blue while they are on.
+- The playback speed (**0.5x** to **4x**).
 - **Find similar**, to search for something you see in the picture (see below).
 - **Previous** and **Next** jump to the event before or after. **Nearby** opens the incidents close to this time. **Export** saves a clip (see [Exports](exports.md)).
 - **Main** / **Sub** chooses the full-quality or the lighter recording.

@@ -262,7 +262,9 @@ async function run() {
     await page.hud.locator(".timeline-hud-reset-view").click();
     assert.equal((await page.view()).zoomed, false, "and so does the control");
     assert.equal(requests.detail + requests.detector.length, 0, "zooming by hand asks nothing of the server");
-    // Another camera starts with the whole picture.
+    // Another camera starts with the whole picture. (The pointer is still
+    // where the control was, over the HUD; move it back onto the picture.)
+    await page.mouse.move(cursor.x, cursor.y);
     await page.mouse.wheel(0, -400);
     assert.equal((await page.view()).zoomed, true);
     await page.evaluate(() => { history.pushState({}, "", location.href.replace("camera=gate", "camera=yard")); window.dispatchEvent(new PopStateEvent("popstate")); });
@@ -378,7 +380,12 @@ async function run() {
 
     // With the AI overlay on, its detections are used: one stream of requests.
     const beforeOverlay = requests.detector.length;
-    await page.hud.getByRole("button", { name: "AI", exact: true }).click();
+    const ai = page.hud.getByRole("button", { name: "AI", exact: true });
+    const aiShade = () => ai.evaluate((button) => getComputedStyle(button).backgroundColor);
+    assert.notEqual(await aiShade(), "rgb(31, 95, 191)", "AI is not filled while it is off");
+    await ai.click();
+    assert.equal(await ai.getAttribute("aria-pressed"), "true");
+    assert.equal(await aiShade(), "rgb(31, 95, 191)", "AI is filled while it is on, like Follow");
     // From the overlay's first request on, every request is the overlay's.
     const firstOverlay = async () => requests.detector.findIndex((request, index) => index >= beforeOverlay && request.confidence === "0.35");
     for (let tries = 0; tries < 80 && (await firstOverlay()) < 0; tries += 1) await settle(page, 100);

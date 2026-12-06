@@ -18,7 +18,7 @@ async function railSeconds(page) {
 }
 
 async function playheadSeconds(page) {
-  const text = await page.locator(".recording-hero-controls :is(time, .recordings-v2-date-toggle)").first().textContent();
+  const text = await page.locator(":is(.recording-hero-controls, .event-rail-controls) :is(time, .recordings-v2-date-toggle)").first().textContent();
   const match = /(\d+):(\d\d):(\d\d)\s*([AP]M)/.exec(text || "");
   if (!match) return NaN;
   const hours = (Number(match[1]) % 12) + (match[4] === "PM" ? 12 : 0);
@@ -68,7 +68,7 @@ export async function checks({ open, shot, query, at, assert }) {
   assert.ok(settled >= afterWheel - 1 && settled - afterWheel < 5, `a committed scrub is not undone by stale playback time (${afterWheel} → ${settled})`);
   await desktop.waitForFunction(() => {
     const rail = document.querySelector(".event-rail .event-rail-playhead span")?.textContent?.trim();
-    const hero = /(\d+:\d\d:\d\d)/.exec(document.querySelector(".recording-hero-controls :is(time, .recordings-v2-date-toggle)")?.textContent || "")?.[1];
+    const hero = /(\d+:\d\d:\d\d)/.exec(document.querySelector(":is(.recording-hero-controls, .event-rail-controls) :is(time, .recordings-v2-date-toggle)")?.textContent || "")?.[1];
     return rail && rail === hero;
   }, null, { timeout: 5000 }).catch(() => { throw new Error("the rail line matches playback after a scrub"); });
   await desktop.locator(".event-rail-card", { hasText: "Car" }).first().click();
@@ -129,19 +129,25 @@ export async function checks({ open, shot, query, at, assert }) {
   assert.deepEqual(lanes.errors, [], "lanes and catch-up interactions must not raise errors");
   await lanes.close();
 
-  // Desktop day navigation lives in the player HUD: previous/next day on
-  // either side of the date picker; Today and speed beside the transport.
+  // Desktop day navigation is in the Event Rail, above its event filter:
+  // previous/next day on either side of the date picker, then Today. Event
+  // navigation and speed stay in the player HUD.
   const days = await open({ width: 1440, height: 900 }, query);
   await settle(days);
   const hud = days.locator(".recording-hero-controls");
-  for (const name of ["Previous day", "Next day", "Previous event", "Next event"]) assert.ok(await hud.getByRole("button", { name, exact: true }).isVisible(), `${name} is in the HUD on desktop`);
-  for (const name of ["Today", "Nearby", "Export"]) assert.ok(await hud.getByRole("button", { name }).isVisible(), `${name} is in the HUD on desktop`);
+  const dayNav = days.locator(".event-rail-controls .event-rail-day");
+  for (const name of ["Previous day", "Next day", "Today"]) {
+    assert.ok(await dayNav.getByRole("button", { name, exact: true }).isVisible(), `${name} is in the rail on desktop`);
+    assert.equal(await hud.getByRole("button", { name, exact: true }).count(), 0, `${name} is not repeated in the HUD`);
+  }
+  for (const name of ["Previous event", "Next event"]) assert.ok(await hud.getByRole("button", { name, exact: true }).isVisible(), `${name} is in the HUD on desktop`);
+  for (const name of ["Nearby", "Export"]) assert.ok(await hud.getByRole("button", { name }).isVisible(), `${name} is in the HUD on desktop`);
   assert.ok(await hud.locator(".timeline-hud-rate select").isVisible(), "playback speed is in the HUD on desktop");
-  assert.equal(await hud.locator(".timeline-hud-day .recordings-v2-date-toggle").count(), 1, "the HUD date opens the day picker");
+  assert.equal(await dayNav.locator(".recordings-v2-date-toggle").count(), 1, "the rail date opens the day picker");
   assert.equal(await days.locator(".rail-controls").isVisible(), false, "no control row under the player");
-  await hud.getByRole("button", { name: "Previous day", exact: true }).click();
+  await dayNav.getByRole("button", { name: "Previous day", exact: true }).click();
   await waitParam(days, "date", "value === '2026-09-08'", "Previous day changes the recording day");
-  await days.locator(".recording-hero-controls").getByRole("button", { name: "Next day", exact: true }).click();
+  await dayNav.getByRole("button", { name: "Next day", exact: true }).click();
   await waitParam(days, "date", "value === '2026-09-09'", "Next day changes the recording day");
   assert.deepEqual(days.errors, [], "day navigation must not raise errors");
   await days.close();

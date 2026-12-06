@@ -348,7 +348,10 @@ export function TimelineDatePicker({ value, max, onChange, label = null, title =
       const width = menuRect.width || 228;
       const height = menuRect.height || 236;
       menu.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, rect.left + (rect.width / 2) - (width / 2)))}px`;
-      menu.style.top = `${Math.max(8, rect.top - height - 6)}px`;
+      // Above the button where there is room (the player HUD), otherwise
+      // below it (the Event Rail's header), never over the button itself.
+      const above = rect.top - height - 6;
+      menu.style.top = `${above >= 8 ? above : Math.max(8, Math.min(window.innerHeight - height - 8, rect.bottom + 6))}px`;
     }
     const frame = window.requestAnimationFrame(() => {
       place();
@@ -3236,10 +3239,10 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     );
   }
 
-  // Player HUD: previous/next day on either side of the date/time picker.
-  function hudDayControls() {
+  // Previous/next day on either side of the date/time picker, then Today.
+  function dayNavigation(className) {
     return (
-      <div className="timeline-hud-day" role="group" aria-label="Day">
+      <div className={className} role="group" aria-label="Day">
         <button type="button" onClick={() => changeDate(addDaysToDateKey(date, -1))} aria-label="Previous day" title="Previous day"><ChevronLeft size={16} /></button>
         <TimelineDatePicker
           value={date}
@@ -3253,22 +3256,28 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
           title={Number.isFinite(playhead) ? `${formatDateTime(playhead, timeZone)} · choose a day` : "Choose a day"}
         />
         <button type="button" onClick={() => changeDate(addDaysToDateKey(date, 1))} disabled={date >= today} aria-label="Next day" title="Next day"><ChevronRight size={16} /></button>
+        <button type="button" className="timeline-day-today" onClick={() => changeDate(today)} disabled={date === today}>Today</button>
       </div>
     );
   }
 
-  // Today and playback speed join the transport on the HUD's left.
+  // Day navigation sits above the event filter in the Event Rail and in
+  // Catch up. The Cameras view has neither, so its player HUD keeps it.
+  const dayControlsInRail = timelineLayout !== "cameras";
+  const railDayControls = dayControlsInRail ? dayNavigation("event-rail-day") : null;
+  function hudDayControls() {
+    return dayControlsInRail ? null : dayNavigation("timeline-hud-day");
+  }
+
+  // Playback speed joins the transport on the HUD's left.
   function hudPlayExtras() {
     return (
-      <>
-        <button type="button" className="timeline-hud-today" onClick={() => changeDate(today)} disabled={date === today}>Today</button>
-        <label className="recordings-playback-rate timeline-hud-rate">
-          <span className="sr-only">Playback speed</span>
-          <select value={playbackRate} onChange={(event) => { checkpointTimelineView(); setPlaybackRate(normalizedTimelinePlaybackRate(event.target.value)); }}>
-            {TIMELINE_PLAYBACK_RATES.map((rate) => <option key={rate} value={rate}>{rate}x</option>)}
-          </select>
-        </label>
-      </>
+      <label className="recordings-playback-rate timeline-hud-rate">
+        <span className="sr-only">Playback speed</span>
+        <select value={playbackRate} onChange={(event) => { checkpointTimelineView(); setPlaybackRate(normalizedTimelinePlaybackRate(event.target.value)); }}>
+          {TIMELINE_PLAYBACK_RATES.map((rate) => <option key={rate} value={rate}>{rate}x</option>)}
+        </select>
+      </label>
     );
   }
 
@@ -3434,6 +3443,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       timeZone={timeZone}
       onPreviousDay={() => changeDate(addDaysToDateKey(date, -1))}
       onNextDay={date < today ? () => changeDate(addDaysToDateKey(date, 1)) : null}
+      dayControls={railDayControls}
     />
   ) : timelineLayout === "catchup" ? (
     <CatchUpStory
@@ -3448,6 +3458,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       timeZone={timeZone}
       quietMinutes={quietMinutes}
       onQuietMinutesChange={setQuietMinutes}
+      dayControls={railDayControls}
       filter={eventFilter}
       onFilterChange={(value) => { checkpointTimelineView(); setEventFilter(value); }}
     />
@@ -3672,7 +3683,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
               </button>
               <button
                 type="button"
-                className={aiOverlayEnabled ? "active" : ""}
+                className={`timeline-hud-ai${aiOverlayEnabled ? " active" : ""}`}
                 aria-pressed={aiOverlayEnabled}
                 onClick={() => setAiOverlayEnabled((current) => !current)}
                 title="Overlay live AI detections while this recording plays"
@@ -3712,6 +3723,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
               </button>
               <small className="recording-frame-search-status">{semanticStatusLabel}</small>
               </> : null}
+              <div className="timeline-hud-end">
               {hudEventActions}
               <div className="incident-recording-source" role="group" aria-label="Playback stream">
                 {["main", "live"].map(value => <button key={value} type="button" aria-pressed={source === value}
@@ -3719,6 +3731,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
                   onClick={() => { checkpointTimelineView(); failedSubScopeRef.current = null; setSource(value); }}>
                   {value === "main" ? "Main" : "Sub"}
                 </button>)}
+              </div>
               </div>
             </div>
           ) : null}
@@ -3740,6 +3753,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
                 <em> · No recording: {unrecordedGridCameras.map((camera) => camera.name || camera.id).join(", ")}</em>
               ) : null}
             </span> : null}
+            <div className="timeline-hud-end">
             {hudEventActions}
             <div className="incident-recording-source" role="group" aria-label="Playback stream">
               {["main", "live"].map(value => <button key={value} type="button" aria-pressed={source === value}
@@ -3747,6 +3761,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
                 onClick={() => { checkpointTimelineView(); setSource(value); }}>
                 {value === "main" ? "Main" : "Sub"}
               </button>)}
+            </div>
             </div>
           </div> : null}
         </div>
