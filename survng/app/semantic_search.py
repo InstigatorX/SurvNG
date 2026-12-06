@@ -875,64 +875,99 @@ class SemanticIndex:
             identity.model_fingerprint, identity.preprocessing_fingerprint,
             *((horizon,) if horizon else ()),
         )
-        if horizon:
-            row = connection.execute(
-                f"select count(*) from semantic_embeddings where {generation}", parameters,
-            ).fetchone()
-            row_count = int(row[0] if row else 0)
-        else:
-            row_count = signature[0]
         row_bytes = (
             identity.dimensions * np.dtype(np.float16).itemsize
             + np.dtype(np.int64).itemsize + np.dtype(np.float64).itemsize
             + self.VECTOR_CACHE_ROW_INDEX_BYTES
         )
-        if row_count * row_bytes > self.VECTOR_CACHE_MAX_BYTES:
-            raise MemoryError(
-                f"the last {window_days} days of semantic vectors exceed the exact vector "
-                "cache memory budget; lower semantic_search.search_cache_days"
-                if horizon else
-                "semantic generation exceeds the exact vector cache memory budget"
-            )
-        row_ids = np.empty(row_count, dtype=np.int64)
+
+        def check_budget(rows: int) -> None:
+            if rows * row_bytes > self.VECTOR_CACHE_MAX_BYTES:
+                raise MemoryError(
+                    f"the last {window_days} days of semantic vectors exceed the exact vector "
+                    "cache memory budget; lower semantic_search.search_cache_days"
+                    if horizon else
+                    "semantic generation exceeds the exact vector cache memory budget"
+                )
+
+        # Checked before any row reaches Python, since an install over the
+        # budget tries again every VECTOR_CACHE_RETRY_SECONDS. The generation's
+        # count is known; a window is counted only when the generation is over.
+        if horizon and signature[0] * row_bytes > self.VECTOR_CACHE_MAX_BYTES:
+            row = connection.execute(
+                f"select count(*) from semantic_embeddings where {generation}", parameters,
+            ).fetchone()
+            check_budget(int(row[0] if row else 0))
+        else:
+            check_budget(signature[0])
+        # Ids first, from the generation index alone (a fraction of a second
+        # on a live install). Sorting them here keeps the cache in id order
+        # without an ORDER BY over the vectors: that made SQLite sort every
+        # vector before returning the first, seconds on a live install.
+        row_ids = np.fromiter(
+            (int(row[0]) for row in connection.execute(
+                f"select id from semantic_embeddings where {generation}", parameters,
+            )),
+            dtype=np.int64,
+        )
+        row_ids.sort()
+        row_count = len(row_ids)
+        check_budget(row_count)
         vectors = np.empty((row_count, identity.dimensions), dtype=np.float16)
         captured = np.empty(row_count, dtype=np.float64)
+        loaded = np.zeros(row_count, dtype=bool)
+        expected_bytes = identity.dimensions * np.dtype(np.float16).itemsize
+        # Each row goes straight to its id's slot: no sorted copy of the
+        # vectors. Decoding a batch at a time keeps the per-row Python work,
+        # which holds the GIL and stalls the process's database writers, small.
         cursor = connection.execute(
-            f"""
-            select id, captured_at, embedding_size, embedding_blob
-            from semantic_embeddings where {generation}
-            order by id
-            """,
+            f"select id, captured_at, embedding_size, embedding_blob "
+            f"from semantic_embeddings where {generation}",
             parameters,
-        )
-        used = 0
-        while True:
+        ) if row_count else None
+        while cursor is not None:
             batch = cursor.fetchmany(self.VECTOR_LOAD_BATCH_ROWS)
             if not batch:
                 break
-            for row in batch:
-                size = int(row["embedding_size"] or 0)
-                raw = row["embedding_blob"]
-                if (
-                    used >= row_count
-                    or size != identity.dimensions
-                    or not isinstance(raw, bytes)
-                    or len(raw) != size * 2
-                ):
-                    continue
-                vector = np.frombuffer(raw, dtype=np.float16)
-                if not np.all(np.isfinite(vector)):
-                    continue
-                epoch = _utc_epoch(row["captured_at"])
-                row_ids[used] = int(row["id"])
-                vectors[used] = vector
-                captured[used] = np.nan if epoch is None else epoch
-                used += 1
-        if used != row_count:
-            row_ids = np.ascontiguousarray(row_ids[:used])
-            vectors = np.ascontiguousarray(vectors[:used])
-            captured = np.ascontiguousarray(captured[:used])
-        positions = {int(row_id): index for index, row_id in enumerate(row_ids)}
+            rows = [
+                row for row in batch
+                if int(row["embedding_size"] or 0) == identity.dimensions
+                and isinstance(row["embedding_blob"], bytes)
+                and len(row["embedding_blob"]) == expected_bytes
+            ]
+            if not rows:
+                continue
+            batch_ids = np.fromiter((int(row["id"]) for row in rows), dtype=np.int64, count=len(rows))
+            batch_vectors = np.frombuffer(
+                b"".join(row["embedding_blob"] for row in rows), dtype=np.float16,
+            ).reshape(len(rows), identity.dimensions)
+            # Both reads share the callers' read transaction. Without one, a
+            # row written between them has no slot and is left out, like one
+            # written after the load; its write reaches the cache as theirs do.
+            slots = np.minimum(np.searchsorted(row_ids, batch_ids), row_count - 1)
+            usable = (row_ids[slots] == batch_ids) & np.isfinite(batch_vectors).all(axis=1)
+            if not usable.any():
+                continue
+            targets = slots[usable]
+            vectors[targets] = batch_vectors[usable]
+            captured[targets] = np.fromiter(
+                (
+                    np.nan if epoch is None else epoch
+                    for epoch in (
+                        _utc_epoch(row["captured_at"])
+                        for row, keep in zip(rows, usable, strict=True) if keep
+                    )
+                ),
+                dtype=np.float64, count=len(targets),
+            )
+            loaded[targets] = True
+        if not loaded.all():
+            # Unusable rows (and, outside a transaction, rows deleted since
+            # the ids were read). Only then are the vectors copied, as before.
+            row_ids = row_ids[loaded]
+            vectors = vectors[loaded]
+            captured = captured[loaded]
+        positions = dict(zip(row_ids.tolist(), range(len(row_ids))))
         cache = _SemanticVectorCache(
             generation=identity.generation,
             dimensions=identity.dimensions,

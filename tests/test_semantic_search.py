@@ -24,6 +24,7 @@ from survng.app.semantic_search import (
     semantic_query_plan,
     semantic_event_objects,
     _semantic_text_inputs,
+    _utc_epoch,
 )
 
 
@@ -2089,6 +2090,138 @@ class SemanticCacheWindowTest(unittest.TestCase):
         with patch.object(self.index, "_scan_scores", side_effect=rebuild_meanwhile):
             self._ranked()
         self.assertEqual(alive, [False])
+
+    def _stored_rows(self) -> dict[int, tuple[int, bytes, str]]:
+        with sqlite3.connect(self.database_path) as connection:
+            return {
+                row_id: (event_id, blob, captured)
+                for row_id, event_id, blob, captured in connection.execute(
+                    "select id, event_id, embedding_blob, captured_at from semantic_embeddings"
+                )
+            }
+
+    def _build(self, window_days: int, connection: object | None = None):
+        with self.index._connect() as opened:
+            signature = self.index._generation_signature(opened, self.identity)
+            return self.index._build_vector_cache_locked(
+                opened if connection is None else connection(opened),
+                self.identity, signature, window_days,
+            )
+
+    def _assert_cache_holds(self, cache, row_ids: list[int]) -> None:
+        stored = self._stored_rows()
+        self.assertEqual(cache.row_ids.tolist(), row_ids)
+        self.assertEqual(cache.positions, {row_id: index for index, row_id in enumerate(row_ids)})
+        for position, row_id in enumerate(row_ids):
+            _event_id, blob, captured = stored[row_id]
+            np.testing.assert_array_equal(
+                cache.vectors[position], np.frombuffer(blob, dtype=np.float16),
+            )
+            expected = _utc_epoch(captured)
+            if expected is None:
+                self.assertTrue(np.isnan(cache.captured[position]))
+            else:
+                self.assertEqual(cache.captured[position], expected)
+
+    def test_the_cache_is_in_id_order_whatever_order_its_read_returns(self) -> None:
+        # The load reads vectors in index order (newest capture first, or by
+        # event) and places each by id, with no ORDER BY over the vectors.
+        self.index.upsert(
+            [SemanticEvidence(1, "gate", self.recent, "full_frame", "frame-b", "one-b.webp")],
+            [[0.5, 0.5, 0]], self.identity,
+        )
+        stored = self._stored_rows()
+        recent = sorted(row_id for row_id, row in stored.items() if row[2] == self.recent)
+        self.assertEqual(len(recent), 3)
+        for batch_rows in (self.index.VECTOR_LOAD_BATCH_ROWS, 2):
+            with patch.object(self.index, "VECTOR_LOAD_BATCH_ROWS", batch_rows):
+                self._assert_cache_holds(self._build(0), sorted(stored))
+                self._assert_cache_holds(self._build(30), recent)
+
+    def test_the_cache_leaves_out_unusable_vectors_and_keeps_unparsed_times(self) -> None:
+        self.index.upsert(
+            [
+                SemanticEvidence(3, "gate", self.recent, "full_frame", "short", "short.webp"),
+                SemanticEvidence(3, "gate", self.recent, "full_frame", "text", "text.webp"),
+            ],
+            [[0, 1, 0], [0, 1, 0]], self.identity,
+        )
+        with sqlite3.connect(self.database_path) as connection:
+            ids = {
+                (event_id, Path(path).stem): row_id
+                for row_id, event_id, path in connection.execute(
+                    "select id, event_id, image_path from semantic_embeddings"
+                )
+            }
+        with sqlite3.connect(self.database_path) as connection:
+            connection.execute(
+                "update semantic_embeddings set embedding_blob=? where event_id=2",
+                (np.array([np.nan, 0, 0], dtype=np.float16).tobytes(),),
+            )
+            connection.execute("update semantic_embeddings set embedding_blob=x'00' where event_id=4")
+            # A vector of another size, stored whole, is still not this generation's.
+            connection.execute(
+                "update semantic_embeddings set embedding_size=2, embedding_blob=? where id=?",
+                (np.zeros(2, dtype=np.float16).tobytes(), ids[3, "short"]),
+            )
+            connection.execute(
+                "update semantic_embeddings set embedding_blob='abcdef' where id=?", (ids[3, "text"],),
+            )
+            connection.execute("update semantic_embeddings set captured_at='yesterday' where event_id=1")
+        # One row a batch also reaches the batches with nothing usable in them.
+        for batch_rows in (self.index.VECTOR_LOAD_BATCH_ROWS, 1):
+            with patch.object(self.index, "VECTOR_LOAD_BATCH_ROWS", batch_rows):
+                cache = self._build(0)
+            self._assert_cache_holds(cache, [ids[1, "one"], ids[3, "three"]])
+            self.assertTrue(np.isnan(cache.captured[0]))
+
+    def test_an_empty_generation_or_window_loads_an_empty_cache(self) -> None:
+        with sqlite3.connect(self.database_path) as connection:
+            connection.execute("delete from semantic_embeddings where captured_at=?", (self.recent,))
+        self._assert_cache_holds(self._build(30), [])
+        with sqlite3.connect(self.database_path) as connection:
+            connection.execute("delete from semantic_embeddings")
+        cache = self._build(0)
+        self._assert_cache_holds(cache, [])
+        self.assertEqual(cache.vectors.shape, (0, 3))
+
+    def test_a_generation_over_the_budget_reads_no_ids(self) -> None:
+        # An install over the budget tries again every few minutes; checking
+        # first keeps each try to a count inside SQLite.
+        self.index.VECTOR_CACHE_MAX_BYTES = 1
+        for window_days in (0, 30):
+            executed, traced = self._traced()
+            with traced, self.assertRaises(MemoryError):
+                self._build(window_days)
+            self.assertFalse([sql for sql in executed if sql.startswith("select id from")])
+
+    def test_rows_written_or_deleted_between_the_two_reads_are_left_out(self) -> None:
+        ids = {event_id: row_id for row_id, (event_id, _blob, _captured) in self._stored_rows().items()}
+        test = self
+
+        class ChangedBeforeTheVectorRead:
+            def __init__(self, connection: sqlite3.Connection) -> None:
+                self.connection = connection
+
+            def execute(self, sql: str, parameters: object = ()) -> sqlite3.Cursor:
+                if "embedding_blob" in sql:
+                    test.index.upsert(
+                        [SemanticEvidence(2, "gate", test.recent, "full_frame", "late", "late.webp")],
+                        [[0, 0, 1]], test.identity,
+                    )
+                    with sqlite3.connect(test.database_path) as other:
+                        other.execute("delete from semantic_embeddings where event_id=3")
+                return self.connection.execute(sql, parameters)
+
+        # Callers read both in one transaction; this guards one that does not.
+        cache = self._build(0, ChangedBeforeTheVectorRead)
+        stored = self._stored_rows()
+        self.assertEqual(len(stored), 4)
+        self._assert_cache_holds(cache, [ids[1], ids[2], ids[4]])
+        # The changed signature has the next search load the new row.
+        late = max(stored)
+        self.assertIn(2, [event_id for event_id, _score in self._ranked()])
+        self.assertIn(late, self.index._vector_cache.positions)
 
     def test_a_rebuild_lets_go_of_the_old_cache_before_building(self) -> None:
         import gc
