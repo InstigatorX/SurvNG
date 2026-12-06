@@ -139,11 +139,13 @@ try {
     }), true, "day navigation is above the event filter");
     await dayNav.locator(".recordings-v2-date-toggle").click();
     const calendar = desktop.getByRole("dialog", { name: "Choose recording day" });
-    assert.equal(await calendar.evaluate((menu) => {
+    // (The calendar is placed a frame or two after it appears.)
+    await calendar.waitFor();
+    await desktop.waitForFunction(() => {
       const toggle = document.querySelector(".event-rail-day .recordings-v2-date-toggle").getBoundingClientRect();
-      const box = menu.getBoundingClientRect();
-      return box.top >= toggle.bottom && box.bottom <= window.innerHeight && box.right <= window.innerWidth;
-    }), true, "the calendar opens below the date, on screen, not over it");
+      const box = document.querySelector(".recordings-v2-date-calendar").getBoundingClientRect();
+      return box.top >= toggle.bottom && box.bottom <= window.innerHeight && box.left >= 0 && box.right <= window.innerWidth;
+    }, null, { timeout: 5000 }).catch(() => { throw new Error("the calendar opens below the date, on screen, not over it"); });
     await calendar.getByRole("button", { name: "8", exact: true }).click();
     await desktop.waitForFunction(() => new URL(location.href).searchParams.get("date") === "2026-09-08");
     await dayNav.getByRole("button", { name: "Next day", exact: true }).click();
