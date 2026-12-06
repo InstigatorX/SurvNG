@@ -11,9 +11,9 @@ export const WORKSPACES = Object.freeze([
   Object.freeze({ id: "admin", label: "Admin", path: "/admin", paths: ["/admin"], legacyRoutes: { "/config": "/admin" } }),
 ]);
 
+// Property is hidden from the navigation for now; /property still opens it.
 export const DESKTOP_PRIMARY_WORKSPACES = Object.freeze([
   "live",
-  "property",
   "incidents",
   "timeline",
   "exports",
