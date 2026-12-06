@@ -4,7 +4,7 @@ Baseline: `v1.2` at `6813834` (after #365–#368). The earlier reports
 [`dead-code-audit.md`](dead-code-audit.md), [`dead-code-cleanup.md`](dead-code-cleanup.md)
 and [`dead-code-audit-2026-10-04.md`](dead-code-audit-2026-10-04.md) remain
 historical records. This campaign supersedes their "retain" decisions for the
-items below because [`current-only.md`](current-only.md) has since retired
+items below because [`current-only.md`](../current-only.md) has since retired
 prior-generation configuration, databases and tracking comparisons.
 
 Each change was made on a stacked branch so the steps can be tested together:

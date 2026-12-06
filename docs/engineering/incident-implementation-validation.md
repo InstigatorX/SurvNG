@@ -191,7 +191,7 @@ remain explicit incomplete coverage, rather than a negative activity finding.
 The older sections record earlier implementation and deployments.
 
 The implementation replaces event-gap reconstruction with the scene tables and
-APIs described in [the evidence data path](incident-evidence-data-path.md).
+APIs described in [the evidence data path](../incident-evidence-data-path.md).
 Three delegated implementation/review scopes covered detection and tracking,
 frontend review/playback, and consumer/migration architecture, using the inherited
 session model. Primary integration covered canonical storage, corrections,

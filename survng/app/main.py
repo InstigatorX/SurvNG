@@ -6,11 +6,11 @@ import asyncio
 import inspect
 import os
 import signal
-import subprocess
 import threading
 import time
 import traceback
 from collections import deque
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -178,12 +178,17 @@ def __getattr__(name: str):
 
 PRODUCT_UPDATE = ProductUpdateService(
     request_server_restart=lambda: _request_server_restart(),
+    restart_unavailable_reason=lambda: _server_restart_unavailable_reason(),
     active_storage_tasks=lambda: _active_storage_tasks(get_manager()),
     homekit_node_path=lambda: config.homekit.node_path,
 )
 MODEL_EVALUATION = ModelEvaluationRunner(get_manager, lambda: config)
 SERVER_RESTART_LOCK = threading.Lock()
 SERVER_RESTART_SCHEDULED = False
+# Set by lifespan while the application runs: releases ONVIF PullPoint
+# subscriptions before Uvicorn drains connections, as ExecStop's SIGUSR1 does,
+# so an in-app restart frees camera subscription slots just as early.
+EARLY_SHUTDOWN_HOOK: Callable[[], None] | None = None
 
 
 def _begin_ai_operation(kind: str) -> None:
@@ -427,8 +432,9 @@ class SecurityBoundaryMiddleware:
             and APPLICATION_STOPPING.is_set()
             and str(scope.get("method") or "GET").upper() not in {"GET", "HEAD", "OPTIONS"}
             and api_path.startswith("/api/")
-            # Stopping without restarting (no supervisor): the restart is
-            # how the operator gets out of it.
+            # Stopping without restarting (no managed server): the Restart
+            # route answers 409 with how to restart SurvNG from its service
+            # manager, instead of this generic refusal.
             and not (
                 RESTART_REQUIRED.is_set()
                 and api_path in {"/api/system/restart", "/api/auth/login", "/api/auth/logout"}
@@ -739,8 +745,38 @@ def _active_storage_tasks(active_manager: AppManager) -> list[str]:
     return tasks
 
 
+def _server_restart_unavailable_reason() -> str | None:
+    """Why SurvNG cannot restart itself, or None when it can.
+
+    A restart stops the server with exit status 75 and relies on a supervisor
+    (systemd ``Restart=on-failure``, a Docker restart policy) to start it
+    again; without both, the process would just stop.
+    """
+    if not process_exit.managed_server_attached():
+        return (
+            "SurvNG cannot restart itself because it was not started with "
+            "'python -m survng.app' (it was started by uvicorn directly or with "
+            "--reload). Restart it from its service manager (systemctl or Docker), "
+            "and start it with 'python -m survng.app' under a supervisor to "
+            "restart it from here."
+        )
+    if process_exit.supervisor_detected() is None:
+        return (
+            "SurvNG cannot restart itself because no service manager (systemd or "
+            "Docker) is supervising it, so it would stop and not start again. "
+            "Restart it from wherever it was started, run 'python -m survng.app' "
+            "under systemd or Docker, or set SURVNG_SUPERVISED=1 if your "
+            "supervisor restarts it after it exits."
+        )
+    return None
+
+
 def _request_server_restart() -> dict[str, object]:
-    """Queue a supervisor-owned restart after the HTTP response can be sent."""
+    """Stop the server for a supervisor restart after the response is sent.
+
+    Raises RuntimeError (409 at the routes) without changing any state when
+    the restart cannot happen.
+    """
     global SERVER_RESTART_SCHEDULED
     with SERVER_RESTART_LOCK:
         # A saved change waiting for a manual restart leaves the process
@@ -749,6 +785,11 @@ def _request_server_restart() -> dict[str, object]:
             APPLICATION_STOPPING.is_set() and not RESTART_REQUIRED.is_set()
         ):
             raise RuntimeError("SurvNG is already restarting or shutting down")
+        # RESTART_REQUIRED is only set when no managed server is attached, so
+        # this normally refuses it with guidance to use the service manager.
+        unavailable = _server_restart_unavailable_reason()
+        if unavailable is not None:
+            raise RuntimeError(unavailable)
         # A required restart cannot wait for storage work: the operator could
         # not cancel it while settings are frozen.
         active_tasks = [] if RESTART_REQUIRED.is_set() else _active_storage_tasks(get_manager())
@@ -761,30 +802,37 @@ def _request_server_restart() -> dict[str, object]:
         SERVER_RESTART_SCHEDULED = True
         APPLICATION_STOPPING.set()
 
-    def restart_from_supervisor() -> None:
+    def undo(error: object) -> None:
         global SERVER_RESTART_SCHEDULED
-        # Give Uvicorn enough time to flush the accepted response before
-        # systemd begins SurvNG's normal graceful-stop sequence.
+        detail = redact_secret_text(error)
+        LOGGER.error("server restart request failed: %s", detail)
+        with SERVER_RESTART_LOCK:
+            SERVER_RESTART_SCHEDULED = False
+            # A process that was already stopping (a change waiting for
+            # this restart) must stay frozen; only undo our own stop.
+            if not already_stopping:
+                APPLICATION_STOPPING.clear()
+        # An update waiting for this restart now needs a manual one.
+        PRODUCT_UPDATE.restart_failed(detail)
+
+    def restart_from_supervisor() -> None:
+        # Give Uvicorn enough time to flush the accepted response first.
         time.sleep(0.75)
         try:
-            subprocess.run(
-                ["systemctl", "--no-block", "restart", "survng.service"],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-            )
+            if not process_exit.managed_server_attached():
+                raise RuntimeError("the managed server was detached before the restart")
+            hook = EARLY_SHUTDOWN_HOOK
+            if hook is not None:
+                # The ExecStop and container-entrypoint order: release ONVIF,
+                # wait a second, then stop the server.
+                hook()
+                time.sleep(1.0)
+            if not process_exit.request_supervisor_restart(
+                "restart requested by an administrator", requested=True,
+            ):
+                raise RuntimeError("the managed server was detached before the restart")
         except Exception as error:
-            LOGGER.error(
-                "server restart request failed: %s",
-                redact_secret_text(error),
-            )
-            with SERVER_RESTART_LOCK:
-                SERVER_RESTART_SCHEDULED = False
-                # A process that was already stopping (a change waiting for
-                # this restart) must stay frozen; only undo our own stop.
-                if not already_stopping:
-                    APPLICATION_STOPPING.clear()
+            undo(error)
 
     threading.Thread(
         target=restart_from_supervisor,
@@ -1025,6 +1073,7 @@ def _record_process_lifecycle(kind: str) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global EARLY_SHUTDOWN_HOOK
     APPLICATION_STOPPING.clear()
     SYSTEM_TELEMETRY.reopen()
     RESTART_REQUIRED.clear()
@@ -1073,6 +1122,7 @@ async def lifespan(app: FastAPI):
     prepare_bootstrap_token(config)
     get_manager().start_all()
     try:
+        EARLY_SHUTDOWN_HOOK = release_onvif_before_server_drain
         media_exports = _recording_media_runtime._media_export_manager()
         media_exports.start()
         _start_face_observation_sync()
@@ -1100,6 +1150,7 @@ async def lifespan(app: FastAPI):
         _record_process_lifecycle("startup_ready")
         yield
     finally:
+        EARLY_SHUTDOWN_HOOK = None
         _record_process_lifecycle("shutdown_requested")
         APPLICATION_STOPPING.set()
         SYSTEM_TELEMETRY.close()

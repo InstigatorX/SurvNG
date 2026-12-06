@@ -410,7 +410,7 @@ class AppManager:
             on_sync_queued=self._start_identity_sync,
         )
         # Names Smart Search crops with the operator's object classifiers
-        # (docs/vehicle-classification-design.md). Reads the config each pass.
+        # (docs/engineering/vehicle-classification-design.md). Reads the config each pass.
         self.object_classes = ObjectClassificationService(
             events=self.events,
             semantic_index=self.semantic_index,

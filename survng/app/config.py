@@ -271,7 +271,7 @@ class SemanticSearchConfig(BaseModel):
     person_attributes: bool = True
     # User-trained object classifiers over indexed crops (Delivery vehicle
     # and any the operator creates). Off: nothing new is scored; stored
-    # results and tags still show (docs/vehicle-classification-design.md).
+    # results and tags still show (docs/engineering/vehicle-classification-design.md).
     object_classifiers: bool = True
     # Calibration from scripts/calibrate-semantic-attributes.py report. Empty
     # reads semantic-attributes.json beside the database; a relative path is
@@ -1099,7 +1099,7 @@ class DetectorConfig(BaseModel):
     face_max_references: int = Field(default=20, ge=1, le=200)
     # Face capture: a deferred job per recorded person event that finds each
     # person's closest moments on the sub-stream and keeps the best faces
-    # from the main stream around them (docs/face-capture-design.md).
+    # from the main stream around them (docs/engineering/face-capture-design.md).
     face_capture_enabled: bool = False
     face_capture_detector_model_path: str = Field(
         default="models/face_detector/yunet/face_detection_yunet_2023mar.onnx", max_length=4096,
@@ -1115,7 +1115,7 @@ class DetectorConfig(BaseModel):
     face_capture_margin_seconds: float = Field(default=3.0, ge=0.0, le=15.0)
     face_capture_moment_radius_seconds: float = Field(default=0.5, ge=0.05, le=2.0)
     # Cosine similarity a person's faces in one event need to the mean face of
-    # a group to join it (docs/face-capture-design.md, grouping).
+    # a group to join it (docs/engineering/face-capture-design.md, grouping).
     face_group_threshold: float = Field(default=0.40, ge=0.20, le=0.90)
     # The whole look-back window: it must reach past the recording settle time
     # (minutes), or no event is ever old enough and young enough to capture.

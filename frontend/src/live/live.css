@@ -557,6 +557,18 @@
   border-radius: 3px;
 }
 
+/* Keep "View all incidents" clear of the floating assistant launcher
+   (50 px button fixed 18 px from the bottom-right corner) while the
+   activity rail is the right-hand column flush with the viewport edge.
+   7 px footer padding + 77 px = the 84 px clearance studio.css uses.
+   Written as the exact complement of the single-column query below so a
+   fractional viewport width (browser zoom) cannot fall between the two. */
+@media not all and (max-width: 1050px) {
+  .live-activity-footer>a {
+    margin-right: 77px;
+  }
+}
+
 @media (max-width: 1050px) {
   .live-grid {
     grid-template-columns: minmax(0, 1fr);

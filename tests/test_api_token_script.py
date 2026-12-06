@@ -138,6 +138,70 @@ class ApiTokenScriptTest(unittest.TestCase):
             after = {path.name: path.read_bytes() for path in Path(tmpdir).iterdir()}
             self.assertEqual(after, before)
 
+    def test_help_describes_restart_and_sign_in_instead_of_injected_header(self) -> None:
+        result = subprocess.run(
+            [str(Path(__file__).resolve().parents[1] / ".venv/bin/python"), "scripts/create-api-token.py", "--help"],
+            cwd=Path(__file__).resolve().parents[1],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotIn("injected Authorization header", result.stdout)
+        self.assertIn("Restart SurvNG afterwards", result.stdout)
+        self.assertIn("web_auth.enabled", result.stdout)
+        self.assertIn("1-64 letters", result.stdout)
+
+    def test_cli_create_reminds_restart_on_stderr_and_keeps_token_last(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.json"
+            self.initialize(config_path)
+            result = self.run_cli(config_path, "create", "--id", "ha", "--name", "HA", "--enable")
+
+        self.assertTrue(result.stdout.strip().splitlines()[-1].startswith("survng_"))
+        self.assertIn("Restart SurvNG to apply this change.", result.stderr)
+        # The test template leaves browser sign-in off.
+        self.assertIn("browser console will be locked out", result.stderr)
+
+    def test_cli_warns_but_succeeds_when_enable_is_given_to_list_or_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.json"
+            self.initialize(config_path)
+            self.run_cli(config_path, "create", "--id", "ha", "--name", "HA")
+            before = config_path.read_bytes()
+            listed = self.run_cli(config_path, "list", "--enable")
+            after_list = config_path.read_bytes()
+            deleted = self.run_cli(config_path, "delete", "--id", "ha", "--enable")
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(listed.returncode, 0)
+        self.assertIn("--enable applies only to create", listed.stderr)
+        self.assertIn("API authentication: disabled", listed.stdout)
+        self.assertEqual(after_list, before)
+        self.assertEqual(deleted.returncode, 0)
+        self.assertIn("--enable applies only to create", deleted.stderr)
+        self.assertFalse(saved["api_auth"]["enabled"])
+        self.assertEqual(saved["api_auth"]["tokens"], [])
+
+    def test_cli_rejects_invalid_id_or_name_without_traceback_or_changes(self) -> None:
+        cases = (
+            ("--id", "bad id", "--name", "HA"),
+            ("--id", "ha", "--name", "x" * 129),
+        )
+        for arguments in cases:
+            with self.subTest(arguments=arguments[:2]), tempfile.TemporaryDirectory() as tmpdir:
+                config_path = Path(tmpdir) / "config.json"
+                self.initialize(config_path)
+                before = {path.name: path.read_bytes() for path in Path(tmpdir).iterdir()}
+                result = self.run_cli(config_path, "create", *arguments, check=False)
+                after = {path.name: path.read_bytes() for path in Path(tmpdir).iterdir()}
+
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Invalid --", result.stderr)
+                self.assertIn("No API token was created or changed.", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(after, before)
+
 
 if __name__ == "__main__":
     unittest.main()

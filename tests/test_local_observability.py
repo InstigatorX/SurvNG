@@ -414,6 +414,35 @@ def test_cli_status_prints_json(monkeypatch, capsys) -> None:
     }
 
 
+def test_cli_default_socket_prefers_env_then_existing_service_socket(tmp_path: Path, monkeypatch) -> None:
+    service_socket = tmp_path / "run-survng" / "observability.sock"
+    monkeypatch.setattr(ctl, "SERVICE_SOCKET_PATH", str(service_socket))
+    monkeypatch.setattr(ctl.os, "geteuid", lambda: 1000)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+    monkeypatch.setenv("SURVNG_OBSERVABILITY_SOCKET", str(tmp_path / "configured.sock"))
+    assert ctl.default_socket_path() == tmp_path / "configured.sock"
+
+    monkeypatch.delenv("SURVNG_OBSERVABILITY_SOCKET")
+    # Service socket absent: the caller's development location.
+    assert ctl.default_socket_path() == tmp_path / "xdg" / "survng" / "observability.sock"
+
+    # The service user (any non-root euid) finds the unit's socket when it exists.
+    service_socket.parent.mkdir()
+    service_socket.touch()
+    assert ctl.default_socket_path() == service_socket
+
+    # A path that cannot be examined falls back instead of raising.
+    blocker = tmp_path / "not-a-directory"
+    blocker.touch()
+    monkeypatch.setattr(ctl, "SERVICE_SOCKET_PATH", str(blocker / "observability.sock"))
+    monkeypatch.delenv("XDG_RUNTIME_DIR")
+    assert ctl.default_socket_path() == Path("/tmp/survng-1000/observability.sock")
+
+    # Root keeps the service path even before the server has created it.
+    monkeypatch.setattr(ctl.os, "geteuid", lambda: 0)
+    assert ctl.default_socket_path() == blocker / "observability.sock"
+
+
 def test_server_refuses_insecure_parent_directory(tmp_path: Path) -> None:
     parent = tmp_path / "shared"
     parent.mkdir(mode=0o755)

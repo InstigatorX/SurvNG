@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -35,6 +37,122 @@ def test_restart_request_stops_the_attached_server_once(caplog: pytest.LogCaptur
 def test_without_a_managed_server_the_process_keeps_running() -> None:
     assert process_exit.request_supervisor_restart("reload aborted") is False
     assert process_exit.requested_exit_status() == process_exit.SUPERVISOR_RESTART_EXIT_STATUS
+
+
+def test_managed_server_attached_follows_attach_and_detach() -> None:
+    assert process_exit.managed_server_attached() is False
+    process_exit.attach_server(SimpleNamespace(should_exit=False))
+    assert process_exit.managed_server_attached() is True
+    process_exit.detach_server()
+    assert process_exit.managed_server_attached() is False
+
+
+def test_an_administrator_restart_is_logged_as_a_restart(caplog: pytest.LogCaptureFixture) -> None:
+    server = SimpleNamespace(should_exit=False)
+    process_exit.attach_server(server)
+
+    with caplog.at_level(logging.WARNING, logger="survng.app.process_exit"):
+        assert process_exit.request_supervisor_restart("restart requested", requested=True) is True
+
+    assert server.should_exit is True
+    assert process_exit.requested_exit_status() == process_exit.SUPERVISOR_RESTART_EXIT_STATUS
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING
+    assert "restarting (restart requested)" in record.getMessage()
+    assert "cannot recover" not in record.getMessage()
+
+
+@pytest.fixture
+def unsupervised(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    for name in (
+        "INVOCATION_ID", "SYSTEMD_EXEC_PID", "KUBERNETES_SERVICE_HOST", "container", "SURVNG_SUPERVISED",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(process_exit, "_CONTAINER_MARKERS", ())
+    _process_tree(monkeypatch, [4321, 0])  # a shell started from outside
+    return monkeypatch
+
+
+def _process_tree(monkeypatch: pytest.MonkeyPatch, ancestors: list[int]) -> None:
+    """Make ``ancestors`` this process's parent, grandparent, and so on."""
+    parents = dict(zip([os.getpid(), *ancestors], ancestors))
+    monkeypatch.setattr(process_exit, "_parent_pid", parents.get)
+
+
+# tini (PID 1) -> entrypoint shell -> SurvNG, as in the image.
+_IMAGE_CHAIN = [40, 1, 0]
+# A shell from `docker exec` or `kubectl exec`: its parent is outside the container.
+_EXEC_SHELL = [70, 0]
+# A shell under the image's entrypoint, e.g. `docker run -it IMAGE bash`.
+_ENTRYPOINT_SHELL = [70, 40, 1, 0]
+
+
+@pytest.mark.parametrize(
+    ("variables", "ancestors", "expected"),
+    [
+        ({}, _IMAGE_CHAIN, None),
+        # The process a systemd unit started.
+        ({"INVOCATION_ID": "0123abcd", "SYSTEMD_EXEC_PID": "self"}, _EXEC_SHELL, "systemd"),
+        ({"INVOCATION_ID": "0123abcd"}, [1, 0], "systemd"),  # systemd before 248
+        # A shell or tmux descended from a systemd service.
+        ({"INVOCATION_ID": "0123abcd", "SYSTEMD_EXEC_PID": "4321"}, [1, 0], None),
+        ({"INVOCATION_ID": "0123abcd"}, [4321, 1, 0], None),
+        ({"KUBERNETES_SERVICE_HOST": "10.0.0.1"}, _IMAGE_CHAIN, "kubernetes"),
+        ({"KUBERNETES_SERVICE_HOST": "10.0.0.1"}, _EXEC_SHELL, None),
+        ({"container": "podman"}, _IMAGE_CHAIN, "container"),
+        ({"container": "podman"}, [1, 0], "container"),
+        ({"container": "podman"}, _EXEC_SHELL, None),
+        ({"container": "podman"}, _ENTRYPOINT_SHELL, None),
+        ({"SURVNG_SUPERVISED": "1"}, _EXEC_SHELL, "configured"),
+        ({"SURVNG_SUPERVISED": "yes"}, _EXEC_SHELL, "configured"),
+        ({"INVOCATION_ID": "0123abcd", "SYSTEMD_EXEC_PID": "self", "SURVNG_SUPERVISED": "0"}, [1, 0], None),
+        ({"container": "docker", "SURVNG_SUPERVISED": "false"}, _IMAGE_CHAIN, None),
+        ({"SURVNG_SUPERVISED": "maybe"}, _EXEC_SHELL, None),
+    ],
+)
+def test_supervisor_detection(
+    unsupervised: pytest.MonkeyPatch,
+    variables: dict[str, str],
+    ancestors: list[int],
+    expected: str | None,
+) -> None:
+    for name, value in variables.items():
+        unsupervised.setenv(name, str(os.getpid()) if value == "self" else value)
+    _process_tree(unsupervised, ancestors)
+    assert process_exit.supervisor_detected() == expected
+
+
+def test_supervisor_detection_from_container_marker_files(
+    unsupervised: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    marker = tmp_path / ".dockerenv"
+    unsupervised.setattr(process_exit, "_CONTAINER_MARKERS", (str(marker),))
+    _process_tree(unsupervised, _IMAGE_CHAIN)
+    assert process_exit.supervisor_detected() is None
+    marker.touch()
+    assert process_exit.supervisor_detected() == "container"
+    _process_tree(unsupervised, _EXEC_SHELL)
+    assert process_exit.supervisor_detected() is None
+
+
+def test_parent_pid_reads_proc_stat(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    assert process_exit._parent_pid(os.getpid()) == os.getppid()
+    monkeypatch.setattr(process_exit, "_PROC_ROOT", str(tmp_path))
+    (tmp_path / "40").mkdir()
+    # comm may contain spaces and parentheses.
+    (tmp_path / "40" / "stat").write_text("40 (sh (x) y) S 1 40 40 0 -1\n")
+    assert process_exit._parent_pid(40) == 1
+    assert process_exit._parent_pid(41) is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["deploy/survng.service", "scripts/install-ubuntu-lxc.sh", "README.install.systemd.md"],
+)
+def test_shipped_systemd_units_declare_supervision(path: str) -> None:
+    text = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf-8")
+    assert "\nEnvironment=SURVNG_SUPERVISED=1\n" in text
+    assert "\nRestart=on-failure\n" in text
 
 
 class _FakeServer:

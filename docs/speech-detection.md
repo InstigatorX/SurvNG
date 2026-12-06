@@ -5,9 +5,9 @@ and optionally transcribe English speech locally with Whisper. Everything is
 **off by default** at two levels: the global `speech.enabled` switch and each
 camera's own `speech.enabled`. No audio leaves the host.
 
-> Recording or transcribing conversations is regulated in many places
-> (all-party consent laws, GDPR, workplace rules) and is often treated more
-> strictly than video. Check what applies to you before enabling it.
+Recording or transcribing conversations is regulated in many places
+(all-party consent laws, GDPR, workplace rules) and is often treated more
+strictly than video. Check what applies to you before enabling it.
 
 ## Pipeline
 
@@ -65,10 +65,10 @@ override the automatic choice. Models are read from
 `<whisper_models_dir>/whisper-<model>/`.
 
 Install the models with the model installer. `--speech` is opt-in, and the
-installer never turns listening on:
+installer never turns listening on. Add `--native` for a non-Docker install:
 
 ```bash
-./install-docker-models.sh --speech --device GPU
+scripts/install-docker-models.sh --speech --device GPU
 ```
 
 That writes:
@@ -128,9 +128,9 @@ motion" setting applies; `"always"` or `"never"` override it.
 **Loudness (recorded only).** Each segment stores its voiced level
 (`voiced_dbfs`) and the camera's rolling background level (`noise_dbfs`);
 Search → Speech shows them as "-31 dBFS · 18 dB over background".
-Nothing is filtered on loudness yet: microphone gain and automatic gain
+Nothing is filtered on loudness: microphone gain and automatic gain
 control make absolute levels unreliable for judging distance, so these
-numbers are collected first to calibrate a filter from real data.
+numbers are collected to calibrate a filter from real data.
 
 ## CPU use
 
@@ -204,16 +204,53 @@ the live listener state, and optional tuning. The same settings in
 }
 ```
 
-Set `conversation_idle_ms` between 5000 and 60000 to tune which pauses
-belong in the same conversation. Set it to 0 to transcribe each utterance
-individually.
+Global settings (`speech.*`), on the top card:
+
+| Interface label | Key | Default | Meaning |
+|---|---|---|---|
+| **Speech enabled** | `enabled` | `false` | Master switch. |
+| **Transcription device** | `transcription_device` | `CPU` | `CPU` or `GPU`. Only Whisper uses it. |
+| **Whisper model** | `transcription_model` | `auto` | `auto` picks `base.en` on CPU and `small.en` on GPU. Other values: `tiny.en`, `base.en`, `small.en`, `medium.en`. |
+| **Whisper CPU threads** | `transcription_cpu_threads` | `0` | 0 means half the cores, up to 4. Range 0–64. |
+| **Keep transcripts** | `retention_days` | `7` | Days, 1–365. |
+| **Queue per camera** | `max_queue_per_camera` | `8` | 1–64. When the queue is full, the oldest segment is skipped. |
+| **Publish transcript text to MQTT** | `mqtt_publish_transcripts` | `false` | Publishes transcript text; the Speech sensor is always published. |
+| **Voice activity model** | `vad_model_path` | `""` | Path to the model file, under **Model paths**. |
+| **Whisper models folder** | `whisper_models_dir` | `""` | Path to the folder, under **Model paths**. |
+
+Per-camera settings (`cameras[].speech.*`), on the **Cameras** card:
+
+| Interface label | Key | Default | Meaning |
+|---|---|---|---|
+| **Listen** | `enabled` | `false` | Listen on this camera. |
+| **Transcribe** | `transcribe` | `false` | Transcribe this camera's speech. |
+| **Audio from** | `source` | `main` | **Main stream** = `main`, **Sub stream** = `live`. |
+| **Incidents** | `incidents` | `attach` | **Show speech on incidents** = `attach`, **Speech also creates incidents** = `trigger`. |
+| Notification select, shown only with `trigger` | `notify` | `motion` | `motion`, `always` or `never`. |
+| **Speech sensitivity** | `vad_threshold` | `0.5` | 0.1–0.95. Lower hears quieter speech but reacts to more noise. |
+| **Minimum speech (ms)** | `min_speech_ms` | `300` | 100–5000. |
+| **End after silence (ms)** | `hangover_ms` | `800` | 100–5000. |
+| **Include before speech (ms)** | `pre_roll_ms` | `500` | 0–3000. |
+| **Longest segment (s)** | `max_segment_seconds` | `30` | 5–120. |
+| **Transcribe as** and **End conversation after silence (ms)** | `conversation_idle_ms` | `10000` | 0, or 5000–60000. |
+| **Speech before an incident check (ms)** | `trigger_min_speech_ms` | `1500` | 300–10000. |
+| **Time between checks (s)** | `trigger_cooldown_seconds` | `60` | 0–3600. |
+| **Most checks per 5 minutes** | `trigger_max_per_5m` | `5` | 1–60. |
+
+The rows from **Speech sensitivity** down are under **Tuning**. The three
+incident-check rows appear only with **Speech also creates incidents**.
+
+**Transcribe as** appears under **Tuning** while **Transcribe** is on.
+**Individual speech segments** sets `conversation_idle_ms` to 0.
+**Conversations** restores 10000, which **End conversation after silence
+(ms)** can change to any value from 5000 to 60000.
 
 A camera listens only while it is powered on **and** its Detection switch is
 on (from the Live view, the API, MQTT or Home Assistant). Turning either off
 stops its listener immediately, and turning both back on restarts it.
 
-Speech settings are not hot-applied yet. Changing them goes through the
-standard manager reload, which restarts camera workers.
+Saving speech settings restarts speech listening only; camera workers and
+recorders keep running.
 
 ## Outputs
 
@@ -223,54 +260,67 @@ standard manager reload, which restarts camera workers.
   or utterance. Playback depends on the camera recording being available.
   The Visual/Speech switch appears once speech is enabled. Transcripts are
   admin-only.
-- **API**
-  - `GET /api/speech/status` (read scope): service, per-camera and transcriber
-    state.
-  - `GET /api/speech/segments` (admin scope, because transcripts are
-    conversation content): filters are `camera_id` (repeatable), `start` and
-    `end` (ISO 8601 with a timezone), `q` (full-text search over transcripts),
-    `status`, `before_id` and `limit`. The default `view=segments` returns
-    utterance timing and older utterance transcripts. Use `view=transcript`
-    for individual transcript chunks or `view=conversation` for combined
-    text and any gaps. Pass cursors back to the same view.
-  - `GET /api/speech/segments/{id}` (admin scope).
-- **Segment statuses**
-  - `detected`: no transcription requested.
-  - `queued`, then `transcribing`, then `done`.
-  - `no_text`.
-  - `low_confidence`: stock Whisper filler such as "Thanks for watching!".
-  - `failed`.
-  - `skipped`: `too_short`, `queue_full`, `shutdown`, `restart`, or the model
-    is unavailable.
-- **MQTT and Home Assistant**
-  - Each speech camera gets a `Speech` binary sensor
-    (`device_class: sound`) on `survng/camera/<id>/speech`.
-  - Transcript text is published to `survng/camera/<id>/speech/transcript` only
-    when `speech.mqtt_publish_transcripts` is `true`. Conversation mode
-    publishes completed chunks on that topic with their own segment IDs.
-    The speech sensor's OFF event continues to reference the utterance.
 - **`survngctl status`** has a `speech` section with listener state, failure
   category, restart and segment counts, and transcriber device, model, queue
   and drop counters. Transcript text never appears in this snapshot, in logs,
   or in the observability socket.
-- **Retention** (checked hourly, also while speech is turned off):
-  - Speech newer than `speech.retention_days` is kept.
-  - Older speech that isn't part of an incident is deleted.
-  - Older speech that is part of an incident keeps its transcript while a
-    recording (main or sub stream) still covers that moment. When the
-    recording is removed, the transcript text and its search entry are
-    deleted, but the incident still shows that speech happened
-    ("Transcript expired with the recording"). On a camera that doesn't
-    record, transcripts last `retention_days`.
-  - For conversation chunks, extending retention requires the full chunk
-    to be covered by incident windows and recordings. The incident panel
-    shows excerpts at chunk granularity.
 - **Speech on incidents.** Speech that overlaps an incident's time on the
   same camera (with a 5 s margin) appears on that incident: a microphone
   badge in the list, a purple Speech trigger dot when speech started the
-  check, and a Speech transcript panel in the incident view. Incident APIs
+  check, and a **Speech** section on the incident page. Incident APIs
   carry only counts; the transcript text comes from the admin-only speech
   API.
+
+### API
+
+| Route | Scope | Purpose |
+|---|---|---|
+| `GET /api/speech/status` | read | Service, per-camera and transcriber state. |
+| `GET /api/speech/segments` | admin | List and search segments (admin because transcripts are conversation content). |
+| `GET /api/speech/segments/{id}` | admin | One segment. |
+
+Filters for `GET /api/speech/segments` are `camera_id` (repeatable), `start`
+and `end` (ISO 8601 with a timezone), `q` (full-text search over
+transcripts), `status`, `before_id` and `limit`. The default `view=segments`
+returns utterance timing and older utterance transcripts. Use
+`view=transcript` for individual transcript chunks or `view=conversation` for
+combined text and any gaps. Pass cursors back to the same view.
+
+### Segment statuses
+
+| Status | Meaning |
+|---|---|
+| `detected` | No transcription requested. |
+| `queued`, `transcribing`, `done` | Waiting, in progress and finished transcription, in that order. |
+| `no_text` | Whisper found no text. |
+| `low_confidence` | Stock Whisper filler such as "Thanks for watching!". |
+| `failed` | Transcription failed. |
+| `skipped` | `too_short`, `queue_full`, `shutdown`, `restart`, or the model is unavailable. |
+
+### MQTT and Home Assistant
+
+- Each speech camera gets a `Speech` binary sensor (`device_class: sound`) on
+  `survng/camera/<id>/speech`.
+- Transcript text is published to `survng/camera/<id>/speech/transcript` only
+  when `speech.mqtt_publish_transcripts` is `true`. Conversation mode
+  publishes completed chunks on that topic with their own segment IDs.
+- The speech sensor's OFF event continues to reference the utterance.
+
+### Retention
+
+Retention is checked hourly, also while speech is turned off.
+
+- Speech newer than `speech.retention_days` is kept.
+- Older speech that isn't part of an incident is deleted.
+- Older speech that is part of an incident keeps its transcript while a
+  recording (main or sub stream) still covers that moment.
+- When that recording is removed, the transcript text and its search entry
+  are deleted, but the incident still shows that speech happened
+  ("Transcript expired with the recording").
+- On a camera that doesn't record, transcripts last `retention_days`.
+- For conversation chunks, extending retention requires the full chunk to be
+  covered by incident windows and recordings. The incident panel shows
+  excerpts at chunk granularity.
 
 ## Listener states
 
@@ -284,8 +334,6 @@ standard manager reload, which restarts camera workers.
 
 ## Not yet included
 
-- Linking segments to incidents.
 - Keyword notifications.
-- Hot-applying speech config changes without a manager reload.
 - Filtering speech to moments when a person is visible (to suppress TV or
   radio).

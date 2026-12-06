@@ -1,75 +1,65 @@
 # AI assistant
 
-The sparkle control opens SurvNG’s assistant. It is a read-only helper for status questions, incident investigation, and guided reviews. It is not a remote shell and cannot freely change your system.
+The SurvNG Assistant answers questions about your cameras and incidents in plain language. It uses an AI service you choose, such as OpenAI or Google Gemini, with your own API key. Only administrators can use it.
 
 ## What it can do
 
-- Explain health and configuration
-- Search incidents with structured tools
-- Attach the actual incident picture when one exists
-- Visually review a selected incident
-- Build a bounded cross-camera timeline (“trace this incident”)
-- Propose only narrow, camera-scoped motion adjustments that SurvNG itself calculates
+- Tell you whether everything is healthy and which cameras need attention.
+- Find and summarize incidents, for example "people at the gate after 8 pm yesterday".
+- Look at an incident's picture and explain what it shows.
+- Follow an incident across cameras.
+- Make a clip or timelapse export when you ask for one.
+- Suggest small motion-setting changes for one camera, which you can review and apply.
 
-## What it cannot do by default
+It cannot run commands on your server, delete anything, or change a setting without your confirmation.
 
-- Run host commands
-- Delete media
-- Restart services on its own
-- Apply setting changes without your explicit confirmation
-- See credentials, raw stream URLs, or filesystem paths in the evidence it sends
+## Set it up
 
-## Set up AI analysis
+1. Open **Admin → Integrations → AI Provider**.
+2. Check **AI features enabled** and **SurvNG Assistant enabled**.
+3. Choose a **Provider** and paste your **API Key**. For **OpenAI compatible**, also enter the service's **Base URL**.
+4. Enter the **Everyday AI model**, used for quick questions and searches.
+5. Optionally enter a **Detailed analysis model** for picture reviews and harder questions.
+6. Click **Save changes**.
 
-Under **Admin → Detection → AI analysis & assistant**:
+The same provider also powers Motion Audit reviews and the system review.
 
-1. Choose a provider and API key.
-2. Set the everyday model (fast status and routing).
-3. Optionally set a detailed model for harder reviews.
-4. Leave “allow confirmed changes” off until you are comfortable with recommendation apply.
+## Use it
 
-The same provider settings serve Motion Audit image analysis and the assistant.
+1. Click the sparkle button in the corner of any page.
+2. Type a question, or click one of the suggestions. The assistant knows which page, camera or incident you are looking at (shown after **Using**).
+3. Click a picture or link in an answer to open that incident.
 
-### AI incident titles (optional)
+On an incident page, **Ask assistant** opens the assistant about that incident. The bin button starts a new conversation.
 
-**AI incident titles** in the same section is off by default. When it is on,
-the incident page asks the provider to word its title. Only scene facts are
-sent: object labels and whether they are uncertain, camera and zone names,
-moving/stationary state and times relative to the incident start. No images,
-recognized names or identifiers leave SurvNG. Each incident is worded once per
-change, at most once a minute while it is still growing.
+Example questions:
 
-The built-in title (from objects, cameras and zones) appears immediately and
-stays if the option is off, the provider is not configured, or a request fails.
-A failure shows "AI title unavailable" beside the incident time and is logged
-on the server.
+- "Is everything healthy?"
+- "Summarize activity on the driveway since 6 pm."
+- "Analyze this incident."
+- "Trace this incident across cameras."
+- "Create a timelapse of the garden for this morning."
 
-## Example questions
+## Apply a suggested change
 
-- “Which cameras are offline?”
-- “Show person incidents at the gate after 8pm yesterday.”
-- “Visually analyze this incident.”
-- “Trace this incident across cameras.”
-- “Why might EMA backup be firing so often on Driveway?”
+When the assistant suggests a setting change, it shows the current and proposed values. Nothing changes until you confirm.
 
-## Applying a recommendation
+1. Turn on **Allow confirmed changes** under **Admin → Integrations → AI Provider** and save. Leave it off if you only want advice.
+2. In the answer, review the proposed values and click **Apply proposed changes**.
+3. Check the summary and click **Confirm and apply**.
 
-When a visual review suggests a motion setting change:
+SurvNG works out the exact values itself and refuses a suggestion that is out of date.
 
-1. Read the before/after values SurvNG computed.
-2. Enable allow-confirmed-changes if you want apply available at all.
-3. Confirm in the drawer.
-4. SurvNG rejects stale or edited proposals.
+## AI incident titles (optional)
 
-Camera Advisor and Tune-Up follow the same confirm-before-apply idea.
+**AI incident titles**, on the same settings page, is off by default. When it is on, the incident page asks the AI service to word the incident's title. SurvNG sends only scene facts: object types, camera and zone names, whether things moved, times relative to the start, and whether someone was recognized (not who). No pictures or names of people are sent.
 
-## Privacy and retention
+The usual title, built from objects, cameras and zones, shows at once and stays if the option is off or the request fails. A failure shows **AI title unavailable** beside the time.
 
-Assistant chat history in the browser expires after 24 hours of inactivity. Evidence sent to the provider is bounded and redacted. Prefer providers and keys you trust with operational summaries and selected snapshots.
+## Privacy
 
-## Related
+- The AI service receives summaries of your system and, for picture reviews, incident pictures. Choose a provider you trust with them.
+- Passwords, keys, camera stream addresses and file locations are never sent.
+- Your conversation is kept in this browser and cleared after 24 hours without use.
 
-- [Incidents](incidents.md)
-- [Motion & detection](motion-detection.md)
-- [Admin](admin.md)
-- [HTTP API](api.md) (`/api/assistant/chat`)
+More detail: [HTTP API](../http-api.md#motion-intelligence-and-assistant).

@@ -1,11 +1,13 @@
 # Recording frame API
 
-This endpoint is the public arbitrary-time extraction contract. It is separate
-from the incident pipeline's live provisional check and recorded temporal
-refinement. See [Incident evidence data path](incident-evidence-data-path.md)
-for how SurvNG selects and promotes incident evidence internally.
+Endpoints that return single frames from recordings: exact frames at a given
+time, the scrub preview strips the [Timeline](guide/timeline.md) shows while
+you drag, and the frame list and frames behind frame-by-frame stepping. All
+need the `read` scope when API authentication is on. How incidents choose
+their own evidence frames is a separate path, described in
+[Incident evidence data path](incident-evidence-data-path.md).
 
-SurvNG can return a clean recording frame near an arbitrary UTC epoch:
+## Exact frame at a time
 
 ```text
 GET /api/cameras/{camera_id}/recordings/preview.jpg?epoch={unix_seconds}&source=main&width=1280&exact=true
@@ -26,8 +28,7 @@ then omitted. Consumers must not claim exact alignment in that case.
 
 `source` accepts `main` or `live`. `width` accepts 320 through 1920 and keeps
 the recording's aspect ratio. The endpoint returns `404` when the local
-recording index has no segment covering the requested epoch. API authentication,
-when enabled, requires a bearer token with the `read` scope.
+recording index has no segment covering the requested epoch.
 
 Ordinary scrub previews omit `exact=true` and may be reused from a five-second
 cache bucket. Their requested timestamp is reported, but they intentionally do

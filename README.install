@@ -1,15 +1,25 @@
 # SurvNG installation
 
-Pick **one** path. Do not run Docker and `survng.service` on the same cameras at
-the same time.
+Pick one way to install. Do not run the Docker container and a native
+`survng.service` against the same cameras at the same time.
 
 | Install | Guide |
 | --- | --- |
-| Published container image (recommended for a dedicated NVR host) | [README.install.docker.md](README.install.docker.md) |
-| Native Python venv + systemd | [README.install.systemd.md](README.install.systemd.md) |
+| Published container image (recommended for a dedicated recorder host) | [README.install.docker.md](README.install.docker.md) |
+| Native Python virtualenv with systemd | [README.install.systemd.md](README.install.systemd.md) |
 
-Commands in those guides are meant to be pasted in order. Set the variables in
-the first block of the guide you chose, then paste each later block as-is.
+Both guides are meant to be pasted in order. Set the values in the first
+block, then paste each later block as it is.
 
-Related notes: [docs/docker.md](docs/docker.md), [docker/README.md](docker/README.md),
-[docs/storage.md](docs/storage.md), and the [support-bundle guide](README.md#support-bundle).
+After installing, follow [Getting started](docs/guide/getting-started.md) to
+add your first camera.
+
+More detail:
+
+- [docker/README.md](docker/README.md): the container image, its volumes,
+  models, building it yourself, and moving a native install to Docker.
+- [docs/docker.md](docs/docker.md): Docker networking, image tags, upgrades,
+  backups and Docker inside an LXC.
+- [docs/operations.md](docs/operations.md): start options, environment
+  variables, `survngctl status`, the support bundle and hardware acceleration.
+- [docs/storage.md](docs/storage.md): recording disks and media locations.

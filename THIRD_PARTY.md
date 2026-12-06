@@ -64,7 +64,7 @@ license when redistributing the worker dependencies.
 
 ## Model installer image (`survng-model-installer`)
 
-The GHCR tag `ghcr.io/instigatorx/survng:v1.2-model-installer` (see
+The GHCR tag `ghcr.io/instigatorx/survng:v2.1-model-installer` (see
 `Dockerfile.model-installer`) downloads third-party weights at install time.
 It does not ship those weights in the image layer. License summaries:
 `docker/model-installer/THIRD_PARTY_MODELS.md` and `docker/model-installer/NOTICE`.

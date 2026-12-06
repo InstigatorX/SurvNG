@@ -1,100 +1,80 @@
 # Storage retention
 
-SurvNG separates continuous recordings from protected incident media and
-regenerable playback data. Configure at least one media location under
-`media_storage.locations` (often the same path as `storage_dir`). Admin can
-add additional role-aware locations for recordings, snapshots, motion-audit
-evidence, event clips, and exports. Databases, indexes, model packages, and
-transient playback work remain on local application storage.
+This page describes how SurvNG decides which recordings and incident snapshots to delete, and the database cleanup job. It supports the [Recordings & storage](guide/storage.md) guide page. Disk placement is in [Multi-disk media storage](storage.md).
 
-Each location has an immutable ID, filesystem path, accepted media roles,
-reserve percentage, priority, enabled state, and optional mount requirement.
-`balanced` placement chooses the eligible location with the greatest weighted
-free space; `priority` placement prefers the highest-priority eligible
-location. Placement is sticky for a camera/source or media role while that
-location remains writable, so SurvNG does not bounce an active stream between
-filesystems. New writes fail over when a location becomes unavailable or
-reports zero available space. The reserve is a cleanup trigger, never a write
-barrier: recordings, snapshots, clips, and exports remain writable below it.
-Admin reports this state as **Low space · writes continue**, separate from
-full, read-only, or missing storage. Existing indexed media remains readable
-from every configured location.
+## Settings
 
-Media directories are created when a writer needs them, so full or disconnected
-media does not prevent application startup when local application storage is
-available. Recording failures use the watchdog retry; subsequent image saves
-and new export jobs reselect a writable location. An interrupted recording or
-a failed snapshot/export is not reconstructed automatically.
+Admin → Storage & Retention → Retention & Cleanup. Retention changes apply on save and wake the planner; they do not restart cameras or recorders.
 
-The retention worker removes indexed MP4 files inside configured recording-role
-directories and clean incident images inside configured snapshot-role
-directories. Capacity and watermarks are evaluated separately for recording
-filesystems so one full location can be cleaned without treating free space on
-another disk as interchangeable. Snapshot deletion is age-only.
+| Interface label | Configuration key | Default | Meaning |
+| --- | --- | --- | --- |
+| **Monitor storage retention** | `retention.enabled` | `true` | Run the planner and report status |
+| **Automatically remove expired recordings and snapshots** | `retention.automatic_cleanup` | `false` | Apply the plan in the background |
+| **SurvNG storage limit** | `retention.storage_limit_tb` | `13.0` TiB | Quota for indexed continuous recordings across all locations |
+| **Main stream history** | `retention.main_days` | `7` | Days of main-stream recordings |
+| **Substream history** | `retention.live_days` | `21` | Days of substream recordings |
+| **Incident snapshot history** | `retention.snapshot_days` | `1095` | Days of clean incident images |
+| **Start cleanup below** | `retention.minimum_free_percent` | `15` | Free-space percentage that starts capacity cleanup |
+| **Clean back to** | `retention.target_free_percent` | `20` | Free-space percentage capacity cleanup aims for; must exceed the minimum |
+| **Emergency threshold** | `retention.emergency_free_percent` | `5` | Free-space percentage reported as critical; must be below the minimum |
+| (none) | `retention.cleanup_batch_files` | `2000` | Files deleted per batch |
+| **Camera recording retention** (camera Settings tab) | `cameras[].retention.main_days`, `.live_days` | inherit | Per-camera override of either stream's age limit |
 
-It never removes:
+Snapshot age is one global policy.
 
-- event clips, pinned face-reference images, motion-audit images, or databases;
-- a continuous segment still referenced by an incident;
-- an active recording or any segment from the newest five minutes; or
-- files outside the configured recordings directory.
+## What is eligible
 
-Retention combines three limits. A main or substream segment becomes eligible
-when it exceeds that source's age limit. Cleanup also runs when indexed
-continuous recordings exceed the SurvNG storage quota, or when free space on
-the complete storage filesystem falls below the minimum watermark. Free-space
-cleanup continues toward the higher target watermark to avoid repeatedly
-starting and stopping around one threshold.
+A main-stream or substream segment becomes eligible when it is older than its age limit. Capacity cleanup also starts, oldest eligible segments first, when:
 
-The global defaults are seven days for main streams, 21 days for substreams,
-1,095 days for incident snapshots, a 13 TiB continuous-recording quota, cleanup
-below 15% free, a 20% free-space target, and a 5% emergency warning. Cameras
-inherit the stream age limits and can override either value independently.
-Snapshot age is currently one global evidence policy.
+- indexed continuous recordings exceed **SurvNG storage limit**; or
+- a recording filesystem's free space falls to its effective minimum.
 
-Automatic deletion is disabled by default. Admin > General > Storage displays
-the index-only dry-run projection, current growth rate, estimated headroom,
-eligible bytes, and per-camera recording/snapshot usage. **Recalculate** refreshes the plan without
-deleting anything. **Clean Up Now** requires confirmation and starts bounded,
-oldest-first cleanup. Enabling automatic cleanup applies the same guarded plan
-in the background. Low-space notifications from media placement wake this one
-shared worker while saves continue; they never enable automatic deletion.
-During idle periods, lightweight capacity checks run every 10 seconds to catch
-pressure from recorders that keep the same output location. Cleanup signals
-coalesce across cameras. If no eligible data can be reclaimed, pressure retries
-back off from one minute to 15 minutes; operator requests remain immediate.
+Each recording filesystem is evaluated on its own. Its effective minimum is the larger of **Start cleanup below** and the location's cleanup trigger (`reserve_percent`); its effective target is the larger of **Clean back to** and that trigger plus one point. Cleanup continues to the target so it does not start and stop around one threshold.
 
-The worker uses local SQLite recording and event indexes and does not walk
-media directories during normal operation. Legacy event rows without a cached
-image size are reconciled from their known paths in bounded batches. It performs
-the complete storage projection once per day,
-when retention settings change, when an operator requests recalculation, or
-when the free-space watermark is crossed. Lightweight index-driven expiration
-runs every 15 minutes between those projections.
+Incident snapshots are deleted only by age, never for space.
 
-Cleanup deletes a bounded batch, removes successfully deleted or already-missing
-paths from the index, cleans empty date directories, and waits 10 seconds before
-the next batch when a backlog remains. These bounded batches do not block a
-SurvNG restart; shutdown stops between individual files and commits the index
-updates for files already handled. Admin reports the states as `planning`,
-`cleaning`, `waiting`, and `idle`. Storage or database
-errors stop the cycle and are reported in Admin rather than causing an unbounded
-retry loop.
+## What is never deleted
 
-## Operational guidance for multiple locations
+- A continuous segment referenced by an incident, an incident observation or an acquired observation.
+- An active recording, or any segment from the newest five minutes.
+- Event clips, pinned face-reference images, motion-audit images and databases.
+- Files outside the configured recording and snapshot directories.
 
-- Mount every filesystem on the host before starting SurvNG. Enable **Require
-  mount** for network or removable paths so a missing mount cannot silently
-  write into its empty local mountpoint.
-- Give each location a stable path. Existing database rows store verified
-  absolute paths for media outside the legacy root, so changing a mount path
-  requires moving or reconciling that media first.
-- A location may accept one role or several. Keeping recordings on large disks
-  while snapshots and clips use faster storage is supported, as is allowing
-  every role on every location.
-- Removing or disabling a location prevents new placement there. It does not
-  migrate or delete existing media. Keep the path configured until its indexed
-  media has expired or been moved deliberately.
-- Full Maintenance scans inspect snapshot and motion-audit roots across all
-  configured locations. Export cleanup remains governed by export retention;
-  recording cleanup remains governed by recording retention.
+Exports are expired by the export subsystem. Motion-audit images are removed with their audit rows by database cleanup.
+
+## Planning and cleanup
+
+The planner reads the local SQLite recording and event indexes; it does not walk media directories in normal operation.
+
+| Activity | When |
+| --- | --- |
+| Full projection (growth rate, headroom, eligible bytes, per-camera usage) | Daily, when retention settings change, on **Recalculate**, and when a free-space threshold is crossed |
+| Index-driven expiry between projections | Every 15 minutes |
+| Capacity checks while idle | Every 10 seconds, so pressure from a recorder that keeps writing to one location is noticed |
+| Retry when pressure exists but nothing is eligible | Backs off from 1 to 15 minutes |
+
+A media location going below its cleanup trigger also wakes the worker, but never turns on automatic deletion. Signals from many cameras coalesce into one run.
+
+Cleanup deletes a batch (at most `cleanup_batch_files` files, or 10 seconds of work), removes deleted or already-missing paths from the index, removes empty date directories, and waits 10 seconds before the next batch while a backlog remains. A restart is not blocked: shutdown stops between files and commits index updates for files already handled. Storage or database errors stop the cycle and are reported in Admin instead of retrying without bound.
+
+**Clean Up Now** asks for confirmation, then runs the same bounded, oldest-first plan once. Admin and `GET /api/retention/status` report the state as `starting`, `queued`, `planning`, `cleaning`, `waiting`, `idle`, `error` (with the message in `error`) or `stopped`.
+
+## Database cleanup
+
+The same tab has **Database cleanup**, which removes working rows that no incident depends on. Incident-linked rows always stay.
+
+| Interface label | Configuration key | Default | Meaning |
+| --- | --- | --- | --- |
+| (none) | `database_retention.enabled` | `true` | Run the daily job |
+| **Remove unused database rows** | `database_retention.dry_run` (inverted) | dry run on | Off: count only (shown in `./survngctl status`). On: delete |
+| (none) | `database_retention.run_at` | `03:00` | Daily run time, host local time |
+| (none) | `database_retention.interval_hours` | `24` | If the last completed run began longer ago, startup runs a catch-up after about 10 minutes |
+| (none) | `database_retention.empty_discovery_hours` | `24` | Age of empty scene-discovery frames |
+| (none) | `database_retention.activity_days` | `30` | Age of unadmitted activity decisions, their samples and finished candidate jobs |
+| (none) | `database_retention.motion_audit_days` | `30` | Age of motion audits not linked to an incident, with their images |
+
+Changing the policy schedules a run about 10 minutes later; changing only `run_at` moves the next run.
+
+## Repair
+
+**Admin → Storage Maintenance** reconciles the index with the files on disk. **Quick Check** covers recent media and the newest index rows; **Full Scan** walks every configured root and can be cancelled. Repair clears only index rows and media links confirmed missing, plus a small batch of older recording metadata; it never deletes media or incident history, and offline storage never causes valid records to be removed. API: `GET`, `POST` (`{"apply": bool, "full": bool}`) and `DELETE /api/maintenance/storage`.

@@ -1,53 +1,63 @@
 # Cameras
 
-Cameras are the heart of SurvNG. Each camera needs at least a video stream SurvNG can read. Motion notices and a second live stream are optional but helpful.
+This page shows how to add a camera and set up its video, recording and camera alerts. Cameras are managed in **Admin → Cameras**.
 
-## What to collect from the camera
+![Camera settings in Admin](images/admin-cameras.png)
 
-| Setting | Why it matters |
+## What you need from the camera
+
+- A **main stream** address. This is the full-quality video that SurvNG records. It starts with `rtsp://`, `rtsps://`, `http://` or `https://`.
+- A **sub stream** address, if the camera has one. This lighter video makes live view smoother and motion checks cheaper.
+- The camera's user name and password, and ONVIF turned on in the camera's own settings, if you want SurvNG to receive the camera's motion alerts. ONVIF is the standard way cameras report motion and other events.
+
+Many cameras (Reolink, Tapo and others) ship with RTSP and ONVIF switched off. Turn them on in the camera's app or web page first. Use the camera's RTSP or HTTP stream addresses. Links that only work in the camera maker's app or cloud are not supported.
+
+## Add a camera
+
+1. Open **Admin → Cameras** and choose **Add camera**.
+2. On the **Settings** tab, enter a **Name**, the **Main Stream URL** and, if you have one, the **Live/Sub Stream URL**.
+3. To receive camera alerts, tick **Enabled** under **ONVIF**. SurvNG fills **Host**, **Username** and **Password** from the stream address when they are empty; the usual **Port** is 8000, but check your camera.
+4. Choose **Auto-detect** to check that SurvNG can reach the camera's ONVIF service. The result appears on the **Info** tab.
+5. Choose **Save changes** at the bottom of the page. The camera appears on **Live** once its video connects.
+
+**Clone** copies the selected camera's settings into a new one, which saves typing when several cameras are alike. **Remove** takes the camera out of SurvNG as soon as you confirm; it does not delete recordings already saved. **Edit Order** changes the order of the camera list.
+
+## The camera tabs
+
+| Tab | What it holds |
 | --- | --- |
-| Name | Human label in Live, Incidents, and Timeline |
-| Main stream URL | Continuous recording and detailed evidence |
-| Live / sub stream URL | Smooth live view and lighter motion analysis |
-| ONVIF host/port/user/password | Camera-sent motion and person/vehicle notices |
-| Time zone awareness | SurvNG displays times in your configured zone |
+| **Settings** | Name, streams and recording, ONVIF and doorbell, live view framing, HomeKit, and per-camera recording retention |
+| **Motion/Object** | What starts object detection, which detections can become incidents, things that don't move, and Home Assistant/MQTT notifications. See [Motion & detection](motion-detection.md). |
+| **Zones** | Areas of the picture that matter or should be ignored. See [Zones](zones.md). |
+| **Info** | The camera's ID, its current status, recent motion analysis, and the **Auto-detect** result |
 
-SurvNG accepts RTSP, RTSPS, HTTP, and similar FFmpeg-readable URLs. Native proprietary camera URLs that are not RTSP are outside the normal path — use the camera’s RTSP main/sub links.
+## Streams and recording
 
-## Add a camera (GUI)
+- **Record** beside **Main Stream URL** keeps continuous history of the main stream. This is the usual choice.
+- **Record** beside **Live/Sub Stream URL** also keeps a lighter copy of the sub stream, which can be kept for longer.
+- **Fragmented recording segments** makes each recording file readable while it is being written and after an unclean stop, such as a power cut. It applies to new files. Saving this setting reconnects all cameras.
+- **Camera recording retention** sets how many days of main and sub stream history this camera keeps. Leave it empty to use the site setting from [Recordings & storage](storage.md).
 
-1. **Admin → Cameras →** add camera
-2. Fill name and stream URLs
-3. Optionally fill ONVIF fields
-4. Save and wait for the tile to come online on **Live**
+## Doorbells
 
-You can also clone an existing camera when several devices share similar settings.
+If the camera is a doorbell, tick **This camera is a doorbell** under **ONVIF**. A button press then opens an incident, even when nobody is detected. **Doorbell notifications** chooses whether a press always notifies, follows the motion-only rules, or notifies only when a person or other object is found. Many cameras send doorbell events without having a button, so tick this only on real doorbells.
 
-## Probe before you commit
+## Live view framing and lens
 
-Admin can probe camera capabilities. Use that when you are unsure which ONVIF port or stream path a vendor expects.
+**Live view framing** changes only how the camera looks on **Live**. Recordings and detection are unchanged.
 
-## Reolink notes
+- **Tile fill** crops the picture to fill its tile, or fits the whole picture inside it.
+- **Focus** and **Display zoom** choose which part of a cropped picture stays in view.
+- **Picture shape** under **Lens** is for unusual lenses. Choose **Round fisheye** for a camera that sends a round 180° picture, or **Wide panorama strip** for a stitched wide strip. Live view and Timeline then show a flattened picture you can drag to look around.
 
-Many Reolink cameras expose RTSP and ONVIF after you enable them in the camera’s network settings. Event topic names vary by model and firmware. SurvNG logs raw ONVIF topics and treats topics containing words like `motion`, `person`, or `vehicle` as useful triggers.
+## Start and stop a camera
 
-If ONVIF notices are missing or flaky, set that camera’s motion behavior to **EMA only**.
+On **Live**, a camera's controls include **Stop camera**, **Stop recording** and **Stop detection** (and their **Start** versions). Stopping recording pauses new history; it does not delete what is already saved. With Home Assistant connected, the same switches appear there. See [Integrations](integrations.md).
 
-## Main vs live streams
+## Tips
 
-- Record the **main** stream for history.
-- Watch the **sub** stream live when it looks good enough.
-- After motion, SurvNG may use a fresh live frame for a quick check, then refine with high-resolution frames from the main recording.
+- If live view works but recordings look poor, check that the main stream address is the high-resolution one.
+- If a camera's motion alerts are missing or unreliable, set its **What starts object detection?** to **EMA only**. See [Motion & detection](motion-detection.md).
+- To pair a camera with Apple Home, see [HomeKit](homekit.md).
 
-Technical path: [Incident evidence data path](../incident-evidence-data-path.md).
-
-## Camera power and recording toggles
-
-You can start/stop a camera’s capture or recording from Admin controls and, when MQTT is enabled, from Home Assistant. Stopping recording pauses history for that camera; it does not delete what was already saved.
-
-## Related
-
-- [Getting started](getting-started.md)
-- [Motion & detection](motion-detection.md)
-- [Zones](zones.md)
-- [Integrations](integrations.md)
+**More detail:** [Cameras and ONVIF reference](../cameras-and-onvif.md) · [Configuration application](../configuration-application.md)

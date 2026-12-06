@@ -1,56 +1,44 @@
 # Welcome to SurvNG
 
-SurvNG watches your cameras, keeps continuous video history, and helps you find the moments that matter — in a browser on your computer or phone.
+SurvNG records your network cameras, tells you when something real happens, and helps you find it again later. It runs on your own computer; your video stays there. You use it from a browser on a computer or phone.
 
-![SurvNG Live command center](images/live-command-center.png)
+![SurvNG Live view](images/live-command-center.png)
 
-## Table of contents
+## Start here
 
-### Start here
+- [Concepts](concepts.md): the words used in SurvNG
+- [Getting started](getting-started.md): add your first camera and check it records
 
-1. [Concepts](concepts.md) — terms used throughout SurvNG
-2. [Getting started](getting-started.md) — open the app, add a camera, confirm recording
+## Everyday use
 
-### Workspaces
+- [Live view](live.md): watch your cameras now
+- [Incidents](incidents.md): review what happened
+- [Timeline](timeline.md): scrub through recorded video
+- [Exports](exports.md): save and download clips
+- [Search](search.md): find something by describing it
+- [Property](property.md): see your cameras on a map of the property
+- [People](people.md): name the faces SurvNG has seen
+- [Classifier](classifier.md): teach SurvNG kinds of vehicle, such as delivery vans
 
-3. [Live view](live.md) — what is happening right now
-4. [Property](property.md) — bird's-eye coverage of the home
-5. [Incidents](incidents.md) — activity SurvNG kept for review
-6. [Timeline & exports](timeline.md) — scrub recorded video and save clips
-7. [Search](search.md) — find activity with filters, a short description, or Find similar
-8. [People](people.md) — label upper-body crops for this install's face detector
-9. [Admin](admin.md) — configure cameras, detection, storage, and health
+## Setting up
 
-### Configuration topics
+- [Admin](admin.md): a map of the settings
+- [Cameras](cameras.md): connect cameras
+- [Motion & detection](motion-detection.md): decide what counts as activity
+- [Zones](zones.md): focus on, or ignore, parts of the picture
+- [Recordings & storage](storage.md): how long video is kept
+- [Weather](weather.md): the weather and radar tile on Live
+- [AI assistant](assistant.md): ask questions in plain language
+- [Integrations](integrations.md): Home Assistant, MQTT and other tools
+- [HomeKit](homekit.md): show cameras in Apple Home
+- [Access](access.md): sign-in, users and HTTPS
+- [Reverse proxy](reverse-proxy.md): reach SurvNG safely from outside your home
+- [Troubleshooting](troubleshooting.md): when something does not work
 
-10. [Cameras](cameras.md) — connect streams and camera motion notices
-11. [Motion & detection](motion-detection.md) — when SurvNG looks closer at a frame
-12. [Zones](zones.md) — watch the parts of the picture that matter
-13. [Recordings & storage](storage.md) — how long video is kept and where it lives
-14. [AI assistant](assistant.md) — ask questions about health and incidents
-15. [Integrations](integrations.md) — Home Assistant, MQTT, API tokens, and Grok Bot
-16. [Access](access.md) — sign-in roles and HTTPS certificates
-17. [Reverse proxy](reverse-proxy.md) — nginx, trusted proxies, and internet exposure
-18. [HTTP API](api.md) — endpoints, authentication, and examples
+## Technical detail
 
-## Related technical notes
+The guide keeps to what you see and do. Settings, limits, APIs and how things work inside are in the [Technical addendum](addendum.md).
 
-- [Motion triggers and validation](../adaptive-motion.md)
-- [Multi-disk media storage](../storage.md)
-- [Storage retention](../storage-retention.md)
-- [Smart Search model packages](../semantic-search.md)
-- [Docker installation](../docker.md)
-- [Configuration application boundaries](../configuration-application.md)
-- [Training samples API](../training-api.md)
-- [Recording frame API](../recording-frame-api.md)
-- [Incident evidence data path](../incident-evidence-data-path.md)
+## Opening this guide
 
-## Open this guide in SurvNG
-
-When SurvNG is running, open **Help** in the left navigation, or go to:
-
-```text
-http://YOUR-SERVER:8088/survng/help
-```
-
-Replace the host and path if you use a different address or `base_path`.
+In SurvNG, open the account menu at the top right and select **Help** (on a phone, tap **More**, then **Help**), or open `http://YOUR-SERVER:8088/survng/help` (change the address if yours differs).

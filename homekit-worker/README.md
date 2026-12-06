@@ -6,7 +6,7 @@ Real-camera HomeKit is disabled by default. QSV HEVC passes full-GOP temporal
 qualification at all advertised tiers, and Gate Wi-Fi LIVE is hardware-confirmed
 with timestamp-paced RTP. Software fallback requires per-camera opt-in and the
 same temporal qualification. The complete hardware acceptance gate remains unverified.
-See [implementation status](../docs/homekit-implementation.md) for architecture,
+See [implementation status](../docs/engineering/homekit-implementation.md) for architecture,
 validation and remaining qualification.
 
 The lab implements separately controlled local SRTP, remote WebRTC/SFrame,
@@ -286,5 +286,5 @@ require acceptance.
    SDP, SRTP keys, SFrame keys, or full HAP diagnostic dumps.
 
 Do not move production cameras onto this worker until these checks pass. The
-remaining native-integration work is tracked in `docs/homekit-implementation.md`
+remaining native-integration work is tracked in `docs/engineering/homekit-implementation.md`
 at the repository root.

@@ -196,7 +196,7 @@ class DockerPackagingTest(unittest.TestCase):
         self.assertIn("No SurvNG Git checkout is required", text)
         self.assertIn("raw.githubusercontent.com/InstigatorX/SurvNG", text)
         self.assertIn("--native", text)
-        self.assertIn("survng:v1.2-model-installer", text)
+        self.assertIn("survng:v2.1-model-installer", text)
         self.assertIn("--lxc", text)
         self.assertIn("apparmor=unconfined", text)
         self.assertIn("download.pytorch.org/whl/cpu", text)
@@ -455,6 +455,124 @@ class DockerPackagingTest(unittest.TestCase):
         self.assertIn("vehicle-reid-0001", models_doc.read_text(encoding="utf-8"))
         self.assertIn("ONNX", models_doc.read_text(encoding="utf-8"))
         self.assertIn("ArcFace", models_doc.read_text(encoding="utf-8"))
+
+
+    def _lxc_installer_text(self) -> str:
+        return (ROOT / "scripts" / "install-ubuntu-lxc.sh").read_text(encoding="utf-8")
+
+    def test_lxc_installer_unit_starts_the_guarded_entrypoint(self) -> None:
+        text = self._lxc_installer_text()
+        readme = (ROOT / "README.install.systemd.md").read_text(encoding="utf-8")
+
+        def exec_start(source: str) -> str:
+            lines = [line for line in source.splitlines() if line.startswith("ExecStart=${SURVNG_ROOT}")]
+            self.assertEqual(len(lines), 1, lines)
+            return lines[0]
+
+        unit_exec = exec_start(text)
+        self.assertIn("/.venv/bin/python -m survng.app --host 0.0.0.0 --port 8088", unit_exec)
+        self.assertNotIn("uvicorn", unit_exec)
+        self.assertEqual(unit_exec, exec_start(readme))
+        self.assertIn("Environment=SURVNG_OBSERVABILITY_SOCKET=/run/survng/observability.sock", text)
+        self.assertIn("Restart=on-failure", text)
+        self.assertNotIn("SURVNG_ALLOW_OPEN_BIND=1\n", text.split("[Service]")[-1].split("EOF")[0])
+        self.assertIn('listen: "127.0.0.1:8554"', text)
+        # The health check follows the configured scheme and port.
+        self.assertNotIn("http://127.0.0.1:8088", text)
+        self.assertIn('health_url="${web_scheme}://127.0.0.1:${web_port}/api/health"', text)
+        self.assertIn("bootstrap.token", text)
+
+    def test_lxc_installer_defaults_to_current_release(self) -> None:
+        text = self._lxc_installer_text()
+        self.assertIn('SURVNG_GIT_BRANCH="${SURVNG_GIT_BRANCH:-v2.1}"', text)
+        self.assertIn("raw.githubusercontent.com/InstigatorX/SurvNG/v2.1/scripts/install-ubuntu-lxc.sh", text)
+        self.assertIn("(default: v2.1)", text)
+        self.assertNotRegex(text, r"\bv1\.\d")
+        self.assertIn('remote set-branches --add origin "$SURVNG_GIT_BRANCH"', text)
+
+    def test_lxc_installer_refuses_sign_in_off_before_changing_the_install(self) -> None:
+        text = self._lxc_installer_text()
+        start = "<<'PREFLIGHT_SIGN_IN' || preflight_status=$?\n"
+        self.assertEqual(text.count(start), 1)
+        # The preflight runs before the checkout, pip install and frontend build.
+        preflight_at = text.index(start)
+        for step in ('log "Checking out', "pip\" install -r", "npm run build"):
+            self.assertLess(preflight_at, text.index(step), step)
+        self.assertLess(text.index("unit_open_bind=\"$(systemctl show"), preflight_at)
+        snippet = text.split(start, 1)[1].split("\nPREFLIGHT_SIGN_IN\n", 1)[0]
+        self.assertNotIn("survng", snippet)  # needs only the standard library
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "preflight.py"
+            script.write_text(snippet, encoding="utf-8")
+            config = Path(tmpdir) / "config.json"
+
+            def run(raw: object | str, open_bind: str = "") -> int:
+                config.write_text(raw if isinstance(raw, str) else json.dumps(raw), encoding="utf-8")
+                result = subprocess.run(
+                    [sys.executable, "-I", str(script), str(config), open_bind],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return result.returncode
+
+            self.assertEqual(run({}), 3)
+            self.assertEqual(run({"web_auth": {"enabled": False}, "api_auth": {"enabled": False}}), 3)
+            self.assertEqual(run({"web_auth": {"enabled": "false"}}), 3)
+            self.assertEqual(run({"web_auth": {"enabled": True}}), 0)
+            self.assertEqual(run({"api_auth": {"enabled": True}}), 0)
+            self.assertEqual(run({"web_auth": {"enabled": "true"}}), 0)
+            self.assertEqual(run({}, open_bind="1"), 0)
+            self.assertEqual(run({}, open_bind="0"), 3)
+            self.assertEqual(run("{not json"), 2)
+            self.assertEqual(run([]), 2)
+
+            example = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
+            self.assertEqual(run(example), 3)
+
+    def test_lxc_installer_config_step_turns_on_sign_in_and_checks_bind_policy(self) -> None:
+        text = self._lxc_installer_text()
+        start = "<<'PREPARE_CONFIG' || config_status=$?\n"
+        self.assertEqual(text.count(start), 1)
+        snippet = text.split(start, 1)[1].split("\nPREPARE_CONFIG\n", 1)[0]
+        environ = {key: value for key, value in os.environ.items() if key != "SURVNG_ALLOW_OPEN_BIND"}
+        environ["PYTHONPATH"] = str(ROOT)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "prepare_config.py"
+            script.write_text(snippet, encoding="utf-8")
+
+            def run(config: Path, new_config: str, enable: str, open_bind: str = "") -> int:
+                result = subprocess.run(
+                    [sys.executable, str(script), str(config), new_config, enable],
+                    env={**environ, "SURVNG_ALLOW_OPEN_BIND": open_bind},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return result.returncode
+
+            fresh = Path(tmpdir) / "fresh" / "config.json"
+            fresh.parent.mkdir()
+            initialize_config(ROOT / "config.example.json", fresh, storage_dir="/srv/survng/media")
+            self.assertEqual(run(fresh, "1", "0"), 0)
+            config = load_config(fresh)
+            self.assertTrue(config.web_auth.enabled)
+            self.assertEqual(config.database_dir, "/var/lib/survng/database")
+            self.assertEqual(config.recording_index_dir, "/var/lib/survng/recording-index")
+            self.assertEqual(stat.S_IMODE(fresh.stat().st_mode), 0o600)
+
+            existing = Path(tmpdir) / "existing" / "config.json"
+            existing.parent.mkdir()
+            initialize_config(ROOT / "config.example.json", existing, storage_dir="/srv/survng/media")
+            before = existing.read_text(encoding="utf-8")
+            self.assertEqual(run(existing, "0", "0"), 3)
+            self.assertEqual(run(existing, "0", "0", open_bind="1"), 0)
+            self.assertEqual(existing.read_text(encoding="utf-8"), before)
+            self.assertEqual(run(existing, "0", "1"), 0)
+            self.assertTrue(load_config(existing).web_auth.enabled)
+            self.assertEqual(load_config(existing).database_dir, "")
 
 
 if __name__ == "__main__":

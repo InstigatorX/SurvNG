@@ -3949,7 +3949,10 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     }
   }
 
-  async function waitForUpdatedInstance(previousInstance) {
+  // Resolves to { restarted: true } once a new process answers (the page
+  // reloads), { error } when the job ends without a restart, or
+  // { restarted: false } after the deadline.
+  async function waitForUpdatedInstance(previousInstance, branch) {
     const deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
       await new Promise((resolve) => window.setTimeout(resolve, 2_000));
@@ -3957,14 +3960,32 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         const statusResponse = await fetch(`/api/system/status?update_check=${Date.now()}`, { cache: "no-store" });
         if (!statusResponse.ok) continue;
         const status = await statusResponse.json();
-        if (previousInstance && String(status.instance_id || "") === previousInstance) continue;
+        if (previousInstance && String(status.instance_id || "") === previousInstance) {
+          // The old process still answers. "restarting" is published just
+          // before the restart is requested, and the request can still be
+          // refused or abandoned; the job then says what to do instead.
+          const params = new URLSearchParams({ refresh_remote: "false" });
+          if (branch) params.set("branch", branch);
+          const jobResponse = await fetch(`/api/system/update?${params.toString()}`, { cache: "no-store" });
+          if (!jobResponse.ok) continue;
+          const latest = await jobResponse.json();
+          const jobStatus = latest?.status || latest?.job?.status;
+          if (jobStatus === "restart_required" || jobStatus === "failed") {
+            setProductUpdate(latest);
+            return {
+              error: latest?.job?.error
+                || (jobStatus === "failed" ? "Product update failed." : "Update installed. Restart SurvNG to finish."),
+            };
+          }
+          continue;
+        }
         window.location.reload();
-        return true;
+        return { restarted: true };
       } catch {
         // Expected while SurvNG restarts after applying the update.
       }
     }
-    return false;
+    return { restarted: false };
   }
 
   async function applyProductUpdate() {
@@ -4001,8 +4022,9 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         const latest = await loadProductUpdate(false, targetBranch);
         const jobStatus = latest?.status || latest?.job?.status;
         if (jobStatus === "restarting") {
-          const restarted = await waitForUpdatedInstance(previousInstance);
-          if (!restarted) setProductUpdateError("Update applied, but SurvNG is taking longer than expected to come back. Refresh this page shortly.");
+          const outcome = await waitForUpdatedInstance(previousInstance, targetBranch);
+          if (outcome.error) setProductUpdateError(outcome.error);
+          else if (!outcome.restarted) setProductUpdateError("Update applied, but SurvNG is taking longer than expected to come back. Refresh this page shortly.");
           return;
         }
         if (jobStatus === "complete") {
@@ -4011,6 +4033,11 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         }
         if (jobStatus === "failed") {
           throw new Error(latest?.job?.error || latest?.message || "Product update failed.");
+        }
+        if (jobStatus === "restart_required") {
+          // Installed, but SurvNG could not restart itself; reloading would show the old version.
+          setProductUpdateError(latest?.job?.error || "Update installed. Restart SurvNG to finish.");
+          return;
         }
       }
       setProductUpdateError("Update is taking longer than expected. Check Admin → Logs, then refresh.");
@@ -4570,8 +4597,8 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
               <summary>Association tuning</summary>
               <div className="detection-field-grid advanced-tracking-grid">
                 <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.enabled ?? true} onChange={(event) => updateConfig(["detector", "tracking", "enabled"], event.target.checked)} /><span>Enable core tracking</span><small>Runs after recorded confirmation. Use it for cover selection and review overlays, not to catch more incidents. Disable if this hardware cannot sustain the extra detector work.</small></label>
-                <div className="detection-settings-subhead"><strong>Production tracker</strong><small>Sparse Identity is the promoted production default for identity retention testing. Hybrid remains available. Compare still evaluates both offline.</small></div>
-                <label>Tracker implementation<select value={config.detector?.tracking?.implementation ?? "survng_sparse_identity"} onChange={(event) => updateConfig(["detector", "tracking", "implementation"], event.target.value)}><option value="survng_sparse_identity">Sparse Identity (production)</option><option value="survng_hybrid">Hybrid</option></select><small>Applies on config reload for new tracking sessions.</small></label>
+                <div className="detection-settings-subhead"><strong>Production tracker</strong><small>Sparse Identity is the default and extends Hybrid for identity retention. Hybrid remains available.</small></div>
+                <label>Tracker implementation<select value={config.detector?.tracking?.implementation ?? "survng_sparse_identity"} onChange={(event) => updateConfig(["detector", "tracking", "implementation"], event.target.value)}><option value="survng_sparse_identity">Sparse Identity (default)</option><option value="survng_hybrid">Hybrid</option></select><small>Applies on config reload for new tracking sessions.</small></label>
                 <label>Retention profile<select value={config.detector?.tracking?.tracking_profile ?? "default"} onChange={(event) => updateConfig(["detector", "tracking", "tracking_profile"], event.target.value)}><option value="default">Default</option><option value="person_retention">Person retention</option></select><small>Person retention raises lost-track grace floors and enables entity relink. Enable person ReID separately.</small></label>
                 <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.entity_relink_enabled ?? false} onChange={(event) => updateConfig(["detector", "tracking", "entity_relink_enabled"], event.target.checked)} /><span>Entity relink after long gaps</span><small>Assigns a durable entity ID to a new tracklet after long-gap ReID recovery without pretending the trajectory stayed continuous.</small></label>
                 <label>Confirm after detections<input type="number" min="1" max="10" step="1" value={config.detector?.tracking?.min_confirmations ?? 2} onChange={(event) => updateConfig(["detector", "tracking", "min_confirmations"], Number(event.target.value))} /><small>New objects found during an active session need this many matching observations. Incident-starting objects have already passed the event-frame confirmation above.</small></label>
@@ -4758,7 +4785,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
             aside={<label className="check-field"><input type="checkbox" checked={config.detector?.face_recognition_enabled ?? false} onChange={(event) => updateConfig(["detector", "face_recognition_enabled"], event.target.checked)} aria-label="Face detection enabled" /> Enabled</label>}
           >
             <div className="detection-field-grid">
-              <label className="wide-field">Face detector model<input value={config.detector?.face_detection_model_path || ""} onChange={(event) => updateConfig(["detector", "face_detection_model_path"], event.target.value)} placeholder="face_detector/model.xml" /><small>OpenVINO XML. Score a candidate on People before replacing a model that is already running.</small></label>
+              <label className="wide-field">Face detector model<input value={config.detector?.face_detection_model_path || ""} onChange={(event) => updateConfig(["detector", "face_detection_model_path"], event.target.value)} placeholder="face_detector/model.xml" /><small>OpenVINO XML for this pipeline only. Face capture above uses YuNet.</small></label>
               <label>Face detector device<select value={config.detector?.face_recognition_device || "AUTO"} onChange={(event) => updateConfig(["detector", "face_recognition_device"], event.target.value)}>
                 {deviceOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select></label>

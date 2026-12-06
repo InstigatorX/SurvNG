@@ -3,6 +3,10 @@
 An incident is a durable episode of observed activity, potentially spanning
 multiple cameras. Scene membership, evidence certainty, and notification policy
 are independent. An object outside an alert zone remains part of the scene.
+This page covers how evidence is acquired, stored and served. The rules an
+administrator tunes (zones, stationary objects, the parked-car double-check,
+review verdicts, thumbnails) are summarised in [Incident rules](incident-rules.md);
+the guide page is [Incidents](guide/incidents.md).
 
 ## Acquisition and evidence
 
@@ -53,7 +57,7 @@ established. The establishment policy is separate from alert eligibility:
 `alert_eligible` is not the gate. The snapshot records zone name, enabled state,
 behavior, polygon, object classes, and depth band, plus `require_incident_zone`.
 Replay uses that snapshot. Later zone edits do not rewrite a decision already
-recorded for an episode, and historical import does not apply today's zones.
+recorded for an episode.
 
 An enabled Ignore zone wins where it overlaps an incident zone, including by
 object class and by a depth band on an Ignore zone. A depth band on an incident
@@ -78,7 +82,6 @@ when the snapshotted policy ignores stationary presence and enforcement is on
 without that policy, or with presence set to activity, shadow, or off, keeps
 its recorded meaning. Cross-camera association uses the
 same rule: the camera being admitted needs its own zone-eligible activity.
-Decisions recorded before this policy remain as recorded.
 
 A supported decision whose every supporting box is an undecided (or unstamped)
 non-person box at the place of a parked subject the scene memory has known long
@@ -246,7 +249,8 @@ one of `label`, `associate`, `separate`, `merge`, or `split`. Merge also require
 expected revisions for its source incidents. Conflicts return 409. The existing
 API security boundary requires admin scope for these mutations.
 
-Review verdicts are operator feedback, not evidence. `PUT
+Review verdicts are operator feedback, not evidence (their meaning is in
+[Incident rules](incident-rules.md#review-marks)). `PUT
 /api/incidents/{incident_id}/review` with `{"verdict": "reviewed" | "keep" |
 "nothing_here" | null}` records or clears one verdict per incident in
 `scene_incident_reviews`, with the incident revision it was given at; `GET` on the
@@ -290,9 +294,6 @@ size and position are not retained after the fact:
   after ten minutes and records only in the `camera_rescue` and `adaptive`
   trigger modes.
 
-Retaining that data would mean a new motion-history writer, which was out of
-scope.
-
 Tracking owns the cover first. The pass waits while recorded tracking is
 queued or running, and skips an episode whose cover tracking promoted.
 Tracking replaces a cover the pass promoted only with a materially better
@@ -306,33 +307,13 @@ decisions. It contains representative evidence per object; full frame history is
 available from canonical detail. The outbox holds one pending marker per
 changed incident; the incident lifecycle builds the newest snapshot at
 publication time, so superseded revisions are coalesced rather than replayed,
-and acknowledges only after successful delivery. MQTT is a
-transport; it no longer constructs incidents. Consumers deduplicate by incident
+and acknowledges only after successful delivery. MQTT is only a
+transport; it does not construct incidents. Consumers deduplicate by incident
 ID and revision. A crash after delivery but before acknowledgment may replay a
 revision. Historical identity enrichment does not emit a new alert.
 
-## Migration, retention and rollout
+## Scope of "all objects"
 
-Startup imports retained event evidence in bounded transactions, including
-previously excluded objects and retained legacy track histories. Track-level
-confidence is explicitly identified as a summary when original per-frame scores
-were not retained. A versioned, silent upgrade also repairs earlier partial imports.
-Migration is resumable and emits no historical
-notifications. Legacy coverage is marked historical because discarded frames
-cannot be reconstructed. Historical semantic/appearance work follows the
-existing worker budgets; migration does not bulk-reanalyze video.
-
-Existing discovery-created incidents without retained establishment evidence are
-marked unconfirmed and removed from the ordinary incident feed. Their IDs, links,
-inventory and correction history remain available. Reclassification records an
-auditable correction and creates a completed historical review record in
-Observations; it schedules no video work and does not reconstruct object membership.
-
-The schema additions preserve event records and old links. Deploy with a database
-backup and validate migrations on a copy before service cutover. The previous
-application can still read its event tables for rollback; preserve the new scene
-tables so a later cutover does not lose operator corrections.
-
-“All objects” means all retained detector observations in analyzed evidence.
-Sampling, unavailable recordings and detector uncertainty remain visible; SurvNG
-does not claim to recognize every physical object.
+"All objects" means all retained detector observations in analyzed evidence.
+Sampling, unavailable recordings and detector uncertainty remain visible;
+SurvNG does not claim to recognize every physical object.

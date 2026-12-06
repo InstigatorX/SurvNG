@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Camera, Crop, Radio } from "lucide-react";
 import { liveFramingStyle, normalizedLiveFraming } from "../liveFraming.mjs";
 import { appUrl } from "../shared/api.js";
-import { clearMaskedUrlPassword, clearMaskedSecret, secretInputValue, secretInputHint } from "../shared/secrets.js";
+import { clearMaskedUrlPassword, clearMaskedSecret, secretInputValue, secretInputHint, secretUrlDisplayValue, secretUrlEdit, secretUrlHint } from "../shared/secrets.js";
 import { uniqueCameraId } from "../shared/cameras.js";
 
 export function defaultCamera(cameras, seed = {}) {
@@ -59,6 +59,43 @@ export function defaultCamera(cameras, seed = {}) {
   };
 }
 
+// A stream URL whose saved password (sent as SECRET_PLACEHOLDER) shows as
+// bullets. The stored value keeps the placeholder so the server restores the
+// saved password; typing into the bullets replaces it, and only bullets that
+// came from the shown value's masks (not ones the person types) can stand for
+// a saved secret. When that mapping changes the text under the caret, the
+// caret is put back where the person was typing instead of jumping to the end
+// of the controlled input.
+function SecretUrlInput({ id, value, onChange }) {
+  const input = useRef(null);
+  const caret = useRef(null);
+  const display = secretUrlDisplayValue(value);
+  const hint = secretUrlHint(value);
+  useLayoutEffect(() => {
+    const element = input.current;
+    const position = caret.current;
+    caret.current = null;
+    if (position === null || !element || element.ownerDocument.activeElement !== element) return;
+    element.setSelectionRange(position, position);
+  });
+  const change = (event) => {
+    const element = event.target;
+    const edit = secretUrlEdit(element.value, element.selectionStart, value);
+    if (edit.display !== element.value) {
+      // Write the mapped text now so React's controlled-value check finds the
+      // DOM already in step (even when the stored value did not change).
+      element.value = edit.display;
+      element.setSelectionRange(edit.caret, edit.caret);
+      caret.current = edit.caret;
+    }
+    onChange(edit.value);
+  };
+  return <>
+    <input ref={input} id={id} value={display} spellCheck={false} autoComplete="off" aria-describedby={hint ? `${id}-hint` : undefined} onChange={change} />
+    {hint ? <small id={`${id}-hint`} className="settings-help">{hint}</small> : null}
+  </>;
+}
+
 export function CameraStreamsEditor({ camera, onChange }) {
   return <section className="sub-panel camera-stream-panel" aria-labelledby={`camera-stream-title-${camera.id}`}>
     <h3 id={`camera-stream-title-${camera.id}`} className="section-heading-with-icon"><Camera size={16} />Streams</h3>
@@ -68,14 +105,14 @@ export function CameraStreamsEditor({ camera, onChange }) {
           <label htmlFor={`main-stream-${camera.id}`}>Main Stream URL</label>
           <label className="stream-record-toggle"><input type="checkbox" checked={camera.record} onChange={(event) => onChange(["record"], event.target.checked)} /> Record</label>
         </div>
-        <input id={`main-stream-${camera.id}`} value={camera.stream_url || ""} onChange={(event) => onChange(["stream_url"], event.target.value)} />
+        <SecretUrlInput id={`main-stream-${camera.id}`} value={camera.stream_url} onChange={(value) => onChange(["stream_url"], value)} />
       </div>
       <div className="stream-field">
         <div className="stream-field-head">
           <label htmlFor={`sub-stream-${camera.id}`}>Live/Sub Stream URL</label>
           <label className="stream-record-toggle"><input type="checkbox" checked={camera.record_sub || false} onChange={(event) => onChange(["record_sub"], event.target.checked)} /> Record</label>
         </div>
-        <input id={`sub-stream-${camera.id}`} value={camera.live_stream_url || ""} onChange={(event) => onChange(["live_stream_url"], event.target.value)} />
+        <SecretUrlInput id={`sub-stream-${camera.id}`} value={camera.live_stream_url} onChange={(value) => onChange(["live_stream_url"], value)} />
       </div>
       <div className="stream-field">
         <label className="stream-record-toggle" title="Same files and segment length; each segment stays readable while it is being written and after an unclean stop. Applies to new segments. Saving this reloads all cameras, like changing Record."><input type="checkbox" checked={camera.recording_fragmented || false} onChange={(event) => onChange(["recording_fragmented"], event.target.checked)} /> Fragmented recording segments</label>

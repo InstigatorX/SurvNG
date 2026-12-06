@@ -1,101 +1,72 @@
-# Configuration application boundaries
+# Configuration application
 
-SurvNG applies saved configuration at the narrowest runtime boundary that owns
-the changed setting. The `PUT /api/config` response reports `apply_mode`,
-`camera_workers_restarted`, `subsystems_restarted`, and `hot_updated` so the UI
-can explain what was interrupted.
+This page explains what happens when Admin settings are saved: which changes apply in place, which restart one subsystem or camera, and which reload all cameras. It supports the [Admin](guide/admin.md) guide page.
 
-## Hot-applied settings
+SurvNG applies each saved change at the narrowest part of the running service that owns it. The `PUT /api/config` response says what happened:
 
-These settings do not restart cameras, ONVIF subscriptions, capture, or
-recording processes:
+| Field | Meaning |
+| --- | --- |
+| `apply_mode` | `unchanged`, `hot` (applied in place), `targeted` (some subsystems or cameras restarted), `manager_reload` (all cameras reloaded), `restart_pending` or `restart_required` (saved; the process must restart to apply it) |
+| `hot_updated` | Settings applied in place |
+| `subsystems_restarted` | For example `recorders`, `mqtt`, `semantic_search`, `speech`, `tracking_sessions`, `object_inference`, `face_inference`, `reid_inference`, `depth_inference`, or `camera:<id>` |
+| `camera_workers_restarted`, `camera_ids_restarted` | Whether, and which, camera workers restarted |
 
-- property bird's-eye image metadata and camera or zone placement;
-- web base path and incident-thumbnail display;
-- incident-thumbnail object crop/zoom mode and zoom factor;
-- event-clip before/after windows;
-- playback-cache size, age, and finalized-recording prewarming;
-- AI motion-review provider settings;
-- system-review cadence and automatic classes; and
-- recording-retention policy and per-camera retention overrides.
+## Applied in place
 
-Retention changes wake the index-driven planner. They do not reconstruct the
-recorder or camera workers.
+These do not restart cameras, ONVIF subscriptions, capture or recording:
 
-## Targeted subsystem restarts
+- recording retention, per-camera retention and database retention;
+- incident confidence, confirmation, refinement and the site's incident eligibility;
+- stationary-object settings, site-wide and per camera;
+- motion threshold values such as sensitivity, visual backup safeguards, double-check and borderline rescue, and **Simultaneous EMA cameras**;
+- live view framing and lens, per-camera incident notifications, HomeKit, weather, the property view;
+- event-clip windows, incident thumbnail display, playback cache, image storage format;
+- sign-in, API tokens, trusted proxies, the AI provider, system review and integration notifications.
 
-MQTT changes replace only the MQTT client, network loop, and command worker.
-Recorder engine changes (`ffmpeg_path`, hardware acceleration, and segment
-duration) fence the recorder watchdog and restart only FFmpeg recorder
-processes. Camera capture and ONVIF workers remain active.
+HTTPS settings are saved without restarting cameras, but take effect only when SurvNG restarts (**Restart with HTTPS** under **Admin → Users & Access → HTTPS certificates**).
 
-A dedicated `RecordingLifecycle` owns stale-process cleanup, indexer/watchdog
-startup, terminal teardown, and recorder-engine cutover. A failed targeted
-cutover restores the prior FFmpeg settings and desired per-camera recorder
-state before surfacing the error, so configuration persistence cannot leave a
-partially replaced recording generation behind.
+Zone edits are saved through `PUT /api/config/cameras/{id}/zones` and applied to the running camera without a restart. Saving the camera order does not restart anything either.
 
-A stable `MqttLifecycle` publisher owns MQTT client generations. Camera
-admission and event producers retain that stable identity during a broker
-configuration change, eliminating publication through a retired client. A
-targeted cutover requires the prior command and telemetry workers to quiesce,
-uses strict setup validation for the replacement, and restores the prior
-generation if replacement startup fails.
+## Targeted restarts
 
-Runtime camera power, recording, and detection preferences are owned by one
-`CameraControlService`. It atomically persists desired state before applying a
-command, rolls memory state back when persistence fails, serializes recorder
-cutovers against API and MQTT commands, and rejects new commands once shutdown
-begins. Full-manager replacement transfers one immutable preference snapshot to
-the candidate generation; a fresh process intentionally starts all controls on
-instead of loading stale automation state from the prior process.
+| Change | What restarts |
+| --- | --- |
+| Hardware acceleration or recording segment length | FFmpeg recorder processes only; refused while a media export is running |
+| MQTT | The MQTT client and its workers |
+| Smart Search | The semantic search generation |
+| Speech, site-wide or per camera | Speech listeners |
+| Object model, backend, output format, input layout or labels | Object detector workers and tracking sessions |
+| Object device or worker count | Object detector workers |
+| Face engine settings | The face inference worker |
+| ReID models, devices or vehicle labels | The ReID worker |
+| Depth distance range, incident distance limit or heatmap | The depth worker |
+| Compiled model cache | All inference workers |
+| Tracking settings except **Tracking detail** | Tracking sessions |
+| Motion behavior, analysis pipeline, **Analysis size**, **Sample FPS**, **ONVIF background upkeep**, window values | Only the affected cameras' motion workers |
 
-## Full manager reload
+## Full reload
 
-A transactional manager reload remains necessary when a setting changes object
-detection/tracking, motion processing, camera streams, ONVIF, recording source
-selection, camera membership, or the media/database/index storage locations.
-These dependencies are constructed into camera workers or shared services and
-cannot be safely replaced as a standalone value.
+Everything else that is built into the camera workers reloads all cameras: stream URLs, **Record** and **Fragmented recording segments**, ONVIF and doorbell settings, camera name, adding or removing a camera, a camera's own **Incident eligibility**, **Tracking detail**, turning depth estimation on or off, or changing its model, device or input size, the FFmpeg path, and storage and database locations. Admin batches camera saves so a reload happens once per save.
 
-The replacement manager constructs a dedicated `CameraFleetLifecycle`, which
-owns bounded camera admission, live power-state changes, early ONVIF release,
-and a two-phase fleet stop: broadcast every stop request, then wait against one
-absolute deadline. A timed-out camera remains an observable fleet residual;
-SurvNG will not start a replacement manager or close shared inference/recording
-dependencies beneath it. The process supervisor owns the hard termination
-deadline. The web process starts serving during normal
-progressive startup. A configuration cutover commits after core service
-construction and atomic persistence succeed, then exposes progressive camera
-admission instead of blocking the save on unavailable feeds. MQTT replacement
-also updates the fleet's typed state-publisher dependency, so an admission task
-never publishes through a retired MQTT generation.
+The service keeps serving pages during a reload. A replacement camera fleet is admitted progressively, so an unreachable camera does not block the save. If an old camera does not stop within its deadline, SurvNG will not start a replacement beside it: the change is saved and the process restarts (`restart_pending`) under a supervisor such as systemd or Docker, or waits for a manual restart (`restart_required`).
 
-Inference-only changes do not rebuild the camera fleet. A dedicated
-`InferenceLifecycle` transaction owns detector-role replacement, face queue
-coordination, tracking-session cutover, ReID/backfill dependencies, and semantic
-search generations. It prepares replacements before cutover, restores prior
-tracking and detector state on failure, and exposes any old generation whose
-cleanup must be retried. This keeps configuration persistence aligned with the
-generation actually serving requests.
+## Failure and rollback
 
-The configuration file is written atomically before a targeted runtime update.
-If runtime application fails, SurvNG restores both the previous runtime settings
-and the previous persisted configuration. Full manager reloads retain their
-existing replacement-manager rollback behavior.
+The configuration file is written atomically before a targeted change is applied. If any step fails, SurvNG undoes the steps already applied, in reverse order, and restores the previous file. A recorder change that fails restores the previous FFmpeg settings and per-camera recorder state. A full reload that cannot finish in the running process is handled as described above. A full reload is refused, with nothing saved and the cameras left running, while storage work or AI work (including a weekly System review) is active, or while other requests are still finishing; retry once it is done.
 
-Configuration transactions now have explicit owners outside the HTTP module.
-`TargetedConfigApplication` classifies non-camera changes, applies subsystems in
-dependency order, and compensates every attempted step in reverse order.
-`ManagerGenerationLifecycle` owns full replacement admission, candidate cleanup,
-runtime-preference transfer, persistence, atomic publication, and recovery-manager
-construction. The API layer supplies process cache hooks but no longer implements
-either transaction itself.
+## Runtime camera controls
 
-The Admin API is also isolated behind `config_routes.py`. That router owns HTTP
-validation, secret masking/restoration, camera probes, and response formatting;
-it receives configuration and lifecycle operations explicitly from the process
-composition root. It does not construct managers or mutate module globals. This
-keeps transport concerns separate from the transactional application services
-while preserving one process-wide lock for camera edits, zone updates, and
-ordering changes.
+Start and stop of a camera, its recording and its detection (from Live, the API or Home Assistant) are not configuration. They are kept in `runtime_state.json` in the database directory, restored at startup and carried across reloads. See [Cameras and ONVIF reference](cameras-and-onvif.md#runtime-camera-controls).
+
+## Code owners
+
+| Component | Owns |
+| --- | --- |
+| `config_routes.py` | HTTP validation, secret masking, camera probes, response formatting |
+| `TargetedConfigApplication` (`config_application.py`) | Classifying changes, applying subsystems in order, compensating on failure |
+| `ManagerGenerationLifecycle` (`manager_reload.py`) | Full reload admission, persistence, publication and recovery |
+| `CameraFleetLifecycle` | Camera admission, power changes and two-phase fleet stop |
+| `RecordingLifecycle` | Recorder processes, indexer and watchdog, recorder cutover |
+| `MqttLifecycle` | MQTT client generations |
+| `InferenceLifecycle` | Detector, face, ReID and depth workers, tracking cutover, semantic search generations |
+| `CameraControlService` | Runtime camera, recording and detection state |

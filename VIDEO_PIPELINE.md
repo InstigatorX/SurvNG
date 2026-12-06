@@ -715,24 +715,23 @@ embeddings. ReID runs in its own isolated inference worker and is disabled
 unless the corresponding feature and compatible OpenVINO model are configured.
 Face-recognition embedding models are not interchangeable with person ReID.
 
-The default SurvNG Hybrid tracker computes embeddings on demand: once when a
-track is created, when geometry cannot associate a detection, and periodically
-to refresh a matched track's appearance. Ordinary geometry matches between
-refreshes do not invoke the ReID worker. `reid_refresh_interval_frames` controls
+Both trackers (Sparse Identity, the default, and Hybrid; see below) compute
+embeddings on demand: once when a track is created, when geometry cannot
+associate a detection, and periodically to refresh a matched track's
+appearance. Ordinary geometry matches between refreshes do not invoke the ReID
+worker. `reid_refresh_interval_frames` controls
 the refresh cadence; `reid_max_embeddings_per_frame` bounds candidate work when
 detector output is unusually crowded or noisy. Per-camera attempts, latency,
 failures, object-label counts, attempt reasons, avoided checks, and successful
 recoveries appear in Telemetry. Each stored recovery also includes its capture
 time, similarity, resumed-track state, and box. Incident replay highlights that
 box in amber so an operator can verify the handoff against the recording.
-Offline comparisons remain eager so both engines receive identical appearance
-inputs and comparison runs are reproducible.
 
 Two tracker implementations are available through
 `detector.tracking.implementation`: `survng_sparse_identity` (the default) and
 `survng_hybrid`. Sparse Identity extends Hybrid with cascaded association,
 buffered IoU fallback, quality-gated ReID galleries and entity relink; see
-[README.tracking.md](README.tracking.md). Both run on the existing NumPy/OpenCV
+[docs/tracking.md](docs/tracking.md). Both run on the existing NumPy/OpenCV
 stack. The former tracker comparison UI, APIs, replay command and optional
 Ultralytics backends have been removed.
 
@@ -1133,13 +1132,13 @@ Chrome across repeated seeks and many segment boundaries.
 EMA is the only visual motion analysis. SurvNG does not calculate optical flow,
 use a KNN or MOG background model, or consume vendor motion bounding boxes
 beyond normalized ONVIF event signals. Optical flow is on the roadmap as an
-optional evidence source (`docs/motion-roadmap.md`); it would need a fusion
+optional evidence source (`docs/engineering/motion-roadmap.md`); it would need a fusion
 source contract again, which the current audit/bypass fusion stage does not
 provide.
 
 Recorded refinement cannot start until a segment closes, which adds up to one
 segment duration (10 s by default) of latency. See
-`docs/motion-pipeline-review-2026-11-22.md` for this and other open items.
+`docs/engineering/motion-pipeline-review-2026-11-22.md` for this and other open items.
 
 ## 15. MQTT Incident Lifecycle
 

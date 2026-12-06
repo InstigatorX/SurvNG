@@ -32,7 +32,7 @@ assert.equal(shouldSuppressLiveCameraOpenClick({ holdOpened: false, suppressClic
 const directory = dirname(fileURLToPath(import.meta.url));
 const livePageSource = readFileSync(join(directory, "../src/live/LivePage.jsx"), "utf8");
 const styles = readFileSync(join(directory, "../src/styles.css"), "utf8");
-const contract = readFileSync(join(directory, "../../docs/live-view-visual-contract.md"), "utf8");
+const contract = readFileSync(join(directory, "../../docs/engineering/live-view-visual-contract.md"), "utf8");
 
 assert.match(livePageSource, /shouldArmLiveCameraHoldPreview/);
 assert.match(livePageSource, /onPreviewOpen/);

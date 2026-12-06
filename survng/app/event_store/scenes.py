@@ -1165,7 +1165,7 @@ class EventStoreSceneMixin:
                 subject["certainty"]="observed"
         scene_objects = list(grouped.values())
         # Object classes are worked out on read from the displayed observations
-        # (docs/vehicle-classification-design.md); no score, so a cached
+        # (docs/engineering/vehicle-classification-design.md); no score, so a cached
         # notification payload cannot go stale between revisions.
         if scene_objects:
             by_object = {}
