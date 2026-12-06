@@ -1,4 +1,4 @@
-"""Dependency-free one-to-one assignment for offline tracking evaluation."""
+"""Dependency-free one-to-one assignment for the Hybrid and Sparse Identity trackers."""
 
 from __future__ import annotations
 

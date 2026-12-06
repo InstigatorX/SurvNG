@@ -14,13 +14,24 @@ DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
+SERVICE_SOCKET_PATH = "/run/survng/observability.sock"
+
+
 def default_socket_path() -> Path:
-    """Resolve the local observer socket without importing the server package."""
+    """Resolve the local observer socket without importing the server package.
+
+    Order: ``SURVNG_OBSERVABILITY_SOCKET``; the service socket under
+    ``/run/survng`` when it exists (the installed unit sets that path for its
+    ``survng`` user, so ``sudo -u survng survngctl status`` finds it) or when
+    running as root; then the caller's private development locations.
+    """
     configured = os.environ.get("SURVNG_OBSERVABILITY_SOCKET", "").strip()
     if configured:
         return Path(configured).expanduser()
-    if os.geteuid() == 0:
-        return Path("/run/survng/observability.sock")
+    # os.path.exists returns False instead of raising when the 0700 runtime
+    # directory cannot be searched by this user.
+    if os.geteuid() == 0 or os.path.exists(SERVICE_SOCKET_PATH):
+        return Path(SERVICE_SOCKET_PATH)
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if runtime_dir:
         return Path(runtime_dir) / "survng" / "observability.sock"

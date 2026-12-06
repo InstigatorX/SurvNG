@@ -46,9 +46,11 @@ _LOG_URL_RE = re.compile(
 def default_socket_path() -> Path:
     """Return the deterministic per-service local socket path.
 
-    Native SurvNG runs as root by default and uses ``/run/survng``.  A
-    non-root development process gets a private directory in its runtime
-    directory, or a UID-specific private directory under ``/tmp``.
+    ``SURVNG_OBSERVABILITY_SOCKET`` wins; the installed systemd unit sets it
+    to ``/run/survng/observability.sock`` for its ``survng`` service user.
+    Without it, a root process uses ``/run/survng`` and any other process
+    gets a private directory in its runtime directory, or a UID-specific
+    private directory under ``/tmp``.
     """
     configured = os.environ.get(SOCKET_ENVIRONMENT_VARIABLE, "").strip()
     if configured:
