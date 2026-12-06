@@ -3939,7 +3939,10 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     }
   }
 
-  async function waitForUpdatedInstance(previousInstance) {
+  // Resolves to { restarted: true } once a new process answers (the page
+  // reloads), { error } when the job ends without a restart, or
+  // { restarted: false } after the deadline.
+  async function waitForUpdatedInstance(previousInstance, branch) {
     const deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
       await new Promise((resolve) => window.setTimeout(resolve, 2_000));
@@ -3947,14 +3950,32 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         const statusResponse = await fetch(`/api/system/status?update_check=${Date.now()}`, { cache: "no-store" });
         if (!statusResponse.ok) continue;
         const status = await statusResponse.json();
-        if (previousInstance && String(status.instance_id || "") === previousInstance) continue;
+        if (previousInstance && String(status.instance_id || "") === previousInstance) {
+          // The old process still answers. "restarting" is published just
+          // before the restart is requested, and the request can still be
+          // refused or abandoned; the job then says what to do instead.
+          const params = new URLSearchParams({ refresh_remote: "false" });
+          if (branch) params.set("branch", branch);
+          const jobResponse = await fetch(`/api/system/update?${params.toString()}`, { cache: "no-store" });
+          if (!jobResponse.ok) continue;
+          const latest = await jobResponse.json();
+          const jobStatus = latest?.status || latest?.job?.status;
+          if (jobStatus === "restart_required" || jobStatus === "failed") {
+            setProductUpdate(latest);
+            return {
+              error: latest?.job?.error
+                || (jobStatus === "failed" ? "Product update failed." : "Update installed. Restart SurvNG to finish."),
+            };
+          }
+          continue;
+        }
         window.location.reload();
-        return true;
+        return { restarted: true };
       } catch {
         // Expected while SurvNG restarts after applying the update.
       }
     }
-    return false;
+    return { restarted: false };
   }
 
   async function applyProductUpdate() {
@@ -3991,8 +4012,9 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         const latest = await loadProductUpdate(false, targetBranch);
         const jobStatus = latest?.status || latest?.job?.status;
         if (jobStatus === "restarting") {
-          const restarted = await waitForUpdatedInstance(previousInstance);
-          if (!restarted) setProductUpdateError("Update applied, but SurvNG is taking longer than expected to come back. Refresh this page shortly.");
+          const outcome = await waitForUpdatedInstance(previousInstance, targetBranch);
+          if (outcome.error) setProductUpdateError(outcome.error);
+          else if (!outcome.restarted) setProductUpdateError("Update applied, but SurvNG is taking longer than expected to come back. Refresh this page shortly.");
           return;
         }
         if (jobStatus === "complete") {
@@ -4001,6 +4023,11 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         }
         if (jobStatus === "failed") {
           throw new Error(latest?.job?.error || latest?.message || "Product update failed.");
+        }
+        if (jobStatus === "restart_required") {
+          // Installed, but SurvNG could not restart itself; reloading would show the old version.
+          setProductUpdateError(latest?.job?.error || "Update installed. Restart SurvNG to finish.");
+          return;
         }
       }
       setProductUpdateError("Update is taking longer than expected. Check Admin → Logs, then refresh.");

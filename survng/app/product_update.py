@@ -27,6 +27,10 @@ PULL_TIMEOUT_SECONDS = 180.0
 PIP_TIMEOUT_SECONDS = 900.0
 FRONTEND_TIMEOUT_SECONDS = 900.0
 HELPER_TIMEOUT_SECONDS = 3600.0
+# A successful restart replaces this process (and this state) well within this
+# time: the graceful drain plus process_exit's 60 s budget, then the
+# supervisor's restart delay. Still "restarting" afterwards means it failed.
+RESTART_STATUS_DEADLINE_SECONDS = 300.0
 MAX_COMMIT_PREVIEW = 12
 _URL_USERINFO = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@")
 
@@ -296,6 +300,14 @@ def _local_branch_exists(repo_root: Path, branch: str) -> bool:
     )
 
 
+def _restart_required_message(sha: str, error: object) -> str:
+    reason = str(error).strip().rstrip(".") or "the restart request failed"
+    return (
+        f"The update to {sha[:12]} is installed, but SurvNG could not restart "
+        f"itself: {reason}. Restart SurvNG to finish the update."
+    )
+
+
 class ProductUpdateService:
     """Inspect and apply fast-forward product updates from the configured remote."""
 
@@ -304,10 +316,13 @@ class ProductUpdateService:
         *,
         repo_root: Path | None = None,
         request_server_restart: Callable[[], dict[str, Any]] | None = None,
+        restart_unavailable_reason: Callable[[], str | None] | None = None,
         active_storage_tasks: Callable[[], Sequence[str]] | None = None,
         homekit_node_path: Callable[[], str | None] | None = None,
     ) -> None:
         self._configured_root = repo_root
+        self._restart_unavailable_reason = restart_unavailable_reason or (lambda: None)
+        self._restart_deadline: float | None = None
         self._homekit_node_path = homekit_node_path or (lambda: None)
         self._request_server_restart = request_server_restart
         self._active_storage_tasks = active_storage_tasks or (lambda: ())
@@ -323,6 +338,7 @@ class ProductUpdateService:
     ) -> dict[str, Any]:
         """Return local version identity and optional remote-ahead summary."""
         with self._lock:
+            self._expire_stale_restart()
             job = copy.deepcopy(self._state)
         repo_root = self._configured_root or resolve_repo_root()
         mode = _deployment_mode(repo_root)
@@ -551,6 +567,18 @@ class ProductUpdateService:
                     payload["update_method"] in {"native_git", "host_helper"}
                 )
             )
+            # A native update that changes the checkout ends with a restart;
+            # without one the new code would sit on disk under the old process.
+            restart_blocker = (
+                self._restart_unavailable_reason()
+                if can_update
+                and needs_change
+                and payload["update_method"] == "native_git"
+                and self._request_server_restart is not None
+                else None
+            )
+            if restart_blocker:
+                can_update = False
             payload["can_update"] = can_update
             if dirty:
                 payload["message"] = (
@@ -613,17 +641,68 @@ class ProductUpdateService:
                     "Run scripts/update-from-git.sh on the host checkout, or set "
                     "SURVNG_UPDATE_HELPER to a host-mounted updater."
                 )
+            if restart_blocker:
+                payload["message"] = (
+                    f"{payload['message']} Updating from here is unavailable: "
+                    f"{restart_blocker}"
+                ).strip()
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             LOGGER.warning("product update status failed: %s", error)
             payload["message"] = (
                 f"Unable to inspect Git state: {_format_git_failure(error)}"
             )
             payload["can_update"] = False
+        if job.get("status") == "restart_required" and job.get("error"):
+            # The installed update is not running yet; say so over the Git summary.
+            payload["message"] = str(job["error"])
         return payload
+
+    def _expire_stale_restart(self) -> None:
+        """Turn a restart that never happened into restart_required. Holds the lock."""
+        deadline = self._restart_deadline
+        if (
+            self._state.get("status") != "restarting"
+            or deadline is None
+            or time.monotonic() < deadline
+        ):
+            return
+        self._restart_deadline = None
+        LOGGER.error("SurvNG did not restart after the product update was installed")
+        self._state = {
+            **self._state,
+            "status": "restart_required",
+            "phase": "Installed; restart required",
+            "error": (
+                "The update is installed, but SurvNG did not restart within "
+                f"{RESTART_STATUS_DEADLINE_SECONDS / 60:.0f} minutes. Restart SurvNG "
+                "from its service manager to finish the update."
+            ),
+        }
+
+    def restart_failed(self, error: object) -> None:
+        """Report that the scheduled restart was abandoned after it was accepted.
+
+        Only an update waiting for its restart changes, to restart_required,
+        instead of staying "restarting" until the status deadline.
+        """
+        with self._lock:
+            if self._state.get("status") != "restarting":
+                return
+            self._restart_deadline = None
+            sha = str(self._state.get("current_sha") or "")
+            LOGGER.error("product update installed but SurvNG could not restart: %s", error)
+            self._state = {
+                **self._state,
+                "status": "restart_required",
+                "finished_at": _utc_now(),
+                "phase": "Installed; restart required",
+                "error": _restart_required_message(sha, error),
+            }
 
     def start(self, *, branch: str | None = None) -> dict[str, Any]:
         """Start one update job. Returns the live job status payload."""
         with self._lock:
+            self._expire_stale_restart()
             if self._state.get("status") in {"running", "restarting"}:
                 raise RuntimeError("a product update is already running")
             active = list(self._active_storage_tasks())
@@ -945,8 +1024,27 @@ class ProductUpdateService:
             }
         # Brief pause so the final status poll can observe restarting.
         time.sleep(0.2)
-        restart = self._request_server_restart()
+        try:
+            restart = self._request_server_restart()
+        except Exception as error:
+            # The new code is on disk; only the restart is missing. Not
+            # "failed" (nothing to retry) and not "complete" (the browser
+            # would reload into the old process).
+            LOGGER.error("product update installed but SurvNG could not restart: %s", error)
+            with self._lock:
+                self._state = {
+                    **self._state,
+                    "status": "restart_required",
+                    "finished_at": _utc_now(),
+                    "phase": "Installed; restart required",
+                    "error": _restart_required_message(new_sha, error),
+                    "current_sha": new_sha,
+                }
+            return
         with self._lock:
+            if self._state.get("status") != "restarting":
+                return  # restart_failed already reported the abandoned restart
+            self._restart_deadline = time.monotonic() + RESTART_STATUS_DEADLINE_SECONDS
             self._state = {
                 **self._state,
                 "status": "restarting",

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { KeyRound, MonitorSmartphone, Network, Plus, RefreshCcw, ShieldCheck, Trash2, Upload } from "lucide-react";
 
-import { fetch } from "../shared/api.js";
+import { APP_BASE_PATH, fetch } from "../shared/api.js";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 function userLabel(user) {
@@ -40,6 +40,61 @@ function formatSessionDuration(seconds) {
   return `${minutes}m`;
 }
 
+// Where SurvNG answers after an HTTPS restart: the scheme follows the setting
+// and a TLS port replaces the listen port. "" when this page cannot know: HTTPS
+// turned off while browsing its TLS port (plain HTTP uses SurvNG's --port).
+// Behind a reverse proxy (base path) the proxy keeps its own address.
+function tlsRestartAddress(settings, location) {
+  if (APP_BASE_PATH) return location.href;
+  const https = Boolean(settings?.enabled);
+  const tlsPort = Number(settings?.port) || 0;
+  const currentPort = location.port || (location.protocol === "https:" ? "443" : "80");
+  if (!https && tlsPort && location.protocol === "https:" && currentPort === String(tlsPort)) return "";
+  const url = new URL(location.href);
+  url.protocol = https ? "https:" : "http:";
+  url.port = https && tlsPort ? String(tlsPort) : currentPort;
+  return url.href;
+}
+
+// Wait for the restarted process like ConfigPage's reloadAfterServerRestart.
+// When the address changes, also probe the new one (opaque no-cors request: it
+// only succeeds once a server there accepts the connection). The probe cannot
+// succeed when the browser does not trust the new certificate yet (a fetch
+// gets no warning page, only a network error) or when it would load http://
+// from an https:// page, so a failed probe does not mean SurvNG is down.
+// onStopped runs once when the old address stops answering. Returns the
+// address to open, or "" on timeout.
+async function waitForTlsRestart(previousInstance, movedTo, onStopped = () => {}) {
+  const previous = String(previousInstance || "");
+  const deadline = Date.now() + 120_000;
+  let stopped = false;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => window.setTimeout(resolve, 1_500));
+    try {
+      const response = await fetch(`/api/system/status?restart_check=${Date.now()}`, { cache: "no-store" });
+      if (response.ok) {
+        const status = await response.json();
+        if (!previous || String(status.instance_id || "") !== previous) return window.location.href;
+        continue;
+      }
+    } catch {
+      // Expected while the service restarts or once it moved to another address.
+      if (!stopped) {
+        stopped = true;
+        onStopped();
+      }
+    }
+    if (!movedTo) continue;
+    try {
+      await window.fetch(new URL(`/api/system/status?restart_check=${Date.now()}`, movedTo), { mode: "no-cors", cache: "no-store" });
+      return movedTo;
+    } catch {
+      // Not up yet, an untrusted certificate, or blocked as mixed content.
+    }
+  }
+  return "";
+}
+
 export function AccessSettings({ config, updateConfig, commitImmediateConfig, onOpenApiTokens = null }) {
   const [users, setUsers] = useState(config.web_auth?.users || []);
   const [sessions, setSessions] = useState([]);
@@ -49,6 +104,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
   const [draft, setDraft] = useState({ username: "", display_name: "", password: "", role: "viewer" });
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [tlsNotice, setTlsNotice] = useState(null);
   const [tlsHostname, setTlsHostname] = useState(config.tls?.hostname || "");
   const [tlsPort, setTlsPort] = useState(config.tls?.port || 0);
   const [proxyText, setProxyText] = useState(() => formatTrustedProxies(config.proxy?.trusted_proxies));
@@ -224,6 +280,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
         const applied = await fetch("/api/tls/apply", { method: "POST" });
         const result = await applied.json().catch(() => ({}));
         if (!applied.ok) throw new Error(apiErrorDetail(result, "Could not restart SurvNG"));
+        return { settings: payload, instanceId: result.instance_id };
       }
     } catch (caught) {
       setError(caught.message);
@@ -292,7 +349,38 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
 
   async function restartForTls() {
     if (!window.confirm("Restart SurvNG to apply HTTPS? Live view and recording playback will pause briefly.")) return;
-    await saveTls(Boolean(tls?.enabled), true);
+    setTlsNotice(null);
+    const restart = await saveTls(Boolean(tls?.enabled), true);
+    if (!restart) return; // the error (e.g. 409: SurvNG cannot restart itself) is shown
+    const target = tlsRestartAddress(restart.settings, window.location);
+    const moved = !target || new URL(target).origin !== window.location.origin;
+    setBusy("restart");
+    setTlsNotice(moved && target
+      ? { text: "SurvNG is restarting. It will answer at", href: target }
+      : { text: "SurvNG is restarting...", href: "" });
+    // This page cannot confirm the new address when the browser does not trust
+    // its certificate yet or blocks http:// from https://, so offer the link
+    // as soon as the old address stops answering.
+    const certificateHint = target && new URL(target).protocol === "https:"
+      ? " If your browser warns about its certificate, accept it there."
+      : "";
+    const next = await waitForTlsRestart(
+      restart.instanceId,
+      moved ? target : "",
+      () => {
+        if (moved && target) {
+          setTlsNotice({ text: `SurvNG is restarting at a new address. If this page does not switch to it by itself, open it yourself.${certificateHint}`, href: target });
+        }
+      },
+    );
+    if (next) {
+      window.location.assign(next);
+      return;
+    }
+    setBusy("");
+    if (moved && target) setTlsNotice({ text: `SurvNG should now answer at its new address.${certificateHint} Open`, href: target });
+    else if (target) setTlsNotice({ text: "SurvNG is taking longer than expected to restart. Open it at", href: target });
+    else setTlsNotice({ text: "SurvNG is restarting without HTTPS on its plain HTTP port. Open it with http:// on that port.", href: "" });
   }
 
   return (
@@ -454,6 +542,7 @@ export function AccessSettings({ config, updateConfig, commitImmediateConfig, on
           <button type="button" onClick={() => void generateCert()} disabled={Boolean(busy)}><KeyRound size={15} /> Generate self-signed</button>
           <button type="button" className="primary" onClick={() => void restartForTls()} disabled={Boolean(busy) || !tls}><ShieldCheck size={15} /> Restart with HTTPS</button>
         </div>
+        {tlsNotice ? <p className="settings-help" role="status">{tlsNotice.text}{tlsNotice.href ? <> <a href={tlsNotice.href}>{tlsNotice.href}</a></> : null}</p> : null}
         <form className="api-token-create tls-upload-form" onSubmit={uploadCert}>
           <div className="detection-settings-subhead">
             <div>

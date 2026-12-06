@@ -452,11 +452,12 @@ WorkingDirectory=${SURVNG_ROOT}
 ExecStart=${SURVNG_ROOT}/.venv/bin/python -m survng.app --host 0.0.0.0 --port 8088 --loop asyncio --timeout-graceful-shutdown 30
 ExecStop=-/bin/kill -USR1 \$MAINPID
 ExecStop=/bin/sleep 1
-ExecStop=/bin/kill -TERM \$MAINPID
+ExecStop=-/bin/kill -TERM \$MAINPID
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONFAULTHANDLER=1
 Environment=TZ=${SURVNG_TZ}
 Environment=SURVNG_REPO_ROOT=${SURVNG_ROOT}
+Environment=SURVNG_SUPERVISED=1
 Environment=SURVNG_CONFIG_PATH=${SURVNG_ROOT}/config.json
 Environment=SURVNG_OBSERVABILITY_SOCKET=/run/survng/observability.sock
 Environment=MALLOC_ARENA_MAX=16
