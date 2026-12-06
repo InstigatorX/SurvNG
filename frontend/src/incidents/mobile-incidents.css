@@ -194,3 +194,29 @@ body:has(.incident-mobile-drawer.open) .assistant-launcher-wrap {
   flex: none;
   width: 100%;
 }
+
+/* Date on phones: Day | Range as an even, full-width switch. A range puts
+   From and To side by side; the From/To words are visually hidden on phones,
+   so each input fills its own cell instead of the 34px label column. */
+.mobile-incidents .incident-day-head .incident-day-mode {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.mobile-incidents .incident-day-field.ranged {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mobile-incidents .incident-day-field.ranged > :is(.incident-day-head, .incident-day-stepper) {
+  grid-column: 1 / -1;
+}
+
+.mobile-incidents .incident-filter-selects .incident-range-input {
+  display: block;
+}
+
+.mobile-incidents .incident-filter-selects .incident-range-input input[type="date"] {
+  text-align: center;
+}
