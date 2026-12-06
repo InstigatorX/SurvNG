@@ -175,6 +175,16 @@ export default async function ({ browser, origin, outdir, h }) {
         summary: SUMMARY,
       }), true;
     }
+    // GET /api/face-capture/status (face_capture/routes.py, FaceCaptureService.status
+    // plus the store summary): capture on and running, no run over previous
+    // incidents in progress, so the bar shows "Capturing new person events".
+    if (path === "/api/face-capture/status") {
+      const faces = [...UNNAMED, ...NAMED].reduce((total, row) => total + (Number(row.faces) || 0), 0);
+      return ctx.json({
+        enabled: true, running: true, processed: 412, failed: 0, last_event_id: 98231, last_error: "",
+        seeds: [], events: { done: 412 }, faces, cameras,
+      }), true;
+    }
     const face = path.match(/^\/api\/face-captures\/(\d+)\/image$/);
     if (face) {
       const id = Number(face[1]);

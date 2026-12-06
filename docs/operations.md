@@ -28,7 +28,40 @@ This command does three things that starting Uvicorn directly
 
 - It applies the [network-binding check](access-security.md#network-binding).
 - It serves [built-in HTTPS](access-security.md#built-in-https) when that is turned on.
-- When SurvNG cannot recover from a failure in-process, it stops and exits with status `75`. systemd (`Restart=on-failure`) and Docker (`restart: unless-stopped`) then start it again.
+- When SurvNG cannot recover from a failure in-process, or an administrator asks it to restart, it stops and exits with status `75`. systemd (`Restart=on-failure`) and Docker (`restart: unless-stopped`) then start it again; see [Restarting from the web interface](#restarting-from-the-web-interface).
+
+## Restarting from the web interface
+
+**Restart Server** and **Update** under **Admin → Server**, and **Restart with
+HTTPS** under **Admin → Users & Access → HTTPS certificates**, restart
+SurvNG without running `systemctl` or any other command. SurvNG releases
+the cameras' ONVIF subscriptions, waits a second, stops gracefully and exits
+with status `75`.
+Whatever supervises it must then start it again: systemd with
+`Restart=on-failure` (the units in the install guides and
+`deploy/survng.service`), or a Docker restart policy such as
+`restart: unless-stopped` (as in `compose.yaml`). This works with the
+installer's non-root `survng` service user; no `sudo` or polkit rule is
+needed.
+
+SurvNG restarts itself only when both of these hold:
+
+- It was started with `python -m survng.app`. Uvicorn started directly, or with `--reload`, cannot be stopped this way.
+- A supervisor is declared or detected. The shipped systemd units set `SURVNG_SUPERVISED=1`. Otherwise SurvNG must be the process a systemd unit started (`INVOCATION_ID` with a matching `SYSTEMD_EXEC_PID`, or a parent that is PID 1 on older systemd), or run in a container (`/.dockerenv`, `/run/.containerenv`, a `container` variable or Kubernetes' `KUBERNETES_SERVICE_HOST`) whose PID 1 is SurvNG, its parent or its grandparent, as with the image's `tini` and entrypoint. A SurvNG started from a `docker exec`, `kubectl exec` or other shell is not supervised. `SURVNG_SUPERVISED` overrides the detection.
+
+Otherwise `POST /api/system/restart` and `POST /api/tls/apply` answer `409`
+with what to do instead, and nothing changes. On a Git checkout, **Update**
+is not offered when it would change the code: the status says that updating
+from here is unavailable, and why. Detection cannot tell whether a container
+has a restart policy: a container started without one stays stopped after a
+restart.
+
+If an update is installed but SurvNG does not restart (the restart request
+failed, or SurvNG was still restarting after 5 minutes), the update status
+becomes `restart_required` and the message says why and asks for a restart
+of SurvNG to finish the update (for example from its service manager, or
+**Restart Server** once the reason is gone). That status does not block a
+later update.
 
 ## Stopping
 
@@ -49,6 +82,7 @@ container, within the 60-second `stop_grace_period`. Avoid `docker kill` and
 | `SURVNG_OBSERVABILITY_SOCKET` | server, `survngctl` | Status socket path. |
 | `SURVNG_ALLOW_OPEN_BIND` | start command | Allows a non-loopback listen address with sign-in and API tokens both off, for a trusted lab network only; see [Network binding](access-security.md#network-binding). |
 | `SURVNG_TRUSTED_ORIGINS` | server | Browser origins allowed to call `/api/` and open WebSockets; see [Origin check](reverse-proxy-reference.md#origin-check). |
+| `SURVNG_SUPERVISED` | server | `1`, `true`, `yes` or `on`: something starts SurvNG again after it exits (supervisord, runit, a container whose init is further up the process tree), so **Restart Server**, **Update** and **Restart with HTTPS** may restart it. The shipped systemd units set it to `1`. `0`, `false`, `no` or `off`: never restart from the web interface. Unset or any other value: detect; see [Restarting from the web interface](#restarting-from-the-web-interface). |
 | `SURVNG_REPO_ROOT` | server | Git checkout used by **Check for Updates** under **Admin → Server**. |
 | `SURVNG_UPDATE_HELPER` | server | Executable that **Update** runs instead of updating the checkout itself. Used to update a container install from a host-mounted script. |
 | `SURVNG_GIT_SHA` | server | Commit shown as the running version when there is no checkout, for example in an image. |
@@ -74,11 +108,18 @@ so it works only on the server, as root or the service user. It leaves out
 passwords, tokens, keys, stream URLs and raw error text, and it cannot change
 anything.
 
-The socket path is, in order: `--socket`, then `SURVNG_OBSERVABILITY_SOCKET`,
-then `/run/survng/observability.sock` for root, then
-`$XDG_RUNTIME_DIR/survng/observability.sock`, then
+The server listens on `--observability-socket`, then
+`SURVNG_OBSERVABILITY_SOCKET`, then `/run/survng/observability.sock` when it
+runs as root, then `$XDG_RUNTIME_DIR/survng/observability.sock`, then
 `/tmp/survng-<uid>/observability.sock`. The systemd install sets
 `/run/survng/observability.sock`.
+
+`survngctl` looks for the socket in this order: `--socket`, then
+`SURVNG_OBSERVABILITY_SOCKET`, then `/run/survng/observability.sock` when it
+runs as root or that file exists and is visible to it (so
+`sudo -u survng survngctl status` works without setting the variable), then
+`$XDG_RUNTIME_DIR/survng/observability.sock`, then
+`/tmp/survng-<uid>/observability.sock`.
 
 ```bash
 # Native install (root can read the service user's socket)
@@ -119,12 +160,23 @@ Video decoding and object detection are set separately.
 | Video decoding | **Admin → Server → Hardware Acceleration** (`hardware_acceleration`) | `auto`, `vaapi`, `qsv`, `off` | `auto` |
 | Detection device | **Admin → Detection → OpenVINO Device** (`detector.device`) | `CPU`, `GPU`, `AUTO` | `CPU` |
 
-Live capture uses hardware decoding only when a `/dev/dri/renderD*` device
-exists and FFmpeg lists the method under `ffmpeg -hwaccels`. With `auto` it
-tries Intel QSV, then VA-API, then software. `qsv` or `vaapi` tries that one,
-then software. Recorded-frame decoding uses hardware only when `qsv` or
-`vaapi` is selected; `auto` keeps it in software. `off` uses software
-everywhere.
+**Hardware Acceleration** applies to work on recordings, including the
+encoding of clips and exports. Live capture for motion and detection always
+decodes in software, whatever the setting. Where the table names a method,
+SurvNG tries it on the first `/dev/dri/renderD*` device and falls back to
+software when it is unavailable or fails.
+
+| Work | `auto` | `vaapi` | `qsv` |
+| --- | --- | --- | --- |
+| Incident clips | VA-API; QSV only when VA-API is unavailable | VA-API | QSV |
+| Recording exports | VA-API, then QSV | VA-API | QSV |
+| Timeline preview strips of large (main-stream) recordings, and single frames | VA-API | VA-API | VA-API |
+| Evidence frames read from recordings | software | VA-API | QSV (VA-API when frames are resized) |
+
+`off` uses software everywhere. Preview strips of small (sub-stream)
+recordings always decode in software. After a hardware failure, preview
+strips and single frames use software for a while before trying the GPU
+again.
 
 Passing `/dev/dri` to the container or adding the service user to the
 `video` and `render` groups makes the GPU available; it does not move any

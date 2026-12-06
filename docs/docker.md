@@ -141,6 +141,12 @@ Docker allows 60 seconds (`stop_grace_period`). The entrypoint releases ONVIF
 subscriptions as described in [Operations](operations.md#stopping), then stops
 SurvNG and, after it, go2rtc. Avoid `docker kill`, which skips this.
 
+**Restart Server** and **Restart with HTTPS** also stop SurvNG gracefully;
+it exits with status 75 and the entrypoint exits with it. The
+`restart: unless-stopped` policy in `compose.yaml` starts the container
+again. A container started without a restart policy stays stopped.
+See [Restarting from the web interface](operations.md#restarting-from-the-web-interface).
+
 ## Docker inside an LXC
 
 Proxmox recommends a virtual machine rather than an LXC for Docker. An LXC

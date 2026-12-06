@@ -58,11 +58,11 @@ HTTPS encrypts everything between the browser and SurvNG. On a home network you 
 2. Enter the **Hostname** people use to reach SurvNG, for example `survng.local`.
 3. Click **Generate self-signed**, or under **Upload certificate** choose your certificate and private key files (or paste them) and click **Store uploaded certificate**.
 4. Check **Serve SurvNG over HTTPS**.
-5. Click **Restart with HTTPS**. Live view and playback pause briefly.
+5. Click **Restart with HTTPS**. Live view and playback pause briefly. If the address changes (to `https://` or another port), SurvNG shows the new address as a link. The page opens it by itself only when your browser already trusts the certificate; with a self-signed certificate, or when switching from `https://` back to `http://`, click the link once the old address stops answering, and accept the certificate warning if one appears.
 
 A self-signed certificate makes the browser warn you until you tell it to trust the certificate. That is expected on a home network.
 
-If SurvNG still opens over plain HTTP after the restart, your server starts SurvNG in a way that cannot use built-in HTTPS. Whoever installed SurvNG (you or someone else) needs to change how it is started: see [Access and security reference](../access-security.md#network-binding).
+If SurvNG shows an error instead of restarting, read it first. If it mentions storage work (a storage check or a media export), wait for that work to finish or cancel it (storage checks are under **Admin → Storage Maintenance**), then click **Restart with HTTPS** again. If it says SurvNG is already restarting, wait for it. If the error says SurvNG cannot restart itself, or SurvNG still opens over plain HTTP after the restart, your server starts SurvNG in a way that cannot use this button or built-in HTTPS. Whoever installed SurvNG (you or someone else) needs to change how it is started: see [Restarting from the web interface](../operations.md#restarting-from-the-web-interface) and [Access and security reference](../access-security.md#network-binding).
 
 To reach SurvNG from the internet, put it behind a reverse proxy instead: [Reverse proxy](reverse-proxy.md).
 

@@ -14,6 +14,8 @@ Face capture is off until an administrator turns it on:
 
 From then on SurvNG looks through recorded person events in the background, keeps each person's best faces, and groups faces that look like the same person.
 
+The label next to the **People** title shows whether face capture is **Capturing**, **Stopped** or **Off**. The line at the right of the tabs says what it is doing, such as how far it has got through previous incidents.
+
 ## Name people
 
 **People** has three tabs:

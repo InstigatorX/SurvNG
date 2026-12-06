@@ -53,7 +53,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET, PUT | `/api/tls` | HTTPS status; set `enabled`, `hostname`, `port` (admin) |
 | POST | `/api/tls/self-signed` | Generate a self-signed certificate (admin) |
 | POST | `/api/tls/upload`, `/api/tls/certificate` | Store a certificate and key from files or pasted PEM, up to 256 KB each (admin) |
-| POST | `/api/tls/apply` | Restart to apply HTTPS (admin) |
+| POST | `/api/tls/apply` | Restart to apply HTTPS; 409 when SurvNG cannot restart itself (admin). See [Restarting from the web interface](operations.md#restarting-from-the-web-interface) |
 | GET, POST | `/api/config/api-tokens` | List token metadata; create a token, whose secret is returned once (admin) |
 | DELETE | `/api/config/api-tokens/{token_id}` | Delete a token; 409 for the last one while API authentication is on (admin) |
 
@@ -70,8 +70,8 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET | `/api/accelerator` | Accelerator and device information |
 | GET | `/api/logs` | Recent logs (admin) |
 | GET | `/api/support-bundle` | Redacted troubleshooting bundle (admin) |
-| POST | `/api/system/restart` | Restart the process (admin) |
-| GET, POST | `/api/system/update` | Product update status (`refresh_remote`, `branch`); start an update (`{"branch": "v2.1"}`) (admin) |
+| POST | `/api/system/restart` | Restart the process: it exits with status 75 for its supervisor to start again; 409, with what to do instead, when SurvNG cannot restart itself (admin). See [Restarting from the web interface](operations.md#restarting-from-the-web-interface) |
+| GET, POST | `/api/system/update` | Product update status (`refresh_remote`, `branch`); start an update (`{"branch": "v2.1"}`); 409 when no update can start. `can_update` is false when the update would need a restart SurvNG cannot perform; job status `restart_required` means the update is installed and SurvNG must be restarted (admin) |
 | GET | `/api/integrations/home-assistant` | Metadata for the Home Assistant integration |
 | POST | `/api/mcp` | MCP endpoint for bots; see [Integrations reference](integrations-reference.md#grok-bot-mcp) |
 | GET | `/api/weather/conditions`, `/api/weather/radar` | Weather overlay data |

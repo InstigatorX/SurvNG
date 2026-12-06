@@ -270,11 +270,12 @@ WorkingDirectory=${SURVNG_ROOT}
 ExecStart=${SURVNG_ROOT}/.venv/bin/python -m survng.app --host 0.0.0.0 --port 8088 --loop asyncio --timeout-graceful-shutdown 30
 ExecStop=-/bin/kill -USR1 \$MAINPID
 ExecStop=/bin/sleep 1
-ExecStop=/bin/kill -TERM \$MAINPID
+ExecStop=-/bin/kill -TERM \$MAINPID
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONFAULTHANDLER=1
 Environment=TZ=${SURVNG_TZ}
 Environment=SURVNG_REPO_ROOT=${SURVNG_ROOT}
+Environment=SURVNG_SUPERVISED=1
 Environment=SURVNG_CONFIG_PATH=${SURVNG_ROOT}/config.json
 Environment=SURVNG_OBSERVABILITY_SOCKET=/run/survng/observability.sock
 Environment=MALLOC_ARENA_MAX=16
@@ -384,11 +385,12 @@ and that every media location is online and writable.
 
 **Admin → Server → Check for Updates** shows whether the selected **Update
 branch** has new commits; **Update** fast-forwards the checkout, reinstalls
-Python packages, rebuilds the web interface and asks systemd to restart
-SurvNG. The checkout must have no local changes. The restart runs
-`systemctl restart survng.service`, which the `survng` user may not be
-allowed to do; if SurvNG does not restart, run
-`sudo systemctl restart survng.service`.
+Python packages, rebuilds the web interface and restarts SurvNG. The checkout
+must have no local changes. SurvNG restarts by exiting with status 75, and
+systemd starts it again because of `Restart=on-failure` in the unit above, so
+the `survng` user needs no extra permission. If the update reports that a
+restart is required, run `sudo systemctl restart survng.service`. Details:
+[Restarting from the web interface](docs/operations.md#restarting-from-the-web-interface).
 
 To upgrade from a shell instead (Git, pip and npm as `survng`, the restart as
 root):

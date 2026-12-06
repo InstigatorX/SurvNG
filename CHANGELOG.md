@@ -2,6 +2,140 @@
 
 ## Unreleased
 
+- **Restart Server, Update and Restart with HTTPS restart SurvNG through its
+  supervisor.** They no longer run `systemctl restart survng.service`, which
+  a non-root service user such as the installer's `survng` may not be allowed
+  to do. SurvNG releases the cameras' ONVIF subscriptions, stops gracefully
+  and exits with status 75; systemd (`Restart=on-failure`) or a Docker restart
+  policy (`restart: unless-stopped`) starts it again. This needs SurvNG
+  started with `python -m survng.app` under a declared or detected
+  supervisor: the shipped systemd units set `SURVNG_SUPERVISED=1`, and
+  otherwise SurvNG must be the process a systemd unit started, or a
+  container's init or its child or grandchild (as in the image). A SurvNG
+  started from a `docker exec`, `kubectl exec` or other shell is not
+  counted. Without a supervisor, `POST /api/system/restart` and
+  `POST /api/tls/apply` answer 409 with what to do instead and nothing
+  changes, and on a Git checkout **Update** is not offered when it would
+  change the code. The new `SURVNG_SUPERVISED` variable overrides the
+  detection: `1` for a supervisor SurvNG does not recognise, `0` to refuse
+  restarts from the web interface. A container without a restart policy is
+  still detected and stays stopped after a restart. An update that is
+  installed but not restarted (the restart request failed, or SurvNG was
+  still restarting after 5 minutes) reports the new job status
+  `restart_required` and asks for a restart to finish the update, instead
+  of staying at "restarting". **Restart with HTTPS** waits for the restarted
+  server and, when the scheme or port changes, shows the new address as a
+  link and opens it once the browser can reach it (not before it trusts a
+  self-signed certificate, nor `http://` from an `https://` page). While a
+  saved change waits for a manual restart, **Restart Server** answers 409
+  and says to restart SurvNG from its service manager. The last `ExecStop` in `deploy/survng.service` and in the
+  installer's unit is `-/bin/kill -TERM $MAINPID`, so a process that has
+  already exited does not count as a failed stop. See `docs/operations.md`.
+- **Admin → Cameras: a saved stream password shows as `••••••`.** A saved
+  password in a stream URL, or a secret query value such as `token=` or
+  `password=`, showed as the literal `__SURVNG_SECRET_SET__`. It now shows as
+  bullets with the hint "Saved — type over •••••• to replace". Leaving the
+  bullets keeps the saved password; typing over them, or deleting part of
+  them, replaces it. **Clone** also clears saved secret query values, not
+  only the `user:password@` part. **Recently changed** on the Admin overview shows
+  masked URL secrets as `***`, including older entries cut off mid-token.
+  `PUT /api/config`, `PUT /api/config/cameras` and
+  `PUT /api/config/cameras/{camera_id}` answer 422, naming the field, when
+  the reserved placeholder is left anywhere after saved secrets are
+  restored; such a save used to succeed and SurvNG then refused to start.
+- **API token script: clearer help and errors.** `scripts/create-api-token.py
+  --help` explains that the script edits the saved configuration and secrets
+  file, so SurvNG must be restarted (a settings save from the web interface
+  before then overwrites the change), and that deleting the last token turns
+  API authentication off. After a create or delete it prints "Restart SurvNG
+  to apply this change." on stderr; a new token is still the last line on
+  stdout. An invalid `--id` (1-64 characters of `A-Za-z0-9._-`) or `--name`
+  (1-128 characters) prints `Invalid --id: …` or `Invalid --name: …` and
+  exits 2 without changing anything, instead of a traceback. `--enable` with
+  `list` or `delete` prints a warning that it is ignored (the exit status is
+  unchanged), and `create --enable` with browser sign-in off warns that the
+  browser console will be locked out once API authentication applies.
+- **`survngctl` finds the service socket as the service user.** After
+  `--socket` and `SURVNG_OBSERVABILITY_SOCKET`, it uses
+  `/run/survng/observability.sock` when it runs as root or that socket exists,
+  so `sudo -u survng survngctl status` works without setting the variable.
+  See `docs/operations.md`.
+- **Live: "View all incidents" clear of the assistant button.** On screens
+  wider than 1050 px the link at the foot of the activity list leaves room
+  for the floating assistant button, which covered it.
+- **Native (LXC) installer: SurvNG starts through `python -m survng.app`,
+  with sign-in on.** The service gets the network-binding check, built-in
+  HTTPS, restart handling and redacted logs, which starting Uvicorn directly
+  skipped. A new configuration has browser sign-in on and keeps its
+  databases under `/var/lib/survng`. An existing configuration with sign-in
+  and API tokens both off is refused before anything changes;
+  `--enable-sign-in` turns sign-in on. The health check and closing message
+  follow the HTTPS settings, and the closing message says where the
+  first-administrator setup token is. The installer defaults to the v2.1
+  branch and the v2.1 model installer, can switch the branch of an earlier
+  single-branch clone, needs Node.js 22.12 or later (it installs 24), and a
+  new `go2rtc.yaml` keeps go2rtc's RTSP restream on 127.0.0.1. See
+  `README.install.systemd.md` and `docs/access-security.md`.
+- **Interface text that described missing features is corrected.** The
+  tracker settings and the incident tracking tooltip no longer mention a
+  Compare tool, the face detector model hint no longer points to scoring on
+  People, and the first-administrator text says the setup token is needed in
+  any browser not connected through the server's own address (127.0.0.1),
+  not only from outside a private network. `THIRD_PARTY.md` names the
+  `v2.1-model-installer` image, and `VIDEO_PIPELINE.md` names Sparse Identity
+  as the default tracker.
+- **Documentation reorganised.** The user guide (`docs/guide/`) is rewritten
+  in plain language, with new Classifier, Exports, Weather, HomeKit and
+  Troubleshooting pages in the in-app help menu and screenshots of the v2.1
+  interface. Settings, limits and APIs are in the technical addendum
+  (`docs/*.md`, served at `/help/reference` and listed in
+  `docs/guide/addendum.md`), including the new `docs/operations.md`,
+  `docs/incident-rules.md` and `docs/object-classifiers.md`; the HTTP API
+  reference moves from `docs/guide/api.md` to `docs/http-api.md`. Designs,
+  audits and plans move to `docs/engineering/`. `README.md` is a short front
+  page, and the install guides describe the current v2.1 image and native
+  install. Links in the in-app help keep their `#section` anchors.
+- **People page: the Classifier's look and a face capture status bar.**
+  A state pill (Capturing, Stopped, Off), a status line, and a bar that is
+  blue while earlier incidents are processed (`/api/face-capture/status`).
+  Named people are smaller portrait cards. Naming, ignoring and editing are
+  unchanged.
+- **Incident page: sharp zoom.** The page shows the quick thumbnail first,
+  then loads the original snapshot behind it and switches when it is ready,
+  so zooming in stays sharp.
+- **Light theme: Daylight colours.** White panels and top bar, firmer lines,
+  and the dark theme's blue accent in place of teal in both themes. Secondary
+  and status text are at least 5.4:1 on white (were 2.7-4.3:1), primary
+  buttons darken on hover instead of looking disabled, and the healthy green
+  is a plain green. The Timeline playhead is neutral.
+- **Classifier page: every classifier in one list, editable without the
+  API.** Classifiers are listed on the left by detector label, including
+  ones that are off. The selected one has **Clone**, **Turn off/on** and
+  **Remove**, and **Classes** and **Settings** tabs. **New classifier** (and
+  Clone) opens a four-step form with a Smart Search preview of each class's
+  prompts. The current tab is a rounded box, leaving the bar below for
+  training status.
+- **Faster Health page.** Polling `/api/telemetry` no longer re-reads every
+  event or checks the recording disk each time, and history older than two
+  hours is no longer re-read when it expires (the first request after five
+  idle minutes took up to 17 s).
+- **Smart Search under a second for the last 30 days.** Recent vectors, from
+  the last `semantic_search.search_cache_days` (Settings: **Fast search
+  days**, default 30; 0 keeps everything, within 512 MB), are held in
+  memory, and older ones are read from the database only when a search
+  reaches back that far. Before, the in-memory cache no longer fit a large
+  install, so every search read the database and took about a minute. Smart
+  Search and the Classifier's **Find more** have a period choice (Last 7, 30
+  or 90 days, Last year, All time), defaulting to the fast window, and a note
+  says when older matches take longer. **Similar** and the Timeline frame
+  search search the window first and offer **Search further back**. The
+  status `search_cache` adds `window_days`, `horizon`, `older_rows` and
+  `older_read_seconds`.
+- **Smaller stored incidents.** Each analysed frame of an incident used to
+  store a full copy of its observations; new incidents store their ids
+  instead (`observation_refs`), about 32% smaller. The API shows the same
+  shape; incidents stored earlier are unchanged, and an older build shows
+  such samples without observations.
 - **Incidents: a range of days, with one day still the default.** The date
   control has a **Day | Range** switch. Day works as before. Range shows
   **From** and **To** dates, buttons for the last 3, 7, 14 or 30 days, and
@@ -27,6 +161,27 @@
   chosen stays listed so it can be cleared.
 - **Incidents: the visual search box says "Describe what to find"** and
   searches on Enter; the Search button is gone.
+- **Object classifiers: name delivery vehicles (FedEx, UPS, USPS, Amazon).**
+  A new **Classifier** page (administrators only) names objects more finely
+  than the detector, using the picture vectors Smart Search already stores;
+  no new model is downloaded. **Delivery vehicle** (on `car`) is provided.
+  Each class starts from text prompts; tag examples from at least 2 visits
+  and SurvNG trains on them and names new objects as they arrive. The page
+  shows per-class progress, a training bar (countdown, training, re-scoring
+  progress, done) with **Train now**, a **To review** list of almost-named
+  visits, a Smart Search pull-in grouped by visit, bulk tags, **Ignore** for
+  visits you cannot tell, and optional class logos uploaded by an
+  administrator (PNG, JPEG, WebP or SVG up to 256 KB; no carrier artwork
+  ships with SurvNG). Incidents carry each named object's class, incident
+  summaries and MQTT publish class changes, and existing incidents are
+  classified silently the first time. The Incidents filter pane gains a
+  **Class** section, narrowed by the chosen objects, and
+  `/api/incidents/search` takes `object_class` (`classifier:class`, comma
+  separated, at most 128). New `/api/object-classifiers` endpoints; writes
+  need the admin role. `semantic_search.object_classifiers` (default on)
+  stops new scoring; stored classes and tags still show. See
+  `docs/object-classifiers.md`, `docs/http-api.md` and
+  `docs/engineering/vehicle-classification-design.md`.
 - **Double-check a parked car before alerting.** In falling snow, or when a
   porch light switched off, a car SurvNG already knew was parked could read
   as undecided activity and raise an incident and a zone alert on its own.
@@ -44,6 +199,37 @@
   is "Ignore it until it moves". HomeKit motion still triggers at once, and an
   incident already published is never taken back. Each decision records the
   value it used; decisions recorded before the setting are not held.
+- **Smart Search and Incidents: person attribute filters.** Person results
+  can be filtered by calibrated attributes, such as clothing, with chips on
+  results and on Incidents tiles, and a **Person attributes** section in
+  the Incidents filter pane. An attribute is offered only once it is
+  calibrated for the active model with `scripts/calibrate-semantic-attributes.py`
+  (`semantic-attributes.json` beside the database, or
+  `semantic_search.attribute_calibration_path`).
+  `semantic_search.person_attributes` (default on) turns them off. See
+  `docs/semantic-search.md`.
+- **No incidents from a one-frame infrared insect or a parked car broken up
+  by light or snow.** In an infrared (black-and-white) frame, a subject seen
+  in a single frame only no longer counts as activity. A box on a known
+  parked car's place, with the car still there in a later frame, counts as
+  that car (the decision lists it in `still_place_observation_ids`).
+- **ONVIF: Tapo cameras.** Dropped PullMessages connections are retried on
+  the same subscription instead of resubscribing (about 75 times per 10
+  minutes before). Repeated copies of a notification are skipped. A person
+  leaving (`IsPeople=false`) ends motion instead of starting it again. The
+  TPSmartEvent, Intrusion, LineCross and Tamper detectors count as motion of
+  unknown class. Topics ending in `/.` match again. Subscriptions last 10
+  minutes (were 1 hour) and renew on time when the camera's clock is skewed.
+  New counters appear in camera status and `survngctl`.
+- A relative SigLIP 2 model path (such as `models/siglip2-base-patch16-224`)
+  is read from the SurvNG folder, not the storage folder. A model already
+  downloaded under storage is still used.
+- **Every page shows the server's reason when a request is refused**,
+  including the field for a validation error, instead of "[object Object]"
+  or a bare status code.
+- **Renaming a camera keeps its ID.** Saving settings rebuilt every
+  camera's ID from its name, which refused the save or cut the camera off
+  from its recordings, incidents and zones.
 - **Timeline player controls on one row.** **Find similar** follows the date
   controls, and Previous, Next, Nearby, Export and Main/Sub sit on the same
   row, pushed to the right; a narrow player wraps them to a second row,
@@ -79,6 +265,28 @@
   into part of a remembered vehicle's place forgets it. Recognition depends
   on a recent unobstructed sighting: a vehicle not seen whole for longer is
   judged as before. Stored evidence records `scene_context_occlusion_match`.
+- **Settings saves while SurvNG is busy.** A save that cannot run because
+  requests are still in progress answers 503 (`retryable`, `Retry-After: 5`)
+  and changes nothing (it answered 500). Watching an incident clip or a
+  recording on a phone no longer blocks saves.
+- **Analysis started after the fact never alerts.** Pressing Analyze on an
+  old incident can update its decision on the page, but no notification or
+  MQTT event is sent for it (`"retrospective": true`).
+- **Recording G.711 cameras.** When MP4 rejects a camera's G.711 audio, the
+  recorder restarts by itself and transcodes it to AAC, instead of writing
+  every segment empty.
+- **Storage repair never touches an offline location.** It no longer
+  clears snapshot references or deletes snapshots on a disabled location
+  or an absent required mount. The API token script explains a missing
+  configuration or secrets file instead of printing a traceback.
+- **Optional best cover after activity ends**
+  (`detector.best_cover_pass_enabled`, default off;
+  `best_cover_max_frames`, default 12; Settings: **Pick the best cover after
+  activity ends**). After an episode closes, a light background pass samples
+  it and replaces the cover only with a clearly better view from the main
+  recording. It works without tracking and sends no new alert.
+- Gallery tiles crop a saved cover on the server, so a subject near a
+  corner fills the tile without empty bands.
 
 - **Fisheye cameras: flattened picture in Live and Timeline.** A camera that
   sends a round 180° picture (for example the Tapo D260) can be marked
@@ -228,7 +436,9 @@
   again reuses its cover choice while its events are unchanged.
 - Admin → General has a per-browser **Font** setting beside Text size: Inter
   (default), Figtree, Manrope, DM Sans, Source Sans or the system font. All are
-  bundled; none is fetched from another site.
+  bundled; none is fetched from another site. **Amazon Ember (if installed)**
+  is used only when the device has it; it is not bundled, and Inter is used
+  otherwise.
 - New incident page: a plain-language title, a storyline with one lane per
   camera episode and a bar per object's visible interval, object cards that
   focus the player and follow an object across cameras, per-object
