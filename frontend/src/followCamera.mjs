@@ -23,6 +23,11 @@ export const FOLLOW_MIN_SCALE = 1.15;
 export const FOLLOW_HOLD_SECONDS = 1.5;
 // A detection is followed once it has moved, and for this long after it stops.
 export const DETECTION_MOVING_HOLD_MS = 4000;
+// A detection is the object seen before when it is within this share of the
+// frame's diagonal of it (or twice the object's own size, if that is more).
+const DETECTION_REACH = 0.12;
+// An object the detector has not reported for this long is forgotten.
+export const DETECTION_LOST_MS = 1500;
 // Stored tracks are known ahead of the picture: frame where each object is going too.
 export const FOLLOW_LOOKAHEAD_SECONDS = 0.6;
 // A stored track with no sample for this long was lost and found again:
@@ -282,43 +287,77 @@ export function withLookahead(subjects, ahead) {
   });
 }
 
+/** A fresh memory for movingDetectionSubjects: what the detector has seen, and where. */
+export function createDetectionGate() {
+  return { objects: [], nextId: 1 };
+}
+
 /**
- * Which detector tracks to follow. The detector reports everything it sees
- * in a frame, parked cars included, so only what has moved is followed.
- * `gate` (a Map kept between calls) remembers where each track was;
- * `tracks` are debugDetectionTracks tracks, in pixels of `frame`.
+ * Which detections to follow. The detector reports everything it sees in a
+ * frame, parked cars included, so only what has moved is followed.
+ *
+ * `gate` (createDetectionGate, kept between calls) remembers each object.
+ * Follow asks the detector only a few times a second, and a car crosses much
+ * of the picture between two answers, so a detection is taken for the nearest
+ * remembered object of its kind within a generous reach, not for an
+ * overlapping one. `detections` hold a `label` and a `box` in pixels of `frame`.
  */
-export function movingDetectionSubjects(gate, tracks, frame, now) {
+export function movingDetectionSubjects(gate, detections, frame, now) {
   const width = positive(frame?.width);
   const height = positive(frame?.height);
-  const subjects = [];
-  const present = new Set();
-  if (width && height) {
-    for (const track of tracks || []) {
-      const box = track.box;
-      if (!box || !(box.x2 > box.x1) || !(box.y2 > box.y1)) continue;
-      present.add(track.id);
-      const x = (box.x1 + box.x2) / 2;
-      const y = (box.y1 + box.y2) / 2;
-      const area = (box.x2 - box.x1) * (box.y2 - box.y1);
-      const diagonal = Math.hypot(box.x2 - box.x1, box.y2 - box.y1);
-      let state = gate.get(track.id);
-      if (!state) {
-        state = { x, y, area, movedAt: null };
-        gate.set(track.id, state);
-      } else if (Math.hypot(x - state.x, y - state.y) >= diagonal * 0.3 || area >= state.area * 1.4 || area <= state.area / 1.4) {
-        // Measure the next movement from here, so a stop is noticed.
-        Object.assign(state, { x, y, area, movedAt: now });
-      }
-      if (state.movedAt !== null && now - state.movedAt <= DETECTION_MOVING_HOLD_MS) {
-        subjects.push({
-          id: `detected:${track.id}`, label: String(track.label || "object"),
-          box: { x1: clamp(box.x1 / width, 0, 1), y1: clamp(box.y1 / height, 0, 1), x2: clamp(box.x2 / width, 0, 1), y2: clamp(box.y2 / height, 0, 1) },
-        });
-      }
-    }
+  if (!width || !height) {
+    gate.objects = [];
+    return [];
   }
-  for (const id of gate.keys()) if (!present.has(id)) gate.delete(id);
+  const seen = (detections || []).flatMap((detection) => {
+    const box = detection?.box;
+    if (!box || !(box.x2 > box.x1) || !(box.y2 > box.y1)) return [];
+    return [{
+      label: String(detection.label || "object"), box,
+      x: (box.x1 + box.x2) / 2, y: (box.y1 + box.y2) / 2,
+      area: (box.x2 - box.x1) * (box.y2 - box.y1), diagonal: Math.hypot(box.x2 - box.x1, box.y2 - box.y1),
+    }];
+  });
+  const pairs = [];
+  gate.objects.forEach((object, objectIndex) => {
+    seen.forEach((detection, detectionIndex) => {
+      if (object.label !== detection.label) return;
+      const distance = Math.hypot(detection.x - object.x, detection.y - object.y);
+      const reach = Math.max(2 * Math.max(object.diagonal, detection.diagonal), DETECTION_REACH * Math.hypot(width, height));
+      const growth = detection.area / object.area;
+      if (distance <= reach && growth >= 1 / 3 && growth <= 3) pairs.push({ objectIndex, detectionIndex, distance });
+    });
+  });
+  pairs.sort((a, b) => a.distance - b.distance);
+  const matched = new Map();
+  const taken = new Set();
+  for (const { objectIndex, detectionIndex } of pairs) {
+    if (matched.has(detectionIndex) || taken.has(objectIndex)) continue;
+    matched.set(detectionIndex, gate.objects[objectIndex]);
+    taken.add(objectIndex);
+  }
+  const subjects = [];
+  const objects = seen.map((detection, index) => {
+    const object = matched.get(index) || { id: gate.nextId++, anchor: { x: detection.x, y: detection.y, area: detection.area }, movedAt: null };
+    const { anchor } = object;
+    if (Math.hypot(detection.x - anchor.x, detection.y - anchor.y) >= detection.diagonal * 0.3
+      || detection.area >= anchor.area * 1.4 || detection.area <= anchor.area / 1.4) {
+      // Measure the next movement from here, so a stop is noticed.
+      object.anchor = { x: detection.x, y: detection.y, area: detection.area };
+      object.movedAt = now;
+    }
+    Object.assign(object, { label: detection.label, x: detection.x, y: detection.y, area: detection.area, diagonal: detection.diagonal, seenAt: now });
+    if (object.movedAt !== null && now - object.movedAt <= DETECTION_MOVING_HOLD_MS) {
+      const { box } = detection;
+      subjects.push({
+        id: `detected:${object.id}`, label: object.label,
+        box: { x1: clamp(box.x1 / width, 0, 1), y1: clamp(box.y1 / height, 0, 1), x2: clamp(box.x2 / width, 0, 1), y2: clamp(box.y2 / height, 0, 1) },
+      });
+    }
+    return object;
+  });
+  // An object the detector missed this time is remembered a little longer.
+  gate.objects = [...objects, ...gate.objects.filter((object, index) => !taken.has(index) && now - object.seenAt <= DETECTION_LOST_MS)];
   return subjects.filter(({ box }) => box.x2 > box.x1 && box.y2 > box.y1);
 }
 

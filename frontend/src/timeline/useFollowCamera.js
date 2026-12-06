@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetch } from "../shared/api.js";
-import { updateDebugDetectionTracks } from "../debugDetectionTracks.mjs";
 import {
   FOLLOW_HOLD_SECONDS, FOLLOW_LOOKAHEAD_SECONDS, FOLLOW_MAX_SCALE, FULL_VIEW, MANUAL_MAX_SCALE,
-  advanceView, clampView, followLayout, followTargetView, followTrackSets, followedSubjects,
+  advanceView, clampView, createDetectionGate, followLayout, followTargetView, followTrackSets, followedSubjects,
   movingDetectionSubjects, panView, sameView, stagePointToFrame, storedSubjectsAt, storedTracksCover,
   subjectAtPoint, viewTransform, withLookahead, zoomViewAround,
 } from "../followCamera.mjs";
@@ -18,8 +17,11 @@ const DETECTION_FRAME_WIDTH = 960;
 // After this many failures in a row the detector is left alone for a while.
 const DETECTION_FAILURE_LIMIT = 3;
 const DETECTION_RETRY_MS = 15_000;
-// A jump in the picture's time this large is a seek: earlier detections are of other footage.
+// A jump in the picture's time this large (beyond what playing covers) is a
+// seek: earlier detections are of other footage.
 const SEEK_SECONDS = 3;
+// Detections this old, while the picture plays, no longer say what is in it.
+const DETECTION_STALE_MS = 3000;
 // A locked object that has been gone this long is given up.
 const LOCK_LOST_MS = 3000;
 const TRACK_CACHE_LIMIT = 40;
@@ -52,12 +54,12 @@ const onPicture = (event, stage) => event.target === stage || ["VIDEO", "CANVAS"
  * `available`     the picture can be zoomed here
  * `following`     Follow is on
  * `onManual()`    a person moved the view themselves: Follow should go off
- * `scope`         changes when the picture becomes another (camera, stream)
+ * `scope`         changes when the picture becomes another camera's
  * `incidents`     the camera's incidents near the picture's time
  * `currentEpoch()` the time of the picture on show
  * `detecting`     the picture is playing, so the detector may be asked
- * `sharedDetections` the AI overlay is asking the detector already and
- *                 passes what it finds to `acceptDetections`
+ * `sharedDetections` the AI overlay is on: it asks the detector while the
+ *                 picture plays and passes what it finds to `acceptDetections`
  */
 export function useFollowCamera({
   stageRef, videoRef, available, following, onManual, cameraId, scope, incidents, currentEpoch, detecting, sharedDetections,
@@ -81,7 +83,10 @@ export function useFollowCamera({
   const reportedRef = useRef({ zoomed: false, status: "off" });
   // `clears` counts each time what the detector saw stopped applying, so an
   // answer still on its way from before is recognised and dropped.
-  const detectionRef = useRef({ tracks: [], subjects: [], gate: new Map(), nextId: 1, failures: 0, unavailable: false, denied: false, clears: 0 });
+  const detectionRef = useRef({ subjects: [], gate: createDetectionGate(), answeredAt: -Infinity, failures: 0, unavailable: false, denied: false, clears: 0 });
+  const [retry, setRetry] = useState(0);
+  const retryTimerRef = useRef(null);
+  const latestSetsRef = useRef(new Map());
   const live = useRef({});
   live.current = { following, onManual, cameraId, incidents, currentEpoch, detecting, sharedDetections };
 
@@ -133,9 +138,8 @@ export function useFollowCamera({
 
   const clearDetections = useCallback(() => {
     const detection = detectionRef.current;
-    detection.tracks = [];
     detection.subjects = [];
-    detection.gate.clear();
+    detection.gate.objects = [];
     detection.clears += 1;
   }, []);
 
@@ -164,6 +168,7 @@ export function useFollowCamera({
     return () => {
       for (const request of requests) request.abort();
       requests.clear();
+      window.clearTimeout(retryTimerRef.current);
     };
   }, []);
   useEffect(() => {
@@ -176,7 +181,8 @@ export function useFollowCamera({
     wantedRef.current = wanted;
     const refresh = () => {
       setsRef.current = wantedRef.current.flatMap(({ key }) => cache.get(key)?.sets || []);
-      loadingRef.current = wantedRef.current.some(({ key }) => cache.get(key)?.loading);
+      // Waiting matters only where nothing is known yet.
+      loadingRef.current = wantedRef.current.some(({ key }) => cache.get(key)?.loading && !cache.get(key).sets);
     };
     const now = Date.now();
     for (const { incident, key, eventKey } of wanted) {
@@ -190,7 +196,9 @@ export function useFollowCamera({
       // Its tracks could not be loaded a moment ago: leave it be for now.
       // (A running incident is a new key at every update, so this is by event.)
       if (now - (failures.at.get(eventKey) ?? -Infinity) < TRACK_RETRY_MS) continue;
-      const entry = { sets: null, loading: true };
+      // A running incident is asked for again as it grows: until the answer
+      // comes, what was known of it goes on being followed.
+      const entry = { sets: latestSetsRef.current.get(eventKey) || null, loading: true };
       cache.set(key, entry);
       const request = new AbortController();
       let timedOut = false;
@@ -204,6 +212,8 @@ export function useFollowCamera({
         .then((detail) => {
           entry.sets = followTrackSets(detail, cameraId);
           entry.loading = false;
+          if (entry.sets) latestSetsRef.current.set(eventKey, entry.sets);
+          else latestSetsRef.current.delete(eventKey);
           failures.at.delete(eventKey);
           failures.warned = false;
         })
@@ -216,6 +226,9 @@ export function useFollowCamera({
           // Said once per run of failures: Follow goes on without these tracks.
           if (!failures.warned) console.warn("Follow could not load an incident's stored tracks", timedOut ? "timed out" : error);
           failures.warned = true;
+          // Try again after the wait, even if the picture stays where it is.
+          window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = window.setTimeout(() => setRetry((count) => count + 1), TRACK_RETRY_MS + 250);
         })
         .finally(() => {
           window.clearTimeout(timeout);
@@ -230,13 +243,15 @@ export function useFollowCamera({
       if (!keep.has(key)) cache.delete(key);
     }
     while (failures.at.size > TRACK_CACHE_LIMIT) failures.at.delete(failures.at.keys().next().value);
+    while (latestSetsRef.current.size > TRACK_CACHE_LIMIT) latestSetsRef.current.delete(latestSetsRef.current.keys().next().value);
     refresh();
-  }, [available, cameraId, following, incidentKeys]);
+  }, [available, cameraId, following, incidentKeys, retry]);
 
-  const noteDetections = useCallback((tracks, frame, now) => {
+  const noteDetections = useCallback((detections, frame, now) => {
     const detection = detectionRef.current;
-    detection.tracks = tracks;
-    detection.subjects = movingDetectionSubjects(detection.gate, tracks, frame, now);
+    // `now` is when the frame was taken; the answer has only just come.
+    detection.answeredAt = performance.now();
+    detection.subjects = movingDetectionSubjects(detection.gate, detections, frame, now);
   }, []);
 
   /** What the AI overlay found in the picture (its tracks, in pixels of `frame`). */
@@ -249,7 +264,7 @@ export function useFollowCamera({
 
   // The detector, for footage that has no stored tracks.
   useEffect(() => {
-    // The overlay's tracks and this hook's own are numbered apart.
+    // What the overlay saw and what this hook saw are remembered apart.
     if (following) clearDetections();
     const detection = detectionRef.current;
     // Asking again would only be refused again.
@@ -296,12 +311,9 @@ export function useFollowCamera({
         detection.unavailable = false;
         // The picture has moved on since this frame was sent (a seek, or
         // stored tracks took over): what was in it no longer applies.
-        if (detection.clears !== clears) {
-          again(0);
-          return;
+        if (detection.clears === clears) {
+          noteDetections(payload.objects || [], { width: payload.width || width, height: payload.height || height }, startedAt);
         }
-        const tracks = updateDebugDetectionTracks(detection.tracks, payload.objects || [], startedAt, () => detection.nextId++);
-        noteDetections(tracks, { width: payload.width || width, height: payload.height || height }, startedAt);
       } catch (error) {
         if (disposed || error.name === "AbortError") return;
         detection.failures += 1;
@@ -334,29 +346,40 @@ export function useFollowCamera({
     let last = performance.now();
     let lastEpoch = null;
     let lastSubjectAt = -Infinity;
+    let detectingSince = null;
     let target = { ...FULL_VIEW };
     viewRef.current = shownRef.current;
     function tick(now) {
       frameId = window.requestAnimationFrame(tick);
-      const seconds = Math.min(0.1, Math.max(0, (now - last) / 1000));
+      const elapsed = Math.max(0, (now - last) / 1000);
+      const seconds = Math.min(0.1, elapsed);
       last = now;
       // A person has just taken the view: Follow is about to go off.
       if (keepViewRef.current) return;
       const currentLayout = layout();
       const epoch = live.current.currentEpoch?.();
       if (!currentLayout || !Number.isFinite(epoch)) return;
-      if (lastEpoch !== null && Math.abs(epoch - lastEpoch) > SEEK_SECONDS) clearDetections();
+      // (At 4x on a slow machine a frame of playing covers a lot of time.)
+      if (lastEpoch !== null && Math.abs(epoch - lastEpoch) > SEEK_SECONDS + elapsed * 4) clearDetections();
       lastEpoch = epoch;
       const sets = setsRef.current;
       const detection = detectionRef.current;
       const stored = storedTracksCover(sets, epoch);
       // What the detector saw before these tracks began is not what follows them.
-      if (stored && detection.tracks.length) clearDetections();
+      if (stored && detection.gate.objects.length) clearDetections();
+      // The detector has gone quiet while the picture plays on (it failed,
+      // or the AI overlay that was asking it did): what it last saw is no
+      // longer what is in the picture.
+      if (!live.current.detecting) detectingSince = null;
+      else if (detectingSince === null) detectingSince = now;
+      const quiet = detectingSince !== null && now - Math.max(detectingSince, detection.answeredAt) > DETECTION_STALE_MS;
+      if (quiet && !stored && detection.gate.objects.length) clearDetections();
       const subjects = stored
         ? withLookahead(storedSubjectsAt(sets, epoch), storedSubjectsAt(sets, epoch + FOLLOW_LOOKAHEAD_SECONDS))
         : detection.subjects;
       subjectsRef.current = subjects;
-      report(stored ? "tracks" : detection.denied ? "denied" : detection.unavailable ? "unavailable"
+      const shared = live.current.sharedDetections;
+      report(stored ? "tracks" : detection.denied && !shared ? "denied" : (shared ? quiet : detection.unavailable) ? "unavailable"
         : live.current.detecting && !loadingRef.current ? "detection" : "waiting");
       const lock = lockRef.current;
       if (lock.id !== null) {

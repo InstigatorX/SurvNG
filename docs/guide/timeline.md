@@ -54,13 +54,13 @@ To look closer at part of the picture:
 
 To have the picture follow what moves, press **Follow**:
 
-- The view zooms in on the moving objects and moves with them. Objects that stay still, such as a parked car, are left out while something else moves.
+- The view zooms in on the moving objects, up to 4x, and moves with them. Objects that stay still, such as a parked car, are left out while something else moves.
 - With several objects it keeps them all in view. Click one to follow it alone; click away from any object to follow them all again.
 - Zooming or dragging yourself turns **Follow** off and keeps the view you made.
 
 **Follow** uses the tracks SurvNG saved with each incident. For footage with no saved tracks it runs object detection on the recording as it plays; that takes a moment to lock on, uses the detector the cameras share, and is for administrators only. Hover over **Follow** to see which of the two it is using.
 
-Zooming enlarges the recording you are watching, so **Main** shows more detail than **Sub**. Zoom and **Follow** are not available in **All cameras**, or on a flattened fisheye picture, which has its own **Pan** view.
+Zooming enlarges the recording you are watching, so **Main** shows more detail than **Sub**. Zoom and **Follow** are not available in **All cameras**, or on fisheye and panorama cameras, which have their own **Pan** view.
 
 ## Other views
 

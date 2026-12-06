@@ -1692,7 +1692,12 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     measure: () => heroMediaRef.current?.clientWidth,
   });
   // Zoom and pan of the selected camera's picture, by hand or following its
-  // objects. A flattened fisheye picture has its own view (FisheyeView).
+  // objects. A fisheye or panorama camera has its own view (FisheyeView).
+  const followScrubRef = useRef({ epoch: null, until: 0 });
+  const followScrubEpoch = () => {
+    const scrub = followScrubRef.current;
+    return Number.isFinite(scrub.epoch) && performance.now() < scrub.until ? scrub.epoch : null;
+  };
   const followCameraConfig = cameras.find((camera) => camera.id === activeCameraId);
   const viewZoomAvailable = !isAllCameras && Boolean(activeCameraId) && !Number.isFinite(frameSearchEpoch)
     && !cameraFisheyeLens(followCameraConfig);
@@ -1709,8 +1714,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     cameraId: activeCameraId,
     scope: activeCameraId,
     incidents: followIncidents,
-    // The stepped frame while stepping, the time asked for while seeking.
-    currentEpoch: () => frameStep.epoch()
+    // The stepped frame while stepping, the frame under the playhead while
+    // scrubbing (drawn over the player), the time asked for while seeking.
+    currentEpoch: () => frameStep.epoch() ?? followScrubEpoch()
       ?? (heroSeeking && Number.isFinite(pendingSeekEpochRef.current) ? pendingSeekEpochRef.current : currentPlaybackEpoch()),
     detecting: heroPlaying && !heroSeeking && hasPlaybackMedia && !playbackError,
     // Enabled, not active: a pause must not hand the detections back and
@@ -1726,6 +1732,10 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   }[followCamera.status] || "Zoom in on moving objects and follow them";
   const timelineScrub = useCallback((epoch, options) => {
     if (Number.isFinite(epoch)) frameStep.leave();
+    followScrubRef.current = Number.isFinite(epoch) ? { epoch, until: Infinity }
+      // Released there: the seek starts a moment later (see ScrubFrameOverlay).
+      // Let go without a seek, the picture is the player's own again.
+      : { epoch: followScrubRef.current.epoch, until: options?.committed ? performance.now() + 600 : 0 };
     scrubPlayer(epoch, options);
   }, [frameStep, scrubPlayer]);
   function seekToSteppedFrame(epoch, autoplay) {

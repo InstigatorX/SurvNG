@@ -96,15 +96,16 @@ try {
       if (path === "/api/system/status") { json(res, {}); return; }
       if (path === "/api/incidents/by-event/900") { requests.detail += 1; json(res, incidentDetail); return; }
       if (path === "/api/detector/frame" && req.method === "POST") {
-        // The detector sees a person further right in each frame it is sent,
-        // and a car that does not move.
+        // The detector sees a person further right in each frame it is sent
+        // (by more than their own width, as at Follow's few answers a
+        // second), and a car that does not move.
         req.resume();
         req.on("end", () => {
           const count = requests.detector.length;
           requests.detector.push({ at: Date.now(), confidence: url.searchParams.get("confidence") });
           if (detectorRefuses) { res.writeHead(403); res.end("{}"); return; }
           if (detectorFails) { res.writeHead(503); res.end("{}"); return; }
-          const x = 80 + (count % 20) * 36;
+          const x = 80 + (count % 9) * 90;
           json(res, { width: 960, height: 540, elapsed_ms: 4, detect_ms: 4, objects: [
             { label: "person", confidence: 0.91, box: { x1: x, y1: 250, x2: x + 50, y2: 400 } },
             { label: "car", confidence: 0.88, box: { x1: 60, y1: 40, x2: 300, y2: 170 } },
@@ -365,9 +366,10 @@ async function run() {
     const first = requests.detector.length;
     const started = Date.now();
     await settle(page, 2000);
-    const sent = requests.detector.filter((request) => request.at >= started).length;
-    // No more often than every 400 ms; how few depends on the machine.
-    assert.ok(sent >= 1 && sent <= 6, `the detector is asked at a bounded rate (${sent} in 2 s)`);
+    const sent = requests.detector.filter((request) => request.at >= started && request.at <= started + 2000).length;
+    // No more often than every 400 ms (six in 2 s, and one for a late
+    // timer); how few depends on the machine.
+    assert.ok(sent >= 1 && sent <= 7, `the detector is asked at a bounded rate (${sent} in 2 s)`);
     assert.ok(first >= 2, "the person is followed once seen to move");
     assert.ok(requests.detector.every((request) => request.confidence === "0.45"));
     const view = await page.view();
@@ -426,6 +428,23 @@ async function run() {
     await page.close();
   }
 
+  // With the AI overlay doing the asking, a detector that stops answering is
+  // noticed: Follow lets go of what it last saw, and says so.
+  {
+    const page = await open(noon + 200);
+    await page.hud.getByRole("button", { name: "AI", exact: true }).click();
+    await page.follow.click();
+    await page.hud.getByRole("button", { name: "Play", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".recording-hero-media").dataset.viewZoomed === "true", null, { timeout: 10000 });
+    detectorFails = true;
+    await page.waitForFunction(() => document.querySelector(".timeline-hud-follow")?.dataset.followStatus === "unavailable", null, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelector(".recording-hero-media").dataset.viewZoomed !== "true", null, { timeout: 10000 });
+    detectorFails = false;
+    await page.waitForFunction(() => document.querySelector(".timeline-hud-follow")?.dataset.followStatus === "detection", null, { timeout: 10000 });
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  }
+
   // An account that may not use the detector is refused once, and told so;
   // it still follows stored tracks.
   {
@@ -438,6 +457,11 @@ async function run() {
     await settle(page, 1500);
     assert.equal(requests.detector.length, 1, "a refused account does not ask again");
     assert.ok((await page.follow.getAttribute("title")).includes("administrator"));
+    // Taken to the incident, it follows the stored tracks there.
+    await page.hud.getByRole("button", { name: "Previous event", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".timeline-hud-follow")?.dataset.followStatus === "tracks", null, { timeout: 15000 });
+    await page.waitForFunction(() => document.querySelector(".recording-hero-media").dataset.viewZoomed === "true", null, { timeout: 8000 });
+    assert.equal(requests.detector.length, 1, "still without asking the detector");
     detectorRefuses = false;
     assert.deepEqual(page.errors, []);
     await page.close();

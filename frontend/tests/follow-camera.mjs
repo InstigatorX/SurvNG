@@ -3,8 +3,8 @@
 //   node tests/follow-camera.mjs
 import assert from "node:assert/strict";
 import {
-  DETECTION_MOVING_HOLD_MS, FOLLOW_MAX_SCALE, FULL_VIEW, MANUAL_MAX_SCALE,
-  advanceView, clampView, followIncidentsAt, followLayout, followTargetView, followTrackSets, followedSubjects,
+  DETECTION_LOST_MS, DETECTION_MOVING_HOLD_MS, FOLLOW_MAX_SCALE, FULL_VIEW, MANUAL_MAX_SCALE,
+  advanceView, clampView, createDetectionGate, followIncidentsAt, followLayout, followTargetView, followTrackSets, followedSubjects,
   movingDetectionSubjects, panView, stagePointToFrame, storedSubjectsAt, storedTracksCover, subjectAtPoint,
   viewTransform, withLookahead, zoomViewAround,
 } from "../src/followCamera.mjs";
@@ -26,6 +26,13 @@ assert.equal(clampView({ scale: 99, cx: 0.5, cy: 0.5 }, wide).scale, MANUAL_MAX_
 // Letterboxed: at 1.5x the picture is still shorter than the player, so it
 // stays centred that way and moves only sideways.
 assert.deepEqual(clampView({ scale: 1.5, cx: 0.9, cy: 0.1 }, tall), { scale: 1.5, cx: 1 - 1 / 3, cy: 0.5 });
+
+// Pillarboxed (a wider player than the picture): the same the other way round.
+const pillar = followLayout({ width: 2000, height: 900 }, { width: 1920, height: 1080 });
+near(pillar.pictureWidth, 1600, "a pillarboxed picture keeps its shape");
+assert.deepEqual(clampView({ scale: 1.2, cx: 0.9, cy: 0.1 }, pillar), { scale: 1.2, cx: 0.5, cy: 1 / 2.4 }, "narrower than the player, the picture stays centred across");
+near(stagePointToFrame({ x: 200, y: 450 }, FULL_VIEW, pillar).x, 0, "the picture's left edge is 200 px in");
+near(followTargetView([{ x1: 0.45, y1: 0.4, x2: 0.55, y2: 0.6 }], pillar).scale, 900 / 360, "framing in a pillarboxed player");
 
 // The transform puts the view's centre at the player's centre.
 assert.deepEqual(viewTransform(FULL_VIEW, wide), { scale: 1, x: 0, y: 0 });
@@ -168,29 +175,57 @@ assert.equal(storedTracksCover(resumed, T + 10), false, "the gap is not covered,
 assert.deepEqual(storedSubjectsAt(resumed, T + 10), [], "and nothing is followed across it");
 assert.equal(storedSubjectsAt(resumed, T + 20.25).length, 1);
 
-// The detector's tracks: only what has moved is followed.
-const gate = new Map();
+// The detector's answers: only what has moved is followed.
 const frame = { width: 960, height: 540 };
 const detected = (x) => [
-  { id: 1, label: "person", box: { x1: x, y1: 200, x2: x + 40, y2: 320 } },
-  { id: 2, label: "car", box: { x1: 600, y1: 100, x2: 800, y2: 220 } },
+  { label: "person", box: { x1: x, y1: 200, x2: x + 40, y2: 320 } },
+  { label: "car", box: { x1: 600, y1: 100, x2: 800, y2: 220 } },
 ];
+let gate = createDetectionGate();
 assert.deepEqual(movingDetectionSubjects(gate, detected(100), frame, 0), [], "nothing is followed on first sight");
 assert.deepEqual(movingDetectionSubjects(gate, detected(110), frame, 400), [], "a small shift is not movement");
 const walking = movingDetectionSubjects(gate, detected(160), frame, 800);
-assert.deepEqual(walking.map(({ id, label }) => [id, label]), [["detected:1", "person"]], "the person who moved is followed; the parked car is not");
+assert.deepEqual(walking.map(({ label }) => label), ["person"], "the person who moved is followed; the parked car is not");
 near(walking[0].box.x1, 160 / 960, "detections are fractions of the detector's frame");
+const walker = walking[0].id;
 assert.equal(movingDetectionSubjects(gate, detected(160), frame, 800 + DETECTION_MOVING_HOLD_MS).length, 1, "a person who stops is held for a while");
 assert.equal(movingDetectionSubjects(gate, detected(160), frame, 801 + DETECTION_MOVING_HOLD_MS).length, 0, "and then let go");
-assert.equal(movingDetectionSubjects(gate, detected(230), frame, 9000).length, 1, "and followed again on moving");
+assert.deepEqual(movingDetectionSubjects(gate, detected(230), frame, 6000).map(({ id }) => id), [walker], "and followed again, as the same object, on moving");
+// Fast across the picture: between two answers a runner or a car moves
+// further than its own width, and is still the same object.
+for (const [width, step, what] of [[40, 70, "a runner"], [200, 150, "a car"]]) {
+  gate = createDetectionGate();
+  const ids = new Set();
+  for (let sample = 0; sample < 5; sample += 1) {
+    const x = 60 + sample * step;
+    const found = movingDetectionSubjects(gate, [
+      { label: "car", box: { x1: x, y1: 300, x2: x + width, y2: 420 } },
+      { label: "car", box: { x1: 700, y1: 40, x2: 900, y2: 160 } },
+    ], frame, sample * 450);
+    assert.equal(found.length, sample ? 1 : 0, `${what} is followed from its second sighting (sample ${sample})`);
+    found.forEach(({ id }) => ids.add(id));
+  }
+  assert.equal(ids.size, 1, `${what} stays one object, apart from the parked car of its kind`);
+}
 // Approaching the camera: the box grows where it stands.
-const approach = new Map();
-movingDetectionSubjects(approach, [{ id: 9, label: "person", box: { x1: 400, y1: 200, x2: 440, y2: 300 } }], frame, 0);
-assert.equal(movingDetectionSubjects(approach, [{ id: 9, label: "person", box: { x1: 395, y1: 190, x2: 445, y2: 310 } }], frame, 400).length, 1, "growing in place is movement");
-// A track that is gone is forgotten, so a later one with its number starts afresh.
-movingDetectionSubjects(gate, [], frame, 9400);
-assert.equal(gate.size, 0);
-assert.deepEqual(movingDetectionSubjects(new Map(), detected(100), null, 0), [], "no frame size, nothing to place");
+gate = createDetectionGate();
+movingDetectionSubjects(gate, [{ label: "person", box: { x1: 400, y1: 200, x2: 440, y2: 300 } }], frame, 0);
+assert.equal(movingDetectionSubjects(gate, [{ label: "person", box: { x1: 395, y1: 190, x2: 445, y2: 310 } }], frame, 400).length, 1, "growing in place is movement");
+// Missed for one answer, an object is still itself; gone for longer, it is forgotten.
+gate = createDetectionGate();
+movingDetectionSubjects(gate, detected(100), frame, 0);
+const seenMoving = movingDetectionSubjects(gate, detected(160), frame, 400)[0].id;
+assert.deepEqual(movingDetectionSubjects(gate, [], frame, 800), []);
+assert.equal(movingDetectionSubjects(gate, detected(200), frame, 1200)[0].id, seenMoving, "one missed answer does not make a new object");
+movingDetectionSubjects(gate, [], frame, 1600);
+movingDetectionSubjects(gate, [], frame, 1200 + DETECTION_LOST_MS + 1);
+assert.equal(gate.objects.length, 0, "an object not seen for a while is forgotten");
+assert.deepEqual(movingDetectionSubjects(gate, detected(300), frame, 9000), [], "and a later one starts afresh");
+assert.deepEqual(movingDetectionSubjects(createDetectionGate(), detected(100), null, 0), [], "no frame size, nothing to place");
+// A person is not taken for a car that was there.
+gate = createDetectionGate();
+movingDetectionSubjects(gate, [{ label: "car", box: { x1: 100, y1: 200, x2: 300, y2: 320 } }], frame, 0);
+assert.deepEqual(movingDetectionSubjects(gate, [{ label: "person", box: { x1: 260, y1: 200, x2: 300, y2: 320 } }], frame, 400), [], "another kind of object is a new object");
 
 // Which incidents may hold tracks for a time: this camera's, near that time.
 const incidents = [

@@ -10,7 +10,7 @@
   footage with no saved tracks, **Follow** runs object detection on the
   recording as it plays (administrators only, at most one request at a time
   and about two a second). Zooming or dragging by hand turns **Follow** off.
-  Not available in **All cameras** or on a flattened fisheye picture.
+  Not available in **All cameras** or on fisheye and panorama cameras.
 - **The previous face pipeline is removed.** Face capture (YuNet and AdaFace,
   the People page) is the only face pipeline. Gone: the retail-0004 face
   detector and ArcFace recognizer in the face worker, refinement's face
