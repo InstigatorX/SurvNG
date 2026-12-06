@@ -141,7 +141,9 @@
 
 /* The HUD passes clicks through to the picture except on its controls; the
    speed list is a label and select, not a button, so it opts back in. */
-.timeline-hud-rate { pointer-events: auto; }
+/* It is as tall as the buttons in its row, whatever their height (taller
+   on a phone). */
+.timeline-hud-rate { display: flex; align-self: stretch; pointer-events: auto; }
 
 .timeline-hud-day .recordings-v2-date-picker { height: auto; }
 .timeline-hud-day > button[aria-label] { padding: 5px 6px; }

@@ -100,6 +100,13 @@ try {
     page.on("pageerror", error => errors.push(error.message));
     await page.goto(url);
     await page.waitForFunction(() => window.timelineFixture?.snapshot().readyState >= 2);
+    // The speed list's height, and that of a button in its HUD row.
+    const speedListHeights = (target) => target.evaluate(() => {
+      const hud = document.querySelector(".recording-hero-controls");
+      const height = (node) => Math.round(node.getBoundingClientRect().height * 10) / 10;
+      return [height(hud.querySelector(".timeline-hud-rate select")), height(hud.querySelector(".timeline-hud-follow"))];
+    });
+    assert.equal(...(await speedListHeights(page)), "on a phone the speed list is as tall as the buttons beside it");
     if (process.env.TIMELINE_INTERACTIONS_SCREENSHOT) await page.screenshot({ path: process.env.TIMELINE_INTERACTIONS_SCREENSHOT });
     await runInteractions(page, url, engine);
     assert.deepEqual(errors, [], "full mobile page must not raise JavaScript errors");
@@ -117,6 +124,7 @@ try {
       const box = select.getBoundingClientRect();
       return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === select;
     }), true, "a click on the speed list lands on it, not on the video behind");
+    assert.equal(...(await speedListHeights(desktop)), "the speed list is as tall as the buttons beside it");
     await speed.selectOption("2");
     await desktop.waitForFunction(() => window.timelineFixture.video().playbackRate === 2 && new URL(location.href).searchParams.get("speed") === "2");
     await speed.selectOption("1");
