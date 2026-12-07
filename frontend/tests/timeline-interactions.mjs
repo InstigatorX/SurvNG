@@ -100,6 +100,16 @@ try {
     page.on("pageerror", error => errors.push(error.message));
     await page.goto(url);
     await page.waitForFunction(() => window.timelineFixture?.snapshot().readyState >= 2);
+    // The speed list's height, and that of a button in its HUD row.
+    const speedListHeights = (target) => target.evaluate(() => {
+      const hud = document.querySelector(".recording-hero-controls");
+      const height = (node) => Math.round(node.getBoundingClientRect().height * 10) / 10;
+      return [height(hud.querySelector(".timeline-hud-rate select")), height(hud.querySelector(".timeline-hud-follow"))];
+    });
+    assert.equal(...(await speedListHeights(page)), "on a phone the speed list is as tall as the buttons beside it");
+    // The page keeps a phone's own overscroll (pull to refresh).
+    const pageOverscroll = (target) => target.evaluate(() => getComputedStyle(document.documentElement).overscrollBehaviorY);
+    assert.equal(await pageOverscroll(page), "auto");
     if (process.env.TIMELINE_INTERACTIONS_SCREENSHOT) await page.screenshot({ path: process.env.TIMELINE_INTERACTIONS_SCREENSHOT });
     await runInteractions(page, url, engine);
     assert.deepEqual(errors, [], "full mobile page must not raise JavaScript errors");
@@ -109,10 +119,55 @@ try {
     // Wider screens also switch camera from the companion strip beside the hero.
     await desktop.getByRole("button", { name: "Show Yard recording at the current time", exact: true }).click();
     await desktop.waitForFunction(() => window.timelineFixture.snapshot().context?.camera_id === "yard");
-    // The player HUD carries the day picker; the Event Rail carries the zoom.
-    await desktop.locator(".timeline-hud-day .recordings-v2-date-toggle").click();
-    await desktop.getByRole("dialog", { name: "Choose recording day" }).getByRole("button", { name: "8", exact: true }).click();
+    // The playback speed list is a real target in the HUD (the HUD passes
+    // clicks through to the picture everywhere but on its controls), and the
+    // speed chosen there reaches the video.
+    const speed = desktop.locator(".recording-hero-controls .timeline-hud-rate select");
+    assert.equal(await speed.evaluate((select) => {
+      const box = select.getBoundingClientRect();
+      return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === select;
+    }), true, "a click on the speed list lands on it, not on the video behind");
+    assert.equal(...(await speedListHeights(desktop)), "the speed list is as tall as the buttons beside it");
+    // With a mouse, a wheel where nothing scrolls does not drag the page
+    // (an app-wide rule): the workspace fills the window and the page does
+    // not overscroll.
+    assert.deepEqual(await desktop.evaluate(() => [document.scrollingElement.scrollHeight - document.scrollingElement.clientHeight, getComputedStyle(document.documentElement).overscrollBehaviorY]), [0, "none"]);
+    await speed.selectOption("2");
+    await desktop.waitForFunction(() => window.timelineFixture.video().playbackRate === 2 && new URL(location.href).searchParams.get("speed") === "2");
+    await speed.selectOption("1");
+    await desktop.waitForFunction(() => window.timelineFixture.video().playbackRate === 1);
+    // The Event Rail carries day navigation, above its event filter, and the
+    // zoom; the player HUD no longer repeats the day.
+    const dayNav = desktop.locator(".event-rail-controls .event-rail-day");
+    assert.equal(await desktop.locator(".recording-hero-controls .timeline-hud-day").count(), 0);
+    assert.equal(await dayNav.evaluate((nav) => {
+      const filters = nav.parentElement.querySelector(".event-rail-filters");
+      return nav.getBoundingClientRect().bottom <= filters.getBoundingClientRect().top;
+    }), true, "day navigation is above the event filter");
+    await dayNav.locator(".recordings-v2-date-toggle").click();
+    const calendar = desktop.getByRole("dialog", { name: "Choose recording day" });
+    // (The calendar is placed a frame or two after it appears.)
+    await calendar.waitFor();
+    await desktop.waitForFunction(() => {
+      const toggle = document.querySelector(".event-rail-day .recordings-v2-date-toggle").getBoundingClientRect();
+      const box = document.querySelector(".recordings-v2-date-calendar").getBoundingClientRect();
+      return box.top >= toggle.bottom && box.bottom <= window.innerHeight && box.left >= 0 && box.right <= window.innerWidth;
+    }, null, { timeout: 5000 }).catch(() => { throw new Error("the calendar opens below the date, on screen, not over it"); });
+    await calendar.getByRole("button", { name: "8", exact: true }).click();
     await desktop.waitForFunction(() => new URL(location.href).searchParams.get("date") === "2026-09-08");
+    await dayNav.getByRole("button", { name: "Next day", exact: true }).click();
+    await desktop.waitForFunction(() => new URL(location.href).searchParams.get("date") === "2026-09-09");
+    await dayNav.getByRole("button", { name: "Previous day", exact: true }).click();
+    await desktop.waitForFunction(() => new URL(location.href).searchParams.get("date") === "2026-09-08");
+    // Catch up keeps it above its filter too; Cameras has no filter, so its
+    // player HUD carries the day instead.
+    await desktop.getByRole("group", { name: "Timeline view" }).getByRole("button", { name: "Catch up", exact: true }).click();
+    await desktop.locator(".catchup-story .event-rail-day").waitFor();
+    await desktop.getByRole("group", { name: "Timeline view" }).getByRole("button", { name: "Cameras", exact: true }).click();
+    await desktop.locator(".recording-hero-controls .timeline-hud-day").waitFor();
+    assert.equal(await desktop.locator(".event-rail-day").count(), 0);
+    await desktop.getByRole("group", { name: "Timeline view" }).getByRole("button", { name: "Timeline", exact: true }).click();
+    await dayNav.waitFor();
     await desktop.getByRole("group", { name: "Rail zoom" }).getByRole("button", { name: "6h", exact: true }).click();
     await desktop.waitForFunction(() => window.timelineFixture.snapshot().railSpan === "6h" && new URL(location.href).searchParams.get("rail") === "360");
     console.log("Full Timeline interaction checks passed");

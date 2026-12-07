@@ -32,6 +32,8 @@ import {
   Columns3,
   FastForward,
   RotateCcw,
+  Focus,
+  Minimize2,
 } from "lucide-react";
 import { liveFramingStyle } from "../liveFraming.mjs";
 import { FisheyeView } from "../shared/FisheyeView.jsx";
@@ -44,6 +46,9 @@ import { useScrubStrips } from "./useScrubStrips.js";
 import { ScrubFrameOverlay } from "./ScrubFrameOverlay.jsx";
 import { useFrameStepper } from "./useFrameStepper.js";
 import { FrameStepButtons, FrameStepOverlay, FrameStepTime } from "./FrameStepOverlay.jsx";
+import { useFollowCamera } from "./useFollowCamera.js";
+import { followIncidentsAt } from "../followCamera.mjs";
+import { cameraFisheyeLens } from "../fisheyeView.mjs";
 import { ALL_CAMERAS_LIVE_DELAY_SECONDS, allCamerasCustomIds, allCamerasGridSelection, allCamerasWindowStart, recordingGridBestEpoch } from "../recordingGrid.mjs";
 import { CameraDensityControl, CameraLayoutModeControl } from "../shared/CameraLayoutControls.jsx";
 import { useStoredState, useViewportQuery } from "../shared/hooks.js";
@@ -343,7 +348,10 @@ export function TimelineDatePicker({ value, max, onChange, label = null, title =
       const width = menuRect.width || 228;
       const height = menuRect.height || 236;
       menu.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, rect.left + (rect.width / 2) - (width / 2)))}px`;
-      menu.style.top = `${Math.max(8, rect.top - height - 6)}px`;
+      // Above the button where there is room (the player HUD), otherwise
+      // below it (the Event Rail's header), never over the button itself.
+      const above = rect.top - height - 6;
+      menu.style.top = `${above >= 8 ? above : Math.max(8, Math.min(window.innerHeight - height - 8, rect.bottom + 6))}px`;
     }
     const frame = window.requestAnimationFrame(() => {
       place();
@@ -1107,6 +1115,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   );
   const [heroMuted, setHeroMuted] = useState(false);
   const [aiOverlayEnabled, setAiOverlayEnabled] = useState(false);
+  const [followEnabled, setFollowEnabled] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(initialView.speed);
   const [timelineLayout, setTimelineLayout] = useState(initialView.view);
   const [railMinutes, setRailMinutes] = useState(initialView.railMinutes);
@@ -1685,8 +1694,51 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     onSettle: (epoch) => seekToSteppedFrame(epoch, false),
     measure: () => heroMediaRef.current?.clientWidth,
   });
+  // Zoom and pan of the selected camera's picture, by hand or following its
+  // objects. A fisheye or panorama camera has its own view (FisheyeView).
+  const followScrubRef = useRef({ epoch: null, until: 0 });
+  const followScrubEpoch = () => {
+    const scrub = followScrubRef.current;
+    return Number.isFinite(scrub.epoch) && performance.now() < scrub.until ? scrub.epoch : null;
+  };
+  const followCameraConfig = cameras.find((camera) => camera.id === activeCameraId);
+  const viewZoomAvailable = !isAllCameras && Boolean(activeCameraId) && !Number.isFinite(frameSearchEpoch)
+    && !cameraFisheyeLens(followCameraConfig);
+  const followIncidents = useMemo(
+    () => (followEnabled && viewZoomAvailable ? followIncidentsAt(events, activeCameraId, playhead) : []),
+    [activeCameraId, events, followEnabled, playhead, viewZoomAvailable],
+  );
+  const followCamera = useFollowCamera({
+    stageRef: heroMediaRef,
+    videoRef,
+    available: viewZoomAvailable,
+    following: followEnabled,
+    onManual: () => setFollowEnabled(false),
+    cameraId: activeCameraId,
+    scope: activeCameraId,
+    incidents: followIncidents,
+    // The stepped frame while stepping, the frame under the playhead while
+    // scrubbing (drawn over the player), the time asked for while seeking.
+    currentEpoch: () => frameStep.epoch() ?? followScrubEpoch()
+      ?? (heroSeeking && Number.isFinite(pendingSeekEpochRef.current) ? pendingSeekEpochRef.current : currentPlaybackEpoch()),
+    detecting: heroPlaying && !heroSeeking && hasPlaybackMedia && !playbackError,
+    // Enabled, not active: a pause must not hand the detections back and
+    // forth (and drop what was being followed).
+    sharedDetections: aiOverlayEnabled,
+  });
+  const followStatusText = {
+    tracks: "Following the objects tracked in this footage",
+    detection: "No stored tracks here: following what the detector finds as it plays",
+    waiting: "No stored tracks here: play to follow what the detector finds",
+    unavailable: "No stored tracks here, and the detector could not be used",
+    denied: "No stored tracks here: only an administrator can follow footage without them",
+  }[followCamera.status] || "Zoom in on moving objects and follow them";
   const timelineScrub = useCallback((epoch, options) => {
     if (Number.isFinite(epoch)) frameStep.leave();
+    followScrubRef.current = Number.isFinite(epoch) ? { epoch, until: Infinity }
+      // Released there: the seek starts a moment later (see ScrubFrameOverlay).
+      // Let go without a seek, the picture is the player's own again.
+      : { epoch: followScrubRef.current.epoch, until: options?.committed ? performance.now() + 600 : 0 };
     scrubPlayer(epoch, options);
   }, [frameStep, scrubPlayer]);
   function seekToSteppedFrame(epoch, autoplay) {
@@ -3187,10 +3239,10 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     );
   }
 
-  // Player HUD: previous/next day on either side of the date/time picker.
-  function hudDayControls() {
+  // Previous/next day on either side of the date/time picker, then Today.
+  function dayNavigation(className) {
     return (
-      <div className="timeline-hud-day" role="group" aria-label="Day">
+      <div className={className} role="group" aria-label="Day">
         <button type="button" onClick={() => changeDate(addDaysToDateKey(date, -1))} aria-label="Previous day" title="Previous day"><ChevronLeft size={16} /></button>
         <TimelineDatePicker
           value={date}
@@ -3204,22 +3256,28 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
           title={Number.isFinite(playhead) ? `${formatDateTime(playhead, timeZone)} · choose a day` : "Choose a day"}
         />
         <button type="button" onClick={() => changeDate(addDaysToDateKey(date, 1))} disabled={date >= today} aria-label="Next day" title="Next day"><ChevronRight size={16} /></button>
+        <button type="button" className="timeline-day-today" onClick={() => changeDate(today)} disabled={date === today}>Today</button>
       </div>
     );
   }
 
-  // Today and playback speed join the transport on the HUD's left.
+  // Day navigation sits above the event filter in the Event Rail and in
+  // Catch up. The Cameras view has neither, so its player HUD keeps it.
+  const dayControlsInRail = timelineLayout !== "cameras";
+  const railDayControls = dayControlsInRail ? dayNavigation("event-rail-day") : null;
+  function hudDayControls() {
+    return dayControlsInRail ? null : dayNavigation("timeline-hud-day");
+  }
+
+  // Playback speed joins the transport on the HUD's left.
   function hudPlayExtras() {
     return (
-      <>
-        <button type="button" className="timeline-hud-today" onClick={() => changeDate(today)} disabled={date === today}>Today</button>
-        <label className="recordings-playback-rate timeline-hud-rate">
-          <span className="sr-only">Playback speed</span>
-          <select value={playbackRate} onChange={(event) => { checkpointTimelineView(); setPlaybackRate(normalizedTimelinePlaybackRate(event.target.value)); }}>
-            {TIMELINE_PLAYBACK_RATES.map((rate) => <option key={rate} value={rate}>{rate}x</option>)}
-          </select>
-        </label>
-      </>
+      <label className="recordings-playback-rate timeline-hud-rate">
+        <span className="sr-only">Playback speed</span>
+        <select value={playbackRate} onChange={(event) => { checkpointTimelineView(); setPlaybackRate(normalizedTimelinePlaybackRate(event.target.value)); }}>
+          {TIMELINE_PLAYBACK_RATES.map((rate) => <option key={rate} value={rate}>{rate}x</option>)}
+        </select>
+      </label>
     );
   }
 
@@ -3385,6 +3443,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       timeZone={timeZone}
       onPreviousDay={() => changeDate(addDaysToDateKey(date, -1))}
       onNextDay={date < today ? () => changeDate(addDaysToDateKey(date, 1)) : null}
+      dayControls={railDayControls}
     />
   ) : timelineLayout === "catchup" ? (
     <CatchUpStory
@@ -3399,6 +3458,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       timeZone={timeZone}
       quietMinutes={quietMinutes}
       onQuietMinutesChange={setQuietMinutes}
+      dayControls={railDayControls}
       filter={eventFilter}
       onFilterChange={(value) => { checkpointTimelineView(); setEventFilter(value); }}
     />
@@ -3535,6 +3595,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
             videoRef={videoRef}
             active={aiOverlayActive}
             confidence={0.35}
+            onTracks={followCamera.acceptDetections}
           />
           {Number.isFinite(frameSearchEpoch) ? (
             <div className="recording-frame-search-overlay">
@@ -3622,13 +3683,31 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
               </button>
               <button
                 type="button"
-                className={aiOverlayEnabled ? "active" : ""}
+                className={`timeline-hud-ai${aiOverlayEnabled ? " active" : ""}`}
                 aria-pressed={aiOverlayEnabled}
                 onClick={() => setAiOverlayEnabled((current) => !current)}
                 title="Overlay live AI detections while this recording plays"
               >
                 <Sparkles size={15} />AI
               </button>
+              {viewZoomAvailable ? <button
+                type="button"
+                className={`timeline-hud-follow${followEnabled ? " active" : ""}`}
+                aria-pressed={followEnabled}
+                data-follow-status={followCamera.status}
+                onClick={() => setFollowEnabled((current) => !current)}
+                title={`${followStatusText}. Click an object to follow it alone.`}
+              >
+                <Focus size={15} />{followCamera.lockedLabel ? `Follow · ${followCamera.lockedLabel}` : "Follow"}
+              </button> : null}
+              {followCamera.zoomed && !followEnabled ? <button
+                type="button"
+                className="timeline-hud-reset-view"
+                onClick={followCamera.resetView}
+                title="Show the whole picture (or double-click it)"
+              >
+                <Minimize2 size={15} />Whole picture
+              </button> : null}
               </> : null}
               {hudPlayExtras()}
               {hudDayControls()}
@@ -3644,6 +3723,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
               </button>
               <small className="recording-frame-search-status">{semanticStatusLabel}</small>
               </> : null}
+              <div className="timeline-hud-end">
               {hudEventActions}
               <div className="incident-recording-source" role="group" aria-label="Playback stream">
                 {["main", "live"].map(value => <button key={value} type="button" aria-pressed={source === value}
@@ -3651,6 +3731,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
                   onClick={() => { checkpointTimelineView(); failedSubScopeRef.current = null; setSource(value); }}>
                   {value === "main" ? "Main" : "Sub"}
                 </button>)}
+              </div>
               </div>
             </div>
           ) : null}
@@ -3672,6 +3753,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
                 <em> · No recording: {unrecordedGridCameras.map((camera) => camera.name || camera.id).join(", ")}</em>
               ) : null}
             </span> : null}
+            <div className="timeline-hud-end">
             {hudEventActions}
             <div className="incident-recording-source" role="group" aria-label="Playback stream">
               {["main", "live"].map(value => <button key={value} type="button" aria-pressed={source === value}
@@ -3679,6 +3761,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
                 onClick={() => { checkpointTimelineView(); setSource(value); }}>
                 {value === "main" ? "Main" : "Sub"}
               </button>)}
+            </div>
             </div>
           </div> : null}
         </div>

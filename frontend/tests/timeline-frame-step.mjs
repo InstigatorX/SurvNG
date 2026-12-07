@@ -168,7 +168,7 @@ async function open(at, { viewport = { width: 1440, height: 1000 }, ...options }
     return element ? {
       epoch: Number(element.dataset.epoch) || null, drawn: element.dataset.drawn, loading: element.classList.contains("loading"),
       notice: element.querySelector(".recording-frame-step-notice")?.textContent || "",
-      label: document.querySelector(".timeline-hud-day .recordings-v2-date-toggle")?.textContent || "",
+      label: document.querySelector(".event-rail-day .recordings-v2-date-toggle")?.textContent || "",
     } : null;
   });
   // Wait until the overlay shows the frame `epoch`, loaded.
@@ -317,7 +317,7 @@ async function run() {
     await page.mouse.down();
     await settle(page, 1500);
     await page.mouse.up();
-    const wanted = await page.evaluate(() => document.querySelector(".timeline-hud-day .recordings-v2-date-toggle").textContent);
+    const wanted = await page.evaluate(() => document.querySelector(".event-rail-day .recordings-v2-date-toggle").textContent);
     await settle(page, 800);
     const requested = frameLog.slice(first).filter((entry) => entry.kind === "frame");
     const start = framesOf(noon + 2).filter((time) => time <= noon + 2.0005).at(-1);

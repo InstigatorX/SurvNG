@@ -716,7 +716,12 @@ export function DebugDetectionOverlay({
   depth = false,
   depthLayer = "both",
   onStats,
+  // (tracks, frame): the tracks after each detector answer, in pixels of
+  // `frame`, for a caller that acts on what is in the picture.
+  onTracks,
 }) {
+  const onTracksRef = useRef(onTracks);
+  onTracksRef.current = onTracks;
   const canvasRef = useRef(null);
   const captureRef = useRef(document.createElement("canvas"));
   const tracksRef = useRef([]);
@@ -915,6 +920,7 @@ export function DebugDetectionOverlay({
         const frameWidth = payload.width || width;
         const frameHeight = payload.height || height;
         frameRef.current = { width: frameWidth, height: frameHeight, heatmapRange: payload.heatmap_range_m };
+        onTracksRef.current?.(tracks, frameRef.current);
         if (depth && payload.heatmap_png_b64 && ["both", "heatmap"].includes(depthLayer)) {
           queueHeatmap(payload.heatmap_png_b64, tracks, frameWidth, frameHeight, payload.heatmap_range_m);
         } else {

@@ -127,9 +127,10 @@
 /* With no export open the strip under the player takes no space. */
 :is(.timeline-layout-rail, .timeline-layout-catchup) .rail-controls:not(:has(.recordings-v2-export-panel)) { display: none; }
 
-/* Player HUD: one row. Day navigation, Today, speed and Find similar follow
-   the transport; event actions and Main/Sub are pushed to the right. A narrow
-   player wraps them to a second row, still on the right. */
+/* Player HUD: one row. Speed and Find similar follow the transport (and day
+   navigation in the Cameras view, which has no rail to carry it); event
+   actions and Main/Sub are pushed to the right. A narrow player wraps them
+   to a second row, still on the right. */
 .timeline-hud-day,
 .timeline-hud-actions {
   display: flex;
@@ -137,6 +138,12 @@
   gap: 4px;
   pointer-events: auto;
 }
+
+/* The HUD passes clicks through to the picture except on its controls; the
+   speed list is a label and select, not a button, so it opts back in. */
+/* It is as tall as the buttons in its row, whatever their height (taller
+   on a phone). */
+.timeline-hud-rate { display: flex; align-self: stretch; pointer-events: auto; }
 
 .timeline-hud-day .recordings-v2-date-picker { height: auto; }
 .timeline-hud-day > button[aria-label] { padding: 5px 6px; }
@@ -162,13 +169,23 @@
 
 .timeline-hud-break { flex-basis: 100%; height: 0; }
 
+/* AI and Follow are switches: filled while on, like the other HUD buttons
+   while off. */
+.recording-hero-controls :is(.timeline-hud-ai, .timeline-hud-follow)[aria-pressed="true"] {
+  border-color: #9cc4f2;
+  background: #1f5fbf;
+  color: #fff;
+  font-weight: 700;
+}
+
 /* HUD rows read left to right; the status sits in Find similar's tooltip. */
-.recording-hero-controls:has(.timeline-hud-day) { justify-content: flex-start; row-gap: 6px; }
-.recording-hero-controls:has(.timeline-hud-day) .recording-frame-search-status { display: none; }
+.recording-hero-controls:has(.timeline-hud-rate) { justify-content: flex-start; row-gap: 6px; }
+.recording-hero-controls:has(.timeline-hud-rate) .recording-frame-search-status { display: none; }
 /* The HUD is always present here, so load errors show at the top instead. */
-.recordings-v2-player:has(.timeline-hud-day) .recordings-v2-error { inset: 10px 10px auto; }
-.timeline-hud-actions { margin-left: auto; }
-.timeline-hud-actions + .incident-recording-source { margin-left: 4px; }
+.recordings-v2-player:has(.timeline-hud-rate) .recordings-v2-error { inset: 10px 10px auto; }
+/* Event actions and Main/Sub stay together on the right, also when a narrow
+   player wraps them to a second row. */
+.timeline-hud-end { display: flex; align-items: center; gap: 10px; margin-left: auto; }
 .timeline-hud-actions button[aria-pressed="true"] { border-color: var(--rail-playhead); }
 
 /* Event Rail */
@@ -229,6 +246,48 @@
   color: var(--ink);
   font-weight: 600;
 }
+
+/* Day navigation, above the event filter. */
+.event-rail-day {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.event-rail-day .recordings-v2-date-picker { flex: 1 1 auto; min-width: 0; }
+
+/* Its own buttons only: the calendar the date opens keeps its styles. */
+.event-rail-day > button,
+.event-rail-day .recordings-v2-date-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1;
+}
+
+.event-rail-day > button:disabled { opacity: .45; }
+
+.event-rail-day .recordings-v2-date-toggle {
+  width: 100%;
+  overflow: hidden;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.event-rail-day .timeline-day-today { padding: 0 12px; }
 
 .event-rail-filters {
   display: flex;
@@ -952,6 +1011,9 @@
     border-top: 1px solid var(--line);
     border-bottom: 0;
   }
+
+  /* Phones keep day navigation in the command bar. */
+  .event-rail-day { display: none; }
 
   .event-rail-heading h2 { display: none; }
 

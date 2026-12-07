@@ -430,6 +430,20 @@
   visibility: hidden;
 }
 
+/* The picture zoomed and moved, by hand or by Follow (useFollowCamera): the
+   player, the frames drawn over it and its detection boxes move as one. */
+.recording-hero-media[data-view-zoomed="true"]>video,
+.recording-hero-media[data-view-zoomed="true"]>.recording-frame-step img,
+.recording-hero-media[data-view-zoomed="true"]>.recording-scrub-frame canvas,
+.recording-hero-media[data-view-zoomed="true"]>.event-detection-canvas {
+  transform: translate(var(--timeline-view-x, 0px), var(--timeline-view-y, 0px)) scale(var(--timeline-view-scale, 1));
+  transform-origin: 50% 50%;
+}
+
+.recording-hero-media[data-view-zoomed="true"] {
+  cursor: grab;
+}
+
 .recording-hero-startup-cover {
   position: absolute;
   z-index: 2;
