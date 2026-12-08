@@ -1557,13 +1557,22 @@ class EventStoreSceneMixin:
         displayable detections count, faces are left out), zones are the
         displayable ones, and "reviewed" matches the review filter: Reviewed or
         Nothing here, not Keep. ``truncated`` says the newest ``limit`` were kept.
+
+        Only incidents that start in the window are returned (the dashboard
+        counts each one on its start time); the extra bound also keeps the
+        index scan to the window instead of all history.
         """
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch)
+        where+=" and i.start_epoch>=?"
+        args=[*args,start_epoch]
         cap=max(1,min(int(limit),100000))
         scoped=("with scoped as materialized (select i.id from scene_incidents i where "+where+
                 " order by i.start_epoch desc,i.id limit ?) ")
         scoped_args=(*args,cap)
         with self._connect() as conn:
+            # One read snapshot for all four statements, so an incident merged
+            # or added meanwhile cannot leave a row without its cameras or labels.
+            conn.execute("begin")
             rows=conn.execute(
                 "select i.id,i.start_epoch,exists(select 1 from scene_incident_reviews r where r.incident_id=i.id "
                 "and r.verdict in ('reviewed','nothing_here')) reviewed from scene_incidents i where "+where+
@@ -1572,6 +1581,7 @@ class EventStoreSceneMixin:
             incidents={row["id"]:{"id":row["id"],"start_epoch":float(row["start_epoch"]),"reviewed":bool(row["reviewed"]),
                                   "cameras":set(),"labels":set(),"zones":set()} for row in rows[:cap]}
             if not incidents:
+                conn.commit()
                 return {"incidents":[],"truncated":False}
             for incident_id,camera_id in conn.execute(
                     scoped+"select distinct p.incident_id,p.camera_id from scoped cross join scene_episodes p "
@@ -1592,6 +1602,7 @@ class EventStoreSceneMixin:
                     "where z.displayable=1 and z.zone!=''",scoped_args):
                 if incident_id in incidents:
                     incidents[incident_id]["zones"].add(zone)
+            conn.commit()
         return {"incidents":[{**item,"cameras":sorted(item["cameras"]),"labels":sorted(item["labels"]),
                               "zones":sorted(item["zones"])} for item in incidents.values()],
                 "truncated":truncated}

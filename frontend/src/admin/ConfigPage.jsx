@@ -907,7 +907,8 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
   const [telemetrySection, setTelemetrySection] = useStoredState("survng.telemetrySection.v1", normalizeTelemetrySection(readAdminSubsection(
     initialAdminSearch,
     TELEMETRY_ADMIN_SECTIONS,
-    "activity",
+    // Older Health links name a camera and no subsection.
+    initialAdminParams.has("camera") ? "health" : "activity",
   )), { preferInitial: initialAdminWorkspace === "telemetry" && (initialAdminParams.has("subsection") || initialAdminParams.has("camera")) });
   const [telemetryCamera, setTelemetryCamera] = useStoredState("survng.telemetryCamera.v1", initialAdminParams.get("camera") || "", { preferInitial: initialAdminWorkspace === "telemetry" && initialAdminParams.has("camera") });
   const [diagnosticScope, setDiagnosticScope] = useState("system");
@@ -993,7 +994,8 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
         setSelectedId(new URLSearchParams(window.location.search).get("camera") || selectedId);
       }
       if (nextSection === "telemetry") {
-        setTelemetrySection(normalizeTelemetrySection(readAdminSubsection(window.location.search, TELEMETRY_ADMIN_SECTIONS, telemetrySection)));
+        const telemetryParams = new URLSearchParams(window.location.search);
+        setTelemetrySection(normalizeTelemetrySection(readAdminSubsection(window.location.search, TELEMETRY_ADMIN_SECTIONS, telemetryParams.has("camera") ? "health" : telemetrySection)));
         setTelemetryCamera(new URLSearchParams(window.location.search).get("camera") || telemetryCamera);
       }
       if (nextSection === "audit") {

@@ -95,7 +95,9 @@ export function telemetryLocationOptions(section = "health", camera = "") {
   if (normalized === "diagnostics") return { subsection: "diagnostics" };
   if (normalized === "occupancy") return { subsection: "occupancy", camera };
   if (normalized === "activity") return { subsection: "activity", camera };
-  return { camera };
+  // Health is named in the URL: without a subsection, the Telemetry workspace
+  // opens on the person's last tab (Activity by default).
+  return { subsection: "health", camera };
 }
 
 export function adminDestination(workspace, { generalSection = "general", telemetrySection = "health" } = {}) {

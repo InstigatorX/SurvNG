@@ -64,6 +64,12 @@ class IncidentActivityTest(unittest.TestCase):
         self.assertTrue(digest["truncated"])
         self.assertEqual([row["cameras"] for row in digest["incidents"]], [["cam2"], ["cam1"]])
 
+    def test_only_incidents_that_start_in_the_window(self):
+        self.add(0, [detection("cat")], camera="early")
+        self.add(2 * 3600, [detection("cat")], camera="late")
+        digest = self.store.scene_activity_digest(start_epoch=BASE + 3600, end_epoch=BASE + 3 * 3600)
+        self.assertEqual([row["cameras"] for row in digest["incidents"]], [["late"]])
+
     def test_service_payload_indexes_names(self):
         self.add(0, [detection("person", zones=["Porch"])])
         payload = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=7, now=BASE + 60)

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   activityBuckets,
+  activityCovers,
   activityDelta,
   activityModel,
   decodeActivity,
@@ -86,5 +87,21 @@ assert.deepEqual(activityDelta(110, 100), { text: "+10%", tone: "" });
 assert.deepEqual(activityDelta(110, 100, { lowerIsBetter: true }), { text: "+10%", tone: "down" });
 assert.deepEqual(activityDelta(90, 100, { lowerIsBetter: true }), { text: "−10%", tone: "up" });
 assert.deepEqual(activityDelta(100, 100), { text: "same", tone: "" });
+
+// Rows fetched for 7 days must not be counted as 30 days.
+assert.equal(data.days, 0);
+assert.equal(activityCovers({ ...data, days: 15 }, "7d"), true);
+assert.equal(activityCovers({ ...data, days: 15 }, "30d"), false);
+assert.equal(activityCovers(null, "24h"), false);
+
+// When clocks go back (New York, 2026-11-01 02:00 EDT -> 01:00 EST) the hour
+// 01:00 happens twice: two buckets, one incident in each.
+const fallBack = Date.UTC(2026, 10, 1, 10, 30) / 1000; // 05:30 EST
+const firstOne = Date.UTC(2026, 10, 1, 5, 20) / 1000; // 01:20 EDT
+const secondOne = Date.UTC(2026, 10, 1, 6, 20) / 1000; // 01:20 EST
+const dst = activityModel({ now: fallBack, timeZone: zone, range: "24h", incidents: [firstOne, secondOne].map((t) => ({ t, reviewed: true, cameras: ["drive"], labels: [], zones: [] })) });
+assert.equal(dst.total, 2);
+const ones = dst.chart.starts.map((start, index) => [start, dst.chart.current[index]]).filter(([start]) => clock(start).hour === 1);
+assert.deepEqual(ones.map(([, value]) => value), [1, 1]);
 
 console.log("activity analytics ok");

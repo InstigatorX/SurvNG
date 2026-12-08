@@ -3,7 +3,7 @@ import { Car, Eye, Moon, RefreshCcw, User, Video } from "lucide-react";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { fetch } from "../shared/api.js";
 import { useStoredState } from "../shared/hooks.js";
-import { ACTIVITY_RANGES, UNREVIEWED_TARGET, activityDelta, activityModel, decodeActivity } from "../activityAnalytics.mjs";
+import { ACTIVITY_RANGES, UNREVIEWED_TARGET, activityCovers, activityDelta, activityModel, decodeActivity } from "../activityAnalytics.mjs";
 import "./activity.css";
 
 // Activity: what the cameras saw, by period, camera, object, zone and hour.
@@ -176,7 +176,9 @@ export function ActivityAnalytics({ cameras = [], timeZone = "", cameraId = "", 
 
   const names = useMemo(() => new Map(cameras.map((camera) => [camera.id, camera.name || camera.id])), [cameras]);
   const nameOf = (id) => names.get(id) || id;
-  const model = useMemo(() => (data ? activityModel({ ...data, timeZone, range, metric: metricKey, camera: cameraId, label }) : null), [data, timeZone, range, metricKey, cameraId, label]);
+  // Rows loaded for a shorter range would undercount a longer one: wait.
+  const covered = activityCovers(data, range);
+  const model = useMemo(() => (covered ? activityModel({ ...data, timeZone, range, metric: metricKey, camera: cameraId, label }) : null), [covered, data, timeZone, range, metricKey, cameraId, label]);
   const base = ACTIVITY_RANGES[range].base;
   const updated = data ? new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", timeZone: timeZone || undefined }).format(new Date(data.now * 1000)) : "";
 
@@ -192,7 +194,7 @@ export function ActivityAnalytics({ cameras = [], timeZone = "", cameraId = "", 
         </div>
         <span className="activity-updated">{loading ? <RefreshCcw size={13} className="spin" aria-hidden="true" /> : <i aria-hidden="true" />}{data ? `Updated ${updated}` : "Loading"}</span>
       </div>
-      {error ? <div className="error-banner">{error}{data ? " Showing the last loaded activity." : ""}</div> : null}
+      {error ? <div className="error-banner">{error}{model ? " Showing the last loaded activity." : ""}</div> : null}
       {data?.truncated ? <div className="activity-note">Only the newest {data.incidents.length.toLocaleString()} incidents are counted in this range.</div> : null}
       {!model ? (error ? null : <div className="activity-loading" aria-busy="true">Loading activity…</div>) : <>
         <section className="activity-kpis" aria-label="Metrics">

@@ -36,7 +36,12 @@ export function decodeActivity(payload) {
   const incidents = (Array.isArray(payload?.rows) ? payload.rows : [])
     .filter((row) => Array.isArray(row) && typeof row[0] === "number" && Number.isFinite(row[0]))
     .map((row) => ({ t: Number(row[0]), reviewed: Boolean(row[1]), cameras: pick(cameras, row[2]), labels: pick(labels, row[3]), zones: pick(zones, row[4]) }));
-  return { now: Number(payload?.generated_at) || Date.now() / 1000, truncated: Boolean(payload?.truncated), incidents };
+  return { now: Number(payload?.generated_at) || Date.now() / 1000, days: Number(payload?.days) || 0, truncated: Boolean(payload?.truncated), incidents };
+}
+
+// Whether loaded rows reach back far enough for a range's two periods.
+export function activityCovers(data, range) {
+  return Boolean(data) && data.days >= (ACTIVITY_RANGES[range] || ACTIVITY_RANGES["7d"]).fetchDays;
 }
 
 // Local date, hour and weekday (0 = Monday) of an epoch in seconds. Results are
@@ -124,7 +129,17 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
     if (camera && !row.cameras.includes(camera)) continue;
     if (label && !row.labels.includes(label)) continue;
     const local = clock(row.t);
-    const key = hourly ? local.hourKey : local.date;
+    if (hourly) {
+      // By elapsed hours, not local hour names: the repeated hour when clocks
+      // go back is two buckets, as it is two hours.
+      const first = buckets.current[0];
+      const index = Math.floor((row.t - first) / HOUR);
+      const earlier = Math.floor((row.t + buckets.length - first) / HOUR);
+      if (index >= 0 && index < buckets.keys.length && row.t <= now) current.push({ row, local, index });
+      else if (earlier >= 0 && earlier < buckets.keys.length && row.t <= now - buckets.length) previous.push({ row, local, index: earlier });
+      continue;
+    }
+    const key = local.date;
     if (indexOf.has(key) && row.t <= now) current.push({ row, local, index: indexOf.get(key) });
     else if (previousIndexOf.has(key) && row.t <= now - buckets.length) previous.push({ row, local, index: previousIndexOf.get(key) });
   }
