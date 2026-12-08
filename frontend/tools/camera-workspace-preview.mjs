@@ -81,6 +81,36 @@ function hourStarts() {
   return Array.from({ length: 24 }, (_, index) => new Date(hour - (23 - index) * 3_600_000).toISOString());
 }
 
+// Activity dashboard rows in the compact /api/incidents/activity shape, from a
+// fixed seed: daytime traffic, an after-hours visit two nights ago, and the
+// last camera silent for the past day.
+function activityRows(days) {
+  let seed = 20261208;
+  const random = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  const now = Math.floor(Date.now() / 1000);
+  const labels = ["person", "car", "dog", "truck", "bicycle", "cat"];
+  const zones = ["Entrance", "Driveway", "Street", "Lawn"];
+  const rows = [];
+  for (let t = Math.floor((now - days * 86400) / 3600) * 3600; t < now; t += 3600) {
+    const hour = new Date(t * 1000).getHours();
+    const rate = hour < 6 ? 0.1 : hour < 9 ? 0.6 : hour < 18 ? 1.2 : hour < 22 ? 0.7 : 0.2;
+    ids.forEach((_, camera) => {
+      if (camera === ids.length - 1 && t > now - 26 * 3600) return;
+      for (let count = Math.floor(rate * 1.6 * random() + random()); count > 0; count -= 1) {
+        const start = t + Math.floor(random() * 3600);
+        if (start > now) continue;
+        let label = Math.floor(random() * labels.length) % (hour < 6 || hour >= 22 ? 3 : 6);
+        if ((hour < 6 || hour >= 22) && label === 0 && random() < 0.8) label = 2;
+        rows.push([start, Number(now - start > 2 * 86400 || random() < 0.4), [camera], [label], random() < 0.7 ? [Math.floor(random() * zones.length)] : []]);
+      }
+    });
+  }
+  const night = new Date((now - 2 * 86400) * 1000); night.setHours(2, 10, 0, 0);
+  for (const minutes of [0, 14, 31, 47, 66]) rows.push([Math.floor(night / 1000) + minutes * 60, 0, [Math.min(2, ids.length - 1)], [0], [0]]);
+  return { generated_at: now, start_epoch: now - days * 86400, end_epoch: now, days, truncated: false,
+    cameras: ids, labels, zones, rows: rows.sort((a, b) => b[0] - a[0]) };
+}
+
 function availability() {
   return Object.fromEntries(ids.map((id, index) => [id, hourStarts().map((started_at, hour) => ({
     started_at,
@@ -229,6 +259,7 @@ server = await createServer({
       if (path === "/api/cameras") return json(res, cameras());
       if (path === "/api/config") return json(res, { cameras: ids.map((id, index) => ({ id, name: names[index], record: true, record_sub: true, live_view: { main: { fit: "cover", focal_x: 70, focal_y: 40, zoom: 1.25 }, live: { fit: "cover", focal_x: 30, focal_y: 60, zoom: 1.5 } } })), retention: { minimum_free_percent: 15, emergency_free_percent: 5 }, detector: { tracking: { camera_transition_routes: ids.slice(1).map((id) => ({ from_camera: ids[0], to_camera: id, bidirectional: true })) } } });
       if (path === "/api/system/status") return json(res, system());
+      if (path === "/api/incidents/activity") return json(res, activityRows(Math.min(62, Number(url.searchParams.get("days")) || 14)));
       if (path === "/api/telemetry") return json(res, telemetry());
       if (path === "/api/telemetry/availability") return json(res, { hours: 24, cameras: availability() });
       if (path === "/api/system-review") return json(res, { cadence: "weekly", briefing: { status: "complete", result: { recommendations: [{}, {}, {}, {}] } } });

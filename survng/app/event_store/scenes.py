@@ -1549,6 +1549,53 @@ class EventStoreSceneMixin:
         with self._connect() as conn:
             return conn.execute("select count(*) from scene_incidents i where "+where,args).fetchone()[0]
 
+    def scene_activity_digest(self, *, start_epoch, end_epoch, limit=60000):
+        """One compact row per incident in a window, newest first, for Activity.
+
+        It applies the Incidents page's own filter, so a window's count is the
+        rail's count. Labels follow the cards (a corrected label wins, only
+        displayable detections count, faces are left out), zones are the
+        displayable ones, and "reviewed" matches the review filter: Reviewed or
+        Nothing here, not Keep. ``truncated`` says the newest ``limit`` were kept.
+        """
+        where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch)
+        cap=max(1,min(int(limit),100000))
+        scoped=("with scoped as materialized (select i.id from scene_incidents i where "+where+
+                " order by i.start_epoch desc,i.id limit ?) ")
+        scoped_args=(*args,cap)
+        with self._connect() as conn:
+            rows=conn.execute(
+                "select i.id,i.start_epoch,exists(select 1 from scene_incident_reviews r where r.incident_id=i.id "
+                "and r.verdict in ('reviewed','nothing_here')) reviewed from scene_incidents i where "+where+
+                " order by i.start_epoch desc,i.id limit ?",(*args,cap+1)).fetchall()
+            truncated=len(rows)>cap
+            incidents={row["id"]:{"id":row["id"],"start_epoch":float(row["start_epoch"]),"reviewed":bool(row["reviewed"]),
+                                  "cameras":set(),"labels":set(),"zones":set()} for row in rows[:cap]}
+            if not incidents:
+                return {"incidents":[],"truncated":False}
+            for incident_id,camera_id in conn.execute(
+                    scoped+"select distinct p.incident_id,p.camera_id from scoped cross join scene_episodes p "
+                    "on p.incident_id=scoped.id",scoped_args):
+                if incident_id in incidents and camera_id:
+                    incidents[incident_id]["cameras"].add(camera_id)
+            for incident_id,label in conn.execute(
+                    scoped+"select distinct p.incident_id,coalesce(nullif(s.label_override,''),nullif(s.facet_label,'')) label "
+                    "from scoped cross join scene_episodes p on p.incident_id=scoped.id "
+                    "cross join scene_objects s on s.episode_id=p.id "
+                    "where exists(select 1 from scene_observations o where o.object_id=s.id and "+_DISPLAY_CONFIDENCE_SQL+")",
+                    scoped_args):
+                if incident_id in incidents and label and label!="face":
+                    incidents[incident_id]["labels"].add(label)
+            for incident_id,zone in conn.execute(
+                    scoped+"select distinct p.incident_id,z.zone from scoped cross join scene_episodes p "
+                    "on p.incident_id=scoped.id cross join scene_observation_zones z on z.episode_id=p.id "
+                    "where z.displayable=1 and z.zone!=''",scoped_args):
+                if incident_id in incidents:
+                    incidents[incident_id]["zones"].add(zone)
+        return {"incidents":[{**item,"cameras":sorted(item["cameras"]),"labels":sorted(item["labels"]),
+                              "zones":sorted(item["zones"])} for item in incidents.values()],
+                "truncated":truncated}
+
     def list_scene_incidents(self,*,start_epoch=None,end_epoch=None,start_at=None,end_at=None,camera_id="",limit=200,offset=0,
                              event_type="all",object_label="",zone="",summary_only=False,min_confidence=0.0,review="",object_class=""):
         if start_at is not None:

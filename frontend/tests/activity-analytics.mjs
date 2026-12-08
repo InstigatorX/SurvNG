@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import {
+  activityBuckets,
+  activityDelta,
+  activityModel,
+  decodeActivity,
+  localClock,
+  silentCameras,
+} from "../src/activityAnalytics.mjs";
+
+const zone = "America/New_York";
+// Tuesday 2026-12-08 15:30 in New York (20:30 UTC).
+const now = Date.UTC(2026, 11, 8, 20, 30) / 1000;
+const at = (day, hour, minute = 0) => Date.UTC(2026, 11, day, hour + 5, minute) / 1000; // New York is UTC-5 in December
+
+const payload = {
+  generated_at: now,
+  truncated: false,
+  cameras: ["drive", "gate", "garage"],
+  labels: ["car", "person", "dog"],
+  zones: ["Driveway", "Side Gate"],
+  rows: [
+    [at(8, 9), 0, [0], [0], [0]], // today, car, unreviewed
+    [at(8, 14), 1, [0, 1], [1], [0, 1]], // today, person on two cameras
+    [at(8, 16), 0, [0], [0], [0]], // today but after "now": future rows are ignored
+    [at(7, 2, 15), 0, [1], [1], [1]], // after hours person
+    [at(7, 3, 5), 0, [1], [1], [1]], // after hours person
+    [at(6, 3, 30), 0, [1], [1], [1]], // after hours person
+    [at(5, 12), 1, [0], [2], []],
+    [at(1, 10), 1, [0], [0], [0]], // previous week, Tuesday before "now"
+    [at(1, 17), 1, [0], [0], [0]], // previous week, Tuesday after the same elapsed time: excluded
+    [at(30 - 30 + 1, 0), 1, [0], [0], []],
+  ],
+};
+// Garage was busy (6 a day) until 20 hours ago.
+for (let day = 1; day <= 7; day += 1) for (let index = 0; index < 6; index += 1) payload.rows.push([at(day, 8 + index), 1, [2], [], []]);
+payload.rows.push([now - 20 * 3600, 1, [2], [], []]);
+
+const data = decodeActivity(payload);
+assert.equal(data.incidents.length, payload.rows.length);
+assert.deepEqual(data.incidents[1].cameras, ["drive", "gate"]);
+assert.deepEqual(data.incidents[1].labels, ["person"]);
+assert.equal(decodeActivity({ rows: [[null], "x"] }).incidents.length, 0);
+
+const clock = localClock(zone);
+assert.deepEqual(clock(at(8, 0)), { date: "2026-12-08", hour: 0, weekday: 1, hourKey: "2026-12-08T00" });
+const week = activityBuckets(now, "7d", clock);
+assert.deepEqual(week.keys, ["2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07", "2026-12-08"]);
+assert.equal(week.previousKeys[6], "2026-12-01");
+const day = activityBuckets(now, "24h", clock);
+assert.equal(day.keys[23], "2026-12-08T15");
+assert.equal(day.keys[0], "2026-12-07T16");
+
+const model = activityModel({ ...data, timeZone: zone, range: "7d", metric: "all" });
+const kpi = Object.fromEntries(model.kpis.map((item) => [item.key, item]));
+const garageThisWeek = 6 * 6 + 1; // Dec 2..7, plus the last one
+assert.equal(kpi.all.value, 6 + garageThisWeek);
+assert.equal(model.total, kpi.all.value);
+assert.equal(model.chart.current.reduce((sum, value) => sum + value, 0), kpi.all.value);
+assert.equal(model.heat.counts.flat().reduce((sum, value) => sum + value, 0), kpi.all.value);
+assert.equal(kpi.all.previous, 1 + 6 + 1); // Dec 1: the 10:00 car, garage's six, the midnight row; not the 17:00 car
+assert.equal(kpi.person.value, 4);
+assert.equal(kpi.vehicle.value, 1);
+assert.equal(kpi.night.value, 3);
+assert.equal(kpi.night.problem, true);
+assert.equal(kpi.unreviewed.value, 4);
+assert.equal(kpi.unreviewed.problem, false);
+// A two-camera incident counts once in the total and once on each camera.
+assert.deepEqual(model.cameras.map((row) => [row.key, row.count]), [["garage", 37], ["drive", 3], ["gate", 4]].sort((a, b) => b[1] - a[1]));
+assert.equal(model.cameras.find((row) => row.key === "garage").silentHours, 20);
+assert.equal(model.heat.nightPeople[0][2], 1); // Monday 02:00
+
+const people = activityModel({ ...data, timeZone: zone, range: "7d", metric: "person" });
+assert.equal(people.total, 4);
+assert.deepEqual(people.labels.map((row) => row.key), ["person"]);
+const gate = activityModel({ ...data, timeZone: zone, range: "7d", metric: "all", camera: "gate" });
+assert.equal(gate.total, 4);
+assert.deepEqual(gate.cameras.map((row) => row.key), ["gate", "drive"]);
+const cars = activityModel({ ...data, timeZone: zone, range: "24h", metric: "all", label: "car" });
+assert.equal(cars.total, 1);
+assert.equal(cars.chart.current[23 - 6], 1); // 09:00 is six hours before the 15:00 bucket
+
+assert.deepEqual([...silentCameras(data.incidents, now)], [["garage", 20]]);
+assert.deepEqual(activityDelta(7, 3), { text: "was 3", tone: "" });
+assert.deepEqual(activityDelta(110, 100), { text: "+10%", tone: "" });
+assert.deepEqual(activityDelta(110, 100, { lowerIsBetter: true }), { text: "+10%", tone: "down" });
+assert.deepEqual(activityDelta(90, 100, { lowerIsBetter: true }), { text: "−10%", tone: "up" });
+assert.deepEqual(activityDelta(100, 100), { text: "same", tone: "" });
+
+console.log("activity analytics ok");

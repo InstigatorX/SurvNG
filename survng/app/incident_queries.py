@@ -166,6 +166,12 @@ def _person_ids(value: int | str) -> set[int]:
     return ids
 
 
+# Activity covers two 30-day periods at most; the row cap bounds the payload
+# (about 60 bytes an incident) on very busy sites.
+ACTIVITY_MAX_DAYS = 62
+ACTIVITY_MAX_INCIDENTS = 60000
+
+
 def _local_day_start(day: str, time_zone: str) -> tuple[datetime, str]:
     try:
         selected_zone = ZoneInfo(time_zone)
@@ -637,6 +643,36 @@ class IncidentQueryService:
             event_type=event_type, object_label=object_label, zone=zone)
         return {**queue, "day": day, "time_zone": time_zone}
 
+    @staticmethod
+    def activity(manager: AppManager, *, days: int = 14, now: float | None = None) -> dict[str, Any]:
+        """Compact incident rows for the Activity dashboard's current and previous period.
+
+        The browser buckets them in the server's time zone, so ``days`` covers
+        both periods plus a day of slack for time-zone edges.
+        """
+        span = max(1, min(int(days), ACTIVITY_MAX_DAYS))
+        end = float(now if now is not None else datetime.now(timezone.utc).timestamp())
+        start = end - (span + 1) * 86400
+        digest = manager.events.scene_activity_digest(
+            start_epoch=start, end_epoch=end + 1, limit=ACTIVITY_MAX_INCIDENTS)
+        names: dict[str, dict[str, int]] = {"cameras": {}, "labels": {}, "zones": {}}
+
+        def indexes(kind: str, values: list[str]) -> list[int]:
+            table = names[kind]
+            return [table.setdefault(value, len(table)) for value in values]
+
+        # One row per incident: [start_epoch, reviewed, cameras, labels, zones],
+        # the last three as indexes into the name lists.
+        rows = [
+            [round(item["start_epoch"], 3), int(item["reviewed"]), indexes("cameras", item["cameras"]),
+             indexes("labels", item["labels"]), indexes("zones", item["zones"])]
+            for item in digest["incidents"]
+        ]
+        return {
+            "generated_at": end, "start_epoch": start, "end_epoch": end, "days": span,
+            "truncated": digest["truncated"], **{kind: list(table) for kind, table in names.items()}, "rows": rows,
+        }
+
     def resolve_event(
         self, manager: AppManager, event_id: int
     ) -> dict[str, Any] | None:
@@ -932,6 +968,10 @@ def create_incident_query_router(
         return with_manager(lambda active: service.review_queue(
             active, day=day, time_zone=time_zone, camera_id=camera_id,
             event_type=event_type, object_label=object_label, zone=zone))
+
+    @router.get("/api/incidents/activity")
+    def incident_activity(days: int = 14) -> dict[str, Any]:
+        return with_manager(lambda active: service.activity(active, days=days))
 
     @router.get("/api/incidents/notification/{incident_id}")
     def notification_incident(incident_id: str) -> dict[str, Any]:
