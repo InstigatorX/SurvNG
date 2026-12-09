@@ -3,6 +3,7 @@ import { Car, Eye, Moon, RefreshCcw, User, Video } from "lucide-react";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { fetch } from "../shared/api.js";
 import { useStoredState } from "../shared/hooks.js";
+import { useRuntimeState } from "../shared/runtimeState.jsx";
 import { ACTIVITY_RANGES, UNREVIEWED_TARGET, activityCovers, activityDelta, activityModel, decodeActivity, zonedFormat } from "../activityAnalytics.mjs";
 import "./activity.css";
 
@@ -148,7 +149,17 @@ function HourGrid({ heat, metric }) {
   );
 }
 
-export function ActivityAnalytics({ cameras = [], runtimeStatus = [], timeZone = "", cameraId = "", onCameraChange, onOpenCameraHealth }) {
+export function ActivityAnalytics({ cameras = [], ...props }) {
+  const runtime = useRuntimeState();
+  const enabled = new Set(runtime?.camerasError ? [] : runtime?.cameras
+    ?.filter((item) => item.expected_enabled === true).map((item) => item.id));
+  // Camera events arrive frequently. Recompute the dashboard only when the
+  // list of configured and enabled camera IDs actually changes.
+  const cameraKey = JSON.stringify(cameras.filter((camera) => enabled.has(camera.id)).map((camera) => camera.id));
+  return <ActivityDashboard {...props} cameras={cameras} cameraKey={cameraKey} />;
+}
+
+const ActivityDashboard = React.memo(function ActivityDashboard({ cameras, cameraKey, timeZone = "", cameraId = "", onCameraChange, onOpenCameraHealth }) {
   const [rangeKey, setRangeKey] = useStoredState("survng.activityRange.v1", "7d");
   const [metricKey, setMetricKey] = useStoredState("survng.activityMetric.v1", "all");
   const [label, setLabel] = useState("");
@@ -176,11 +187,7 @@ export function ActivityAnalytics({ cameras = [], runtimeStatus = [], timeZone =
 
   const names = useMemo(() => new Map(cameras.map((camera) => [camera.id, camera.name || camera.id])), [cameras]);
   const nameOf = (id) => names.get(id) || id;
-  // Cameras that can be silent: configured and not switched off. A joined key
-  // keeps the model memo stable when the parent passes a fresh array.
-  const cameraKey = cameras.filter((camera) => !runtimeStatus.some((item) => item.id === camera.id && item.expected_enabled === false))
-    .map((camera) => camera.id).join("\n");
-  const cameraIds = useMemo(() => (cameraKey ? cameraKey.split("\n") : []), [cameraKey]);
+  const cameraIds = useMemo(() => JSON.parse(cameraKey), [cameraKey]);
   // Rows loaded for a shorter range would undercount a longer one: wait.
   const covered = activityCovers(data, range);
   const model = useMemo(() => (covered ? activityModel({ ...data, timeZone, range, metric: metricKey, camera: cameraId, label, configured: cameraIds }) : null), [covered, data, timeZone, range, metricKey, cameraId, label, cameraIds]);
@@ -220,7 +227,7 @@ export function ActivityAnalytics({ cameras = [], runtimeStatus = [], timeZone =
             <span className="activity-delta">{model.total.toLocaleString()} total</span>
             <span className="activity-legend"><span><i />This period</span>{model.comparable ? <span><i className="previous" />{model.range.previous}</span> : null}</span>
           </header>
-          {data.incidents.length ? <ActivityChart model={model} rangeKey={range} timeZone={timeZone} /> : <p className="activity-empty">No incidents recorded yet. Activity appears here as cameras record.</p>}
+          {data.incidents.length ? <ActivityChart key={range} model={model} rangeKey={range} timeZone={timeZone} /> : <p className="activity-empty">No incidents recorded yet. Activity appears here as cameras record.</p>}
         </section>
         <section className="activity-grid">
           <article className="activity-card"><header><h3>Cameras</h3><span>{model.metric.name}</span></header>
@@ -235,4 +242,4 @@ export function ActivityAnalytics({ cameras = [], runtimeStatus = [], timeZone =
       </>}
     </div>
   );
-}
+});
