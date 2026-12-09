@@ -125,9 +125,9 @@ assert.deepEqual(activityDelta(10, null), { text: "", tone: "" });
 // Truncated rows that do reach back past the previous period still compare.
 const reached = activityModel({ ...data, truncated: true, timeZone: zone, range: "24h" });
 assert.equal(reached.comparable, true);
-// 7d: the previous period is Nov 25 to Dec 1; rows reaching back to 23:00 on
+// 7d: the previous period is Nov 25 to Dec 1; rows reaching back to 23:59 on
 // Nov 24 prove it complete (the old check wanted noon on Nov 24).
-const lateRow = { t: at(-6, 23), reviewed: true, cameras: ["drive"], labels: [], zones: [] };
+const lateRow = { t: at(-6, 23, 59), reviewed: true, cameras: ["drive"], labels: [], zones: [] };
 const edge = activityModel({ ...data, incidents: [...data.incidents.filter((row) => row.t > lateRow.t), lateRow], truncated: true, timeZone: zone, range: "7d" });
 assert.equal(edge.comparable, true);
 // Across the fall-back change (Nov 1): 7d from Nov 10 15:45 EST compares with
@@ -152,5 +152,21 @@ assert.equal(kolkataDay.keys[23], "2026-12-08T16");
 const nepal = localClock("Asia/Kathmandu");
 const nepalNow = Date.UTC(2026, 11, 8, 10, 50) / 1000; // 16:35 NPT
 assert.equal(activityBuckets(nepalNow, "24h", nepal).current[23], Date.UTC(2026, 11, 8, 10, 15) / 1000); // 16:00 NPT
+
+// A cap can split incidents with the same start time at the inclusive boundary.
+const firstPreviousHour = day.current[0] - 24 * 3600;
+const hourlyCut = (t) => activityModel({ now, timeZone: zone, range: "24h", truncated: true, incidents: [dstRow(t)] });
+assert.equal(hourlyCut(firstPreviousHour).comparable, false);
+assert.equal(hourlyCut(firstPreviousHour - 1).comparable, true);
+
+// Lord Howe changes its clocks by 30 minutes. The new hour starts at the
+// transition, including the repeated half of 01:00 when summer time ends.
+for (const transition of ["2026-10-03T15:30:00Z", "2026-04-04T15:00:00Z"]) {
+  const start = Date.parse(transition) / 1000;
+  const model = activityModel({ now: start + 15 * 60, timeZone: "Australia/Lord_Howe", range: "24h",
+    incidents: [dstRow(start - 1), dstRow(start), dstRow(start + 15 * 60)] });
+  assert.equal(model.chart.starts.at(-1), start);
+  assert.deepEqual(model.chart.current.slice(-2), [1, 2]);
+}
 
 console.log("activity analytics ok");

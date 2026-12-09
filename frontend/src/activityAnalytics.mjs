@@ -85,12 +85,28 @@ export function activityBuckets(now, range, clock) {
   const spec = ACTIVITY_RANGES[range] || ACTIVITY_RANGES["7d"];
   const n = spec.buckets;
   if (spec.hourly) {
-    // Start of the current local hour: zones with :30 and :45 offsets do not
-    // start their hours on UTC hours. Offsets are whole quarter hours.
-    const quarter = Math.floor(now / 900) * 900;
-    const top = quarter - clock(quarter).minute * 60;
-    const current = Array.from({ length: n }, (_, index) => top - (n - 1 - index) * HOUR);
-    return { spec, length: n * HOUR, current, keys: current.map((t) => clock(t).hourKey), previousKeys: current.map((t) => clock(t - n * HOUR).hourKey) };
+    // Map elapsed quarter hours to their displayed hour. A DST change can
+    // start a new bucket at :30, or repeat an hour under the same name.
+    const starts = Array(2 * n);
+    const byQuarter = new Map();
+    let quarter = Math.floor(now / 900);
+    for (let index = starts.length - 1; index >= 0; index -= 1) {
+      let local;
+      let before;
+      do {
+        byQuarter.set(quarter, index);
+        starts[index] = quarter * 900;
+        local = clock(starts[index]);
+        quarter -= 1;
+        before = clock(quarter * 900);
+      } while (before.hourKey === local.hourKey && before.minute < local.minute);
+    }
+    const current = starts.slice(n);
+    const previous = starts.slice(0, n);
+    return {
+      spec, current, keys: current.map((t) => clock(t).hourKey), previousKeys: previous.map((t) => clock(t).hourKey),
+      byQuarter, previousStart: previous[0], previousEnd: previous[n - 1] + (now - current[n - 1]),
+    };
   }
   // Anchor at local noon so stepping whole days never lands on a DST edge.
   const anchor = now - (clock(now).hour - 12) * HOUR;
@@ -146,16 +162,12 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
   const indexOf = new Map(buckets.keys.map((key, index) => [key, index]));
   const previousIndexOf = new Map(buckets.previousKeys.map((key, index) => [key, index]));
   const hourly = buckets.spec.hourly;
-  // Earliest time the previous period can hold: its first hour, or local
-  // midnight of its first day (found from that day's own clock, so a DST change
-  // between the periods cannot shift it), less an hour for a change that day.
-  const previousFirst = buckets.current[0] - buckets.length;
-  const previousStart = hourly ? previousFirst : (() => {
-    const quarter = Math.floor(previousFirst / 900) * 900;
-    const local = clock(quarter);
-    return quarter - local.hour * HOUR - local.minute * 60 - HOUR;
-  })();
-  const comparable = !truncated || incidents.some((row) => row.t <= previousStart);
+  // The cap may split a group of incidents with identical timestamps.
+  // Only a retained incident strictly before the window proves full coverage.
+  const oldest = truncated ? incidents.reduce((min, row) => Math.min(min, row.t), Infinity) : Infinity;
+  const comparable = !truncated || (Number.isFinite(oldest) && (hourly
+    ? oldest < buckets.previousStart
+    : clock(oldest).date < buckets.previousKeys[0]));
   const current = [];
   const previous = [];
   for (const row of incidents) {
@@ -163,20 +175,17 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
     if (label && !row.labels.includes(label)) continue;
     const local = clock(row.t);
     if (hourly) {
-      // By elapsed hours, not local hour names: the repeated hour when clocks
-      // go back is two buckets, as it is two hours.
-      const first = buckets.current[0];
-      const index = Math.floor((row.t - first) / HOUR);
-      const earlier = Math.floor((row.t + buckets.length - first) / HOUR);
-      if (index >= 0 && index < buckets.keys.length && row.t <= now) current.push({ row, local, index });
-      else if (earlier >= 0 && earlier < buckets.keys.length && row.t <= now - buckets.length) previous.push({ row, local, index: earlier });
+      const slot = buckets.byQuarter.get(Math.floor(row.t / 900));
+      if (slot === undefined || row.t > now) continue;
+      const n = buckets.current.length;
+      if (slot >= n) current.push({ row, local, index: slot - n });
+      else if (comparable && row.t <= buckets.previousEnd) previous.push({ row, local, index: slot });
       continue;
     }
     const key = local.date;
     if (indexOf.has(key) && row.t <= now) current.push({ row, local, index: indexOf.get(key) });
-    else if (previousIndexOf.has(key) && row.t <= now - buckets.length) previous.push({ row, local, index: previousIndexOf.get(key) });
+    else if (comparable && previousIndexOf.has(key) && row.t <= now - buckets.length) previous.push({ row, local, index: previousIndexOf.get(key) });
   }
-  if (!comparable) previous.length = 0;
   const kpis = ACTIVITY_METRICS.map((item) => {
     const value = current.filter(({ row, local }) => item.match(row, local)).length;
     const before = comparable ? previous.filter(({ row, local }) => item.match(row, local)).length : null;
