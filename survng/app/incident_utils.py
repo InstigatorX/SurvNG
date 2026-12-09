@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -15,6 +16,20 @@ SNAPSHOT_MEDIA_TYPES = {
     ".webp": "image/webp",
 }
 DEFAULT_INCIDENT_GAP_SECONDS = 45
+
+
+def display_confidence(item: dict[str, Any]) -> bool:
+    """Hide below-threshold detections, without changing retained evidence or alert policy."""
+    if item.get("confidence_eligible") is False:
+        return False
+    threshold = item.get("confidence_threshold")
+    if threshold is None:
+        return True  # Legacy evidence did not retain its confidence policy.
+    try:
+        score, threshold = float(item.get("confidence", 0)), float(threshold)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(score) and math.isfinite(threshold) and score >= threshold
 
 
 def media_path_aliases(storage_dir: Path, raw_path: str | Path) -> tuple[str, ...]:

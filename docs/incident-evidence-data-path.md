@@ -235,6 +235,13 @@ Incident detail includes an establishment explanation, separate from its alert
 explanation. Observed objects and activity start collapsed. Larger retained
 analyzed images can become the representative image; their own detections supply
 the overlays. An additional main-stream image never inherits another frame's boxes.
+
+The representative event is ranked by what its own picture shows: detections
+on that frame at or above the display threshold. Detections an event keeps
+from other frames (`snapshot_visible` false) and below-threshold candidates do
+not rank its picture. When the representative event's picture shows none, the
+largest retained observation image that does becomes the cover. The incident
+list and incident detail apply the same rule.
 Source dimensions and capture time remain visible in evidence details.
 
 The Observations workspace uses `GET /api/observations` with a bounded day/window,

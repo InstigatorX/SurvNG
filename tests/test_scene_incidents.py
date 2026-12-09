@@ -144,13 +144,78 @@ class SceneIncidentTest(unittest.TestCase):
         event = self.add(snapshot_path=str(discovery), objects=[person(
             frame_source="live_discovery", detection_frame_width=1280, detection_frame_height=720)])
         self.store.refine_event_evidence(event["id"], snapshot_path=str(main), recording_path="", objects_json=json.dumps([
+            person(frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440),
             {"status": "scene_observations", "observations": [person(
-                frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440,
+                60, frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440,
                 snapshot_visible=False)]},
         ]))
         incident = self.store.scene_incident(event_id=event["id"])
         self.assertNotIn("snapshot_observation_id", incident)
         self.assertNotIn("/observations/", incident.get("snapshot_url") or "")
+        self.assertIsNone(self.store.list_scene_incident_cards()[0]["snapshot_observation_id"])
+
+    def _cover_files(self, event_id):
+        """The file the incident page and the incident card each show."""
+        files = []
+        for item in (self.store.scene_incident(event_id=event_id), self.store.list_scene_incident_cards()[0]):
+            observation_id = item.get("snapshot_observation_id")
+            source = (self.store.scene_observation(observation_id) if observation_id
+                      else self.store.get(item["representative_event_id"]))
+            files.append(source["snapshot_path"] if item["snapshot_path"] else "")
+        return files
+
+    def test_main_frame_without_a_detection_yields_to_a_retained_image_of_the_subject(self):
+        # Refinement can keep a main-stream frame on which nothing was detected,
+        # with its detections on other frames. Their size must not hold the cover.
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        discovery = snapshots / "discovery.webp"
+        discovery.write_bytes(b"shows the person")
+        main = snapshots / "main.webp"
+        main.write_bytes(b"empty scene")
+        event = self.add(snapshot_path=str(discovery), objects=[person(
+            frame_source="live_discovery", detection_frame_width=1280, detection_frame_height=720)])
+        self.store.refine_event_evidence(event["id"], snapshot_path=str(main), recording_path="", objects_json=json.dumps([
+            {"status": "scene_observations", "observations": [person(
+                frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440,
+                snapshot_visible=False)]},
+        ]))
+        self.assertEqual(self._cover_files(event["id"]), ["snapshots/discovery.webp"] * 2)
+        card = self.store.list_scene_incident_cards()[0]
+        self.assertEqual([item["label"] for item in card["objects"]], ["person"])
+
+    def test_cover_ignores_a_trigger_whose_detection_is_below_the_display_threshold(self):
+        # The later trigger scores higher on stored framing, on a picture that draws nothing.
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        shown = snapshots / "shown.webp"
+        shown.write_bytes(b"shows the person")
+        faint = snapshots / "faint.webp"
+        faint.write_bytes(b"nothing drawn")
+        seen = dict(confidence_threshold=.5, detection_frame_width=2560, detection_frame_height=1440,
+                    snapshot_primary_subject=True, snapshot_edge_clearance_ratio=.2, snapshot_quality_score=.8)
+        first = self.add(snapshot_path=str(shown), objects=[person(snapshot_subject_area_ratio=.01, **seen)])
+        self.add(12, snapshot_path=str(faint), objects=[person(
+            confidence=.31, confidence_eligible=False, snapshot_subject_area_ratio=.25, **seen)])
+        self.assertEqual(self.store.scene_incident(event_id=first["id"])["event_count"], 2)
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/shown.webp"] * 2)
+
+    def test_card_and_detail_agree_when_the_largest_retained_image_shows_nothing(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        shown = snapshots / "shown.webp"
+        shown.write_bytes(b"shows the person")
+        refined = snapshots / "refined.webp"
+        refined.write_bytes(b"empty refined frame")
+        faint = snapshots / "faint.webp"
+        faint.write_bytes(b"larger, below threshold")
+        first = self.add(snapshot_path=str(shown), objects=[person(
+            confidence_threshold=.5, detection_frame_width=640, detection_frame_height=360)])
+        self.store.refine_event_evidence(first["id"], snapshot_path=str(refined), recording_path="", objects_json="[]")
+        self.add(12, snapshot_path=str(faint), objects=[person(
+            confidence=.31, confidence_threshold=.5, confidence_eligible=False,
+            detection_frame_width=2560, detection_frame_height=1440)])
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/shown.webp"] * 2)
 
     def test_card_and_detail_choose_the_same_multi_event_cover(self):
         snapshots = self.root / "snapshots"

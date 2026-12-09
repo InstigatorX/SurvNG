@@ -18,6 +18,7 @@ from typing import Any
 from .motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
 from .scene_sample_refs import expand_scene_samples
 from .incident_utils import (
+    display_confidence,
     event_epoch,
     stable_incident_id,
     stable_incident_key,
@@ -184,14 +185,37 @@ def _event_row(row: dict) -> dict:
     return event
 
 
+def _cover_detections(event: dict) -> list[dict]:
+    """Detections a viewer sees on the event's own picture.
+
+    An event also stores detections from frames other than its cover
+    (``snapshot_visible`` false) and candidates below the display threshold.
+    Neither is drawn, so a cover holding only those looks empty.
+    """
+    if not event.get("snapshot_path"):
+        return []
+    return [
+        item for item in event.get("objects") or []
+        if isinstance(item, dict)
+        and item.get("label")
+        and item.get("snapshot_visible") is not False
+        and display_confidence(item)
+    ]
+
+
 def _best_incident_event(events: list[dict]) -> dict:
     object_events = [event for event in events if event.get("has_objects")]
     candidates = object_events or events
 
     def score(
         event: dict,
-    ) -> tuple[int, int, float, float, int, float, int, float, int]:
-        objects = event.get("objects") or []
+    ) -> tuple[int, int, int, int, float, float, int, float, int, float, int]:
+        # Framing and quality describe the frame a detection was made on, so
+        # only detections on the cover may rank the cover. An event with none
+        # on its cover is ranked by all its detections, behind every event
+        # that shows one, and ahead of an event that has no picture.
+        shown = _cover_detections(event)
+        objects = shown or event.get("objects") or []
         confidences: list[float] = []
         quality_scores: list[float] = []
         primary_clearances: list[float] = []
@@ -234,6 +258,8 @@ def _best_incident_event(events: list[dict]) -> dict:
             clearance >= 0.01 for clearance in primary_clearances
         )
         return (
+            int(bool(shown)),
+            int(bool(event.get("snapshot_path"))),
             int(primary_objects > 0),
             int(fully_framed_primary),
             max(primary_areas, default=0.0),
