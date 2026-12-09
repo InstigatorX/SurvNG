@@ -65,7 +65,6 @@ from .manager_reload import (
 from . import process_exit
 from .local_observability import LocalObservabilityServer, build_runtime_status
 from .perf_samples import SlowSiteTable, TimedLock
-from .media_exports import MediaExportManager
 from .model_evaluation import ModelEvaluationRunner
 from .incident_queries import (
     IncidentQueryDependencies,
@@ -1072,7 +1071,6 @@ async def lifespan(app: FastAPI):
     loop = asyncio.get_running_loop()
     early_onvif_thread: threading.Thread | None = None
     early_onvif_lock = threading.Lock()
-    media_exports: MediaExportManager | None = None
     calibration_monitor_task: asyncio.Task | None = None
     local_observability: LocalObservabilityServer | None = None
 
@@ -1115,8 +1113,7 @@ async def lifespan(app: FastAPI):
     get_manager().start_all()
     try:
         EARLY_SHUTDOWN_HOOK = release_onvif_before_server_drain
-        media_exports = _recording_media_runtime._media_export_manager()
-        media_exports.start()
+        _recording_media_runtime.start_media_exports()
         _recording_media_runtime._start_recording_prewarmer()
         calibration_monitor_task = asyncio.create_task(
             _intelligence_route_bundle.service._calibration_followup_monitor(),
@@ -1179,7 +1176,7 @@ async def lifespan(app: FastAPI):
                 )
         finally:
             try:
-                if media_exports is not None and not media_exports.stop(timeout=10.0):
+                if not _recording_media_runtime.stop_media_exports(timeout=10.0):
                     logging.getLogger("uvicorn.error").warning(
                         "media export worker did not stop before application shutdown"
                     )

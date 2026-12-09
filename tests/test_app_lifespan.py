@@ -200,6 +200,7 @@ def test_lifespan_starts_calibration_monitor_through_intelligence_owner() -> Non
                 "_media_export_manager",
                 return_value=exports,
             ),
+            patch.object(main._recording_media_runtime, "media_exports", exports),
             patch.object(
                 main._recording_media_runtime,
                 "_start_recording_prewarmer",
@@ -233,6 +234,66 @@ def test_lifespan_starts_calibration_monitor_through_intelligence_owner() -> Non
     asyncio.run(exercise())
 
 
+def test_lifespan_stops_the_export_worker_a_reload_put_in_place() -> None:
+    """Startup must not keep the export manager it started.
+
+    A manager reload replaces it, and the first one's recorder callback holds
+    the manager generation it was built for: kept by the lifespan, that
+    generation's frame buffers and search cache stayed in memory until exit.
+    """
+    import gc
+    import weakref
+
+    class Exports:
+        def __init__(self) -> None:
+            self.start = Mock()
+            self.stop = Mock(return_value=True)
+
+    async def exercise() -> None:
+        async def monitor_forever() -> None:
+            await asyncio.Event().wait()
+
+        active_manager = SimpleNamespace(
+            start_all=Mock(),
+            stop_all=Mock(),
+            detector=SimpleNamespace(stop_resource_tracker=Mock()),
+        )
+        runtime = main._recording_media_runtime
+        first = Exports()
+        first_start, first_stop = first.start, first.stop
+        first_ref = weakref.ref(first)
+        replacement = Exports()
+
+        with (
+            patch.object(main, "manager", active_manager),
+            patch.object(main, "_record_process_lifecycle"),
+            # Set, not patched to ``first``: the patcher would keep it alive.
+            patch.object(runtime, "media_exports", None),
+            patch.object(runtime, "_media_export_manager", side_effect=lambda: runtime.media_exports),
+            patch.object(runtime, "_start_recording_prewarmer"),
+            patch.object(runtime, "_stop_recording_prewarmer"),
+            patch.object(
+                main._intelligence_route_bundle.service,
+                "_calibration_followup_monitor",
+                AsyncMock(side_effect=monitor_forever),
+            ),
+            patch.object(main.STORAGE_MAINTENANCE, "stop", return_value=True),
+        ):
+            runtime.media_exports = first
+            del first
+            async with main.lifespan(main.app):
+                await asyncio.sleep(0)
+                first_start.assert_called_once_with()
+                # What rebind_media_exports does at a manager reload.
+                runtime.media_exports = replacement
+                gc.collect()
+                assert first_ref() is None
+            replacement.stop.assert_called_once_with(timeout=10.0)
+            first_stop.assert_not_called()
+
+    asyncio.run(exercise())
+
+
 def test_lifespan_drains_manager_lease_before_stop() -> None:
     async def exercise() -> None:
         async def monitor_forever() -> None:
@@ -262,6 +323,7 @@ def test_lifespan_drains_manager_lease_before_stop() -> None:
                 "_media_export_manager",
                 return_value=exports,
             ),
+            patch.object(main._recording_media_runtime, "media_exports", exports),
             patch.object(main._recording_media_runtime, "_start_recording_prewarmer"),
             patch.object(main._recording_media_runtime, "_stop_recording_prewarmer"),
             patch.object(
