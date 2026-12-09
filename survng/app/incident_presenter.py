@@ -210,15 +210,22 @@ def _best_incident_event(events: list[dict]) -> dict:
 
     def score(
         event: dict,
-    ) -> tuple[int, int, int, int, float, float, int, float, int, float, int]:
+    ) -> tuple[int, int, int, int, int, int, float, float, int, float, int, float, int]:
         # Framing and quality describe the frame a detection was made on, so
         # only detections on the cover may rank the cover. An event whose
-        # cover shows no incident subject (nothing, or only a bystander such
-        # as a parked car) is ranked by all its detections, behind every
-        # event that shows one, and ahead of an event that has no picture.
+        # cover shows an incident subject ranks first, and an event with no
+        # picture last. Between them, one that detected a subject on another
+        # frame comes first, so a retained image of it can be the cover rather
+        # than a picture of a bystander (such as a parked car); then a cover
+        # showing any detection; then an empty cover, ranked by all its
+        # detections.
         shown = _cover_detections(event)
         subject_shown = any(incident_subject(item) for item in shown)
-        objects = shown if subject_shown else event.get("objects") or []
+        subject_detected = any(
+            isinstance(item, dict) and item.get("label") and incident_subject(item)
+            for item in event.get("objects") or []
+        )
+        objects = shown or event.get("objects") or []
         confidences: list[float] = []
         quality_scores: list[float] = []
         primary_clearances: list[float] = []
@@ -263,6 +270,8 @@ def _best_incident_event(events: list[dict]) -> dict:
         return (
             int(subject_shown),
             int(bool(event.get("snapshot_path"))),
+            int(subject_detected),
+            int(bool(shown)),
             int(primary_objects > 0),
             int(fully_framed_primary),
             max(primary_areas, default=0.0),

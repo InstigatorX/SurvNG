@@ -1588,6 +1588,28 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertEqual(_best_incident_event([bystander, subject_elsewhere])["id"], 51)
         self.assertEqual(_best_incident_event([subject_shown, bystander, subject_elsewhere])["id"], 49)
 
+    def test_incident_representative_shows_a_detection_when_none_is_a_subject(self) -> None:
+        shown = _event_row({
+            "id": 60,
+            "snapshot_path": "snapshots/outside-zone.webp",
+            "objects_json": json.dumps([{"label": "person", "confidence": 0.7, "incident_eligible": False}]),
+        })
+        empty = _event_row({
+            "id": 61,
+            "snapshot_path": "snapshots/empty.webp",
+            "objects_json": json.dumps([{
+                "label": "person", "confidence": 0.9, "incident_eligible": False, "snapshot_visible": False,
+                "snapshot_primary_subject": True, "snapshot_edge_clearance_ratio": 0.2,
+                "snapshot_subject_area_ratio": 0.3,
+            }]),
+        })
+
+        self.assertEqual(_best_incident_event([shown, empty])["id"], 60)
+        unpictured_subject = _event_row({
+            "id": 62, "objects_json": json.dumps([{"label": "person", "confidence": 0.9}]),
+        })
+        self.assertEqual(_best_incident_event([shown, unpictured_subject])["id"], 60)
+
     def test_linked_motion_observation_extends_incident_without_duplicate_event(self) -> None:
         incident = _incident_row("foyer", [{
             "id": 42,
