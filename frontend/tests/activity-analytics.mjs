@@ -130,6 +130,14 @@ assert.equal(reached.comparable, true);
 const lateRow = { t: at(-6, 23), reviewed: true, cameras: ["drive"], labels: [], zones: [] };
 const edge = activityModel({ ...data, incidents: [...data.incidents.filter((row) => row.t > lateRow.t), lateRow], truncated: true, timeZone: zone, range: "7d" });
 assert.equal(edge.comparable, true);
+// Across the fall-back change (Nov 1): 7d from Nov 10 15:45 EST compares with
+// Oct 28-Nov 3, which starts at 00:00 EDT. Rows reaching only to 00:40 that day
+// cannot prove it complete; rows reaching to 22:50 the night before can.
+const dstNow = Date.UTC(2026, 10, 10, 20, 45) / 1000;
+const dstRow = (t) => ({ t, reviewed: true, cameras: ["drive"], labels: [], zones: [] });
+const recentRows = [dstRow(dstNow - 3600)];
+assert.equal(activityModel({ now: dstNow, timeZone: zone, range: "7d", truncated: true, incidents: [...recentRows, dstRow(Date.UTC(2026, 9, 28, 4, 40) / 1000)] }).comparable, false);
+assert.equal(activityModel({ now: dstNow, timeZone: zone, range: "7d", truncated: true, incidents: [...recentRows, dstRow(Date.UTC(2026, 9, 28, 2, 50) / 1000)] }).comparable, true);
 
 // An unknown stored zone falls back to the browser's zone instead of throwing.
 assert.doesNotThrow(() => zonedFormat("Not/AZone", { hour: "numeric" }).format(new Date()));

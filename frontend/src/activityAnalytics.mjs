@@ -146,10 +146,15 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
   const indexOf = new Map(buckets.keys.map((key, index) => [key, index]));
   const previousIndexOf = new Map(buckets.previousKeys.map((key, index) => [key, index]));
   const hourly = buckets.spec.hourly;
-  // Earliest time the previous period can hold: its first hour, or 13 hours
-  // before the noon anchor of its first day (local midnight, with an hour to
-  // spare for a DST change that day).
-  const previousStart = buckets.current[0] - buckets.length - (hourly ? 0 : 13 * HOUR);
+  // Earliest time the previous period can hold: its first hour, or local
+  // midnight of its first day (found from that day's own clock, so a DST change
+  // between the periods cannot shift it), less an hour for a change that day.
+  const previousFirst = buckets.current[0] - buckets.length;
+  const previousStart = hourly ? previousFirst : (() => {
+    const quarter = Math.floor(previousFirst / 900) * 900;
+    const local = clock(quarter);
+    return quarter - local.hour * HOUR - local.minute * 60 - HOUR;
+  })();
   const comparable = !truncated || incidents.some((row) => row.t <= previousStart);
   const current = [];
   const previous = [];
