@@ -2366,6 +2366,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
                     {healthTab === "activity" ? (
                       <ActivityAnalytics
                         cameras={cameras}
+                        runtimeStatus={runtimeStatus}
                         timeZone={timeZone}
                         cameraId={telemetryCamera}
                         onCameraChange={selectTelemetryCamera}

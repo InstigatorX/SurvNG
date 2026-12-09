@@ -7,6 +7,7 @@ import {
   decodeActivity,
   localClock,
   silentCameras,
+  zonedFormat,
 } from "../src/activityAnalytics.mjs";
 
 const zone = "America/New_York";
@@ -44,7 +45,7 @@ assert.deepEqual(data.incidents[1].labels, ["person"]);
 assert.equal(decodeActivity({ rows: [[null], "x"] }).incidents.length, 0);
 
 const clock = localClock(zone);
-assert.deepEqual(clock(at(8, 0)), { date: "2026-12-08", hour: 0, weekday: 1, hourKey: "2026-12-08T00" });
+assert.deepEqual(clock(at(8, 0)), { date: "2026-12-08", hour: 0, minute: 0, weekday: 1, hourKey: "2026-12-08T00" });
 const week = activityBuckets(now, "7d", clock);
 assert.deepEqual(week.keys, ["2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07", "2026-12-08"]);
 assert.equal(week.previousKeys[6], "2026-12-01");
@@ -103,5 +104,45 @@ const dst = activityModel({ now: fallBack, timeZone: zone, range: "24h", inciden
 assert.equal(dst.total, 2);
 const ones = dst.chart.starts.map((start, index) => [start, dst.chart.current[index]]).filter(([start]) => clock(start).hour === 1);
 assert.deepEqual(ones.map(([, value]) => value), [1, 1]);
+
+// Silent cameras: only configured ones, and none when truncation hides the usual rate.
+assert.deepEqual([...silentCameras(data.incidents, now, { configured: ["drive", "gate"] })], []);
+assert.deepEqual([...silentCameras(data.incidents, now, { configured: ["garage"] })], [["garage", 20]]);
+const removed = activityModel({ ...data, timeZone: zone, range: "7d", configured: ["drive", "gate"] });
+assert.equal(removed.cameras.find((row) => row.key === "garage").silentHours, 0);
+const recent = data.incidents.filter((row) => row.t > now - 7.5 * 86400);
+assert.deepEqual([...silentCameras(recent, now)], [["garage", 20]]); // enough rows for the usual rate...
+assert.deepEqual([...silentCameras(recent, now, { truncated: true })], []); // ...but a cut cannot vouch for it
+
+// Truncated rows that do not reach the previous period: no comparison at all.
+const cut = activityModel({ ...data, incidents: data.incidents.filter((row) => row.t >= at(3, 0)), truncated: true, timeZone: zone, range: "7d" });
+assert.equal(cut.comparable, false);
+assert.equal(cut.chart.previous, null);
+assert.ok(cut.kpis.every((item) => item.previous === null));
+assert.equal(cut.kpis.find((item) => item.key === "night").problem, false);
+assert.ok(cut.cameras.every((row) => row.previous === null));
+assert.deepEqual(activityDelta(10, null), { text: "", tone: "" });
+// Truncated rows that do reach back past the previous period still compare.
+const reached = activityModel({ ...data, truncated: true, timeZone: zone, range: "24h" });
+assert.equal(reached.comparable, true);
+// 7d: the previous period is Nov 25 to Dec 1; rows reaching back to 23:00 on
+// Nov 24 prove it complete (the old check wanted noon on Nov 24).
+const lateRow = { t: at(-6, 23), reviewed: true, cameras: ["drive"], labels: [], zones: [] };
+const edge = activityModel({ ...data, incidents: [...data.incidents.filter((row) => row.t > lateRow.t), lateRow], truncated: true, timeZone: zone, range: "7d" });
+assert.equal(edge.comparable, true);
+
+// An unknown stored zone falls back to the browser's zone instead of throwing.
+assert.doesNotThrow(() => zonedFormat("Not/AZone", { hour: "numeric" }).format(new Date()));
+assert.doesNotThrow(() => activityModel({ ...data, timeZone: "Not/AZone", range: "24h" }));
+
+// Half-hour zones: hourly buckets start on local hours (Kolkata is UTC+5:30).
+const kolkata = localClock("Asia/Kolkata");
+const kolkataNow = Date.UTC(2026, 11, 8, 10, 50) / 1000; // 16:20 IST
+const kolkataDay = activityBuckets(kolkataNow, "24h", kolkata);
+assert.equal(kolkataDay.current[23], Date.UTC(2026, 11, 8, 10, 30) / 1000); // 16:00 IST
+assert.equal(kolkataDay.keys[23], "2026-12-08T16");
+const nepal = localClock("Asia/Kathmandu");
+const nepalNow = Date.UTC(2026, 11, 8, 10, 50) / 1000; // 16:35 NPT
+assert.equal(activityBuckets(nepalNow, "24h", nepal).current[23], Date.UTC(2026, 11, 8, 10, 15) / 1000); // 16:00 NPT
 
 console.log("activity analytics ok");
