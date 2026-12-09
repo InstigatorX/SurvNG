@@ -460,7 +460,8 @@ Environment=SURVNG_REPO_ROOT=${SURVNG_ROOT}
 Environment=SURVNG_SUPERVISED=1
 Environment=SURVNG_CONFIG_PATH=${SURVNG_ROOT}/config.json
 Environment=SURVNG_OBSERVABILITY_SOCKET=/run/survng/observability.sock
-Environment=MALLOC_ARENA_MAX=16
+Environment=MALLOC_ARENA_MAX=4
+Environment=MALLOC_MMAP_THRESHOLD_=1048576
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=OPENCV_OPENCL_RUNTIME=disabled
 KillSignal=SIGTERM

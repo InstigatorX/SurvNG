@@ -24,7 +24,11 @@ Environment=SURVNG_REPO_ROOT=/root/SurvNG
 Environment=SURVNG_SUPERVISED=1
 # Bound glibc's per-thread arenas; transient high-resolution decoder threads
 # otherwise retain several GiB of reusable native heap after they stop.
-Environment=MALLOC_ARENA_MAX=16
+Environment=MALLOC_ARENA_MAX=4
+# Give frame-sized buffers their own mappings, returned to the kernel when
+# freed. Setting it also stops glibc raising the threshold to 32 MiB, after
+# which freed frames stay in the heap: about 1 GiB on a 13-camera system.
+Environment=MALLOC_MMAP_THRESHOLD_=1048576
 # Camera workers run many small numpy operations concurrently; a per-core
 # OpenBLAS pool only adds spin-wait and handoff CPU.
 Environment=OPENBLAS_NUM_THREADS=1

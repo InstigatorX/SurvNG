@@ -412,6 +412,19 @@ class RecordingMediaRuntime:
                 selected = self.media_exports
         return selected
 
+    def start_media_exports(self) -> None:
+        self._media_export_manager().start()
+
+    def stop_media_exports(self, timeout: float) -> bool:
+        """Stop the current export worker; True when none is left running.
+
+        A manager reload replaces the export manager, so callers must not keep
+        the one they started: it holds the manager generation it was built for.
+        """
+        with self.media_exports_lock:
+            current = self.media_exports
+        return current is None or current.stop(timeout=timeout)
+
     def _new_media_export_manager(
         self, active_manager: AppManager | None = None
     ) -> MediaExportManager:
