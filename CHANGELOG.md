@@ -11,6 +11,14 @@
   detection on it no longer holds the cover over a retained image of the
   subject, and the incident list and the incident page now make the same
   choice.
+- **A later look that finds nothing no longer replaces the picture of the
+  subject.** Recorded refinement that came back with an empty frame, or only a
+  detection below the display threshold, used to overwrite the incident
+  picture that showed the subject. The picture is now kept, in the incident,
+  its thumbnails and its notifications, and the new detections are still
+  recorded. When an incident falls back to a retained image, one showing the
+  incident's subject is chosen ahead of a larger one showing only a bystander
+  such as a parked car.
 - **Timeline can zoom into the recording and follow what moves.** On a single
   camera, scroll or pinch on the video to zoom in (up to 6x), drag to move
   the picture, and double-click or **Whole picture** to see all of it again.

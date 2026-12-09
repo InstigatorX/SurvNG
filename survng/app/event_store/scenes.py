@@ -12,7 +12,7 @@ import time
 import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
-from ..incident_utils import display_confidence as _display_confidence, portable_media_path
+from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
 from ..scene_identity import observation_identity
 from ..motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
@@ -26,6 +26,12 @@ SCENE_NOTIFICATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 # Card cover choices kept in memory, one per incident listed recently.
 _CARD_COVER_CACHE_ENTRIES = 4000
+
+# incident_subject as SQL, for ranking a card's retained image before loading payloads.
+_INCIDENT_SUBJECT_SQL = (
+    "(coalesce(json_extract(o.payload_json,'$.incident_eligible'),1)!=0 and "
+    "coalesce(json_extract(o.payload_json,'$.activity_role'),'')!='scene_context')"
+)
 
 # display_confidence as SQL, for bounded card/label queries before loading payloads.
 _DISPLAY_CONFIDENCE_SQL = (
@@ -174,15 +180,18 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
             ),
             default=0,
         )
+    # An image of the incident's subject outranks a larger one of a bystander.
     cover, evidence = max(
         available,
-        key=lambda pair: (_scene_pixels(pair[1]), float(pair[1].get("confidence") or 0)),
+        key=lambda pair: (incident_subject(pair[1]), _scene_pixels(pair[1]), float(pair[1].get("confidence") or 0)),
     )
     promoted_cover = bool(representative["snapshot_path"]) and recorded_pixels > _scene_pixels(evidence)
-    # The event's picture is kept only while it shows a detection. Larger
-    # recorded observations without an image of their own do not make an
-    # empty picture a better cover than a retained one with the subject on it.
-    if shown and (promoted_cover or _scene_pixels(evidence) <= current_pixels):
+    # The event's picture is kept only while it shows a detection, and not
+    # when it shows only bystanders while a retained image shows the subject.
+    # Larger recorded observations without an image of their own do not make
+    # an empty picture a better cover than a retained one with the subject on it.
+    shows_subject = any(incident_subject(item) for item in shown) or not incident_subject(evidence)
+    if shown and shows_subject and (promoted_cover or _scene_pixels(evidence) <= current_pixels):
         return None
     return {
         "row": cover,
@@ -1642,6 +1651,7 @@ class EventStoreSceneMixin:
             cover_rows=conn.execute(
                 "select incident_id,id,event_id,camera_id,captured_epoch,payload_json,snapshot_path from ("
                 "select p.incident_id,o.*,row_number() over(partition by p.incident_id order by "
+                + _INCIDENT_SUBJECT_SQL + " desc,"
                 "coalesce(cast(json_extract(o.payload_json,'$.detection_frame_width') as integer),0)*"
                 "coalesce(cast(json_extract(o.payload_json,'$.detection_frame_height') as integer),0) desc,"
                 "coalesce(cast(json_extract(o.payload_json,'$.confidence') as real),0) desc,"

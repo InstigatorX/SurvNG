@@ -84,6 +84,55 @@ class SceneIncidentTest(unittest.TestCase):
         self.assertFalse(incident["alert_decisions"][0]["objects"][1]["eligible"])
         self.assertEqual(self.store.scene_pending_notifications()[0]["payload"]["scene_objects"],incident["scene_objects"])
 
+    def _store_event_picture(self, event_id, path, content=b"frame"):
+        """Give an event the picture a row written before refinement kept its subject's has."""
+        path.write_bytes(content)
+        with self.store._connect() as conn:
+            conn.execute("update events set snapshot_path=? where id=?", (f"snapshots/{path.name}", event_id))
+
+    def test_refinement_that_shows_nothing_keeps_the_picture_of_the_subject(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        first = snapshots / "first.webp"
+        first.write_bytes(b"shows the car")
+        for name, replacement in (
+            ("empty", []),
+            ("faint", [person(confidence=.31, confidence_threshold=.5, confidence_eligible=False)]),
+        ):
+            with self.subTest(name):
+                event = self.add(12 * len(name), camera=name, snapshot_path=str(first), objects=[person(label="car")])
+                later = snapshots / f"{name}.webp"
+                later.write_bytes(b"later frame")
+                refined = self.store.refine_event_evidence(
+                    event["id"], snapshot_path=str(later), recording_path="", objects_json=json.dumps(replacement))
+                self.assertTrue(refined["cover_kept"])
+                self.assertEqual(self.store.get(event["id"])["snapshot_path"], "snapshots/first.webp")
+                self.assertFalse(later.exists())
+                stored = json.loads(self.store.get(event["id"])["objects_json"])
+                # Nothing from the frame that was not kept is placed on the picture that was.
+                self.assertTrue(all(item["snapshot_visible"] is False for item in stored if item.get("label")))
+                incident = self.store.scene_incident(event_id=event["id"])
+                self.assertEqual([item["label"] for item in incident["objects"]], ["car"])
+        self.assertTrue(first.exists())
+
+    def test_retained_image_of_the_subject_outranks_a_larger_one_of_a_bystander(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        subject = snapshots / "subject.webp"
+        subject.write_bytes(b"person, small")
+        bystander = snapshots / "bystander.webp"
+        bystander.write_bytes(b"parked car, large")
+        first = self.add(snapshot_path=str(subject), objects=[person(
+            detection_frame_width=640, detection_frame_height=360)])
+        second = self.add(12, snapshot_path=str(bystander), objects=[person(
+            60, label="car", confidence=.95, activity_role="scene_context",
+            detection_frame_width=2560, detection_frame_height=1440)])
+        for event in (first, second):
+            self._store_event_picture(event["id"], snapshots / f"empty-{event['id']}.webp")
+            with self.store._connect() as conn:
+                conn.execute("update events set objects_json='[]' where id=?", (event["id"],))
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/subject.webp"] * 2)
+
     def test_cover_refinement_preserves_previous_object_and_source_image(self):
         snapshots=self.root/"snapshots";snapshots.mkdir()
         first=snapshots/"first.webp";first.write_bytes(b"evidence")
@@ -98,7 +147,7 @@ class SceneIncidentTest(unittest.TestCase):
         observed=next(s for s in incident["scene_objects"] if s["label"]=="person")
         self.assertEqual(self.store.scene_observation(observed["observations"][0]["id"])["snapshot_path"],"snapshots/first.webp")
 
-    def test_empty_refined_cover_uses_retained_observation_image(self):
+    def test_empty_stored_cover_uses_retained_observation_image(self):
         from survng.app.incident_presenter import _incident_list_payload, _recording_grid_incident_payload
 
         snapshots = self.root / "snapshots"
@@ -111,6 +160,7 @@ class SceneIncidentTest(unittest.TestCase):
             label="car", detection_frame_width=640, detection_frame_height=366)])
         self.store.refine_event_evidence(event["id"], snapshot_path=str(empty),
                                         recording_path="", objects_json="[]")
+        self._store_event_picture(event["id"], empty)
         incident = self.store.scene_incident(event_id=event["id"])
         observation_id = incident["scene_objects"][0]["observations"][0]["id"]
         self.assertEqual(incident["snapshot_observation_id"], observation_id)
@@ -180,6 +230,7 @@ class SceneIncidentTest(unittest.TestCase):
         self.store.refine_event_evidence(event["id"], snapshot_path=str(main), recording_path="", objects_json=json.dumps([
             elsewhere, {"status": "scene_observations", "observations": [elsewhere]},
         ]))
+        self._store_event_picture(event["id"], main)
         self.assertEqual(self._cover_files(event["id"]), ["snapshots/discovery.webp"] * 2)
         card = self.store.list_scene_incident_cards()[0]
         self.assertEqual([item["label"] for item in card["objects"]], ["person"])
@@ -219,6 +270,7 @@ class SceneIncidentTest(unittest.TestCase):
         second = self.add(12, snapshot_path=str(subject), objects=[person(confidence=.9, **frame)])
         self.store.refine_event_evidence(second["id"], snapshot_path=str(later), recording_path="", objects_json=json.dumps([
             person(snapshot_visible=False, snapshot_primary_subject=True, **frame)]))
+        self._store_event_picture(second["id"], later)
         self.assertEqual(self._cover_files(second["id"]), ["snapshots/person.webp"] * 2)
 
     def test_card_and_detail_agree_when_a_hidden_recorded_detection_is_the_largest(self):
@@ -250,6 +302,7 @@ class SceneIncidentTest(unittest.TestCase):
         first = self.add(snapshot_path=str(shown), objects=[person(
             confidence_threshold=.5, detection_frame_width=640, detection_frame_height=360)])
         self.store.refine_event_evidence(first["id"], snapshot_path=str(refined), recording_path="", objects_json="[]")
+        self._store_event_picture(first["id"], refined)
         self.add(12, snapshot_path=str(faint), objects=[person(
             confidence=.31, confidence_threshold=.5, confidence_eligible=False,
             detection_frame_width=2560, detection_frame_height=1440)])

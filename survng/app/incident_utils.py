@@ -32,6 +32,15 @@ def display_confidence(item: dict[str, Any]) -> bool:
     return math.isfinite(score) and math.isfinite(threshold) and score >= threshold
 
 
+def incident_subject(item: dict[str, Any]) -> bool:
+    """Whether a detection is what an incident is about rather than a bystander.
+
+    A bystander is excluded by zone or confidence policy, or was attributed as
+    stationary scene context (a parked car beside the person who walked in).
+    """
+    return item.get("incident_eligible") is not False and item.get("activity_role") != "scene_context"
+
+
 def media_path_aliases(storage_dir: Path, raw_path: str | Path) -> tuple[str, ...]:
     """Compare portable and absolute media references without filesystem I/O."""
     if not str(raw_path):

@@ -20,6 +20,7 @@ from .scene_sample_refs import expand_scene_samples
 from .incident_utils import (
     display_confidence,
     event_epoch,
+    incident_subject,
     stable_incident_id,
     stable_incident_key,
 )
@@ -216,7 +217,7 @@ def _best_incident_event(events: list[dict]) -> dict:
         # as a parked car) is ranked by all its detections, behind every
         # event that shows one, and ahead of an event that has no picture.
         shown = _cover_detections(event)
-        subject_shown = any(item.get("incident_eligible") is not False for item in shown)
+        subject_shown = any(incident_subject(item) for item in shown)
         objects = shown if subject_shown else event.get("objects") or []
         confidences: list[float] = []
         quality_scores: list[float] = []

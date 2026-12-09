@@ -315,6 +315,22 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             "event_id": 42, "camera_id": "gate", "updated": True, "reason": "evidence_refined",
         })])
 
+    def test_refinement_whose_frame_was_not_kept_reports_no_snapshot(self) -> None:
+        for kept, expected in ((True, ""), (False, "refined.webp")):
+            with self.subTest(cover_kept=kept):
+                events = Mock()
+                events.refine_event_evidence.return_value = {"id": 42, **({"cover_kept": True} if kept else {})}
+                handler = MotionDecisionHandler(
+                    camera_id="gate", events=events,
+                    detection_provider=lambda _at, _qualification=None: (
+                        np.zeros((100, 100, 3), dtype=np.uint8), [], "recording.mp4"),
+                    snapshot_writer=lambda _frame, _at: "refined.webp",
+                    object_serializer=json.dumps,
+                )
+                outcome = handler.refine(
+                    "motion", "test", datetime(2026, 9, 13, tzinfo=timezone.utc), {}, existing_event_id=42)
+                self.assertEqual(outcome.snapshot_path, expected)
+
     def test_failed_refinement_preserves_existing_provisional_evidence(self) -> None:
         events = Mock()
         snapshot_writer = Mock()

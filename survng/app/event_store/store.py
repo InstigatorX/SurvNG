@@ -1190,6 +1190,7 @@ class EventStore(
         snapshot_size_bytes = self._snapshot_file_size(portable_snapshot)
         portable_recording = portable_media_path(self.storage_dir, recording_path)
         replaced_snapshot = ""
+        kept_cover = False
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
             if portable_snapshot:
@@ -1213,6 +1214,20 @@ class EventStore(
                 if previous_area and replacement_area and replacement_area < previous_area:
                     # Do not install smaller pixels over an already improved cover.
                     return None
+                # A frame with nothing drawn on it does not replace a picture
+                # of the subject. Its evidence is still recorded; whatever it
+                # holds was not seen on the picture that stays.
+                kept_cover = bool(
+                    replaced_snapshot
+                    and self._cover_shows_detection(existing)
+                    and not self._cover_shows_detection(replacement)
+                    and not snapshot_deletion_claimed(conn, self.storage_dir, replaced_snapshot)
+                )
+                if kept_cover:
+                    for item in replacement:
+                        if item.get("label") and item.get("snapshot_visible") is not False:
+                            item["snapshot_visible"] = False
+                            item.pop("mask_polygon", None)
             preserved = [
                 item
                 for item in existing
@@ -1226,8 +1241,8 @@ class EventStore(
                 where id = ?
                 """,
                 (
-                    portable_snapshot or str(row["snapshot_path"] or ""),
-                    snapshot_size_bytes if portable_snapshot else int(row["snapshot_size_bytes"] or 0),
+                    (portable_snapshot if not kept_cover else "") or str(row["snapshot_path"] or ""),
+                    snapshot_size_bytes if portable_snapshot and not kept_cover else int(row["snapshot_size_bytes"] or 0),
                     portable_recording or str(row["recording_path"] or ""),
                     merged_json,
                     event_id,
@@ -1235,8 +1250,11 @@ class EventStore(
             )
             updated = self._finish_evidence_commit(
                 conn, event_id, row, reason="evidence_refined", zone_alert_objects=replacement,
-                cover_satisfied=bool(portable_snapshot and any(item.get("label") and item.get("frame_source") == "recorded_main" and item.get("snapshot_visible") is not False and item.get("incident_eligible") is not False for item in replacement)),
+                cover_satisfied=bool(portable_snapshot and not kept_cover and any(item.get("label") and item.get("frame_source") == "recorded_main" and item.get("snapshot_visible") is not False and item.get("incident_eligible") is not False for item in replacement)),
             )
+        if kept_cover:
+            self._delete_snapshot_if_unreferenced(portable_snapshot)
+            return {**dict(updated), "cover_kept": True} if updated is not None else None
         if replaced_snapshot and replaced_snapshot != portable_snapshot:
             self._delete_snapshot_if_unreferenced(replaced_snapshot)
         return dict(updated) if updated is not None else None

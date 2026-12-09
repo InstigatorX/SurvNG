@@ -241,8 +241,12 @@ on that frame at or above the display threshold. Detections an event keeps
 from other frames (`snapshot_visible` false) and below-threshold candidates do
 not rank its picture, and an event whose picture shows an incident-eligible
 detection ranks ahead of one that shows only others. When the representative
-event's picture shows no detection, the largest retained observation image
-that does becomes the cover. The incident
+event's picture shows no detection, a retained observation image that does
+becomes the cover: one of an incident subject first (not excluded by zone or
+confidence policy, not stationary scene context), then the largest. Recorded
+refinement does not replace a picture that shows a detection with a frame
+that shows none; the event keeps its picture, the frame is discarded, and the
+refinement's detections are stored as not visible on the kept picture. The incident
 list and incident detail apply the same rule.
 Source dimensions and capture time remain visible in evidence details.
 
