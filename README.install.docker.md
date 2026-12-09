@@ -97,7 +97,8 @@ services:
       SURVNG_GO2RTC_CONFIG: \${SURVNG_GO2RTC_CONFIG:-/config/go2rtc.yaml}
       SURVNG_UID: \${SURVNG_UID:-1500}
       SURVNG_GID: \${SURVNG_GID:-1500}
-      MALLOC_ARENA_MAX: \${MALLOC_ARENA_MAX:-16}
+      MALLOC_ARENA_MAX: \${MALLOC_ARENA_MAX:-4}
+      MALLOC_MMAP_THRESHOLD_: \${MALLOC_MMAP_THRESHOLD_:-1048576}
     volumes:
       - /var/lib/survng/config:/config
       - /var/lib/survng/data:/data
