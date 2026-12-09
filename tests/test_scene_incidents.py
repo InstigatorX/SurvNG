@@ -85,10 +85,14 @@ class SceneIncidentTest(unittest.TestCase):
         self.assertEqual(self.store.scene_pending_notifications()[0]["payload"]["scene_objects"],incident["scene_objects"])
 
     def _store_event_picture(self, event_id, path, content=b"frame"):
-        """Give an event the picture a row written before refinement kept its subject's has."""
+        """Give an event the row written before refinement kept its subject's picture:
+        the later frame, and none of the detections drawn on the earlier one."""
         path.write_bytes(content)
         with self.store._connect() as conn:
-            conn.execute("update events set snapshot_path=? where id=?", (f"snapshots/{path.name}", event_id))
+            objects = json.loads(conn.execute("select objects_json from events where id=?", (event_id,)).fetchone()[0])
+            objects = [item for item in objects if not item.get("label") or item.get("snapshot_visible") is False]
+            conn.execute("update events set snapshot_path=?,objects_json=? where id=?",
+                         (f"snapshots/{path.name}", json.dumps(objects), event_id))
 
     def test_refinement_that_shows_nothing_keeps_the_picture_of_the_subject(self):
         snapshots = self.root / "snapshots"
@@ -109,10 +113,21 @@ class SceneIncidentTest(unittest.TestCase):
                 self.assertEqual(self.store.get(event["id"])["snapshot_path"], "snapshots/first.webp")
                 self.assertFalse(later.exists())
                 stored = json.loads(self.store.get(event["id"])["objects_json"])
-                # Nothing from the frame that was not kept is placed on the picture that was.
-                self.assertTrue(all(item["snapshot_visible"] is False for item in stored if item.get("label")))
+                # Nothing from the frame that was not kept is placed on the picture
+                # that was, and that picture keeps the detection drawn on it.
+                self.assertEqual(
+                    [(item["label"], item.get("snapshot_visible", True)) for item in stored if item.get("label")],
+                    [(item["label"], False) for item in replacement] + [("car", True)])
                 incident = self.store.scene_incident(event_id=event["id"])
                 self.assertEqual([item["label"] for item in incident["objects"]], ["car"])
+                # A further empty frame is not installed over it either.
+                again = snapshots / f"{name}-again.webp"
+                again.write_bytes(b"another later frame")
+                refined = self.store.refine_event_evidence(
+                    event["id"], snapshot_path=str(again), recording_path="", objects_json="[]")
+                self.assertTrue(refined["cover_kept"])
+                self.assertEqual(self.store.get(event["id"])["snapshot_path"], "snapshots/first.webp")
+                self.assertFalse(again.exists())
         self.assertTrue(first.exists())
 
     def test_retained_image_of_the_subject_outranks_a_larger_one_of_a_bystander(self):
@@ -132,6 +147,19 @@ class SceneIncidentTest(unittest.TestCase):
             with self.store._connect() as conn:
                 conn.execute("update events set objects_json='[]' where id=?", (event["id"],))
         self.assertEqual(self._cover_files(first["id"]), ["snapshots/subject.webp"] * 2)
+
+    def test_retained_image_is_the_cover_when_the_representative_has_no_picture(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        retained = snapshots / "retained.webp"
+        retained.write_bytes(b"person")
+        event = self.add(snapshot_path=str(retained), objects=[person(
+            detection_frame_width=640, detection_frame_height=360)])
+        with self.store._connect() as conn:
+            # Its detections were made on a larger frame, none of which was stored.
+            conn.execute("update events set snapshot_path='',objects_json=? where id=?", (json.dumps([person(
+                detection_frame_width=1280, detection_frame_height=720)]), event["id"]))
+        self.assertEqual(self._cover_files(event["id"]), ["snapshots/retained.webp"] * 2)
 
     def test_cover_refinement_preserves_previous_object_and_source_image(self):
         snapshots=self.root/"snapshots";snapshots.mkdir()

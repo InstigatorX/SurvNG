@@ -167,7 +167,7 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
     # that frame and shown. Off-cover and below-threshold ones draw nothing.
     shown = [
         item for item in _objects(representative["objects_json"])
-        if item.get("label") and item.get("snapshot_visible") is not False and _display_confidence(item)
+        if representative["snapshot_path"] and item.get("label") and item.get("snapshot_visible") is not False and _display_confidence(item)
     ]
     current_pixels = max((_scene_pixels(item) for item in shown), default=0)
     if recorded_pixels is None:

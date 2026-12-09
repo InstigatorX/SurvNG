@@ -1231,7 +1231,11 @@ class EventStore(
             preserved = [
                 item
                 for item in existing
-                if isinstance(item, dict) and item.get("status") == "object_tracking"
+                if isinstance(item, dict) and (
+                    item.get("status") == "object_tracking"
+                    # The kept picture keeps the detections drawn on it.
+                    or (kept_cover and item.get("label") and item.get("snapshot_visible") is not False)
+                )
             ] if isinstance(existing, list) else []
             merged_json = json.dumps([*replacement, *preserved], separators=(",", ":"))
             conn.execute(
