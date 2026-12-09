@@ -35,21 +35,23 @@ Tick the mark on a picture once you have looked at it. It leaves the list at the
 
 ## The incident page
 
-![An incident page: the best frame with its boxes, why it is an incident, the sightings and the storyline](images/incident-page.png)
+![An incident page: the best frame with its boxes, why it is an incident, the sightings](images/incident-page.png)
 
 The page title says what happened, for example "Car arrives, person walks to Front Door".
 
 1. **Play incident** plays every camera in order. Scroll over the picture to zoom, drag to move, and double-click to reset.
-2. **Zones** draws the camera's zones on the picture, and **Snapshot** downloads the full-size picture.
+2. **Zones** draws the camera's zones on the picture, and **Snapshot** downloads the full-size picture. Beside them, choose **Clean**, **Tracks**, **AI**, or **Depth** for replay. **Depth** also lets you choose boxes, a heatmap, or both. Use the **Technical details** info button in the lower-right corner of the picture for timing, image dimensions, and replay analysis statistics.
 3. **Sightings** lists each person, vehicle or animal seen. Select one to follow it; select a box on the picture to find similar sightings.
-4. **Why this is an incident** explains what started it and whether an alert was sent. If a camera's recording has not been analyzed yet, a button names it; select it to start the analysis.
+4. **Observed objects** shows the detections for the displayed image and their detector confidence. A missing score appears as **Unavailable**. With an AI provider enabled, the section below the list offers an **AI incident review** covering the sequence of events and cross-camera context. Review times follow the **Timezone** setting under **This browser**. Generating the review also saves an AI title for the incident. If a camera's recording has not been analyzed yet, a button names it; select it to start the analysis.
 5. **View in Timeline** opens the recording around this moment. **Previous** and **Next** move between incidents.
 
-Further down, closed until you open them: **Storyline** (a bar per object over time), **Replay analysis** (draw boxes, tracks or depth while it plays), **People** (faces seen, for naming), **Evidence images**, **Related incidents**, **Cross-camera trace**, **Speech**, **Activity, alert policy and corrections** and **Technical details**. **Ask assistant** asks the [AI assistant](assistant.md) about this incident.
+Further down, closed until you open them: **People** (faces seen, for naming) and **Speech**. Open the [AI assistant](assistant.md) at the bottom right to choose a question about this incident or ask your own.
+
+Beside the picture (below it on phones), **Sightings**, **Cross camera**, **Matches**, and **Evidence images** start collapsed. Opening one closes the others. **Cross camera** shows possible matches on other cameras in time order. **Matches** ranks events by appearance, timing, and expected camera routes. Select a related incident or an evidence image to show it in the main picture. Choose **Original Incident** to restore the incident picture.
 
 ### Fixing mistakes
 
-Administrators can choose **Correct this object** on a sighting to confirm or change its label, or to say it is the same object as another one. A sighting labelled uncertain opens these choices straight away. Corrections never delete the original evidence. Objects with a [classifier](classifier.md), such as delivery vehicles, can be tagged here too.
+Administrators can choose **Correct this object** on a sighting to open the editor beneath its thumbnail and confirm or change its label, or to say it is the same object as another one. A sighting labelled uncertain opens these choices straight away. Corrections never delete the original evidence. Objects with a [classifier](classifier.md), such as delivery vehicles, can be tagged here too.
 
 ### Review mode
 

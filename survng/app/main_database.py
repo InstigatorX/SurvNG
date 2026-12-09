@@ -321,6 +321,27 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
     _slowest_statement_ms = 0.0
     _slowest_statement_site = ""
 
+    _profile_label = ""
+    _profile_calls = 0
+    _profile_ms = 0.0
+    _statement_calls = 0
+
+    def profile_lookup(self, label: str) -> None:
+        """Count SQL calls from this point and measure the named lookup through fetch."""
+        self._profile_label = label
+        self._profile_calls = self._statement_calls = 0
+        self._profile_ms = 0.0
+
+    def profiled_fetchall(self, label: str, sql: str, parameters: Any) -> list[Any]:
+        if self._profile_label != label:
+            return self.execute(sql, parameters).fetchall()
+        started = time.perf_counter()
+        try:
+            return self.execute(sql, parameters).fetchall()
+        finally:
+            self._profile_calls += 1
+            self._profile_ms += (time.perf_counter() - started) * 1000.0
+
     def _timed(self, call: Any, *arguments: Any) -> Any:
         started = time.perf_counter()
         try:
@@ -328,18 +349,25 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
         finally:
             elapsed = (time.perf_counter() - started) * 1000.0
             self._statements_ms += elapsed
+            if self._profile_label:
+                self._statement_calls += 1
             if elapsed > self._slowest_statement_ms:
                 self._slowest_statement_ms = elapsed
                 if elapsed >= SLOW_STATEMENT_MS:
                     self._slowest_statement_site = caller_site(0)
 
     def _transaction_timings(self) -> tuple[dict[str, float], str]:
-        return {
+        timings = {
             "write_lock_ms": self._write_lock_held_ms,
             "statements_ms": self._statements_ms,
             "slowest_statement_ms": self._slowest_statement_ms,
             "commit_ms": self._commit_ms,
-        }, self._slowest_statement_site
+        }
+        if self._profile_label:
+            timings["statement_calls"] = self._statement_calls
+            timings[f"{self._profile_label}_calls"] = self._profile_calls
+            timings[f"{self._profile_label}_ms"] = self._profile_ms
+        return timings, self._slowest_statement_site
 
     def set_write_lock(self, write_lock: threading.RLock) -> None:
         self._write_lock = write_lock

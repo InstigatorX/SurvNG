@@ -94,10 +94,11 @@ container, within the 60-second `stop_grace_period`. Avoid `docker kill` and
 | `SURVNG_GO2RTC_CONFIG` | container | go2rtc configuration path. Default `/config/go2rtc.yaml`. |
 | `SURVNG_CONFIG_DIR`, `SURVNG_DATA_DIR`, `SURVNG_MEDIA_DIR`, `SURVNG_MODELS_DIR` | `compose.yaml` | Host directories mounted at `/config`, `/data`, `/media` and `/models`. |
 
-The systemd unit and `compose.yaml` also set `MALLOC_ARENA_MAX=16`,
-`OPENBLAS_NUM_THREADS=1` and `OPENCV_OPENCL_RUNTIME=disabled`. They limit
-memory held by decoder threads, avoid idle numeric thread pools, and keep
-OpenCV from opening the GPU.
+The systemd unit and `compose.yaml` also set `MALLOC_ARENA_MAX=4`,
+`MALLOC_MMAP_THRESHOLD_=1048576`, `OPENBLAS_NUM_THREADS=1` and
+`OPENCV_OPENCL_RUNTIME=disabled`. They limit memory held by decoder threads,
+return freed video frames to the system, avoid idle numeric thread pools, and
+keep OpenCV from opening the GPU.
 
 ## Local status: survngctl
 

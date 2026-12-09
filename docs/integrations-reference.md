@@ -118,7 +118,8 @@ Settings are under **Admin → Integrations → AI Provider**. One provider serv
 | **API Key** | `audit_ai.api_key` | empty | Kept in the secrets sidecar |
 | **Base URL** | `audit_ai.base_url` | empty (provider's standard endpoint) | Required for **OpenAI compatible** |
 | **Timeout Seconds** | `audit_ai.timeout_seconds` | `45` (5–120) | Per provider request |
-| **AI incident titles** | `audit_ai.incident_titles_enabled` | `false` | Word incident titles with the provider; the built-in title is the fallback |
+| **AI incident titles** | `audit_ai.incident_titles_enabled` | `false` | Generate a title on demand from scene facts and available incident images |
+| **Automatic AI incident reviews** | `audit_ai.incident_reviews_enabled` | `false` | Generate an evidence-based review on opening the incident. Manual reviews are available with the AI provider enabled. |
 | **Allow confirmed changes** | `audit_ai.allow_apply_recommendations` | `false` | Lets an administrator apply AI suggestions after confirming them |
 
 - Suggestions are never applied without an administrator's confirmation, and only while **Allow confirmed changes** is on. SurvNG recomputes and validates each value before saving it.

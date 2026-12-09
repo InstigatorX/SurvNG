@@ -216,9 +216,9 @@ camera episode (`camera_id`, `episode_id`, `start_at`, `end_at`, `state`,
 longer than 60 s starts a new interval, because sampling never establishes
 presence between sightings. `state` is `moving` or `stationary` from the
 activity attribution (`activity_role`), with box overlap only as a fallback for
-evidence without one, and `observed` for a single sighting. Intervals are
-computed before notification payloads trim observations, so the incident
-storyline draws lanes without reconstructing them in the client.
+evidence without one, and `observed` for a single sighting. The server computes intervals
+before notification payloads trim observations. The incident page uses those
+intervals to show a sighting’s path and select recording segments for playback.
 
 Playback advances chronologically through camera episodes in 15-minute chunks.
 The existing event MP4/HLS routes accept `episode_id`, `start_epoch`, and
@@ -280,13 +280,14 @@ and `remaining` counts. The PUT requires admin scope like corrections.
 
 `GET /api/incidents/{incident_id}/title` returns an optional provider-worded
 title when `audit_ai.enabled` and `audit_ai.incident_titles_enabled` are on
-(the latter is off by default): `status` is `disabled`, `skipped` (no observed
-objects), `ready` (with `title`, `revision`, and `current` false while an older
+(the latter is off by default): `status` is `disabled`, `skipped` (no usable
+visual or detector evidence), `ready` (with `title`, `revision`, and `current` false while an older
 wording is kept for up to a minute) or `failed` (with a `reason`). The provider
-receives only identifier-free scene facts (`incident_titles.incident_title_facts`)
-through the assistant's text-only structured call. Results are cached per
-incident and revision; failures are logged with rate limiting and retried after
-a minute. The page never waits on this route and keeps its built-in title
+receives detector facts and zone transitions with up to eight chronological evidence images. Up to two can come from
+possible cross-camera matches, explicitly marked as candidates. Frame descriptions identify the camera and time relative to the incident
+start. Internal media paths and recognized names are excluded from the prompt. Successful titles and AI reviews are saved with the incident and its evidence revision
+in SQLite. On opening an incident, the page reads the saved title and review
+without contacting the provider. Generation failures are rate-limited. The page never waits on this route and keeps its built-in title
 unless the status is `ready`.
 
 Search, assistant investigation, recording views and notifications resolve the

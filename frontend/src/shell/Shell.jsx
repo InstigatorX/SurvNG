@@ -48,7 +48,7 @@ export function MobileMoreSheet({ links, page, session = null, onClose }) {
         {links.map(([id, label, href, Icon]) => <a className={page === id ? "active" : ""} aria-current={page === id ? "page" : undefined} href={href} key={id}><Icon size={20} /><span>{label}</span></a>)}
         {session?.user?.role === "viewer" ? null : (
           <>
-            <a href={appUrl("/admin?section=telemetry")}><Gauge size={20} /><span>System status</span></a>
+            <a href={appUrl("/admin?section=telemetry&subsection=health")}><Gauge size={20} /><span>System status</span></a>
             <a href={appUrl("/admin?section=general")}><Sun size={20} /><span>Appearance</span></a>
           </>
         )}

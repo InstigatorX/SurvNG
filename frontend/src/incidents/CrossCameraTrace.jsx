@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { crossCameraMatchCameraLabel, crossCameraMatchLabel, crossCameraTracePath } from "../crossCameraTrace.mjs";
+import { RelatedIncidentCard } from "./RelatedIncidentCard.jsx";
 import { appUrl, fetch } from "../shared/api.js";
-import { formatDateTime } from "../shared/format.js";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 // Chronological matches of this incident on other cameras, from the trace API.
@@ -12,22 +12,13 @@ export function CrossCameraTracePanel({
   timeZone,
   onSelect,
   loadingEventId,
-  // Where a surrounding disclosure already names the panel and opening it is
-  // the request, the panel asks for the trace at once and has no own toggle.
-  headingHidden = false,
+  selectedEventId,
 }) {
   const [trace, setTrace] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [open, setOpen] = useState(headingHidden);
 
   useEffect(() => {
-    if (!open) {
-      setTrace(null);
-      setError("");
-      setLoading(false);
-      return undefined;
-    }
     if (!Number.isInteger(Number(anchorEventId)) || Number(anchorEventId) <= 0) {
       setTrace(null);
       return undefined;
@@ -56,45 +47,26 @@ export function CrossCameraTracePanel({
       cancelled = true;
       controller.abort();
     };
-  }, [anchorEventId, open, timeZone]);
+  }, [anchorEventId, timeZone]);
 
   if (!Number.isInteger(Number(anchorEventId)) || Number(anchorEventId) <= 0) return null;
 
   return (
     <section className="incident-cross-camera-trace">
-      {headingHidden ? null : <div className="incident-related-head">
-        <div>
-          <h3>Cross-camera trace</h3>
-          <small>Chronological matches across cameras without using the assistant.</small>
-        </div>
-        <button type="button" onClick={() => setOpen((current) => !current)}>
-          {open ? "Hide trace" : "Trace across cameras"}
-        </button>
-      </div>}
-      {open && loading ? <p role="status">Finding cross-camera matches…</p> : null}
-      {open && error ? <p role="alert" className="incident-cross-camera-trace-error">{error}</p> : null}
-      {open && trace ? <>
-        <p className="incident-cross-camera-trace-summary">{trace.summary}</p>
-        <div className="assistant-timeline incident-cross-camera-timeline">
-          {trace.matches?.length ? trace.matches.map((match) => {
+      {loading ? <p role="status">Finding cross-camera matches…</p> : null}
+      {error ? <p role="alert" className="incident-cross-camera-trace-error">{error}</p> : null}
+      {trace ? <>
+        {trace.matches?.length ? <div className="incident-related-grid">
+          {trace.matches.map((match) => {
             const eventId = Number(match.event_id);
-            const pending = eventId === Number(loadingEventId);
-            return (
-              <button
-                type="button"
-                className="assistant-timeline-link"
-                key={eventId}
-                disabled={pending}
-                onClick={() => onSelect?.(match)}
-                title={`Open incident from ${crossCameraMatchCameraLabel(match, cameraNameById)}`}
-              >
-                <span>{formatDateTime(match.start_at, timeZone)}</span>
-                <strong>{crossCameraMatchCameraLabel(match, cameraNameById)}</strong>
-                <small>{pending ? "Loading…" : crossCameraMatchLabel(match)}</small>
-              </button>
-            );
-          }) : <small>No related incidents were found in this time window.</small>}
-        </div>
+            return <RelatedIncidentCard key={eventId} eventId={eventId}
+              camera={crossCameraMatchCameraLabel(match, cameraNameById)}
+              timestamp={match.start_at} timeZone={timeZone} reasons={[crossCameraMatchLabel(match)]}
+              selected={eventId === Number(selectedEventId)} pending={eventId === Number(loadingEventId)}
+              onSelect={() => onSelect?.(match)} />;
+          })}
+        </div> : <small>No related incidents were found in this time window.</small>}
+        <p className="incident-cross-camera-trace-summary">{trace.summary}</p>
         {trace.limitations?.[3] ? <p className="incident-cross-camera-trace-limitations">{trace.limitations[3]}</p> : null}
       </> : null}
     </section>

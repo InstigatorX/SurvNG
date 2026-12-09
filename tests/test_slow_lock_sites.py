@@ -250,3 +250,29 @@ def test_a_record_without_a_slow_statement_clears_the_previous_location() -> Non
     row = table.snapshot()["sites"][0]
     assert "last_slowest_site" not in row
     assert row["last_slowest_statement_ms"] == 2.0
+
+
+def test_profiled_lookup_counts_calls_and_times_row_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    table = SlowSiteTable("database transaction", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 0.0)
+    lock = TimedLock(threading.RLock())
+    with connect_main_database(tmp_path / "probe.db", timeout=1, write_lock=lock) as conn:
+        conn.profile_lookup("episode_lookup")
+        conn.create_function("pause", 0, lambda: time.sleep(0.02) or 2)
+        conn.execute("begin immediate")
+        for _ in range(2):
+            # The expensive second row is evaluated during fetch.
+            assert conn.profiled_fetchall(
+                "episode_lookup", "select 1 union all select pause()", (),
+            ) == [(1,), (2,)]
+        conn.execute("select 1")
+
+    status = _database_snapshot({"slow_transactions": table.snapshot()}, lock)
+    row = status["slow_transactions"]["sites"][0]
+    assert row["last_statement_calls"] == 4
+    assert row["last_episode_lookup_calls"] == 2
+    assert row["last_episode_lookup_ms"] >= 35
+    assert "episode_lookup_calls=2," in caplog.text

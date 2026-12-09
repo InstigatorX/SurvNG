@@ -123,6 +123,9 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET, POST | `/api/incidents/{incident_id}/analysis` | Analysis state; `POST ?start=true` starts analysis of a view that never had any (read) |
 | POST | `/api/incidents/{incident_id}/corrections` | Per-object correction with `expected_revision` (admin) |
 | GET | `/api/incidents/{incident_id}/title` | AI-worded title, when enabled |
+| GET | `/api/incidents/{incident_id}/title/saved` | Read the saved title for the current incident revision without calling the provider |
+| GET | `/api/incidents/{incident_id}/ai-review` | Review availability or saved review for this incident revision |
+| POST | `/api/incidents/{incident_id}/ai-review` | Generate and save the incident review and title together using available evidence and cross-camera context |
 | GET | `/api/incidents/review-queue` | Incidents awaiting review |
 | GET, PUT | `/api/incidents/{incident_id}/review` | Review verdict: `reviewed`, `keep`, `nothing_here` or null (admin to set) |
 | PUT | `/api/incidents/reviews` | `{"incident_ids": [...], "verdict": ...}` with `reviewed`, `keep`, `nothing_here` or null, at most 500, all or nothing (admin) |
@@ -320,7 +323,7 @@ MQTT `events/object_class` carries `{"type": "object_class_update", "action":
 | POST | `/api/assistant/chat` | Ask the assistant (`message`, optional page context) (admin) |
 | POST | `/api/incidents/{event_id}/ai-apply` | Apply a confirmed incident recommendation (admin) |
 
-Recommendations apply only while **Allow confirmed changes** (`audit_ai.allow_apply_recommendations`) is on; SurvNG recomputes the values and rejects stale or edited proposals. The AI provider settings are `audit_ai.*`: `enabled`, `assistant_enabled`, `provider` (`openai`, `gemini`, `openai_compatible`), `api_key`, `base_url`, `model`, `assistant_reasoning_model`, `timeout_seconds` (default 45) and `incident_titles_enabled`. At most two assistant requests run at once.
+Recommendations apply only while **Allow confirmed changes** (`audit_ai.allow_apply_recommendations`) is on; SurvNG recomputes the values and rejects stale or edited proposals. The AI provider settings are `audit_ai.*`: `enabled`, `assistant_enabled`, `provider` (`openai`, `gemini`, `openai_compatible`), `api_key`, `base_url`, `model`, `assistant_reasoning_model`, `timeout_seconds` (default 45), `incident_titles_enabled` and `incident_reviews_enabled`. At most two assistant requests run at once.
 
 ## Detection and tracking
 

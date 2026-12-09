@@ -111,6 +111,7 @@ export function IncidentRecordingPlayer({
   // its start, and report the playhead so a caller can follow it.
   initialEpoch = null,
   onPlayhead = null,
+  onVideoFrame = null,
   // Optional: told once when this window has no recording, so a caller can move on.
   onUnavailable = null,
   // Optional: the camera's settings. A fisheye or panorama camera's video is
@@ -256,6 +257,42 @@ export function IncidentRecordingPlayer({
     ? `${recordingSegmentUrl(loaded.cameraId, segment.start_epoch, loaded.source, transport === "transcode")}&reload=${loaded.revision}`
     : "";
   const playbackUrl = manifestUrl || segmentUrl;
+
+  const frameListener = useRef(onVideoFrame);
+  frameListener.current = onVideoFrame;
+  const presented = useRef(null);
+  useEffect(() => {
+    // A paused video may not deliver another frame when the incident data refreshes.
+    if (onVideoFrame && presented.current) onVideoFrame(...presented.current);
+  }, [onVideoFrame]);
+
+  const hasFrameListener = Boolean(onVideoFrame);
+  const segmentStart = segment?.start_epoch;
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!hasFrameListener || !video || !playbackUrl || loading || error) return;
+    let handle;
+    function report(time) {
+      const epoch = Number.isFinite(segmentStart) ? segmentStart + time : epochForMediaTime(loaded.rows, time);
+      presented.current = [cameraId, loaded.source, epoch];
+      frameListener.current?.(cameraId, loaded.source, epoch);
+    }
+    function nextFrame(_, metadata) {
+      report(metadata.mediaTime);
+      handle = video.requestVideoFrameCallback(nextFrame);
+    }
+    function timeUpdate() {
+      report(video.currentTime);
+    }
+    if (video.requestVideoFrameCallback) handle = video.requestVideoFrameCallback(nextFrame);
+    else video.addEventListener("timeupdate", timeUpdate);
+    return () => {
+      if (handle != null) video.cancelVideoFrameCallback(handle);
+      video.removeEventListener("timeupdate", timeUpdate);
+      presented.current = null;
+      frameListener.current?.(cameraId, loaded.source, null);
+    };
+  }, [cameraId, loaded, segmentStart, playbackUrl, loading, error, hasFrameListener]);
 
   function mediaEpoch(video) {
     if (!video || !rows.length) return null;

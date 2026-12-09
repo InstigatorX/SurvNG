@@ -96,10 +96,7 @@ function App() {
   const page = workspace?.id || "not-found";
   const canonicalPath = canonicalWorkspaceUrl(pathname, window.location.search, window.location.hash);
   const [assistantContext, setAssistantContext] = useState({ page });
-  // The incident page has no assistant until someone asks from it; then the
-  // panel opens with that incident as its context.
-  const [incidentAssistant, setIncidentAssistant] = useState(false);
-  const [incidentAssistantContext, setIncidentAssistantContext] = useState(null);
+  const [incidentAssistantContext, setIncidentAssistantContext] = useState({ page: "incidents" });
   const viewer = session?.user?.role === "viewer";
   function askAssistant(prompt) {
     setAssistantAsk({ id: Date.now(), prompt: String(prompt || "").trim() || "Analyze this incident" });
@@ -175,13 +172,10 @@ function App() {
   }
   const detailMatch = pathname.match(/^\/incidents\/(incident-[^/]+)\/?$/);
   if (detailMatch) {
-    // The incident detail lives inside the workspace shell (top navigation,
-    // Incidents active). The assistant panel appears only once "Ask assistant"
-    // is used there, and never for viewers, as on the other pages.
     return <RuntimeStateProvider><Shell page="incidents" theme={theme} setTheme={setTheme} textSize={textSize} interfaceFont={interfaceFont} recordingContext={recordingContext} session={session} onSignOut={() => void signOut()}>
       <Suspense fallback={<WorkspaceFallback />}><IncidentDetailPage incidentId={(() => { try { return decodeURIComponent(detailMatch[1]); } catch { return detailMatch[1]; } })()} timeZone={timeZone} canCorrectIncident={!viewer}
-        onAskAssistant={viewer ? null : (prompt) => { setIncidentAssistant(true); askAssistant(prompt); }} onAssistantContextChange={setIncidentAssistantContext} /></Suspense>
-      {!viewer && incidentAssistant ? <AssistantPanel pageContext={incidentAssistantContext || { page: "incidents" }} timeZone={timeZone} askRequest={assistantAsk} onAskRequestHandled={() => setAssistantAsk(null)} /> : null}
+        onAssistantContextChange={setIncidentAssistantContext} /></Suspense>
+      {!viewer ? <AssistantPanel pageContext={incidentAssistantContext} timeZone={timeZone} showLauncherTip={false} /> : null}
     </Shell></RuntimeStateProvider>;
   }
   const workspacePage = viewer && page === "admin" ? "live" : page;

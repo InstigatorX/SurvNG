@@ -1229,7 +1229,7 @@ p {
 }
 
 .incident-related-grid button {
-  position: relative;
+  align-content: start;
   display: grid;
   min-width: 0;
   overflow: hidden;
@@ -1243,48 +1243,12 @@ p {
   box-shadow: 0 0 0 1px var(--accent);
 }
 
-.incident-related-reasons {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  display: flex;
-  gap: 4px;
-  padding: 4px;
-  border-radius: 4px;
-  color: #fff;
-  background: rgb(0 0 0 / 75%);
-}
-
-.incident-related-reasons > span {
-  display: flex;
-}
-
 .incident-related-grid img {
   display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
   object-fit: cover;
   background: var(--thumb);
-}
-
-.incident-related-grid strong {
-  min-width: 0;
-  padding: 3px 5px 0;
-  overflow: hidden;
-  font-size: var(--text-2xs);
-  line-height: 1;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.incident-related-grid small {
-  overflow: hidden;
-  color: var(--muted);
-  font-size: var(--text-2xs);
-  line-height: 1;
-  padding: 0 5px 3px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .incident-cross-camera-trace {
@@ -1303,25 +1267,6 @@ p {
 
 .incident-cross-camera-trace-error {
   color: var(--danger);
-}
-
-.incident-cross-camera-timeline {
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: rgba(255, 255, 255, .02);
-}
-
-.incident-cross-camera-timeline .assistant-timeline-link {
-  width: 100%;
-  text-align: left;
-  border: 0;
-  background: transparent;
-  cursor: pointer;
-}
-
-.incident-cross-camera-timeline .assistant-timeline-link:disabled {
-  opacity: .65;
-  cursor: wait;
 }
 
 .incident-replay-analysis {

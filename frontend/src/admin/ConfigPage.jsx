@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import {
   Activity,
   ArrowUpDown,
+  ChartColumn,
   Camera,
   Check,
   CircleAlert,
@@ -64,7 +65,7 @@ import { logPayloadSignature } from "../pollingPolicy.mjs";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { motionAuditRegions } from "../motionAudit.mjs";
 import { clampZoneView, insertZonePointWithIndex, zoomZoneView } from "../zoneGeometry.mjs";
-import { ADMIN_NAV_GROUPS, GENERAL_SECTION_LABELS, adminDestination, adminWorkspaceSearch, baselineCamerasAfterSave, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, readAdminSubsection, resolveAdminWorkspace, saveFailureMessage, telemetryLocationOptions } from "../adminWorkspace.mjs";
+import { ADMIN_NAV_GROUPS, GENERAL_SECTION_LABELS, adminDestination, adminWorkspaceSearch, baselineCamerasAfterSave, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, readAdminSubsection, resolveAdminWorkspace, saveFailureMessage, telemetryDestinationGroup, telemetryLocationOptions } from "../adminWorkspace.mjs";
 import { appUrl, mediaUrl, fetch } from "../shared/api.js";
 import { MEDIA_STORAGE_ROLES, CAMERA_ADMIN_SECTIONS, TELEMETRY_ADMIN_SECTIONS, HEALTH_TELEMETRY_SECTIONS, GENERAL_ADMIN_SECTIONS, US_TIME_ZONES, THEMES } from "../shared/constants.js";
 import { CameraScopePicker } from "../shared/CameraScopePicker.jsx";
@@ -88,6 +89,7 @@ import { recordingHealth } from "../recordingHealth.mjs";
 import { cameraStatusSummary, formatStreamInfo } from "../adminOverview.mjs";
 import { AdminCommandBar, AdminCommandLabel } from "./AdminCommandBar.jsx";
 import { DetectionOccupancyCard } from "./DetectionOccupancyCard.jsx";
+import { ActivityAnalytics } from "./ActivityAnalytics.jsx";
 import { SpeechSettings } from "./SpeechSettings.jsx";
 import { SettingsCard, SettingsGroupTitle } from "./SettingsCard.jsx";
 import { FaceCaptureSettings } from "./FaceCaptureSettings.jsx";
@@ -905,7 +907,8 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
   const [telemetrySection, setTelemetrySection] = useStoredState("survng.telemetrySection.v1", normalizeTelemetrySection(readAdminSubsection(
     initialAdminSearch,
     TELEMETRY_ADMIN_SECTIONS,
-    "health",
+    // Older Health links name a camera and no subsection.
+    initialAdminParams.has("camera") ? "health" : "activity",
   )), { preferInitial: initialAdminWorkspace === "telemetry" && (initialAdminParams.has("subsection") || initialAdminParams.has("camera")) });
   const [telemetryCamera, setTelemetryCamera] = useStoredState("survng.telemetryCamera.v1", initialAdminParams.get("camera") || "", { preferInitial: initialAdminWorkspace === "telemetry" && initialAdminParams.has("camera") });
   const [diagnosticScope, setDiagnosticScope] = useState("system");
@@ -991,7 +994,8 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
         setSelectedId(new URLSearchParams(window.location.search).get("camera") || selectedId);
       }
       if (nextSection === "telemetry") {
-        setTelemetrySection(normalizeTelemetrySection(readAdminSubsection(window.location.search, TELEMETRY_ADMIN_SECTIONS, telemetrySection)));
+        const telemetryParams = new URLSearchParams(window.location.search);
+        setTelemetrySection(normalizeTelemetrySection(readAdminSubsection(window.location.search, TELEMETRY_ADMIN_SECTIONS, telemetryParams.has("camera") ? "health" : telemetrySection)));
         setTelemetryCamera(new URLSearchParams(window.location.search).get("camera") || telemetryCamera);
       }
       if (nextSection === "audit") {
@@ -1061,8 +1065,8 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
         : nextWorkspace === "cameras"
           ? cameraSection === "settings" && selectedId === targetCamera
         : nextWorkspace === "telemetry"
-          ? (nextSubsection === "diagnostics") === (normalizeTelemetrySection(telemetrySection) === "diagnostics")
-            && (normalizeTelemetrySection(nextSubsection || "health") !== "health" || !telemetryCamera)
+          ? telemetryDestinationGroup(nextSubsection) === telemetryDestinationGroup(telemetrySection)
+            && (telemetryDestinationGroup(nextSubsection) === "diagnostics" || !telemetryCamera)
         : nextWorkspace === "calibration"
           ? false
           : nextWorkspace === "audit"
@@ -1089,7 +1093,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     if (nextWorkspace === "telemetry") {
       const telemetryDestination = normalizeTelemetrySection(nextSubsection || "health");
       setTelemetrySection(telemetryDestination);
-      if (telemetryDestination === "health") setTelemetryCamera("");
+      if (telemetryDestination === "health" || telemetryDestination === "activity") setTelemetryCamera("");
       if (telemetryDestination === "diagnostics") {
         setDiagnosticScope(camera ? "camera" : "system");
         if (camera) setTelemetryCamera(targetCamera);
@@ -1417,7 +1421,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
   useVisiblePolling(
     loadTelemetry,
     10000,
-    settingsTab === "telemetry",
+    settingsTab === "telemetry" && telemetrySection !== "activity",
     { restartKey: `${telemetrySection}\u0000${telemetryCamera}` },
   );
 
@@ -1496,6 +1500,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
   );
   const adminDirty = generalDirty || cameraSettingsDirty || zonesDirty || cameraOrderDirty;
   const activeAdminDestination = adminDestination(settingsTab, { generalSection, telemetrySection });
+  const healthTab = telemetrySection === "occupancy" || telemetrySection === "activity" ? telemetrySection : "health";
   const currentAdminDirty = settingsTab === "general"
     ? generalDirty
     : settingsTab === "cameras"
@@ -2102,18 +2107,21 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
           actions: <button type="button" onClick={() => void loadTelemetry()} disabled={telemetryLoading}><RefreshCcw className={telemetryLoading ? "spin" : ""} size={16} /> Refresh</button>,
         };
       }
+      const telemetryScope = (
+        <CameraScopePicker
+          className="section-title-picker"
+          cameras={cameras}
+          runtimeStatus={runtimeStatus}
+          value={telemetryCamera}
+          onChange={selectTelemetryCamera}
+          allOption={{ value: "", label: "All cameras" }}
+          ariaLabel={telemetrySection === "activity" ? "Activity camera scope" : "Health camera scope"}
+        />
+      );
+      // Activity refreshes itself and shows its own freshness.
+      if (telemetrySection === "activity") return { scope: telemetryScope };
       return {
-        scope: (
-          <CameraScopePicker
-            className="section-title-picker"
-            cameras={cameras}
-            runtimeStatus={runtimeStatus}
-            value={telemetryCamera}
-            onChange={selectTelemetryCamera}
-            allOption={{ value: "", label: "All cameras" }}
-            ariaLabel="Health camera scope"
-          />
-        ),
+        scope: telemetryScope,
         meta: <TelemetryContinuity data={telemetry} />,
         actions: <button type="button" onClick={() => void loadTelemetry()} disabled={telemetryLoading}><RefreshCcw className={telemetryLoading ? "spin" : ""} size={16} /> Refresh</button>,
       };
@@ -2314,7 +2322,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
         ) : settingsTab === "telemetry" ? (
           <>
             <section id="admin-panel-telemetry" className="bento-card config-editor settings-panel telemetry-panel settings-panel-wide subsection-workspace" aria-labelledby={`admin-destination-${activeAdminDestination.id}`}>
-              {telemetryError ? <div className="error-banner telemetry-error">{telemetryError}</div> : null}
+              {telemetryError && telemetrySection !== "activity" ? <div className="error-banner telemetry-error">{telemetryError}</div> : null}
               {telemetrySection === "diagnostics" ? <div id="telemetry-view-panel" className="telemetry-tab-panel" role="tabpanel"><div className="telemetry-diagnostics">
                 <ModelsAndHardwarePanel config={config} updateConfig={updateConfig} detectorModels={detectorModels} accelerator={accelerator} />
                 <SettingsCard icon={Download} title="Support bundle" className="support-bundle-section" aside={<a className="button primary" href={appUrl("/api/support-bundle")} download="survng-support-bundle.json"><Download size={15} />Download support bundle</a>}>
@@ -2347,12 +2355,26 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
                 {(telemetry?.operational_events || []).length ? <SettingsCard icon={CircleAlert} title="Recent health events"><div className="telemetry-health-event-list">{telemetry.operational_events.slice(0, 10).map((event) => <div key={event.id}><span>{event.summary}{Number(event.count || 1) > 1 ? ` · ${event.count} occurrences` : ""}</span><time>{formatDateTime(event.occurred_at, timeZone)}</time></div>)}</div></SettingsCard> : null}
               </div></div> : (
                 <div className="detection-settings subsection-workspace health-subsection-workspace">
-                  <nav id="health-section-tabs" className="admin-section-tabs camera-section-tabs detection-subsection-tabs" role="tablist" aria-label="Health sections" onKeyDown={(event) => moveTabFocus(event, HEALTH_TELEMETRY_SECTIONS, telemetrySection === "occupancy" ? "occupancy" : "health", (next) => selectAdminSubsection(next, setTelemetrySection, "telemetry"))}>
-                    <button id="health-tab-health" data-tab-id="health" type="button" tabIndex={telemetrySection === "occupancy" ? -1 : 0} aria-controls="telemetry-view-panel" className={telemetrySection === "occupancy" ? "" : "active"} onClick={() => selectAdminSubsection("health", setTelemetrySection, "telemetry")} role="tab" aria-selected={telemetrySection !== "occupancy"}><Gauge size={15} />Telemetry</button>
-                    <button id="health-tab-occupancy" data-tab-id="occupancy" type="button" tabIndex={telemetrySection === "occupancy" ? 0 : -1} aria-controls="telemetry-view-panel" className={telemetrySection === "occupancy" ? "active" : ""} onClick={() => selectAdminSubsection("occupancy", setTelemetrySection, "telemetry")} role="tab" aria-selected={telemetrySection === "occupancy"}><Cpu size={15} />Detection at a glance</button>
+                  <nav id="health-section-tabs" className="admin-section-tabs camera-section-tabs detection-subsection-tabs" role="tablist" aria-label="Health sections" onKeyDown={(event) => moveTabFocus(event, HEALTH_TELEMETRY_SECTIONS, healthTab, (next) => selectAdminSubsection(next, setTelemetrySection, "telemetry"))}>
+                    {[
+                      ["activity", ChartColumn, "Activity"],
+                      ["health", Gauge, "Telemetry"],
+                      ["occupancy", Cpu, "Detection at a glance"],
+                    ].map(([tab, TabIcon, tabLabel]) => <button key={tab} id={`health-tab-${tab}`} data-tab-id={tab} type="button" tabIndex={healthTab === tab ? 0 : -1} aria-controls="telemetry-view-panel" className={healthTab === tab ? "active" : ""} onClick={() => selectAdminSubsection(tab, setTelemetrySection, "telemetry")} role="tab" aria-selected={healthTab === tab}><TabIcon size={15} />{tabLabel}</button>)}
                   </nav>
-                  <div id="telemetry-view-panel" className="detection-settings-content health-subsection-content telemetry-tab-panel" role="tabpanel" aria-labelledby={telemetrySection === "occupancy" ? "health-tab-occupancy" : "health-tab-health"}>
-                    {telemetrySection === "occupancy" ? (
+                  <div id="telemetry-view-panel" className="detection-settings-content health-subsection-content telemetry-tab-panel" role="tabpanel" aria-labelledby={`health-tab-${healthTab}`}>
+                    {healthTab === "activity" ? (
+                      <ActivityAnalytics
+                        cameras={cameras}
+                        timeZone={timeZone}
+                        cameraId={telemetryCamera}
+                        onCameraChange={selectTelemetryCamera}
+                        onOpenCameraHealth={(cameraId) => {
+                          setTelemetryCamera(cameraId);
+                          selectAdminSubsection("health", setTelemetrySection, "telemetry", cameraId);
+                        }}
+                      />
+                    ) : telemetrySection === "occupancy" ? (
                       <DetectionOccupancyCard telemetry={telemetry} cameraId={telemetryCamera} config={config} onOpenSetting={openOccupancySetting} />
                     ) : (
                       <>
@@ -4465,7 +4487,8 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
               <label>Timeout (s)<input type="number" min="5" max="120" step="1" value={config.audit_ai?.timeout_seconds ?? 45} onChange={(event) => updateConfig(["audit_ai", "timeout_seconds"], Number(event.target.value))} /></label>
               <SettingsGroupTitle>Uses</SettingsGroupTitle>
               <label className="check-field"><input type="checkbox" checked={config.audit_ai?.assistant_enabled ?? true} onChange={(event) => updateConfig(["audit_ai", "assistant_enabled"], event.target.checked)} disabled={!config.audit_ai?.enabled} /> SurvNG Assistant</label>
-              <label className="check-field"><input type="checkbox" checked={config.audit_ai?.incident_titles_enabled ?? false} onChange={(event) => updateConfig(["audit_ai", "incident_titles_enabled"], event.target.checked)} disabled={!config.audit_ai?.enabled} /> AI incident titles<small>Words titles from objects, cameras and zones only; falls back to the built-in title.</small></label>
+              <label className="check-field"><input type="checkbox" checked={config.audit_ai?.incident_titles_enabled ?? false} onChange={(event) => updateConfig(["audit_ai", "incident_titles_enabled"], event.target.checked)} disabled={!config.audit_ai?.enabled} /> AI incident titles<small>Send scene facts and up to eight evidence images, including possible cross-camera matches, when someone requests a title.</small></label>
+              <label className="check-field"><input type="checkbox" checked={config.audit_ai?.incident_reviews_enabled ?? false} onChange={(event) => updateConfig(["audit_ai", "incident_reviews_enabled"], event.target.checked)} disabled={!config.audit_ai?.enabled} /> Automatic AI incident reviews<small>Review an incident when it opens using up to eight images, including available cross-camera evidence.</small></label>
               <label className="check-field"><input type="checkbox" checked={config.audit_ai?.allow_apply_recommendations ?? false} onChange={(event) => updateConfig(["audit_ai", "allow_apply_recommendations"], event.target.checked)} /> Allow confirmed changes</label>
             </div>
           </SettingsCard>

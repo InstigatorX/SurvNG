@@ -311,6 +311,26 @@ class EventStoreSceneMixin:
                     episode_id text not null references scene_episodes(id)
                 );
                 create index if not exists scene_members_episode on scene_event_membership(episode_id);
+                create table if not exists scene_ai_artifacts (
+                    incident_id text not null references scene_incidents(id) on delete cascade,
+                    kind text not null check(kind in ('title','review')),
+                    revision integer not null, content_json text not null,
+                    primary key(incident_id, kind)
+                );
+                -- A merged source becomes an alias. Its old wording cannot describe the survivor.
+                create trigger if not exists scene_ai_artifact_merged after update of state on scene_incidents
+                when new.state='merged'
+                begin
+                    delete from scene_ai_artifacts where incident_id=new.id;
+                end;
+                -- Removing the final event can leave an empty scene row for historical links.
+                create trigger if not exists scene_ai_artifact_orphaned after delete on scene_event_membership
+                begin
+                    delete from scene_ai_artifacts
+                    where incident_id=(select incident_id from scene_episodes where id=old.episode_id)
+                    and not exists (select 1 from scene_episodes p join scene_event_membership m on m.episode_id=p.id
+                                    where p.incident_id=scene_ai_artifacts.incident_id);
+                end;
                 create table if not exists scene_objects (
                     id text primary key, episode_id text not null references scene_episodes(id),
                     label_override text, association_locked integer not null default 0,
@@ -1365,6 +1385,72 @@ class EventStoreSceneMixin:
                 incident_id=row[0]
             return self._scene_payload(conn,incident_id)
 
+    def scene_incident_version(self, incident_id):
+        """Resolve the current scene revision without expanding its evidence."""
+        with self._connect() as conn:
+            canonical_id = self._scene_resolve(conn, incident_id)
+            row = conn.execute(
+                "select i.id, i.revision from scene_incidents i where i.id=? and i.state!='merged' "
+                "and exists(select 1 from scene_episodes p join scene_event_membership m on m.episode_id=p.id "
+                "where p.incident_id=i.id)", (canonical_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def _current_ai_artifact(conn, incident_id, revision, kind):
+        row = conn.execute(
+            "select a.content_json, t.content_json as title_json "
+            "from scene_ai_artifacts a join scene_incidents i on i.id=a.incident_id "
+            "left join scene_ai_artifacts t on a.kind='review' and t.kind='title' "
+            "and t.incident_id=a.incident_id and t.revision=a.revision "
+            "where a.incident_id=? and a.kind=? and a.revision=? and i.revision=a.revision and i.state!='merged'",
+            (incident_id, kind, revision),
+        ).fetchone()
+        if row is None:
+            return None
+        content = json.loads(row["content_json"])
+        # Older saved reviews had a separate disclaimer and could predate any title.
+        content.pop("limitations", None)
+        result = {"incident_id": incident_id, "revision": revision, "status": "ready", **content}
+        if kind == "title":
+            result["current"] = True
+        elif row["title_json"]:
+            result["title"] = json.loads(row["title_json"])["title"]
+        return result
+
+    def incident_ai_artifact(self, incident_id, revision, kind):
+        """Return a saved title or review only for the current, canonical revision."""
+        with self._connect() as conn:
+            conn.execute("begin")
+            canonical = self._scene_resolve(conn, incident_id)
+            return self._current_ai_artifact(conn, canonical, revision, kind)
+
+    def save_incident_ai_artifact(self, incident_id, revision, kind, result):
+        """Publish completed output only if its original scene still owns that revision."""
+        fields = {"title": ("title",), "review": ("summary", "key_events", "cross_camera")}[kind]
+        if (result.get("status") != "ready" or result.get("incident_id") != incident_id
+                or result.get("revision") != revision or result.get("current") is False):
+            return None
+        outputs = [(kind, {field: result[field] for field in fields})]
+        if kind == "review":
+            outputs.append(("title", {"title": result["title"]}))
+        with self._lock, self._connect() as conn:
+            conn.execute("begin immediate")
+            # An alias can point to a different scene with the very same revision number.
+            if self._scene_resolve(conn, incident_id) != incident_id:
+                return None
+            conn.executemany(
+                "insert into scene_ai_artifacts(incident_id, kind, revision, content_json) "
+                "select id, ?, revision, ? from scene_incidents where id=? and revision=? and state!='merged' "
+                "and exists(select 1 from scene_episodes p join scene_event_membership m on m.episode_id=p.id "
+                "where p.incident_id=scene_incidents.id) "
+                "on conflict(incident_id, kind) do update set revision=excluded.revision, content_json=excluded.content_json "
+                "where scene_ai_artifacts.revision!=excluded.revision",
+                [(output_kind, json.dumps(content, ensure_ascii=False), incident_id, revision)
+                 for output_kind, content in outputs],
+            )
+            return self._current_ai_artifact(conn, incident_id, revision, kind)
+
     def scene_incident_metadata(self, event_ids):
         """Return canonical incident metadata for events without expanding scenes."""
         normalized = sorted({int(event_id) for event_id in event_ids if int(event_id) > 0})
@@ -1554,6 +1640,64 @@ class EventStoreSceneMixin:
         where,args=self._scene_query_where(**filters)
         with self._connect() as conn:
             return conn.execute("select count(*) from scene_incidents i where "+where,args).fetchone()[0]
+
+    def scene_activity_digest(self, *, start_epoch, end_epoch, limit=60000):
+        """One compact row per incident in a window, newest first, for Activity.
+
+        It applies the Incidents page's own filter, so a window's count is the
+        rail's count. Labels follow the cards (a corrected label wins, only
+        displayable detections count, faces are left out), zones are the
+        displayable ones, and "reviewed" matches the review filter: Reviewed or
+        Nothing here, not Keep. ``truncated`` says the newest ``limit`` were kept.
+
+        Only incidents that start in the window are returned (the dashboard
+        counts each one on its start time); the extra bound also keeps the
+        index scan to the window instead of all history.
+        """
+        where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch)
+        where+=" and i.start_epoch>=?"
+        args=[*args,start_epoch]
+        cap=max(1,min(int(limit),100000))
+        scoped=("with scoped as materialized (select i.id from scene_incidents i where "+where+
+                " order by i.start_epoch desc,i.id limit ?) ")
+        scoped_args=(*args,cap)
+        with self._connect() as conn:
+            # One read snapshot for all four statements, so an incident merged
+            # or added meanwhile cannot leave a row without its cameras or labels.
+            conn.execute("begin")
+            rows=conn.execute(
+                "select i.id,i.start_epoch,exists(select 1 from scene_incident_reviews r where r.incident_id=i.id "
+                "and r.verdict in ('reviewed','nothing_here')) reviewed from scene_incidents i where "+where+
+                " order by i.start_epoch desc,i.id limit ?",(*args,cap+1)).fetchall()
+            truncated=len(rows)>cap
+            incidents={row["id"]:{"id":row["id"],"start_epoch":float(row["start_epoch"]),"reviewed":bool(row["reviewed"]),
+                                  "cameras":set(),"labels":set(),"zones":set()} for row in rows[:cap]}
+            if not incidents:
+                conn.commit()
+                return {"incidents":[],"truncated":False}
+            for incident_id,camera_id in conn.execute(
+                    scoped+"select distinct p.incident_id,p.camera_id from scoped cross join scene_episodes p "
+                    "on p.incident_id=scoped.id",scoped_args):
+                if incident_id in incidents and camera_id:
+                    incidents[incident_id]["cameras"].add(camera_id)
+            for incident_id,label in conn.execute(
+                    scoped+"select distinct p.incident_id,coalesce(nullif(s.label_override,''),nullif(s.facet_label,'')) label "
+                    "from scoped cross join scene_episodes p on p.incident_id=scoped.id "
+                    "cross join scene_objects s on s.episode_id=p.id "
+                    "where exists(select 1 from scene_observations o where o.object_id=s.id and "+_DISPLAY_CONFIDENCE_SQL+")",
+                    scoped_args):
+                if incident_id in incidents and label and label!="face":
+                    incidents[incident_id]["labels"].add(label)
+            for incident_id,zone in conn.execute(
+                    scoped+"select distinct p.incident_id,z.zone from scoped cross join scene_episodes p "
+                    "on p.incident_id=scoped.id cross join scene_observation_zones z on z.episode_id=p.id "
+                    "where z.displayable=1 and z.zone!=''",scoped_args):
+                if incident_id in incidents:
+                    incidents[incident_id]["zones"].add(zone)
+            conn.commit()
+        return {"incidents":[{**item,"cameras":sorted(item["cameras"]),"labels":sorted(item["labels"]),
+                              "zones":sorted(item["zones"])} for item in incidents.values()],
+                "truncated":truncated}
 
     def list_scene_incidents(self,*,start_epoch=None,end_epoch=None,start_at=None,end_at=None,camera_id="",limit=200,offset=0,
                              event_type="all",object_label="",zone="",summary_only=False,min_confidence=0.0,review="",object_class=""):

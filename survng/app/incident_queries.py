@@ -18,7 +18,7 @@ from .event_store.scenes import SceneConflict, filter_values
 from .image_cache import image_version, revalidated_image_response
 from .incident_utils import snapshot_media_type
 
-from .audit_ai import motion_audit_interpretation
+from .audit_ai import ai_provider_configured, motion_audit_interpretation
 from .cross_camera_trace import build_cross_camera_trace
 from .incident_presenter import (
     _event_row,
@@ -29,7 +29,9 @@ from .incident_utils import (
     event_snapshot_path,
 )
 from .identity_projection import apply_incident_identities
+from .incident_title_images import IncidentEvidenceLoader, cross_camera_frames, title_frame_path
 from .incident_titles import IncidentTitleGenerator
+from .incident_ai_review import IncidentAIReviews
 from .manager import AppManager
 from .manager_access import ManagerAccessCoordinator, manager_generation_lease
 
@@ -164,6 +166,12 @@ def _person_ids(value: int | str) -> set[int]:
         if part.isdigit() and int(part) > 0:
             ids.add(int(part))
     return ids
+
+
+# Activity covers two 30-day periods at most; the row cap bounds the payload
+# (about 60 bytes an incident) on very busy sites.
+ACTIVITY_MAX_DAYS = 62
+ACTIVITY_MAX_INCIDENTS = 60000
 
 
 def _local_day_start(day: str, time_zone: str) -> tuple[datetime, str]:
@@ -637,6 +645,36 @@ class IncidentQueryService:
             event_type=event_type, object_label=object_label, zone=zone)
         return {**queue, "day": day, "time_zone": time_zone}
 
+    @staticmethod
+    def activity(manager: AppManager, *, days: int = 14, now: float | None = None) -> dict[str, Any]:
+        """Compact incident rows for the Activity dashboard's current and previous period.
+
+        The browser buckets them in the server's time zone, so ``days`` covers
+        both periods plus a day of slack for time-zone edges.
+        """
+        span = max(1, min(int(days), ACTIVITY_MAX_DAYS))
+        end = float(now if now is not None else datetime.now(timezone.utc).timestamp())
+        start = end - (span + 1) * 86400
+        digest = manager.events.scene_activity_digest(
+            start_epoch=start, end_epoch=end + 1, limit=ACTIVITY_MAX_INCIDENTS)
+        names: dict[str, dict[str, int]] = {"cameras": {}, "labels": {}, "zones": {}}
+
+        def indexes(kind: str, values: list[str]) -> list[int]:
+            table = names[kind]
+            return [table.setdefault(value, len(table)) for value in values]
+
+        # One row per incident: [start_epoch, reviewed, cameras, labels, zones],
+        # the last three as indexes into the name lists.
+        rows = [
+            [round(item["start_epoch"], 3), int(item["reviewed"]), indexes("cameras", item["cameras"]),
+             indexes("labels", item["labels"]), indexes("zones", item["zones"])]
+            for item in digest["incidents"]
+        ]
+        return {
+            "generated_at": end, "start_epoch": start, "end_epoch": end, "days": span,
+            "truncated": digest["truncated"], **{kind: list(table) for kind, table in names.items()}, "rows": rows,
+        }
+
     def resolve_event(
         self, manager: AppManager, event_id: int
     ) -> dict[str, Any] | None:
@@ -933,6 +971,10 @@ def create_incident_query_router(
             active, day=day, time_zone=time_zone, camera_id=camera_id,
             event_type=event_type, object_label=object_label, zone=zone))
 
+    @router.get("/api/incidents/activity")
+    def incident_activity(days: int = 14) -> dict[str, Any]:
+        return with_manager(lambda active: service.activity(active, days=days))
+
     @router.get("/api/incidents/notification/{incident_id}")
     def notification_incident(incident_id: str) -> dict[str, Any]:
         return with_manager(lambda active: service.notification_detail(active, incident_id))
@@ -1141,27 +1183,143 @@ def create_incident_query_router(
                                  expected_revision: int = Query(..., ge=0)):
         return _object_class_tag(incident_id, object_id, classifier, None, expected_revision, True)
 
-    titles = IncidentTitleGenerator()
+    def make_incident_image_loader(active, incident, names):
+        def locate(frame):
+            return with_manager(lambda current: title_frame_path(current, frame) if current is active else None)
+
+        def related(current):
+            if current is not active:
+                return None
+            anchor = incident.get("representative_event_id") or next(
+                (event["id"] for event in incident.get("events") or [] if event.get("id")), None)
+            if not anchor:
+                return None
+            try:
+                trace = service.cross_camera_trace(current, int(anchor), time_zone="UTC", limit=12)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+                return None  # The anchor can expire after the incident snapshot.
+            return cross_camera_frames(incident, trace, current.events.get)
+
+        return IncidentEvidenceLoader(incident, names, locate, lambda: with_manager(related))
+
+    # Generation throttles and in-flight results belong to the same database as
+    # the incident. A manager reload can replace the site's entire event store.
+    ai_store = None
+    titles = None
+    ai_reviews = None
+    ai_lock = threading.Lock()
+
+    def generators(store):
+        nonlocal ai_store, titles, ai_reviews
+        with ai_lock:
+            if store is not ai_store:
+                ai_store = store
+                titles = IncidentTitleGenerator()
+                ai_reviews = IncidentAIReviews()
+            return titles, ai_reviews
+
+    def stored_artifact(store, incident_id, kind):
+        version = store.scene_incident_version(incident_id)
+        if not version:
+            raise HTTPException(status_code=404, detail="incident was not found")
+        return version, store.incident_ai_artifact(version["id"], version["revision"], kind)
+
+    def artifact_writer(store, kind):
+        def save(result):
+            def commit(active):
+                if active.events is store:
+                    return store.save_incident_ai_artifact(result["incident_id"], result["revision"], kind, result)
+                return None
+            saved = with_manager(commit)
+            if saved is None:
+                raise HTTPException(status_code=409, detail="Incident changed while generating the AI result")
+            return saved
+        return save
+
+    def durable_result(store, kind, generated):
+        # Another request can finish between the initial DB lookup and admission
+        # to the generator. Its memory cache only coordinates work; the store
+        # decides which completed result can still be returned.
+        if generated["status"] != "ready" or generated.get("current") is False:
+            return generated
+        def read(active):
+            if active.events is store:
+                return store.incident_ai_artifact(generated["incident_id"], generated["revision"], kind)
+            return None
+        saved = with_manager(read)
+        if saved is None or saved["incident_id"] != generated["incident_id"]:
+            raise HTTPException(status_code=409, detail="Incident changed while generating the AI result")
+        return saved
+
+    def incident_ai_artifact(incident_id: str, kind: str, *, generate: bool):
+        def snapshot(active):
+            store = active.events
+            version, saved = stored_artifact(store, incident_id, kind)
+            if saved:
+                return saved
+            canonical_id, revision = version["id"], version["revision"]
+            state = {"incident_id": canonical_id, "revision": revision, "status": "available"}
+            ai = active.config.audit_ai
+            if kind == "title":
+                if not generate:
+                    return {**state, "title": None}
+                if not (ai.enabled and ai.incident_titles_enabled):
+                    return {"incident_id": canonical_id, "status": "disabled", "title": None}
+            else:
+                if not ai.enabled:
+                    return {**state, "status": "disabled"}
+                if not ai_provider_configured(ai):
+                    return {**state, "status": "failed", "message": "Set up the AI provider to review this incident."}
+
+            titles, reviews = generators(store)
+            if kind == "review":
+                status = reviews.status(canonical_id, revision)
+                if status["status"] == "ready":
+                    # A concurrent writer may have committed since our first lookup.
+                    saved = store.incident_ai_artifact(canonical_id, revision, kind)
+                    if saved and saved["incident_id"] == canonical_id:
+                        return saved
+                else:
+                    state = status
+                if not generate or state["status"] != "available":
+                    return {**state, "auto_generate": ai.incident_reviews_enabled}
+
+            incident = store.scene_incident(canonical_id)
+            if not incident:
+                raise HTTPException(status_code=404, detail="incident was not found")
+            config = ai.model_copy()
+            names = {camera.id: camera.name or camera.id for camera in active.config.cameras}
+            images = make_incident_image_loader(active, incident, names)
+            save = artifact_writer(store, kind)
+
+            def generate_outside_lease():
+                if kind == "title":
+                    result = titles.title(incident, config, names, load_images=images, save_ready=save)
+                else:
+                    result = reviews.generate(incident, config, names, images, save_ready=save)
+                return durable_result(store, kind, result)
+            return generate_outside_lease
+
+        result = with_manager(snapshot)
+        return result() if callable(result) else result
+
+    @router.get("/api/incidents/{incident_id}/title/saved")
+    def saved_incident_title(incident_id: str):
+        return incident_ai_artifact(incident_id, "title", generate=False)
 
     @router.get("/api/incidents/{incident_id}/title")
-    def incident_title(incident_id: str) -> dict[str, Any]:
-        # Opt-in provider wording. The incident page keeps its built-in title
-        # unless this returns status "ready"; it never waits on this route.
-        def snapshot(active):
-            ai = active.config.audit_ai
-            if not (ai.enabled and ai.incident_titles_enabled):
-                # Off by default: answer without building the incident payload.
-                return None, ai, {}
-            incident = active.events.scene_incident(incident_id)
-            if incident is None:
-                raise HTTPException(status_code=404, detail="incident was not found")
-            names = {camera.id: camera.name or camera.id for camera in active.config.cameras}
-            return incident, active.config.audit_ai.model_copy(), names
-        incident, ai_config, names = with_manager(snapshot)
-        if incident is None:
-            return {"incident_id": incident_id, "status": "disabled", "title": None}
-        # The provider call runs outside the manager lease.
-        return titles.title(incident, ai_config, names)
+    def incident_title(incident_id: str):
+        return incident_ai_artifact(incident_id, "title", generate=True)
+
+    @router.get("/api/incidents/{incident_id}/ai-review")
+    def get_incident_ai_review(incident_id: str):
+        return incident_ai_artifact(incident_id, "review", generate=False)
+
+    @router.post("/api/incidents/{incident_id}/ai-review")
+    def generate_incident_ai_review(incident_id: str):
+        return incident_ai_artifact(incident_id, "review", generate=True)
 
     @router.put("/api/incidents/reviews")
     def review_incidents(review: dict[str, Any] = Body(...)):

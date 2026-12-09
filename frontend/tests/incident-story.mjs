@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  analysisChips, cardIdentities, cardOrder, coverageChips, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
+  analysisChips, cardIdentities, coverageChips, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
   layoutStoryLane, nearestObservation, objectKind, boxFindsSimilar, canFindSimilar, incidentAssistantContext, snapshotDownloadEvent, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
 } from "../src/incidentStory.mjs";
 import { BASE, CAMERAS, queueFor, storyIncident } from "./fixtures/incident-story.mjs";
@@ -17,7 +17,12 @@ assert.equal(objectKind({ label: "truck", certainty: "observed" }), "vehicle");
 assert.equal(objectKind({ label: "dog", certainty: "possible" }), "uncertain");
 assert.equal(objectKind({ label: "cat" }), "other");
 assert.equal(storyObjects({ scene_objects: [{ id: "f", label: "face", observations: [] }] }).length, 0);
-assert.deepEqual(cardOrder(objects).map((object) => object.label), ["person", "car", "dog"]);
+assert.deepEqual(objects.map((object) => object.label), ["car", "person", "dog"]);
+
+const reversedIntervals = incident.scene_objects.map((object) => ({
+  ...object, visible_intervals: [...object.visible_intervals].reverse(),
+}));
+assert.deepEqual(storyObjects({ scene_objects: reversedIntervals }).map((object) => object.label), ["car", "person", "dog"]);
 
 // Title, summaries and spans.
 assert.equal(incidentStoryTitle(incident, { cameraName, objects }), "Car arrives, person walks to Front Door");
@@ -27,6 +32,12 @@ assert.equal(incidentStoryTitle({ camera_id: "front-door", events: [] }, { camer
 assert.equal(incidentStoryTitle({ ...incident, scene_objects: [incident.scene_objects[2]] }, { cameraName }), "Possible dog in Lawn");
 const drivewayPerson = { ...byLabel.person, intervals: byLabel.person.intervals.slice(0, 1) };
 assert.equal(incidentStoryTitle(incident, { cameraName, objects: [drivewayPerson, { ...drivewayPerson, id: "second-track" }] }), "Person activity in Front Driveway");
+const fedex = { label: "FedEx", noun: "vehicle", status: "automatic" };
+const fedexTrack = { ...byLabel.car, classifications: [fedex] };
+const titleWith = (...objects) => incidentStoryTitle(incident, { cameraName, objects });
+assert.equal(titleWith(fedexTrack), "FedEx vehicle arrives");
+assert.equal(titleWith(byLabel.car, fedexTrack), "FedEx vehicle activity in Front Driveway");
+assert.equal(titleWith(fedexTrack, { ...byLabel.car, classifications: [{ ...fedex, label: "UPS" }] }), "Car activity in Front Driveway");
 assert.equal(formatSpan(102), "1 min 42 s");
 assert.equal(formatSpan(12), "12 s");
 const timeZone = "America/New_York";

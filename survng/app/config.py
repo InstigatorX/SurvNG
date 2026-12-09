@@ -248,6 +248,7 @@ class AuditAiConfig(BaseModel):
     # Opt-in: word incident titles with the provider. The built-in title from
     # objects, cameras and zones stays the default and the fallback.
     incident_titles_enabled: bool = False
+    incident_reviews_enabled: bool = False  # Automatically review evidence when an incident is opened.
 
 
 class SemanticSearchConfig(BaseModel):

@@ -15,6 +15,7 @@ from typing import Any, Callable, Iterable
 
 from ..incident_utils import event_snapshot_path, portable_media_path, snapshot_deletion_claimed
 from ..main_database import (
+    MainDatabaseConnection,
     connect_main_database,
     mark_startup_recovered,
     stamp_startup_recovery,
@@ -293,7 +294,7 @@ class EventStore(
         """Wait/hold histograms and slow-hold call sites for both store locks."""
         return {"events": self._lock.histograms(), "jobs": self._jobs_lock.histograms()}
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self) -> MainDatabaseConnection:
         conn = connect_main_database(
             self.db_path, timeout=10.0, write_lock=self._database_write_lock
         )
@@ -476,6 +477,7 @@ class EventStore(
         created = False
         canonical_detection_intent_id = str(detection_intent_id or "")
         with self._lock, self._connect() as conn:
+            conn.profile_lookup("episode_lookup")
             if snapshot_path:
                 conn.execute("begin immediate")
                 if snapshot_deletion_claimed(conn, self.storage_dir, snapshot_path):
@@ -1192,6 +1194,7 @@ class EventStore(
         replaced_snapshot = ""
         kept_cover = False
         with self._lock, self._connect() as conn:
+            conn.profile_lookup("episode_lookup")
             conn.execute("begin immediate")
             if portable_snapshot:
                 if snapshot_deletion_claimed(conn, self.storage_dir, portable_snapshot):

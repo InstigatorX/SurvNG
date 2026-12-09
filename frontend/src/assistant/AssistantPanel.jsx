@@ -80,7 +80,7 @@ function AssistantMessageText({ content }) {
   return <div className="assistant-message-text">{stripAssistantCitationMarkers(content)}</div>;
 }
 
-export function AssistantPanel({ pageContext, timeZone, askRequest = null, onAskRequestHandled = null }) {
+export function AssistantPanel({ pageContext, timeZone, showLauncherTip = true, askRequest = null, onAskRequestHandled = null }) {
   const [openValue, setOpenValue] = useStoredState("survng.assistantOpen.v1", "false");
   const open = openValue === "true";
   const [messages, setMessages] = useState(readAssistantMessages);
@@ -637,7 +637,7 @@ export function AssistantPanel({ pageContext, timeZone, askRequest = null, onAsk
         <button ref={launcherRef} type="button" className={`assistant-launcher ${open ? "open" : ""}`} onClick={() => { dismissCoach(); setOpenValue(open ? "false" : "true"); }} aria-label={open ? "Close SurvNG Assistant" : "Open SurvNG Assistant"} aria-expanded={open} aria-controls="survng-assistant" title="SurvNG Assistant">
           {open ? <X size={22} /> : <Sparkles size={22} />}
         </button>
-        {showCoach && !open ? <div className="assistant-coach" role="status">
+        {showLauncherTip && showCoach && !open ? <div className="assistant-coach" role="status">
           <span>Ask about this camera or incident</span>
           <button type="button" onClick={dismissCoach} aria-label="Dismiss tip">Got it</button>
         </div> : null}
