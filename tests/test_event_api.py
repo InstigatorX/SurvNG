@@ -1526,6 +1526,90 @@ class EventApiSerializationTest(unittest.TestCase):
 
         self.assertEqual(selected["id"], 23)
 
+    def test_incident_representative_ranks_only_what_its_picture_shows(self) -> None:
+        framing = {
+            "label": "person",
+            "confidence": 0.9,
+            "confidence_threshold": 0.5,
+            "incident_eligible": True,
+            "snapshot_primary_subject": True,
+            "snapshot_edge_clearance_ratio": 0.2,
+            "snapshot_quality_score": 0.8,
+        }
+        shown = _event_row({
+            "id": 30,
+            "snapshot_path": "snapshots/shown.webp",
+            "objects_json": json.dumps([{**framing, "snapshot_subject_area_ratio": 0.01}]),
+        })
+        better_framed = {**framing, "snapshot_subject_area_ratio": 0.25}
+        for reason, later in {
+            "detected on another frame": {
+                "snapshot_path": "snapshots/empty.webp",
+                "objects_json": json.dumps([{**better_framed, "snapshot_visible": False}]),
+            },
+            "below the display threshold": {
+                "snapshot_path": "snapshots/faint.webp",
+                "objects_json": json.dumps([{**better_framed, "confidence": 0.31}]),
+            },
+            "no picture": {"objects_json": json.dumps([better_framed])},
+        }.items():
+            with self.subTest(reason):
+                selected = _best_incident_event([shown, _event_row({"id": 31, **later})])
+
+                self.assertEqual(selected["id"], 30)
+
+    def test_incident_representative_prefers_an_event_with_a_picture_when_none_shows_a_subject(self) -> None:
+        off_frame = json.dumps([{"label": "person", "confidence": 0.9, "snapshot_visible": False}])
+        pictured = _event_row({"id": 40, "snapshot_path": "snapshots/frame.webp", "objects_json": off_frame})
+        unpictured = _event_row({"id": 41, "objects_json": off_frame})
+
+        self.assertEqual(_best_incident_event([pictured, unpictured])["id"], 40)
+
+    def test_incident_representative_is_not_the_event_showing_only_a_bystander(self) -> None:
+        bystander = _event_row({
+            "id": 50,
+            "snapshot_path": "snapshots/car.webp",
+            "objects_json": json.dumps([{"label": "car", "confidence": 0.9, "incident_eligible": False}]),
+        })
+        subject_elsewhere = _event_row({
+            "id": 51,
+            "snapshot_path": "snapshots/later.webp",
+            "objects_json": json.dumps([{
+                "label": "person", "confidence": 0.8, "incident_eligible": True,
+                "snapshot_primary_subject": True, "snapshot_visible": False,
+            }]),
+        })
+        subject_shown = _event_row({
+            "id": 49,
+            "snapshot_path": "snapshots/person.webp",
+            "objects_json": json.dumps([{"label": "person", "confidence": 0.6, "incident_eligible": True}]),
+        })
+
+        self.assertEqual(_best_incident_event([bystander, subject_elsewhere])["id"], 51)
+        self.assertEqual(_best_incident_event([subject_shown, bystander, subject_elsewhere])["id"], 49)
+
+    def test_incident_representative_shows_a_detection_when_none_is_a_subject(self) -> None:
+        shown = _event_row({
+            "id": 60,
+            "snapshot_path": "snapshots/outside-zone.webp",
+            "objects_json": json.dumps([{"label": "person", "confidence": 0.7, "incident_eligible": False}]),
+        })
+        empty = _event_row({
+            "id": 61,
+            "snapshot_path": "snapshots/empty.webp",
+            "objects_json": json.dumps([{
+                "label": "person", "confidence": 0.9, "incident_eligible": False, "snapshot_visible": False,
+                "snapshot_primary_subject": True, "snapshot_edge_clearance_ratio": 0.2,
+                "snapshot_subject_area_ratio": 0.3,
+            }]),
+        })
+
+        self.assertEqual(_best_incident_event([shown, empty])["id"], 60)
+        unpictured_subject = _event_row({
+            "id": 62, "objects_json": json.dumps([{"label": "person", "confidence": 0.9}]),
+        })
+        self.assertEqual(_best_incident_event([shown, unpictured_subject])["id"], 60)
+
     def test_linked_motion_observation_extends_incident_without_duplicate_event(self) -> None:
         incident = _incident_row("foyer", [{
             "id": 42,

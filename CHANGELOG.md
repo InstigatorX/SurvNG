@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Incident covers no longer land on a picture that shows nothing.** An
+  incident with several triggers picked its cover from stored framing scores,
+  including those of detections made on a different frame or kept below the
+  display threshold, so a later trigger's empty picture could replace one that
+  showed the subject; an incident could also be left with no picture while
+  another of its triggers showed the subject. A main-stream frame with no
+  detection on it no longer holds the cover over a retained image of the
+  subject, and the incident list and the incident page now make the same
+  choice.
+- **A later look that finds nothing no longer replaces the picture of the
+  subject.** Recorded refinement that came back with an empty frame, or only a
+  detection below the display threshold, used to overwrite the incident
+  picture that showed the subject. The picture is now kept, in the incident,
+  its thumbnails and its notifications, and the new detections are still
+  recorded. When an incident falls back to a retained image, one showing the
+  incident's subject is chosen ahead of a larger one showing only a bystander
+  such as a parked car.
 - **Inspect incident evidence in one viewer.** Select a sighting, cross-camera
   candidate, match, or evidence image to see it in the main viewer. Sightings
   are ordered by time. The side panel shows the objects and confidence scores

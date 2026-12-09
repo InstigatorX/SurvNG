@@ -12,7 +12,7 @@ import time
 import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
-from ..incident_utils import portable_media_path
+from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
 from ..scene_identity import observation_identity
 from ..motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
@@ -24,24 +24,16 @@ MAX_SCENE_EPISODE_SECONDS = 900.0
 SCENE_NOTIFICATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 
-def _display_confidence(item):
-    """Hide below-threshold detections, without changing retained evidence or alert policy."""
-    if item.get("confidence_eligible") is False:
-        return False
-    threshold = item.get("confidence_threshold")
-    if threshold is None:
-        return True  # Legacy evidence did not retain its confidence policy.
-    try:
-        score, threshold = float(item.get("confidence", 0)), float(threshold)
-    except (TypeError, ValueError):
-        return False
-    return math.isfinite(score) and math.isfinite(threshold) and score >= threshold
-
-
-# Equivalent predicate for bounded card/label queries, before loading payloads.
 # Card cover choices kept in memory, one per incident listed recently.
 _CARD_COVER_CACHE_ENTRIES = 4000
 
+# incident_subject as SQL, for ranking a card's retained image before loading payloads.
+_INCIDENT_SUBJECT_SQL = (
+    "(coalesce(json_extract(o.payload_json,'$.incident_eligible'),1)!=0 and "
+    "coalesce(json_extract(o.payload_json,'$.activity_role'),'')!='scene_context')"
+)
+
+# display_confidence as SQL, for bounded card/label queries before loading payloads.
 _DISPLAY_CONFIDENCE_SQL = (
     "coalesce(json_extract(o.payload_json,'$.confidence_eligible'),1)!=0 and "
     "(json_extract(o.payload_json,'$.confidence_threshold') is null or "
@@ -171,12 +163,13 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
     ]
     if not available:
         return None
-    current = _objects(representative["objects_json"])
-    current_pixels = max((_scene_pixels(item) for item in current), default=0)
-    visible = any(
-        item.get("label") and item.get("snapshot_visible") is not False
-        for item in current
-    )
+    # What a viewer sees on the event's own picture: detections that are on
+    # that frame and shown. Off-cover and below-threshold ones draw nothing.
+    shown = [
+        item for item in _objects(representative["objects_json"])
+        if representative["snapshot_path"] and item.get("label") and item.get("snapshot_visible") is not False and _display_confidence(item)
+    ]
+    current_pixels = max((_scene_pixels(item) for item in shown), default=0)
     if recorded_pixels is None:
         decoded = [json.loads(row["payload_json"]) for row in observations]
         recorded_pixels = max(
@@ -187,12 +180,25 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
             ),
             default=0,
         )
+    # An image of the incident's subject outranks a larger one of a bystander.
     cover, evidence = max(
         available,
-        key=lambda pair: (_scene_pixels(pair[1]), float(pair[1].get("confidence") or 0)),
+        key=lambda pair: (incident_subject(pair[1]), _scene_pixels(pair[1]), float(pair[1].get("confidence") or 0)),
     )
-    promoted_cover = bool(representative["snapshot_path"]) and recorded_pixels > _scene_pixels(evidence)
-    if promoted_cover or (visible and _scene_pixels(evidence) <= current_pixels):
+    # A recorded main-stream observation larger than any retained image means
+    # the picture was promoted to that stream, unless the picture's own
+    # detections give its size and it is smaller (a picture kept over an
+    # empty refinement frame).
+    promoted_cover = (
+        bool(representative["snapshot_path"]) and not current_pixels
+        and recorded_pixels > _scene_pixels(evidence)
+    )
+    # The event's picture is kept only while it shows a detection, and not
+    # when it shows only bystanders while a retained image shows the subject.
+    # Larger recorded observations without an image of their own do not make
+    # an empty picture a better cover than a retained one with the subject on it.
+    shows_subject = any(incident_subject(item) for item in shown) or not incident_subject(evidence)
+    if shown and shows_subject and (promoted_cover or _scene_pixels(evidence) <= current_pixels):
         return None
     return {
         "row": cover,
@@ -1796,18 +1802,20 @@ class EventStoreSceneMixin:
             cover_rows=conn.execute(
                 "select incident_id,id,event_id,camera_id,captured_epoch,payload_json,snapshot_path from ("
                 "select p.incident_id,o.*,row_number() over(partition by p.incident_id order by "
+                + _INCIDENT_SUBJECT_SQL + " desc,"
                 "coalesce(cast(json_extract(o.payload_json,'$.detection_frame_width') as integer),0)*"
                 "coalesce(cast(json_extract(o.payload_json,'$.detection_frame_height') as integer),0) desc,"
                 "coalesce(cast(json_extract(o.payload_json,'$.confidence') as real),0) desc,"
                 "o.captured_epoch asc,o.id asc) rank "
                 "from scene_observations o join scene_episodes p on p.id=o.episode_id "
-                f"where p.incident_id in ({placeholders}) and o.snapshot_path!='') where rank=1", ids).fetchall()
+                f"where p.incident_id in ({placeholders}) and o.snapshot_path!='' and "
+                + _DISPLAY_CONFIDENCE_SQL + ") where rank=1", ids).fetchall()
             recorded_rows=conn.execute(
                 "select p.incident_id,max(coalesce(cast(json_extract(o.payload_json,'$.detection_frame_width') as integer),0)*"
                 "coalesce(cast(json_extract(o.payload_json,'$.detection_frame_height') as integer),0)) pixels "
                 "from scene_observations o join scene_episodes p on p.id=o.episode_id "
                 f"where p.incident_id in ({placeholders}) and json_extract(o.payload_json,'$.frame_source')='recorded_main' "
-                "group by p.incident_id", ids).fetchall()
+                "and " + _DISPLAY_CONFIDENCE_SQL + " group by p.incident_id", ids).fetchall()
             observation_rows=[]
             if cover_rows:
                 clauses=" or ".join("(p.incident_id=? and o.snapshot_path=?)" for _ in cover_rows)

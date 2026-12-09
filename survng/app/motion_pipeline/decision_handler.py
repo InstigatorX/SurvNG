@@ -961,6 +961,11 @@ class MotionDecisionHandler:
                 objects_json=self.object_serializer(stored_objects),
                 **revision_kwargs,
             )
+            if isinstance(refined_event, dict) and refined_event.get("cover_kept") is True:
+                # The event kept the picture that shows its subject, so this
+                # frame was not stored and nothing here was seen on that one.
+                snapshot_adoption_refused = bool(snapshot_path)
+                snapshot_path = ""
             if refined_event is None:
                 qualification["refinement_evidence_preserved"] = True
                 release_gallery_reservation()

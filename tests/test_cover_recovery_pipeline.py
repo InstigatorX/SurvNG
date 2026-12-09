@@ -90,8 +90,10 @@ def test_delayed_refinement_cannot_overwrite_concurrent_cover(tmp_path):
     original_result = provider.return_value
 
     def race(*args):
-        store.refine_event_evidence(event["id"], snapshot_path="newer.webp",
-                                    recording_path="main.mp4", objects_json="[]")
+        # The concurrent cover shows a detection; a frame showing none would not replace the picture.
+        store.refine_event_evidence(event["id"], snapshot_path="newer.webp", recording_path="main.mp4",
+                                    objects_json='[{"label":"person","confidence":0.9,'
+                                                 '"box":{"x1":10,"y1":10,"x2":40,"y2":80}}]')
         return original_result
 
     provider.side_effect = race

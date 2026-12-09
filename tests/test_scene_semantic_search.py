@@ -34,6 +34,15 @@ def make_service(tmp_path):
     return store, event, service
 
 
+def replace_cover_with_empty_frame(store, event_id):
+    """The row an empty refinement wrote before it kept the picture of a detection."""
+    store.refine_event_evidence(event_id, snapshot_path="new.png", recording_path="", objects_json="[]")
+    assert cv2.imwrite(str(store.storage_dir / "new.png"), np.full((20, 20, 3), 255, dtype=np.uint8))
+    with store._connect() as connection:
+        connection.execute("update events set snapshot_path='new.png',objects_json='[]' where id=?", (event_id,))
+    return store.get(event_id)
+
+
 class RecordingEncoder(Encoder):
     def __init__(self):
         self.batches = []
@@ -93,7 +102,7 @@ def test_retained_object_search_survives_cover_replacement_and_empty_current_det
     store, event, service = make_service(tmp_path)
     assert service.index_event(event) == 3
     observation = store.scene_search_observations(event_id=event["id"])[0]
-    changed = store.refine_event_evidence(event["id"], snapshot_path="new.png", recording_path="", objects_json="[]")
+    changed = replace_cover_with_empty_frame(store, event["id"])
     assert service.semantic_searchable(changed)
     assert service.index_event(changed) == 0
     hits = service.index.search([1., 0.], service.encoder.identity)
@@ -103,9 +112,36 @@ def test_retained_object_search_survives_cover_replacement_and_empty_current_det
     assert (tmp_path / "old.png").exists()
 
 
+def test_retained_object_search_survives_a_refinement_that_replaces_the_cover(tmp_path):
+    store, event, service = make_service(tmp_path)
+    assert service.index_event(event) == 3
+    observation = store.scene_search_observations(event_id=event["id"])[0]
+    changed = store.refine_event_evidence(event["id"], snapshot_path="new.png", recording_path="", objects_json=json.dumps([{
+        "label": "car", "confidence": .8, "incident_eligible": False, "box": {"x1": 2, "y1": 2, "x2": 18, "y2": 18},
+    }]))
+    assert "cover_kept" not in changed
+    assert changed["snapshot_path"] == "new.png"
+    service.index_event(changed)
+    hits = service.index.search([1., 0.], service.encoder.identity)
+    assert any(hit.observation_id == observation["id"] and hit.image_path == "old.png" for hit in hits)
+    assert (tmp_path / "old.png").exists()
+
+
+def test_kept_cover_after_an_empty_refinement_stays_indexed_once(tmp_path):
+    store, event, service = make_service(tmp_path)
+    assert service.index_event(event) == 3
+    before = {(hit.image_path, hit.observation_id) for hit in service.index.search([1., 0.], service.encoder.identity)}
+    changed = store.refine_event_evidence(event["id"], snapshot_path="new.png", recording_path="", objects_json="[]")
+    assert changed["cover_kept"]
+    assert service.index_event(changed) == 0
+    after = {(hit.image_path, hit.observation_id) for hit in service.index.search([1., 0.], service.encoder.identity)}
+    assert after == before
+    assert all(path == "old.png" for path, _ in after)
+
+
 def test_new_index_backfills_old_observation_even_when_current_cover_has_no_objects(tmp_path):
     store, event, service = make_service(tmp_path)
-    changed = store.refine_event_evidence(event["id"], snapshot_path="new.png", recording_path="", objects_json="[]")
+    changed = replace_cover_with_empty_frame(store, event["id"])
     service._backfill(store)
     _, _, queued = service._queue.get_nowait()
     assert queued["id"] == event["id"]

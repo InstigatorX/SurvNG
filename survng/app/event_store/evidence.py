@@ -11,6 +11,7 @@ import time
 from typing import Any
 
 from ..database_polling import polling_connection
+from ..incident_utils import display_confidence
 
 
 class EventSnapshotChangedError(RuntimeError):
@@ -379,6 +380,15 @@ class EventStoreEvidenceMixin:
             if width > 0 and height > 0:
                 areas.append(width * height)
         return max(areas, default=0)
+
+    @staticmethod
+    def _cover_shows_detection(objects: Any) -> bool:
+        """Whether the event's picture has a detection drawn on it."""
+        return isinstance(objects, list) and any(
+            isinstance(item, dict) and item.get("label")
+            and item.get("snapshot_visible") is not False and display_confidence(item)
+            for item in objects
+        )
 
     def mark_evidence_publication(
         self, outbox_ids: list[int], *,
