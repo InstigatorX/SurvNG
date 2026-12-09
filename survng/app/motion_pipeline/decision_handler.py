@@ -964,7 +964,7 @@ class MotionDecisionHandler:
             if isinstance(refined_event, dict) and refined_event.get("cover_kept") is True:
                 # The event kept the picture that shows its subject, so this
                 # frame was not stored and nothing here was seen on that one.
-                # Its detections still seed tracking, without the frame.
+                snapshot_adoption_refused = bool(snapshot_path)
                 snapshot_path = ""
             if refined_event is None:
                 qualification["refinement_evidence_preserved"] = True
