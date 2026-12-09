@@ -21,6 +21,10 @@ from ..motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
 # observations, so one episode is bounded. Longer activity continues the same
 # incident in a new episode.
 MAX_SCENE_EPISODE_SECONDS = 900.0
+# Fixed schema predicate shared with the context lookup. Long episodes can
+# exist after projection updates the bounds of an existing episode.
+CONTEXT_SPAN_SECONDS = 900
+LONG_CONTEXT_EPISODE = f"last_activity_epoch - start_epoch > {CONTEXT_SPAN_SECONDS}"
 SCENE_NOTIFICATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -491,6 +495,11 @@ class EventStoreSceneMixin:
                 create index if not exists scene_snapshot_assets_created_at
                     on scene_snapshot_assets(created_at);
             """)
+            create_index_logged(
+                conn, "scene_long_episode_camera",
+                "create index if not exists scene_long_episode_camera "
+                f"on scene_episodes(camera_id,start_epoch) where {LONG_CONTEXT_EPISODE}",
+            )
             self._init_scene_tracking_schema(conn)
             self._init_scene_admission_schema(conn)
             columns = {r[1] for r in conn.execute("pragma table_info(scene_observations)")}

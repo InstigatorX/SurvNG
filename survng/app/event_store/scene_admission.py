@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import time
 
-from .scenes import _display_confidence, _epoch, _json, _objects
+from .scenes import CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, _display_confidence, _epoch, _json, _objects
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
 from ..scene_identity import analysis_observation_ids, observation_identity
 from ..scene_zone_admission import (
@@ -17,6 +17,23 @@ from ..scene_zone_admission import (
     resolve_provisional_support,
     withdrawn_provisional_result,
 )
+
+
+# The two start ranges are disjoint. An episode starting before the
+# ordinary window can match only if it is in the long-episode index.
+# Preserve the original start-index traversal order for overlapping matches.
+_OPEN_EPISODE_CONTEXT_SQL = f"""
+    select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id
+    where p.rowid in (
+        select rowid from scene_episodes
+        where camera_id=:camera and start_epoch between :earliest and :captured
+        union all
+        select rowid from scene_episodes
+        where camera_id=:camera and start_epoch<:earliest and {LONG_CONTEXT_EPISODE}
+    ) and p.boundary_locked=0 and i.state!='unconfirmed'
+      and p.last_activity_epoch+:gap>=:captured
+    order by p.start_epoch,p.end_epoch,p.rowid
+"""
 
 
 def _identity(value):
@@ -601,10 +618,14 @@ class EventStoreSceneAdmissionMixin:
                 continue
             episodes = conn.profiled_fetchall(
                 "episode_lookup",
-                "select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
-                "where i.state!='unconfirmed' and p.camera_id=? and p.boundary_locked=0 "
-                "and p.start_epoch<=? and p.last_activity_epoch+?>=?",
-                (row["camera_id"], captured, DEFAULT_INCIDENT_GAP_SECONDS, captured),
+                _OPEN_EPISODE_CONTEXT_SQL,
+                {
+                    "camera": row["camera_id"], "captured": captured,
+                    "gap": DEFAULT_INCIDENT_GAP_SECONDS,
+                    # Round the search window outward. The activity predicate
+                    # above still decides exact (including fractional) boundaries.
+                    "earliest": captured - DEFAULT_INCIDENT_GAP_SECONDS - CONTEXT_SPAN_SECONDS - 1,
+                },
             )
             for episode in episodes:
                 anchor = conn.execute(

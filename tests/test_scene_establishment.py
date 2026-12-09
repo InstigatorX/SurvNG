@@ -450,3 +450,64 @@ def test_generic_notice_event_is_retained_then_promoted_by_temporal_confirmation
     incident = store.scene_incident(event_id=first.event_id)
     assert incident is not None
     assert incident["establishment"]["status"] == "established"
+
+
+@pytest.mark.parametrize("analyzed", [False, True])
+def test_context_lookup_preserves_matches_and_bounds_work_across_history(tmp_path, monkeypatch, analyzed):
+    store = EventStore(tmp_path)
+    # Exercise the upgrade path with populated history on both sides of the
+    # samples, including a long episode reaching back across the search window.
+    with store._connect() as conn:
+        conn.execute("drop index scene_long_episode_camera")
+        conn.executemany(
+            "insert into scene_incidents(id,start_epoch,end_epoch,state) values(?,0,0,?)",
+            [("visible", "active"), ("hidden", "unconfirmed")],
+        )
+        records = [
+            (str(n), "visible", "gate", n * 100, n * 100, n * 100, "{}", 0)
+            for n in range(5000)
+        ]
+        records.extend([
+            ("long", "visible", "gate", 50, 400000, 400000, "{}", 0),
+            ("hidden", "hidden", "gate", 100, 400000, 400000, "{}", 0),
+            ("locked", "visible", "gate", 100, 400000, 400000, "{}", 1),
+            ("other", "visible", "yard", 100, 400000, 400000, "{}", 0),
+            ("tie", "visible", "gate", 400000, 400000, 400000, "{}", 0),
+        ])
+        conn.executemany("insert into scene_episodes values(?,?,?,?,?,?,?,?)", records)
+
+    store = EventStore(tmp_path)
+    observed = []
+    with store._connect() as conn:
+        if analyzed:
+            conn.execute("analyze")
+        original = conn.profiled_fetchall
+
+        def measure(label, sql, parameters):
+            instructions = 0
+
+            def tick():
+                nonlocal instructions
+                instructions += 100
+                return 0
+
+            conn.set_progress_handler(tick, 100)
+            try:
+                matches = original(label, sql, parameters)
+            finally:
+                conn.set_progress_handler(None, 0)
+            observed.append(([row["id"] for row in matches], instructions))
+            return matches
+
+        monkeypatch.setattr(conn, "profiled_fetchall", measure)
+        for captured in (499900, 400045, 400045.001, 100, 400000, 49.999):
+            expected = [row[0] for row in conn.execute(
+                "select p.id from scene_episodes p join scene_incidents i on i.id=p.incident_id "
+                "where p.camera_id='gate' and p.start_epoch<=? and p.last_activity_epoch+45>=? "
+                "and p.boundary_locked=0 and i.state!='unconfirmed' "
+                "order by p.start_epoch,p.end_epoch,p.rowid", (captured, captured),
+            )]
+            store._attach_open_episode_context(conn, {"camera_id": "gate"}, [{"captured_epoch": captured}])
+            actual, instructions = observed[-1]
+            assert actual == expected
+            assert instructions < 3000  # A historical prefix or future suffix scan exceeds this.
