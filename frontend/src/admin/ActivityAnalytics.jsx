@@ -3,7 +3,8 @@ import { Car, Eye, Moon, RefreshCcw, User, Video } from "lucide-react";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { fetch } from "../shared/api.js";
 import { useStoredState } from "../shared/hooks.js";
-import { ACTIVITY_RANGES, UNREVIEWED_TARGET, activityCovers, activityDelta, activityModel, decodeActivity } from "../activityAnalytics.mjs";
+import { useRuntimeState } from "../shared/runtimeState.jsx";
+import { ACTIVITY_RANGES, UNREVIEWED_TARGET, activityCovers, activityDelta, activityModel, decodeActivity, zonedFormat } from "../activityAnalytics.mjs";
 import "./activity.css";
 
 // Activity: what the cameras saw, by period, camera, object, zone and hour.
@@ -17,6 +18,7 @@ const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 function Delta({ value, previous, lowerIsBetter = false, base }) {
   const delta = activityDelta(value, previous, { lowerIsBetter });
+  if (!delta.text) return null;
   if (delta.text === "same") return <span className="activity-delta">same as {base}</span>;
   if (delta.text.startsWith("was")) return <span className="activity-delta">{delta.text}</span>;
   return <span className="activity-delta"><b className={delta.tone}>{delta.text}</b><span className="activity-base"> vs {base}</span></span>;
@@ -24,17 +26,16 @@ function Delta({ value, previous, lowerIsBetter = false, base }) {
 
 function bucketLabel(start, range, timeZone, narrow) {
   const date = new Date(start * 1000);
-  const options = { timeZone: timeZone || undefined };
-  if (range === "24h") return new Intl.DateTimeFormat(undefined, { ...options, hour: "numeric" }).format(date);
-  if (range === "7d") return new Intl.DateTimeFormat(undefined, { ...options, weekday: narrow ? "narrow" : "short" }).format(date);
-  return new Intl.DateTimeFormat(undefined, { ...options, day: "numeric" }).format(date);
+  if (range === "24h") return zonedFormat(timeZone, { hour: "numeric" }).format(date);
+  if (range === "7d") return zonedFormat(timeZone, { weekday: narrow ? "narrow" : "short" }).format(date);
+  return zonedFormat(timeZone, { day: "numeric" }).format(date);
 }
 
 function bucketTitle(start, range, timeZone) {
   const options = range === "24h"
     ? { weekday: "short", hour: "numeric", minute: "2-digit" }
     : { weekday: "short", month: "short", day: "numeric" };
-  return new Intl.DateTimeFormat(undefined, { ...options, timeZone: timeZone || undefined }).format(new Date(start * 1000));
+  return zonedFormat(timeZone, options).format(new Date(start * 1000));
 }
 
 function niceTicks(maximum) {
@@ -64,7 +65,7 @@ function ActivityChart({ model, rangeKey, timeZone }) {
   const plotWidth = Math.max(0, width - left - 6);
   const plotHeight = height - top - bottom;
   const count = current.length;
-  const ticks = niceTicks(Math.max(...current, ...previous));
+  const ticks = niceTicks(Math.max(...current, ...(previous || [])));
   const highest = ticks[ticks.length - 1];
   const x = (index) => left + (index * plotWidth) / count;
   const y = (value) => top + plotHeight - (value / highest) * plotHeight;
@@ -72,7 +73,7 @@ function ActivityChart({ model, rangeKey, timeZone }) {
   const barWidth = Math.max(2, slot * 0.68);
   const narrow = width < 520;
   const every = count <= 7 ? 1 : narrow ? Math.ceil(count / 5) : count > 14 ? Math.ceil(count / 10) : 1;
-  const previousPath = previous.map((value, index) => `${index ? "L" : "M"}${x(index)},${y(value)}H${x(index + 1)}`).join("");
+  const previousPath = (previous || []).map((value, index) => `${index ? "L" : "M"}${x(index)},${y(value)}H${x(index + 1)}`).join("");
   const description = `${model.metric.name}: ${current.map((value, index) => `${bucketTitle(starts[index], rangeKey, timeZone)} ${value}`).join("; ")}`;
   return (
     <div className="activity-chart" ref={frame} onPointerLeave={() => setHover(-1)}>
@@ -89,12 +90,12 @@ function ActivityChart({ model, rangeKey, timeZone }) {
             {index % every === 0 ? <text x={x(index) + slot / 2} y={height - 6} textAnchor="middle">{bucketLabel(starts[index], rangeKey, timeZone, narrow)}</text> : null}
           </g>;
         })}
-        <path d={previousPath} className="previous" />
+        {previous ? <path d={previousPath} className="previous" /> : null}
       </svg> : null}
       {hover >= 0 && width ? <div className="activity-tip" style={{ left: Math.min(Math.max(x(hover) + slot / 2, 90), width - 90) }} role="status">
         <span>{bucketTitle(starts[hover], rangeKey, timeZone)}{hover === count - 1 ? " · so far" : ""}</span>
         <b>{current[hover].toLocaleString()}</b>
-        <span>{model.metric.name} · {model.range.previous.toLowerCase()}: {previous[hover].toLocaleString()}</span>
+        {previous ? <span>{model.metric.name} · {model.range.previous.toLowerCase()}: {previous[hover].toLocaleString()}</span> : null}
       </div> : null}
     </div>
   );
@@ -148,7 +149,17 @@ function HourGrid({ heat, metric }) {
   );
 }
 
-export function ActivityAnalytics({ cameras = [], timeZone = "", cameraId = "", onCameraChange, onOpenCameraHealth }) {
+export function ActivityAnalytics({ cameras = [], ...props }) {
+  const runtime = useRuntimeState();
+  const enabled = new Set(runtime?.camerasError ? [] : runtime?.cameras
+    ?.filter((item) => item.expected_enabled === true).map((item) => item.id));
+  // Camera events arrive frequently. Recompute the dashboard only when the
+  // list of configured and enabled camera IDs actually changes.
+  const cameraKey = JSON.stringify(cameras.filter((camera) => enabled.has(camera.id)).map((camera) => camera.id));
+  return <ActivityDashboard {...props} cameras={cameras} cameraKey={cameraKey} />;
+}
+
+const ActivityDashboard = React.memo(function ActivityDashboard({ cameras, cameraKey, timeZone = "", cameraId = "", onCameraChange, onOpenCameraHealth }) {
   const [rangeKey, setRangeKey] = useStoredState("survng.activityRange.v1", "7d");
   const [metricKey, setMetricKey] = useStoredState("survng.activityMetric.v1", "all");
   const [label, setLabel] = useState("");
@@ -176,11 +187,12 @@ export function ActivityAnalytics({ cameras = [], timeZone = "", cameraId = "", 
 
   const names = useMemo(() => new Map(cameras.map((camera) => [camera.id, camera.name || camera.id])), [cameras]);
   const nameOf = (id) => names.get(id) || id;
+  const cameraIds = useMemo(() => JSON.parse(cameraKey), [cameraKey]);
   // Rows loaded for a shorter range would undercount a longer one: wait.
   const covered = activityCovers(data, range);
-  const model = useMemo(() => (covered ? activityModel({ ...data, timeZone, range, metric: metricKey, camera: cameraId, label }) : null), [covered, data, timeZone, range, metricKey, cameraId, label]);
+  const model = useMemo(() => (covered ? activityModel({ ...data, timeZone, range, metric: metricKey, camera: cameraId, label, configured: cameraIds }) : null), [covered, data, timeZone, range, metricKey, cameraId, label, cameraIds]);
   const base = ACTIVITY_RANGES[range].base;
-  const updated = data ? new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", timeZone: timeZone || undefined }).format(new Date(data.now * 1000)) : "";
+  const updated = data ? zonedFormat(timeZone, { hour: "numeric", minute: "2-digit" }).format(new Date(data.now * 1000)) : "";
 
   return (
     <div className={`activity-dashboard${loading && data ? " stale" : ""}`}>
@@ -195,7 +207,7 @@ export function ActivityAnalytics({ cameras = [], timeZone = "", cameraId = "", 
         <span className="activity-updated">{loading ? <RefreshCcw size={13} className="spin" aria-hidden="true" /> : <i aria-hidden="true" />}{data ? `Updated ${updated}` : "Loading"}</span>
       </div>
       {error ? <div className="error-banner">{error}{model ? " Showing the last loaded activity." : ""}</div> : null}
-      {data?.truncated ? <div className="activity-note">Only the newest {data.incidents.length.toLocaleString()} incidents are counted in this range.</div> : null}
+      {data?.truncated ? <div className="activity-note">Only the newest {data.incidents.length.toLocaleString()} incidents are counted in this range{model && !model.comparable ? ", so there is no comparison with the previous period" : ""}.</div> : null}
       {!model ? (error ? null : <div className="activity-loading" aria-busy="true">Loading activity…</div>) : <>
         <section className="activity-kpis" aria-label="Metrics">
           {model.kpis.map((item) => {
@@ -213,9 +225,9 @@ export function ActivityAnalytics({ cameras = [], timeZone = "", cameraId = "", 
           <header>
             <h3>{model.metric.name} {model.range.hourly ? "by hour" : "by day"}</h3>
             <span className="activity-delta">{model.total.toLocaleString()} total</span>
-            <span className="activity-legend"><span><i />This period</span><span><i className="previous" />{model.range.previous}</span></span>
+            <span className="activity-legend"><span><i />This period</span>{model.comparable ? <span><i className="previous" />{model.range.previous}</span> : null}</span>
           </header>
-          {data.incidents.length ? <ActivityChart model={model} rangeKey={range} timeZone={timeZone} /> : <p className="activity-empty">No incidents recorded yet. Activity appears here as cameras record.</p>}
+          {data.incidents.length ? <ActivityChart key={range} model={model} rangeKey={range} timeZone={timeZone} /> : <p className="activity-empty">No incidents recorded yet. Activity appears here as cameras record.</p>}
         </section>
         <section className="activity-grid">
           <article className="activity-card"><header><h3>Cameras</h3><span>{model.metric.name}</span></header>
@@ -230,4 +242,4 @@ export function ActivityAnalytics({ cameras = [], timeZone = "", cameraId = "", 
       </>}
     </div>
   );
-}
+});
