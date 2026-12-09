@@ -32,6 +32,7 @@ export const ADMIN_RESPONSIBILITY_GROUPS = Object.freeze([
       { id: "health", label: "Health", workspace: "telemetry" },
       { id: "audit", label: "Audit", workspace: "audit" },
       { id: "logs", label: "Logs", workspace: "logs" },
+      { id: "activity", label: "Activity", workspace: "telemetry", subsection: "activity" },
     ],
   },
   {
@@ -62,6 +63,7 @@ export const ADMIN_NAV_GROUPS = Object.freeze([
     { id: "server", label: "Server", workspace: "general", subsection: "general", description: "Timezone, appearance, and server behavior." },
   ] },
   { id: "observe", label: "Observe", items: [
+    { id: "activity", label: "Activity", workspace: "telemetry", subsection: "activity", description: "Incidents by camera, object, zone and hour." },
     { id: "health", label: "Health", workspace: "telemetry", description: "Runtime health across cameras and services." },
     { id: "audit", label: "Motion Audit", workspace: "audit", description: "Inspect motion decisions and outcomes." },
     { id: "logs", label: "Logs", workspace: "logs", description: "Review server activity and errors." },
@@ -77,26 +79,37 @@ export function normalizeTelemetrySection(value = "") {
   const candidate = String(value || "");
   if (candidate === "diagnostics") return "diagnostics";
   if (candidate === "occupancy") return "occupancy";
+  if (candidate === "activity") return "activity";
   return "health";
+}
+
+// The Telemetry workspace's three destinations: Activity, Health (with its
+// Detection at a glance tab) and Diagnostics.
+export function telemetryDestinationGroup(value = "") {
+  const section = normalizeTelemetrySection(value);
+  return section === "occupancy" ? "health" : section;
 }
 
 export function telemetryLocationOptions(section = "health", camera = "") {
   const normalized = normalizeTelemetrySection(section);
   if (normalized === "diagnostics") return { subsection: "diagnostics" };
   if (normalized === "occupancy") return { subsection: "occupancy", camera };
-  return { camera };
+  if (normalized === "activity") return { subsection: "activity", camera };
+  // Health is named in the URL: without a subsection, the Telemetry workspace
+  // opens on the person's last tab (Activity by default).
+  return { subsection: "health", camera };
 }
 
 export function adminDestination(workspace, { generalSection = "general", telemetrySection = "health" } = {}) {
   if (workspace === "home") return ADMIN_NAV_GROUPS[0].items[0];
-  const telemetryObserve = normalizeTelemetrySection(telemetrySection) === "diagnostics" ? "diagnostics" : "health";
+  const telemetryObserve = telemetryDestinationGroup(telemetrySection);
   return ADMIN_RESPONSIBILITY_GROUPS
     .flatMap((group) => group.items)
     .find((item) => item.workspace === workspace && (
       workspace === "general"
         ? (item.subsection || "general") === generalSection
         : workspace === "telemetry"
-          ? (item.subsection === "diagnostics" ? "diagnostics" : "health") === telemetryObserve
+          ? telemetryDestinationGroup(item.subsection) === telemetryObserve
           : true
     )) || ADMIN_RESPONSIBILITY_GROUPS[0].items[0];
 }
