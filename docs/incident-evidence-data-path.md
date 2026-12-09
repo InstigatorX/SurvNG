@@ -239,8 +239,10 @@ the overlays. An additional main-stream image never inherits another frame's box
 The representative event is ranked by what its own picture shows: detections
 on that frame at or above the display threshold. Detections an event keeps
 from other frames (`snapshot_visible` false) and below-threshold candidates do
-not rank its picture. When the representative event's picture shows none, the
-largest retained observation image that does becomes the cover. The incident
+not rank its picture, and an event whose picture shows an incident-eligible
+detection ranks ahead of one that shows only others. When the representative
+event's picture shows no detection, the largest retained observation image
+that does becomes the cover. The incident
 list and incident detail apply the same rule.
 Source dimensions and capture time remain visible in evidence details.
 

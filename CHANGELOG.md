@@ -7,9 +7,10 @@
   including those of detections made on a different frame or kept below the
   display threshold, so a later trigger's empty picture could replace one that
   showed the subject; an incident could also be left with no picture while
-  another of its triggers had one. A main-stream frame with no detection on it
-  no longer holds the cover over a retained image of the subject, and the
-  incident list and the incident page now make the same choice.
+  another of its triggers showed the subject. A main-stream frame with no
+  detection on it no longer holds the cover over a retained image of the
+  subject, and the incident list and the incident page now make the same
+  choice.
 - **Timeline can zoom into the recording and follow what moves.** On a single
   camera, scroll or pinch on the video to zoom in (up to 6x), drag to move
   the picture, and double-click or **Whole picture** to see all of it again.

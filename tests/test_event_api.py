@@ -1565,6 +1565,29 @@ class EventApiSerializationTest(unittest.TestCase):
 
         self.assertEqual(_best_incident_event([pictured, unpictured])["id"], 40)
 
+    def test_incident_representative_is_not_the_event_showing_only_a_bystander(self) -> None:
+        bystander = _event_row({
+            "id": 50,
+            "snapshot_path": "snapshots/car.webp",
+            "objects_json": json.dumps([{"label": "car", "confidence": 0.9, "incident_eligible": False}]),
+        })
+        subject_elsewhere = _event_row({
+            "id": 51,
+            "snapshot_path": "snapshots/later.webp",
+            "objects_json": json.dumps([{
+                "label": "person", "confidence": 0.8, "incident_eligible": True,
+                "snapshot_primary_subject": True, "snapshot_visible": False,
+            }]),
+        })
+        subject_shown = _event_row({
+            "id": 49,
+            "snapshot_path": "snapshots/person.webp",
+            "objects_json": json.dumps([{"label": "person", "confidence": 0.6, "incident_eligible": True}]),
+        })
+
+        self.assertEqual(_best_incident_event([bystander, subject_elsewhere])["id"], 51)
+        self.assertEqual(_best_incident_event([subject_shown, bystander, subject_elsewhere])["id"], 49)
+
     def test_linked_motion_observation_extends_incident_without_duplicate_event(self) -> None:
         incident = _incident_row("foyer", [{
             "id": 42,

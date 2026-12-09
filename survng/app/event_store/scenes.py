@@ -1654,7 +1654,7 @@ class EventStoreSceneMixin:
                 "coalesce(cast(json_extract(o.payload_json,'$.detection_frame_height') as integer),0)) pixels "
                 "from scene_observations o join scene_episodes p on p.id=o.episode_id "
                 f"where p.incident_id in ({placeholders}) and json_extract(o.payload_json,'$.frame_source')='recorded_main' "
-                "group by p.incident_id", ids).fetchall()
+                "and " + _DISPLAY_CONFIDENCE_SQL + " group by p.incident_id", ids).fetchall()
             observation_rows=[]
             if cover_rows:
                 clauses=" or ".join("(p.incident_id=? and o.snapshot_path=?)" for _ in cover_rows)

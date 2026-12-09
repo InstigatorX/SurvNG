@@ -175,10 +175,10 @@ class SceneIncidentTest(unittest.TestCase):
         main.write_bytes(b"empty scene")
         event = self.add(snapshot_path=str(discovery), objects=[person(
             frame_source="live_discovery", detection_frame_width=1280, detection_frame_height=720)])
+        elsewhere = person(frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440,
+                           snapshot_visible=False, snapshot_primary_subject=True)
         self.store.refine_event_evidence(event["id"], snapshot_path=str(main), recording_path="", objects_json=json.dumps([
-            {"status": "scene_observations", "observations": [person(
-                frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440,
-                snapshot_visible=False)]},
+            elsewhere, {"status": "scene_observations", "observations": [elsewhere]},
         ]))
         self.assertEqual(self._cover_files(event["id"]), ["snapshots/discovery.webp"] * 2)
         card = self.store.list_scene_incident_cards()[0]
@@ -197,8 +197,46 @@ class SceneIncidentTest(unittest.TestCase):
         first = self.add(snapshot_path=str(shown), objects=[person(snapshot_subject_area_ratio=.01, **seen)])
         self.add(12, snapshot_path=str(faint), objects=[person(
             confidence=.31, confidence_eligible=False, snapshot_subject_area_ratio=.25, **seen)])
-        self.assertEqual(self.store.scene_incident(event_id=first["id"])["event_count"], 2)
+        detail = self.store.scene_incident(event_id=first["id"])
+        self.assertEqual(detail["event_count"], 2)
         self.assertEqual(self._cover_files(first["id"]), ["snapshots/shown.webp"] * 2)
+        # The event's own picture, not a retained image standing in for a worse choice.
+        for item in (detail, self.store.list_scene_incident_cards()[0]):
+            self.assertEqual(item["representative_event_id"], first["id"])
+            self.assertIsNone(item.get("snapshot_observation_id"))
+
+    def test_bystander_on_one_cover_does_not_take_the_cover_from_the_subject(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        car = snapshots / "car.webp"
+        car.write_bytes(b"parked car only")
+        subject = snapshots / "person.webp"
+        subject.write_bytes(b"shows the person")
+        later = snapshots / "later.webp"
+        later.write_bytes(b"person has left")
+        frame = dict(detection_frame_width=1280, detection_frame_height=720)
+        self.add(snapshot_path=str(car), objects=[person(60, label="car", incident_eligible=False, **frame)])
+        second = self.add(12, snapshot_path=str(subject), objects=[person(confidence=.9, **frame)])
+        self.store.refine_event_evidence(second["id"], snapshot_path=str(later), recording_path="", objects_json=json.dumps([
+            person(snapshot_visible=False, snapshot_primary_subject=True, **frame)]))
+        self.assertEqual(self._cover_files(second["id"]), ["snapshots/person.webp"] * 2)
+
+    def test_card_and_detail_agree_when_a_hidden_recorded_detection_is_the_largest(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        small = snapshots / "small.webp"
+        small.write_bytes(b"small view")
+        large = snapshots / "large.webp"
+        large.write_bytes(b"larger view")
+        first = self.add(snapshot_path=str(small), objects=[person(
+            snapshot_primary_subject=True, detection_frame_width=640, detection_frame_height=360)])
+        self.add(12, snapshot_path=str(large), objects=[
+            person(detection_frame_width=1280, detection_frame_height=720),
+            person(60, confidence=.31, confidence_threshold=.5, confidence_eligible=False, snapshot_visible=False,
+                   frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440),
+        ])
+        detail, card = self._cover_files(first["id"])
+        self.assertEqual(card, detail)
 
     def test_card_and_detail_agree_when_the_largest_retained_image_shows_nothing(self):
         snapshots = self.root / "snapshots"
