@@ -112,6 +112,18 @@ def test_retained_object_search_survives_cover_replacement_and_empty_current_det
     assert (tmp_path / "old.png").exists()
 
 
+def test_kept_cover_after_an_empty_refinement_stays_indexed_once(tmp_path):
+    store, event, service = make_service(tmp_path)
+    assert service.index_event(event) == 3
+    before = {(hit.image_path, hit.observation_id) for hit in service.index.search([1., 0.], service.encoder.identity)}
+    changed = store.refine_event_evidence(event["id"], snapshot_path="new.png", recording_path="", objects_json="[]")
+    assert changed["cover_kept"]
+    assert service.index_event(changed) == 0
+    after = {(hit.image_path, hit.observation_id) for hit in service.index.search([1., 0.], service.encoder.identity)}
+    assert after == before
+    assert all(path == "old.png" for path, _ in after)
+
+
 def test_new_index_backfills_old_observation_even_when_current_cover_has_no_objects(tmp_path):
     store, event, service = make_service(tmp_path)
     changed = replace_cover_with_empty_frame(store, event["id"])

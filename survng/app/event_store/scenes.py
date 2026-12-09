@@ -185,7 +185,14 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
         available,
         key=lambda pair: (incident_subject(pair[1]), _scene_pixels(pair[1]), float(pair[1].get("confidence") or 0)),
     )
-    promoted_cover = bool(representative["snapshot_path"]) and recorded_pixels > _scene_pixels(evidence)
+    # A recorded main-stream observation larger than any retained image means
+    # the picture was promoted to that stream, unless the picture's own
+    # detections give its size and it is smaller (a picture kept over an
+    # empty refinement frame).
+    promoted_cover = (
+        bool(representative["snapshot_path"]) and not current_pixels
+        and recorded_pixels > _scene_pixels(evidence)
+    )
     # The event's picture is kept only while it shows a detection, and not
     # when it shows only bystanders while a retained image shows the subject.
     # Larger recorded observations without an image of their own do not make

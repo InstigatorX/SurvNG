@@ -331,6 +331,22 @@ class MotionDecisionHandlerTest(unittest.TestCase):
                     "motion", "test", datetime(2026, 9, 13, tzinfo=timezone.utc), {}, existing_event_id=42)
                 self.assertEqual(outcome.snapshot_path, expected)
 
+    def test_refinement_whose_frame_was_not_kept_still_seeds_tracking(self) -> None:
+        events = Mock()
+        events.refine_event_evidence.return_value = {"id": 42, "cover_kept": True}
+        faint = {"label": "person", "confidence": 0.31, "box": {"x1": 1, "y1": 1, "x2": 9, "y2": 9}}
+        handler = MotionDecisionHandler(
+            camera_id="gate", events=events,
+            detection_provider=lambda _at, _qualification=None: (
+                np.zeros((100, 100, 3), dtype=np.uint8), [dict(faint)], "recording.mp4"),
+            snapshot_writer=lambda _frame, _at: "refined.webp",
+            object_serializer=json.dumps,
+        )
+        outcome = handler.refine(
+            "motion", "test", datetime(2026, 9, 13, tzinfo=timezone.utc), {}, existing_event_id=42)
+        self.assertEqual(outcome.snapshot_path, "")
+        self.assertEqual([item["label"] for item in outcome.detected_objects], ["person"])
+
     def test_failed_refinement_preserves_existing_provisional_evidence(self) -> None:
         events = Mock()
         snapshot_writer = Mock()

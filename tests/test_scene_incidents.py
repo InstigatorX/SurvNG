@@ -148,6 +148,29 @@ class SceneIncidentTest(unittest.TestCase):
                 conn.execute("update events set objects_json='[]' where id=?", (event["id"],))
         self.assertEqual(self._cover_files(first["id"]), ["snapshots/subject.webp"] * 2)
 
+    def test_kept_picture_yields_to_a_larger_retained_image_of_the_subject(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        kept = snapshots / "kept.webp"
+        kept.write_bytes(b"person, small")
+        larger = snapshots / "larger.webp"
+        larger.write_bytes(b"person, larger")
+        empty = snapshots / "empty.webp"
+        empty.write_bytes(b"main stream, nothing drawn")
+        first = self.add(snapshot_path=str(kept), objects=[person(
+            detection_frame_width=640, detection_frame_height=360)])
+        second = self.add(12, snapshot_path=str(larger), objects=[person(
+            detection_frame_width=1280, detection_frame_height=720)])
+        # Only the retained image of the second trigger still shows the person.
+        self._store_event_picture(second["id"], snapshots / "second-later.webp")
+        elsewhere = person(confidence=.9, frame_source="recorded_main", snapshot_visible=False,
+                           detection_frame_width=1920, detection_frame_height=1080)
+        refined = self.store.refine_event_evidence(first["id"], snapshot_path=str(empty), recording_path="",
+                                                   objects_json=json.dumps([
+                                                       elsewhere, {"status": "scene_observations", "observations": [elsewhere]}]))
+        self.assertTrue(refined["cover_kept"])
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/larger.webp"] * 2)
+
     def test_retained_image_is_the_cover_when_the_representative_has_no_picture(self):
         snapshots = self.root / "snapshots"
         snapshots.mkdir()
