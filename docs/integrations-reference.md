@@ -122,6 +122,7 @@ Settings are under **Admin → Integrations → AI Provider**. One provider serv
 | **Automatic AI incident reviews** | `audit_ai.incident_reviews_enabled` | `false` | Generate an evidence-based review on opening the incident. Manual reviews are available with the AI provider enabled. |
 | **Allow confirmed changes** | `audit_ai.allow_apply_recommendations` | `false` | Lets an administrator apply AI suggestions after confirming them |
 
+- Incident titles and reviews send the provider resolved object classifications and names already associated with the incident, along with their confirmation status and available evidence images.
 - Suggestions are never applied without an administrator's confirmation, and only while **Allow confirmed changes** is on. SurvNG recomputes and validates each value before saving it.
 - Motion Audit reviews and assistant incident reviews carry a server-issued proof, valid for one hour, bound to the audit or incident, camera, current settings fingerprint and exact values. Edited, replayed or stale suggestions are refused. Camera Advisor reviews are applied only if the camera's settings fingerprint is unchanged.
 - At most two assistant requests run at once, and one Motion Audit or Camera Advisor review; further requests get HTTP 429.

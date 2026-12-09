@@ -54,15 +54,15 @@ SurvNG works out the exact values itself and refuses a suggestion that is out of
 
 **AI incident titles**, on the same settings page, is off by default. When it is on, select the sparkle button beside an incident’s title to generate an AI title from its current evidence. SurvNG sends the configured provider up to eight available evidence images in time order, with camera names, relative times, movement and zone changes. This can include up to two images from possible matches on other cameras, marked separately from the incident’s own evidence. The provider can use visible details to describe the action. If the images have expired, it uses the scene facts alone.
 
-The usual title, built from objects, cameras and zones, shows at once and stays if the option is off or the request fails. A failure shows **AI title unavailable** beside the time.
+Once saved, the AI title appears when you open the incident or browse the incident list. Until then, SurvNG uses the title built from objects, cameras and zones.
 
 ## AI incident review
 
-With an AI provider enabled, open an incident and select **Generate review** below **Observed objects**. The review describes the sequence of events and what other cameras contribute. It also generates a title in the same request. The saved AI title replaces the built-in heading for that evidence revision. Turn on **Automatic AI incident reviews** under **Admin → Integrations → AI Provider** to generate the review when you open an incident. SurvNG saves successful AI titles and reviews in the incident database. Reopening the same incident revision restores them, including after a restart. When the evidence changes, the new revision can receive a fresh title and review.
+With an AI provider enabled, open an incident and select **Generate review** below **Observed objects**. The review describes the sequence of events and what other cameras contribute. It also generates a title in the same request. The saved AI title replaces the built-in heading for that incident. Turn on **Automatic AI incident reviews** under **Admin → Integrations → AI Provider** to generate the review when you open an incident. SurvNG saves successful AI titles and reviews in the incident database. Reopening the incident restores them, including after a restart. After the evidence changes, the saved analysis stays visible while a new review is generated.
 
 ## Privacy
 
-- The AI service receives summaries of your system and, for picture reviews, incident pictures. Choose a provider you trust with them.
+- The AI service receives summaries of your system and, for picture reviews, incident pictures. Incident titles and reviews also send object classifications and names already associated with the incident. The provider receives the confirmation status of each classification and name. Choose a provider you trust with this data.
 - Passwords, keys, camera stream addresses and file locations are never sent.
 - Your conversation is kept in this browser and cleared after 24 hours without use.
 

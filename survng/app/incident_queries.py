@@ -1224,7 +1224,7 @@ def create_incident_query_router(
         version = store.scene_incident_version(incident_id)
         if not version:
             raise HTTPException(status_code=404, detail="incident was not found")
-        return version, store.incident_ai_artifact(version["id"], version["revision"], kind)
+        return version, store.incident_ai_artifact(version["id"], version["revision"], kind, True)
 
     def artifact_writer(store, kind):
         def save(result):
@@ -1257,9 +1257,10 @@ def create_incident_query_router(
         def snapshot(active):
             store = active.events
             version, saved = stored_artifact(store, incident_id, kind)
-            if saved:
-                return saved
             canonical_id, revision = version["id"], version["revision"]
+            if saved and (saved["revision"] == revision or (kind == "title" and not generate)):
+                return saved
+            previous = {"previous_review": saved} if saved and kind == "review" else {}
             state = {"incident_id": canonical_id, "revision": revision, "status": "available"}
             ai = active.config.audit_ai
             if kind == "title":
@@ -1269,9 +1270,9 @@ def create_incident_query_router(
                     return {"incident_id": canonical_id, "status": "disabled", "title": None}
             else:
                 if not ai.enabled:
-                    return {**state, "status": "disabled"}
+                    return {**state, **previous, "status": "disabled"}
                 if not ai_provider_configured(ai):
-                    return {**state, "status": "failed", "message": "Set up the AI provider to review this incident."}
+                    return {**state, **previous, "status": "failed", "message": "Set up the AI provider to review this incident."}
 
             titles, reviews = generators(store)
             if kind == "review":
@@ -1284,11 +1285,13 @@ def create_incident_query_router(
                 else:
                     state = status
                 if not generate or state["status"] != "available":
-                    return {**state, "auto_generate": ai.incident_reviews_enabled}
+                    return {**state, **previous, "auto_generate": ai.incident_reviews_enabled}
 
             incident = store.scene_incident(canonical_id)
             if not incident:
                 raise HTTPException(status_code=404, detail="incident was not found")
+            detector = getattr(active, "detector", None)
+            incident["detector_labels"] = tuple(getattr(detector, "labels", ()))
             config = ai.model_copy()
             names = {camera.id: camera.name or camera.id for camera in active.config.cameras}
             images = make_incident_image_loader(active, incident, names)
@@ -1299,6 +1302,8 @@ def create_incident_query_router(
                     result = titles.title(incident, config, names, load_images=images, save_ready=save)
                 else:
                     result = reviews.generate(incident, config, names, images, save_ready=save)
+                if result["status"] != "ready":
+                    return {**result, **previous}
                 return durable_result(store, kind, result)
             return generate_outside_lease
 

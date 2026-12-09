@@ -283,12 +283,19 @@ title when `audit_ai.enabled` and `audit_ai.incident_titles_enabled` are on
 (the latter is off by default): `status` is `disabled`, `skipped` (no usable
 visual or detector evidence), `ready` (with `title`, `revision`, and `current` false while an older
 wording is kept for up to a minute) or `failed` (with a `reason`). The provider
-receives detector facts and zone transitions with up to eight chronological evidence images. Up to two can come from
-possible cross-camera matches, explicitly marked as candidates. Frame descriptions identify the camera and time relative to the incident
-start. Internal media paths and recognized names are excluded from the prompt. Successful titles and AI reviews are saved with the incident and its evidence revision
-in SQLite. On opening an incident, the page reads the saved title and review
-without contacting the provider. Generation failures are rate-limited. The page never waits on this route and keeps its built-in title
-unless the status is `ready`.
+receives detector facts, resolved object classifications, zone transitions and
+up to eight chronological evidence images. Up to two images can come from
+possible cross-camera matches. Each frame carries a camera and relative time.
+The prompt includes names already associated with this incident and records
+whether SurvNG confirmed or automatically matched each name. Names describe
+incident-level presence. Object classifications carry their own confirmation
+status and stay attached to the corresponding object.
+
+SQLite stores successful titles and reviews with their incident revision.
+Canonical incident detail and list responses carry the latest saved AI title
+so the first render can use it. After a correction or other revision change,
+the previous review remains available while an updated review is generated.
+The built-in title supplies the heading until the incident has a saved AI title.
 
 Search, assistant investigation, recording views and notifications resolve the
 same canonical scene. Semantic and appearance indexes can reference retained

@@ -102,3 +102,25 @@ def test_review_and_title_rollback_together(tmp_path):
                                        summary="Someone approaches.", key_events=[], cross_camera=""))
     assert store.incident_ai_artifact(key, version, "review") is None
     assert store.incident_ai_artifact(key, version, "title") is None
+
+
+def test_title_projection_and_previous_review_survive_a_correction(tmp_path):
+    store = EventStore(tmp_path)
+    key, revision, _ = add_scene(store)
+    # Warm the notification cache before the AI title is generated.
+    assert not store.list_scene_incident_notifications()[0].get("ai_title")
+    review = ready(key, revision, title="Visitor opens the gate", summary="A visitor opens the gate.",
+                   key_events=[], cross_camera="")
+    store.save_incident_ai_artifact(key, revision, "review", review)
+    assert store.list_scene_incident_notifications()[0]["ai_title"] == review["title"]
+    scene = store.scene_incident(key)
+    corrected = store.correct_scene_incident(key, revision, {
+        "operation": "label", "object_id": scene["scene_objects"][0]["id"], "label": "person",
+    })
+    for payload in (scene, corrected, store.list_scene_incident_notifications()[0], store.list_scene_incident_cards()[0]):
+        assert payload["ai_title"] == review["title"]
+        assert payload["ai_title_revision"] == revision
+    current = corrected["revision"]
+    assert current > revision
+    assert store.incident_ai_artifact(key, current, "review", True) == review
+    assert store.incident_ai_artifact(key, current, "review") is None

@@ -38,6 +38,16 @@ function incidentLinkParams() {
   return incidentId || eventIds ? { incidentId, eventIds } : null;
 }
 
+function linkedPersonFilters() {
+  const params = new URLSearchParams(window.location.search);
+  const personId = params.get("person_id");
+  if (!/^[1-9]\d*$/.test(personId) || !Number.isSafeInteger(Number(personId))) return null;
+  const day = params.get("day");
+  const epoch = Date.parse(`${day}T00:00:00Z`);
+  const validDay = Number.isFinite(epoch) && new Date(epoch).toISOString().slice(0, 10) === day;
+  return { personId, day: validDay ? day : null };
+}
+
 const REVIEWED_VERDICTS = new Set(["reviewed", "nothing_here"]);
 // A long gallery re-renders often, and most tiles have not changed.
 const IncidentTile = memo(IncidentListItem);
@@ -94,25 +104,26 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const thumbnailObjectFocus = appConfig?.incident_thumbnail_object_focus ?? "off";
   const thumbnailObjectFocusZoom = appConfig?.incident_thumbnail_object_focus_zoom ?? 1;
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const [eventFilter, setEventFilter] = useState("object");
+  const [personLink] = useState(linkedPersonFilters);
+  const [eventFilter, setEventFilter] = useState(personLink ? "all" : "object");
   const [incidentCameraFilter, setIncidentCameraFilter] = useState("all");
   const [incidentObjectFilter, setIncidentObjectFilter] = useState("all");
   const [incidentZoneFilter, setIncidentZoneFilter] = useState("all");
   const [incidentClassFilter, setIncidentClassFilter] = useState("all");
   // Object classifiers, for the Class filter's names and which objects they work on.
   const [objectClassifiers, setObjectClassifiers] = useState([]);
-  const [incidentPersonFilter, setIncidentPersonFilter] = useState("all");
+  const [incidentPersonFilter, setIncidentPersonFilter] = useState(personLink?.personId || "all");
   // Percent. The slider moves the draft; the search follows once it settles.
   const [incidentMinConfidence, setIncidentMinConfidence] = useState(0);
   const [confidenceDraft, setConfidenceDraft] = useState(0);
   // Which incidents to list by review mark. The page opens on what is still to look at.
-  const [reviewFilter, setReviewFilter] = useState("unreviewed");
+  const [reviewFilter, setReviewFilter] = useState(personLink ? "all" : "unreviewed");
   // "reviewed" or "unreviewed" while a mark-all is waiting to be confirmed.
   const [bulkReview, setBulkReview] = useState(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [incidentPeople, setIncidentPeople] = useState([]);
   const today = dateKeyForTimeZone(Date.now(), timeZone);
-  const [incidentDay, setIncidentDay] = useState(today);
+  const [incidentDay, setIncidentDay] = useState(personLink?.day && personLink.day <= today ? personLink.day : today);
   // Day view by default. A range lists incidentRangeStart through incidentDay.
   const [incidentRangeStart, setIncidentRangeStart] = useState("");
   const incidentRangeActive = Boolean(incidentRangeStart);

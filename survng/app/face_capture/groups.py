@@ -428,9 +428,32 @@ class FaceGroups:
                     chunk))
             return sorted(events)
 
+    def _summarize_event_faces(self, connection, rows):
+        by_event: dict[int, list[int]] = defaultdict(list)
+        samples: dict[int, list[int]] = defaultdict(list)
+        best_quality: dict[int, float] = {}
+        for face in sorted(rows, key=lambda face: (-face["norm"], face["id"])):
+            group_id = face["group_id"]
+            event_groups = by_event[face["event_id"]]
+            if group_id not in event_groups:
+                event_groups.append(group_id)
+            best_quality.setdefault(group_id, face["norm"])
+            if len(samples[group_id]) < SAMPLE_FACES:
+                samples[group_id].append(face["id"])
+
+        groups = []
+        group_ids = list(samples)
+        for start in range(0, len(group_ids), 500):
+            ids = group_ids[start:start + 500]
+            marks = ",".join("?" * len(ids))
+            groups.extend(self._group_rows(connection, f"g.id in ({marks})", tuple(ids), len(ids), 0))
+        for group in groups:
+            group["incident_faces"] = samples[group["id"]]
+            group["incident_face_quality"] = best_quality[group["id"]]
+        return {"events": {str(event): group_ids for event, group_ids in by_event.items()}, "groups": groups}
+
     def for_events(self, event_ids: list[int]) -> dict[str, Any]:
-        """Who was captured in these events: per event, the groups seen; per group,
-        its person (or suggestion) and best faces in these events."""
+        """Who was captured in these events, with each group's best incident crops first."""
         ids = sorted({int(i) for i in event_ids})[:500]
         if not ids:
             return {"events": {}, "groups": []}
@@ -438,59 +461,33 @@ class FaceGroups:
         with self.store._connect() as connection:
             rows = connection.execute(
                 f"select id, event_id, group_id, norm from face_captures where event_id in ({marks})"
-                " and group_id is not null order by norm desc", ids).fetchall()
-            by_event: dict[int, list[int]] = defaultdict(list)
-            faces: dict[int, list[int]] = defaultdict(list)
-            for face_id, event_id, group_id, _ in rows:
-                if int(group_id) not in by_event[int(event_id)]:
-                    by_event[int(event_id)].append(int(group_id))
-                if len(faces[int(group_id)]) < SAMPLE_FACES:
-                    faces[int(group_id)].append(int(face_id))
-            groups = self._group_rows(
-                connection, f"g.id in ({','.join('?' * len(faces))})", tuple(faces), 500, 0) if faces else []
-        for group in groups:
-            group["incident_faces"] = faces[group["id"]]
-        return {"events": {str(event): group_ids for event, group_ids in by_event.items()}, "groups": groups}
+                " and group_id is not null", ids)
+            return self._summarize_event_faces(connection, rows)
 
     def for_incident(
         self, incident: dict[str, Any], main_size: Any,
     ) -> dict[str, Any]:
-        """``for_events`` for the incident's events, plus which scene object
-        (tracked person) each group's faces were bound to."""
+        """The groups seen throughout the incident and their tracked person bindings."""
         from .binding import bind_faces
 
         event_ids = incident.get("event_ids") or [event.get("id") for event in incident.get("events") or []]
         ids = sorted({int(i) for i in event_ids if i is not None})
-        # A busy incident can hold more events than one lookup takes.
-        events: dict[str, list[int]] = {}
-        groups: dict[int, dict[str, Any]] = {}
-        for start in range(0, len(ids), 500):
-            part = self.for_events(ids[start:start + 500])
-            events.update(part["events"])
-            for group in part["groups"]:
-                seen = groups.get(group["id"])
-                if seen is None:
-                    groups[group["id"]] = group
-                else:
-                    merged = list(dict.fromkeys(seen["incident_faces"] + group["incident_faces"]))
-                    seen["incident_faces"] = merged[:SAMPLE_FACES]
-        found = {"events": events, "groups": list(groups.values())}
+        rows = []
+        with self.store._connect() as connection:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                rows.extend(dict(row) for row in connection.execute(
+                    "select id, event_id, camera_id, captured_epoch, box_json, frame_width, frame_height, group_id, norm"
+                    f" from face_captures where event_id in ({','.join('?' * len(chunk))}) and group_id is not null",
+                    chunk))
+            found = self._summarize_event_faces(connection, rows)
+        bound = bind_faces(rows, incident.get("scene_objects") or [], main_size)
+        group_of = {row["id"]: row["group_id"] for row in rows}
         objects: dict[str, list[int]] = {}
-        if ids:
-            rows = []
-            with self.store._connect() as connection:
-                for start in range(0, len(ids), 500):
-                    chunk = ids[start:start + 500]
-                    rows.extend(dict(row) for row in connection.execute(
-                        "select id, event_id, camera_id, captured_epoch, box_json, frame_width, frame_height, group_id"
-                        f" from face_captures where event_id in ({','.join('?' * len(chunk))}) and group_id is not null",
-                        chunk))
-            bound = bind_faces(rows, incident.get("scene_objects") or [], main_size)
-            group_of = {row["id"]: row["group_id"] for row in rows}
-            for face_id, object_id in bound.items():
-                key = str(object_id)
-                if group_of[face_id] not in objects.setdefault(key, []):
-                    objects[key].append(group_of[face_id])
+        for face_id, object_id in bound.items():
+            key = str(object_id)
+            if group_of[face_id] not in objects.setdefault(key, []):
+                objects[key].append(group_of[face_id])
         return {**found, "objects": objects}
 
     def face_crop_path(self, face_id: int) -> str | None:

@@ -10,6 +10,7 @@ function reviewText(text, timeZone) {
 }
 
 export function IncidentAiReview({ incidentId, revision, timeZone, onReady }) {
+  const [saved, setSaved] = useState(null);
   const [review, setReview] = useState(null);
   const [request, setRequest] = useState(0);
   const handledRequest = useRef(0);
@@ -29,11 +30,15 @@ export function IncidentAiReview({ incidentId, revision, timeZone, onReady }) {
       try {
         const response = await fetch(path, { method, signal: controller.signal });
         if (!response.ok) {
-          if (response.status === 404) { setReview(null); return; }
+          if (response.status === 404) { setReview(null); setSaved(null); return; }
           throw new Error("Request failed");
         }
         const result = await response.json();
         if (controller.signal.aborted) return;
+        const completed = result.status === "ready" ? result : result.previous_review;
+        if (completed?.incident_id === incidentId && completed.summary) {
+          setSaved((previous) => previous && previous.revision > completed.revision ? previous : completed);
+        }
         if (result.status === "available" && result.auto_generate) {
           const remaining = nextAutoAt.current - Date.now();
           if (remaining <= 0) return load("POST");
@@ -48,25 +53,26 @@ export function IncidentAiReview({ incidentId, revision, timeZone, onReady }) {
         if (!controller.signal.aborted) setReview({ status: "failed", revision, message: "Could not load the incident review." });
       }
     }
-    setReview(null);
     void load(manual ? "POST" : "GET");
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [incidentId, revision, request, onReady]);
 
-  if (!review?.status || review.status === "disabled") return null;
-  const ready = review.status === "ready" && (revision == null || review.revision === revision);
-  const pending = review.status === "pending";
+  if (!saved && (!review?.status || review.status === "disabled")) return null;
+  const needsUpdate = saved && saved.revision !== revision;
+  const pending = review?.status === "pending";
+  const message = pending ? "Reviewing incident evidence…" : review?.status === "waiting" ? "Waiting to review updated evidence…" : review?.message;
+  const canGenerate = review && review.status !== "ready" && !["disabled", "skipped", "pending"].includes(review.status);
   return <section className="story-ai-review" aria-label="AI incident review" aria-busy={pending}>
     <h3><Sparkles size={15} aria-hidden="true" />AI incident review</h3>
-    {ready ? <>
-      <p>{reviewText(review.summary, timeZone)}</p>
-      {review.key_events?.length > 0 && <><h4>Sequence of events</h4><ol>{review.key_events.map((event, index) => <li key={index}>{reviewText(event, timeZone)}</li>)}</ol></>}
-      {review.cross_camera && <><h4>Across cameras</h4><p>{reviewText(review.cross_camera, timeZone)}</p></>}
-    </> : <>
-      {pending ? <p role="status">Reviewing incident evidence…</p> : review.status === "waiting" ? <p role="status">Waiting to review updated evidence…</p> : review.message && <p role="status">{review.message}</p>}
-      {!pending && review.status !== "skipped" && <button type="button" onClick={() => setRequest((previous) => previous + 1)}>
-        {["failed", "busy"].includes(review.status) ? "Retry review" : "Generate review"}
-      </button>}
+    {saved && <>
+      {needsUpdate && <p className="story-muted small">Evidence has changed since this review.</p>}
+      <p>{reviewText(saved.summary, timeZone)}</p>
+      {saved.key_events?.length > 0 && <><h4>Sequence of events</h4><ol>{saved.key_events.map((event, index) => <li key={index}>{reviewText(event, timeZone)}</li>)}</ol></>}
+      {saved.cross_camera && <><h4>Across cameras</h4><p>{reviewText(saved.cross_camera, timeZone)}</p></>}
     </>}
+    {message && <p role="status">{message}</p>}
+    {canGenerate && <button type="button" onClick={() => setRequest((previous) => previous + 1)}>
+      {["failed", "busy"].includes(review.status) ? "Retry review" : saved ? "Update review" : "Generate review"}
+    </button>}
   </section>;
 }

@@ -648,6 +648,7 @@ export function StoredTrackVideoOverlay({ videoRef, tracks, coordinateSize, wind
 
 
 function liveActivityLabel(incident) {
+  if (incident.ai_title) return incident.ai_title;
   const labels = incidentLabels(incident).filter((label) => label !== "face");
   if (!labels.length) return incident.speech ? "Speech" : incident.has_objects ? "Activity" : "Motion only";
   const names = labels.slice(0, 2).map((label) => {

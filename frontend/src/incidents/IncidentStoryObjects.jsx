@@ -74,7 +74,7 @@ export function ObjectCards({ objects, selectedId, cameraName, timeZone, identit
   </div>;
 }
 
-export function ObservedObjectsPanel({ timeZone, onReviewReady, incident, detections, cameraName, hidden = false, onAnalysisDetail = null }) {
+export function ObservedObjectsPanel({ children, timeZone, onReviewReady, incident, detections, cameraName, hidden = false, onAnalysisDetail = null }) {
   const establishment = sceneEstablishmentText(incident?.establishment);
   const reviewable = establishment && establishment.status !== "established";
   // The analysis status says what each view is doing; the stored coverage is
@@ -131,6 +131,7 @@ export function ObservedObjectsPanel({ timeZone, onReviewReady, incident, detect
           <td>{confidence === null ? "Unavailable" : `${Math.round(confidence * 100)}%`}</td></tr>;
       })}</tbody>
     </table> : <p>No object detections for this frame.</p>}
+    {children}
     {incident.incident_id && <IncidentAiReview timeZone={timeZone} onReady={onReviewReady} key={incident.incident_id} incidentId={incident.incident_id} revision={incident.revision} />}
     {reviewable ? <h3>{establishment.title}</h3> : null}
     {hasGaps || coverage.length ? <div className="story-chips" ref={chipsRef} tabIndex={-1} role="group" aria-label="Recording analysis">

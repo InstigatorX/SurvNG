@@ -379,37 +379,18 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const titleId = incident?.incident_id;
   const titleRevision = incident?.revision;
   const titleRequest = useRef(null);
-  const [aiTitle, setAiTitle] = useState(null);
+  const [generatedTitle, setGeneratedTitle] = useState(null);
+  const [titleFeedback, setTitleFeedback] = useState(null);
   const applyGeneratedTitle = useCallback((result) => {
     if (result?.status !== "ready" || !result.title || result.incident_id !== titleId ||
         result.current === false || Number(result.revision) !== Number(titleRevision)) return false;
-    setAiTitle({ id: titleId, revision: titleRevision, title: result.title });
+    setGeneratedTitle(result);
+    setTitleFeedback(null);
     return true;
   }, [titleId, titleRevision]);
-  useEffect(() => {
-    setAiTitle(null);
-    if (!titleId) return;
-    const controller = new AbortController();
-    async function restoreTitle() {
-      try {
-        const response = await fetch(`/api/incidents/${encodeURIComponent(titleId)}/title/saved`, { signal: controller.signal });
-        if (response.status === 404) return;
-        if (!response.ok) throw new Error("Saved title unavailable");
-        const result = await response.json();
-        if (controller.signal.aborted || result.status !== "ready" || !result.title ||
-            result.incident_id !== titleId || Number(result.revision) !== Number(titleRevision)) return;
-        setAiTitle((current) => current ?? { id: titleId, revision: titleRevision, title: result.title });
-      } catch {
-        if (!controller.signal.aborted) setAiTitle((current) => current ??
-          { id: titleId, revision: titleRevision, message: "Could not load the saved AI title." });
-      }
-    }
-    void restoreTitle();
-    return () => {
-      controller.abort();
-      titleRequest.current?.abort();
-      titleRequest.current = null;
-    };
+  useEffect(() => () => {
+    titleRequest.current?.abort();
+    titleRequest.current = null;
   }, [currentId, titleId, titleRevision]);
 
   async function generateTitle() {
@@ -417,7 +398,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
     const controller = new AbortController();
     titleRequest.current = controller;
     const scope = { id: titleId, revision: titleRevision };
-    setAiTitle({ ...scope, loading: true });
+    setTitleFeedback({ ...scope, loading: true });
     try {
       const response = await fetch(`/api/incidents/${encodeURIComponent(titleId)}/title`, { signal: controller.signal });
       if (!response.ok) throw new Error("AI title unavailable");
@@ -432,10 +413,10 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
           busy: "AI title service is busy. Try again shortly.",
           pending: "AI title service is busy. Try again shortly.",
         };
-        setAiTitle((current) => current?.title ? current : { ...scope, message: messages[result.status] || "AI title unavailable" });
+        setTitleFeedback({ ...scope, message: messages[result.status] || "AI title unavailable" });
       }
     } catch {
-      if (!controller.signal.aborted) setAiTitle((current) => current?.title ? current : { ...scope, message: "AI title unavailable" });
+      if (!controller.signal.aborted) setTitleFeedback({ ...scope, message: "AI title unavailable" });
     } finally {
       if (titleRequest.current === controller) titleRequest.current = null;
     }
@@ -680,11 +661,17 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const identityNames = notification?.people || (incident?.identities || []).map((item) => item?.name).filter(Boolean);
   // Names from face capture join the incident's own identities.
   const people = [...new Set([...identityNames, ...faceNames])];
-  const builtTitle = incident ? incidentStoryTitle(incident, { cameraName, objects, people, fallback: notification?.summary || "" }) : "";
-  const titleResult = aiTitle?.id === titleId && aiTitle?.revision === titleRevision ? aiTitle : null;
-  const providerTitle = titleResult?.title;
-  const title = providerTitle || builtTitle;
-  const titleAction = titleResult?.loading ? "Generating AI incident title…" : providerTitle ? "AI incident title generated" : "Generate AI incident title";
+  // The first incident payload includes its saved title. A just-completed generation
+  // remains usable while a poll started before that save is still in flight.
+  const useGeneratedTitle = generatedTitle?.incident_id === titleId && generatedTitle?.title &&
+    Number(generatedTitle.revision) >= Number(incident?.ai_title_revision ?? 0);
+  const providerTitle = useGeneratedTitle ? generatedTitle.title : incident?.ai_title;
+  const providerRevision = useGeneratedTitle ? generatedTitle.revision : incident?.ai_title_revision;
+  const titleCurrent = Boolean(providerTitle) && Number(providerRevision) === Number(titleRevision);
+  const titleResult = titleFeedback?.id === titleId && titleFeedback?.revision === titleRevision ? titleFeedback : null;
+  const title = providerTitle || (incident ? incidentStoryTitle(incident, { cameraName, objects, people, fallback: notification?.summary || "" }) : "");
+  const titleAction = titleResult?.loading ? "Generating AI incident title…" : titleCurrent ? "AI incident title generated" :
+    providerTitle ? "Update AI incident title" : "Generate AI incident title";
   const cardNames = cardIdentities(objects, incident?.identities);
   const cameraCount = new Set((incident?.episodes || []).map((episode) => episode.camera_id).concat(incident?.episodes?.length ? [] : [incident?.camera_id])).size;
   const crumbDay = Number.isFinite(startEpoch) ? dayLabel(startEpoch, zone) : "";
@@ -766,9 +753,9 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                     : <><a href={appUrl("/incidents")}>Incidents</a><span aria-hidden="true"> / </span><span>{crumbDay}</span></>}
                 </nav>
                 <div className="story-title-row">
-                  <h1 ref={titleRef} tabIndex={-1} title={providerTitle ? `AI-worded title. Built-in: ${builtTitle}` : undefined}>{title}</h1>
+                  <h1 ref={titleRef} tabIndex={-1}>{title}</h1>
                   {titleId && <button type="button" className="story-title-ai" aria-label={titleAction} title={providerTitle || titleResult?.loading ? titleAction : "Generate a title using scene facts and available incident images"}
-                    disabled={Boolean(titleResult?.loading || providerTitle)} onClick={generateTitle}>
+                    disabled={Boolean(titleResult?.loading || titleCurrent)} onClick={generateTitle}>
                     <Sparkles size={15} aria-hidden="true" />
                   </button>}
                 </div>
@@ -856,9 +843,12 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   onAnalysisDetail={(detail) => {
                     // A read that started before a correction must not put the old evidence back.
                     if (detail && !(Number(detail.revision) < Number(incidentRevisionRef.current || 0))) updateIncident(detail, currentId);
-                  }} />
+                  }}>
+                  <IncidentPeople key={currentId} day={day} incidentId={incident.incident_id || currentId} eventIds={incident.event_ids || (incident.events || []).map((event) => event.id)} revision={incident.revision} onNames={setFaceNames} onObjects={setFaceObjects} />
+                </ObservedObjectsPanel>
               </aside>
-              <IncidentSections expanded={expandedSection} onExpand={setExpandedSection} key={currentId} count={objects.length} sightingsHeadingRef={sightingsHeadingRef}
+              <IncidentSections speech={incident.speech && <IncidentSpeechPanel incident={incident} timeZone={zone} />}
+                expanded={expandedSection} onExpand={setExpandedSection} key={currentId} count={objects.length} sightingsHeadingRef={sightingsHeadingRef}
                 onClear={selected ? () => {
                   selectObject(null);
                   sightingsHeadingRef.current?.focus({ preventScroll: true });
@@ -891,10 +881,6 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
             </div>
           </div>
 
-          <section className="story-more">
-            <IncidentPeople incidentId={incident.incident_id || currentId} eventIds={incident.event_ids || (incident.events || []).map((event) => event.id)} revision={incident.revision} onNames={setFaceNames} onObjects={setFaceObjects} />
-            {incident.speech ? <details><summary><ChevronRight size={14} aria-hidden="true" />Speech</summary><IncidentSpeechPanel incident={incident} timeZone={zone} /></details> : null}
-          </section>
         </>}
   </main>;
 }

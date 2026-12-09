@@ -38,10 +38,15 @@ def test_scene_and_candidate_images_and_metadata_are_distinguishable_and_cached(
     images.cross_camera_available = True
     images.cross_camera_context = [CANDIDATE, {**CANDIDATE, "camera": "Porch"}]
     expected = {**RESULT, "incident_id": "example", "revision": 3, "status": "ready"}
-    assert service.generate(SCENE, None, {}, images) == expected
+    scene = {**SCENE, "identities": [{"name": "Morgan", "status": "confirmed"}],
+             "scene_objects": [{**SCENE["scene_objects"][0], "classifications": [
+                 {"classifier_name": "Uniform", "label": "Courier", "status": "automatic"}]}]}
+    assert service.generate(scene, None, {}, images) == expected
     assert service.generate(SCENE, None, {}, lambda: pytest.fail("read cached images")) == expected
     assert service.status("example", 4)["status"] == "available"
     (facts, jpegs), = provider.calls
+    assert facts["incident_people"] == [{"name": "Morgan", "status": "confirmed"}]
+    assert facts["objects"][0]["classifications"] == [{"classifier": "Uniform", "label": "Courier", "status": "automatic"}]
     assert jpegs == [b"incident", b"candidate"]
     assert facts["frames"][1] == CANDIDATE
     assert facts["cross_camera_candidates"] == images.cross_camera_context
@@ -158,6 +163,22 @@ def test_routes_gate_generation_read_cache_resolve_revision_and_honor_opt_in(tmp
     assert missing.value.status_code == 404
     config.enabled = False
     assert post(incident_id) == read(incident_id) == generated
+
+    scene = store.scene_incident(incident_id)
+    corrected = store.correct_scene_incident(incident_id, scene["revision"], {
+        "operation": "label", "object_id": scene["scene_objects"][0]["id"], "label": "visitor",
+    })
+    assert corrected["ai_title"] == generated["title"]
+    assert read(incident_id)["status"] == "disabled"
+    assert read(incident_id)["previous_review"] == generated
+    assert title_endpoint(incident_id)["current"] is False
+    config.enabled = True
+    refresh = read(incident_id)
+    assert refresh["status"] == "available" and refresh["auto_generate"]
+    assert refresh["previous_review"] == generated
+    updated = post(incident_id)
+    assert updated["revision"] == corrected["revision"]
+    assert read(incident_id) == updated and "previous_review" not in updated
     assert required_api_scope("POST", "/api/incidents/example/ai-review") == "read"
     assert required_api_scope("POST", "/api/incidents/example/ai-review/reset") == "admin"
     # Retiring the last event also retires the stored review. A warm result

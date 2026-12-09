@@ -61,11 +61,12 @@ export function SlidingPanel({ id, open, children, className = "" }) {
   </div>;
 }
 
-export function IncidentSections({ expanded, onExpand, count, sightingsHeadingRef, onClear, anchorEventId, cameraNameById, timeZone, selectedEventId, onSelect, evidenceFrames, selectedEvidenceSrc, onSelectEvidence, children }) {
+export function IncidentSections({ speech, expanded, onExpand, count, sightingsHeadingRef, onClear, anchorEventId, cameraNameById, timeZone, selectedEventId, onSelect, evidenceFrames, selectedEvidenceSrc, onSelectEvidence, children }) {
   const id = useId();
   const matchProps = { anchorEventId, cameraNameById, timeZone, selectedEventId, onSelect };
   const noEvent = <p className="story-muted small">No event is available for matching.</p>;
   const sections = [
+    ...(speech ? [{ key: "speech", label: "Speech", content: speech }] : []),
     { key: "sightings", label: `Sightings (${count})`, content: children },
     { key: "cross-camera", label: "Cross camera", content: anchorEventId ? <CrossCameraTracePanel {...matchProps} /> : noEvent },
     { key: "matches", label: "Matches", content: anchorEventId ? <RelatedAppearanceIncidents {...matchProps} headingHidden /> : noEvent },

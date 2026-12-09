@@ -1102,7 +1102,8 @@ class EventStoreSceneMixin:
         # Gallery media can advance an event without changing scene membership.
         # Include every member's monotonic evidence/media counters in the key.
         signature_sql = (
-            "select i.revision,coalesce(sum(e.evidence_revision),0),coalesce(sum(e.scene_media_revision),0) "
+            "select i.revision,coalesce(sum(e.evidence_revision),0),coalesce(sum(e.scene_media_revision),0),"
+            "(select revision from scene_ai_artifacts where incident_id=i.id and kind='title') "
             "from scene_incidents i left join scene_episodes p on p.incident_id=i.id "
             "left join scene_event_membership m on m.episode_id=p.id "
             "left join events e on e.id=m.event_id where i.id=? group by i.id"
@@ -1161,7 +1162,11 @@ class EventStoreSceneMixin:
     def _scene_payload(self, conn, incident_id):
         from ..incident_presenter import _event_row, _incident_row
         incident_id = self._scene_resolve(conn,incident_id)
-        incident = conn.execute("select * from scene_incidents where id=?",(incident_id,)).fetchone()
+        incident = conn.execute(
+            "select i.*, json_extract(t.content_json,'$.title') ai_title, t.revision ai_title_revision "
+            "from scene_incidents i left join scene_ai_artifacts t on t.incident_id=i.id and t.kind='title' "
+            "where i.id=?", (incident_id,),
+        ).fetchone()
         if not incident:
             return None
         episodes = conn.execute("select * from scene_episodes where incident_id=? order by start_epoch,id",(incident_id,)).fetchall()
@@ -1270,6 +1275,7 @@ class EventStoreSceneMixin:
                        start_at=_iso(incident["start_epoch"]),end_at=_iso(incident["end_epoch"]),start_epoch=incident["start_epoch"],last_epoch=incident["end_epoch"],
                        duration_seconds=incident["end_epoch"]-incident["start_epoch"],event_ids=[r["id"] for r in rows],
                        camera_ids=cameras,scene_objects=scene_objects,episodes=episode_payloads,labels=labels,zones=zones,has_objects=bool(scene_objects),
+                       ai_title=incident["ai_title"], ai_title_revision=incident["ai_title_revision"],
                        summary=_incident_display_summary(scene_objects),
                        continuity_uncertain=bool(uncertain_labels),activity=activity,coverage=coverage,alert_decisions=alerts,identities=identities,
                        object_classes=object_classes)
@@ -1406,33 +1412,34 @@ class EventStoreSceneMixin:
             return dict(row) if row else None
 
     @staticmethod
-    def _current_ai_artifact(conn, incident_id, revision, kind):
+    def _read_ai_artifact(conn, incident_id, revision, kind, include_previous=False):
         row = conn.execute(
-            "select a.content_json, t.content_json as title_json "
+            "select a.content_json, a.revision, t.content_json as title_json "
             "from scene_ai_artifacts a join scene_incidents i on i.id=a.incident_id "
             "left join scene_ai_artifacts t on a.kind='review' and t.kind='title' "
             "and t.incident_id=a.incident_id and t.revision=a.revision "
-            "where a.incident_id=? and a.kind=? and a.revision=? and i.revision=a.revision and i.state!='merged'",
-            (incident_id, kind, revision),
+            "where a.incident_id=? and a.kind=? and i.revision=? and i.state!='merged' "
+            "and (a.revision=i.revision or ?)",
+            (incident_id, kind, revision, include_previous),
         ).fetchone()
         if row is None:
             return None
         content = json.loads(row["content_json"])
         # Older saved reviews had a separate disclaimer and could predate any title.
         content.pop("limitations", None)
-        result = {"incident_id": incident_id, "revision": revision, "status": "ready", **content}
+        result = {"incident_id": incident_id, "revision": row["revision"], "status": "ready", **content}
         if kind == "title":
-            result["current"] = True
+            result["current"] = row["revision"] == revision
         elif row["title_json"]:
             result["title"] = json.loads(row["title_json"])["title"]
         return result
 
-    def incident_ai_artifact(self, incident_id, revision, kind):
-        """Return a saved title or review only for the current, canonical revision."""
+    def incident_ai_artifact(self, incident_id, revision, kind, include_previous=False):
+        """Read the current result, or the last saved result when explicitly requested."""
         with self._connect() as conn:
             conn.execute("begin")
             canonical = self._scene_resolve(conn, incident_id)
-            return self._current_ai_artifact(conn, canonical, revision, kind)
+            return self._read_ai_artifact(conn, canonical, revision, kind, include_previous)
 
     def save_incident_ai_artifact(self, incident_id, revision, kind, result):
         """Publish completed output only if its original scene still owns that revision."""
@@ -1458,7 +1465,7 @@ class EventStoreSceneMixin:
                 [(output_kind, json.dumps(content, ensure_ascii=False), incident_id, revision)
                  for output_kind, content in outputs],
             )
-            return self._current_ai_artifact(conn, incident_id, revision, kind)
+            return self._read_ai_artifact(conn, incident_id, revision, kind)
 
     def scene_incident_metadata(self, event_ids):
         """Return canonical incident metadata for events without expanding scenes."""
@@ -1782,7 +1789,9 @@ class EventStoreSceneMixin:
                 return []
             placeholders=",".join("?"*len(ids))
             incidents={row["id"]:row for row in conn.execute(
-                f"select id,revision,start_epoch,end_epoch from scene_incidents where id in ({placeholders})", ids)}
+                "select i.id,i.revision,i.start_epoch,i.end_epoch,json_extract(t.content_json,'$.title') ai_title,"
+                "t.revision ai_title_revision from scene_incidents i left join scene_ai_artifacts t "
+                f"on t.incident_id=i.id and t.kind='title' where i.id in ({placeholders})", ids)}
             episode_rows=conn.execute(
                 f"select incident_id,camera_id from scene_episodes where incident_id in ({placeholders}) order by start_epoch,id",
                 ids).fetchall()
@@ -1899,6 +1908,8 @@ class EventStoreSceneMixin:
             cards.append({
                 "id":incident_id,
                 "incident_id":incident_id,
+                "ai_title":incident["ai_title"],
+                "ai_title_revision":incident["ai_title_revision"],
                 "revision":int(incident["revision"] or 0),
                 "schema_version":3,
                 "camera_id":str(

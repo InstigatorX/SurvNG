@@ -339,3 +339,21 @@ def test_merging_groups_confirms_no_one_and_removing_a_face_does(setup):
     groups.name_group(first, "Person A")
     groups.merge_groups(second, first)
     assert all(row["auto_identified"] for row in groups.identity_observations([1, 2]))
+
+
+def test_incident_representatives_rank_only_captures_in_its_events_across_batches(setup):
+    store, groups = setup
+    _capture(store, groups, 1, _face(ALICE, norm=14))
+    _capture(store, groups, 501, _face(ALICE, norm=22))
+    _capture(store, groups, 502, _face(BOB, norm=19))
+    _capture(store, groups, 503, _face(ALICE, norm=30))  # belongs to another incident
+    with store._connect() as connection:
+        faces = dict(connection.execute("select event_id, id from face_captures").fetchall())
+    for group in groups.groups("unnamed")["groups"]:
+        groups.name_group(group["id"], "Sam")
+    found = groups.for_incident({"event_ids": list(range(1, 503))}, lambda _: None)
+    ranked = sorted(found["groups"], key=lambda group: group["incident_face_quality"], reverse=True)
+    assert [g["person_name"] for g in ranked] == ["Sam", "Sam"]
+    assert [(g["incident_face_quality"], g["incident_faces"]) for g in ranked] == [
+        (22, [faces[501], faces[1]]), (19, [faces[502]]),
+    ]

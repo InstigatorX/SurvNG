@@ -66,7 +66,7 @@ def test_off_by_default_and_without_ai_features():
     assert provider.calls == []
 
 
-def test_facts_carry_scene_wording_but_no_identities_or_ids():
+def test_facts_carry_scene_wording_but_no_unverified_names_or_ids():
     facts = incident_title_facts(incident(), NAMES)
     assert facts["cameras"] == ["Front Driveway", "Front Door"]
     assert facts["objects"][0]["seen"][1] == {"camera": "Front Door", "from_second": 47, "to_second": 102, "state": "moving", "zones": ["Entry"]}
@@ -74,6 +74,34 @@ def test_facts_carry_scene_wording_but_no_identities_or_ids():
     encoded = json.dumps(facts)
     for private in ("Alex", "incident-a", "object-1", "episode-1", "driveway\""):
         assert private not in encoded
+
+
+def test_title_prompt_uses_resolved_object_classes_and_accepted_incident_names():
+    scene = incident(identities=[
+        {"name": "Morgan", "status": "automatic", "identity_id": 717},
+        {"name": "Morgan", "status": "confirmed", "identity_id": 717},
+        {"name": "Jamie", "status": "automatic", "identity_id": 719},
+        {"name": "Suggested name", "status": "possible"},
+        {"name": "Unknown Person 37", "status": "unknown"},
+    ])
+    scene["detector_labels"] = ["person", "cat", "dog"]
+    scene["scene_objects"][1]["label"] = "Cat"  # Corrected from dog to another detector class.
+    scene["scene_objects"][0]["classifications"] = [
+        {"classifier_name": "Uniform", "label": "Courier", "status": "automatic", "value": "uniform:courier"},
+        {"classifier_name": "Team", "label": "Visitor", "status": "confirmed"},
+    ]
+    provider = Provider(["Courier approaches the front door"])
+    IncidentTitleGenerator(provider_factory=provider).title(scene, ON, NAMES)
+    facts, = provider.calls
+    assert facts["incident_people"] == [{"name": "Morgan", "status": "confirmed"}, {"name": "Jamie", "status": "automatic"}]
+    assert facts["objects"][0]["classifications"] == [
+        {"classifier": "Uniform", "label": "Courier", "status": "automatic"},
+        {"classifier": "Team", "label": "Visitor", "status": "confirmed"},
+    ]
+    assert facts["objects"][1]["label"] == "cat"
+    assert "classifications" not in facts["objects"][1]
+    assert all(word not in json.dumps(facts) for word in ["Suggested name", "Unknown Person", "uniform:courier", "identity_id"])
+    assert "Morgan" not in json.dumps(facts["objects"])
 
 
 def test_title_is_cached_per_revision_and_reworded_at_most_once_a_minute():

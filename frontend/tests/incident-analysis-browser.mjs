@@ -26,6 +26,8 @@ try {
   const review = { incident_id: incident.incident_id, revision: 1, status: "ready", title: "Person pauses at the gate latch", summary: "A person approaches the gate at 2026-10-03T12:00:00Z.",
     key_events: ["At 2026-10-03T12:00:04Z the person pauses by the latch."], cross_camera: "A driveway view at 2026-10-03T11:59:58Z is a possible match.",
     limitations: "The gate hides the end of the path." };
+  incident.ai_title = review.title;
+  incident.ai_title_revision = review.revision;
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/ai-review")) {
@@ -57,13 +59,15 @@ try {
   // A desktop link to one incident opens the gallery's preview, which never admits optional work.
   await page.goto(`${origin}/incidents?incident_id=scene-1`);
   const preview = page.getByRole("dialog", { name: "Incident preview" });
-  await preview.waitFor();
+  await preview.getByRole("heading", { name: `${review.title} · Gate` }).waitFor();
   await page.waitForTimeout(300);
   assert.equal(posts, 0, "desktop incident preview never admits optional work");
   await page.keyboard.press("Escape");
   await preview.waitFor({ state: "detached" });
   assert.equal(new URL(page.url()).search, "", "closing a linked preview leaves the plain gallery address");
 
+  delete incident.ai_title;
+  delete incident.ai_title_revision;
   status = "queued";
   await page.evaluate(() => localStorage.setItem("survng.timeZone", "America/Los_Angeles"));
   await page.goto(`${origin}/incidents/incident-scene-1`);

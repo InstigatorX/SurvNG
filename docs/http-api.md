@@ -123,8 +123,8 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET, POST | `/api/incidents/{incident_id}/analysis` | Analysis state; `POST ?start=true` starts analysis of a view that never had any (read) |
 | POST | `/api/incidents/{incident_id}/corrections` | Per-object correction with `expected_revision` (admin) |
 | GET | `/api/incidents/{incident_id}/title` | AI-worded title, when enabled |
-| GET | `/api/incidents/{incident_id}/title/saved` | Read the saved title for the current incident revision without calling the provider |
-| GET | `/api/incidents/{incident_id}/ai-review` | Review availability or saved review for this incident revision |
+| GET | `/api/incidents/{incident_id}/title/saved` | Read the latest saved title and its evidence revision without calling the provider |
+| GET | `/api/incidents/{incident_id}/ai-review` | Review availability or saved review for the current revision. After an evidence change, `previous_review` contains the last saved analysis while a new review is available or pending |
 | POST | `/api/incidents/{incident_id}/ai-review` | Generate and save the incident review and title together using available evidence and cross-camera context |
 | GET | `/api/incidents/review-queue` | Incidents awaiting review |
 | GET, PUT | `/api/incidents/{incident_id}/review` | Review verdict: `reviewed`, `keep`, `nothing_here` or null (admin to set) |

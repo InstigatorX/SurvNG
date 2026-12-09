@@ -131,13 +131,21 @@ function sightingsToggle(page) {
 }
 
 async function storyChecks(width) {
-  const page = await browser.newPage({ viewport: { width, height: 900 } });
+  const page = await browser.newPage({ viewport: { width, height: 900 }, isMobile: width < 500, hasTouch: width < 500 });
   page.setDefaultTimeout(10000);
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   let incident = storyIncident();
   const queue = queueFor(incident.incident_id);
   const verdicts = [], corrections = [];
+  let savedReview = { incident_id: incident.incident_id, revision: incident.revision, status: "ready",
+    title: "Visitor steps out of the car at the front door", summary: "A visitor leaves the car and walks up to the entrance." };
+  incident.ai_title = savedReview.title;
+  incident.ai_title_revision = savedReview.revision;
+  let releaseReview;
+  const reviewRefresh = new Promise((resolve) => { releaseReview = resolve; });
+  let finishGeneration;
+  const generation = new Promise((resolve) => { finishGeneration = resolve; });
   const cameraOf = new Map(incident.scene_objects.flatMap((object) => object.observations.map((item) => [item.id, item.camera_id])));
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
@@ -148,6 +156,13 @@ async function storyChecks(width) {
       const id = decodeURIComponent(path.split("/").pop());
       return route.fulfill({ json: { incident: id === incident.incident_id ? incident : { ...storyIncident(), id, incident_id: id }, notification: { state: "complete", revision: incident.revision }, camera_name: "Front Driveway" } });
     }
+    if (path.includes("/face-captures/by-incident/")) return route.fulfill({ json: { groups: [
+      { id: 11, person_id: 7, person_name: "Alex", incident_faces: [51, 52], incident_face_quality: 21 },
+      { id: 12, person_id: 7, person_name: "Alex", incident_faces: [53, 54], incident_face_quality: 39 },
+      { id: 13, person_id: 8, person_name: "Ignored", ignored: true, incident_faces: [55] },
+      { id: 14, person_name: null, incident_faces: [56] },
+    ] } });
+    if (path.endsWith("/face-captures/53/image")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
     if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: queue });
     if (path.endsWith("/review")) {
       const id = decodeURIComponent(path.match(/incidents\/([^/]+)\/review$/)[1]);
@@ -155,6 +170,19 @@ async function storyChecks(width) {
       const item = queue.items.find((candidate) => candidate.incident_id === id);
       if (item) item.verdict = body.verdict;
       return route.fulfill({ json: { incident_id: item?.incident_id, verdict: body.verdict } });
+    }
+    if (path.endsWith("/ai-review") && path.includes(incident.incident_id)) {
+      if (incident.revision === savedReview.revision) return route.fulfill({ json: savedReview });
+      await reviewRefresh;
+      if (route.request().method() === "POST") {
+        await generation;
+        savedReview = { ...savedReview, revision: incident.revision, title: "Visitor passes a cat near the entrance",
+          summary: "The visitor approaches the entrance while a cat is visible nearby." };
+        incident.ai_title = savedReview.title;
+        incident.ai_title_revision = savedReview.revision;
+        return route.fulfill({ json: savedReview });
+      }
+      return route.fulfill({ json: { status: "available", revision: incident.revision, previous_review: savedReview } });
     }
     if (path.endsWith("/corrections")) {
       const body = route.request().postDataJSON(); corrections.push(body);
@@ -179,8 +207,28 @@ async function storyChecks(width) {
   const base = `${origin}/survng/incidents/${incident.incident_id}`;
   await page.goto(base);
   // 1 · Open: best frame, full strength, nothing selected.
-  await page.getByRole("heading", { level: 1, name: "Car arrives, person walks to Front Door" }).waitFor();
-  const titleButton = page.getByRole("button", { name: "Generate AI incident title" });
+  await page.getByRole("heading", { level: 1, name: savedReview.title }).waitFor();
+  await page.getByText(savedReview.summary).waitFor();
+  const namedPeople = page.locator(".story-side-pane").getByRole("region", { name: "People in this incident" });
+  const person = namedPeople.getByRole("button", { name: "Alex", exact: true });
+  await person.waitFor();
+  assert.equal(await namedPeople.getByRole("button").count(), 1);
+  assert.equal(await namedPeople.locator("img").count(), 1);
+  assert.match(await person.locator("img").getAttribute("src"), /face-captures\/53\/image$/);
+  assert.ok(await namedPeople.evaluate(section => section.previousElementSibling.matches(".story-object-scores")));
+  await person.click();
+  const actions = namedPeople.getByRole("navigation", { name: "Actions for Alex" });
+  const link = actions.getByRole("link", { name: "Find more incidents" });
+  const target = new URL(await link.getAttribute("href"), origin);
+  assert.equal(target.pathname, "/survng/incidents");
+  assert.equal(target.searchParams.get("person_id"), "7");
+  assert.match(target.searchParams.get("day"), /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(await actions.getByRole("link", { name: "Open People page" }).getAttribute("href"), "/survng/people");
+  const popupBounds = await actions.boundingBox();
+  assert.ok(popupBounds.x >= 0 && popupBounds.x + popupBounds.width <= width + 1, "person actions fit the viewport");
+  await page.keyboard.press("Escape");
+  await actions.waitFor({ state: "hidden" });
+  const titleButton = page.getByRole("button", { name: "AI incident title generated" });
   const circle = await titleButton.evaluate((button) => {
     const { width, height } = button.getBoundingClientRect();
     return [width, height, getComputedStyle(button).borderRadius];
@@ -227,8 +275,16 @@ async function storyChecks(width) {
   const detectionRows = page.locator(".story-object-scores tbody tr");
   await detectionRows.first().waitFor();
   assert.ok(await page.locator(".story-object-scores :is(th, td)").evaluateAll(
-    cells => cells.every(cell => getComputedStyle(cell).textAlign === "center"),
-  ), "object names, confidence scores and their headings are centered");
+    cells => cells.every(cell => {
+      const style = getComputedStyle(cell);
+      return style.verticalAlign === "middle" && style.textAlign === (cell.cellIndex === 0 ? "left" : "right");
+    }),
+  ), "object labels align left and confidence scores align right, both vertically centered");
+  assert.ok(await detectionRows.evaluateAll(rows => rows.every(row => {
+    const label = row.querySelector(".story-frame-object-label").getBoundingClientRect();
+    const bounds = row.getBoundingClientRect();
+    return Math.abs((label.top + label.bottom - bounds.top - bounds.bottom) / 2) <= 1;
+  })), "object labels and icons sit in the vertical middle of each row");
   assert.deepEqual(await detectionRows.allTextContents(), ["Car82%", "Person82%"]);
   assert.equal(await detectionRows.locator("svg").count(), 2, "each frame detection has its object icon");
   assert.match(await page.locator(".story-chips").innerText(), /Side Yard analysis pending/);
@@ -289,6 +345,18 @@ async function storyChecks(width) {
   await page.getByLabel("New label").fill("cat");
   await page.getByRole("button", { name: "Save label" }).click();
   await page.getByText("Label corrected.").waitFor();
+  assert.ok(await page.getByText(savedReview.summary).isVisible(), "the saved AI review stays visible while corrected evidence loads");
+  assert.ok(await page.getByRole("heading", { level: 1, name: savedReview.title }).isVisible());
+  releaseReview();
+  await page.getByRole("button", { name: "Update review" }).waitFor();
+  assert.ok(await page.getByText(savedReview.summary).isVisible());
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the correction and saved analysis fit the viewport");
+  await page.getByRole("button", { name: "Update review" }).click();
+  await page.getByText("Reviewing incident evidence…").waitFor();
+  assert.ok(await page.getByText(savedReview.summary).isVisible(), "regeneration keeps the previous review readable");
+  finishGeneration();
+  await page.getByText("The visitor approaches the entrance while a cat is visible nearby.").waitFor();
+  await page.getByRole("heading", { level: 1, name: savedReview.title }).waitFor();
   assert.deepEqual(corrections.at(-1), { expected_revision: 7, operation: "label", object_id: "object-dog", label: "cat" });
   await page.locator(".story-card", { hasText: "Person" }).click();
   await page.getByRole("button", { name: "Correct this object" }).click();
@@ -306,7 +374,7 @@ async function storyChecks(width) {
   // 5 · Review mode: one bar, verdicts by key, then the next undecided incident.
   await page.getByRole("button", { name: "Review mode" }).click();
   assert.match(page.url(), /review=1/);
-  const reviewBar = page.getByRole("region", { name: "Review" });
+  const reviewBar = page.getByRole("region", { name: "Review", exact: true });
   await reviewBar.waitFor();
   assert.match(await reviewBar.innerText(), /21 left/);
   assert.match(await page.locator(".story-crumb").innerText(), /5 of 25/);
@@ -328,7 +396,7 @@ async function storyChecks(width) {
   await page.waitForFunction(() => document.activeElement?.matches(".story-heading h1"));
   assert.match(await page.title(), /SurvNG$/);
   assert.equal(await sections.locator('button[aria-expanded="true"]').count(), 0, "a new incident starts with its sections collapsed");
-  await page.getByRole("region", { name: "Review" }).waitFor();
+  await page.getByRole("region", { name: "Review", exact: true }).waitFor();
   await page.keyboard.press("j");
   await atUrl(/incident-q-6\?review=1/);
   assert.equal(verdicts.length, 1);
@@ -337,7 +405,7 @@ async function storyChecks(width) {
   await page.goBack();
   await atUrl(/incident-q-6/);
   await page.getByRole("button", { name: "Exit review" }).click();
-  assert.equal(await page.getByRole("region", { name: "Review" }).count(), 0);
+  assert.equal(await page.getByRole("region", { name: "Review", exact: true }).count(), 0);
   await page.keyboard.press("e");
   await page.waitForTimeout(300);
   assert.equal(verdicts.length, 1);
@@ -362,9 +430,12 @@ async function titleChecks() {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
     if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
-    if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: ongoing ? "active" : "complete" }, camera_name: "Front Driveway" } });
-    if (path.endsWith("/incident-story-1/title/saved")) {
-      return route.fulfill({ json: saved?.revision === incident.revision ? saved : { status: "available" } });
+    if (path.includes("/incidents/notification/")) return route.fulfill({ json: {
+      incident: { ...incident, ai_title: saved?.title, ai_title_revision: saved?.revision },
+      notification: { state: ongoing ? "active" : "complete" }, camera_name: "Front Driveway" } });
+    if (path.endsWith("/ai-review") && saved && saved.revision < incident.revision) {
+      return route.fulfill({ json: { incident_id: incident.incident_id, revision: incident.revision, status: "available",
+        previous_review: { ...saved, summary: "The visitor walked from the driveway to the entrance." } } });
     }
     if (path.endsWith("/incident-story-1/title")) {
       if (reply.json?.status === "ready") saved = reply.json;
@@ -383,20 +454,31 @@ async function titleChecks() {
   await generate.click();
   await heading(aiTitle).waitFor();
   assert.equal(requestCount, 1);
-  assert.match(await heading(aiTitle).getAttribute("title"), /Built-in: Car arrives, person walks to Front Door/);
+  assert.equal(await heading(aiTitle).getAttribute("title"), null);
+  await page.addInitScript(() => {
+    window.incidentHeadings = [];
+    new MutationObserver(() => {
+      const title = document.querySelector(".story-title-row h1")?.textContent;
+      if (title) window.incidentHeadings.push(title);
+    }).observe(document, { childList: true, subtree: true, characterData: true });
+  });
 
   await page.reload();
   await heading(aiTitle).waitFor();
   assert.equal(requestCount, 1, "reopening restores the saved title without requesting generation");
+  assert.deepEqual(await page.evaluate(() => [...new Set(window.incidentHeadings)]), [aiTitle], "first paint uses the saved incident title");
 
   incident.revision++;
   ongoing = true;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await heading(builtTitle).waitFor();
   await page.getByText("Ongoing", { exact: true }).waitFor();
-  assert.equal(requestCount, 1, "new evidence restores the built-in title without a provider call");
+  assert.ok(await heading(aiTitle).isVisible(), "new evidence keeps the last saved title");
+  await page.reload();
+  await page.getByText("The visitor walked from the driveway to the entrance.").waitFor();
+  assert.ok(await page.getByRole("button", { name: "Update review" }).isVisible(), "reopening after correction restores the previous review");
   reply = { json: ready() };
-  await generate.click();
+  await page.getByRole("button", { name: "Update AI incident title" }).click();
+  await page.getByRole("button", { name: "AI incident title generated", exact: true }).waitFor();
   await heading(aiTitle).waitFor();
   assert.equal(requestCount, 2, "a reviewer can request a title for the ongoing revision");
 
@@ -436,7 +518,7 @@ async function viewerChecks() {
   });
   await page.goto(`${origin}/survng/incidents/incident-story-1?review=1`);
   await page.getByRole("heading", { level: 1, name: "Car arrives, person walks to Front Door" }).waitFor();
-  assert.equal(await page.getByRole("region", { name: "Review" }).count(), 0);
+  assert.equal(await page.getByRole("region", { name: "Review", exact: true }).count(), 0);
   assert.equal(await page.getByRole("button", { name: /Review mode|Exit review/ }).count(), 0);
   await sightingsToggle(page).click();
   await page.locator(".story-card", { hasText: "Dog" }).click();
@@ -637,7 +719,7 @@ async function reviewLayoutChecks() {
   await checkDesktopColumns();
   async function checkTallViewport() {
     assert.equal(await page.getByRole("link", { name: "Open in the incident list" }).count(), 0);
-    const section = await page.locator(".story-more").boundingBox();
+    const section = await page.locator(".story-layout").boundingBox();
     const spaceBelow = 1440 - (section.y + section.height);
     assert.ok(spaceBelow >= 0 && spaceBelow <= 48, `collapsed evidence controls should leave at most 48 px of bottom space, got ${spaceBelow}`);
     const before = await page.locator(".story-frame").boundingBox();
@@ -646,13 +728,19 @@ async function reviewLayoutChecks() {
     await page.getByText(/Evidence images \(/).click();
   }
   await checkTallViewport();
-  incident.speech = { segments: 1 };
+  incident.speech = { segments: 1, windows: [{ camera_id: incident.camera_id, start_at: incident.start_at, end_at: incident.end_at }] };
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await page.getByText("Speech", { exact: true }).waitFor();
+  const speech = page.locator(".story-sections").getByRole("button", { name: "Speech", exact: true });
+  await speech.waitFor();
+  assert.deepEqual((await page.locator(".story-section-header h2").allTextContents()).slice(0, 2), ["Speech", "Sightings (3)"]);
+  assert.equal(await speech.getAttribute("aria-expanded"), "false");
   await checkTallViewport();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.evaluate(() => window.scrollTo(0, 0));
+  await speech.click();
+  await page.getByRole("region", { name: "Speech during this incident" }).waitFor();
   await sightingsToggle(page).click();
+  assert.equal(await speech.getAttribute("aria-expanded"), "false");
   await page.waitForFunction(() => {
     const card = document.querySelector(".story-card").getBoundingClientRect();
     const bottomNav = document.querySelector(".mobile-workspace-nav").getBoundingClientRect();
@@ -870,6 +958,9 @@ async function checkHudGeometry(frame) {
   assert.ok(Math.abs(tools.top - bounds.top - 7) <= 1 && Math.abs(bounds.right - tools.right - 9) <= 1,
     "still and playback HUDs share the top-right inset");
   assert.ok(tools.bottom <= media.top, "the HUD sits above the image");
+  if (await frame.page().evaluate(() => matchMedia("(max-width: 760px)").matches)) {
+    assert.ok(media.height >= 180, "wrapped mobile controls leave space for the still image and playback");
+  }
   const info = controls.find((control) => control.label === "Technical details");
   assert.ok(Math.abs(bounds.right - info.right - 9) <= 1 && Math.abs(bounds.bottom - info.bottom - 9) <= 1,
     "technical details sits at the lower-right HUD inset");

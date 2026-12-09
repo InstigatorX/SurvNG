@@ -148,6 +148,18 @@ try {
   assert.equal(await pane.getByRole("checkbox", { name: "Alex" }).count(), 1);
   assert.equal(peopleQueries.at(-1).camera_id, "front-door");
   assert.equal(peopleQueries.at(-1).day, addDays(today, -1));
+  // A person link opens their incidents, including reviewed ones, on the source incident's day.
+  const linkedDay = addDays(today, -2);
+  searches.length = 0;
+  await page.goto(`${origin}/incidents?person_id=7&day=${linkedDay}`);
+  await tiles.first().waitFor();
+  assert.equal(searches[0].person_id, "7");
+  assert.equal(searches[0].day, linkedDay);
+  assert.equal(searches[0].review, undefined);
+  assert.equal(searches[0].event_type, "all");
+  assert.equal(await pane.getByRole("checkbox", { name: "Alex" }).isChecked(), true);
+  await page.getByLabel("Incident day").fill(addDays(today, -1));
+  await settle(search => search.day === addDays(today, -1) && search.person_id === "7");
   assert.deepEqual(errors, []);
   console.log("Incident range: day view by default, range with headings, presets, arrows, widening, open a day, narrowed zones and people passed");
 } finally {

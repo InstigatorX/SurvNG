@@ -130,11 +130,12 @@
 .story-context { border: 1px solid transparent; border-radius: inherit; }
 .story-context h2 { margin: 0; font-size: var(--text-sm); font-weight: 600; }
 .story-object-scores { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
-.story-object-scores th, .story-object-scores td { padding: 4px 0; text-align: center; font-weight: 500; }
+.story-object-scores th, .story-object-scores td { padding: 4px 0; vertical-align: middle; text-align: left; font-weight: 500; }
 .story-object-scores thead th { color: var(--muted); font-size: var(--text-xs); }
 .story-object-scores tbody tr { border-top: 1px solid var(--line); }
+.story-object-scores tr > :last-child { text-align: right; }
 .story-object-scores td { font-variant-numeric: tabular-nums; }
-.story-frame-object-label { display: inline-flex; align-items: center; gap: 6px; }
+.story-frame-object-label { display: flex; align-items: center; gap: 6px; }
 .story-frame-object-label svg { flex: none; }
 .story-object-scores th[scope="row"] { overflow-wrap: anywhere; }
 .story-context[hidden] { display: none; }
@@ -204,16 +205,8 @@
 .story-error { color: var(--story-bad-ink) !important; }
 .story-link, .story-link-button { align-self: flex-start; color: var(--story-info-ink); font-size: var(--text-sm); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; }
 
-.story-more { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
-.story-more > details { background: var(--panel-solid); border: 1px solid var(--line); border-radius: 6px; padding: 4px 12px; }
-.story-more > details[open] { padding-bottom: 12px; }
-.story-more > details > summary { cursor: pointer; font-weight: 600; font-size: var(--text-sm); min-height: 28px; display: flex; align-items: center; gap: 6px; list-style: none; }
-.story-more > details > summary::-webkit-details-marker { display: none; }
-.story-more > details > summary > svg { flex: none; }
-.story-more > details[open] > summary > svg { transform: rotate(90deg); }
 .story-sections .incident-detail-frames,
 .story-sections .incident-related-grid { grid-template-columns: repeat(auto-fill, min(100%, var(--incident-thumbnail-width, clamp(220px, 18vw, 260px)))); gap: 12px; }
-.story-more .incident-scene-panel { margin-top: 12px; }
 .story-analysis-stats { display: grid; gap: 8px; max-width: 560px; }
 .story-sections .incident-related { display: grid; gap: 6px; }
 .story-sections .incident-related-head:has(h3.sr-only):not(:has(button)) { display: none; }
@@ -228,7 +221,7 @@
 @media (max-width: 760px) {
   .story-frame-hud { grid-template-columns: minmax(0, 1fr); }
   .story-frame-tools { grid-row: 1; }
-  .story-frame.playing { aspect-ratio: auto; max-height: none; grid-template-rows: auto clamp(180px, 32dvh, 360px); }
+  .story-frame { aspect-ratio: auto; max-height: none; grid-template-rows: auto clamp(180px, 32dvh, 360px); }
   .story-frame-tools :is(.incident-analysis-modes button, [aria-label="Show zones"], [aria-label="Hide zones"], [aria-label="Download snapshot"]) { width: var(--hud-control-height); padding: 0; }
   .story-frame-tools :is(.incident-analysis-modes button, [aria-label="Show zones"], [aria-label="Hide zones"], [aria-label="Download snapshot"]) > span { display: none; }
 }
@@ -254,12 +247,10 @@
 .incident-story-page .incident-detail-notice { margin: 12px 0 0; }
 
 @media (min-width: 900px) {
-  .incident-story-page:has(.story-more > :first-child) { --story-more-reserve: 74px; }
-  .incident-story-page:has(.story-more > :nth-child(2)) { --story-more-reserve: 120px; }
   .story-layout {
     --story-available-height: max(370px, calc(100dvh - var(--topbar-height, 58px) - var(--story-top-height, 80px) - 12px));
     /* Grow on tall screens once there is room for the collapsed disclosures. */
-    --story-workspace-height: max(min(var(--story-available-height), 790px), calc(var(--story-available-height) - var(--story-more-reserve, 28px)));
+    --story-workspace-height: max(min(var(--story-available-height), 790px), calc(var(--story-available-height) - 28px));
     grid-template-columns: minmax(0, 1fr) clamp(248px, 22%, 320px);
     grid-template-rows: minmax(0, 1fr);
     grid-template-areas: "frame pane";
@@ -285,6 +276,5 @@
   .story-nav-button span, .story-wide-label, .story-verdict kbd { display: none; }
   .story-review-progress { flex: 1 1 100%; }
   .story-verdict, .story-verdict.reviewed { flex: 1 1 0; height: 38px; font-size: var(--text-xs); }
-  .story-frame { max-height: 32dvh; }
   .story-switched { white-space: normal; text-align: center; max-width: 80%; }
 }

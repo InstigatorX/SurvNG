@@ -110,11 +110,15 @@
 /* Faces on incidents */
 .incident-face-names { display: inline-flex; gap: 0.25rem; flex-wrap: wrap; }
 .incident-face-name { display: inline-flex; gap: 0.2rem; align-items: center; padding: 0.05rem 0.4rem; border-radius: 999px; background: rgba(46, 125, 50, 0.85); color: #fff; font-size: 0.75rem; }
-.incident-people { display: grid; gap: 0.5rem; margin-top: 0.75rem; }
-.incident-people-group { display: grid; gap: 0.35rem; padding: 0.5rem; border: 1px solid rgba(127, 127, 127, 0.25); border-radius: 8px; }
-.incident-people-faces { display: flex; gap: 3px; }
-.incident-people-faces img { width: 3.2rem; height: 4rem; object-fit: cover; border-radius: 4px; }
-.incident-people-name { display: inline-flex; gap: 0.3rem; align-items: center; font-weight: 600; }
-.incident-people-unnamed { display: grid; gap: 0.35rem; }
-.incident-people-unnamed button { justify-self: start; display: inline-flex; gap: 0.3rem; align-items: center; }
+.incident-people { display: grid; gap: 4px; border-top: 1px solid var(--line); padding-top: 8px; }
+.incident-people ul { list-style: none; margin: 0; padding: 0; }
+.incident-person-button { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 44px; padding: 3px 0; background: transparent; border: 0; color: var(--text); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.incident-person-button img { width: 36px; height: 40px; object-fit: cover; border-radius: 4px; }
+.incident-person-button:hover span { text-decoration: underline; }
+.incident-person-actions { padding: 4px; max-width: calc(100vw - 16px); border: 1px solid var(--line); border-radius: 6px; background: var(--panel-solid); color: var(--text); box-shadow: 0 4px 16px #0003; }
+@supports (position-area: bottom) {
+  .incident-person-actions { position-area: bottom span-right; position-try-fallbacks: flip-block, flip-inline; inset: auto; margin: 2px 0; justify-self: start; }
+}
+.incident-person-actions a { display: flex; align-items: center; min-height: 44px; padding: 0 10px; color: inherit; border-radius: 4px; text-decoration: none; }
+.incident-person-actions a:is(:hover, :focus-visible) { background: var(--panel-soft); }
 .people-visits li .people-visit-links { display: inline-flex; gap: 0.6rem; align-items: center; }
