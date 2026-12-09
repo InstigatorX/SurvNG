@@ -243,6 +243,9 @@ _SLOW_SITE_FIELDS = (
     "count", "total_ms", "max_ms", "last_ms", "last_at_epoch_seconds",
     "max_write_lock_ms", "last_write_lock_ms",
     "max_statements_ms", "last_statements_ms",
+    "max_statement_calls", "last_statement_calls",
+    "max_episode_lookup_calls", "last_episode_lookup_calls",
+    "max_episode_lookup_ms", "last_episode_lookup_ms",
     "max_slowest_statement_ms", "last_slowest_statement_ms",
     "max_commit_ms", "last_commit_ms",
 )

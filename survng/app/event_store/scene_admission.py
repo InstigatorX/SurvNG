@@ -599,12 +599,13 @@ class EventStoreSceneAdmissionMixin:
             captured = sample.get("captured_epoch")
             if captured is None:
                 continue
-            episodes = conn.execute(
+            episodes = conn.profiled_fetchall(
+                "episode_lookup",
                 "select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
                 "where i.state!='unconfirmed' and p.camera_id=? and p.boundary_locked=0 "
                 "and p.start_epoch<=? and p.last_activity_epoch+?>=?",
                 (row["camera_id"], captured, DEFAULT_INCIDENT_GAP_SECONDS, captured),
-            ).fetchall()
+            )
             for episode in episodes:
                 anchor = conn.execute(
                     "select e.* from events e join scene_event_membership m on m.event_id=e.id "
