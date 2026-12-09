@@ -22,8 +22,21 @@ try {
   const event = { id: 41, camera_id: "gate", created_at: "2026-10-03T12:00:00Z", labels: ["person"], objects: [{ label: "person", confidence: .8 }], snapshot_path: "cover.webp" };
   const incident = { ...event, id: "scene-1", incident_id: "scene-1", revision: 1, summary: "Person at Gate.", representative_event_id: 41, event_ids: [41], events: [event], has_objects: true, start_epoch: 1791028800, last_epoch: 1791028810, start_at: event.created_at, end_at: "2026-10-03T12:00:10Z", episodes: [{ id: "ep-1", camera_id: "gate", start_at: event.created_at, end_at: "2026-10-03T12:00:10Z", event_ids: [41] }] };
   let status = "deferred", posts = 0, statusError = false;
+  let autoReview = false, aiEnabled = true, reviewPosts = 0, cached = false, pendingOnce = false;
+  const review = { incident_id: incident.incident_id, revision: 1, status: "ready", title: "Person pauses at the gate latch", summary: "A person approaches the gate at 2026-10-03T12:00:00Z.",
+    key_events: ["At 2026-10-03T12:00:04Z the person pauses by the latch."], cross_camera: "A driveway view at 2026-10-03T11:59:58Z is a possible match.",
+    limitations: "The gate hides the end of the path." };
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/ai-review")) {
+      if (pendingOnce && route.request().method() === "GET") {
+        pendingOnce = false;
+        return route.fulfill({ json: { status: "pending", revision: 1 } });
+      }
+      if (route.request().method() === "POST") { reviewPosts++; cached = true; }
+      return route.fulfill({ json: aiEnabled && cached ? review :
+        { status: aiEnabled ? "available" : "disabled", auto_generate: autoReview, revision: 1 } });
+    }
     if (path.endsWith("/analysis")) {
       if (route.request().method() === "POST") { posts++; status = "queued"; }
       return route.fulfill({ status: statusError ? 503 : 200, json: { mode: "on_demand", enabled: true, status, episodes: [{ episode_id: "ep-1", camera_id: "gate", status }], remaining: 1 } });
@@ -52,10 +65,38 @@ try {
   assert.equal(new URL(page.url()).search, "", "closing a linked preview leaves the plain gallery address");
 
   status = "queued";
+  await page.evaluate(() => localStorage.setItem("survng.timeZone", "America/Los_Angeles"));
   await page.goto(`${origin}/incidents/incident-scene-1`);
   // The incident page says each view's state on its chips, with no second status line.
   await page.locator(".story-chip", { hasText: "Gate analysis queued" }).waitFor();
   assert.equal(await page.getByText("Extra details queued", { exact: true }).count(), 0);
+  const aiPanel = page.getByRole("region", { name: "AI incident review" });
+  await aiPanel.getByRole("button", { name: "Generate review" }).waitFor();
+  assert.equal(reviewPosts, 0);
+  await aiPanel.getByRole("button", { name: "Generate review" }).click();
+  await aiPanel.getByText(/approaches the gate at .*5:00:00 AM PDT/).waitFor();
+  assert.equal(await aiPanel.getByText(/5:00:04 AM PDT.*pauses by the latch/).isVisible(), true);
+  assert.equal(await aiPanel.getByText(/driveway view at .*4:59:58 AM PDT/).isVisible(), true);
+  await page.getByRole("heading", { name: review.title, level: 1 }).waitFor();
+  assert.equal(await aiPanel.getByText(review.limitations).count(), 0);
+  assert.equal(await aiPanel.getByRole("heading", { name: "Evidence limits" }).count(), 0);
+  assert.equal(reviewPosts, 1);
+  await page.evaluate(() => localStorage.setItem("survng.timeZone", "America/Chicago"));
+  await page.reload();
+  await aiPanel.getByText(/approaches the gate at .*7:00:00 AM CDT/).waitFor();
+  assert.equal(reviewPosts, 1, "a cached review opens without another generation");
+  autoReview = true;
+  pendingOnce = true;
+  cached = false;
+  await page.reload();
+  await aiPanel.getByText(/approaches the gate at .*7:00:00 AM CDT/).waitFor();
+  await page.getByRole("heading", { name: review.title, level: 1 }).waitFor();
+  assert.equal(reviewPosts, 2, "automatic review runs when enabled");
+  aiEnabled = false;
+  const disabled = page.waitForResponse((response) => response.url().endsWith("/ai-review"));
+  await page.reload();
+  await disabled;
+  assert.equal(await aiPanel.count(), 0);
   const play = page.getByRole("button", { name: "Play incident", exact: true });
   assert.equal(await play.isEnabled(), true, "analysis never disables playback");
   await play.click();

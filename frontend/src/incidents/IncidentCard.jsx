@@ -42,7 +42,7 @@ import {
   incidentLabels,
 } from "../shared/evidence.jsx";
 import { IncidentRecordingPlayer, incidentRecordingBounds } from "./IncidentRecordingPlayer.jsx";
-import { ReplayAnalysisControls } from "./IncidentReplayAnalysis.jsx";
+import { ReplayAnalysisControls, ReplayAnalysisStats } from "./IncidentReplayAnalysis.jsx";
 import { RelatedAppearanceIncidents } from "./RelatedIncidents.jsx";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
@@ -915,7 +915,8 @@ export function IncidentInspector({ open = false, incident, faceEvent, searchEve
       <section className="incident-replay-analysis">
         <h3>Replay analysis</h3>
         <ReplayAnalysisControls tracking={incidentTracking} analysisMode={analysisMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
-          analysisStats={analysisStats} timeZone={timeZone} onAnalysisModeChange={onAnalysisModeChange} onDepthLayerChange={onDepthLayerChange} />
+          onAnalysisModeChange={onAnalysisModeChange} onDepthLayerChange={onDepthLayerChange} />
+        <ReplayAnalysisStats tracking={incidentTracking} analysisMode={analysisMode} analysisStats={analysisStats} timeZone={timeZone} />
       </section>
       {analysisPanel ? <section className="incident-inspector-extra-analysis">
         {analysisPanel}

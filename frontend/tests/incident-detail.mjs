@@ -19,13 +19,6 @@ const server = createServer(async (req, res) => {
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
-// The storyline starts closed; these checks cover it open unless they say otherwise.
-const plainPage = browser.newPage.bind(browser);
-browser.newPage = async (options) => {
-  const page = await plainPage(options);
-  await page.addInitScript(() => { if (!sessionStorage.getItem("storyline-default")) localStorage.setItem("survng.incidentStoryline", "open"); });
-  return page;
-};
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800"><rect width="1280" height="800" fill="#30483d"/></svg>';
 
 // Legacy notification-only incident: no scene objects or episodes, people from faces.
@@ -47,6 +40,9 @@ async function legacyChecks(width) {
     if (path.endsWith("/incidents/search")) return route.fulfill({ json: { items: [detail.incident], total: 1, facets: { camera_ids: ["front-door"], labels: ["person"], zones: ["Porch"] } } });
     if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: { items: [{ incident_id: "incident-front-door-41", verdict: null }], total: 1, remaining: 1 } });
     if (path.includes("/incidents/notification/")) return route.fulfill({ status, json: detail });
+    if (path.endsWith("/preview.jpg") && Number(new URL(route.request().url()).searchParams.get("epoch")) === detail.incident.last_epoch) {
+      return route.fulfill({ status: 404 });
+    }
     if (path.endsWith("/snapshot.jpg") || path.endsWith("/thumbnail.jpg") || path.endsWith("/preview.jpg")) return route.fulfill({ status: imageFailure ? 404 : 200, contentType: "image/svg+xml", body: imageFailure ? "" : svg });
     if (path.endsWith("/event-clip/settings")) return route.fulfill({ json: { before_seconds: 5, after_seconds: 5 } });
     return route.fulfill({ status: 404, json: {} });
@@ -73,19 +69,29 @@ async function legacyChecks(width) {
   assert.ok(await page.locator(".app-shell .topbar").count(), "the detail page sits inside the workspace shell");
   assert.equal(await page.getByRole("link", { name: "Live view" }).getAttribute("href"), "/survng/?camera=front-door");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-  assert.match(await page.locator(".story-aside").innerText(), /Motion only/);
+  await page.getByText("No object detections for this frame.").waitFor();
   assert.ok(await page.getByRole("button", { name: "Previous" }).isDisabled());
   await page.getByText("Evidence images (4)").click();
   const frames = page.locator(".incident-detail-frame");
   assert.equal(await frames.count(), 4);
   await frames.nth(1).click();
-  const viewer = page.getByRole("dialog", { name: "Evidence image viewer" });
-  await viewer.waitFor();
-  assert.match(await viewer.locator("img").getAttribute("src"), /events\/41\//);
-  await viewer.getByRole("button", { name: "Next", exact: true }).click();
-  assert.match(await viewer.locator("img").getAttribute("src"), /recordings\/preview/);
-  await page.keyboard.press("Escape");
-  assert.equal(await viewer.count(), 0);
+  const mainFrame = page.getByRole("region", { name: "Incident evidence" });
+  const savedFrame = mainFrame.locator('.story-frame-image img[src*="/events/41/"]:visible');
+  await savedFrame.waitFor();
+  assert.equal(await savedFrame.getAttribute("src"), await frames.nth(1).locator("img").getAttribute("src"));
+  assert.equal(await frames.nth(1).getAttribute("aria-pressed"), "true");
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  const fallbackFrame = frames.nth(2).locator('img[src*="/events/42/thumbnail.jpg"]');
+  await frames.nth(2).scrollIntoViewIfNeeded();
+  await fallbackFrame.waitFor();
+  await frames.nth(2).click();
+  const shownFallback = mainFrame.locator('.story-frame-image img[src*="/events/42/thumbnail.jpg"]:visible');
+  await shownFallback.waitFor();
+  assert.equal(await shownFallback.getAttribute("src"), await fallbackFrame.getAttribute("src"));
+  assert.equal(await frames.nth(2).getAttribute("aria-pressed"), "true");
+  assert.equal(await frames.nth(1).getAttribute("aria-pressed"), "false");
+  await mainFrame.getByRole("button", { name: "Original Incident" }).click();
+  assert.equal(await frames.nth(2).getAttribute("aria-pressed"), "false");
   const play = page.getByRole("button", { name: "Play incident" });
   const box = await play.boundingBox();
   assert.ok(box.height >= 40);
@@ -106,6 +112,8 @@ async function legacyChecks(width) {
   detail.notification.revision++;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await page.locator(".story-frame").getByText("Image unavailable").waitFor();
+  await frames.nth(2).scrollIntoViewIfNeeded();
+  await frames.nth(2).getByText("Image unavailable").waitFor();
   status = 404;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await page.getByRole("heading", { name: "Incident unavailable" }).waitFor();
@@ -118,6 +126,10 @@ async function legacyChecks(width) {
 }
 
 // The storyboard incident through the five approved states.
+function sightingsToggle(page) {
+  return page.locator(".story-sections").getByRole("button", { name: /^Sightings/ });
+}
+
 async function storyChecks(width) {
   const page = await browser.newPage({ viewport: { width, height: 900 } });
   page.setDefaultTimeout(10000);
@@ -125,12 +137,11 @@ async function storyChecks(width) {
   page.on("pageerror", (error) => errors.push(error.message));
   let incident = storyIncident();
   const queue = queueFor(incident.incident_id);
-  const verdicts = [], corrections = [], requests = [];
+  const verdicts = [], corrections = [];
   const cameraOf = new Map(incident.scene_objects.flatMap((object) => object.observations.map((item) => [item.id, item.camera_id])));
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
-    requests.push(`${route.request().method()} ${path}`);
     if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
     if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
     if (path.includes("/incidents/notification/")) {
@@ -169,18 +180,58 @@ async function storyChecks(width) {
   await page.goto(base);
   // 1 · Open: best frame, full strength, nothing selected.
   await page.getByRole("heading", { level: 1, name: "Car arrives, person walks to Front Door" }).waitFor();
+  const titleButton = page.getByRole("button", { name: "Generate AI incident title" });
+  const circle = await titleButton.evaluate((button) => {
+    const { width, height } = button.getBoundingClientRect();
+    return [width, height, getComputedStyle(button).borderRadius];
+  });
+  assert.deepEqual(circle, width < 500 ? [44, 44, "50%"] : [28, 28, "50%"], "the AI title button renders as a small circle");
   assert.match(await page.locator(".story-meta").innerText(), /1 min 42 s · 3 cameras/);
-  assert.equal(await page.getByRole("heading", { name: "Sightings (3)" }).count(), 1);
+  const sections = page.locator(".story-sections");
+  assert.deepEqual(await sections.locator("button[aria-expanded]").allTextContents(), ["Sightings (3)", "Cross camera", "Matches", "Evidence images (4)"]);
+  assert.equal(await sections.locator('button[aria-expanded="true"]').count(), 0);
+  if (width === 1440) {
+    const toggle = sightingsToggle(page);
+    const panel = page.locator(".story-section-panel").first();
+    for (const opening of [true, false]) {
+      const sizes = await toggle.evaluate(async (button) => {
+        const body = document.getElementById(button.getAttribute("aria-controls"));
+        const start = body.clientHeight;
+        button.click();
+        await Promise.resolve();
+        const slide = body.getAnimations().find((animation) => animation.transitionProperty === "grid-template-rows");
+        slide.pause();
+        slide.currentTime = slide.effect.getTiming().duration / 2;
+        const middle = body.clientHeight;
+        slide.finish();
+        return [start, middle, body.clientHeight];
+      });
+      const [start, middle, end] = sizes;
+      assert.ok(opening ? start < middle && middle < end : start > middle && middle > end,
+        `panel height should animate through an intermediate size: ${sizes}`);
+    }
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await toggle.click();
+    assert.equal(await panel.evaluate((element) => element.getAnimations().length), 0);
+    await toggle.click();
+    assert.equal(await panel.evaluate((element) => element.clientHeight), 0);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+  }
+  await sightingsToggle(page).click();
   assert.equal(await page.getByText("Not recognized", { exact: false }).count(), 0);
   assert.match(await page.locator(".story-frame-chips").innerText(), /Front Driveway[\s\S]*Best frame/);
   assert.equal(await page.locator(".story-box").count(), 2);
-  assert.equal(await page.locator(".story-bar.dimmed, .story-card.dimmed, .story-box.dimmed").count(), 0);
-  assert.deepEqual(await page.locator(".story-lane-name").allInnerTexts(), ["Front Driveway", "Front Door", "Side Yard"]);
-  assert.equal(await page.locator(".story-bar.vehicle.stationary").count(), 1);
-  assert.equal(await page.locator(".story-bar.uncertain").count(), 1);
-  assert.deepEqual(await page.locator(".story-card-title").allInnerTexts(), ["Person", "Car", "Dog uncertain"]);
-  await page.getByRole("heading", { name: "Why this is an incident" }).waitFor();
-  assert.match(await page.locator(".story-chips").innerText(), /^Met alert criteria · Person in Entry\s+Side Yard analysis pending$/);
+  assert.equal(await page.locator(".story-card.dimmed, .story-box.dimmed").count(), 0);
+  assert.deepEqual(await page.locator(".story-card-title").allInnerTexts(), ["Car", "Person", "Dog uncertain"]);
+  await page.getByRole("heading", { name: "Observed objects" }).waitFor();
+  const detectionRows = page.locator(".story-object-scores tbody tr");
+  await detectionRows.first().waitFor();
+  assert.ok(await page.locator(".story-object-scores :is(th, td)").evaluateAll(
+    cells => cells.every(cell => getComputedStyle(cell).textAlign === "center"),
+  ), "object names, confidence scores and their headings are centered");
+  assert.deepEqual(await detectionRows.allTextContents(), ["Car82%", "Person82%"]);
+  assert.equal(await detectionRows.locator("svg").count(), 2, "each frame detection has its object icon");
+  assert.match(await page.locator(".story-chips").innerText(), /Side Yard analysis pending/);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   // Shortcuts are review-mode only.
   await page.keyboard.press("e");
@@ -195,40 +246,45 @@ async function storyChecks(width) {
   await page.locator(".story-card", { hasText: "Person" }).click();
   await page.getByRole("heading", { name: "Person · path across cameras" }).waitFor();
   assert.equal(await page.locator(".story-card.dimmed").count(), 2);
-  assert.equal(await page.locator(".story-bar.person:not(.dimmed)").count(), 2);
   assert.equal(await page.locator(".story-box.vehicle.dimmed").count(), 1);
   assert.match(await page.locator(".story-frame-chips").innerText(), /Following Person/);
   assert.equal(await page.locator(".story-path li.active").innerText().then((text) => text.includes("Front Driveway")), true);
-  // 3 · Follow: a bar on another camera moves the frame there and says so.
-  const doorBar = page.locator(".story-lane").nth(1).locator(".story-bar").first();
-  await doorBar.scrollIntoViewIfNeeded();
-  const bar = await doorBar.boundingBox();
-  await page.mouse.click(bar.x + bar.width * 0.25, bar.y + bar.height / 2);
-  await page.getByRole("status").filter({ hasText: "Switched from Front Driveway" }).waitFor();
-  assert.match(await page.locator(".story-frame-chips").innerText(), /Front Door/);
-  // The clicked moment lies between analysed frames: the person stays marked, as an estimate.
-  await page.locator(".story-box.person.estimated").waitFor();
-  assert.match(await page.locator(".story-box.person.estimated").innerText(), /Person · estimated/);
-  assert.match(await page.locator(".story-frame-chips").innerText(), /Following Person/);
-  assert.match(await page.locator(".story-path li.active").innerText(), /Front Door/);
+  // 3 · Follow the selected person from the first camera on their path.
+  // Supply decoded-frame timestamps explicitly so this fixture needs no media codec.
+  await page.evaluate(() => {
+    localStorage.setItem("survng.recordingTransport", "original");
+    HTMLVideoElement.prototype.requestVideoFrameCallback = function(callback) {
+      window.presentIncidentFrame = (time) => callback(performance.now(), { mediaTime: time });
+      return 1;
+    };
+    HTMLVideoElement.prototype.cancelVideoFrameCallback = () => { window.presentIncidentFrame = null; };
+  });
+  await page.route("**/recordings/segment.mp4?**", () => {});
+  const windowRequested = page.waitForRequest((request) => request.url().includes("/cameras/front-driveway/recordings/window"));
   await page.getByRole("button", { name: "Follow Person" }).click();
-  await page.locator(".story-frame .incident-recording-player").waitFor();
-  // Follow starts from the moment pinned on the storyline (Front Door), not the first camera.
-  await page.waitForFunction(() => document.querySelector(".story-frame .incident-recording-player")?.dataset.cameraId === "front-door");
-  assert.ok(requests.some((item) => item.includes("/cameras/front-door/recordings/window")));
-  // A bar click during playback re-targets the player to that camera.
-  const driveway = page.locator(".story-lane").nth(0).locator(".story-bar.person");
-  await driveway.scrollIntoViewIfNeeded();
-  const drivewayBar = await driveway.boundingBox();
-  await page.mouse.click(drivewayBar.x + drivewayBar.width * 0.5, drivewayBar.y + drivewayBar.height / 2);
+  await windowRequested;
   await page.waitForFunction(() => document.querySelector(".story-frame .incident-recording-player")?.dataset.cameraId === "front-driveway");
   assert.equal(await page.locator(".story-frame-chip.strong").innerText(), "Front Driveway");
+  await page.waitForFunction(() => typeof window.presentIncidentFrame === "function");
+  const segmentStart = Number(new URL(await page.locator(".story-frame video[src]").getAttribute("src"), origin).searchParams.get("epoch"));
+  await page.evaluate((time) => window.presentIncidentFrame(time), BASE + 30.5 - segmentStart);
+  await detectionRows.filter({ hasText: "Car82%" }).waitFor();
+  assert.equal(await detectionRows.count(), 2);
+  const score = incident.scene_objects.find((object) => object.id === "object-car").observations.find((item) => item.id === "obs-cover-car");
+  score.confidence = .83;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await detectionRows.filter({ hasText: "Car83%" }).waitFor();
+  score.confidence = .82;
+  await page.evaluate((time) => window.presentIncidentFrame(time), BASE + 31 - segmentStart);
+  await page.getByText("No object detections for this frame.").waitFor();
   await page.getByRole("button", { name: "Close playback" }).click();
   // 4 · Correct the uncertain object.
   await page.locator(".story-card", { hasText: "Dog" }).click();
   await page.getByRole("heading", { name: "Correct this object" }).waitFor();
   assert.match(await page.locator(".story-frame-chips").innerText(), /Side Yard[\s\S]*Only supporting image/);
   assert.equal(await page.locator(".story-box.uncertain").count(), 1);
+  await detectionRows.filter({ hasText: "Dog41%" }).waitFor();
+  assert.equal(await detectionRows.count(), 1, "only the dog is observed on the side-yard image");
   await page.getByRole("button", { name: "Change label" }).click();
   await page.getByLabel("New label").fill("cat");
   await page.getByRole("button", { name: "Save label" }).click();
@@ -245,8 +301,8 @@ async function storyChecks(width) {
   assert.equal(await page.locator(".story-card[aria-pressed=true]").innerText().then((text) => text.startsWith("Car")), true);
   assert.equal(await page.locator(".story-card.dimmed").count(), 1);
   await page.locator(".story-card", { hasText: "Car" }).click();
-  await page.getByRole("heading", { name: "Why this is an incident" }).waitFor();
-  assert.equal(await page.locator(".story-card.dimmed, .story-bar.dimmed").count(), 0);
+  await page.getByRole("heading", { name: "Observed objects" }).waitFor();
+  assert.equal(await page.locator(".story-card.dimmed").count(), 0);
   // 5 · Review mode: one bar, verdicts by key, then the next undecided incident.
   await page.getByRole("button", { name: "Review mode" }).click();
   assert.match(page.url(), /review=1/);
@@ -271,6 +327,7 @@ async function storyChecks(width) {
   assert.deepEqual(verdicts, [["incident-story-1", "reviewed"]]);
   await page.waitForFunction(() => document.activeElement?.matches(".story-heading h1"));
   assert.match(await page.title(), /SurvNG$/);
+  assert.equal(await sections.locator('button[aria-expanded="true"]').count(), 0, "a new incident starts with its sections collapsed");
   await page.getByRole("region", { name: "Review" }).waitFor();
   await page.keyboard.press("j");
   await atUrl(/incident-q-6\?review=1/);
@@ -288,70 +345,78 @@ async function storyChecks(width) {
   await page.close();
 }
 
-// Optional provider title: shown when ready; the built-in title otherwise.
+// Generating a title is an explicit action, including while the incident is ongoing.
 async function titleChecks() {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  let reply = { status: 200, json: { incident_id: "incident-story-1", status: "ready", title: "Car pulls in and a person walks to the front door", revision: 7, current: true } };
-  const titleRequests = [];
+  const incident = storyIncident();
+  const builtTitle = "Car arrives, person walks to Front Door";
+  const aiTitle = "Car pulls in and a person walks to the front door";
+  const ready = () => ({ incident_id: incident.incident_id, status: "ready", title: aiTitle, revision: incident.revision, current: true });
+  let reply = { json: ready() };
+  let saved = null;
+  let requestCount = 0;
   let ongoing = false;
-  let reviseTo = null;
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
     if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
-    if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident: { ...storyIncident(), ...(reviseTo ? { revision: reviseTo } : {}) }, notification: { state: ongoing ? "active" : "complete" }, camera_name: "Front Driveway" } });
-    if (path.endsWith("/incident-story-1/title")) { titleRequests.push(path); return route.fulfill(reply); }
+    if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: ongoing ? "active" : "complete" }, camera_name: "Front Driveway" } });
+    if (path.endsWith("/incident-story-1/title/saved")) {
+      return route.fulfill({ json: saved?.revision === incident.revision ? saved : { status: "available" } });
+    }
+    if (path.endsWith("/incident-story-1/title")) {
+      if (reply.json?.status === "ready") saved = reply.json;
+      requestCount++;
+      return route.fulfill(reply);
+    }
     return route.fulfill({ json: {} });
   });
   const url = `${origin}/survng/incidents/incident-story-1`;
+  const heading = (name) => page.getByRole("heading", { level: 1, name, exact: true });
+  const generate = page.getByRole("button", { name: "Generate AI incident title", exact: true });
   await page.goto(url);
-  await page.getByRole("heading", { level: 1, name: "Car pulls in and a person walks to the front door" }).waitFor();
-  assert.match(await page.locator(".story-heading h1").getAttribute("title"), /Built-in: Car arrives, person walks to Front Door/);
-  reply = { status: 200, json: { incident_id: "incident-story-1", status: "failed", title: null, reason: "provider_failed", message: "AI title unavailable" } };
-  await page.goto(url);
-  await page.getByRole("heading", { level: 1, name: "Car arrives, person walks to Front Door" }).waitFor();
-  await page.getByText("· AI title unavailable").waitFor();
-  reply = { status: 200, json: { incident_id: "incident-story-1", status: "disabled", title: null } };
-  await page.goto(url);
-  await page.getByRole("heading", { level: 1, name: "Car arrives, person walks to Front Door" }).waitFor();
-  assert.equal(await page.getByText("AI title unavailable").count(), 0);
-  // A completed incident that reopens goes back to the built-in title.
-  reply = { status: 200, json: { incident_id: "incident-story-1", status: "ready", title: "Car pulls in and a person walks to the front door", revision: 7, current: true } };
-  await page.goto(url);
-  await page.getByRole("heading", { level: 1, name: "Car pulls in and a person walks to the front door" }).waitFor();
+  await heading(builtTitle).waitFor();
+  await generate.waitFor();
+  assert.equal(requestCount, 0, "opening an incident does not request a title");
+  await generate.click();
+  await heading(aiTitle).waitFor();
+  assert.equal(requestCount, 1);
+  assert.match(await heading(aiTitle).getAttribute("title"), /Built-in: Car arrives, person walks to Front Door/);
+
+  await page.reload();
+  await heading(aiTitle).waitFor();
+  assert.equal(requestCount, 1, "reopening restores the saved title without requesting generation");
+
+  incident.revision++;
   ongoing = true;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await page.getByRole("heading", { level: 1, name: "Car arrives, person walks to Front Door" }).waitFor();
-  // When it settles again with new evidence, the old wording does not come back.
-  ongoing = false;
-  reviseTo = 8;
-  reply = { status: 500, json: {} };
-  const settledRequests = titleRequests.length;
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  // Wait until the settled page has asked again (and been refused).
-  for (let attempt = 0; attempt < 50 && titleRequests.length <= settledRequests; attempt += 1) await page.waitForTimeout(100);
-  assert.ok(titleRequests.length > settledRequests, "the settled incident asked for a new wording");
-  await page.waitForTimeout(200);
-  assert.equal(await page.getByText("Car pulls in and a person walks to the front door").count(), 0);
-  reviseTo = null;
-  ongoing = true;
-  // A growing incident keeps the built-in title and does not ask for an AI one.
-  await page.waitForTimeout(500);
-  const before = titleRequests.length;
-  reply = { status: 200, json: { incident_id: "incident-story-1", status: "ready", title: "Should not show", revision: 7, current: true } };
-  await page.goto(url);
-  await page.getByRole("heading", { level: 1, name: "Car arrives, person walks to Front Door" }).waitFor();
-  await page.waitForTimeout(500);
-  assert.equal(titleRequests.length, before);
-  ongoing = false;
-  reply = { status: 500, json: {} };
-  await page.goto(url);
-  await page.getByRole("heading", { level: 1, name: "Car arrives, person walks to Front Door" }).waitFor();
-  // The title request follows the incident load; give the last one time to arrive.
-  for (let attempt = 0; attempt < 50 && titleRequests.length < before + 1; attempt += 1) await page.waitForTimeout(100);
-  assert.ok(titleRequests.length >= before + 1);
+  await heading(builtTitle).waitFor();
+  await page.getByText("Ongoing", { exact: true }).waitFor();
+  assert.equal(requestCount, 1, "new evidence restores the built-in title without a provider call");
+  reply = { json: ready() };
+  await generate.click();
+  await heading(aiTitle).waitFor();
+  assert.equal(requestCount, 2, "a reviewer can request a title for the ongoing revision");
+
+  saved = null;
+  for (const [response, message] of [
+    [{ json: { status: "disabled" } }, "AI incident titles are disabled."],
+    [{ json: { status: "busy" } }, "AI title service is busy. Try again shortly."],
+    [{ json: { status: "failed", message: "AI title unavailable" } }, "AI title unavailable"],
+    [{ json: { status: "failed", message: "AI provider needs setup" } }, "AI provider needs setup"],
+    [{ status: 500, json: {} }, "AI title unavailable"],
+  ]) {
+    reply = response;
+    const before = requestCount;
+    await page.goto(url);
+    await heading(builtTitle).waitFor();
+    await generate.click();
+    await page.getByText(message, { exact: false }).waitFor();
+    assert.equal(requestCount, before + 1);
+    assert.equal(await heading(builtTitle).isVisible(), true);
+  }
   assert.deepEqual(errors, []);
   await page.close();
 }
@@ -373,6 +438,7 @@ async function viewerChecks() {
   await page.getByRole("heading", { level: 1, name: "Car arrives, person walks to Front Door" }).waitFor();
   assert.equal(await page.getByRole("region", { name: "Review" }).count(), 0);
   assert.equal(await page.getByRole("button", { name: /Review mode|Exit review/ }).count(), 0);
+  await sightingsToggle(page).click();
   await page.locator(".story-card", { hasText: "Dog" }).click();
   await page.getByText("Only an administrator can correct objects.").waitFor();
   assert.deepEqual(errors, []);
@@ -422,8 +488,12 @@ async function followThemeChecks() {
   });
   await page.goto(`${origin}/survng/incidents/incident-story-1`);
   await page.getByRole("heading", { level: 1, name: "Car arrives, person walks to Front Door" }).waitFor();
-  await page.waitForTimeout(300);
+  const staleTitle = page.waitForResponse((response) => response.url().endsWith("/incident-story-1/title"));
+  await page.getByRole("button", { name: "Generate AI incident title" }).click();
+  await staleTitle;
+  await page.waitForFunction(() => !document.querySelector(".story-heading button")?.disabled);
   assert.equal(await page.getByText("Old wording").count(), 0);
+  await sightingsToggle(page).click();
   assert.equal(await page.locator(".story-uncertain-tag").evaluate((el) => getComputedStyle(el).color), "rgb(196, 181, 253)");
   await page.locator(".story-card", { hasText: "Person" }).click();
   await page.getByRole("button", { name: "Follow Person" }).click();
@@ -432,6 +502,7 @@ async function followThemeChecks() {
   // A failed request is not an empty recording: Follow stays on that camera.
   drivewayMode = "error";
   await page.reload();
+  await sightingsToggle(page).click();
   await page.locator(".story-card", { hasText: "Person" }).click();
   await page.getByRole("button", { name: "Follow Person" }).click();
   await page.locator(".story-frame .incident-recording-player").getByText("No recording window found").waitFor();
@@ -440,11 +511,8 @@ async function followThemeChecks() {
   // Following into a clip that crosses a window boundary finds the later recording.
   drivewayMode = "boundary";
   await page.reload();
+  await sightingsToggle(page).click();
   await page.locator(".story-card", { hasText: "Person" }).click();
-  const boundaryBar = page.locator(".story-lane").nth(1).locator(".story-bar").first();
-  await boundaryBar.scrollIntoViewIfNeeded();
-  const doorBar = await boundaryBar.boundingBox();
-  await page.mouse.click(doorBar.x + 2, doorBar.y + doorBar.height / 2);
   await page.getByRole("button", { name: "Follow Person" }).click();
   await page.waitForFunction(() => document.querySelector(".story-frame .incident-recording-player")?.dataset.cameraId === "front-door");
   for (let attempt = 0; attempt < 50 && !windowStarts.includes(BOUNDARY); attempt += 1) await page.waitForTimeout(100);
@@ -463,7 +531,8 @@ async function stillEvidenceChecks() {
   const incident = storyIncident();
   const person = incident.scene_objects.find((object) => object.id === "object-person");
   const sighting = person.observations.find((observation) => observation.id === "obs-person-door-47");
-  sighting.snapshot_available = false;
+  for (const observation of person.observations) observation.snapshot_available = false;
+  sighting.confidence = 0.99;
   delete incident.snapshot_observation_id;
   delete incident.snapshot_url;
   incident.snapshot_path = "available";
@@ -478,7 +547,7 @@ async function stillEvidenceChecks() {
     if (path.endsWith("/cameras")) return route.fulfill({ json: CAMERAS });
     if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: "complete" } } });
     if (path.endsWith("/preview.jpg")) {
-      requests.push([path, Number(url.searchParams.get("epoch")), url.searchParams.get("source")]);
+      if (route.request().resourceType() === "fetch") requests.push([path, Number(url.searchParams.get("epoch")), url.searchParams.get("source")]);
       if (url.searchParams.get("source") === "main") return route.fulfill({ status: 500 });
       return route.fulfill({
         contentType: "image/svg+xml", body: svg,
@@ -510,8 +579,8 @@ async function stillEvidenceChecks() {
   const download = await frame.getByRole("link", { name: "Download snapshot" }).getAttribute("href");
   assert.deepEqual(source, { path: new URL(download, origin).pathname, width: 3840 }, "zoom uses the original saved event snapshot");
   assert.match(await frame.locator(".story-frame-chips time").getAttribute("datetime", { timeout: 1000 }), /15:24:50\.500Z/);
-  const doorBar = page.locator(".story-lane").nth(1).locator(".story-bar").first();
-  await doorBar.press("Enter");
+  await sightingsToggle(page).click();
+  await page.locator(".story-card", { hasText: "Person" }).click();
   await frame.getByText("Nearby recording frame", { exact: false }).waitFor();
   assert.deepEqual(requests.map(([, epoch, source]) => [epoch, source]), [[BASE + 47, "main"], [BASE + 47, "live"]]);
   assert.match(requests[0][0], /\/front-door\//);
@@ -519,6 +588,7 @@ async function stillEvidenceChecks() {
   // the followed person is marked with an estimate only.
   assert.equal(await frame.locator(".story-box:not(.estimated)").count(), 0);
   assert.equal(await frame.locator(".story-box.person.estimated").count(), 1);
+  assert.equal(await page.locator(".story-object-scores tbody tr").count(), 0, "an estimated position is not a detection from the decoded image");
   assert.match(await frame.locator(".story-frame-chips time").getAttribute("datetime"), /15:25:08\.000Z/);
   assert.match(await page.getByRole("link", { name: "View in Timeline" }).getAttribute("href"), /source=live/);
   await page.close();
@@ -542,22 +612,22 @@ async function reviewLayoutChecks() {
   });
   await page.goto(`${origin}/survng/incidents/${incident.incident_id}?review=1`);
   await page.getByRole("button", { name: "Reviewed", exact: true }).waitFor();
-  const storyline = page.getByRole("region", { name: "Storyline" });
   async function checkDesktopColumns() {
-    const line = await storyline.boundingBox();
-    const layout = await page.locator(".story-layout").boundingBox();
     const pane = await page.locator(".story-aside").boundingBox();
-    assert.ok(Math.abs(line.x - layout.x) <= 1 && Math.abs(line.width - layout.width) <= 1, "storyline spans the player and the right pane");
+    const section = await page.locator(".story-sections").boundingBox();
+    const picture = await page.locator(".story-frame").boundingBox();
+    assert.ok(section.x >= picture.x + picture.width && Math.abs(section.x - pane.x) <= 1,
+      "the four sections share the right-hand column with the incident details");
     assert.ok(pane.width <= 320, `right pane should be at most 320 px, got ${pane.width}`);
   }
-  const initial = await storyline.boundingBox();
-  assert.ok(initial.y + initial.height <= 768, "the player and storyline fit in desktop Review mode");
+  const initial = await page.locator(".story-frame").boundingBox();
+  assert.ok(initial.y + initial.height <= 768, "the player fits in desktop Review mode");
   await checkDesktopColumns();
   await page.setViewportSize({ width: 1000, height: 768 });
   disconnected = true;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await page.getByRole("button", { name: "Retry" }).waitFor();
-  await page.waitForFunction(() => document.querySelector(".story-storyline").getBoundingClientRect().bottom <= innerHeight);
+  await page.waitForFunction(() => document.querySelector(".story-frame").getBoundingClientRect().bottom <= innerHeight);
   disconnected = false;
   await page.getByRole("button", { name: "Retry" }).click();
   await page.getByRole("button", { name: "Retry" }).waitFor({ state: "detached" });
@@ -566,8 +636,9 @@ async function reviewLayoutChecks() {
   await page.evaluate(() => window.scrollTo(0, 0));
   await checkDesktopColumns();
   async function checkTallViewport() {
-    const link = await page.getByRole("link", { name: "Open in the incident list" }).boundingBox();
-    const spaceBelow = 1440 - (link.y + link.height);
+    assert.equal(await page.getByRole("link", { name: "Open in the incident list" }).count(), 0);
+    const section = await page.locator(".story-more").boundingBox();
+    const spaceBelow = 1440 - (section.y + section.height);
     assert.ok(spaceBelow >= 0 && spaceBelow <= 48, `collapsed evidence controls should leave at most 48 px of bottom space, got ${spaceBelow}`);
     const before = await page.locator(".story-frame").boundingBox();
     await page.getByText(/Evidence images \(/).click();
@@ -581,38 +652,36 @@ async function reviewLayoutChecks() {
   await checkTallViewport();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.evaluate(() => window.scrollTo(0, 0));
+  await sightingsToggle(page).click();
   await page.waitForFunction(() => {
     const card = document.querySelector(".story-card").getBoundingClientRect();
     const bottomNav = document.querySelector(".mobile-workspace-nav").getBoundingClientRect();
     return card.bottom <= bottomNav.top;
   });
   await page.locator(".story-card", { hasText: "Person" }).click();
-  const bounds = await page.evaluate(() => {
-    const frame = document.querySelector(".story-frame").getBoundingClientRect();
-    const context = document.querySelector(".story-context").getBoundingClientRect();
-    return { frameBottom: frame.bottom, contextTop: context.top, contextBottom: context.bottom };
+  const selectedCard = page.locator(".story-card.selected");
+  const mobileDetails = page.getByRole("complementary", { name: "Selected sighting" });
+  await mobileDetails.getByRole("button", { name: "Correct this object" }).waitFor();
+  const belowCard = await selectedCard.evaluate((card) => {
+    const context = card.parentElement.querySelector(".story-sighting-context");
+    return context.getBoundingClientRect().top - card.getBoundingClientRect().bottom;
   });
-  assert.ok(bounds.contextTop >= bounds.frameBottom && bounds.contextTop - bounds.frameBottom <= 16, "selected sighting sits directly beneath the player on phones");
-  assert.ok(bounds.contextBottom <= 844, "selected sighting actions fit in the phone viewport");
+  assert.ok(belowCard >= 0 && belowCard <= 12, "mobile sighting details open directly below their image");
   assert.ok(await page.getByText("Some sightings may show the same subject.", { exact: true }).isVisible());
   await page.getByRole("button", { name: "Clear selection" }).press("Enter");
   assert.equal(await page.evaluate(() => document.activeElement.textContent), "Sightings (3)");
-  await page.evaluate(() => {
-    const frame = document.querySelector(".story-frame");
-    scrollTo(0, scrollY + frame.getBoundingClientRect().top + 100);
-  });
-  await page.locator(".story-bar.uncertain").press("Enter");
+  await page.locator(".story-card", { hasText: "Person" }).press("Enter");
+  await mobileDetails.getByRole("button", { name: "Correct this object" }).press("Enter");
   await page.waitForFunction(() => {
-    const frame = document.querySelector(".story-frame").getBoundingClientRect();
-    const topbar = document.querySelector(".topbar").getBoundingClientRect();
-    const actions = document.querySelector(".story-context .story-actions")?.getBoundingClientRect();
-    return frame.top >= topbar.bottom && actions?.bottom < innerHeight;
+    const heading = document.activeElement;
+    if (heading?.textContent !== "Correct this object" || heading.tagName !== "H2") return false;
+    const box = heading.getBoundingClientRect();
+    return box.top >= 0 && box.bottom <= innerHeight;
   });
+  assert.ok(await page.getByRole("heading", { name: "Observed objects" }).isVisible(), "object summary remains available while editing");
   await page.close();
 }
 
-// Analysis can be started from its chip, the picture keeps its own shape, the
-// side panel rolls to a new height, and the storyline starts closed.
 // The panel beside the picture has settled: no roll running and the same height
 // over two frames. A switch starts its roll a frame after the content changes,
 // so "no animation running" alone can be read in between, mid-switch.
@@ -635,8 +704,6 @@ async function asideSettled(page) {
 async function reviewToolsChecks() {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(10000);
-  // Undo the suite-wide "open" once, then leave the stored choice to the page.
-  await page.addInitScript(() => { if (!sessionStorage.getItem("storyline-default")) { sessionStorage.setItem("storyline-default", "1"); localStorage.removeItem("survng.incidentStoryline"); } });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   const incident = storyIncident();
@@ -670,18 +737,10 @@ async function reviewToolsChecks() {
     return route.fulfill({ json: {} });
   });
   await page.goto(`${origin}/survng/incidents/${incident.incident_id}`);
-  await page.getByRole("heading", { name: "Why this is an incident" }).waitFor();
+  await page.getByRole("heading", { name: "Observed objects" }).waitFor();
 
-  // The storyline is closed until asked for, and remembers being opened.
-  const storyline = page.getByRole("button", { name: /^Storyline/ });
-  assert.equal(await storyline.getAttribute("aria-expanded"), "false");
-  assert.equal(await page.locator(".story-bar").count(), 0);
-  assert.match(await storyline.innerText(), /3 camera views/);
-  await storyline.click();
-  await page.locator(".story-bar").first().waitFor();
-  assert.equal(await page.evaluate(() => localStorage.getItem("survng.incidentStoryline")), "open");
-  await storyline.click();
-  assert.equal(await page.locator(".story-bar").count(), 0);
+  assert.equal(await page.getByRole("region", { name: "Storyline" }).count(), 0);
+  assert.equal(await page.getByText("Activity, alert policy and corrections", { exact: true }).count(), 0);
 
   // The picture is shown in its own 4:3 shape, not stretched to the 16:9 detection frame.
   await page.waitForFunction(() => { const image = document.querySelector(".story-frame-image img"); return image?.complete && image.naturalWidth === 800; });
@@ -705,38 +764,53 @@ async function reviewToolsChecks() {
   assert.equal(await page.locator(".story-chip.action").count(), 0);
   await page.waitForFunction(() => document.activeElement?.classList.contains("story-chips"));
 
-  // Opening the correction rolls the panel to its new height; what is below follows instead of jumping.
-  await page.locator(".story-card").first().click();
-  const aside = page.getByRole("complementary", { name: "Selected sighting" });
-  await aside.getByRole("button", { name: "Correct this object" }).waitFor();
-  await asideSettled(page);
-  const before = (await aside.boundingBox()).height;
-  // Record the height animation itself: sampling mid-flight depends on timing.
-  await page.evaluate(() => {
-    const animate = Element.prototype.animate;
-    window.storyHeights = [];
-    Element.prototype.animate = function record(frames, options) {
-      if (this.classList?.contains("story-aside")) window.storyHeights.push(frames.map((frame) => parseFloat(frame.height)));
-      return animate.call(this, frames, options);
-    };
-  });
-  await aside.getByRole("button", { name: "Correct this object" }).click();
-  await aside.getByRole("heading", { name: "Correct this object" }).waitFor();
-  await page.waitForFunction(() => window.storyHeights.length > 0);
-  await asideSettled(page);
-  const after = (await aside.boundingBox()).height;
-  const [from, to] = await page.evaluate(() => window.storyHeights[0]);
-  assert.ok(Math.abs(after - before) > 4, "the two panels differ in height in this fixture");
-  assert.ok(Math.abs(from - before) < 1 && Math.abs(to - after) < 1, `the panel rolls from its old height to its new one (${from} to ${to}; ${before} to ${after})`);
-  // The analysis watcher stays in place while a sighting is selected.
-  assert.equal(await page.locator(".story-aside .story-context[hidden]").count(), 1);
-  // Back to why this is an incident rolls the same panel, as opening the correction does.
-  const rolls = await page.evaluate(() => window.storyHeights.length);
+  // Each disclosure belongs to the selected image; opening or editing it leaves the object list in place.
+  await sightingsToggle(page).click();
+  const card = page.locator(".story-card").first();
+  const row = card.locator("..");
+  const panel = row.locator(".story-sighting-panel");
+  // Seek the animated grid track to verify both directions independently of frame timing.
+  async function sampleSlide() {
+    return card.evaluate(async (button) => {
+      const body = document.getElementById(button.getAttribute("aria-controls"));
+      const start = body.clientHeight;
+      button.click();
+      await Promise.resolve();
+      const slide = body.getAnimations().find((animation) => animation.transitionProperty === "grid-template-rows");
+      slide.pause();
+      slide.currentTime = slide.effect.getTiming().duration / 2;
+      const middle = body.clientHeight;
+      slide.finish();
+      return [start, middle, body.clientHeight];
+    });
+  }
+  const opening = await sampleSlide();
+  assert.ok(opening[0] < opening[1] && opening[1] < opening[2], `sighting expands smoothly: ${opening}`);
+  const aside = row.getByRole("complementary", { name: "Selected sighting" });
+  const correct = aside.getByRole("button", { name: "Correct this object" });
+  await correct.click();
+  const correction = panel.getByRole("region", { name: "Correct this object" });
+  const labelToggle = correction.getByRole("button", { name: "Change label" });
+  await labelToggle.waitFor();
+  const before = (await correction.boundingBox()).height;
+  await labelToggle.click();
+  await correction.getByLabel("New label").waitFor();
+  const formSize = await correction.evaluate((element) => ({ visible: element.clientHeight, content: element.scrollHeight,
+    height: element.getBoundingClientRect().height }));
+  assert.ok(formSize.height > before, "the panel grows to fit the label editor");
+  assert.equal(formSize.visible, formSize.content, "all correction controls fit without an inner scrollbar");
+  await labelToggle.click();
+  await correction.getByRole("button", { name: "Back to path" }).click();
+  await correct.waitFor();
+  assert.equal(await correct.evaluate((button) => document.activeElement === button), true);
+  await page.waitForFunction(() => !document.querySelector(".story-sighting-context")?.getAnimations().length);
+  const closing = await sampleSlide();
+  assert.ok(closing[0] > closing[1] && closing[1] > closing[2], `sighting collapses smoothly: ${closing}`);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await card.click();
+  assert.equal(await panel.evaluate((element) => element.getAnimations().length), 0);
   await page.getByRole("button", { name: "Clear selection" }).click();
-  await page.getByRole("complementary", { name: "Incident details" }).getByRole("heading", { name: "Why this is an incident" }).waitFor();
-  await page.waitForFunction((count) => window.storyHeights.length > count, rolls);
-  const [whyFrom] = await page.evaluate(() => window.storyHeights.at(-1));
-  assert.ok(Math.abs(whyFrom - after) < 1, `the panel rolls from the correction's height (${whyFrom}, ${after})`);
+  await page.getByRole("complementary", { name: "Incident details" }).getByRole("heading", { name: "Observed objects" }).waitFor();
   assert.deepEqual(errors, []);
   await page.close();
 }
@@ -780,6 +854,36 @@ async function onDemandStartChecks() {
   await page.close();
 }
 
+async function checkHudGeometry(frame) {
+  const { bounds, tools, media, controls } = await frame.evaluate((element) => {
+    const buttons = element.querySelectorAll(".story-frame-tools :is(button, a), .story-technical > summary, .incident-recording-controls button, .incident-recording-close, .fisheye-view-controls button");
+    return {
+      bounds: element.getBoundingClientRect().toJSON(),
+      tools: element.querySelector(".story-frame-tools").getBoundingClientRect().toJSON(),
+      media: element.querySelector(".story-frame-media").getBoundingClientRect().toJSON(),
+      controls: Array.from(buttons, (button) => ({
+        label: button.getAttribute("aria-label") || button.textContent.trim(),
+        ...button.getBoundingClientRect().toJSON(),
+      })).filter((button) => button.width && button.height),
+    };
+  });
+  assert.ok(Math.abs(tools.top - bounds.top - 7) <= 1 && Math.abs(bounds.right - tools.right - 9) <= 1,
+    "still and playback HUDs share the top-right inset");
+  assert.ok(tools.bottom <= media.top, "the HUD sits above the image");
+  const info = controls.find((control) => control.label === "Technical details");
+  assert.ok(Math.abs(bounds.right - info.right - 9) <= 1 && Math.abs(bounds.bottom - info.bottom - 9) <= 1,
+    "technical details sits at the lower-right HUD inset");
+  for (const [index, control] of controls.entries()) {
+    assert.equal(control.height, controls[0].height, `${control.label} has the same height as ${controls[0].label}`);
+    assert.ok(control.left >= bounds.left && control.right <= bounds.right
+      && control.top >= bounds.top && control.bottom <= bounds.bottom, `${control.label} fits inside the incident frame`);
+    for (const other of controls.slice(0, index)) {
+      assert.ok(control.right <= other.left || control.left >= other.right
+        || control.bottom <= other.top || control.top >= other.bottom, `${control.label} overlaps ${other.label}`);
+    }
+  }
+}
+
 // Moved from the old incident viewer: replay analysis, related incidents, zones and zoom.
 // Each control shows when its data exists, is off with a reason (or absent) when it does not,
 // and nothing here asks for incident analysis.
@@ -796,7 +900,7 @@ async function viewerToolsChecks(width) {
     if (withData) incident.events[0].object_tracking = { state: "complete", frame_width: 1280, frame_height: 720, sample_fps: 2,
       window_start_epoch: BASE, window_end_epoch: BASE + 60, analyzed_through: new Date((BASE + 45) * 1000).toISOString(),
       tracks: [{ track_id: 1, label: "car", box: { x1: 154, y1: 288, x2: 486, y2: 533 } }] };
-    const config = withData ? { detector: { depth: { enabled: true, model_path: "/models/depth.xml" } }, cameras: [{ id: "front-driveway", zones: [
+    const config = withData ? { detector: { depth: { enabled: true, model_path: "/models/depth.xml" } }, cameras: [{ id: "front-driveway", live_view: { lens: { projection: "fisheye" } }, zones: [
       { name: "Driveway", points: [{ x: .05, y: .55 }, { x: .6, y: .5 }, { x: .7, y: .95 }] },
       { name: "Street", behavior: "ignore", points: [{ x: .6, y: .2 }, { x: .98, y: .2 }, { x: .98, y: .45 }] }] }] } : { detector: {}, cameras: [] };
     await page.route("**/api/**", async (route) => {
@@ -828,6 +932,9 @@ async function viewerToolsChecks(width) {
         relatedRequests.push(path);
         return route.fulfill({ json: { matches: [931, 932].map((id) => ({ event_id: id, camera_id: "front-door", created_at: incident.start_at, visually_similar: true })) } });
       }
+      if (path.endsWith("/api/events/931")) return route.fulfill({ json: { id: 931, camera_id: "front-door",
+        objects: [{ label: "bicycle", confidence: .94, snapshot_detection_confidence: .73 },
+          { label: "bus", confidence: .82, snapshot_visible: false }] } });
       if (path.includes("/incidents/by-event/")) return route.fulfill({ json: { ...incident, id: "incident-related", incident_id: "incident-related", representative_event_id: 931 } });
       if (path.includes("/recordings/window")) {
         const start = Number(url.searchParams.get("start_epoch")), end = Number(url.searchParams.get("end_epoch"));
@@ -841,11 +948,13 @@ async function viewerToolsChecks(width) {
     await picture.waitFor();
     await page.waitForTimeout(300);
 
-    // Replay analysis: closed by default; Tracks and Depth say why they are off.
-    const replay = page.locator(".story-more > details", { has: page.getByText("Replay analysis", { exact: true }) });
-    assert.equal(await replay.evaluate((details) => details.open), false, "replay analysis starts closed");
-    await replay.locator("summary").click();
-    const modes = replay.getByRole("group", { name: "Replay analysis mode" });
+    const frame = page.getByRole("region", { name: "Incident evidence" });
+    const hud = frame.locator(".story-frame-tools");
+    const modes = hud.getByRole("group", { name: "Replay analysis mode" });
+    const play = hud.getByRole("button", { name: "Play incident", exact: true });
+    await play.waitFor();
+    await checkHudGeometry(frame);
+    const technical = frame.locator("details.story-technical");
     const tracks = modes.getByRole("button", { name: "Tracks" });
     const depth = modes.getByRole("button", { name: "Depth" });
     assert.equal(await tracks.isEnabled(), withData);
@@ -855,15 +964,23 @@ async function viewerToolsChecks(width) {
       assert.match(await depth.getAttribute("title"), /depth estimation/);
     } else {
       await depth.click();
-      await replay.getByRole("group", { name: "Depth overlay layers" }).getByRole("button", { name: "Heatmap" }).click();
+      await hud.getByRole("group", { name: "Depth overlay layers" }).getByRole("button", { name: "Heatmap" }).click();
+      await checkHudGeometry(frame);
       await tracks.click();
-      assert.equal(await replay.getByRole("group", { name: "Depth overlay layers" }).count(), 0);
-      await replay.getByRole("progressbar", { name: "Tracking analysis coverage" }).waitFor();
-      assert.match(await replay.innerText(), /analyzed through .* 1 stored track · 2 FPS/);
-      await page.getByRole("button", { name: "Play incident", exact: true }).click();
+      assert.equal(await hud.getByRole("group", { name: "Depth overlay layers" }).count(), 0);
+      await technical.locator("summary").click();
+      await technical.getByRole("progressbar", { name: "Tracking analysis coverage" }).waitFor();
+      assert.match(await technical.innerText(), /analyzed through .* 1 stored track · 2 FPS/);
+      await technical.locator("summary").click();
+      await play.click();
       await page.locator('.story-frame .incident-recording-player[data-analysis-mode="tracks"]').waitFor();
       await page.locator(".story-frame-chip", { hasText: "Tracks" }).waitFor();
-      await page.locator(".incident-recording-player").getByRole("button", { name: /close|stop/i }).first().click().catch(() => {});
+      await depth.click();
+      await checkHudGeometry(frame);
+      await modes.getByRole("button", { name: "Clean" }).click();
+      await frame.locator('.incident-recording-player[data-analysis-mode="clean"]').waitFor();
+      await checkHudGeometry(frame);
+      await frame.getByRole("button", { name: "Close playback" }).click();
       await page.reload();
       await picture.waitFor();
       await page.waitForTimeout(300);
@@ -891,19 +1008,51 @@ async function viewerToolsChecks(width) {
     await page.mouse.dblclick(box.x + box.width * .85, box.y + box.height * .3);
     await page.waitForFunction(() => !document.querySelector(".story-frame-image.zoomed"));
 
-    // Related incidents: asked for only when opened; a match opens in the preview and closing it comes back.
-    const related = page.locator(".story-more > details", { has: page.getByText("Related incidents", { exact: true }) });
-    assert.equal(relatedRequests.length, 0, "related incidents are not fetched until opened");
-    await related.locator("summary").click();
-    const tiles = related.locator(".incident-related-grid button");
+    const evidenceToggle = page.locator(".story-sections").getByRole("button", { name: /^Evidence images/ });
+    await evidenceToggle.click();
+    const evidenceImage = page.locator(".incident-detail-frame img").first();
+    await evidenceImage.scrollIntoViewIfNeeded();
+    const evidenceSize = await evidenceImage.boundingBox();
+    async function checkThumbnailSize(image) {
+      await image.scrollIntoViewIfNeeded();
+      await image.evaluate((img) => img.decode());
+      const size = await image.boundingBox();
+      const gridWidth = await image.evaluate((img) => img.closest(".incident-related-grid").clientWidth);
+      const expectedWidth = Math.min(evidenceSize.width, gridWidth - 2);
+      assert.ok(Math.abs(size.width - expectedWidth) <= 2 && Math.abs(size.height - size.width * 10 / 16) <= 1,
+        `related thumbnail ${size.width} × ${size.height} fits the ${gridWidth} px pane and the ${evidenceSize.width} px evidence size`);
+    }
+
+    // Both related lists load on expansion, and each shares the pane with Sightings.
+    const related = page.locator(".story-sections");
+    const best = related.getByRole("button", { name: "Matches", exact: true });
+    const across = related.getByRole("button", { name: "Cross camera", exact: true });
+    assert.equal(relatedRequests.length, 0, "matches are fetched only when expanded");
+    await best.click();
+    assert.equal(await evidenceToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await best.getAttribute("aria-expanded"), "true");
+    assert.equal(await across.getAttribute("aria-expanded"), "false");
+    const tiles = related.locator(".incident-related .incident-related-grid button");
     await tiles.first().waitFor();
     assert.equal(await tiles.count(), 2);
+    await checkThumbnailSize(tiles.first().locator("img"));
+    assert.equal(await tiles.first().innerText(), "");
+    assert.match(await tiles.first().getAttribute("aria-label"), /Front Door.*Appearance match/);
     await tiles.first().click();
-    const preview = page.getByRole("dialog", { name: "Incident preview" });
-    await preview.waitFor();
+    const relatedImage = frame.locator('.story-frame-image img[src*="/events/931/thumbnail.jpg"]:visible');
+    await relatedImage.waitFor();
+    const observedRows = page.locator(".story-object-scores tbody tr");
+    await observedRows.filter({ hasText: "Bicycle73%" }).waitFor();
+    assert.equal(await observedRows.count(), 1);
     assert.equal(await tiles.first().getAttribute("aria-pressed"), "true");
-    await page.keyboard.press("Escape");
-    await preview.waitFor({ state: "detached" });
+    assert.equal(await page.getByRole("dialog").count(), 0);
+    assert.equal(await frame.locator(".story-frame-chip.strong").innerText(), "Front Door");
+    assert.equal(await frame.locator(".story-box").count(), 0, "the anchor's detection boxes do not carry over");
+    assert.equal(new URL(await hud.getByRole("link", { name: "Download snapshot" }).getAttribute("href"), origin).pathname,
+      "/survng/api/events/931/thumbnail.jpg");
+    await hud.getByRole("button", { name: "Original Incident" }).click();
+    await relatedImage.waitFor({ state: "detached" });
+    assert.equal(await tiles.first().getAttribute("aria-pressed"), "false");
     assert.match(page.url(), new RegExp(`/incidents/${incident.incident_id}$`), "the incident page stays open");
 
     // Snapshot download: the representative event's saved snapshot, or disabled with a reason.
@@ -917,12 +1066,11 @@ async function viewerToolsChecks(width) {
       assert.match(await snapshot.getAttribute("title"), /no saved snapshot/);
     }
 
-    // Technical details: closed by default; counts, times, the shown boxes and the loaded picture's size.
-    const technical = page.locator(".story-more > details", { has: page.getByText("Technical details", { exact: true }) });
+    // Technical details: closed by default; times, the shown boxes and the loaded picture's size.
     assert.equal(await technical.evaluate((details) => details.open), false, "technical details start closed");
     await technical.locator("summary").click();
     const technicalText = await technical.innerText();
-    assert.match(technicalText, /Events\s+2/);
+    assert.doesNotMatch(technicalText, /\bEvents\b|Additional motion/);
     assert.match(technicalText, /Car: 154, 288 → 486, 533/);
     assert.match(technicalText, /Loaded image\s+1280 × 800 px/);
     await technical.locator("summary").click();
@@ -950,39 +1098,60 @@ async function viewerToolsChecks(width) {
       await asideSettled(page);
     }
 
-    // Cross-camera trace: asked for only when opened; a match opens in the preview, an error is shown.
-    const trace = page.locator(".story-more > details", { has: page.getByText("Cross-camera trace", { exact: true }) });
-    assert.equal(traceRequests.length, 0, "the trace is not fetched until opened");
-    await trace.locator("summary").click();
+    assert.equal(traceRequests.length, 0, "the trace loads only when Cross camera is expanded");
+    await across.click();
+    assert.equal(await across.getAttribute("aria-expanded"), "true");
+    assert.equal(await best.getAttribute("aria-expanded"), "false");
+    await tiles.first().waitFor({ state: "detached" });
     if (withData) {
-      const match = trace.getByRole("button", { name: /Front Door/ });
-      await match.waitFor();
-      assert.match(await trace.innerText(), /Visually similar 80%/);
+      const match = related.getByRole("button", { name: /Front Door/ });
+      const image = match.locator("img");
+      await image.scrollIntoViewIfNeeded();
+      await image.evaluate((img) => img.decode());
+      await checkThumbnailSize(image);
+      assert.equal(new URL(await image.getAttribute("src"), origin).pathname, "/survng/api/events/931/thumbnail.jpg");
+      assert.equal(await match.innerText(), "");
+      assert.match(await match.getAttribute("aria-label"), /Visually similar 80%/);
       await match.click();
-      await page.getByRole("dialog", { name: "Incident preview" }).waitFor();
-      await page.keyboard.press("Escape");
-      await page.getByRole("dialog", { name: "Incident preview" }).waitFor({ state: "detached" });
+      await relatedImage.waitFor();
+      assert.equal(await match.getAttribute("aria-pressed"), "true");
+      assert.equal(await page.getByRole("dialog").count(), 0);
+      await sightingsToggle(page).click();
+      assert.equal(await across.getAttribute("aria-expanded"), "false");
+      await page.locator(".story-card", { hasText: "Person" }).click();
+      await page.getByRole("complementary", { name: "Selected sighting" }).waitFor();
+      await relatedImage.waitFor({ state: "detached" });
+      await sightingsToggle(page).click();
+      assert.equal(await related.locator('.story-section-header button[aria-expanded="true"]').count(), 0, "the open section can be collapsed");
+      await page.getByRole("button", { name: "Clear selection" }).click();
     } else {
-      await trace.getByRole("alert").filter({ hasText: "Cross-camera trace is busy" }).waitFor();
+      await related.getByRole("alert").filter({ hasText: "Cross-camera trace is busy" }).waitFor();
     }
     assert.equal(traceRequests.length, 1);
+    await best.click();
+    await tiles.first().waitFor();
+    assert.equal(await related.getByRole("alert").count(), 0);
+    assert.equal(await related.locator('.story-section-header button[aria-expanded="true"]').count(), 1);
 
     // Measured once nothing is moving.
     await asideSettled(page);
     await page.waitForFunction(() => !document.getAnimations().some((animation) => animation.playState === "running"));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `nothing overflows sideways at ${width} px`);
 
-    // Ask assistant: not for viewers; otherwise the assistant opens with this incident as its context.
-    const ask = page.getByRole("button", { name: "Ask assistant" });
+    const launcher = page.getByRole("button", { name: "Open SurvNG Assistant" });
+    assert.equal(await page.getByRole("button", { name: "Ask assistant" }).count(), 0);
     if (!withData) {
-      assert.equal(await ask.count(), 0, "viewers have no assistant");
-      assert.equal(await page.locator(".assistant-launcher").count(), 0);
+      assert.equal(await launcher.count(), 0, "viewers have no assistant");
     } else {
-      assert.equal(await page.locator(".assistant-launcher").count(), 0, "no assistant until asked");
-      await ask.click();
+      await launcher.click();
+      const suggestions = page.locator(".assistant-welcome-actions");
+      await suggestions.getByRole("button", { name: "Which other cameras may have seen the same activity?" }).waitFor();
+      assert.equal(await suggestions.getByRole("button").count(), 3);
+      assert.equal(chats.length, 0, "opening the assistant waits for a question");
+      await suggestions.getByRole("button", { name: "What triggered this incident?" }).click();
       await page.getByText("The car arrived and stayed.").waitFor();
       assert.equal(chats.length, 1);
-      assert.equal(chats[0].message, "Analyze this incident");
+      assert.equal(chats[0].message, "What triggered this incident?");
       assert.equal(chats[0].context.page, "incidents");
       assert.equal(chats[0].context.incident_event_id, 930);
       assert.equal(chats[0].context.camera_id, "front-driveway");
@@ -1039,6 +1208,7 @@ try {
   await reviewToolsChecks();
   await onDemandStartChecks();
   await viewerToolsChecks(1440);
+  await viewerToolsChecks(1024);
   await viewerToolsChecks(390);
   await reviewLayoutChecks();
   await stillEvidenceChecks();

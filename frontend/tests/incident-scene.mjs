@@ -3,6 +3,11 @@ import { incidentEpisodeClips, incidentEpisodeMediaUrl, incidentSceneObjects, ob
 import { incidentDetailQuery } from "../src/incidentNavigation.mjs";
 
 const canonical = [{ id: "person-1", label: "person", certainty: "supported", observations: [] }];
+assert.equal(sceneObjectDetection({ label: "cat", confidence: .9, observations: [{ label: "dog", confidence: .9 }] }).confidence, null);
+assert.equal(sceneObjectDetection({ confidence: null, observations: [{ confidence: "" }] }).confidence, null);
+assert.equal(sceneObjectDetection({ confidence: 0 }).confidence, 0);
+assert.equal(sceneObjectDetection({ confidence: 0, observations: [{}] }).confidence, null);
+assert.equal(sceneObjectDetection({ confidence: 0, observations: [{ confidence: 0 }] }).confidence, 0);
 assert.deepEqual(sceneObjectDetection({ label: "robot_lawnmower", confidence: 0.433 }), { label: "robot lawnmower", confidence: 0.433 });
 assert.deepEqual(sceneObjectDetection({ label: "person", observations: [{ confidence: 0.2 }, { confidence: 0.75 }] }), { label: "person", confidence: 0.75 });
 assert.deepEqual(observedObjectSummaries([

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Mapping
@@ -713,9 +715,10 @@ class AssistantProvider:
         schema_name: str,
         *,
         model_override: str = "",
+        images: Sequence[bytes] = (),
     ) -> str:
-        """Text-only structured completion on the shared provider settings."""
-        return self._complete_json(system_prompt, prompt, schema, schema_name, model_override=model_override)
+        """Request structured output with optional ordered JPEG evidence frames."""
+        return self._complete_json(system_prompt, prompt, schema, schema_name, model_override=model_override, images=images)
 
     def _complete_json(
         self,
@@ -725,13 +728,15 @@ class AssistantProvider:
         schema_name: str,
         *,
         model_override: str = "",
+        images: Sequence[bytes] = (),
     ) -> str:
         model = model_override.strip() or self.config.model.strip() or self._default_model()
+        encoded_images = [base64.b64encode(image).decode("ascii") for image in images]
         if self.config.provider == "gemini":
-            return self._gemini(model, system_prompt, prompt, schema)
+            return self._gemini(model, system_prompt, prompt, schema, encoded_images)
         if self.config.provider == "openai":
-            return self._openai(model, system_prompt, prompt, schema, schema_name)
-        return self._openai_compatible(model, system_prompt, prompt, schema, schema_name)
+            return self._openai(model, system_prompt, prompt, schema, schema_name, encoded_images)
+        return self._openai_compatible(model, system_prompt, prompt, schema, schema_name, encoded_images)
 
     def _openai(
         self,
@@ -740,14 +745,17 @@ class AssistantProvider:
         prompt: str,
         schema: dict[str, Any],
         schema_name: str,
+        encoded_images: list[str],
     ) -> str:
         base_url = self.config.base_url.strip().rstrip("/") or "https://api.openai.com/v1"
+        content = [{"type": "input_text", "text": prompt}]
+        content.extend({"type": "input_image", "image_url": f"data:image/jpeg;base64,{image}"} for image in encoded_images)
         response = self._request(
             f"{base_url}/responses",
             {
                 "model": model,
                 "instructions": system_prompt,
-                "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+                "input": [{"role": "user", "content": content}],
                 "text": {"format": {"type": "json_schema", "name": schema_name, "strict": True, "schema": schema}},
             },
             {"Authorization": f"Bearer {self.config.api_key.strip()}"},
@@ -770,18 +778,24 @@ class AssistantProvider:
         prompt: str,
         schema: dict[str, Any],
         schema_name: str,
+        encoded_images: list[str],
     ) -> str:
         base_url = self.config.base_url.strip().rstrip("/")
         if not base_url:
             raise AuditAiError("OpenAI-compatible base URL is required")
         headers = {"Authorization": f"Bearer {self.config.api_key.strip()}"} if self.config.api_key.strip() else {}
+        user_content: str | list[dict[str, Any]] = prompt
+        if encoded_images:
+            user_content = [{"type": "text", "text": prompt}]
+            user_content.extend({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}}
+                                for image in encoded_images)
         response = self._request(
             f"{base_url}/chat/completions",
             {
                 "model": model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
+                    {"role": "user", "content": user_content},
                 ],
                 "response_format": {"type": "json_schema", "json_schema": {"name": schema_name, "strict": True, "schema": schema}},
             },
@@ -805,13 +819,16 @@ class AssistantProvider:
         system_prompt: str,
         prompt: str,
         schema: dict[str, Any],
+        encoded_images: list[str],
     ) -> str:
         base_url = self.config.base_url.strip().rstrip("/") or "https://generativelanguage.googleapis.com/v1beta"
+        input_parts = [{"text": prompt}]
+        input_parts.extend({"inline_data": {"mime_type": "image/jpeg", "data": image}} for image in encoded_images)
         response = self._request(
             f"{base_url}/models/{quote(model, safe='')}:generateContent",
             {
                 "system_instruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "contents": [{"role": "user", "parts": input_parts}],
                 "generationConfig": {
                     "responseMimeType": "application/json",
                     "responseJsonSchema": schema,

@@ -305,6 +305,26 @@ class EventStoreSceneMixin:
                     episode_id text not null references scene_episodes(id)
                 );
                 create index if not exists scene_members_episode on scene_event_membership(episode_id);
+                create table if not exists scene_ai_artifacts (
+                    incident_id text not null references scene_incidents(id) on delete cascade,
+                    kind text not null check(kind in ('title','review')),
+                    revision integer not null, content_json text not null,
+                    primary key(incident_id, kind)
+                );
+                -- A merged source becomes an alias. Its old wording cannot describe the survivor.
+                create trigger if not exists scene_ai_artifact_merged after update of state on scene_incidents
+                when new.state='merged'
+                begin
+                    delete from scene_ai_artifacts where incident_id=new.id;
+                end;
+                -- Removing the final event can leave an empty scene row for historical links.
+                create trigger if not exists scene_ai_artifact_orphaned after delete on scene_event_membership
+                begin
+                    delete from scene_ai_artifacts
+                    where incident_id=(select incident_id from scene_episodes where id=old.episode_id)
+                    and not exists (select 1 from scene_episodes p join scene_event_membership m on m.episode_id=p.id
+                                    where p.incident_id=scene_ai_artifacts.incident_id);
+                end;
                 create table if not exists scene_objects (
                     id text primary key, episode_id text not null references scene_episodes(id),
                     label_override text, association_locked integer not null default 0,
@@ -1358,6 +1378,72 @@ class EventStoreSceneMixin:
                     return None
                 incident_id=row[0]
             return self._scene_payload(conn,incident_id)
+
+    def scene_incident_version(self, incident_id):
+        """Resolve the current scene revision without expanding its evidence."""
+        with self._connect() as conn:
+            canonical_id = self._scene_resolve(conn, incident_id)
+            row = conn.execute(
+                "select i.id, i.revision from scene_incidents i where i.id=? and i.state!='merged' "
+                "and exists(select 1 from scene_episodes p join scene_event_membership m on m.episode_id=p.id "
+                "where p.incident_id=i.id)", (canonical_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def _current_ai_artifact(conn, incident_id, revision, kind):
+        row = conn.execute(
+            "select a.content_json, t.content_json as title_json "
+            "from scene_ai_artifacts a join scene_incidents i on i.id=a.incident_id "
+            "left join scene_ai_artifacts t on a.kind='review' and t.kind='title' "
+            "and t.incident_id=a.incident_id and t.revision=a.revision "
+            "where a.incident_id=? and a.kind=? and a.revision=? and i.revision=a.revision and i.state!='merged'",
+            (incident_id, kind, revision),
+        ).fetchone()
+        if row is None:
+            return None
+        content = json.loads(row["content_json"])
+        # Older saved reviews had a separate disclaimer and could predate any title.
+        content.pop("limitations", None)
+        result = {"incident_id": incident_id, "revision": revision, "status": "ready", **content}
+        if kind == "title":
+            result["current"] = True
+        elif row["title_json"]:
+            result["title"] = json.loads(row["title_json"])["title"]
+        return result
+
+    def incident_ai_artifact(self, incident_id, revision, kind):
+        """Return a saved title or review only for the current, canonical revision."""
+        with self._connect() as conn:
+            conn.execute("begin")
+            canonical = self._scene_resolve(conn, incident_id)
+            return self._current_ai_artifact(conn, canonical, revision, kind)
+
+    def save_incident_ai_artifact(self, incident_id, revision, kind, result):
+        """Publish completed output only if its original scene still owns that revision."""
+        fields = {"title": ("title",), "review": ("summary", "key_events", "cross_camera")}[kind]
+        if (result.get("status") != "ready" or result.get("incident_id") != incident_id
+                or result.get("revision") != revision or result.get("current") is False):
+            return None
+        outputs = [(kind, {field: result[field] for field in fields})]
+        if kind == "review":
+            outputs.append(("title", {"title": result["title"]}))
+        with self._lock, self._connect() as conn:
+            conn.execute("begin immediate")
+            # An alias can point to a different scene with the very same revision number.
+            if self._scene_resolve(conn, incident_id) != incident_id:
+                return None
+            conn.executemany(
+                "insert into scene_ai_artifacts(incident_id, kind, revision, content_json) "
+                "select id, ?, revision, ? from scene_incidents where id=? and revision=? and state!='merged' "
+                "and exists(select 1 from scene_episodes p join scene_event_membership m on m.episode_id=p.id "
+                "where p.incident_id=scene_incidents.id) "
+                "on conflict(incident_id, kind) do update set revision=excluded.revision, content_json=excluded.content_json "
+                "where scene_ai_artifacts.revision!=excluded.revision",
+                [(output_kind, json.dumps(content, ensure_ascii=False), incident_id, revision)
+                 for output_kind, content in outputs],
+            )
+            return self._current_ai_artifact(conn, incident_id, revision, kind)
 
     def scene_incident_metadata(self, event_ids):
         """Return canonical incident metadata for events without expanding scenes."""

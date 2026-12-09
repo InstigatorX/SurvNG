@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Inspect incident evidence in one viewer.** Select a sighting, cross-camera
+  candidate, match, or evidence image to see it in the main viewer. Sightings
+  are ordered by time. The side panel shows the objects and confidence scores
+  for the displayed frame, with inline corrections for selected sightings.
+  Replay controls and technical details now sit on the viewer.
+- **Save AI incident reviews and titles.** When enabled, an incident review
+  uses scene facts and up to eight evidence images, including available
+  cross-camera candidates. Review times follow the configured display time
+  zone. The generated title replaces the built-in heading. Reopening the
+  incident restores the saved review and title. You can also request a title
+  from the heading or ask the assistant about the incident.
 - **Timeline can zoom into the recording and follow what moves.** On a single
   camera, scroll or pinch on the video to zoom in (up to 6x), drag to move
   the picture, and double-click or **Whole picture** to see all of it again.

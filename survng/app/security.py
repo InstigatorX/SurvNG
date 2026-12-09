@@ -546,6 +546,10 @@ def required_api_scope(method: str, path: str) -> ApiScope:
     if (normalized_method == "POST"
             and re.fullmatch(r"/api/incidents/[^/]+/analysis", path)):
         return "read"
+    # Reviewers can analyze only server-selected evidence. In-flight and cached
+    # revisions are deduplicated and provider generation is globally bounded.
+    if normalized_method == "POST" and re.fullmatch(r"/api/incidents/[^/]+/ai-review", path):
+        return "read"
     if normalized_method == "PUT" and path == "/api/incident-notifications":
         return "camera:control"
     if path.startswith("/api/cameras/") and any(

@@ -119,6 +119,9 @@ jobs:
             tests/test_scene_visible_intervals.py \
             tests/test_incident_reviews.py \
             tests/test_incident_activity.py \
+            tests/test_incident_ai_artifacts.py \
+            tests/test_incident_ai_review.py \
+            tests/test_incident_title_images.py \
             tests/test_incident_titles.py \
             tests/test_scene_history_extent.py \
             tests/test_evidence_gallery.py \

@@ -17,7 +17,7 @@ assert.equal(incident.incident_event_id, 42);
 assert.equal(incident.time_zone, "America/New_York");
 assert.deepEqual(incident.filters, { camera_name: "Front Door" });
 assert.equal(assistantContextLabel(incident), "Incidents · Front Door · Event #42");
-assert.deepEqual(assistantContextPrompts(incident).slice(0, 2), ["Analyze this incident", "Trace this incident across cameras"]);
+assert.deepEqual(assistantContextPrompts(incident), ["What triggered this incident?", "What can you see in this incident’s image?", "Which other cameras may have seen the same activity?"]);
 
 assert.equal(assistantContextLabel({ page: "search", filters: { query: "white truck" } }), "Search · “white truck”");
 assert.equal(assistantContextLabel({ page: "search", filters: { semantic_query: "", semantic_attributes: "Hat, Shorts" } }), "Search · Hat, Shorts");

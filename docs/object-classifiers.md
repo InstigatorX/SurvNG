@@ -47,7 +47,7 @@ The class is worked out when an incident is read:
 1. If any of the object's crops is tagged, the newest tag decides. A class tag
    shows as confirmed ("FedEx"); "Not any of these" means no class.
 2. Otherwise, if the automatic results name exactly one class, it shows as
-   automatic ("FedEx?"). Two different classes leave it unnamed.
+   automatic ("FedEx · automatic"). Two different classes leave it unnamed.
 
 The detector label stays `car`, so object filters are unchanged. Incident
 summaries use the class and the classifier's noun: "FedEx vehicle observed".

@@ -1,0 +1,6 @@
+.story-ai-review { display: grid; gap: 6px; margin-top: 3px; padding-block: 9px 3px; border-top: 1px solid var(--line); }
+.story-ai-review h3, .story-ai-review h4 { margin: 0; line-height: 1.4; }
+.story-ai-review h3 { display: flex; gap: 6px; align-items: center; font-size: var(--text-sm); }
+.story-ai-review h4 { margin-top: 3px; font-size: var(--text-xs); }
+.story-ai-review ol { display: grid; gap: 4px; padding-inline-start: 20px; margin: 0; font-size: var(--text-sm); }
+.story-ai-review button { justify-self: start; }

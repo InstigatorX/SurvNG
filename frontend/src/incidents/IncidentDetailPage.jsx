@@ -1,28 +1,26 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Camera, ChevronLeft, ChevronRight, Download, ImageOff, Pentagon, Play, RefreshCw, Sparkles, X } from "lucide-react";
+import { Camera, ChevronLeft, ChevronRight, Download, ImageOff, Info, Pentagon, Play, RefreshCw, Sparkles } from "lucide-react";
 import { eventCoverEpoch, incidentGalleryFrames, incidentEvidenceFrames } from "../incidentNavigation.mjs";
 import { appUrl, fetch, recordingsHref } from "../shared/api.js";
 import { formatDateTime, formatTimeOnly } from "../shared/format.js";
 import { eventSnapshotDownloadUrl, eventSnapshotUrl, eventThumbnailUrl, recordingPreviewUrl } from "../shared/mediaUrls.js";
-import { observationBoxStyle, canonicalIncidentHref, incidentEpisodeClips } from "../incidentScene.mjs";
+import { observationBoxStyle, incidentEpisodeClips } from "../incidentScene.mjs";
 import {
   boxFindsSimilar, cardIdentities, epochOf, estimatedBox, findObservation, followSegments, formatSpan, frameBoxes, incidentAssistantContext, incidentStoryTitle,
   nearestObservation, objectBestObservation, objectName, observationSnapshotUrl, reviewKeyAction, reviewPosition, sameObservationFrame, snapshotDownloadEvent,
   storyObjects, storyline,
 } from "../incidentStory.mjs";
 import { IncidentRecordingPlayer } from "./IncidentRecordingPlayer.jsx";
-import { ReplayAnalysisControls } from "./IncidentReplayAnalysis.jsx";
-import { RelatedAppearanceIncidents } from "./RelatedIncidents.jsx";
-import { CrossCameraTracePanel } from "./CrossCameraTrace.jsx";
+import { ReplayAnalysisControls, ReplayAnalysisStats } from "./IncidentReplayAnalysis.jsx";
+import { IncidentSections } from "./IncidentSections.jsx";
 import { IncidentTechnicalDetails } from "./IncidentTechnicalDetails.jsx";
 import { usePictureZoom } from "./usePictureZoom.js";
-import { EventOverlay, ZoneLayer, drawableZones } from "../shared/evidence.jsx";
+import { ZoneLayer, drawableZones } from "../shared/evidence.jsx";
 import { depthReplayConfigured, replayModeAvailability, segmentReplayTracking } from "../objectTrackReplay.mjs";
-import { loadRelatedIncident } from "../relatedIncidents.mjs";
-import { IncidentScenePanel } from "./IncidentScenePanel.jsx";
+import { visualSearchObjects } from "../visualSearch.mjs";
+import { relatedIncidentThumbnailPath } from "../relatedIncidents.mjs";
 import { IncidentSpeechPanel } from "./IncidentSpeech.jsx";
-import { IncidentStoryline } from "./IncidentStoryline.jsx";
-import { CorrectPanel, ObjectCards, PathPanel, WhyPanel } from "./IncidentStoryObjects.jsx";
+import { CorrectPanel, ObjectCards, PathPanel, ObservedObjectsPanel } from "./IncidentStoryObjects.jsx";
 import { IncidentPeople } from "../people/IncidentPeople.jsx";
 import { useIncidentStill } from "./useIncidentStill.js";
 import "./incident-detail.css";
@@ -36,6 +34,7 @@ const VERDICTS = [
 
 const NEARBY_SECONDS = 2;
 const SAME_MOMENT_SECONDS = 0.1;
+const NO_DETECTIONS = [];
 
 function eventThumbnail(eventId, revision, evidenceRevision) {
   if (!eventId) return "";
@@ -65,31 +64,6 @@ function stillCandidates({ cameraId, epoch, saved, nearby }) {
   }
   if (nearby.src && nearby.src !== saved.src) frames.push(nearby);
   return frames;
-}
-
-function EvidenceImage({ frame, onClick }) {
-  const [failed, setFailed] = useState(null);
-  const candidate = failed === frame.src ? frame.fallback : frame;
-  const label = candidate?.label || frame.label;
-  const src = candidate?.src;
-  const content = !src || failed === frame.fallback?.src
-    ? <span className="incident-detail-image-empty"><ImageOff size={28} />Image unavailable</span>
-    : <img key={src} loading={onClick ? "lazy" : "eager"} src={appUrl(src)} alt={label} onError={() => setFailed(src)} />;
-  return onClick
-    ? <button className="incident-detail-frame" onClick={onClick} aria-label={label}>{content}<span>{label}</span></button>
-    : <><div className="incident-detail-hero">{content}</div><p className="incident-detail-hint">{label}</p></>;
-}
-
-function EvidenceViewer({ frames, selected, onClose }) {
-  const dialog = useRef(null);
-  const [index, setIndex] = useState(selected);
-  useEffect(() => { dialog.current.showModal(); }, []);
-  const frame = frames[index];
-  return <dialog ref={dialog} className="incident-evidence-viewer" aria-label="Evidence image viewer" onCancel={onClose} onClose={onClose}>
-    <header><span>{index + 1} / {frames.length}</span><button autoFocus onClick={onClose} aria-label="Close evidence"><X size={22} /></button></header>
-    <EvidenceImage key={frame.src} frame={frame} />
-    <nav aria-label="Evidence navigation"><button disabled={index === 0} onClick={() => setIndex(index - 1)}>Previous</button><button disabled={index === frames.length - 1} onClick={() => setIndex(index + 1)}>Next</button></nav>
-  </dialog>;
 }
 
 function StillImage({ still, label, onLoad }) {
@@ -125,7 +99,7 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
   const height = guess?.height || Number(still.height || anchor?.detection_frame_height || legacyBoxes?.[0]?.detection_frame_height) || 9;
   if (still.status === "loading") return <span role="status" className="incident-detail-image-empty story-frame-empty">Loading recording frame…</span>;
   if (still.status === "unavailable") return <div className="incident-detail-image-empty story-frame-empty"><ImageOff size={28} />Image unavailable
-    {onCover ? <button type="button" onClick={onCover}>Back to best frame</button> : null}</div>;
+    {onCover ? <button type="button" onClick={onCover}>Original Incident</button> : null}</div>;
   const zoomed = zoom.scale > 1;
   return <div ref={pictureRef} className={`story-frame-image${zoomed ? " zoomed" : ""}`} {...handlers}
     title={zoomed ? "Drag to pan. Double-click to reset zoom." : "Scroll to zoom."}
@@ -155,9 +129,7 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
   </div>;
 }
 
-// The panel beside the picture changes height when its content does (path to
-// correction, a form opening). Roll to the new height instead of jumping, so
-// what sits below moves with it.
+// Keep the following sighting cards in step with changes inside the selected card.
 function SmoothAside({ children, ...props }) {
   const aside = useRef(null);
   const last = useRef(null);
@@ -176,7 +148,7 @@ function SmoothAside({ children, ...props }) {
       last.current = next;
       if (previous == null || Math.abs(next - previous) < 2 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
       const animation = element.animate([{ height: `${previous}px`, overflow: "hidden" }, { height: `${next}px`, overflow: "hidden" }],
-        { duration: 200, easing: "cubic-bezier(.2, 0, 0, 1)" });
+        { duration: 240, easing: "cubic-bezier(.22,.61,.36,1)" });
       animation.id = "story-aside-height";
     });
     return () => { observer.current?.disconnect(); observer.current = null; observed.current = null; };
@@ -191,6 +163,51 @@ function SmoothAside({ children, ...props }) {
     if (content) observer.current.observe(content);
   });
   return <aside ref={aside} {...props}>{children}</aside>;
+}
+
+function SightingDetails({ incident, object, objects, cameraName, timeZone, frameCamera, canCorrect, similarRequest, onOpenEvent, onCorrected }) {
+  const findSimilar = similarRequest?.objectId === object.id ? similarRequest : null;
+  const [correcting, setCorrecting] = useState(object.kind === "uncertain" && !findSimilar);
+  const content = useRef(null);
+  const focusAfterSwitch = useRef(false);
+  useEffect(() => {
+    if (findSimilar) setCorrecting(false);
+  }, [findSimilar?.key]);
+
+  function switchView(next) {
+    focusAfterSwitch.current = true;
+    setCorrecting(next);
+  }
+
+  useLayoutEffect(() => {
+    const panel = content.current;
+    const target = correcting ? panel.querySelector("h2") : panel.querySelector("button[data-correct]") || panel.querySelector("h2");
+    if (focusAfterSwitch.current) {
+      if (target.tagName === "H2") target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      focusAfterSwitch.current = false;
+    }
+    let active = true;
+    const frame = requestAnimationFrame(async () => {
+      const disclosure = panel.closest(".story-sighting-panel");
+      const animations = [...disclosure.getAnimations(), ...panel.firstElementChild.getAnimations()];
+      await Promise.allSettled(animations.map((animation) => animation.finished));
+      if (active && !panel.closest("[inert]")) {
+        target.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+      }
+    });
+    return () => { active = false; cancelAnimationFrame(frame); };
+  }, [correcting, findSimilar?.key]);
+
+  return <div ref={content}>
+    <SmoothAside className="story-sighting-context" aria-label="Selected sighting">
+      {correcting
+        ? <CorrectPanel incident={incident} object={object} objects={objects} cameraName={cameraName} timeZone={timeZone}
+          canCorrect={canCorrect} onCorrected={onCorrected} onDone={() => switchView(false)} />
+        : <PathPanel object={object} cameraName={cameraName} timeZone={timeZone} activeCameraId={frameCamera} canCorrect={canCorrect}
+          similarRequest={findSimilar} onCorrect={() => switchView(true)} onOpenEvent={onOpenEvent} />}
+    </SmoothAside>
+  </div>;
 }
 
 function localDay(epoch, timeZone) {
@@ -213,8 +230,7 @@ function routeState() {
   return { id: match ? safeDecode(match[1]) : null, review: params.get("review") === "1" };
 }
 
-// ``onAskAssistant`` is given only to those who may use the assistant.
-export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = false, onAskAssistant = null, onAssistantContextChange = null }) {
+export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = false, onAssistantContextChange = null }) {
   const [faceNames, setFaceNames] = useState([]);
   // Scene object id -> names from face capture (faces bound to that tracked person).
   const [faceObjects, setFaceObjects] = useState({});
@@ -242,8 +258,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const [retry, setRetry] = useState(0);
   const [cameraNames, setCameraNames] = useState(() => new Map());
   const [selectedId, setSelectedId] = useState(null);
-  const [correcting, setCorrecting] = useState(false);
-  const [frameRef, setFrameRef] = useState(null); // camera and moment pinned by a bar click
+  const [expandedSection, setExpandedSection] = useState(null);
   const [cursor, setCursor] = useState(null);
   const [playback, setPlayback] = useState(null);
   const [notice, setNotice] = useState(null);
@@ -259,10 +274,6 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const [depthLayer, setDepthLayer] = useState("both");
   const [analysisStats, setAnalysisStats] = useState(null);
   const [zonesVisible, setZonesVisible] = useState(false);
-  const [relatedOpen, setRelatedOpen] = useState(false);
-  const [relatedPreview, setRelatedPreview] = useState(null); // { eventId, detail, error }
-  const relatedRequestRef = useRef(0);
-  const [traceOpen, setTraceOpen] = useState(false);
   const [similarRequest, setSimilarRequest] = useState(null); // { objectId, key } from a box click
   const [imageSize, setImageSize] = useState(null); // the shown picture's loaded size
 
@@ -289,7 +300,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   useEffect(() => {
     setMissing(false); setError("");
     currentIdRef.current = currentId;
-    setSelectedId(null); setCorrecting(false); setFrameRef(null); setCursor(null); setPlayback(null); setNotice(null); setReviewError(""); setSelectedFrame(null);
+    setSelectedId(null); setExpandedSection(null); setCursor(null); setPlayback(null); setNotice(null); setReviewError(""); setSelectedFrame(null);
     setFaceNames([]);
     setFaceObjects({}); // the next incident's faces are looked up afresh
     setSimilarRequest(null); setImageSize(null);
@@ -338,23 +349,22 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const cameraName = useCallback((id) => cameraNames.get(id) || (id === incident?.camera_id ? data?.camera_name : null) || id || "Camera",
     [cameraNames, data?.camera_name, incident?.camera_id]);
   const objects = useMemo(() => storyObjects(incident), [incident]);
-  // The assistant, once asked from this page, answers about the incident shown.
-  const assistantContext = useMemo(() => (incident ? incidentAssistantContext(incident) : null),
-    [incident?.incident_id, incident?.representative_event_id, incident?.camera_id]);
+  const assistantContext = useMemo(() => incidentAssistantContext(incident),
+    [incident?.incident_id, incident?.representative_event_id, incident?.events?.[0]?.id, incident?.camera_id]);
   useEffect(() => {
-    if (assistantContext) onAssistantContextChange?.(assistantContext);
+    onAssistantContextChange?.(assistantContext);
   }, [assistantContext, onAssistantContextChange]);
-  useEffect(() => {
-    relatedRequestRef.current += 1;
-    setRelatedPreview(null);
-  }, [currentId]);
   const observations = useMemo(() => objects.flatMap((object) => object.observations || []), [objects]);
-  const line = useMemo(() => storyline(incident, objects), [incident, objects]);
   const selected = objects.find((object) => String(object.id) === String(selectedId)) || null;
   // A correction or a refresh can remove the selected object; then nothing is selected.
   const focusId = selected ? selectedId : null;
-  const startEpoch = epochOf(incident?.start_at) || Number(incident?.start_epoch) || line.start;
-  const endEpoch = epochOf(incident?.end_at) || Number(incident?.last_epoch) || line.end;
+  const [startEpoch, endEpoch] = useMemo(() => {
+    const start = epochOf(incident?.start_at) || Number(incident?.start_epoch);
+    const end = epochOf(incident?.end_at) || Number(incident?.last_epoch);
+    if (start && end) return [start, end];
+    const bounds = storyline(incident, objects);
+    return [start || bounds.start, end || bounds.end];
+  }, [incident, objects]);
   const day = incident && Number.isFinite(startEpoch) && startEpoch > 0 ? localDay(startEpoch, zone) : "";
 
   useEffect(() => {
@@ -366,38 +376,70 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   }, [day, zone, queueRevision]);
   const position = reviewPosition(queue, incident?.incident_id || currentId);
 
-  // Optional provider-worded title (Admin → AI Provider, off by default). The
-  // built-in title shows immediately and stays when this is off or fails.
-  const [aiTitle, setAiTitle] = useState(null);
   const titleId = incident?.incident_id;
-  useEffect(() => setAiTitle(null), [titleId]);
-  // A growing incident keeps its built-in title, which follows every change;
-  // the AI wording is asked for once the incident is no longer ongoing.
-  const titleSettled = Boolean(incident) && !["active", "new", "updated"].includes(notification?.state || incident?.state);
+  const titleRevision = incident?.revision;
+  const titleRequest = useRef(null);
+  const [aiTitle, setAiTitle] = useState(null);
+  const applyGeneratedTitle = useCallback((result) => {
+    if (result?.status !== "ready" || !result.title || result.incident_id !== titleId ||
+        result.current === false || Number(result.revision) !== Number(titleRevision)) return false;
+    setAiTitle({ id: titleId, revision: titleRevision, title: result.title });
+    return true;
+  }, [titleId, titleRevision]);
   useEffect(() => {
-    if (!titleId || !titleSettled) return undefined;
+    setAiTitle(null);
+    if (!titleId) return;
     const controller = new AbortController();
-    let timer = 0, attempts = 0;
-    const load = () => fetch(`/api/incidents/${encodeURIComponent(titleId)}/title`, { signal: controller.signal })
-      .then((response) => response.ok ? response.json() : null)
-      .then((result) => {
-        if (!result) return;
-        // Keep a shown wording while a newer one is pending or busy.
-        if (["pending", "busy"].includes(result.status)) {
-          if (++attempts < 6) timer = window.setTimeout(load, 5000);
-          return;
-        }
-        setAiTitle({ ...result, id: titleId });
-        // A wording of an older revision is not shown; ask again once the
-        // server may reword it (at most once a minute).
-        if (result.status === "ready" && result.current === false && ++attempts < 6) {
-          timer = window.setTimeout(load, ["pending", "busy"].includes(result.refresh) ? 5000 : 65000);
-        }
-      })
-      .catch((failure) => { if (failure.name !== "AbortError") setAiTitle({ id: titleId, status: "failed", message: "AI title unavailable" }); });
-    void load();
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [titleId, incident?.revision, titleSettled]);
+    async function restoreTitle() {
+      try {
+        const response = await fetch(`/api/incidents/${encodeURIComponent(titleId)}/title/saved`, { signal: controller.signal });
+        if (response.status === 404) return;
+        if (!response.ok) throw new Error("Saved title unavailable");
+        const result = await response.json();
+        if (controller.signal.aborted || result.status !== "ready" || !result.title ||
+            result.incident_id !== titleId || Number(result.revision) !== Number(titleRevision)) return;
+        setAiTitle((current) => current ?? { id: titleId, revision: titleRevision, title: result.title });
+      } catch {
+        if (!controller.signal.aborted) setAiTitle((current) => current ??
+          { id: titleId, revision: titleRevision, message: "Could not load the saved AI title." });
+      }
+    }
+    void restoreTitle();
+    return () => {
+      controller.abort();
+      titleRequest.current?.abort();
+      titleRequest.current = null;
+    };
+  }, [currentId, titleId, titleRevision]);
+
+  async function generateTitle() {
+    if (!titleId || titleRequest.current) return;
+    const controller = new AbortController();
+    titleRequest.current = controller;
+    const scope = { id: titleId, revision: titleRevision };
+    setAiTitle({ ...scope, loading: true });
+    try {
+      const response = await fetch(`/api/incidents/${encodeURIComponent(titleId)}/title`, { signal: controller.signal });
+      if (!response.ok) throw new Error("AI title unavailable");
+      const result = await response.json();
+      if (controller.signal.aborted) return;
+      if (!applyGeneratedTitle(result)) {
+        const messages = {
+          disabled: "AI incident titles are disabled.",
+          failed: result.message,
+          skipped: "No observations or images available to title yet.",
+          ready: "The incident has changed. Try again in a minute.",
+          busy: "AI title service is busy. Try again shortly.",
+          pending: "AI title service is busy. Try again shortly.",
+        };
+        setAiTitle((current) => current?.title ? current : { ...scope, message: messages[result.status] || "AI title unavailable" });
+      }
+    } catch {
+      if (!controller.signal.aborted) setAiTitle((current) => current?.title ? current : { ...scope, message: "AI title unavailable" });
+    } finally {
+      if (titleRequest.current === controller) titleRequest.current = null;
+    }
+  }
 
   const navigate = useCallback((id, nextReview = review) => {
     if (!id) return;
@@ -463,15 +505,25 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  const relatedEventId = selectedFrame?.relatedEventId;
+  const [relatedEvent, setRelatedEvent] = useState(null);
+  useEffect(() => {
+    if (!relatedEventId) return;
+    const controller = new AbortController();
+    fetch(`/api/events/${encodeURIComponent(relatedEventId)}`, { signal: controller.signal })
+      .then((response) => response.ok ? response.json() : null)
+      .then((event) => { if (!controller.signal.aborted) setRelatedEvent(event); })
+      .catch(() => { if (!controller.signal.aborted) setRelatedEvent(null); });
+    return () => controller.abort();
+  }, [relatedEventId]);
+
   const cover = incident?.snapshot_observation_id ? findObservation(objects, incident.snapshot_observation_id)?.observation : null;
   const coverEvent = incident?.events?.find((event) => String(event.id) === String(incident.representative_event_id));
   const coverEpoch = epochOf(cover?.captured_at || incident?.snapshot_captured_at) || eventCoverEpoch(coverEvent || incident) || startEpoch;
   const revision = notification?.revision || incident?.end_at || 0;
-  const pin = selected ? frameRef : null;
-  const pinned = pin ? nearestObservation(selected, pin.epoch, pin.cameraId) : null;
   const selectedAnchor = selected && (cover && frameBoxes([selected], cover).length ? cover : objectBestObservation(selected));
-  const targetCamera = pin?.cameraId || selectedAnchor?.camera_id || selected?.intervals[0]?.camera_id || cover?.camera_id || coverEvent?.camera_id || incident?.camera_id;
-  const targetEpoch = pin?.epoch ?? (epochOf(selectedAnchor?.captured_at) || selected?.intervals[0]?.start || coverEpoch);
+  const targetCamera = selectedFrame?.cameraId || selectedAnchor?.camera_id || selected?.intervals[0]?.camera_id || cover?.camera_id || coverEvent?.camera_id || incident?.camera_id;
+  const targetEpoch = selectedFrame ? selectedFrame.epoch : epochOf(selectedAnchor?.captured_at) || selected?.intervals[0]?.start || coverEpoch;
   const coverStill = cover ? savedCandidate(cover) : {
     src: eventSnapshotUrl(incident, revision),
     thumbnail: !incident?.snapshot_url ? eventThumbnail(incident?.representative_event_id, revision, incident?.evidence_revision) : "",
@@ -479,14 +531,13 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
     legacy: true,
   };
   const isCover = !selected;
-  const targetObservation = pin
-    ? (Math.abs(epochOf(pinned?.captured_at) - targetEpoch) < SAME_MOMENT_SECONDS ? pinned : null)
-    : selectedAnchor;
-  const sharedStill = targetObservation && !observationSnapshotUrl(targetObservation)
-    ? observations.find((item) => observationSnapshotUrl(item) && sameObservationFrame(item, targetObservation)) : null;
-  const saved = isCover ? coverStill : savedCandidate(sharedStill || targetObservation);
+  const sharedStill = selectedAnchor && !observationSnapshotUrl(selectedAnchor)
+    ? observations.find((item) => observationSnapshotUrl(item) && sameObservationFrame(item, selectedAnchor)) : null;
+  const saved = isCover ? coverStill : savedCandidate(sharedStill || selectedAnchor);
   const nearby = savedCandidate(nearbyStill(selected?.observations || [], targetCamera, targetEpoch));
-  const still = useIncidentStill(playback ? [] : stillCandidates({ cameraId: targetCamera, epoch: targetEpoch, saved, nearby }));
+  const candidates = selectedFrame ? [selectedFrame, selectedFrame.fallback].filter(Boolean)
+    : stillCandidates({ cameraId: targetCamera, epoch: targetEpoch, saved, nearby });
+  const still = useIncidentStill(playback ? [] : candidates);
   const anchor = still.observation;
   const shownBoxes = frameBoxes(objects, anchor);
   // A recording frame between analysed frames has no box of its own. Keep the
@@ -495,7 +546,46 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
     && !shownBoxes.some(({ object }) => String(object.id) === String(selected.id))
     ? estimatedBox(selected, targetCamera, still.epoch ?? targetEpoch) : null;
   const boxes = estimate ? [...shownBoxes, { object: selected, observation: estimate }] : shownBoxes;
-  const legacyBoxes = still.legacy ? (incident?.objects || []).filter((item) => item.box) : null;
+  const boxEvent = still.kind === "retained" || still.kind === "snapshot" ? still.event
+    : still.legacy ? (incident?.objects ? incident : coverEvent)
+      : relatedEventId && Number(relatedEvent?.id) === Number(relatedEventId) ? relatedEvent : null;
+  const snapshotObjects = visualSearchObjects(boxEvent).filter((item) => item.label !== "face");
+  const legacyBoxes = snapshotObjects.filter((item) => item.box);
+  // Recording frames may be between analyzed samples. Only a matching decoded
+  // timestamp on the same camera and stream establishes an observation.
+  const recordingDetections = useMemo(() => {
+    const frames = new Map();
+    for (const object of objects) {
+      for (const observation of object.observations || []) {
+        const source = observation.image?.source || observation.frame_source;
+        if (source !== "recorded_main" && source !== "recorded_live") continue;
+        const stamp = epochOf(observation.captured_at);
+        if (!Number.isFinite(stamp) || observation.image?.analyzed_frame === false || observation.frame_timestamp_exact === false) continue;
+        const key = `${observation.camera_id}/${source}/${Math.round(stamp * 1000)}`;
+        if (!frames.has(key)) frames.set(key, []);
+        frames.get(key).push({ id: observation.id, label: object.label, observations: [observation] });
+      }
+    }
+    return frames;
+  }, [objects]);
+  const recordingObjectsAt = useCallback((cameraId, source, epoch) => recordingDetections.get(
+    `${cameraId}/recorded_${source}/${Math.round(epoch * 1000)}`,
+  ) || NO_DETECTIONS, [recordingDetections]);
+  const [playbackObjects, setPlaybackObjects] = useState(NO_DETECTIONS);
+  const onVideoFrame = useCallback((cameraId, source, epoch) => {
+    setPlaybackObjects(Number.isFinite(epoch) ? recordingObjectsAt(cameraId, source, epoch) : NO_DETECTIONS);
+  }, [recordingObjectsAt]);
+  function displayedObjects() {
+    if (playback) return playbackObjects;
+    if (still.status !== "ready" || imageSize?.src !== still.src) return NO_DETECTIONS;
+    if (anchor?.image?.analyzed_frame === false) return NO_DETECTIONS;
+    if (anchor) return objects.flatMap((object) => {
+      const observation = object.observations?.find((item) => item.image?.analyzed_frame !== false && sameObservationFrame(item, anchor));
+      return observation ? [{ id: object.id, label: object.label, observations: [observation] }] : [];
+    });
+    if (still.source && Number.isFinite(still.actual)) return recordingObjectsAt(targetCamera, still.source, still.actual);
+    return snapshotObjects.map((object) => ({ label: object.label, confidence: object.snapshot_detection_confidence ?? object.confidence }));
+  }
   const frameCamera = playback ? playback.segments[playback.index]?.cameraId : targetCamera;
   const shownEpoch = playback && Number.isFinite(cursor) ? cursor : (still.epoch ?? targetEpoch);
   let mode = selected ? `Following ${objectName(selected)}` : "Best frame";
@@ -509,6 +599,8 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   }
   if (selected && still.status === "ready" && still.source) mode = `Following ${objectName(selected)} · ${mode.charAt(0).toLowerCase()}${mode.slice(1)}`;
 
+  if (selectedFrame) mode = still.frameLabel || selectedFrame.frameLabel;
+
   function segmentsFor(object) {
     if (object) return followSegments(object, { start: startEpoch, end: endEpoch });
     return incidentEpisodeClips(incident).filter((episode) => episode.clip)
@@ -516,21 +608,13 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   }
   const canPlay = segmentsFor(selected).length > 0;
 
-  // Play from the moment pinned on the storyline when there is one.
   function startFollowing() {
     const segments = segmentsFor(selected);
-    const pinnedAt = pin?.epoch ?? NaN;
-    const index = Number.isFinite(pinnedAt)
-      ? segments.findIndex((item) => item.cameraId === pin.cameraId && pinnedAt >= item.start && pinnedAt <= item.end) : -1;
-    startPlayback(segments, Math.max(0, index), index >= 0 ? pinnedAt : null, null);
-  }
-
-  function startPlayback(segments, index = 0, initialEpoch = null, from = null) {
     if (!segments.length) return;
-    setFrameRef(null);
-    setCursor(initialEpoch ?? segments[index].start);
-    setPlayback({ segments, index, initialEpoch, key: Date.now() });
-    if (from && from !== segments[index].cameraId) setNotice({ text: `Switched from ${cameraName(from)}`, key: Date.now() });
+    setSelectedFrame(null);
+    setPlaybackObjects(NO_DETECTIONS);
+    setCursor(segments[0].start);
+    setPlayback({ segments, index: 0, initialEpoch: null, key: Date.now() });
   }
 
   function stopPlayback() {
@@ -548,13 +632,15 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
     const to = current.segments[next].cameraId;
     if (skipped) setNotice({ text: `No recording on ${cameraName(from)}; ${from !== to ? `switched to ${cameraName(to)}` : "moving on"}`, key: Date.now() });
     else if (from !== to) setNotice({ text: `Switched from ${cameraName(from)}`, key: Date.now() });
+    setPlaybackObjects(NO_DETECTIONS);
     setPlayback({ ...current, index: next, initialEpoch: Math.max(current.segments[next].start, current.segments[current.index].end - 2), key: Date.now() });
   }
 
   function selectObject(id) {
+    setSelectedFrame(null);
     setSelectedId(id);
-    setCorrecting(false);
-    setFrameRef(null);
+    if (id != null) setExpandedSection("sightings");
+    setSimilarRequest(null);
     setPlayback(null);
     setCursor(null);
     setNotice(null);
@@ -563,28 +649,6 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   function findSimilarFromBox(object) {
     selectObject(object.id);
     setSimilarRequest({ objectId: object.id, key: Date.now() });
-  }
-
-  function jumpToBar(bar, epoch) {
-    const object = objects.find((item) => String(item.id) === String(bar.objectId));
-    const from = frameCamera;
-    setSelectedId(bar.objectId);
-    setCorrecting(false);
-    if (playback) {
-      const segments = segmentsFor(object);
-      let index = segments.findIndex((segment) => segment.cameraId === bar.camera_id && epoch >= segment.start - 1 && epoch <= segment.end + 1);
-      if (index < 0) {
-        const distance = (segment) => Math.min(Math.abs(segment.start - epoch), Math.abs(segment.end - epoch));
-        index = segments.reduce((best, segment, candidate) => (segment.cameraId === bar.camera_id && (best < 0 || distance(segment) < distance(segments[best])) ? candidate : best), -1);
-      }
-      if (index >= 0) {
-        startPlayback(segments, index, epoch, from);
-        return;
-      }
-      stopPlayback();
-    }
-    setFrameRef({ cameraId: bar.camera_id, epoch });
-    if (from && from !== bar.camera_id) setNotice({ text: `Switched from ${cameraName(from)}`, key: Date.now() });
   }
 
   const evidenceFrames = useMemo(() => {
@@ -600,15 +664,15 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
       const src = frame.kind === "snapshot"
         ? thumbnail : recordingCandidate(cameraId, frame.epoch, "main").src;
       const fallback = retained
-        ? { src: observationSnapshotUrl(retained), label: `Saved frame · ${timeLabel(epochOf(retained.captured_at))}` }
+        ? { ...savedCandidate(retained), frameLabel: "Saved frame", label: `Saved frame · ${timeLabel(epochOf(retained.captured_at))}` }
         : frame.kind === "snapshot" ? null
           : Math.abs(eventEpoch - frame.epoch) <= NEARBY_SECONDS
-            ? { src: thumbnail, label: `Saved frame · ${timeLabel(eventEpoch)}` }
-            : { src: recordingCandidate(cameraId, frame.epoch, "live").src, label: `Sub-stream frame · ${timeLabel(frame.epoch)}` };
+            ? { src: thumbnail, event, kind: "snapshot", epoch: eventEpoch, frameLabel: "Saved frame", label: `Saved frame · ${timeLabel(eventEpoch)}` }
+            : { ...recordingCandidate(cameraId, frame.epoch, "live"), frameLabel: "Sub-stream frame", label: `Sub-stream frame · ${timeLabel(frame.epoch)}` };
       const approximate = frame.kind === "recording" ? "around " : "";
-      return { ...frame, src, fallback, label: `${frame.label} · ${approximate}${timeLabel(frame.epoch)}` };
+      return { ...frame, event, cameraId, src, source: frame.kind === "recording" ? "main" : undefined, fallback, frameLabel: frame.label, label: `${frame.label} · ${approximate}${timeLabel(frame.epoch)}` };
     }));
-    const gallery = incidentGalleryFrames(incident).map((frame) => ({ ...frame, src: `${frame.event.snapshot_url}?width=1280&quality=85`, label: `${frame.label} · ${formatDateTime(frame.event.created_at, zone)}` }));
+    const gallery = incidentGalleryFrames(incident).map((frame) => ({ ...frame, cameraId: frame.event.camera_id || incident.camera_id, epoch: frame.epoch ?? epochOf(frame.event.created_at), frameLabel: frame.label, src: `${frame.event.snapshot_url}?width=1280&quality=85`, label: `${frame.label} · ${formatDateTime(frame.event.created_at, zone)}` }));
     return [...existing, ...gallery].filter((frame) => (seen.has(frame.src) ? false : (seen.add(frame.src), true)));
   }, [incident, observations, revision, zone]);
 
@@ -617,13 +681,10 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   // Names from face capture join the incident's own identities.
   const people = [...new Set([...identityNames, ...faceNames])];
   const builtTitle = incident ? incidentStoryTitle(incident, { cameraName, objects, people, fallback: notification?.summary || "" }) : "";
-  // Only a wording of the current evidence replaces the built-in title.
-  // A reopened (ongoing again) incident goes back to the built-in title.
-  // The wording must describe this exact revision, so an old answer never
-  // comes back while a new one is being asked for.
-  const providerTitle = titleSettled && aiTitle?.id === titleId && aiTitle?.status === "ready" && aiTitle.current !== false
-    && Number(aiTitle.revision) === Number(incident?.revision) ? aiTitle.title : "";
+  const titleResult = aiTitle?.id === titleId && aiTitle?.revision === titleRevision ? aiTitle : null;
+  const providerTitle = titleResult?.title;
   const title = providerTitle || builtTitle;
+  const titleAction = titleResult?.loading ? "Generating AI incident title…" : providerTitle ? "AI incident title generated" : "Generate AI incident title";
   const cardNames = cardIdentities(objects, incident?.identities);
   const cameraCount = new Set((incident?.episodes || []).map((episode) => episode.camera_id).concat(incident?.episodes?.length ? [] : [incident?.camera_id])).size;
   const crumbDay = Number.isFinite(startEpoch) ? dayLabel(startEpoch, zone) : "";
@@ -640,29 +701,31 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const frameZones = drawableZones((appConfig?.cameras || []).find((camera) => camera.id === frameCamera)?.zones);
   const relatedAnchorId = Number(incident?.representative_event_id) || Number((incident?.events || [])[0]?.id) || null;
   const snapshotEvent = snapshotDownloadEvent(incident);
-  const snapshotHref = snapshotEvent ? eventSnapshotDownloadUrl(snapshotEvent) : "";
+  const snapshotHref = selectedFrame ? (still.status === "ready" ? appUrl(still.src) : "")
+    : snapshotEvent ? eventSnapshotDownloadUrl(snapshotEvent) : "";
   // Technical details list the boxes on the picture shown and its event's trigger.
   const technicalEvent = {
-    trigger_source: (coverEvent || incident)?.trigger_source,
+    trigger_source: (selectedFrame ? selectedFrame.event : coverEvent || incident)?.trigger_source,
     objects: [...boxes.map(({ object, observation }) => ({ label: objectName(object), box: observation.box })),
       ...(legacyBoxes || []).map((item) => ({ label: item.label, box: item.box }))],
   };
-  async function previewRelated(match) {
-    const eventId = Number(match?.event_id || match?.id);
-    if (!Number.isInteger(eventId) || eventId <= 0) return;
-    const request = ++relatedRequestRef.current;
-    setRelatedPreview({ eventId, detail: null, error: "" });
-    try {
-      const detail = await loadRelatedIncident(eventId, fetch);
-      if (request === relatedRequestRef.current) setRelatedPreview({ eventId, detail, error: "" });
-    } catch (failure) {
-      if (request === relatedRequestRef.current) setRelatedPreview({ eventId, detail: null, error: failure.message || "Could not load related incident. Please try again." });
-    }
+  function showFrame(frame) {
+    selectObject(null);
+    setSelectedFrame(frame);
+    frameElementRef.current?.focus({ preventScroll: true });
+    frameElementRef.current?.scrollIntoView({ block: "start" });
   }
-  function closeRelated() {
-    relatedRequestRef.current += 1;
-    setRelatedPreview(null);
+
+  function showRelated(match) {
+    showFrame({
+      relatedEventId: match.event_id,
+      src: relatedIncidentThumbnailPath(match.event_id, 1280, 85),
+      cameraId: match.camera_id,
+      epoch: epochOf(match.start_at || match.created_at),
+      frameLabel: "Related incident",
+    });
   }
+
   const hasDetails = Boolean(data && !missing);
   const errorNotice = error ? <div className="incident-detail-notice" role="alert"><span>{error}{data ? " Showing the last received details." : ""}</span><button onClick={() => setRetry((value) => value + 1)}><RefreshCw size={16} />Retry</button></div> : null;
 
@@ -679,14 +742,6 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
       page.style.removeProperty("--story-top-height");
     };
   }, [hasDetails]);
-
-  useEffect(() => {
-    if (focusId == null || !window.matchMedia("(max-width: 899px)").matches) return;
-    const frame = frameElementRef.current;
-    if (!frame) return;
-    const topbarHeight = parseFloat(getComputedStyle(frame).getPropertyValue("--topbar-height")) || 58;
-    if (frame.getBoundingClientRect().top < topbarHeight) frame.scrollIntoView({ block: "start", behavior: "instant" });
-  }, [focusId, pin]);
 
   useEffect(() => {
     if (!title) return;
@@ -710,12 +765,20 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   {review ? <span><span className="story-wide-label">Review mode · </span>{position.index >= 0 ? `${position.index + 1} of ${position.total} · ` : ""}{crumbDay}</span>
                     : <><a href={appUrl("/incidents")}>Incidents</a><span aria-hidden="true"> / </span><span>{crumbDay}</span></>}
                 </nav>
-                <h1 ref={titleRef} tabIndex={-1} title={providerTitle ? `AI-worded title. Built-in: ${builtTitle}` : undefined}>{title}</h1>
+                <div className="story-title-row">
+                  <h1 ref={titleRef} tabIndex={-1} title={providerTitle ? `AI-worded title. Built-in: ${builtTitle}` : undefined}>{title}</h1>
+                  {titleId && <button type="button" className="story-title-ai" aria-label={titleAction} title={providerTitle || titleResult?.loading ? titleAction : "Generate a title using scene facts and available incident images"}
+                    disabled={Boolean(titleResult?.loading || providerTitle)} onClick={generateTitle}>
+                    <Sparkles size={15} aria-hidden="true" />
+                  </button>}
+                </div>
                 <p className="story-meta">
                   <time dateTime={incident.start_at}>{formatTimeOnly(startEpoch, zone)}</time> – <time dateTime={incident.end_at}>{formatTimeOnly(endEpoch, zone)}</time>
                   <span>· {formatSpan(endEpoch - startEpoch)}{cameraCount > 1 ? ` · ${cameraCount} cameras` : ""}</span>
                   {ongoing ? <span className="story-status">Ongoing</span> : null}
-                  {aiTitle?.id === titleId && aiTitle?.status === "failed" ? <span className="story-ai-note" title={aiTitle.message || "AI title unavailable"}>· AI title unavailable</span> : null}
+                  <span role="status" className={titleResult?.message || titleResult?.loading ? "story-ai-note" : "sr-only"}>
+                    {titleResult?.message || (titleResult?.loading ? "Generating AI title…" : providerTitle ? `AI title generated: ${providerTitle}` : "")}
+                  </span>
                 </p>
               </div>
               <div className="story-header-actions">
@@ -742,49 +805,79 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
           </div>
 
           <div className="story-layout">
-            <section ref={frameElementRef} className={`story-frame${playback ? " playing" : ""}`} aria-label="Incident evidence">
+            <section ref={frameElementRef} tabIndex={-1} className={`story-frame${playback ? " playing" : ""}`} aria-label="Incident evidence">
               <div className="story-frame-media">{/* Media alone in its slot: the player is remounted per camera. */}
               {playback && segment ? <IncidentRecordingPlayer key={playback.key} cameraId={segment.cameraId} startEpoch={segment.start} endEpoch={segment.end}
-                initialEpoch={playback.initialEpoch} timeZone={zone} autoPlay onPlayhead={setCursor} onEnded={playbackEnded} onClose={stopPlayback}
+                initialEpoch={playback.initialEpoch} timeZone={zone} autoPlay onPlayhead={setCursor} onVideoFrame={onVideoFrame} onEnded={playbackEnded} onClose={stopPlayback}
                 analysisMode={replayMode} depthLayer={depthLayer} trackingEvent={replayTracking} onAnalysisStats={setAnalysisStats}
                 onUnavailable={() => { if (playback.index + 1 < playback.segments.length) playbackEnded(true); }}
                 camera={(appConfig?.cameras || []).find((camera) => camera.id === segment.cameraId) || null} />
                 : <StillFrame still={still} anchor={anchor} boxes={boxes} selectedId={focusId} legacyBoxes={legacyBoxes}
-                  label={`Incident at ${cameraName(frameCamera)}`} cameraId={String(frameCamera || "")} onCover={!isCover ? () => selectObject(null) : null}
+                  label={`${selectedFrame?.frameLabel || "Incident"} at ${cameraName(frameCamera)}`} cameraId={String(frameCamera || "")} onCover={!isCover ? () => selectObject(null) : null}
                   zones={zonesVisible ? frameZones : null} onBoxSelect={findSimilarFromBox} onImageSize={setImageSize} />}
               </div>
-              <div className="story-frame-chips">
-                <span className="story-frame-chip strong">{cameraName(frameCamera)}</span>
-                <span className="story-frame-chip"><time dateTime={Number.isFinite(shownEpoch) ? new Date(shownEpoch * 1000).toISOString() : undefined}>{formatTimeOnly(shownEpoch, zone)}</time> · {playback ? (selected ? `Following ${objectName(selected)}` : "Playing incident") : mode}</span>
-                {playback && replayModeLabel ? <span className="story-frame-chip">{replayModeLabel}</span> : null}
+              <div className="story-frame-hud">
+                <div className="story-frame-chips">
+                  <span className="story-frame-chip strong">{cameraName(frameCamera)}</span>
+                  <span className="story-frame-chip"><time dateTime={Number.isFinite(shownEpoch) ? new Date(shownEpoch * 1000).toISOString() : undefined}>{formatTimeOnly(shownEpoch, zone)}</time> · {playback ? (selected ? `Following ${objectName(selected)}` : "Playing incident") : mode}</span>
+                  {playback && replayModeLabel ? <span className="story-frame-chip">{replayModeLabel}</span> : null}
+                </div>
+                <div className="story-frame-tools">
+                  {selectedFrame ? <button type="button" onClick={() => selectObject(null)}>Original Incident</button> : null}
+                  {!playback ? <button type="button" className="story-play" disabled={!canPlay} onClick={startFollowing}>
+                    <Play size={16} fill="currentColor" />{selected ? `Follow ${objectName(selected)}` : "Play incident"}</button> : null}
+                  {canPlay ? <ReplayAnalysisControls tracking={replayTracking?.object_tracking} analysisMode={replayMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
+                    onAnalysisModeChange={(next) => { setAnalysisMode(next); setAnalysisStats(null); }} onDepthLayerChange={setDepthLayer} /> : null}
+                  {!playback && <>
+                    {frameZones.length ? <button type="button" aria-pressed={zonesVisible} onClick={() => setZonesVisible((visible) => !visible)}
+                      title={zonesVisible ? "Hide zones" : "Show zones"} aria-label={zonesVisible ? "Hide zones" : "Show zones"}><Pentagon size={14} aria-hidden="true" /><span>Zones</span></button> : null}
+                    {snapshotHref ? <a href={snapshotHref} download aria-label="Download snapshot" title={selectedFrame ? "Download the displayed image" : "Download the incident's saved snapshot at full size"}>
+                      <Download size={14} aria-hidden="true" /><span>Snapshot</span></a>
+                      : <button type="button" disabled aria-label="Download snapshot" title={selectedFrame ? "Selected image unavailable" : "This incident has no saved snapshot"}><Download size={14} aria-hidden="true" /><span>Snapshot</span></button>}
+                  </>}
+                </div>
               </div>
-              {!playback ? <div className="story-frame-tools">
-                {frameZones.length ? <button type="button" aria-pressed={zonesVisible} onClick={() => setZonesVisible((visible) => !visible)}
-                  title={zonesVisible ? "Hide zones" : "Show zones"} aria-label={zonesVisible ? "Hide zones" : "Show zones"}><Pentagon size={14} aria-hidden="true" />Zones</button> : null}
-                {/* The incident's saved snapshot at full size, as the old viewer offered. */}
-                {snapshotHref ? <a href={snapshotHref} download aria-label="Download snapshot" title="Download the incident's saved snapshot at full size">
-                  <Download size={14} aria-hidden="true" />Snapshot</a>
-                  : <button type="button" disabled aria-label="Download snapshot" title="This incident has no saved snapshot"><Download size={14} aria-hidden="true" />Snapshot</button>}
-              </div> : null}
+              <details className="story-technical">
+                <summary aria-label="Technical details" title="Technical details"><Info size={17} aria-hidden="true" /></summary>
+                <div className="story-technical-panel" role="region" aria-label="Technical details" tabIndex={0}>
+                  <strong>Technical details</strong>
+                  {canPlay && replayMode !== "clean" ? <div className="incident-replay-analysis story-analysis-stats">
+                    <ReplayAnalysisStats tracking={replayTracking?.object_tracking} analysisMode={replayMode} analysisStats={analysisStats} timeZone={zone} />
+                  </div> : null}
+                  <IncidentTechnicalDetails incident={incident} event={technicalEvent} imageSize={!playback && still.status === "ready" && imageSize?.src === still.src ? imageSize : null} timeZone={zone} />
+                </div>
+              </details>
               <span className="sr-only" role="status" aria-live="polite">{notice?.text || ""}</span>
               {notice ? <div key={notice.key} className="story-switched" aria-hidden="true">{notice.text}</div> : null}
-              {!playback ? <button type="button" className="story-play" disabled={!canPlay} onClick={() => startFollowing()}>
-                <Play size={16} fill="currentColor" />{selected ? `Follow ${objectName(selected)}` : "Play incident"}</button> : null}
             </section>
-            {/* One panel beside the picture: a sighting, its correction, or why this is an incident.
-                Switching between them rolls the panel to its new height. */}
-            <SmoothAside className={`story-aside${selected ? "" : " why"}`} aria-label={selected ? "Selected sighting" : "Incident details"}>
-              {selected ? (selected.kind === "uncertain" || correcting
-                  ? <CorrectPanel incident={incident} object={selected} objects={objects} cameraName={cameraName} canCorrect={canCorrectIncident}
-                    timeZone={zone} onCorrected={(detail, keepId) => {
-                      if (currentIdRef.current === currentId) {
-                        setCorrecting(true);
-                        if (keepId) { setSelectedId(keepId); setNotice({ text: "Objects associated", key: Date.now() }); }
+            <div className="story-side-pane">
+              <aside className="story-aside" aria-label="Incident details">
+                <ObservedObjectsPanel timeZone={zone} onReviewReady={applyGeneratedTitle} incident={incident} cameraName={cameraName} detections={displayedObjects()}
+                  onAnalysisDetail={(detail) => {
+                    // A read that started before a correction must not put the old evidence back.
+                    if (detail && !(Number(detail.revision) < Number(incidentRevisionRef.current || 0))) updateIncident(detail, currentId);
+                  }} />
+              </aside>
+              <IncidentSections expanded={expandedSection} onExpand={setExpandedSection} key={currentId} count={objects.length} sightingsHeadingRef={sightingsHeadingRef}
+                onClear={selected ? () => {
+                  selectObject(null);
+                  sightingsHeadingRef.current?.focus({ preventScroll: true });
+                } : null}
+                anchorEventId={relatedAnchorId} cameraNameById={{ get: cameraName }} timeZone={zone}
+                selectedEventId={selectedFrame?.relatedEventId} onSelect={showRelated}
+                evidenceFrames={evidenceFrames} selectedEvidenceSrc={selectedFrame?.selectionSrc || selectedFrame?.src} onSelectEvidence={showFrame}>
+                {incident.continuity_uncertain ? <p className="story-muted small">Some sightings may show the same subject.</p> : null}
+                {objects.length ? <ObjectCards objects={objects} selectedId={focusId} cameraName={cameraName} timeZone={zone} identities={cardNames} objectNames={faceObjects} onSelect={selectObject}
+                  renderDetails={(object) => <SightingDetails incident={incident} object={object} objects={objects} cameraName={cameraName}
+                    timeZone={zone} frameCamera={frameCamera} canCorrect={canCorrectIncident} similarRequest={similarRequest}
+                    onCorrected={(detail, keepId) => {
+                      if (keepId && currentIdRef.current === currentId) {
+                        setSelectedId((id) => id === object.id ? keepId : id);
+                        setNotice({ text: "Objects associated", key: Date.now() });
                       }
                       updateIncident(detail, currentId);
-                    }} onDone={() => setCorrecting(false)} />
-                  : <PathPanel object={selected} cameraName={cameraName} timeZone={zone} activeCameraId={frameCamera} canCorrect={canCorrectIncident}
-                    similarRequest={similarRequest} onCorrect={() => setCorrecting(true)} onOpenEvent={async (eventId) => {
+                    }}
+                    onOpenEvent={async (eventId) => {
                       if (!eventId) return;
                       const from = currentId;
                       const response = await fetch(`/api/incidents/by-event/${encodeURIComponent(eventId)}`).catch(() => null);
@@ -792,88 +885,16 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                       if (currentIdRef.current !== from) return;
                       if (target?.incident_id || target?.id) navigate(target.incident_id || target.id, false);
                       else setNotice({ text: "Could not open that incident. Try again.", key: Date.now() });
-                    }} />) : null}
-              {/* Stays mounted while a sighting is selected: it watches the analysis it may have started. */}
-              <WhyPanel incident={incident} cameraName={cameraName} hasSightings={objects.length > 0} hidden={Boolean(selected)}
-                onAnalysisDetail={(detail) => {
-                  // A read that started before a correction must not put the old evidence back.
-                  if (detail && !(Number(detail.revision) < Number(incidentRevisionRef.current || 0))) updateIncident(detail, currentId);
-                }} />
-            </SmoothAside>
-            <IncidentStoryline line={line} cameraName={cameraName} selectedId={focusId} cursor={Number.isFinite(shownEpoch) ? shownEpoch : null} timeZone={zone} onBar={jumpToBar} />
-            {objects.length ? <section className="story-sightings" aria-label="Sightings">
-              <div className="story-sightings-heading">
-                <h2 className="story-aside-title" ref={sightingsHeadingRef} tabIndex={-1}>Sightings ({objects.length})</h2>
-                {selected ? <button className="story-link-button" type="button" onClick={() => {
-                  selectObject(null);
-                  sightingsHeadingRef.current?.focus({ preventScroll: true });
-                }}>Clear selection</button> : null}
-              </div>
-              {incident.continuity_uncertain ? <p className="story-muted small">Some sightings may show the same subject.</p> : null}
-              <ObjectCards objects={objects} selectedId={focusId} cameraName={cameraName} timeZone={zone} identities={cardNames} objectNames={faceObjects} onSelect={selectObject} />
-            </section> : null}
+                    }} />} />
+                  : <p className="story-muted small">No sightings in this incident.</p>}
+              </IncidentSections>
+            </div>
           </div>
 
           <section className="story-more">
-            {canPlay ? <details className="story-replay-analysis">
-              <summary><ChevronRight size={14} aria-hidden="true" />Replay analysis</summary>
-              <div className="incident-replay-analysis story-replay-body">
-                <p className="story-muted small">How the recording is drawn while it plays. Choosing a mode starts no incident analysis.</p>
-                <ReplayAnalysisControls tracking={replayTracking?.object_tracking} analysisMode={analysisMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
-                  analysisStats={replayMode === analysisMode ? analysisStats : null} timeZone={zone}
-                  onAnalysisModeChange={(next) => { setAnalysisMode(next); setAnalysisStats(null); }} onDepthLayerChange={setDepthLayer} />
-              </div>
-            </details> : null}
             <IncidentPeople incidentId={incident.incident_id || currentId} eventIds={incident.event_ids || (incident.events || []).map((event) => event.id)} revision={incident.revision} onNames={setFaceNames} onObjects={setFaceObjects} />
-            <details>
-              <summary><ChevronRight size={14} aria-hidden="true" />Evidence images ({evidenceFrames.length})</summary>
-              <div className="incident-detail-frames">
-                {evidenceFrames.map((frame, index) => <EvidenceImage key={frame.src} frame={frame} onClick={() => setSelectedFrame({ frames: evidenceFrames, index })} />)}
-              </div>
-              {!evidenceFrames.length ? <p>No evidence images are available.</p> : <p className="incident-detail-hint">Frames from expired recordings may be unavailable.</p>}
-            </details>
-            {relatedAnchorId ? <details className="story-related" onToggle={(event) => setRelatedOpen(event.currentTarget.open)}>
-              <summary><ChevronRight size={14} aria-hidden="true" />Related incidents</summary>
-              {relatedPreview?.error ? <p role="alert" className="story-muted small story-error">{relatedPreview.error}</p> : null}
-              {/* Asked for only once opened. A match opens in the preview; closing it comes back here. */}
-              {relatedOpen ? <RelatedAppearanceIncidents anchorEventId={relatedAnchorId} selectedEventId={relatedPreview?.detail ? relatedPreview.eventId : null}
-                loadingEventId={relatedPreview && !relatedPreview.detail && !relatedPreview.error ? relatedPreview.eventId : null}
-                cameraNameById={{ get: cameraName }} timeZone={zone} onSelect={previewRelated} onReturn={closeRelated} headingHidden /> : null}
-            </details> : null}
-            {relatedAnchorId ? <details className="story-trace" onToggle={(event) => setTraceOpen(event.currentTarget.open)}>
-              <summary><ChevronRight size={14} aria-hidden="true" />Cross-camera trace</summary>
-              <p className="story-muted small">Chronological matches of this incident on other cameras, without the assistant.</p>
-              {/* Asked for only once opened. A match opens in the preview, as related incidents do. */}
-              {traceOpen ? <CrossCameraTracePanel anchorEventId={relatedAnchorId} cameraNameById={{ get: cameraName }} timeZone={zone} onSelect={previewRelated}
-                loadingEventId={relatedPreview && !relatedPreview.detail && !relatedPreview.error ? relatedPreview.eventId : null} headingHidden /> : null}
-            </details> : null}
             {incident.speech ? <details><summary><ChevronRight size={14} aria-hidden="true" />Speech</summary><IncidentSpeechPanel incident={incident} timeZone={zone} /></details> : null}
-            <details>
-              <summary><ChevronRight size={14} aria-hidden="true" />Activity, alert policy and corrections</summary>
-              <IncidentScenePanel compact key={incident.incident_id || incident.id} incident={incident} timeZone={zone} canCorrectIncident={canCorrectIncident}
-                cameraNameById={{ get: cameraName }} onChanged={(detail) => updateIncident(detail, currentId)}
-                onSelectEpisode={(episodeId) => { selectObject(null); startPlayback(segmentsFor(null).filter((item) => item.episodeId === episodeId)); }}
-                activeEpisodeId={segment?.episodeId} onStopPlayback={stopPlayback}
-                onNextEpisode={playback && playback.segments.slice(playback.index + 1).some((item) => item.episodeId && item.episodeId !== segment?.episodeId) ? () => {
-                  const all = segmentsFor(null);
-                  const next = all.findIndex((item, index) => index > all.findIndex((candidate) => candidate.episodeId === segment?.episodeId) && item.episodeId !== segment?.episodeId);
-                  if (next >= 0) startPlayback(all, next, null, segment?.cameraId);
-                } : null} />
-            </details>
-            <details className="story-technical">
-              <summary><ChevronRight size={14} aria-hidden="true" />Technical details</summary>
-              <IncidentTechnicalDetails incident={incident} event={technicalEvent} imageSize={!playback && still.status === "ready" && imageSize?.src === still.src ? imageSize : null} timeZone={zone} />
-            </details>
-            <div className="story-more-links">
-              {onAskAssistant ? <button type="button" className="story-link-button" disabled={!assistantContext?.incident_event_id}
-                title={assistantContext?.incident_event_id ? "Open the assistant with this incident as its context" : "This incident has no event to give the assistant"}
-                onClick={() => onAskAssistant("Analyze this incident")}><Sparkles size={14} aria-hidden="true" />Ask assistant</button> : null}
-              <a className="story-link" href={appUrl(canonicalIncidentHref(incident))}>Open in the incident list</a>
-            </div>
           </section>
-          {relatedPreview?.detail ? <EventOverlay livePreview cameraNameById={{ get: cameraName }} event={relatedPreview.detail} events={[relatedPreview.detail]}
-            timeZone={zone} canCorrectIncident={canCorrectIncident} onClose={closeRelated} onSelect={() => {}} onRefresh={() => {}} /> : null}
-          {selectedFrame ? <EvidenceViewer frames={selectedFrame.frames} selected={selectedFrame.index} onClose={() => setSelectedFrame(null)} /> : null}
         </>}
   </main>;
 }
