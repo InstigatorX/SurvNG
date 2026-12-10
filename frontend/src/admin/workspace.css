@@ -132,8 +132,7 @@
   min-height: 36px;
 }
 
-/* Desktop rail: text items grouped as Setup / Observe / Maintain. Icons are
-   kept in the markup for the collapsed rail but hidden while expanded. */
+/* Desktop Admin rail */
 @media (min-width: 901px) {
   .admin-navigation {
     background: var(--subtle);
@@ -163,7 +162,6 @@
   .admin-navigation nav button,
   .admin-navigation nav button.secondary {
     min-height: 36px;
-    justify-content: space-between;
     border-left: 0;
     border-radius: 6px;
     color: color-mix(in srgb, var(--ink) 82%, var(--muted));
@@ -173,7 +171,7 @@
   }
 
   .admin-navigation nav button svg {
-    display: none;
+    flex-shrink: 0;
   }
 
   .admin-navigation nav button.active {
