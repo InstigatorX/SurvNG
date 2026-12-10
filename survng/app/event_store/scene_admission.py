@@ -8,7 +8,10 @@ from __future__ import annotations
 import hashlib
 import time
 
-from .scenes import CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, _display_confidence, _epoch, _json, _objects
+from .scenes import (
+    CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, SCENE_PROFILE_FIELDS,
+    _display_confidence, _epoch, _json, _objects, timed_scene_phase,
+)
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
 from ..scene_identity import analysis_observation_ids, observation_identity
 from ..scene_zone_admission import (
@@ -304,6 +307,7 @@ class EventStoreSceneAdmissionMixin:
                     changed = bool(inserted.rowcount) or changed
         return changed
 
+    @timed_scene_phase("scene_ingest_ms", "scene_ingest_sql_ms")
     def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
                       objects=None, zone_alert_objects=None, retrospective=False):
         """``objects`` is the decoded ``row["objects_json"]`` when the caller has it; it is only read.
@@ -317,9 +321,11 @@ class EventStoreSceneAdmissionMixin:
         objects = _objects(row.get("objects_json")) if objects is None else objects
         qualification = next((o.get("motion_qualification", {}) for o in objects if o.get("status") == "motion_qualification"), {})
         sample_ids = qualification.get("scene_sample_ids") or []
-        samples = [self._scene_sample(conn, key) for key in sample_ids]
-        samples = [s for s in samples if s is not None]
-        samples.extend(self._acquire_event_samples(conn, row, objects))
+        with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+            samples = [self._scene_sample(conn, key) for key in sample_ids]
+            samples = [s for s in samples if s is not None]
+            samples.extend(self._acquire_event_samples(conn, row, objects))
+        conn.count_phase_items("loaded_samples_count", len(samples))
         sample_ids = list(dict.fromkeys(s["id"] for s in samples))
         at = _epoch(row["created_at"])
         decision_id = qualification.get("scene_activity_decision_id")
@@ -484,12 +490,17 @@ class EventStoreSceneAdmissionMixin:
         # these observations helped establish it or qualify for an alert.
         context_start = min(episode["start_epoch"], min(s["captured_epoch"] for s in samples))
         context_end = max(episode["end_epoch"], max(s["captured_epoch"] for s in samples))
-        ids = conn.execute("select s.id from acquired_samples s where s.camera_id=? and s.captured_epoch>=? and s.captured_epoch<=? "
-                           "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=?) "
-                           "order by s.captured_epoch,s.id limit 200", (row["camera_id"],context_start,context_end,episode["id"])).fetchall()
+        with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+            ids = conn.execute(
+                "select s.id from acquired_samples s where s.camera_id=? and s.captured_epoch>=? and s.captured_epoch<=? "
+                "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=?) "
+                "order by s.captured_epoch,s.id limit 200", (row["camera_id"],context_start,context_end,episode["id"]),
+            ).fetchall()
+            context_samples = self._sample_payloads(conn, [key[0] for key in ids]) if ids else []
+        conn.count_phase_items("loaded_samples_count", len(context_samples))
         if ids:
             if self._project_acquired_context(
-                conn, episode, row, self._sample_payloads(conn, [key[0] for key in ids]), notify=notify,
+                conn, episode, row, context_samples, notify=notify,
                 retrospective=retrospective,
             ):
                 alerts_pending = False
@@ -640,14 +651,21 @@ class EventStoreSceneAdmissionMixin:
         """Attach context to existing bounds; never create or extend activity."""
         updates = {}
         with self._lock, self._connect() as conn:
+            conn.profile_lookup("association_lookup", phases=SCENE_PROFILE_FIELDS)
             conn.execute("begin immediate")
             for sample_id in sample_ids:
-                sample = self._scene_sample(conn, sample_id)
+                with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+                    sample = self._scene_sample(conn, sample_id)
                 if not sample:
                     continue
-                episodes = conn.execute("select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
-                                        "where i.state!='unconfirmed' and p.camera_id=? and p.start_epoch<=? "
-                                        "and p.last_activity_epoch+45>=?", (sample["camera_id"], sample["captured_epoch"], sample["captured_epoch"])).fetchall()
+                conn.count_phase_items("loaded_samples_count", 1)
+                episodes = conn.profiled_fetchall(
+                    "association_lookup",
+                    "select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
+                    "where i.state!='unconfirmed' and p.camera_id=? and p.start_epoch<=? "
+                    "and p.last_activity_epoch+45>=?",
+                    (sample["camera_id"], sample["captured_epoch"], sample["captured_epoch"]),
+                )
                 for episode in episodes:
                     anchor = conn.execute("select e.* from events e join scene_event_membership m on m.event_id=e.id where m.episode_id=? order by e.id limit 1", (episode["id"],)).fetchone()
                     if anchor:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -726,3 +727,35 @@ def test_volume_is_checked_again_immediately_before_each_unlink(tmp_path: Path) 
     assert result["motion_sample_files_missing"] == 1  # gone.jpg, released without unlinking
     assert result["motion_sample_file_failures"] == {"volume_unavailable": 1, "volume_unknown": 1}
     assert _queued_motion_work(store) == (2, 2)
+
+
+
+def test_sample_batch_reports_recheck_iteration_and_delete_times(store, monkeypatch, caplog):
+    from survng.app import main_database
+    from survng.app.local_observability import _slow_sites_snapshot
+    from survng.app.perf_samples import SlowSiteTable
+
+    table = SlowSiteTable("database transaction", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
+    execute = main_database.MainDatabaseConnection.execute
+
+    def delayed_iteration(cursor):
+        time.sleep(0.02)
+        yield from cursor
+
+    def instrument(conn, sql, *args):
+        cursor = execute(conn, sql, *args)
+        if sql.startswith("select s.id from acquired_samples s where s.id in"):
+            return delayed_iteration(cursor)
+        return cursor
+
+    monkeypatch.setattr(main_database.MainDatabaseConnection, "execute", instrument)
+    result = _retention(store).run_once()
+    assert result["steps"]["acquired_samples"]["deleted"] == 3
+    sites = _slow_sites_snapshot(table.snapshot())["sites"]
+    sample = next(row for row in sites if row["site"].endswith(" delete_sample_batch"))
+    assert sample["last_sample_recheck_ms"] >= 19
+    for field in ("delete_measurements_ms", "delete_sample_observations_ms", "delete_samples_ms"):
+        assert sample[f"last_{field}"] > 0
+    assert "sample_recheck_ms=" in caplog.text

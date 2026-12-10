@@ -276,3 +276,47 @@ def test_profiled_lookup_counts_calls_and_times_row_fetch(
     assert row["last_episode_lookup_calls"] == 2
     assert row["last_episode_lookup_ms"] >= 35
     assert "episode_lookup_calls=2," in caplog.text
+
+
+def test_scene_write_phases_report_under_the_original_operations(tmp_path, monkeypatch, caplog):
+    from survng.app.events import EventStore
+
+    store = EventStore(tmp_path)
+    at = 1800000000
+    observation = {"label": "person", "confidence": 0.9, "captured_at_epoch": at}
+    store.acquire_scene_sample(sample_id="in-window", camera_id="gate", captured_epoch=at,
+                               source="recorded_main", status="complete", observations=[observation])
+    store.acquire_scene_sample(sample_id="context", camera_id="gate", captured_epoch=at + 1,
+                               source="recorded_main", status="complete", observations=[observation])
+    table = SlowSiteTable("database transaction", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
+    candidates = store._scene_candidates
+
+    def delayed_candidates(*args):
+        time.sleep(0.01)
+        return candidates(*args)
+
+    monkeypatch.setattr(store, "_scene_candidates", delayed_candidates)
+    event = store.add_event("gate", "motion", created_at="2027-01-15T08:00:00+00:00")
+    store.associate_scene_samples(iter(["missing", "context"]))
+    store.record_scene_observations(event["id"], [observation])
+    store.refine_event_evidence(event["id"], snapshot_path="", recording_path="",
+                                objects_json=json.dumps([observation]))
+
+    status = _database_snapshot({"slow_transactions": table.snapshot()}, None)
+    rows = {row["site"].split()[-1]: row for row in status["slow_transactions"]["sites"]}
+    for operation in ("add_event", "record_scene_observations", "refine_event_evidence"):
+        row = rows[operation]
+        assert row["last_loaded_samples_count"] >= 1
+        assert row["last_scene_ingest_ms"] >= row["last_scene_project_ms"]
+        assert row["last_scene_project_ms"] - row["last_scene_project_sql_ms"] >= 9
+        assert row["last_sample_load_ms"] >= row["last_sample_load_sql_ms"] > 0
+        assert row["last_statement_calls"] > 0
+    # Includes the existing in-window context read back during admission.
+    assert rows["add_event"]["last_loaded_samples_count"] >= 2
+    assert rows["record_scene_observations"]["last_projection_candidates_count"] >= 1
+    assoc = rows["associate_scene_samples"]
+    assert assoc["last_loaded_samples_count"] == assoc["last_association_lookup_calls"] == 1
+    assert assoc["last_scene_ingest_ms"] == 0
+    assert "loaded_samples_count=1," in caplog.text

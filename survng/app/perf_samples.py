@@ -171,7 +171,7 @@ class SlowSiteTable:
                 log_entry = dict(entry)
         if log_entry is not None:
             details = "".join(
-                f", {key}={value:.0f}" + ("" if key.endswith("_calls") else " ms")
+                f", {key}={value:.0f}" + ("" if key.endswith(("_calls", "_count")) else " ms")
                 for key, value in sorted(extra_ms.items())
             )
             if slowest_site:

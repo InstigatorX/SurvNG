@@ -41,6 +41,7 @@ from typing import Any, Callable, Iterator, Sequence
 
 from .config import DatabaseRetentionConfig
 from .incident_utils import event_snapshot_path
+from .main_database import MainDatabaseConnection
 from .volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 
 LOGGER = logging.getLogger(__name__)
@@ -519,18 +520,26 @@ class DatabaseRetention:
         due_args = (cutoffs["empty"], cutoffs["activity"])
         newest = max(cutoffs["empty"], cutoffs["activity"])
 
-        def delete(conn: sqlite3.Connection, batch: Sequence[str]) -> int:
-            final = [str(row[0]) for row in conn.execute(
-                f"select s.id from acquired_samples s where s.id in ({_marks(batch)}) "
-                f"and {due} and {unlinked}",
-                (*batch, *due_args),
-            )]
+        def delete_sample_batch(conn: MainDatabaseConnection, batch: Sequence[str]) -> int:
+            conn.profile_phases(
+                "sample_recheck_ms", "delete_measurements_ms",
+                "delete_sample_observations_ms", "delete_samples_ms",
+            )
+            with conn.time_phase("sample_recheck_ms"):
+                final = [str(row[0]) for row in conn.execute(
+                    f"select s.id from acquired_samples s where s.id in ({_marks(batch)}) "
+                    f"and {due} and {unlinked}",
+                    (*batch, *due_args),
+                )]
             if not final:
                 return 0
             marks = _marks(final)
-            conn.execute(f"delete from scene_activity_measurements where sample_id in ({marks})", final)
-            conn.execute(f"delete from acquired_sample_observations where sample_id in ({marks})", final)
-            return conn.execute(f"delete from acquired_samples where id in ({marks})", final).rowcount
+            with conn.time_phase("delete_measurements_ms"):
+                conn.execute(f"delete from scene_activity_measurements where sample_id in ({marks})", final)
+            with conn.time_phase("delete_sample_observations_ms"):
+                conn.execute(f"delete from acquired_sample_observations where sample_id in ({marks})", final)
+            with conn.time_phase("delete_samples_ms"):
+                return conn.execute(f"delete from acquired_samples where id in ({marks})", final).rowcount
 
         with self._events._connect() as conn:
             cameras = [str(row[0]) for row in conn.execute(
@@ -555,7 +564,7 @@ class DatabaseRetention:
                 step["eligible"] += len(ids)
                 if not dry:
                     for batch in _chunks(ids, BATCH_ROWS):
-                        self._write(step, lambda conn, batch=batch: delete(conn, batch))
+                        self._write(step, lambda conn, batch=batch: delete_sample_batch(conn, batch))
 
     def _acquired_observations(
         self, step: dict[str, int], cutoffs: dict[str, float], dry: bool,
@@ -845,7 +854,7 @@ class DatabaseRetention:
                     ))
         return named
 
-    def _write(self, step: dict[str, int], operation: Callable[[sqlite3.Connection], int]) -> None:
+    def _write(self, step: dict[str, int], operation: Callable[[MainDatabaseConnection], int]) -> None:
         self._check_stop()
         try:
             with self._events._lock, self._events._connect() as conn:
