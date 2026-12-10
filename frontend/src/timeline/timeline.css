@@ -529,8 +529,7 @@
   padding: 4px;
 }
 
-.recording-frame-search-panel small,
-.recording-frame-search-panel footer span {
+.recording-frame-search-panel small {
   color: rgba(255, 255, 255, .68);
   font-size: var(--text-xs);
 }

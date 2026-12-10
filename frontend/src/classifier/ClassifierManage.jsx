@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { SearchProgress } from "../shared/SearchProgress.jsx";
 import { Check, ChevronLeft, CircleAlert, LoaderCircle, Plus, RotateCcw, Upload } from "lucide-react";
 import { fetch } from "../shared/api.js";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
@@ -429,7 +430,7 @@ function ClassPreview({ item, labels }) {
   return <>
     <h3>{String(item.label || "").trim() ? <>What “{String(item.label).trim()}” finds</> : "What this class finds"}</h3>
     <p className="classifier-field-help">Smart Search on {labels.join(", ") || "the labels'"} crops from {days ? `the ${semanticSearchPeriodLabel(days).toLowerCase()}` : "all time"}, for checking the prompts. Nothing is tagged yet.</p>
-    {state.busy ? <p className="classifier-field-help" role="status"><LoaderCircle size={13} className="spinning" /> Searching…</p> : null}
+    {state.busy ? <SearchProgress /> : null}
     <Problem text={state.error} />
     {!state.busy && !state.error && prompt ? (state.ids.length
       ? <div className="classifier-preview-grid">{state.ids.map((id) => <img key={id} src={cropUrl(id)} alt="" loading="lazy" />)}</div>

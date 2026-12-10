@@ -2008,6 +2008,26 @@ p {
   align-items: center;
   gap: 6px;
 }
+.search-progress {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--active-ink);
+  color: var(--panel-solid);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .search-progress .spin {
+    animation: none;
+  }
+}
+
 .spin {
   animation: control-spin 850ms linear infinite;
 }

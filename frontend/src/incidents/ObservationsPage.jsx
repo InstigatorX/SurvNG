@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { SearchProgress } from "../shared/SearchProgress.jsx";
 import { appUrl, fetch, recordingsHref } from "../shared/api.js";
 import { dateKeyForTimeZone, addDaysToDateKey, zonedDateSecondToEpoch } from "../shared/datetime.js";
 import { formatDateTime } from "../shared/format.js";
@@ -101,7 +102,7 @@ export function ObservationsPage({ timeZone }) {
       <button type="button" onClick={() => setRefresh((value) => value + 1)}>Refresh observations</button>
     </form>
     {cameraError ? <p>Camera names are unavailable; retained camera IDs are shown.</p> : null}
-    {loading ? <p role="status">Loading observations…</p> : null}
+    {loading ? <SearchProgress>Loading observations…</SearchProgress> : null}
     {error ? <p role="alert">{error}{page ? " Previously loaded records remain visible." : ""}</p> : null}
     {!loading && !error && !page?.items?.length ? <p>No observations match this day and these filters. This does not establish complete camera coverage.</p> : null}
     <div className={`observations-layout${selectedId ? " has-detail" : ""}`}><section aria-label="Observation records">

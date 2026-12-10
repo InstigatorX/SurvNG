@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { SearchProgress } from "../shared/SearchProgress.jsx";
 import { Ban, Check, CircleAlert, EyeOff, Layers, PlayCircle, Plus, SlidersHorizontal, Zap, ListChecks, LoaderCircle, ScanSearch, Search, Tag, X } from "lucide-react";
 import { appUrl } from "../shared/api.js";
 import { formatDateTime, formatHudDateTime, formatTimeOnly } from "../shared/format.js";
@@ -526,7 +527,7 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
     {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
     {/* "Find more" waits up to 3 s for the status before it searches. */}
     {busy || (request?.query && semanticStatus === undefined)
-      ? <p className="classifier-summary" role="status"><LoaderCircle size={13} className="spinning" /> Searching…</p>
+      ? <SearchProgress />
       : null}
     {result ? <>
       {busy ? null : <p className="classifier-summary">

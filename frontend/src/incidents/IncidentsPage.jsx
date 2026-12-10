@@ -1,4 +1,5 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { SearchProgress } from "../shared/SearchProgress.jsx";
 import {
   ChevronLeft,
   ChevronRight,
@@ -1162,13 +1163,15 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   }
   // A list still on screen while its replacement loads: say so at once.
   const listUpdating = Boolean(displayedIncidentLoading && visibleIncidents.length);
+  const filterStatus = displayedIncidentLoading ? (
+    <SearchProgress>{semanticIncidentActive ? "Searching incidents…" : "Filtering incidents…"}</SearchProgress>
+  ) : null;
   const galleryStatus = (
     <div className="incident-gallery-status" role="status">
       {reviewError ? <span className="incident-gallery-error">{reviewError}</span> : null}
       {linkedIncidentError ? <span className="incident-gallery-error">{linkedIncidentError}</span> : null}
-      {listUpdating ? <span>Updating…</span> : null}
       {galleryMoreError ? <><span>{galleryMoreError}</span><button type="button" onClick={() => setIncidentRefreshToken((value) => value + 1)}>Retry</button></>
-        : listUpdating ? null
+        : displayedIncidentLoading ? null
         : visibleIncidents.length && visibleIncidents.length < displayedIncidentTotal ? <span>Showing {visibleIncidents.length} of {displayedIncidentTotal}. Scroll for more.</span>
         : visibleIncidents.length && semanticIncidentActive ? <span>All {displayedIncidentTotal} {displayedIncidentTotal === 1 ? "match" : "matches"}.</span>
         : visibleIncidents.length ? <span>All {displayedIncidentTotal} {displayedIncidentTotal === 1 ? "incident" : "incidents"} {incidentRangeActive ? "in this range" : "for this day"}.</span> : null}
@@ -1289,7 +1292,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           <div className="incidents-desktop-workspace">
             <aside className="incident-rail">
               <div className="incident-rail-head">
-                <span className="shown-bubble">{displayedIncidentTotal} {semanticIncidentActive ? "matches" : "shown"}{incidentRangeActive ? ` · ${incidentDaysText(incidentRangeDays(incidentWindowStart, incidentDay || today))}` : ""}</span>
+                {filterStatus || <span className="shown-bubble">{displayedIncidentTotal} {semanticIncidentActive ? "matches" : "shown"}{incidentRangeActive ? ` · ${incidentDaysText(incidentRangeDays(incidentWindowStart, incidentDay || today))}` : ""}</span>}
                 {bulkReviewControl}
                 <label className="incident-gallery-columns">
                   <span>Per row</span>
@@ -1297,8 +1300,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
                   <output>{galleryColumns}</output>
                 </label>
               </div>
-              <div id="incident-results" className={`incident-rail-list${listUpdating ? " updating" : ""}`} aria-busy={listUpdating} ref={incidentRailListRef} aria-label="Incidents" onKeyDown={onGalleryKeyDown} onScroll={loadMoreGalleryIfNearEnd} style={{ "--incident-gallery-columns": galleryColumns }}>
-                {displayedIncidentLoading && !visibleIncidents.length ? <div className="empty-state">{semanticIncidentActive ? "Searching indexed incidents..." : "Loading incidents..."}</div> : null}
+              <div id="incident-results" className={`incident-rail-list${listUpdating ? " updating" : ""}`} aria-busy={displayedIncidentLoading} ref={incidentRailListRef} aria-label="Incidents" onKeyDown={onGalleryKeyDown} onScroll={loadMoreGalleryIfNearEnd} style={{ "--incident-gallery-columns": galleryColumns }}>
                 {!visibleIncidents.length && displayedIncidentError ? <div className="empty-state">{displayedIncidentError}</div> : null}
                 {visibleIncidents.length ? renderGallery() : null}
                 {!displayedIncidentLoading && !displayedIncidentError && !visibleIncidents.length ? (
@@ -1330,13 +1332,14 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
             <PanelLeftOpen size={18} aria-hidden="true" />Menu{mobileFiltersActive ? <span className="mobile-filter-active" aria-label="Filters active" /> : null}
           </button>
           <h2>Incidents</h2>
-          {displayedIncidentTotal ? <small>{displayedIncidentTotal}</small> : null}
+          {filterStatus && !mobileFiltersOpen ? filterStatus : displayedIncidentTotal ? <small>{displayedIncidentTotal}</small> : null}
         </header>
         <button type="button" className={`incident-mobile-backdrop${mobileFiltersOpen ? " open" : ""}`} aria-label="Close incident menu" tabIndex={-1} onClick={() => setMobileFiltersOpen(false)} />
         <aside id="mobile-incident-filters" className={`incident-mobile-drawer${mobileFiltersOpen ? " open" : ""}`} aria-label="Incident filters" aria-hidden={!mobileFiltersOpen}
           onKeyDown={(event) => { if (event.key === "Escape") setMobileFiltersOpen(false); }}>
           <div className="incident-mobile-drawer-head">
             <strong>Filters</strong>
+            {mobileFiltersOpen && filterStatus}
             <button type="button" aria-label="Close incident menu" onClick={() => setMobileFiltersOpen(false)}><X size={18} /></button>
           </div>
         {mobileFiltersOpen ? <div className="event-filter incident-filter-panel">
@@ -1354,8 +1357,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         </div> : null}
         {mobileFiltersOpen && bulkReviewControl ? <div className="incident-mobile-drawer-review">{bulkReviewControl}</div> : null}
         </aside>
-        <div id="incident-results" className={`incident-gallery incident-phone-gallery${listUpdating ? " updating" : ""}`} aria-busy={listUpdating} aria-label="Incidents" onKeyDown={onGalleryKeyDown}>
-          {displayedIncidentLoading && !visibleIncidents.length ? <div className="empty-state">{semanticIncidentActive ? "Searching indexed incidents..." : "Loading incidents..."}</div> : null}
+        <div id="incident-results" className={`incident-gallery incident-phone-gallery${listUpdating ? " updating" : ""}`} aria-busy={displayedIncidentLoading} aria-label="Incidents" onKeyDown={onGalleryKeyDown}>
           {!visibleIncidents.length && displayedIncidentError ? <div className="empty-state">{displayedIncidentError}</div> : null}
           {visibleIncidents.length ? renderGallery() : null}
           {!displayedIncidentLoading && !displayedIncidentError && !visibleIncidents.length ? <div className="empty-state">{semanticIncidentActive ? "No semantic matches for the selected filters." : "No incidents match the current filters."}</div> : null}

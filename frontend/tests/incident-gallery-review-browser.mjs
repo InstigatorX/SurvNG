@@ -114,10 +114,14 @@ try {
   desk.delay = 500;
   const reviewFilter = page.getByRole("group", { name: "Review filter" });
   await reviewFilter.getByRole("button", { name: "Reviewed", exact: true }).click();
+  const filtering = page.getByRole("status").filter({ hasText: "Filtering incidents…" });
+  await filtering.waitFor();
+  assert.equal(await list.getAttribute("aria-busy"), "true");
   await reviewFilter.getByRole("button", { name: "Reviewed", exact: true }).click();
   await page.waitForTimeout(2500);
   assert.equal(await page.locator("#incident-results.updating").count(), 0, "the list is not left marked as updating");
   assert.equal(await list.getAttribute("aria-busy"), "false");
+  assert.equal(await filtering.count(), 0);
   desk.delay = 0;
   assert.deepEqual(errors, []);
   await page.close();
@@ -138,7 +142,10 @@ try {
   await toEnd();
   const phoneReview = phone.getByRole("group", { name: "Review filter" }).getByRole("button", { name: "Reviewed", exact: true });
   if (!(await phoneReview.isVisible())) await phone.getByRole("button", { name: "Menu", exact: true }).click();
+  pocket.delay = 500;
   await phoneReview.click();
+  await phone.getByRole("status").filter({ hasText: "Filtering incidents…" }).waitFor();
+  pocket.delay = 0;
   const done = phone.getByRole("button", { name: "Done", exact: true });
   if (await done.isVisible()) await done.click();
   await phone.waitForFunction(() => document.querySelectorAll("#incident-results .live-activity-item").length === 60);

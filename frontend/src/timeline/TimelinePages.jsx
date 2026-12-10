@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { SearchProgress } from "../shared/SearchProgress.jsx";
 import {
   Camera,
   Crop,
@@ -997,8 +998,8 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       initialQuery={initialMode === "speech" ? initialQueryText : ""}
       disabledReason={speechStatus && !speechStatus.enabled ? "Speech detection is turned off. Past transcripts remain searchable until retention removes them." : ""}
     /> : <section className="semantic-search-workspace">
-      <form onSubmit={runSearch} className="semantic-search-form"><Search size={20} /><input value={query} onChange={(event) => setQuery(event.target.value)} disabled={loading} placeholder='Try “person in a red jacket” or “white delivery truck”' aria-label="Describe what to find" autoFocus /><div className="semantic-search-actions"><select className="semantic-search-period" value={searchPeriod} onChange={(event) => selectPeriod(event.target.value)} disabled={loading} aria-label="Search period">{semanticSearchPeriods(status, period).map((days) => <option key={days} value={days}>{semanticSearchPeriodLabel(days)}</option>)}</select><button type="button" className="secondary" onClick={resetSearch} disabled={!query && !cameraId && period === null && !attributes.length && !results.length && !error}>Reset</button><button type="submit" disabled={loading || (!query.trim() && !attributes.length)}>{loading ? "Searching…" : "Search"}</button></div></form>
-      <div className="search-results-heading" aria-live="polite"><strong>{loading ? "Searching…" : results.length ? `${visibleResults.length} visual matches${submittedSummary ? ` for ${submittedSummary}` : ""}` : "Visual matches"}</strong>{resultsCameraId ? <small>{cameras.find((camera) => camera.id === resultsCameraId)?.name || resultsCameraId}</small> : submittedSummary ? <small>All cameras</small> : null}</div>
+      <form onSubmit={runSearch} className="semantic-search-form"><Search size={20} /><input value={query} onChange={(event) => setQuery(event.target.value)} disabled={loading} placeholder='Try “person in a red jacket” or “white delivery truck”' aria-label="Describe what to find" autoFocus /><div className="semantic-search-actions"><select className="semantic-search-period" value={searchPeriod} onChange={(event) => selectPeriod(event.target.value)} disabled={loading} aria-label="Search period">{semanticSearchPeriods(status, period).map((days) => <option key={days} value={days}>{semanticSearchPeriodLabel(days)}</option>)}</select><button type="button" className="secondary" onClick={resetSearch} disabled={!query && !cameraId && period === null && !attributes.length && !results.length && !error}>Reset</button><button type="submit" disabled={loading || (!query.trim() && !attributes.length)}>Search</button></div></form>
+      <div className="search-results-heading" aria-live="polite">{loading ? <SearchProgress /> : <strong>{results.length ? `${visibleResults.length} visual matches${submittedSummary ? ` for ${submittedSummary}` : ""}` : "Visual matches"}</strong>}{resultsCameraId ? <small>{cameras.find((camera) => camera.id === resultsCameraId)?.name || resultsCameraId}</small> : submittedSummary ? <small>All cameras</small> : null}</div>
       {olderReadNote ? <p className="semantic-search-older-note"><Clock3 size={14} aria-hidden="true" />{olderReadNote}</p> : null}
       {error ? <div className="semantic-search-error"><CircleAlert size={17} />{error}</div> : null}
       <div className="semantic-search-results">
@@ -3640,8 +3641,8 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
                 {frameSearchError ? <p>{frameSearchError}</p> : null}
                 {frameSearchSlowNote ? <small>{frameSearchSlowNote}</small> : null}
                 <footer>
-                  <span>{semanticStatusLabel}</span>
-                  <button type="button" className="primary" disabled={!frameSearchCrop || frameSearchLoading || !semanticReady} onClick={submitFrameSearch}>{frameSearchLoading ? "Searching…" : "Find similar"}</button>
+                  {frameSearchLoading ? <SearchProgress /> : <small>{semanticStatusLabel}</small>}
+                  <button type="button" className="primary" disabled={!frameSearchCrop || frameSearchLoading || !semanticReady} onClick={submitFrameSearch}>Find similar</button>
                 </footer>
               </div>
             </div>
@@ -3820,11 +3821,10 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
                   <div className="recording-frame-search-further">
                     {frameSearchFurther.error
                       ? <small className="error" role="alert" title={frameSearchFurther.error}>{frameSearchFurther.error}</small>
+                      : frameSearchFurther.loading ? <SearchProgress>Searching further back…</SearchProgress>
                       : <small>Last {frameSearchFurther.windowDays} days</small>}
                     <button type="button" onClick={searchFrameFurtherBack} disabled={frameSearchFurther.loading}>
-                      {frameSearchFurther.loading
-                        ? "Searching further back…"
-                        : `Search further back${frameSearchFurtherEstimate ? ` (${frameSearchFurtherEstimate})` : ""}`}
+                      Search further back{frameSearchFurtherEstimate ? ` (${frameSearchFurtherEstimate})` : ""}
                     </button>
                   </div>
                 ) : null}

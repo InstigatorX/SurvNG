@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { SearchProgress } from "../shared/SearchProgress.jsx";
 import { crossCameraMatchCameraLabel, crossCameraMatchLabel, crossCameraTracePath } from "../crossCameraTrace.mjs";
 import { RelatedIncidentCard } from "./RelatedIncidentCard.jsx";
 import { appUrl, fetch } from "../shared/api.js";
@@ -53,7 +54,7 @@ export function CrossCameraTracePanel({
 
   return (
     <section className="incident-cross-camera-trace">
-      {loading ? <p role="status">Finding cross-camera matches…</p> : null}
+      {loading ? <SearchProgress>Finding cross-camera matches…</SearchProgress> : null}
       {error ? <p role="alert" className="incident-cross-camera-trace-error">{error}</p> : null}
       {trace ? <>
         {trace.matches?.length ? <div className="incident-related-grid">

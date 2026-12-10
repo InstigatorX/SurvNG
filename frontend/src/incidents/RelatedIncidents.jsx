@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { SearchProgress } from "../shared/SearchProgress.jsx";
 import { RelatedIncidentCard } from "./RelatedIncidentCard.jsx";
 import { relatedEvidenceReasons, relatedIncidentsPath, visibleRelatedAppearances } from "../relatedIncidents.mjs";
 import { appUrl, fetch } from "../shared/api.js";
@@ -59,7 +60,7 @@ export function RelatedAppearanceIncidents({
         <h3 className={headingHidden ? "sr-only" : undefined}>Related incidents</h3>
         {selectedEventId && onReturn ? <button type="button" onClick={onReturn}>Selected incident</button> : null}
       </div>
-      {loading ? <p>Finding related incidents…</p> : null}
+      {loading ? <SearchProgress>Finding related incidents…</SearchProgress> : null}
       {!loading && error ? <p>Related incidents are unavailable.</p> : null}
       {!loading && !error && !matches.length ? <p>No related incidents were found in this time window.</p> : null}
       {matches.length ? <div className="incident-related-grid">
