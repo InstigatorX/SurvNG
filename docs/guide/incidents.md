@@ -10,6 +10,7 @@
 
 - Scroll down to load more. At the end of the day, **Earlier** steps to the day before.
 - **Per row** sets how many pictures share a row.
+- Select the camera name or time in the upper-left corner of a gallery image to open the full incident directly.
 - Select a picture to preview it: **Play** the recording, open **Tools** for detection boxes, or choose **Open incident** for the full page.
 - Arrow keys move between pictures, and Enter opens the one in focus.
 
@@ -42,10 +43,10 @@ The page title says what happened, for example "Car arrives, person walks to Fro
 1. **Play incident** plays every camera in order. Scroll over the picture to zoom, drag to move, and double-click to reset.
 2. **Zones** draws the camera's zones on the picture, and **Snapshot** downloads the full-size picture. Beside them, choose **Clean**, **Tracks**, **AI**, or **Depth** for replay. **Depth** also lets you choose boxes, a heatmap, or both. Use the **Technical details** info button in the lower-right corner of the picture for timing, image dimensions, and replay analysis statistics.
 3. **Sightings** lists each person, vehicle or animal seen. Select one to follow it; select a box on the picture to find similar sightings.
-4. **Observed objects** shows the detections for the displayed image and their detector confidence. A missing score appears as **Unavailable**. With an AI provider enabled, the section below the list offers an **AI incident review** covering the sequence of events and cross-camera context. Review times follow the **Timezone** setting under **This browser**. Generating the review also saves an AI title for the incident. If a camera's recording has not been analyzed yet, a button names it; select it to start the analysis.
+4. **Observed objects** shows the detections for the displayed image and their detector confidence. A missing score appears as **Unavailable**. With an AI provider enabled, the section below the list offers an **AI incident review** covering the sequence of events and cross-camera context. The review starts expanded. Opening another section collapses it. Select **AI incident review** to reopen it. Review times follow the **Timezone** setting under **This browser**. Generating the review also saves an AI title for the incident. If a camera's recording has not been analyzed yet, a button names it; select it to start the analysis.
 5. **View in Timeline** opens the recording around this moment. **Previous** and **Next** move between incidents.
 
-Under **Observed objects**, **People** shows each named person with one face captured during the incident. Select a name to find more incidents featuring that person or to open the People page. When the incident contains speech, open **Speech** just above **Sightings** to read the transcript. It starts collapsed and shares the same one-section-at-a-time behavior. Open the [AI assistant](assistant.md) at the bottom right to choose a question about this incident or ask your own.
+Under **Observed objects**, **People** shows each named person with up to three face thumbnails from different moments, ordered by time. Hover, focus, or tap a thumbnail for a larger view and its capture time. Select a name to find more incidents featuring that person or to open the People page. When the incident contains speech, open **Speech** just above **Sightings** to read the transcript. It starts collapsed and shares the same one-section-at-a-time behavior. Open the [AI assistant](assistant.md) at the bottom right to choose a question about this incident or ask your own.
 
 Beside the picture (below it on phones), **Sightings**, **Cross camera**, **Matches**, and **Evidence images** start collapsed. Opening one closes the others. **Cross camera** shows possible matches on other cameras in time order. **Matches** ranks events by appearance, timing, and expected camera routes. Select a related incident or an evidence image to show it in the main picture. Choose **Original Incident** to restore the incident picture.
 

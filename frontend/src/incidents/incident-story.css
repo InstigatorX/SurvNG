@@ -87,15 +87,15 @@
 .story-section { border: 1px solid var(--line); border-radius: 6px; background: var(--panel-solid); }
 .story-section-header { display: flex; align-items: center; gap: 6px; padding: 0 12px; }
 .story-section-header h2 { flex: 1; margin: 0; font-size: var(--text-sm); }
-.story-section-header h2 button { display: flex; align-items: center; justify-content: flex-start; gap: 6px; width: 100%; padding: 4px 0; background: transparent; color: inherit; border: 0; font-weight: 600; }
-.story-section-header button[aria-expanded] svg { transition: transform 200ms ease; }
-.story-section-header button[aria-expanded="true"] svg { transform: rotate(90deg); }
+.story-section-toggle { display: flex; align-items: center; justify-content: flex-start; gap: 6px; width: 100%; padding: 4px 0; background: transparent; color: inherit; border: 0; font-weight: 600; }
+.story-section-toggle > svg:first-child { transition: transform 200ms ease; }
+.story-section-toggle[aria-expanded="true"] > svg:first-child { transform: rotate(90deg); }
 .story-section-header .story-link-button { align-self: center; font-size: var(--text-xs); }
 .story-section-panel { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 200ms cubic-bezier(.2,.7,.3,1); }
 .story-section-panel[aria-hidden="false"] { grid-template-rows: 1fr; }
 .story-section-clip { min-height: 0; overflow: clip; }
 @media (prefers-reduced-motion: reduce) {
-  .story-section-panel, .story-section-header button[aria-expanded] svg { transition: none; }
+  .story-section-panel, .story-section-toggle > svg:first-child { transition: none; }
 }
 .story-section-content { padding: 0 12px 8px; }
 .story-section-content .story-cards { padding-inline: 0; }
@@ -127,16 +127,19 @@
 .story-box.estimated { border-style: dashed; }
 .story-box.dimmed { opacity: .3; }
 
-.story-context { border: 1px solid transparent; border-radius: inherit; }
-.story-context h2 { margin: 0; font-size: var(--text-sm); font-weight: 600; }
+.story-context { --context-inset: 14px; display: flex; flex-direction: column; gap: 8px; padding: 12px var(--context-inset); border-radius: inherit; }
+.story-context-section { display: grid; gap: 8px; min-width: 0; }
+.story-context-section + .story-context-section { margin: 4px calc(0px - var(--context-inset)) 0; padding: 12px var(--context-inset) 0; border-top: 1px solid var(--line); }
+.story-context-heading { display: flex; align-items: center; gap: 6px; margin: 0; font-size: var(--text-md); font-weight: 600; line-height: 1.4; }
+.story-context-heading svg { color: var(--muted); }
 .story-object-scores { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
-.story-object-scores th, .story-object-scores td { padding: 4px 0; vertical-align: middle; text-align: left; font-weight: 500; }
-.story-object-scores thead th { color: var(--muted); font-size: var(--text-xs); }
-.story-object-scores tbody tr { border-top: 1px solid var(--line); }
+.story-object-scores th, .story-object-scores td { padding: 6px 0; vertical-align: middle; text-align: left; font-weight: 500; }
+.story-object-scores thead th { padding: 0 0 2px; color: var(--muted); font-size: var(--text-xs); }
+.story-object-scores tbody tr + tr { border-top: 1px solid var(--line); }
 .story-object-scores tr > :last-child { text-align: right; }
 .story-object-scores td { font-variant-numeric: tabular-nums; }
 .story-frame-object-label { display: flex; align-items: center; gap: 6px; }
-.story-frame-object-label svg { flex: none; }
+.story-frame-object-label svg { flex: none; color: var(--muted); }
 .story-object-scores th[scope="row"] { overflow-wrap: anywhere; }
 .story-context[hidden] { display: none; }
 /* In one column the incident's explanation follows the sightings, as before a sighting is chosen. */
@@ -165,7 +168,6 @@
 .story-class-row { display: flex; flex-direction: column; gap: 4px; }
 .story-card-summary { font-size: var(--text-xs); color: var(--muted); overflow-wrap: anywhere; }
 .story-card.person.selected .story-card-summary { color: var(--story-info-ink); }
-.story-context { padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
 @keyframes story-correction-enter {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }

@@ -11,7 +11,6 @@ import {
 } from "../incidentStory.mjs";
 import { SlidingPanel } from "./IncidentSections.jsx";
 import { VisualSimilarIncidents } from "./IncidentCard.jsx";
-import { IncidentAiReview } from "./IncidentAiReview.jsx";
 import { IncidentAnalysisStatus } from "./IncidentAnalysisStatus.jsx";
 
 function ObjectThumb({ object }) {
@@ -74,7 +73,7 @@ export function ObjectCards({ objects, selectedId, cameraName, timeZone, identit
   </div>;
 }
 
-export function ObservedObjectsPanel({ children, timeZone, onReviewReady, incident, detections, cameraName, hidden = false, onAnalysisDetail = null }) {
+export function ObservedObjectsPanel({ children, incident, detections, cameraName, hidden = false, onAnalysisDetail = null }) {
   const establishment = sceneEstablishmentText(incident?.establishment);
   const reviewable = establishment && establishment.status !== "established";
   // The analysis status says what each view is doing; the stored coverage is
@@ -121,18 +120,19 @@ export function ObservedObjectsPanel({ children, timeZone, onReviewReady, incide
     (row.querySelector("button.story-chip.action:not(:disabled)") || row).focus({ preventScroll: true });
   }, [starting, startable]);
   const hasGaps = incident?.coverage?.gaps?.length || incident?.episodes?.some((episode) => episode.coverage?.gaps?.length);
-  return <section className="story-context" aria-label="Observed objects" hidden={hidden}>
-    <h2>Observed objects</h2>
-    {detections.length ? <table className="story-object-scores">
-      <thead><tr><th scope="col">Object</th><th scope="col" title="Detector confidence in this frame">Confidence</th></tr></thead>
-      <tbody>{detections.map((object, index) => {
-        const { confidence } = sceneObjectDetection(object);
-        return <tr key={object.id ?? index}><th scope="row"><span className="story-frame-object-label"><IncidentObjectIcon label={object.label} size={16} />{objectName(object)}</span></th>
-          <td>{confidence === null ? "Unavailable" : `${Math.round(confidence * 100)}%`}</td></tr>;
-      })}</tbody>
-    </table> : <p>No object detections for this frame.</p>}
+  return <div className="story-context" hidden={hidden}>
+    <section className="story-context-section" aria-label="Observed objects">
+      <h2 className="story-context-heading">Observed objects</h2>
+      {detections.length ? <table className="story-object-scores">
+        <thead><tr><th scope="col">Object</th><th scope="col" title="Detector confidence in this frame">Confidence</th></tr></thead>
+        <tbody>{detections.map((object, index) => {
+          const { confidence } = sceneObjectDetection(object);
+          return <tr key={object.id ?? index}><th scope="row"><span className="story-frame-object-label"><IncidentObjectIcon label={object.label} size={16} />{objectName(object)}</span></th>
+            <td>{confidence === null ? "Unavailable" : `${Math.round(confidence * 100)}%`}</td></tr>;
+        })}</tbody>
+      </table> : <p>No object detections for this frame.</p>}
+    </section>
     {children}
-    {incident.incident_id && <IncidentAiReview timeZone={timeZone} onReady={onReviewReady} key={incident.incident_id} incidentId={incident.incident_id} revision={incident.revision} />}
     {reviewable ? <h3>{establishment.title}</h3> : null}
     {hasGaps || coverage.length ? <div className="story-chips" ref={chipsRef} tabIndex={-1} role="group" aria-label="Recording analysis">
       {coverage.map((chip) => chip.start
@@ -146,7 +146,7 @@ export function ObservedObjectsPanel({ children, timeZone, onReviewReady, incide
     {reviewable ? <a className="story-link" href={appUrl("/observations")}>Review observations</a> : null}
     {/* Opening an incident starts nothing: the chip above is the way to ask for analysis. */}
     <IncidentAnalysisStatus hideComplete errorsOnly autoStart={false} startButton={false} key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} onState={setAnalysis} controlRef={analysisControl} onDetail={onAnalysisDetail} />
-  </section>;
+  </div>;
 }
 
 // ``similarRequest`` ({ objectId, key }) opens Find similar for that object:

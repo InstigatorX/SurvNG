@@ -110,10 +110,20 @@
 /* Faces on incidents */
 .incident-face-names { display: inline-flex; gap: 0.25rem; flex-wrap: wrap; }
 .incident-face-name { display: inline-flex; gap: 0.2rem; align-items: center; padding: 0.05rem 0.4rem; border-radius: 999px; background: rgba(46, 125, 50, 0.85); color: #fff; font-size: 0.75rem; }
-.incident-people { display: grid; gap: 4px; border-top: 1px solid var(--line); padding-top: 8px; }
 .incident-people ul { list-style: none; margin: 0; padding: 0; }
-.incident-person-button { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 44px; padding: 3px 0; background: transparent; border: 0; color: var(--text); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
-.incident-person-button img { width: 36px; height: 40px; object-fit: cover; border-radius: 4px; }
+.incident-people li + li { border-top: 1px solid var(--line); }
+.incident-person-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+.incident-person-button { display: flex; align-items: center; justify-content: space-between; gap: 9px; width: 100%; min-height: 44px; padding: 3px 0; background: transparent; border: 0; color: var(--text); font-size: var(--text-sm); font-weight: 500; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.incident-person-samples { display: flex; align-items: center; gap: 3px; }
+.incident-face-sample { display: inline-flex; }
+.incident-face-thumb { display: flex; align-items: center; justify-content: flex-end; min-height: 44px; padding: 0; background: transparent; border: 0; cursor: zoom-in; }
+.incident-face-thumb img { width: 36px; height: 36px; object-fit: cover; border: 1px solid var(--line); border-radius: 6px; }
+.incident-face-preview { padding: 4px; width: min(168px, 80vw); border: 1px solid var(--line); border-radius: 8px; background: var(--panel-solid); color: var(--text); box-shadow: 0 4px 16px #0004; }
+.incident-face-preview img { display: block; width: 100%; max-height: 45dvh; object-fit: contain; border-radius: 4px; }
+.incident-face-preview time { display: block; padding: 4px 2px 0; text-align: center; font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+@supports (position-area: top) {
+  .incident-face-preview { position-area: top span-left; position-try-fallbacks: flip-block, flip-inline; inset: auto; margin: 0; justify-self: end; }
+}
 .incident-person-button:hover span { text-decoration: underline; }
 .incident-person-actions { padding: 4px; max-width: calc(100vw - 16px); border: 1px solid var(--line); border-radius: 6px; background: var(--panel-solid); color: var(--text); box-shadow: 0 4px 16px #0003; }
 @supports (position-area: bottom) {

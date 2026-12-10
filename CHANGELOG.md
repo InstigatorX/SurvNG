@@ -23,7 +23,9 @@
   candidate, match, or evidence image to see it in the main viewer. Sightings
   are ordered by time. The side panel shows the objects and confidence scores
   for the displayed frame, with inline corrections for selected sightings.
-  Named people appear below the objects with one representative face each.
+  Select the camera or time on a gallery image to open the incident directly.
+  Named people appear below the objects with up to three face thumbnails
+  from different moments. Hover or tap a thumbnail to enlarge it.
   Select a name to find their incidents or open People. When speech is
   available, its transcript opens from a collapsed section above Sightings.
   Replay controls and technical details now sit on the viewer. On phones,
@@ -34,6 +36,7 @@
   zone. Titles and reviews can use object classifications and people named
   in the incident. The saved title appears as soon as the incident opens,
   and the last review stays visible while corrected evidence is reviewed.
+  The review starts expanded and collapses when another section opens.
   You can also request a title from the heading or ask the assistant about
   the incident.
 - **Timeline can zoom into the recording and follow what moves.** On a single

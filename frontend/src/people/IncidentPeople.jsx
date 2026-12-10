@@ -1,5 +1,6 @@
-import React, { useEffect, useId, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { UserCheck, UserRound } from "lucide-react";
+import { formatTimeOnly } from "../shared/format.js";
 import { appUrl, fetch } from "../shared/api.js";
 
 // Faces captured in an incident's events, grouped by person (face capture).
@@ -104,16 +105,54 @@ function betterCapture(group, previous) {
     (group.incident_faces?.[0] ?? Infinity) < (previous.incident_faces?.[0] ?? Infinity));
 }
 
-function PersonRow({ group, day }) {
+function FaceSample({ sample, name, timeZone }) {
+  const id = useId();
+  const preview = useRef(null);
+  const closeTimer = useRef(null);
+  const time = sample.captured_epoch != null ? formatTimeOnly(sample.captured_epoch, timeZone) : "";
+  const label = time ? `${name} at ${time}` : name;
+
+  function cancelClose() { window.clearTimeout(closeTimer.current); }
+  function closeSoon(event) {
+    if (event.pointerType === "touch") return;
+    cancelClose();
+    closeTimer.current = window.setTimeout(() => preview.current?.hidePopover(), 150);
+  }
+  useEffect(() => () => window.clearTimeout(closeTimer.current), []);
+
+  return <span className="incident-face-sample" onPointerLeave={closeSoon}>
+    <button type="button" className="incident-face-thumb" popoverTarget={id} popoverTargetAction="show"
+      aria-label={`Enlarge ${label}`}
+      onPointerEnter={event => {
+        cancelClose();
+        if (event.pointerType === "mouse") preview.current.showPopover({ source: event.currentTarget });
+      }}
+      onFocus={event => {
+        if (event.currentTarget.matches(":focus-visible")) preview.current.showPopover({ source: event.currentTarget });
+      }}
+      onBlur={() => preview.current?.hidePopover()}>
+      <img src={faceUrl(sample.id)} alt="" loading="lazy" />
+    </button>
+    <span id={id} ref={preview} popover="auto" className="incident-face-preview" onPointerEnter={cancelClose}>
+      <img src={faceUrl(sample.id)} alt={label} loading="lazy" />
+      {time && <time dateTime={new Date(sample.captured_epoch * 1000).toISOString()}>{time}</time>}
+    </span>
+  </span>;
+}
+
+function PersonRow({ group, day, timeZone }) {
   const popupId = useId();
-  const image = group.incident_faces?.[0];
   const filters = new URLSearchParams({ person_id: group.person_id });
   if (day) filters.set("day", day);
-  return <li>
+  return <li className="incident-person-row">
     <button type="button" className="incident-person-button" popoverTarget={popupId}>
-      {image ? <img src={faceUrl(image)} alt="" loading="lazy" /> : <UserRound size={24} aria-hidden="true" />}
       <span>{group.person_name}</span>
     </button>
+    <span className="incident-person-samples">
+      {group.samples.length ? group.samples.map(sample =>
+        <FaceSample key={sample.id} sample={sample} name={group.person_name} timeZone={timeZone} />)
+        : <UserRound size={24} aria-hidden="true" />}
+    </span>
     <nav id={popupId} popover="auto" className="incident-person-actions" aria-label={`Actions for ${group.person_name}`}>
       <a href={appUrl(`/incidents?${filters}`)}>Find more incidents</a>
       <a href={appUrl("/people")}>Open People page</a>
@@ -121,7 +160,7 @@ function PersonRow({ group, day }) {
   </li>;
 }
 
-export function IncidentPeople({ incidentId, day, revision, eventIds, onNames, onObjects }) {
+export function IncidentPeople({ incidentId, day, timeZone, revision, eventIds, onNames, onObjects }) {
   const [people, setPeople] = useState([]);
   const idsKey = incidentId ? "" : (eventIds || []).join(",");
   useEffect(() => {
@@ -137,7 +176,11 @@ export function IncidentPeople({ incidentId, day, revision, eventIds, onNames, o
         if (!previous || betterCapture(group, previous)) named.set(group.person_id, group);
       }
       const rows = [...named.values()].sort((a, b) => a.person_name.localeCompare(b.person_name));
-      setPeople(rows);
+      setPeople(rows.map(group => ({
+        ...group,
+        samples: found.person_samples?.[group.person_id] ??
+          (group.incident_faces?.length ? [{ id: group.incident_faces[0] }] : []),
+      })));
       onNames?.(rows.map(group => group.person_name));
       onObjects?.(objectNames(found));
     });
@@ -145,8 +188,8 @@ export function IncidentPeople({ incidentId, day, revision, eventIds, onNames, o
   }, [incidentId, revision, idsKey, onNames, onObjects]);
 
   if (!people.length) return null;
-  return <section className="incident-people" aria-label="People in this incident">
-    <h2>People</h2>
-    <ul>{people.map(group => <PersonRow key={group.person_id} group={group} day={day} />)}</ul>
+  return <section className="incident-people story-context-section" aria-label="People in this incident">
+    <h2 className="story-context-heading">People</h2>
+    <ul>{people.map(group => <PersonRow key={group.person_id} group={group} day={day} timeZone={timeZone} />)}</ul>
   </section>;
 }

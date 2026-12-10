@@ -788,6 +788,8 @@
 }
 
 .incident-hud-where {
+  pointer-events: auto;
+  text-decoration: none;
   top: 6px;
   flex-direction: column;
   gap: 1px;
@@ -799,6 +801,17 @@
   color: #fff;
   line-height: 1.25;
   text-shadow: 0 1px 2px rgba(0, 0, 0, .85);
+}
+
+.incident-hud-where:hover,
+.incident-hud-where:focus-visible {
+  background: rgba(3, 4, 5, .8);
+  color: #fff;
+}
+
+.incident-hud-where:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 1px;
 }
 
 .incident-hud-where b,

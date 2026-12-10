@@ -408,6 +408,11 @@ try {
     await linked.waitFor({ state: "detached" });
     assert.equal(new URL(page.url()).search, "", "closing a linked preview leaves the plain gallery address");
   }
+  const hudLink = tiles.nth(3).getByRole("link", { name: /^Open incident at / });
+  assert.equal(await hudLink.getAttribute("href"), "/survng/incidents/incident-3");
+  await hudLink.locator("time").click();
+  await page.waitForURL("**/survng/incidents/incident-3");
+  assert.equal(await page.getByRole("dialog", { name: "Incident preview" }).count(), 0);
   assert.deepEqual(errors, []);
   await page.close();
 
@@ -467,6 +472,9 @@ try {
   // A picture opens the incident's own page.
   await phoneTiles.first().locator(".live-activity-select").click();
   await phone.waitForURL("**/survng/incidents/incident-1");
+  await phone.goBack();
+  await phoneTiles.first().getByRole("link", { name: /^Open incident at / }).locator("b").tap();
+  await phone.waitForURL("**/survng/incidents/incident-0");
   assert.deepEqual(phoneErrors, []);
   await phone.close();
   console.log("Incident gallery: default view, scroll loading, per-row sizing, picture overlay, multi-select filters, confidence, review marks, earlier days, incident preview, incident links and phone layout passed");

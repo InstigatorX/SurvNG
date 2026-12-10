@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { Sparkles } from "lucide-react";
 import { fetch } from "../shared/api.js";
 import { formatDateTime } from "../shared/format.js";
+import { SectionToggle, SlidingPanel } from "./IncidentSections.jsx";
 import "./incident-ai-review.css";
 
 function reviewText(text, timeZone) {
@@ -9,7 +10,8 @@ function reviewText(text, timeZone) {
     (timestamp) => formatDateTime(timestamp, timeZone));
 }
 
-export function IncidentAiReview({ incidentId, revision, timeZone, onReady }) {
+export function IncidentAiReview({ incidentId, revision, timeZone, onReady, open, onToggle }) {
+  const panelId = useId();
   const [saved, setSaved] = useState(null);
   const [review, setReview] = useState(null);
   const [request, setRequest] = useState(0);
@@ -62,17 +64,21 @@ export function IncidentAiReview({ incidentId, revision, timeZone, onReady }) {
   const pending = review?.status === "pending";
   const message = pending ? "Reviewing incident evidence…" : review?.status === "waiting" ? "Waiting to review updated evidence…" : review?.message;
   const canGenerate = review && review.status !== "ready" && !["disabled", "skipped", "pending"].includes(review.status);
-  return <section className="story-ai-review" aria-label="AI incident review" aria-busy={pending}>
-    <h3><Sparkles size={15} aria-hidden="true" />AI incident review</h3>
-    {saved && <>
-      {needsUpdate && <p className="story-muted small">Evidence has changed since this review.</p>}
-      <p>{reviewText(saved.summary, timeZone)}</p>
-      {saved.key_events?.length > 0 && <><h4>Sequence of events</h4><ol>{saved.key_events.map((event, index) => <li key={index}>{reviewText(event, timeZone)}</li>)}</ol></>}
-      {saved.cross_camera && <><h4>Across cameras</h4><p>{reviewText(saved.cross_camera, timeZone)}</p></>}
-    </>}
-    {message && <p role="status">{message}</p>}
-    {canGenerate && <button type="button" onClick={() => setRequest((previous) => previous + 1)}>
-      {["failed", "busy"].includes(review.status) ? "Retry review" : saved ? "Update review" : "Generate review"}
-    </button>}
+  return <section className="story-ai-review story-context-section" aria-label="AI incident review" aria-busy={pending}>
+    <h2 className="story-context-heading"><SectionToggle panelId={panelId} open={open} onClick={onToggle}>
+      AI incident review<Sparkles size={15} aria-hidden="true" />
+    </SectionToggle></h2>
+    <SlidingPanel id={panelId} open={open}>
+      {saved && <>
+        {needsUpdate && <p className="story-muted small">Evidence has changed since this review.</p>}
+        <p>{reviewText(saved.summary, timeZone)}</p>
+        {saved.key_events?.length > 0 && <><h3>Sequence of events</h3><ol>{saved.key_events.map((event, index) => <li key={index}>{reviewText(event, timeZone)}</li>)}</ol></>}
+        {saved.cross_camera && <><h3>Across cameras</h3><p>{reviewText(saved.cross_camera, timeZone)}</p></>}
+      </>}
+      {message && <p role="status">{message}</p>}
+      {canGenerate && <button type="button" onClick={() => setRequest((previous) => previous + 1)}>
+        {["failed", "busy"].includes(review.status) ? "Retry review" : saved ? "Update review" : "Generate review"}
+      </button>}
+    </SlidingPanel>
   </section>;
 }

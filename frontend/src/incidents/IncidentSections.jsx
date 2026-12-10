@@ -32,6 +32,13 @@ function EvidenceImages({ frames, selectedSrc, onSelect }) {
   </>;
 }
 
+export function SectionToggle({ panelId, open, onClick, buttonRef, children }) {
+  return <button type="button" className="story-section-toggle" ref={buttonRef}
+    aria-expanded={open} aria-controls={panelId} onClick={onClick}>
+    <ChevronRight size={14} aria-hidden="true" />{children}
+  </button>;
+}
+
 export function SlidingPanel({ id, open, children, className = "" }) {
   const panel = useRef(null);
   const [present, setPresent] = useState(false);
@@ -79,10 +86,8 @@ export function IncidentSections({ speech, expanded, onExpand, count, sightingsH
       const panelId = `${id}-${key}`;
       return <section className="story-section" key={key}>
         <div className="story-section-header">
-          <h2><button type="button" ref={key === "sightings" ? sightingsHeadingRef : undefined}
-            aria-expanded={open} aria-controls={panelId} onClick={() => onExpand(open ? null : key)}>
-            <ChevronRight size={14} aria-hidden="true" />{label}
-          </button></h2>
+          <h2><SectionToggle panelId={panelId} open={open} buttonRef={key === "sightings" ? sightingsHeadingRef : undefined}
+            onClick={() => onExpand(open ? null : key)}>{label}</SectionToggle></h2>
           {key === "sightings" && onClear ? <button type="button" className="story-link-button" onClick={onClear}>Clear selection</button> : null}
         </div>
         <SlidingPanel id={panelId} open={open}>{content}</SlidingPanel>

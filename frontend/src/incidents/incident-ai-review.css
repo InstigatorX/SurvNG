@@ -1,6 +1,8 @@
-.story-ai-review { display: grid; gap: 6px; margin-top: 3px; padding-block: 9px 3px; border-top: 1px solid var(--line); }
-.story-ai-review h3, .story-ai-review h4 { margin: 0; line-height: 1.4; }
-.story-ai-review h3 { display: flex; gap: 6px; align-items: center; font-size: var(--text-sm); }
-.story-ai-review h4 { margin-top: 3px; font-size: var(--text-xs); }
-.story-ai-review ol { display: grid; gap: 4px; padding-inline-start: 20px; margin: 0; font-size: var(--text-sm); }
+.story-context .story-ai-review { gap: 0; overflow-wrap: anywhere; }
+.story-ai-review .story-section-content { display: grid; gap: 8px; padding: 6px 0 0; }
+.story-ai-review h3 { margin: 4px 0 0; color: var(--text); font-size: var(--text-sm); font-weight: 600; line-height: 1.4; }
+.story-context .story-ai-review p, .story-ai-review ol { color: color-mix(in srgb, var(--text) 78%, var(--muted)); font-size: var(--text-sm); line-height: 1.55; }
+.story-ai-review ol { display: grid; gap: 6px; margin: 0; padding-inline-start: 2ch; }
+.story-ai-review li { padding-inline-start: 2px; }
+.story-ai-review li::marker { color: var(--muted); font-variant-numeric: tabular-nums; }
 .story-ai-review button { justify-self: start; }

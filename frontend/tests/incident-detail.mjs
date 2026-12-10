@@ -161,8 +161,8 @@ async function storyChecks(width) {
       { id: 12, person_id: 7, person_name: "Alex", incident_faces: [53, 54], incident_face_quality: 39 },
       { id: 13, person_id: 8, person_name: "Ignored", ignored: true, incident_faces: [55] },
       { id: 14, person_name: null, incident_faces: [56] },
-    ] } });
-    if (path.endsWith("/face-captures/53/image")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
+    ], person_samples: { 7: [{ id: 51, captured_epoch: BASE }, { id: 54, captured_epoch: BASE + 12 }, { id: 53, captured_epoch: BASE + 30 }] } } });
+    if (/\/face-captures\/\d+\/image$/.test(path)) return route.fulfill({ contentType: "image/svg+xml", body: svg });
     if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: queue });
     if (path.endsWith("/review")) {
       const id = decodeURIComponent(path.match(/incidents\/([^/]+)\/review$/)[1]);
@@ -212,10 +212,33 @@ async function storyChecks(width) {
   const namedPeople = page.locator(".story-side-pane").getByRole("region", { name: "People in this incident" });
   const person = namedPeople.getByRole("button", { name: "Alex", exact: true });
   await person.waitFor();
-  assert.equal(await namedPeople.getByRole("button").count(), 1);
-  assert.equal(await namedPeople.locator("img").count(), 1);
-  assert.match(await person.locator("img").getAttribute("src"), /face-captures\/53\/image$/);
-  assert.ok(await namedPeople.evaluate(section => section.previousElementSibling.matches(".story-object-scores")));
+  assert.ok(await person.evaluate(button => {
+    const row = button.closest("li");
+    const bounds = row.getBoundingClientRect();
+    const name = button.querySelector("span").getBoundingClientRect();
+    const lastImage = row.querySelector(".incident-face-sample:last-child button img").getBoundingClientRect();
+    return Math.abs(bounds.left - name.left) <= 1 && Math.abs(bounds.right - lastImage.right) <= 1;
+  }), "the name aligns left and the thumbnails align right");
+  const thumbs = namedPeople.getByRole("button", { name: /^Enlarge Alex at/ });
+  assert.deepEqual(await thumbs.locator("img").evaluateAll(images => images.map(img => img.getAttribute("src").split("/").at(-2))), ["51", "54", "53"]);
+  if (width < 500) await thumbs.nth(1).tap();
+  else await thumbs.nth(1).hover();
+  const enlarged = namedPeople.locator(".incident-face-preview:popover-open");
+  await enlarged.waitFor();
+  assert.match(await enlarged.locator("img").getAttribute("src"), /face-captures\/54\/image$/);
+  assert.equal(await enlarged.locator("time").getAttribute("datetime"), new Date((BASE + 12) * 1000).toISOString());
+  const zoom = await enlarged.boundingBox();
+  assert.ok(zoom.width >= 120 && zoom.x >= 0 && zoom.x + zoom.width <= width + 1);
+  await page.keyboard.press("Escape");
+  await enlarged.waitFor({ state: "hidden" });
+  if (width >= 500) {
+    await person.focus();
+    await page.keyboard.press("Tab");
+    await enlarged.waitFor();
+    assert.match(await enlarged.locator("img").getAttribute("src"), /face-captures\/51\/image$/);
+    await page.keyboard.press("Escape");
+  }
+  assert.ok(await namedPeople.evaluate(section => section.previousElementSibling.querySelector(".story-object-scores") !== null));
   await person.click();
   const actions = namedPeople.getByRole("navigation", { name: "Actions for Alex" });
   const link = actions.getByRole("link", { name: "Find more incidents" });
@@ -235,12 +258,18 @@ async function storyChecks(width) {
   });
   assert.deepEqual(circle, width < 500 ? [44, 44, "50%"] : [28, 28, "50%"], "the AI title button renders as a small circle");
   assert.match(await page.locator(".story-meta").innerText(), /1 min 42 s · 3 cameras/);
+  const reviewToggle = page.getByRole("button", { name: "AI incident review", exact: true });
+  assert.equal(await reviewToggle.getAttribute("aria-expanded"), "true");
+  await reviewToggle.click();
+  await page.getByText(savedReview.summary).waitFor({ state: "hidden" });
+  await reviewToggle.press("Enter");
+  await page.getByText(savedReview.summary).waitFor();
   const sections = page.locator(".story-sections");
   assert.deepEqual(await sections.locator("button[aria-expanded]").allTextContents(), ["Sightings (3)", "Cross camera", "Matches", "Evidence images (4)"]);
   assert.equal(await sections.locator('button[aria-expanded="true"]').count(), 0);
   if (width === 1440) {
     const toggle = sightingsToggle(page);
-    const panel = page.locator(".story-section-panel").first();
+    const panel = sections.locator(".story-section-panel").first();
     for (const opening of [true, false]) {
       const sizes = await toggle.evaluate(async (button) => {
         const body = document.getElementById(button.getAttribute("aria-controls"));
@@ -345,7 +374,10 @@ async function storyChecks(width) {
   await page.getByLabel("New label").fill("cat");
   await page.getByRole("button", { name: "Save label" }).click();
   await page.getByText("Label corrected.").waitFor();
-  assert.ok(await page.getByText(savedReview.summary).isVisible(), "the saved AI review stays visible while corrected evidence loads");
+  assert.equal(await reviewToggle.getAttribute("aria-expanded"), "false", "Sightings keeps the review closed across corrections");
+  await reviewToggle.click();
+  assert.equal(await sightingsToggle(page).getAttribute("aria-expanded"), "false");
+  await page.getByText(savedReview.summary).waitFor();
   assert.ok(await page.getByRole("heading", { level: 1, name: savedReview.title }).isVisible());
   releaseReview();
   await page.getByRole("button", { name: "Update review" }).waitFor();
@@ -357,6 +389,7 @@ async function storyChecks(width) {
   finishGeneration();
   await page.getByText("The visitor approaches the entrance while a cat is visible nearby.").waitFor();
   await page.getByRole("heading", { level: 1, name: savedReview.title }).waitFor();
+  await sightingsToggle(page).click();
   assert.deepEqual(corrections.at(-1), { expected_revision: 7, operation: "label", object_id: "object-dog", label: "cat" });
   await page.locator(".story-card", { hasText: "Person" }).click();
   await page.getByRole("button", { name: "Correct this object" }).click();

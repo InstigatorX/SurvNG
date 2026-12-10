@@ -672,10 +672,7 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
       <button type="button" className="live-activity-select" onClick={() => onSelect(incident)} aria-label={livePreview
         ? `Preview ${liveActivityLabel(incident)} in ${cameraName} at ${fullTime}` : `Open ${cameraName} activity at ${fullTime}${hudBadgesLabel ? `, ${hudBadgesLabel}` : ""}`}>
         <span className="live-activity-thumb"><SnapshotImage event={incident} alt="" className="live-activity-snapshot" thumbnail thumbnailWidth={thumbnailWidth} objectFocusMode={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} objectFocusControls={false} showAnnotations={thumbnailAnnotations} showTracking={false} />
-          {hud ? <>
-            <span className="incident-hud incident-hud-where"><b>{cameraName}</b><time dateTime={time} title={fullTime}>{formatHudDateTime(time, timeZone)}</time></span>
-            <span className="incident-hud incident-hud-objects"><IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}</span>
-          </> : null}
+          {hud && <span className="incident-hud incident-hud-objects"><IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}</span>}
         </span>
         {hud ? <span className="sr-only">{activityLabel}</span> : <span className="live-activity-copy">
           {livePreview ? <strong className="live-preview-row-label">{liveActivityLabel(incident)}</strong>
@@ -684,6 +681,10 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
           <time dateTime={time} title={livePreview ? fullTime : undefined}>{livePreview ? formatTimeOnly(time, timeZone) : fullTime}</time>
         </span>}
       </button>
+      {hud && <a className="incident-hud incident-hud-where" href={appUrl(`/incidents/${encodeURIComponent(incident.incident_id || incident.id)}`)}
+        aria-label={`Open incident at ${cameraName}, ${fullTime}`} title="Open incident">
+        <b>{cameraName}</b><time dateTime={time}>{formatHudDateTime(time, timeZone)}</time>
+      </a>}
       {hud && reviewed != null ? <label className="incident-hud-review" title={reviewed ? "Reviewed" : "Mark as reviewed"}>
         <input type="checkbox" checked={reviewed} disabled={reviewDisabled} onChange={(changeEvent) => onReviewChange?.(incident, changeEvent.target.checked)} aria-label={`Reviewed: ${cameraName} at ${fullTime}`} />
       </label> : null}

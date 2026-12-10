@@ -12,6 +12,7 @@ import {
 } from "../incidentStory.mjs";
 import { IncidentRecordingPlayer } from "./IncidentRecordingPlayer.jsx";
 import { ReplayAnalysisControls, ReplayAnalysisStats } from "./IncidentReplayAnalysis.jsx";
+import { IncidentAiReview } from "./IncidentAiReview.jsx";
 import { IncidentSections } from "./IncidentSections.jsx";
 import { IncidentTechnicalDetails } from "./IncidentTechnicalDetails.jsx";
 import { usePictureZoom } from "./usePictureZoom.js";
@@ -258,7 +259,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const [retry, setRetry] = useState(0);
   const [cameraNames, setCameraNames] = useState(() => new Map());
   const [selectedId, setSelectedId] = useState(null);
-  const [expandedSection, setExpandedSection] = useState(null);
+  const [expandedSection, setExpandedSection] = useState("ai-review");
   const [cursor, setCursor] = useState(null);
   const [playback, setPlayback] = useState(null);
   const [notice, setNotice] = useState(null);
@@ -300,7 +301,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   useEffect(() => {
     setMissing(false); setError("");
     currentIdRef.current = currentId;
-    setSelectedId(null); setExpandedSection(null); setCursor(null); setPlayback(null); setNotice(null); setReviewError(""); setSelectedFrame(null);
+    setSelectedId(null); setExpandedSection("ai-review"); setCursor(null); setPlayback(null); setNotice(null); setReviewError(""); setSelectedFrame(null);
     setFaceNames([]);
     setFaceObjects({}); // the next incident's faces are looked up afresh
     setSimilarRequest(null); setImageSize(null);
@@ -839,12 +840,15 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
             </section>
             <div className="story-side-pane">
               <aside className="story-aside" aria-label="Incident details">
-                <ObservedObjectsPanel timeZone={zone} onReviewReady={applyGeneratedTitle} incident={incident} cameraName={cameraName} detections={displayedObjects()}
+                <ObservedObjectsPanel incident={incident} cameraName={cameraName} detections={displayedObjects()}
                   onAnalysisDetail={(detail) => {
                     // A read that started before a correction must not put the old evidence back.
                     if (detail && !(Number(detail.revision) < Number(incidentRevisionRef.current || 0))) updateIncident(detail, currentId);
                   }}>
-                  <IncidentPeople key={currentId} day={day} incidentId={incident.incident_id || currentId} eventIds={incident.event_ids || (incident.events || []).map((event) => event.id)} revision={incident.revision} onNames={setFaceNames} onObjects={setFaceObjects} />
+                  <IncidentPeople key={currentId} day={day} timeZone={zone} incidentId={incident.incident_id || currentId} eventIds={incident.event_ids || (incident.events || []).map((event) => event.id)} revision={incident.revision} onNames={setFaceNames} onObjects={setFaceObjects} />
+                  {incident.incident_id && <IncidentAiReview key={incident.incident_id} incidentId={incident.incident_id} revision={incident.revision}
+                    timeZone={zone} onReady={applyGeneratedTitle} open={expandedSection === "ai-review"}
+                    onToggle={() => setExpandedSection(section => section === "ai-review" ? null : "ai-review")} />}
                 </ObservedObjectsPanel>
               </aside>
               <IncidentSections speech={incident.speech && <IncidentSpeechPanel incident={incident} timeZone={zone} />}

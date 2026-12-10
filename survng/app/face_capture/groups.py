@@ -28,6 +28,8 @@ import numpy as np
 # errs further on the side of splitting, which naming merges again.
 DEFAULT_GROUP_THRESHOLD = 0.40
 SAMPLE_FACES = 6
+INCIDENT_MOMENTS = 3
+MIN_MOMENT_GAP_SECONDS = 1.0
 # An unnamed group suggests the named person it most resembles from this
 # similarity on (well below the grouping threshold: a person asks, not decides).
 SUGGEST_THRESHOLD = 0.25
@@ -70,6 +72,34 @@ def _now() -> str:
 def _unit(vector: np.ndarray) -> np.ndarray:
     norm = float(np.linalg.norm(vector))
     return vector / norm if norm > 1e-9 else vector
+
+
+def _incident_person_samples(ranked_faces, groups):
+    """Choose a sharp capture from each third of a person's observed time span."""
+    person_of = {g["id"]: g["person_id"] for g in groups if g["person_id"] and not g["ignored"]}
+    by_person = defaultdict(list)
+    for face in ranked_faces:
+        person_id = person_of.get(face["group_id"])
+        if person_id is not None:
+            by_person[person_id].append(face)
+
+    samples = {}
+    for person_id, faces in by_person.items():
+        epochs = [face["captured_epoch"] for face in faces]
+        start = min(epochs)
+        interval = max((max(epochs) - start) / INCIDENT_MOMENTS, MIN_MOMENT_GAP_SECONDS)
+        selected = {}
+        for face in faces:
+            epoch = face["captured_epoch"]
+            slot = min(int((epoch - start) / interval), INCIDENT_MOMENTS - 1)
+            if slot in selected or any(abs(epoch - other["captured_epoch"]) < MIN_MOMENT_GAP_SECONDS
+                                       for other in selected.values()):
+                continue
+            selected[slot] = {"id": face["id"], "captured_epoch": epoch}
+            if len(selected) == INCIDENT_MOMENTS:
+                break
+        samples[str(person_id)] = [selected[slot] for slot in sorted(selected)]
+    return samples
 
 
 def ensure_group_schema(connection) -> None:
@@ -428,11 +458,11 @@ class FaceGroups:
                     chunk))
             return sorted(events)
 
-    def _summarize_event_faces(self, connection, rows):
+    def _summarize_event_faces(self, connection, ranked_faces):
         by_event: dict[int, list[int]] = defaultdict(list)
         samples: dict[int, list[int]] = defaultdict(list)
         best_quality: dict[int, float] = {}
-        for face in sorted(rows, key=lambda face: (-face["norm"], face["id"])):
+        for face in ranked_faces:
             group_id = face["group_id"]
             event_groups = by_event[face["event_id"]]
             if group_id not in event_groups:
@@ -461,7 +491,7 @@ class FaceGroups:
         with self.store._connect() as connection:
             rows = connection.execute(
                 f"select id, event_id, group_id, norm from face_captures where event_id in ({marks})"
-                " and group_id is not null", ids)
+                " and group_id is not null order by norm desc, id", ids)
             return self._summarize_event_faces(connection, rows)
 
     def for_incident(
@@ -480,7 +510,8 @@ class FaceGroups:
                     "select id, event_id, camera_id, captured_epoch, box_json, frame_width, frame_height, group_id, norm"
                     f" from face_captures where event_id in ({','.join('?' * len(chunk))}) and group_id is not null",
                     chunk))
-            found = self._summarize_event_faces(connection, rows)
+            ranked_faces = sorted(rows, key=lambda face: (-face["norm"], face["id"]))
+            found = self._summarize_event_faces(connection, ranked_faces)
         bound = bind_faces(rows, incident.get("scene_objects") or [], main_size)
         group_of = {row["id"]: row["group_id"] for row in rows}
         objects: dict[str, list[int]] = {}
@@ -488,7 +519,7 @@ class FaceGroups:
             key = str(object_id)
             if group_of[face_id] not in objects.setdefault(key, []):
                 objects[key].append(group_of[face_id])
-        return {**found, "objects": objects}
+        return {**found, "objects": objects, "person_samples": _incident_person_samples(ranked_faces, found["groups"])}
 
     def face_crop_path(self, face_id: int) -> str | None:
         with self.store._connect() as connection:
