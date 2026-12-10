@@ -25,7 +25,7 @@ from ..scene_zone_admission import (
 # The two start ranges are disjoint. An episode starting before the
 # ordinary window can match only if it is in the long-episode index.
 # Preserve the original start-index traversal order for overlapping matches.
-_OPEN_EPISODE_CONTEXT_SQL = f"""
+_EPISODE_CONTEXT_SQL = f"""
     select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id
     where p.rowid in (
         select rowid from scene_episodes
@@ -33,10 +33,24 @@ _OPEN_EPISODE_CONTEXT_SQL = f"""
         union all
         select rowid from scene_episodes
         where camera_id=:camera and start_epoch<:earliest and {LONG_CONTEXT_EPISODE}
-    ) and p.boundary_locked=0 and i.state!='unconfirmed'
+    ) and (:include_locked or p.boundary_locked=0) and i.state!='unconfirmed'
       and p.last_activity_epoch+:gap>=:captured
     order by p.start_epoch,p.end_epoch,p.rowid
 """
+
+
+def _context_episodes(conn, camera_id, captured, *, include_locked):
+    return conn.profiled_fetchall(
+        "association_lookup" if include_locked else "episode_lookup",
+        _EPISODE_CONTEXT_SQL,
+        {
+            "camera": camera_id, "captured": captured, "include_locked": include_locked,
+            "gap": DEFAULT_INCIDENT_GAP_SECONDS,
+            # Round the search window outward. The activity predicate above
+            # decides the exact (including fractional) boundaries.
+            "earliest": captured - DEFAULT_INCIDENT_GAP_SECONDS - CONTEXT_SPAN_SECONDS - 1,
+        },
+    )
 
 
 def _identity(value):
@@ -627,17 +641,7 @@ class EventStoreSceneAdmissionMixin:
             captured = sample.get("captured_epoch")
             if captured is None:
                 continue
-            episodes = conn.profiled_fetchall(
-                "episode_lookup",
-                _OPEN_EPISODE_CONTEXT_SQL,
-                {
-                    "camera": row["camera_id"], "captured": captured,
-                    "gap": DEFAULT_INCIDENT_GAP_SECONDS,
-                    # Round the search window outward. The activity predicate
-                    # above still decides exact (including fractional) boundaries.
-                    "earliest": captured - DEFAULT_INCIDENT_GAP_SECONDS - CONTEXT_SPAN_SECONDS - 1,
-                },
-            )
+            episodes = _context_episodes(conn, row["camera_id"], captured, include_locked=False)
             for episode in episodes:
                 anchor = conn.execute(
                     "select e.* from events e join scene_event_membership m on m.event_id=e.id "
@@ -659,13 +663,7 @@ class EventStoreSceneAdmissionMixin:
                 if not sample:
                     continue
                 conn.count_phase_items("loaded_samples_count", 1)
-                episodes = conn.profiled_fetchall(
-                    "association_lookup",
-                    "select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
-                    "where i.state!='unconfirmed' and p.camera_id=? and p.start_epoch<=? "
-                    "and p.last_activity_epoch+45>=?",
-                    (sample["camera_id"], sample["captured_epoch"], sample["captured_epoch"]),
-                )
+                episodes = _context_episodes(conn, sample["camera_id"], sample["captured_epoch"], include_locked=True)
                 for episode in episodes:
                     anchor = conn.execute("select e.* from events e join scene_event_membership m on m.event_id=e.id where m.episode_id=? order by e.id limit 1", (episode["id"],)).fetchone()
                     if anchor:
