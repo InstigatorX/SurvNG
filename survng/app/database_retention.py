@@ -454,7 +454,7 @@ class DatabaseRetention:
                     self._write(step, lambda conn, batch=batch: delete(conn, batch))
 
     def _referenced_decisions(self) -> set[str]:
-        """Decisions an event or candidate names (tables without that index)."""
+        """Preselect decisions already named by an event or candidate."""
         with self._events._connect() as conn:
             return {str(row[0]) for row in conn.execute(
                 "select decision_id from scene_event_establishment "
@@ -467,13 +467,15 @@ class DatabaseRetention:
     ) -> None:
         recheck = (
             "verdict in ('pending','unsupported','incomplete') and not exists("
-            "select 1 from scene_activity_admissions a where a.decision_id=scene_activity_decisions.id)"
+            "select 1 from scene_activity_admissions a where a.decision_id=scene_activity_decisions.id) "
+            "and not exists(select 1 from scene_candidate_jobs j where j.decision_id=scene_activity_decisions.id)"
         )
         newest = max(cutoffs["empty"], cutoffs["activity"])
         last_rowid = 0
         # Decisions are appended in time order: page by rowid and stop at the
         # newest cutoff. Establishment and candidate admissions also hold
-        # foreign keys, so a reference gained since the scan aborts the batch.
+        # foreign keys. Candidate jobs have no such constraint, so recheck
+        # their current decision inside the deleting transaction.
         while True:
             self._check_stop()
             with self._events._connect() as conn:

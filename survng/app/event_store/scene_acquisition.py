@@ -9,6 +9,7 @@ import uuid
 
 from ..database_polling import polling_connection
 from ..incident_utils import portable_media_path, snapshot_deletion_claimed
+from ..main_database import create_index_logged
 from ..scene_identity import observation_identity
 
 # Five evenly spaced confirmation frames must remain close enough for the
@@ -141,6 +142,12 @@ class EventStoreSceneAcquisitionMixin:
                     on scene_candidate_admissions(decision_id);
                 create table if not exists acquired_expired_snapshots (snapshot_path text primary key);
             """)
+            create_index_logged(
+                conn, "scene_candidate_job_decision",
+                "create index if not exists scene_candidate_job_decision "
+                "on scene_candidate_jobs(decision_id) where decision_id is not null",
+            )
+
     @staticmethod
     def _sample_payload(conn, sample_id):
         row = conn.execute("select * from acquired_samples where id=?", (sample_id,)).fetchone()

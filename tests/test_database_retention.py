@@ -460,6 +460,63 @@ def test_sample_kept_when_a_decision_survives_the_reference_snapshot(tmp_path: P
     assert "late-decision" in _ids(store, "scene_activity_decisions")
 
 
+def test_upgrade_indexes_candidate_recheck_in_retention_delete(store, monkeypatch):
+    with store._connect() as conn:
+        conn.execute("drop index scene_candidate_job_decision")
+    store = EventStore(store.storage_dir)
+    connect = store._connect
+    deletes = []
+
+    def capture(sql):
+        if sql.lower().startswith("delete from scene_activity_decisions "):
+            deletes.append(sql)
+
+    def traced_connect():
+        conn = connect()
+        conn.set_trace_callback(capture)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", traced_connect)
+    _retention(store).run_once()
+    assert deletes
+    with connect() as conn:
+        plan = [row[3] for row in conn.execute("explain query plan " + deletes[0])]
+    assert any("SEARCH" in step and "scene_candidate_job_decision" in step for step in plan), plan
+
+
+def test_candidate_finishes_between_reference_scan_and_decision_delete(store, monkeypatch):
+    with store._connect() as conn:
+        conn.execute(
+            "update scene_candidate_jobs set available_at_epoch=0,deadline_epoch=?,"
+            "seed_sample_ids_json=? where id='job-open'",
+            (time.time() + HOUR, json.dumps(["seen-40d"])),
+        )
+        conn.execute("insert into scene_candidate_seeds values (?,?)", ("seen-40d", "job-open"))
+    job = store.claim_scene_candidate("gate", lease_owner="worker")
+    assert job["id"] == "job-open"
+    retention = _retention(store)
+    read_references = retention._referenced_decisions
+
+    def finish_after_scan():
+        references = read_references()
+        assert "unsupported-40d" not in references
+        assert store.finish_scene_candidate(
+            job["id"], lease_owner="worker", lease_token=job["lease_token"], decision_id="unsupported-40d",
+        )
+        return references
+
+    monkeypatch.setattr(retention, "_referenced_decisions", finish_after_scan)
+    result = retention.run_once()
+    with store._connect() as conn:
+        linked = conn.execute(
+            "select j.state,d.id from scene_candidate_jobs j "
+            "join scene_activity_decisions d on d.id=j.decision_id where j.id='job-open'",
+        ).fetchone()
+        assert linked is not None and tuple(linked) == ("complete", "unsupported-40d")
+    assert "pending-old" not in _ids(store, "scene_activity_decisions")
+    assert result["steps"]["activity_decisions"]["deleted"] == 1
+
+
 def _queue_motion_work(store: EventStore, *raws: str) -> None:
     with sqlite3.connect(store.db_path) as db:
         db.execute(
