@@ -113,7 +113,7 @@ export function PriorityRulesDialog({ seed = null, labels = [], timeZone, onClos
           <div className="priority-rule-fields">
             <label>Object<input required list={listId} value={draft.label} onChange={(event) => edit({ ...draft, label: event.target.value })} /></label>
             <datalist id={listId}>{labelOptions.map((name) => <option key={name} value={name} />)}</datalist>
-            <label>Priority<select value={draft.priority} onChange={(event) => edit({ ...draft, priority: event.target.value })}>
+            <label>Priority<select aria-label="Priority" value={draft.priority} onChange={(event) => edit({ ...draft, priority: event.target.value })}>
               {Object.entries(priorityNames).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
             </select></label>
           </div>
