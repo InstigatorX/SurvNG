@@ -37,6 +37,7 @@ from .scene_acquisition import EventStoreSceneAcquisitionMixin
 from .scene_admission import EventStoreSceneAdmissionMixin
 from .scene_review import EventStoreSceneReviewMixin
 from .object_classes import EventStoreObjectClassMixin
+from .priority_rules import EventStorePriorityRuleMixin
 from .scene_tracking import EventStoreSceneTrackingMixin
 from .scene_context import EventStoreSceneContextMixin
 from .incident_reviews import EventStoreIncidentReviewMixin
@@ -225,6 +226,7 @@ class EventStore(
     EventStoreSceneContextMixin,
     EventStoreIncidentReviewMixin,
     EventStoreObjectClassMixin,
+    EventStorePriorityRuleMixin,
 ):
     SNAPSHOT_SIZE_WRITE_BATCH = 50
     SNAPSHOT_REFERENCE_WRITE_BATCH = 50
@@ -277,6 +279,7 @@ class EventStore(
         self._init_evidence_db()
         self._init_scene_acquisition_db()
         self._init_gallery_db()
+        self._init_incident_priority_rules()
         self._init_scene_db()
         self._init_incident_review_db()
         self._init_object_class_db()

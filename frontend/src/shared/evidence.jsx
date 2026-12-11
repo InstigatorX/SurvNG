@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { PriorityBadge } from "../incidents/PriorityBadge.jsx";
 import { IncidentSpeechBadge, IncidentSpeechPanel } from "../incidents/IncidentSpeech.jsx";
 import { IncidentScenePanel } from "../incidents/IncidentScenePanel.jsx";
 import { IncidentAnalysisStatus } from "../incidents/IncidentAnalysisStatus.jsx";
@@ -660,7 +661,7 @@ function liveActivityLabel(incident) {
   return text.charAt(0).toUpperCase() + text.slice(1) + (labels.length > names.length ? ` +${labels.length - names.length}` : "");
 }
 
-export function IncidentListItem({ incident, cameraName, timeZone, selected, thumbnailAnnotations, thumbnailObjectFocus = "off", thumbnailObjectFocusZoom = 1, onSelect, onOpenOverlay, livePreview = false, hud = false, thumbnailWidth = null, reviewed = null, reviewDisabled = false, onReviewChange = null, hudBadges = null, hudBadgesLabel = "" }) {
+export function IncidentListItem({ incident, cameraName, timeZone, selected, thumbnailAnnotations, thumbnailObjectFocus = "off", thumbnailObjectFocusZoom = 1, onSelect, onOpenOverlay, livePreview = false, hud = false, thumbnailWidth = null, reviewed = null, reviewDisabled = false, onReviewChange = null, onExplainPriority = null, hudBadges = null, hudBadgesLabel = "" }) {
   const labels = incidentLabels(incident);
   const trigger = incidentTriggerLabel(incident);
   const eventId = liveActivityEventId(incident);
@@ -672,7 +673,6 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
       <button type="button" className="live-activity-select" onClick={() => onSelect(incident)} aria-label={livePreview
         ? `Preview ${liveActivityLabel(incident)} in ${cameraName} at ${fullTime}` : `Open ${cameraName} activity at ${fullTime}${hudBadgesLabel ? `, ${hudBadgesLabel}` : ""}`}>
         <span className="live-activity-thumb"><SnapshotImage event={incident} alt="" className="live-activity-snapshot" thumbnail thumbnailWidth={thumbnailWidth} objectFocusMode={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} objectFocusControls={false} showAnnotations={thumbnailAnnotations} showTracking={false} />
-          {hud && <span className="incident-hud incident-hud-objects"><IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}</span>}
         </span>
         {hud ? <span className="sr-only">{activityLabel}</span> : <span className="live-activity-copy">
           {livePreview ? <strong className="live-preview-row-label">{liveActivityLabel(incident)}</strong>
@@ -681,6 +681,10 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
           <time dateTime={time} title={livePreview ? fullTime : undefined}>{livePreview ? formatTimeOnly(time, timeZone) : fullTime}</time>
         </span>}
       </button>
+      {hud && <span className="incident-hud incident-hud-objects">
+        {onExplainPriority && <PriorityBadge incident={incident} onExplain={onExplainPriority} />}
+        <IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}
+      </span>}
       {hud && <a className="incident-hud incident-hud-where" href={appUrl(`/incidents/${encodeURIComponent(incident.incident_id || incident.id)}`)}
         aria-label={`Open incident at ${cameraName}, ${fullTime}`} title="Open incident">
         <b>{cameraName}</b><time dateTime={time}>{formatHudDateTime(time, timeZone)}</time>

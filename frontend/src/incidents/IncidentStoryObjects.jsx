@@ -151,7 +151,7 @@ export function ObservedObjectsPanel({ children, incident, detections, cameraNam
 
 // ``similarRequest`` ({ objectId, key }) opens Find similar for that object:
 // a click on its box in the picture asks for it.
-export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCorrect, onCorrect, onOpenEvent, similarRequest = null }) {
+export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCorrect, onCorrect, onOpenEvent, onSetPriority = null, similarRequest = null }) {
   const [similar, setSimilar] = useState(false);
   useEffect(() => setSimilar(false), [object.id]);
   const searchable = canFindSimilar(object);
@@ -166,6 +166,7 @@ export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCor
     <h2>{title}</h2>
     {searchable || canCorrect ? <div className="story-actions">
       {searchable ? <button type="button" aria-pressed={similar} onClick={() => setSimilar((current) => !current)}>Find similar</button> : null}
+      {onSetPriority && <button type="button" onClick={onSetPriority}>Set priority for similar activity</button>}
       {canCorrect ? <button type="button" data-correct onClick={onCorrect}>Correct this object</button> : null}
     </div> : null}
     {steps.length === 1 ? <p className="story-single-step">{steps[0].camera} · {stepTime(steps[0])}</p> : null}

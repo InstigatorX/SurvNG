@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Incident priority.** Assign Low, Normal, or High priority to activity by
+  object, camera and zone. Preview a rule on recent incidents, filter the
+  gallery by priority and read the reason on the incident or in its notification.
 - **Incident covers no longer land on a picture that shows nothing.** An
   incident with several triggers picked its cover from stored framing scores,
   including those of detections made on a different frame or kept below the

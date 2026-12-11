@@ -41,6 +41,69 @@ class IncidentQueryRouterTest(unittest.TestCase):
             self.assertEqual(raised.exception.status_code, 404)
             self.assertIsNone(store.scene_incident(event_id=event["id"]))
 
+    def test_priority_rules_round_trip_and_preview_use_camera_zone_pairs(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from survng.app.config import DetectionZone
+        from survng.app.security import required_api_scope
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp))
+            points = [{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 0, "y": 1}]
+            manager = SimpleNamespace(events=store, config=SimpleNamespace(cameras=[
+                SimpleNamespace(id="gate", name="Gate", zones=[DetectionZone(points=points, name="Driveway"),
+                                DetectionZone(points=points, name="Shrubs", behavior="ignore")]),
+                SimpleNamespace(id="back", name="Back", zones=[DetectionZone(points=points, name="Road", object_classes=["car"]),
+                                DetectionZone(points=points, name="Old", enabled=False)]),
+            ]))
+            app = FastAPI()
+            bundle = create_incident_query_router(IncidentQueryDependencies(
+                get_manager=lambda: manager, manager_lock=threading.RLock(),
+            ), IncidentQueryService())
+            app.include_router(bundle.router)
+            root = "/api/incident-priority-rules"
+            for verb, path in [("GET", root), ("POST", root + "/preview"), ("POST", root),
+                               ("PUT", root + "/1"), ("DELETE", root + "/1")]:
+                self.assertEqual(required_api_scope(verb, path), "admin")
+            targets = [{"camera_id": "back", "zone": "Road"}, {"camera_id": "gate", "zone": "Driveway"}]
+            body = {"label": " Car ", "priority": "high", "targets": targets}
+            with TestClient(app) as client:
+                options = client.get(root).json()["targets"]
+                self.assertEqual({(row["camera_id"], row["zone"]) for row in options},
+                                 {("back", "Road"), ("gate", "Driveway")})
+                # Preview reads recent evidence without saving the candidate.
+                store.preview_incident_priority = Mock(return_value={"matches": [], "scanned": 0, "limit": 100})
+                preview = client.post(root + "/preview", json=body)
+                self.assertEqual(preview.status_code, 200, preview.text)
+                self.assertEqual(preview.json()["matches"], [])
+                store.preview_incident_priority.assert_called_once_with({**body, "label": "car"})
+                self.assertEqual(client.get(root).json()["rules"], [])
+                for invalid in [{**body, "label": "  "}, {**body, "priority": "urgent"}, {**body, "targets": []},
+                                {**body, "targets": [targets[0], targets[0]]},
+                                {**body, "targets": [{"camera_id": "gate", "zone": "Road"}]},
+                                {**body, "label": "dog"}]:
+                    with self.subTest(invalid=invalid):
+                        self.assertEqual(client.post(root, json=invalid).status_code, 422)
+                response = client.post(root, json=body)
+                self.assertEqual(response.status_code, 201, response.text)
+                rule = response.json()
+                self.assertEqual(rule, {**body, "label": "car", "id": rule["id"]})
+                # A reopened store must see both targets and the same rule id.
+                manager.events = EventStore(Path(tmp))
+                self.assertEqual(client.get(root).json()["rules"], [rule])
+                item = f"{root}/{rule['id']}"
+                update = {**body, "priority": "low", "targets": targets[:1]}
+                invalid = {**update, "targets": [{"camera_id": "back", "zone": "Old"}]}
+                self.assertEqual(client.put(item, json=invalid).status_code, 422)
+                self.assertEqual(client.get(root).json()["rules"], [rule])
+                self.assertEqual(client.put(item, json=update).json(),
+                                 {**update, "label": "car", "id": rule["id"]})
+                self.assertEqual(client.delete(item).status_code, 204)
+                self.assertEqual(client.get(root).json()["rules"], [])
+                self.assertEqual(client.put(item, json=body).status_code, 404)
+                self.assertEqual(client.delete(item).status_code, 404)
+                self.assertEqual(client.get("/api/incidents/search?priority=typo").status_code, 422)
+
     def test_recent_feed_pages_canonical_membership(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp))
@@ -254,6 +317,7 @@ class IncidentQueryRouterTest(unittest.TestCase):
             active_manager,
             event_type="object",
             camera_id="gate",
+            priority="",
             object_label="",
             zone="",
             limit=12,

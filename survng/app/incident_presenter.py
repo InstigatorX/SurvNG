@@ -353,6 +353,7 @@ def _incident_event_payload(event: dict) -> dict:
 def _incident_list_payload(incident: dict) -> dict:
     """Return the media-card data without expensive investigation details."""
     payload = dict(incident)
+    payload.pop("priority_candidates", None)
     representative_id = int(payload.get("representative_event_id") or 0)
     representative_tracking = payload.get("object_tracking")
     payload.pop("object_tracking", None)

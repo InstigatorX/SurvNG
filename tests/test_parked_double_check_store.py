@@ -272,3 +272,24 @@ def test_a_pass_that_sees_the_car_leaving_confirms_a_held_decision(tmp_path, scr
     assert held_rows(store) == []
     assert [entry["incident_id"] for entry in store.scene_pending_notifications()] == [
         store.scene_incident(event_id=event_id)["incident_id"]]
+
+
+def test_held_parked_car_has_no_priority_target_until_movement_is_confirmed(tmp_path, scripted):
+    from tests.test_scene_zone_admission import box, commit, policy, zone
+
+    store = EventStore(tmp_path)
+    places = policy(zone("Driveway", "incident", 0, 1))
+    rule = {"label": "car", "priority": "high", "targets": [{"camera_id": "gate", "zone": "Driveway"}]}
+    store.save_incident_priority_rule(rule)
+    frames = [[("car", box(10, 80))], [("car", box(55, 80))]]
+    event, _ = commit(store, "gate", 1000, frames, places)
+    held = store.scene_incident(event_id=event["id"])
+    assert held["priority"] == "normal" and not held["priority_candidates"]
+    assert not store.preview_incident_priority(rule)["matches"]
+    store.settle_scene_incidents(1009)
+    expired = store.scene_incident(event_id=event["id"])
+    assert expired["priority"] == "normal" and not expired["priority_candidates"]
+    scripted["resolution"] = "confirmed"
+    confirmed_event, _ = commit(store, "gate", 1100, frames, places)
+    confirmed = store.scene_incident(event_id=confirmed_event["id"])
+    assert confirmed["priority"] == "high" and confirmed["priority_candidates"]

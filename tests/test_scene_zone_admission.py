@@ -688,3 +688,149 @@ def test_tracking_does_not_replace_an_existing_zone_snapshot(tmp_path):
     qualification = next(item["motion_qualification"] for item in stored if item.get("status") == "motion_qualification")
     assert qualification["establishment_zone_policy"]["zones"][0]["name"] == "NoMotion"
     assert "establishment_zone_policy" not in next(item["object_tracking"] for item in stored if item.get("status") == "object_tracking")
+
+
+def test_priority_follows_supporting_subject_and_peak_across_cameras(tmp_path):
+    store = EventStore(tmp_path)
+    road_rule = {"label": "car", "priority": "low", "targets": [
+        {"camera_id": camera, "zone": "Road"} for camera in ("back-left", "back-middle", "back-right")]}
+    drive_rule = {"label": "car", "priority": "high", "targets": [
+        {"camera_id": camera, "zone": "Driveway"} for camera in ("gate", "lower-garage")]}
+    for rule in (road_rule, drive_rule):
+        store.save_incident_priority_rule(rule)
+
+    road = policy(zone("Road", "incident", 0, 1, notifications=False))
+    driveway = policy(zone("Driveway", "incident", 0, 1))
+    cars = [[("car", box(10, 80))], [("car", box(55, 80))]]
+    # A car parked beside the moving person remains in the incident's roster.
+    walker = [[("person", box(10, 70)), ("car", box(110, 90))],
+              [("person", box(55, 70)), ("car", box(110, 90))]]
+    def observed(camera, at, frames, zones):
+        event, _ = commit(store, camera, at, frames, zones, confidence=0.85)
+        return store.scene_incident(event_id=event["id"])
+
+    passing = observed("back-left", 1000, cars, road)
+    driveway_car = observed("gate", 1001, cars, driveway)
+    passing_person = observed("back-right", 1200, walker, road)
+    driveway_person = observed("lower-garage", 1250, walker, driveway)
+    assert passing["priority"] == "low" and "Road" in passing["priority_reason"]
+    assert driveway_car["priority"] == "high" and "gate" in driveway_car["priority_reason"]
+    for incident in (passing_person, driveway_person):
+        assert incident["priority"] == "normal"
+        assert {o["label"] for o in incident["scene_objects"]} == {"person", "car"}
+        assert {c["label"] for c in incident["priority_candidates"]} == {"person"}
+    assert [c["id"] for c in store.list_scene_incident_cards(priority="high", limit=1)] == [driveway_car["id"]]
+    assert store.count_scene_incidents(priority="normal") == 2
+    assert [r["incident_id"] for r in store.preview_incident_priority(drive_rule)["matches"]] == [driveway_car["id"]]
+
+    merged = store.correct_scene_incident(passing["id"], passing["revision"], {
+        "operation": "merge", "incident_ids": [driveway_car["id"]],
+        "expected_revisions": {driveway_car["id"]: driveway_car["revision"]}})
+    assert merged["priority"] == "high"
+    again = EventStore(tmp_path)
+    notification = next(item for item in again.list_scene_incident_notifications() if item["id"] == merged["id"])
+    assert notification["priority"] == "high" and "Driveway" in notification["priority_reason"]
+    assert "priority_candidates" not in notification
+    split = again.correct_scene_incident(merged["id"], merged["revision"], {
+        "operation": "split", "episode_ids": [p["id"] for p in merged["episodes"] if p["camera_id"] == "gate"]})
+    assert split["priority"] == "low"
+    assert len(again.list_scene_incident_cards(priority="high")) == 1
+
+
+def test_priority_overlapping_rules_and_unmatched_activity_on_the_same_camera(tmp_path):
+    store = EventStore(tmp_path)
+    zones = policy(zone("Road", "incident", 0, 1), zone("Driveway", "incident", 0, 1, x0=0.55))
+    for name, level in [("Road", "low"), ("Driveway", "high")]:
+        store.save_incident_priority_rule({"label": "car", "priority": level,
+                                           "targets": [{"camera_id": "gate", "zone": name}]})
+
+    def move(at, label, start, end):
+        event, _ = commit(store, "gate", at, [[(label, box(start, 75))], [(label, box(end, 75))]],
+                          zones, confidence=0.9)
+        return store.scene_incident(event_id=event["id"])
+
+    first = move(1000, "car", 5, 45)
+    second = move(1008, "person", 5, 45)
+    third = move(1015, "car", 88, 123)
+    last = move(1023, "car", 5, 45)
+    assert len({i["id"] for i in (first, second, third, last)}) == 1
+    assert [i["priority"] for i in (first, second, third, last)] == ["low", "normal", "high", "high"]
+    assert last["priority_reason"] == third["priority_reason"]
+
+
+def test_priority_uses_new_activity_while_preview_can_match_older_evidence(tmp_path):
+    store = EventStore(tmp_path)
+    places = policy(zone("Driveway", "incident", 0, 1))
+    cars = [[("car", box(10, 80))], [("car", box(55, 80))]]
+    event, samples = commit(store, "gate", 1000, cars, places)
+    rule = {"label": "car", "priority": "high", "targets": [{"camera_id": "gate", "zone": "Driveway"}]}
+    store.save_incident_priority_rule(rule)
+    original = store.scene_incident(event_id=event["id"])
+    assert original["priority"] == "normal"
+    assert store.preview_incident_priority(rule)["matches"][0]["incident_id"] == original["id"]
+    store.update_object_tracking(event["id"], {"scene_observations": [], "scene_samples": samples, "state": "complete"})
+    assert store.scene_incident(event_id=event["id"])["priority"] == "normal"
+    new, _ = commit(store, "gate", 1200, cars, places)
+    assert store.scene_incident(event_id=new["id"])["priority"] == "high"
+
+
+def test_generic_presence_cannot_raise_a_parked_car_or_lock_in_priority(tmp_path):
+    store = EventStore(tmp_path)
+    places = policy(zone("Road", "incident", 0, 1))
+    store.save_incident_priority_rule({"label": "car", "priority": "low",
+                                       "targets": [{"camera_id": "gate", "zone": "Road"}]})
+    still = [[("car", box(30, 70))], [("car", box(30, 70))]]
+    event, _ = commit(store, "gate", 1000, still, places, confirmation=False)
+    opened = store.scene_incident(event_id=event["id"])
+    assert opened["establishment"]["reason"] == "verified_camera_notice"
+    assert opened["priority"] == "normal" and not opened["priority_candidates"]
+    moving = [[("car", box(10, 70))], [("car", box(55, 70))]]
+    moved, _ = commit(store, "gate", 1010, moving, places)
+    later = store.scene_incident(event_id=moved["id"])
+    assert later["id"] == opened["id"] and later["priority"] == "low"
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_tracking_scores_only_new_activity_when_priority_rules_change(tmp_path, upgrade):
+    store = EventStore(tmp_path)
+    driveway = policy(zone("Driveway", "incident", 0, 1))
+    def frames(label):
+        return [[(label, box(10, 70))], [(label, box(55, 70))]]
+
+    event, _ = commit(store, "gate", 1000, frames("car"), driveway)
+    assert store.scene_incident(event_id=event["id"])["priority"] == "normal"
+    if upgrade:
+        with store._connect() as conn:
+            conn.execute("drop table scene_priority_observations")
+            conn.execute("drop table scene_episode_priorities")
+        store = EventStore(tmp_path)
+    rule = {"label": "car", "priority": "high", "targets": [{"camera_id": "gate", "zone": "Driveway"}]}
+    store.save_incident_priority_rule(rule)
+
+    def track(at, label):
+        samples = recorded_frames("gate", at, frames(label), track=f"{label}-{at}")
+        store.update_object_tracking(event["id"], {
+            "scene_observations": [o for sample in samples for o in sample["observations"]],
+            "scene_samples": samples, "state": "complete",
+            "frame_width": 160, "frame_height": 100, "establishment_zone_policy": driveway,
+        })
+        return store.scene_incident(event_id=event["id"])
+
+    # This tracking decision supports both the new person and the earlier car.
+    # Only the person first qualifies under the current rule.
+    store = EventStore(tmp_path)
+    assert track(1006, "person")["priority"] == "normal"
+    assert track(1006, "person")["priority"] == "normal"
+    assert track(1012, "car")["priority"] == "high"
+
+
+def test_priority_matches_mixed_case_detector_labels_in_preview_and_assignment(tmp_path):
+    store = EventStore(tmp_path)
+    rule = {"label": "car", "priority": "high", "targets": [{"camera_id": "gate", "zone": "Driveway"}]}
+    store.save_incident_priority_rule(rule)
+    event, _ = commit(store, "gate", 1000, [[("Car", box(10, 70))], [("Car", box(55, 70))]],
+                      policy(zone("Driveway", "incident", 0, 1)))
+    incident = store.scene_incident(event_id=event["id"])
+    assert incident["priority"] == "high"
+    assert {c["label"] for c in incident["priority_candidates"]} == {"car"}
+    assert store.preview_incident_priority(rule)["matches"][0]["incident_id"] == incident["id"]
