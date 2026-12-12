@@ -326,5 +326,31 @@ def test_snapshot_only_late_mount_enrolled_on_first_write(tmp_path, monkeypatch)
     assert gate.verdict(photo) == "unavailable"
 
 
+
+
+def test_swap_between_stat_and_unlink_preserves_replacement(tmp_path):
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    photo = disk / "image.jpg"
+    photo.write_bytes(b"old")
+    store = VolumeIdentityStore(tmp_path / "db" / "volume-identity.sqlite3")
+    assert store.reconcile(disk, require_mount=False)
+    gate = VolumeGate(store, fallback_root=disk)
+
+    def replace_root(_fd):
+        disk.rename(tmp_path / "original")
+        disk.mkdir()
+        photo.write_bytes(b"new")
+
+    hook = before_final_witness.set(replace_root)
+    try:
+        with unittest.TestCase().assertRaises(OSError):
+            gate.unlink(photo)
+    finally:
+        before_final_witness.reset(hook)
+    assert photo.read_bytes() == b"new"
+    assert (tmp_path / "original" / photo.name).read_bytes() == b"old"
+
+
 if __name__ == "__main__":
     unittest.main()

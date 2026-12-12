@@ -525,7 +525,7 @@ class RecordingIndexMixin:
                 return False
             self._retention_deletions.add(resolved)
         try:
-            path.unlink()
+            self._volume_gate().unlink(path)
             return True
         finally:
             with self._playback_lease_lock:

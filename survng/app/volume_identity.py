@@ -379,10 +379,24 @@ class VolumeGate:
         *,
         presence: Callable[[Path | str], str] | None = None,
     ) -> VolumeVerdict:
-        file_path = Path(path)
+        return self._check(Path(path), presence=presence, remove=False)
+
+    def unlink(self, path: Path, *, missing_ok: bool = False) -> None:
+        """Remove relative to the verified root, even if its mount changes."""
+        verdict = self._check(path, presence=None, remove=True)
+        if verdict == "confirmed_absent":
+            if missing_ok:
+                return
+            raise FileNotFoundError(str(path))
+        if verdict != "present":
+            raise VolumeStoreUnavailable(f"cannot remove media: {verdict}")
+
+    def _check(
+        self, file_path: Path, *, presence: Callable[[Path | str], str] | None, remove: bool,
+    ) -> VolumeVerdict:
         root = self.root_for(file_path)
         if root is None:
-            if self.media_storage is None:
+            if self.media_storage is None and not remove:
                 return self._local_verdict(file_path, presence or path_presence)
             return "unavailable"
         try:
@@ -395,7 +409,7 @@ class VolumeGate:
         relative = _relative(file_path, root)
         checker = presence or path_presence
         if relative is None:
-            if self.media_storage is None:
+            if self.media_storage is None and not remove:
                 return self._local_verdict(file_path, checker)
             return "unavailable"
         if identity is None:
@@ -407,12 +421,25 @@ class VolumeGate:
                     return "unavailable"
             except OSError:
                 return "unavailable"
-            return self._local_verdict(file_path, checker)
+            verdict = self._local_verdict(file_path, checker)
+            if remove and verdict == "present":
+                file_path.unlink()
+            return verdict
         dir_fd = _open_dir(root)
         if dir_fd is None:
             return "unavailable"
         try:
-            return _fd_verdict(dir_fd, relative, identity.token)
+            verdict = _fd_verdict(dir_fd, relative, identity.token)
+            # A swap after opening root leaves the old descriptor valid. Do
+            # not classify the new path using the displaced disk's contents.
+            try:
+                if not os.path.samestat(os.fstat(dir_fd), root.stat()):
+                    return "unavailable"
+            except OSError:
+                return "unavailable"
+            if remove and verdict == "present":
+                os.unlink(relative, dir_fd=dir_fd)
+            return verdict
         finally:
             os.close(dir_fd)
 

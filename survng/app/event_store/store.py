@@ -2047,7 +2047,7 @@ class EventStore(
                 actual_size = max(
                     int(row["snapshot_size_bytes"] or 0), int(path.stat().st_size)
                 )
-                path.unlink()
+                self._snapshot_gate().unlink(path)
                 deleted_files += 1
                 deleted_bytes += actual_size
                 removed.append(raw_path)
@@ -2102,7 +2102,7 @@ class EventStore(
                 path.relative_to((self.storage_dir / "snapshots").resolve())
             elif self.media_storage.location_id_for(path, role="snapshots") is None:
                 return
-            path.unlink(missing_ok=True)
+            self._snapshot_gate().unlink(path, missing_ok=True)
         except (FileNotFoundError, PermissionError, OSError, RuntimeError, ValueError):
             return
 

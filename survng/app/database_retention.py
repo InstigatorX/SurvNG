@@ -783,7 +783,7 @@ class DatabaseRetention:
                             )
                             continue
                     if verdict == "present":
-                        path.unlink()
+                        self._events._snapshot_gate().unlink(path)
                 except FileNotFoundError:
                     verdict = "vanished"
                 except (OSError, RuntimeError, ValueError) as error:
