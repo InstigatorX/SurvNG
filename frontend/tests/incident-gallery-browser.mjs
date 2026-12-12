@@ -54,6 +54,11 @@ try {
     if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
     if (path.endsWith("/semantic-search")) return route.fulfill({ json: { results: [1000, 1001, 1003].map((id, rank) => ({ event: { id }, score: .9 - rank / 10 })) } });
     if (path.includes("/incidents/by-event/")) return route.fulfill({ json: incidents[Number(path.split("/").pop()) - 1000] });
+    if (path.includes("/incidents/notification/")) {
+      const incident = incidents.find((item) => item.id === path.split("/").pop());
+      if (!incident) return route.fulfill({ status: 404, json: {} });
+      return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision } } });
+    }
     if (path.endsWith("/incidents/reviews")) {
       bulkReviews.push(route.request().postDataJSON());
       return route.fulfill({ json: {} });
@@ -412,6 +417,8 @@ try {
   assert.equal(await hudLink.getAttribute("href"), "/survng/incidents/incident-3");
   await hudLink.locator("time").click();
   await page.waitForURL("**/survng/incidents/incident-3");
+  await page.locator(".story-meta time").first().waitFor();
+  assert.equal(await page.locator(".story-meta time").first().getAttribute("datetime"), incidents[3].start_at);
   assert.equal(await page.getByRole("dialog", { name: "Incident preview" }).count(), 0);
   assert.deepEqual(errors, []);
   await page.close();

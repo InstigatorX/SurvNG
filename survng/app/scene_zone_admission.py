@@ -25,7 +25,7 @@ from .stationary_policy import (
     stationary_object_policy,
     stationary_suppression_exempt,
 )
-from .zones import _point_in_polygon, apply_depth_zone_filters, apply_detection_zones, class_confidence_threshold
+from .zones import _point_in_polygon, apply_depth_zone_filters, apply_detection_zones, class_confidence_threshold, zone_geometry_required
 
 ESTABLISHMENT_ZONE_POLICY_VERSION = "establishment_zones_v1"
 ESTABLISHMENT_ZONE_POLICY_VERSION_V2 = "establishment_zones_v2"
@@ -303,12 +303,15 @@ def interpret_establishment_observation(observation: dict[str, Any], policy: dic
             "zones": [], "behaviors": []}
     if not isinstance(policy, dict) or not label or not isinstance(box, dict) or width <= 0 or height <= 0:
         return base
-    if payload.get("frame_geometry_trusted") is False and policy_restricts(policy):
-        return base
     try:
         camera = _camera_from_policy(policy)
     except (TypeError, ValueError):
         return base
+    if payload.get("frame_geometry_trusted") is False:
+        if zone_geometry_required(camera, label):
+            return base
+        # Preserve full-frame admission without assigning speculative zones.
+        camera = camera.model_copy(update={"zones": []})
     item = {"label": label, "confidence": 0.99, "box": box}
     if isinstance(payload.get("depth_stats"), dict):
         item["depth_stats"] = payload["depth_stats"]

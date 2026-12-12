@@ -2184,6 +2184,48 @@ class RecordedObjectConsensusTest(unittest.TestCase):
         self.assertTrue(result.objects[0]["provisional_zone_eligible"])
         self.assertTrue(result.objects[0]["fast_geometry_untrusted"])
 
+    def test_unaligned_live_admission_uses_only_full_frame_confidence(self) -> None:
+        for override, default, confidence, ignores, eligible in (
+            (False, True, .9, [], True),
+            (None, False, .9, ["car"], True),
+            (True, False, .9, [], False),
+            (False, True, .4, [], False),
+            (None, False, .9, ["person"], False),
+        ):
+            with self.subTest(override=override, confidence=confidence, ignores=ignores):
+                points = [{"x": x, "y": y} for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                zones = [{"name": "Yard", "behavior": "incident", "points": points, "confidence_threshold": .3}]
+                if ignores:
+                    zones.append({"name": "Road", "behavior": "ignore", "points": points, "object_classes": ignores})
+                camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main",
+                                      require_incident_zone=override, zones=zones)
+                event = datetime.now(timezone.utc)
+                sample = TimestampedLiveFrame(
+                    np.zeros((20, 20, 3), dtype=np.uint8), event.timestamp(), time.monotonic(),
+                    sequence=7, camera_generation=2, capture_generation=3, geometry_trusted=False,
+                )
+                backend = RecordedMotionObjectDetector(
+                    camera, SimpleNamespace(
+                        config=detector_config(
+                            require_incident_zone=default, confidence_threshold=.35,
+                            event_confirmation_frames=1,
+                            event_class_confidence_thresholds={"person": .6},
+                            event_refinement_stages=[[0]], event_refinement_retry_seconds=0,
+                            event_refinement_settle_seconds=0,
+                        ),
+                        detect=lambda *a, **kw: [detected("person", confidence, (5, 5, 15, 15))],
+                    ),
+                    SimpleNamespace(recording_at=lambda *_: None), lambda: None, lambda: sample,
+                )
+                for result in (backend.detect_initial(event), backend.detect(event),
+                               backend.detect(event, {"scene_discovery": True})):
+                    item = result.objects[0]
+                    self.assertIs(item["incident_eligible"], eligible)
+                    self.assertEqual(item["zones"], [])
+                    self.assertEqual(item["spatial_zones"], [])
+                    self.assertNotIn("zone_point", item)
+                    self.assertIs(item["confidence_eligible"], confidence >= .6)
+
     def test_live_fallback_preserves_geometry_and_zone_admission(self) -> None:
         event_at = datetime.now(timezone.utc)
         frame = np.zeros((20, 20, 3), dtype=np.uint8)
