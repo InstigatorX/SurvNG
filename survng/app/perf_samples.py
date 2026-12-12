@@ -67,6 +67,14 @@ class RollingLatencySamples:
         return float(sorted_values[index])
 
 
+# Static timings shared by scene writers and the host status allowlist.
+ACQUISITION_PROFILE_FIELDS = tuple(
+    f"acquire_{phase}_{suffix}"
+    for phase in ("measurements", "observations", "media", "readback")
+    for suffix in ("ms", "sql_ms")
+)
+
+
 # Frames inside these files are lock/connection plumbing, not the caller.
 _PLUMBING_FILES = ("perf_samples.py", "main_database.py", "contextlib.py", "threading.py")
 SLOW_SITE_LIMIT = 32
@@ -171,7 +179,7 @@ class SlowSiteTable:
                 log_entry = dict(entry)
         if log_entry is not None:
             details = "".join(
-                f", {key}={value:.0f}" + ("" if key.endswith("_calls") else " ms")
+                f", {key}={value:.0f}" + ("" if key.endswith(("_calls", "_count")) else " ms")
                 for key, value in sorted(extra_ms.items())
             )
             if slowest_site:

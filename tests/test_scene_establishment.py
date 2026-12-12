@@ -453,7 +453,8 @@ def test_generic_notice_event_is_retained_then_promoted_by_temporal_confirmation
 
 
 @pytest.mark.parametrize("analyzed", [False, True])
-def test_context_lookup_preserves_matches_and_bounds_work_across_history(tmp_path, monkeypatch, analyzed):
+@pytest.mark.parametrize("association", [False, True])
+def test_context_lookup_preserves_matches_and_bounds_work_across_history(tmp_path, monkeypatch, analyzed, association):
     store = EventStore(tmp_path)
     # Exercise the upgrade path with populated history on both sides of the
     # samples, including a long episode reaching back across the search window.
@@ -477,13 +478,17 @@ def test_context_lookup_preserves_matches_and_bounds_work_across_history(tmp_pat
         conn.executemany("insert into scene_episodes values(?,?,?,?,?,?,?,?)", records)
 
     store = EventStore(tmp_path)
+    captures = (499900, 400045, 400045.001, 100, 400000, 49.999)
+    for captured in captures:
+        store.acquire_scene_sample(sample_id=str(captured), camera_id="gate", captured_epoch=captured,
+                                   source="live_discovery", status="complete", observations=[])
     observed = []
     with store._connect() as conn:
         if analyzed:
             conn.execute("analyze")
-        original = conn.profiled_fetchall
+        original = type(conn).profiled_fetchall
 
-        def measure(label, sql, parameters):
+        def measure(connection, label, sql, parameters):
             instructions = 0
 
             def tick():
@@ -491,23 +496,63 @@ def test_context_lookup_preserves_matches_and_bounds_work_across_history(tmp_pat
                 instructions += 100
                 return 0
 
-            conn.set_progress_handler(tick, 100)
+            connection.set_progress_handler(tick, 100)
             try:
-                matches = original(label, sql, parameters)
+                matches = original(connection, label, sql, parameters)
             finally:
-                conn.set_progress_handler(None, 0)
-            observed.append(([row["id"] for row in matches], instructions))
+                connection.set_progress_handler(None, 0)
+            observed.append((label, [row["id"] for row in matches], instructions))
             return matches
 
-        monkeypatch.setattr(conn, "profiled_fetchall", measure)
-        for captured in (499900, 400045, 400045.001, 100, 400000, 49.999):
+        monkeypatch.setattr(type(conn), "profiled_fetchall", measure)
+        for captured in captures:
+            observed.clear()
             expected = [row[0] for row in conn.execute(
                 "select p.id from scene_episodes p join scene_incidents i on i.id=p.incident_id "
                 "where p.camera_id='gate' and p.start_epoch<=? and p.last_activity_epoch+45>=? "
-                "and p.boundary_locked=0 and i.state!='unconfirmed' "
-                "order by p.start_epoch,p.end_epoch,p.rowid", (captured, captured),
+                "and (? or p.boundary_locked=0) and i.state!='unconfirmed' "
+                "order by p.start_epoch,p.end_epoch,p.rowid", (captured, captured, association),
             )]
-            store._attach_open_episode_context(conn, {"camera_id": "gate"}, [{"captured_epoch": captured}])
-            actual, instructions = observed[-1]
+            if association:
+                store.associate_scene_samples([str(captured)])
+            else:
+                store._attach_open_episode_context(conn, {"camera_id": "gate"}, [{"captured_epoch": captured}])
+            [(label, actual, instructions)] = observed
+            assert label == ("association_lookup" if association else "episode_lookup")
             assert actual == expected
             assert instructions < 3000  # A historical prefix or future suffix scan exceeds this.
+
+
+def test_association_preserves_overlap_owner_and_rechecks_bounds_for_each_sample(tmp_path):
+    store = EventStore(tmp_path)
+    anchors = [store.add_event("gate", "motion", created_at=datetime.fromtimestamp(at, timezone.utc).isoformat())
+               for at in (1000, 3000)]
+    incidents = [store.scene_incident(event_id=event["id"]) for event in anchors]
+    older, newer = [incident["episodes"][0]["id"] for incident in incidents]
+    with store._connect() as conn:
+        conn.execute("update scene_episodes set last_activity_epoch=3000,end_epoch=3000,boundary_locked=1 "
+                     "where id=?", (older,))
+
+    # Projecting the observation at 2990 moves the newer episode's start.
+    # The next input at 2995 can then attach to both episodes.
+    observation = scene_observation(detection(), captured_at_epoch=2990, frame_source="live_discovery")
+    first = store.acquire_scene_sample(sample_id="first", camera_id="gate", captured_epoch=3001,
+                                       source="live_discovery", status="complete", observations=[observation])
+    store.acquire_scene_sample(sample_id="second", camera_id="gate", captured_epoch=2995,
+                               source="live_discovery", status="complete", observations=[])
+    updates = store.associate_scene_samples(["first", "second"])
+    assert [(u["incident_id"], u["event_id"], u["camera_id"]) for u in updates] == [
+        (incident["incident_id"], event["id"], "gate") for incident, event in zip(incidents, anchors)
+    ]
+    with store._connect() as conn:
+        source_id = first["observation_ids"][0]
+        owners = dict(conn.execute("select episode_id,id from scene_observations where source_observation_id=?",
+                                   (source_id,)))
+        assert set(owners) == {older, newer}
+        assert owners[older] == source_id and owners[newer] != source_id
+        links = set(map(tuple, conn.execute("select sample_id,episode_id from acquired_sample_episodes "
+                                           "where sample_id in ('first','second')")))
+        assert links == {(sample, episode) for sample in ("first", "second") for episode in (older, newer)}
+    assert store.associate_scene_samples(["first", "second"]) == []
+    for update in updates:
+        assert store.scene_incident(event_id=update["event_id"])["revision"] == update["revision"]

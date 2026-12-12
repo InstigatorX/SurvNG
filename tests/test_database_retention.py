@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -459,6 +460,63 @@ def test_sample_kept_when_a_decision_survives_the_reference_snapshot(tmp_path: P
     assert "late-decision" in _ids(store, "scene_activity_decisions")
 
 
+def test_upgrade_indexes_candidate_recheck_in_retention_delete(store, monkeypatch):
+    with store._connect() as conn:
+        conn.execute("drop index scene_candidate_job_decision")
+    store = EventStore(store.storage_dir)
+    connect = store._connect
+    deletes = []
+
+    def capture(sql):
+        if sql.lower().startswith("delete from scene_activity_decisions "):
+            deletes.append(sql)
+
+    def traced_connect():
+        conn = connect()
+        conn.set_trace_callback(capture)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", traced_connect)
+    _retention(store).run_once()
+    assert deletes
+    with connect() as conn:
+        plan = [row[3] for row in conn.execute("explain query plan " + deletes[0])]
+    assert any("SEARCH" in step and "scene_candidate_job_decision" in step for step in plan), plan
+
+
+def test_candidate_finishes_between_reference_scan_and_decision_delete(store, monkeypatch):
+    with store._connect() as conn:
+        conn.execute(
+            "update scene_candidate_jobs set available_at_epoch=0,deadline_epoch=?,"
+            "seed_sample_ids_json=? where id='job-open'",
+            (time.time() + HOUR, json.dumps(["seen-40d"])),
+        )
+        conn.execute("insert into scene_candidate_seeds values (?,?)", ("seen-40d", "job-open"))
+    job = store.claim_scene_candidate("gate", lease_owner="worker")
+    assert job["id"] == "job-open"
+    retention = _retention(store)
+    read_references = retention._referenced_decisions
+
+    def finish_after_scan():
+        references = read_references()
+        assert "unsupported-40d" not in references
+        assert store.finish_scene_candidate(
+            job["id"], lease_owner="worker", lease_token=job["lease_token"], decision_id="unsupported-40d",
+        )
+        return references
+
+    monkeypatch.setattr(retention, "_referenced_decisions", finish_after_scan)
+    result = retention.run_once()
+    with store._connect() as conn:
+        linked = conn.execute(
+            "select j.state,d.id from scene_candidate_jobs j "
+            "join scene_activity_decisions d on d.id=j.decision_id where j.id='job-open'",
+        ).fetchone()
+        assert linked is not None and tuple(linked) == ("complete", "unsupported-40d")
+    assert "pending-old" not in _ids(store, "scene_activity_decisions")
+    assert result["steps"]["activity_decisions"]["deleted"] == 1
+
+
 def _queue_motion_work(store: EventStore, *raws: str) -> None:
     with sqlite3.connect(store.db_path) as db:
         db.execute(
@@ -726,3 +784,35 @@ def test_volume_is_checked_again_immediately_before_each_unlink(tmp_path: Path) 
     assert result["motion_sample_files_missing"] == 1  # gone.jpg, released without unlinking
     assert result["motion_sample_file_failures"] == {"volume_unavailable": 1, "volume_unknown": 1}
     assert _queued_motion_work(store) == (2, 2)
+
+
+
+def test_sample_batch_reports_recheck_iteration_and_delete_times(store, monkeypatch, caplog):
+    from survng.app import main_database
+    from survng.app.local_observability import _slow_sites_snapshot
+    from survng.app.perf_samples import SlowSiteTable
+
+    table = SlowSiteTable("database transaction", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
+    execute = main_database.MainDatabaseConnection.execute
+
+    def delayed_iteration(cursor):
+        time.sleep(0.02)
+        yield from cursor
+
+    def instrument(conn, sql, *args):
+        cursor = execute(conn, sql, *args)
+        if sql.startswith("select s.id from acquired_samples s where s.id in"):
+            return delayed_iteration(cursor)
+        return cursor
+
+    monkeypatch.setattr(main_database.MainDatabaseConnection, "execute", instrument)
+    result = _retention(store).run_once()
+    assert result["steps"]["acquired_samples"]["deleted"] == 3
+    sites = _slow_sites_snapshot(table.snapshot())["sites"]
+    sample = next(row for row in sites if row["site"].endswith(" delete_sample_batch"))
+    assert sample["last_sample_recheck_ms"] >= 19
+    for field in ("delete_measurements_ms", "delete_sample_observations_ms", "delete_samples_ms"):
+        assert sample[f"last_{field}"] > 0
+    assert "sample_recheck_ms=" in caplog.text

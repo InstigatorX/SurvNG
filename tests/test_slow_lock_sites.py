@@ -276,3 +276,105 @@ def test_profiled_lookup_counts_calls_and_times_row_fetch(
     assert row["last_episode_lookup_calls"] == 2
     assert row["last_episode_lookup_ms"] >= 35
     assert "episode_lookup_calls=2," in caplog.text
+
+
+def test_scene_write_phases_report_under_the_original_operations(tmp_path, monkeypatch, caplog):
+    from survng.app.events import EventStore
+
+    store = EventStore(tmp_path)
+    at = 1800000000
+    observation = {"label": "person", "confidence": 0.9, "captured_at_epoch": at}
+    store.acquire_scene_sample(sample_id="in-window", camera_id="gate", captured_epoch=at,
+                               source="recorded_main", status="complete", observations=[observation])
+    store.acquire_scene_sample(sample_id="context", camera_id="gate", captured_epoch=at + 1,
+                               source="recorded_main", status="complete", observations=[observation])
+    table = SlowSiteTable("database transaction", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
+    candidates = store._scene_candidates
+
+    def delayed_candidates(*args):
+        time.sleep(0.01)
+        return candidates(*args)
+
+    monkeypatch.setattr(store, "_scene_candidates", delayed_candidates)
+    event = store.add_event("gate", "motion", created_at="2027-01-15T08:00:00+00:00")
+    store.associate_scene_samples(iter(["missing", "context"]))
+    store.record_scene_observations(event["id"], [observation])
+    store.refine_event_evidence(event["id"], snapshot_path="", recording_path="",
+                                objects_json=json.dumps([observation]))
+
+    status = _database_snapshot({"slow_transactions": table.snapshot()}, None)
+    rows = {row["site"].split()[-1]: row for row in status["slow_transactions"]["sites"]}
+    for operation in ("add_event", "record_scene_observations", "refine_event_evidence"):
+        row = rows[operation]
+        assert row["last_loaded_samples_count"] >= 1
+        assert row["last_scene_ingest_ms"] >= row["last_scene_project_ms"]
+        assert row["last_scene_project_ms"] - row["last_scene_project_sql_ms"] >= 9
+        assert row["last_sample_load_ms"] >= row["last_sample_load_sql_ms"] > 0
+        assert row["last_statement_calls"] > 0
+    # Includes the existing in-window context read back during admission.
+    assert rows["add_event"]["last_loaded_samples_count"] >= 2
+    assert rows["record_scene_observations"]["last_projection_candidates_count"] >= 1
+    assoc = rows["associate_scene_samples"]
+    assert assoc["last_loaded_samples_count"] == assoc["last_association_lookup_calls"] == 1
+    assert assoc["last_scene_ingest_ms"] == 0
+    assert "loaded_samples_count=1," in caplog.text
+
+
+def test_acquisition_timings_on_event_insert_and_sample_replay(tmp_path, monkeypatch, caplog):
+    from survng.app.events import EventStore
+
+    store = EventStore(tmp_path)
+    table = SlowSiteTable("database transaction", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
+
+    def timings(operation):
+        status = _database_snapshot({"slow_transactions": table.snapshot()}, None)
+        return next(row for row in status["slow_transactions"]["sites"]
+                    if row["site"].endswith(" " + operation))
+
+    register = store._register_acquired_snapshot
+
+    def delayed_registration(conn, path, *args):
+        if path:
+            time.sleep(0.01)
+        return register(conn, path, *args)
+
+    monkeypatch.setattr(store, "_register_acquired_snapshot", delayed_registration)
+    observation = {"label": "person", "captured_at_epoch": 1000, "frame_source": "live",
+                   "snapshot_path": "snapshots/private-frame.jpg"}
+    witness = {"source": "test"}
+    store.add_event("gate", "motion", created_at="1970-01-01T00:16:40+00:00",
+                    objects_json=json.dumps([{
+                        "status": "scene_observations", "observations": [observation],
+                        "samples": [{"id": "inline", "captured_epoch": 1000, "source": "live",
+                                     "metadata": {"activity_witnesses": [witness]}}],
+                    }]))
+    row = timings("add_event")
+    for phase in ("measurements", "observations", "media", "readback"):
+        wall, sql = f"acquire_{phase}_ms", f"acquire_{phase}_sql_ms"
+        assert row["last_" + wall] >= row["last_" + sql] > 0
+        assert row["max_" + wall] == row["last_" + wall]
+        assert row["max_" + sql] == row["last_" + sql]
+        assert sql + "=" in caplog.text
+    assert row["last_acquire_media_ms"] - row["last_acquire_media_sql_ms"] >= 9
+    assert "private-frame" not in caplog.text
+    assert row["last_sample_load_ms"] >= sum(
+        row[f"last_acquire_{phase}_ms"] for phase in ("measurements", "observations", "media", "readback")
+    ) - 0.003  # The snapshot rounds each timing independently.
+
+    args = dict(sample_id="inline", camera_id="gate", captured_epoch=1000,
+                source="live", status="complete", observations=[])
+    replay = store.acquire_scene_sample(**args)
+    assert not replay["created"] and len(replay["observations"]) == 1
+    replay_row = timings("acquire_scene_sample")
+    assert replay_row["last_acquire_readback_ms"] == 0
+    assert replay_row["last_acquire_observations_ms"] == 0
+
+    refreshed = store.acquire_scene_sample(**args, metadata={"activity_witnesses": [{"source": "new"}]})
+    assert len(refreshed["metadata"]["activity_witnesses"]) == 2
+    refresh_row = timings("acquire_scene_sample")
+    assert refresh_row["last_acquire_measurements_sql_ms"] > 0
+    assert refresh_row["last_acquire_readback_sql_ms"] > 0

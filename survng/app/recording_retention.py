@@ -1115,14 +1115,14 @@ class RecordingRetentionService:
     def _normalized_protected_paths(self) -> set[str]:
         """Normalize protection keys once without touching the media filesystem."""
         normalized: set[str] = set()
+        root = str(self.storage_dir)
         for raw_path in self.protected_paths_provider():
             value = str(raw_path or "")
             if not value:
                 continue
-            path = Path(value)
-            if not path.is_absolute():
-                path = self.storage_dir / path
-            normalized.add(os.path.normpath(str(path)))
+            if not os.path.isabs(value):
+                value = os.path.join(root, value)
+            normalized.add(os.path.normpath(value))
         return normalized
 
     @classmethod
