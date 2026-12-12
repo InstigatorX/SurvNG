@@ -592,6 +592,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           query: queryText,
           cameraFilter: incidentCameraFilter,
           objectFilter: incidentObjectFilter,
+          priorityFilter,
           startAt: new Date(startEpoch * 1000).toISOString(),
           endAt: new Date(endEpoch * 1000).toISOString(),
           attributes,

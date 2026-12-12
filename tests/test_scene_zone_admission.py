@@ -834,3 +834,60 @@ def test_priority_matches_mixed_case_detector_labels_in_preview_and_assignment(t
     assert incident["priority"] == "high"
     assert {c["label"] for c in incident["priority_candidates"]} == {"car"}
     assert store.preview_incident_priority(rule)["matches"][0]["incident_id"] == incident["id"]
+
+
+def test_priority_allows_only_witnessed_exempt_stationary_people():
+    from survng.app.event_store.incident_priority import qualifying_zones
+
+    samples = physical(["person", "person"], [box(20, 80), box(20, 80)])
+    samples[-1]["metadata"]["activity_witnesses"][0].update(
+        kind="localized_motion", normalized_displacement=0.0004,
+    )
+    for sample in samples:
+        sample["observations"][0]["activity_role"] = "scene_context"
+        sample["metadata"]["confirmation_complete"] = True
+    zones = dict(restricting(), stationary_subject_presence="ignore", object_activity_attribution="enforce",
+                 stationary_person_suppression="exempt")
+    decision = evaluate_scene_establishment(samples, policy=zones)
+    assert decision["status"] == "supported"
+    assert qualifying_zones(decision) == {"observation-1": ["Yard"]}
+    assert not qualifying_zones({**decision, "physical_evidence": {}})
+    zones["stationary_person_suppression"] = "suppress"
+    assert not qualifying_zones(evaluate_scene_establishment(samples, policy=zones))
+
+
+@pytest.mark.parametrize("window_days", [0, 1])
+def test_semantic_priority_filters_before_limit(tmp_path, window_days):
+    from survng.app.semantic_search import SemanticEvidence, SemanticIndex, SemanticModelIdentity
+
+    store = EventStore(tmp_path)
+    index = SemanticIndex(store.db_path)
+    index.set_cache_window_days(window_days)
+    identity = SemanticModelIdentity("test", "model", "preprocessing", 2)
+    frames = [[("car", box(10, 80))], [("car", box(55, 80))]]
+    events = {}
+    for camera, level, count, vector in [("road", "low", 65, [1., 0.]), ("gate", "high", 1, [.8, .6])]:
+        store.save_incident_priority_rule({"label": "car", "priority": level,
+                                           "targets": [{"camera_id": camera, "zone": "Lane"}]})
+        event, _ = commit(store, camera, 1000, frames, policy(zone("Lane", "incident", 0, 1)))
+        events[level] = event["id"]
+        records = [SemanticEvidence(event["id"], camera, event["created_at"], "object_crop", str(i),
+                                    event["snapshot_path"], "car", evidence_revision=event["evidence_revision"])
+                   for i in range(count)]
+        index.upsert(records, [vector] * count, identity)
+
+    def search(**filters):
+        return [hit.event_id for hit in index.search([1., 0.], identity, limit=60, **filters)]
+
+    assert search() == [events["low"]] * 60
+    assert search(priority="high") == [events["high"]]
+    assert search(priority="normal") == []
+
+    # An event inherits the peak across the merged incident, even with a warm index.
+    road = store.scene_incident(event_id=events["low"])
+    gate = store.scene_incident(event_id=events["high"])
+    store.correct_scene_incident(road["id"], road["revision"], {
+        "operation": "merge", "incident_ids": [gate["id"]],
+        "expected_revisions": {gate["id"]: gate["revision"]}})
+    assert search(priority="high") == [events["low"]] * 60
+    assert search(priority="low") == []

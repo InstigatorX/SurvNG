@@ -198,7 +198,7 @@ curl -s -X POST http://127.0.0.1:8088/api/exports -H 'Content-Type: application/
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/semantic-search/status` | Index and model status |
-| POST | `/api/semantic-search` | Search by description (`query`, `limit`) (read) |
+| POST | `/api/semantic-search` | Search by description (`query`, `limit`). Optional incident `priority` (`low`, `normal`, `high`) applies before the result limit (read) |
 | POST | `/api/semantic-search/visual` | Search by an event's object crop (`event_id`, `object_index`) (read) |
 | POST | `/api/semantic-search/visual-frame` | Search by a normalized crop of a recorded frame (`camera_id`, `epoch`, `source`, `x`, `y`, `width`, `height`) (read) |
 | GET | `/api/appearance-index/status` | Appearance index status |

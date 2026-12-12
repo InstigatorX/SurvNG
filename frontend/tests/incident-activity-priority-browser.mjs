@@ -16,6 +16,7 @@ try {
   let rules = [];
   let lastPreview;
   let membershipQuery;
+  let semanticPriority;
   const ordinary = Array.from({ length: 1001 }, (_, i) => ({ id: `incident-ordinary-${i}`, priority: "normal" }));
   let viewer = false;
   const errors = [];
@@ -48,6 +49,7 @@ try {
     }
     if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision } } });
     if (path === "/api/semantic-search" && method === "POST") {
+      semanticPriority = route.request().postDataJSON().priority;
       return route.fulfill({ json: { results: [{ event: { id: 930 }, score: .9 }] } });
     }
     if (path === "/api/incidents/by-event/930") return route.fulfill({ json: incident });
@@ -100,6 +102,7 @@ try {
   await query.fill("car pulling into the driveway");
   await query.press("Enter");
   await page.getByText("All 1 match.", { exact: true }).waitFor();
+  assert.equal(semanticPriority, "high");
   assert.equal(membershipQuery.get("priority"), "high");
   assert.equal(membershipQuery.get("review"), "unreviewed");
   assert.equal(await page.locator("#incident-results").getByRole("button", { name: "Explain high priority" }).count(), 1);

@@ -41,7 +41,8 @@ def qualifying_zones(evidence):
     for item in spatial.get("observations") or []:
         key = item.get("observation_id")
         if (key not in support or not item.get("establishment_eligible")
-                or item.get("confidence_admitted") is False or item.get("activity_role") == "scene_context"):
+                or item.get("confidence_admitted") is False
+                or (item.get("activity_role") == "scene_context" and not item.get("stationary_person_exempt"))):
             continue
         # A generic camera notice can be corroborated by any temporally present box.
         # Only activity attached to this particular box can assign object priority.
