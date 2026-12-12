@@ -371,12 +371,32 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual(len(self.result(observation, "fedex")), 1)
         self.assertEqual(len(self.result(observation, OTHER)), 1)  # replacing a named result counts
 
-    def test_title_facts_carry_no_class(self):
+    def test_title_facts_follow_the_resolved_class_without_internal_keys(self):
         event = self.add()
-        self.result(self.observations(event)[0], "fedex")
-        facts = json.dumps(incident_title_facts(self.incident(event), {"drive": "Drive"}))
-        self.assertNotIn("FedEx", facts)
-        self.assertNotIn("fedex", facts)
+        observation = self.observations(event)[0]
+        self.result(observation, "fedex")
+        incident = self.incident(event)
+        object_id = incident["scene_objects"][0]["id"]
+        names = {"drive": "Drive"}
+
+        facts = incident_title_facts(incident, names)
+        self.assertEqual(facts["objects"][0]["classifications"], [
+            {"classifier": "Delivery vehicle", "label": "FedEx", "status": "automatic"},
+        ])
+        encoded = json.dumps(facts)
+        self.assertNotIn("delivery_vehicle", encoded)
+        self.assertNotIn("fedex", encoded)
+
+        self.assertEqual(self.tag(incident, object_id, "ups", [observation])[0], "ok")
+        incident = self.incident(event)
+        facts = incident_title_facts(incident, names)
+        self.assertEqual(facts["objects"][0]["classifications"], [
+            {"classifier": "Delivery vehicle", "label": "UPS", "status": "confirmed"},
+        ])
+
+        self.assertEqual(self.tag(incident, object_id, OTHER, [observation])[0], "ok")
+        facts = incident_title_facts(self.incident(event), names)
+        self.assertNotIn("classifications", facts["objects"][0])
 
     # Crops -------------------------------------------------------------------
 

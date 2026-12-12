@@ -379,6 +379,35 @@ def test_coalesce_preserves_batch_order_and_stop_sentinel() -> None:
     ) is None
 
 
+@pytest.mark.parametrize("count", [1, 3])
+def test_stop_during_coalescing_returns_every_claim_to_the_next_worker(
+    tmp_path: Path, count: int,
+) -> None:
+    store = EventStore(tmp_path)
+    events = MotionEventCoordinator(
+        queue_size=4, retry_limit=2, camera_id="gate", durable_store=store,
+    )
+    for index in range(count):
+        assert events.enqueue(_trigger(index, topic="Motion"))
+    first = events.next_trigger(timeout=0.2)
+    assert first is not None
+    # Deliver the sentinel after all the queued wakes. This exercises the
+    # shutdown path where get() was already waiting when stop was requested.
+    events.signal_stop()
+    assert events.coalesce(first, quiet_seconds=0.5, stop_event=threading.Event()) is None
+    events.reset()
+    assert store.motion_trigger_status("gate") == {"queued": count}
+
+    replacement = MotionEventCoordinator(
+        queue_size=4, retry_limit=2, camera_id="gate", durable_store=store,
+    )
+    for index in range(count):
+        reclaimed = replacement.next_trigger(timeout=0.3)
+        assert reclaimed is not None and reclaimed.message == str(index)
+        replacement.complete_deliveries(MotionTriggerBatch((reclaimed,)))
+    assert store.motion_trigger_status("gate") == {}
+
+
 @pytest.mark.parametrize("durable", [False, True])
 @pytest.mark.parametrize("route_first", [False, True])
 def test_coalesce_closes_at_first_route_and_preserves_remaining_fifo(

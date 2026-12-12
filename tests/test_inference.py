@@ -285,6 +285,28 @@ class InferenceSupervisorTest(unittest.TestCase):
         first_request.assert_called_once()
         second_request.assert_called_once()
 
+    def test_one_loaded_peer_keeps_enabled_pool_usable_for_each_backend(self) -> None:
+        supervisor = InferenceSupervisor(DetectorConfig(
+            enabled=True, model_path="model.xml", object_worker_count=2,
+        ))
+        self.addCleanup(supervisor.stop)
+        unloaded, healthy = supervisor._object_workers
+        alive = Mock()
+        alive.is_alive.return_value = True
+        with patch.object(unloaded, "_process", alive), patch.object(healthy, "_process", alive):
+            for key in ("openvino_loaded", "opencv_loaded", "coreml_loaded"):
+                with self.subTest(backend=key), patch.dict(healthy._status, {key: True}):
+                    self.assertTrue(supervisor.start())
+                    self.assertTrue(supervisor.workload_status()["accepting"])
+
+    def test_transport_failure_still_closes_all_device_admission(self) -> None:
+        with patch.object(self.supervisor._object, "start", return_value=False):
+            self.assertFalse(self.supervisor.start())
+        self.assertFalse(self.supervisor.workload_status()["accepting"])
+        with patch.object(self.supervisor._object, "request") as request:
+            self.assertTrue(self.supervisor.probe_devices()["error"])
+            request.assert_not_called()
+
     def test_empty_detection_is_success_without_failover(self) -> None:
         supervisor = InferenceSupervisor(DetectorConfig(enabled=False, object_worker_count=2))
         self.addCleanup(supervisor.stop)
@@ -756,7 +778,7 @@ class InferenceSupervisorTest(unittest.TestCase):
     def test_stop_during_reconfiguration_keeps_admission_closed(self) -> None:
         with patch.object(
             self.supervisor, "_reconfigure_roles_unfenced",
-            side_effect=lambda *_args: self.supervisor.stop(),
+            side_effect=lambda *_args, **_kwargs: self.supervisor.stop(),
         ):
             self.supervisor.reconfigure_roles(self.supervisor.config, {"object"})
         self.assertFalse(self.supervisor.workload_status()["accepting"])
@@ -817,6 +839,38 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertEqual(isolation["alive_workers"], 2)
         self.assertFalse(previous_process.is_alive())
         self.assertEqual(self.supervisor.config.object_worker_count, 2)
+
+    def test_unloaded_object_reload_restores_working_model_and_pool_size(self) -> None:
+        from tests.test_detector_model_settings import export_test_model
+
+        with tempfile.TemporaryDirectory() as directory:
+            model = export_test_model(Path(directory))
+            config = _single_object_detector(
+                enabled=True, model_path=str(model), cache_enabled=False,
+            )
+            supervisor = InferenceSupervisor(config)
+            self.addCleanup(supervisor.stop)
+            self.assertTrue(supervisor.start())
+            frame = np.full((32, 32, 3), 255, dtype=np.uint8)
+            for count in (1, 2):
+                with self.subTest(object_worker_count=count):
+                    updated = config.model_copy(update={
+                        "model_path": str(model.with_name("missing.xml")),
+                        "object_worker_count": count,
+                    })
+                    with self.assertRaises(InferenceUnavailable):
+                        supervisor.reconfigure_roles(updated, {"object"})
+                    self.assertEqual(supervisor.config, config)
+                    self.assertEqual(len(supervisor._object_workers), 1)
+                    self.assertTrue(supervisor.workload_status()["accepting"])
+                    self.assertEqual(supervisor.detect_initial(frame)[0]["label"], "person")
+
+            # The old generation still runs from memory, but a rollback
+            # cannot restore it if its file has also disappeared.
+            model.unlink()
+            with self.assertRaises(InferenceRollbackIncomplete):
+                supervisor.reconfigure_roles(updated, {"object"})
+            self.assertFalse(supervisor.workload_status()["accepting"])
 
     def test_multi_role_reconfiguration_rolls_back_completed_roles(self) -> None:
         previous = self.supervisor.config.model_copy(deep=True)

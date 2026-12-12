@@ -35,6 +35,7 @@ from .media_storage import MediaStorageRegistry
 from .media_sessions import MediaSessionManager
 from .onvif_events import OnvifEventListener, OnvifStopTicket
 from .motion_analysis import FairMotionAnalysisLimiter
+from .detection_watch import RouteWatchProvider
 from .motion_analysis_service import MotionAnalysisService
 from .motion_qualification_service import MotionQualificationService
 from .motion_events import MotionEventCoordinator
@@ -301,7 +302,7 @@ class CameraWorker:
         onvif_cache_dir: Path | None = None,
         capture_backend: CaptureBackend | None = None,
         media_storage: MediaStorageRegistry | None = None,
-        route_detection_watch: Callable[[str, float], Any | None] | None = None,
+        route_detection_watch: RouteWatchProvider | None = None,
         route_target_admitted: Callable[[str, str, int], object] | None = None,
         record_ema_route_candidate: (
             Callable[[str, float, dict[str, Any]], object] | None

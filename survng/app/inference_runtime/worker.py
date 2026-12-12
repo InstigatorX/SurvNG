@@ -627,6 +627,10 @@ class _InferenceWorker:
                     )
                 if not response.get("ok"):
                     raise RuntimeError(str(response.get("error") or f"{operation} failed"))
+                if operation == "status":
+                    # Publish under the same lock as the generation that
+                    # answered. An old poll must not overwrite a new handshake.
+                    self._status = dict(response.get("result") or {})
                 self._last_error = ""
                 completed = True
                 return self._restore_object_boxes(response.get("result"), box_scale)
@@ -657,15 +661,11 @@ class _InferenceWorker:
     ) -> dict[str, Any]:
         if self.start_enabled:
             try:
-                next_status = dict(
-                    self.request(
-                        "status",
-                        timeout=INFERENCE_STATUS_TIMEOUT_SECONDS,
-                        workload=workload,
-                    ) or {}
+                self.request(
+                    "status",
+                    timeout=INFERENCE_STATUS_TIMEOUT_SECONDS,
+                    workload=workload,
                 )
-                with self._lock:
-                    self._status = next_status
             except Exception:
                 with self._lock:
                     self._last_error = (
@@ -675,6 +675,36 @@ class _InferenceWorker:
             status = dict(self._status)
         status["isolation"] = self.isolation_status()
         return status
+
+    def _object_model_state_locked(self) -> bool | None:
+        if self._process is None or not self._process.is_alive():
+            return None
+        return bool(
+            self._status.get("enabled")
+            and (
+                self._status.get("openvino_loaded")
+                or self._status.get("opencv_loaded")
+                or self._status.get("coreml_loaded")
+            )
+        )
+
+    def object_model_loaded(self) -> bool:
+        """Read the live generation's model state without a status round trip."""
+        with self._lock:
+            return self._object_model_state_locked() is True
+
+    def live_object_model_unloaded(self) -> bool:
+        """Only a known unloaded generation warrants a maintenance respawn.
+
+        Leave a busy worker alone and let normal crash recovery own its
+        restart delay while there is no live generation.
+        """
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return not self._stopping and self._object_model_state_locked() is False
+        finally:
+            self._lock.release()
 
     def cached_status(self) -> dict[str, Any]:
         """Return worker readiness without adding an IPC request to a hot path."""
