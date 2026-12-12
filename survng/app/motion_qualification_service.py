@@ -11,7 +11,7 @@ from typing import Any, Callable, Protocol
 import numpy as np
 
 from .config import CameraConfig, DetectionZone, MotionQualificationConfig
-from .motion import MotionQualificationResult
+from .motion import ContinuousMotionFailure, MotionQualificationResult
 from .ema_v2 import EmaPolicy
 from .motion_topics import is_manual_topic
 from .motion_pipeline import (
@@ -402,6 +402,7 @@ class MotionQualificationService:
         *,
         allow_detection: bool = True,
     ) -> MotionQualificationResult:
+        error_type = error.error_type if isinstance(error, ContinuousMotionFailure) else type(error).__name__
         self.state.increment_stat("validation_failures", 1)
         self.state.increment_stat("validation_fail_opens", int(allow_detection))
         LOGGER.error(
@@ -413,14 +414,14 @@ class MotionQualificationService:
                 if allow_detection
                 else "preserving rejected primary trigger"
             ),
-            type(error).__name__,
+            error_type,
         )
         features = dict(original.features) if original is not None else {}
         features.update({
             "validation_unavailable": True,
             "validation_fail_open": allow_detection,
             "validation_failure_component": component,
-            "validation_failure_type": type(error).__name__,
+            "validation_failure_type": error_type,
         })
         return MotionQualificationResult(
             allow_detection,

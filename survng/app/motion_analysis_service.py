@@ -13,7 +13,7 @@ from typing import Any, Callable, Protocol
 import cv2
 import numpy as np
 
-from .motion import MotionQualificationResult, preprocess_motion_frame
+from .motion import ContinuousMotionFailure, MotionQualificationResult, preprocess_motion_frame
 from .config import MotionQualificationConfig
 from .detection_watch import DetectionWatch, RouteWatchProvider
 from .domain_events import MotionObserved
@@ -248,6 +248,7 @@ class MotionAnalysisService:
         self._pending_analysis_at = 0.0
         self._analysis_request_deferred = False
         self.last_continuous_result: MotionQualificationResult | None = None
+        self._continuous_failure: tuple[float, str] | None = None
         self.last_scene_change_at = float("-inf")
         self._visual_lock = threading.Lock()
         self._visual_nonpromotion_episode: _VisualBackupNonpromotionEpisode | None = None
@@ -413,6 +414,7 @@ class MotionAnalysisService:
             self.evidence_frames.clear()
             self.processed_frames.clear()
             self.qualification_results.clear()
+            self._continuous_failure = None
             self.recent_accepted_results.clear()
             self._last_submitted_ema_candidate_at = 0.0
             self.last_sample_clock = 0.0
@@ -663,6 +665,7 @@ class MotionAnalysisService:
             self.evidence_frames.clear()
             self.processed_frames.clear()
             self.qualification_results.clear()
+            self._continuous_failure = None
             self.recent_accepted_results.clear()
             self._last_submitted_ema_candidate_at = 0.0
             self.last_continuous_result = None
@@ -801,13 +804,17 @@ class MotionAnalysisService:
         self,
         captured_at: float,
     ) -> list[tuple[float, MotionQualificationResult]]:
-        """Return already-computed EMA results without replaying frame state."""
+        """Distinguish a pending window from one whose only analysis failed."""
         with self.frame_lock:
-            return [
+            results = [
                 (timestamp, result)
                 for timestamp, result in self.qualification_results
                 if timestamp >= captured_at
             ]
+            failure = self._continuous_failure
+            if not results and failure is not None and failure[0] >= captured_at:
+                raise ContinuousMotionFailure(failure[1])
+            return results
 
     def status(self) -> dict[str, Any]:
         with self.frame_lock:
@@ -1239,6 +1246,10 @@ class MotionAnalysisService:
                     history_frame_count=history_frame_count,
                 )
         except Exception as error:
+            # Only the notice-validation thread may fail open. Never put a
+            # synthetic accepted result into the EMA or route histories.
+            with self.frame_lock:
+                self._continuous_failure = (captured_at, type(error).__name__)
             LOGGER.warning(
                 "continuous motion analysis failed for %s: %s",
                 self.camera_id,
@@ -1247,6 +1258,7 @@ class MotionAnalysisService:
             return
         candidate = result.accepted and result.reason not in VISUAL_BACKUP_EXCLUDED_REASONS
         with self.frame_lock:
+            self._continuous_failure = None
             self.last_continuous_result = result
             self._pipeline_anchor_at = samples[-1][0]
             self._pipeline_anchor_generation = pipeline_generation

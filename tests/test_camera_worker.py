@@ -2053,6 +2053,60 @@ class CameraWorkerTest(unittest.TestCase):
                 "noise",
             )
 
+    def test_continuous_analysis_failure_fails_open_only_for_affected_notices(self) -> None:
+        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
+        config = MotionQualificationConfig(mode="camera_rescue", post_trigger_seconds=0.5)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = make_worker(camera, Path(tmpdir), motion_config=config)
+            worker._stop.clear()
+            analysis = worker.motion_analysis
+            qualification = worker.motion_qualification
+            received_at = time.time() - 1.0
+            event_at = datetime.fromtimestamp(received_at, timezone.utc)
+            for index in range(6):
+                at = received_at - 0.8 + index * 0.2
+                analysis._preprocess_frame(np.zeros((90, 160, 3), dtype=np.uint8), at)
+            failed_at = analysis.frames[-1][0]
+            with (
+                patch.object(qualification, "run_pipeline", side_effect=RuntimeError("failed")) as run,
+                patch.object(qualification.stop_event, "wait", wraps=qualification.stop_event.wait) as wait,
+                patch.object(analysis, "consider_visual_backup") as promote,
+            ):
+                analysis.analyze_continuous(failed_at)
+                result, diagnostics = qualification.qualify_burst(
+                    event_at, received_at, "balanced", analysis,
+                )
+                self.assertEqual(result.reason, "validation_unavailable_fail_open")
+                self.assertTrue(result.accepted)
+                self.assertEqual(result.features["validation_failure_type"], "RuntimeError")
+                self.assertEqual(diagnostics["windows_evaluated"], 0)
+                self.assertEqual(worker.motion_state._stats["validation_fail_opens"], 1)
+                wait.assert_not_called()
+                promote.assert_not_called()
+                run.assert_called_once()
+            self.assertTrue(worker.motion_events.queue.empty())
+            self.assertEqual(analysis.qualification_results_since(failed_at + 0.01), [])
+
+            recovered_at = failed_at + 0.2
+            analysis._preprocess_frame(np.zeros((90, 160, 3), dtype=np.uint8), recovered_at)
+            analysis.analyze_continuous(recovered_at)
+            self.assertEqual(
+                [ts for ts, _ in analysis.qualification_results_since(received_at)],
+                [recovered_at],
+            )
+            # A subsequent failed capture cannot override a valid decision
+            # already available for this notice.
+            with patch.object(qualification, "run_pipeline", side_effect=RuntimeError("failed")):
+                later = recovered_at + 0.2
+                analysis._preprocess_frame(np.zeros((90, 160, 3), dtype=np.uint8), later)
+                analysis.analyze_continuous(later)
+            self.assertEqual(
+                [ts for ts, _ in analysis.qualification_results_since(received_at)],
+                [recovered_at],
+            )
+            analysis._reset_for_clock_discontinuity(received_at - 10)
+            self.assertEqual(analysis.qualification_results_since(0.0), [])
+
     def test_camera_validation_pipeline_failure_fails_open(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
         config = MotionQualificationConfig(
