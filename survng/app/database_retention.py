@@ -542,6 +542,9 @@ class DatabaseRetention:
             with conn.time_phase("delete_samples_ms"):
                 return conn.execute(f"delete from acquired_samples where id in ({marks})", final).rowcount
 
+        # Use row-value cursors matching the time/id indexes here and below.
+        # An equivalent OR predicate with bound parameters can rescan every
+        # preceding page when a dry run or retained links keep the rows.
         with self._events._connect() as conn:
             cameras = [str(row[0]) for row in conn.execute(
                 "select distinct camera_id from acquired_samples"
@@ -554,9 +557,9 @@ class DatabaseRetention:
                     rows = conn.execute(
                         f"select s.id, s.captured_epoch, ({due} and {unlinked}) as prunable "
                         "from acquired_samples s where s.camera_id=? and s.captured_epoch < ? "
-                        "and (s.captured_epoch > ? or (s.captured_epoch = ? and s.id > ?)) "
+                        "and (s.captured_epoch, s.id) > (?, ?) "
                         "order by s.captured_epoch, s.id limit ?",
-                        (*due_args, camera_id, newest, last_epoch, last_epoch, last_id, SCAN_ROWS),
+                        (*due_args, camera_id, newest, last_epoch, last_id, SCAN_ROWS),
                     ).fetchall()
                 if not rows:
                     break
@@ -589,9 +592,9 @@ class DatabaseRetention:
                     rows = conn.execute(
                         f"select o.id, o.captured_epoch, ({unlinked}) as prunable "
                         "from acquired_observations o where o.camera_id=? and o.captured_epoch < ? "
-                        "and (o.captured_epoch > ? or (o.captured_epoch = ? and o.id > ?)) "
+                        "and (o.captured_epoch, o.id) > (?, ?) "
                         "order by o.captured_epoch, o.id limit ?",
-                        (camera_id, cutoff, last_epoch, last_epoch, last_id, SCAN_ROWS),
+                        (camera_id, cutoff, last_epoch, last_id, SCAN_ROWS),
                     ).fetchall()
                 if not rows:
                     break
@@ -616,9 +619,9 @@ class DatabaseRetention:
             with self._events._connect() as conn:
                 rows = conn.execute(
                     f"select id, created_at from motion_audits where created_at < ? and {unlinked} "
-                    "and (created_at > ? or (created_at = ? and id > ?)) "
+                    "and (created_at, id) > (?, ?) "
                     "order by created_at, id limit ?",
-                    (cutoff, last_created, last_created, last_id, SCAN_ROWS),
+                    (cutoff, last_created, last_id, SCAN_ROWS),
                 ).fetchall()
             if not rows:
                 return

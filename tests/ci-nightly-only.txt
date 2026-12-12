@@ -29,7 +29,6 @@ tests/test_cover_recovery_pipeline.py
 tests/test_cross_camera_trace.py
 tests/test_database_connection_ownership.py
 tests/test_database_polling.py
-tests/test_database_retention.py
 tests/test_demand_tracking_notifications.py
 tests/test_docker_packaging.py
 tests/test_domain_events.py
