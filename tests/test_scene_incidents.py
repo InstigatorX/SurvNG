@@ -130,6 +130,102 @@ class SceneIncidentTest(unittest.TestCase):
                 self.assertFalse(again.exists())
         self.assertTrue(first.exists())
 
+    def test_kept_promoted_cover_does_not_create_a_new_sighting(self):
+        at = 1780000000
+        live = person(provisional_detection=True, incident_eligible=True,
+                      frame_source="live_fast_path", frame_captured_at_epoch=at,
+                      detection_frame_width=640, detection_frame_height=360)
+        event = self.add(snapshot_path="snapshots/live.webp", objects=[
+            live, {"status": "scene_observations", "observations": [{**live, "captured_at_epoch": at}]},
+        ])
+        main = person(temporal_consensus=True, box={"x1": 32, "y1": 32, "x2": 70, "y2": 132})
+        self.store.record_scene_observations(event["id"], [{
+            **main, "frame_source": "recorded_main", "captured_at_epoch": at + 2,
+            "detection_frame_width": 1920, "detection_frame_height": 1080,
+            "snapshot_path": "snapshots/main.webp",
+        }])
+        promoted = self.store.promote_refinement_cover(
+            event["id"], snapshot_path="snapshots/main.webp", recording_path="main.mp4",
+            captured_at=at + 2, frame_width=1920, frame_height=1080,
+            cover_objects=[main], source="recorded_main", timestamp_exact=True)
+        self.assertIsNotNone(promoted)
+
+        def observation_ids():
+            acquired = self.store.scene_acquired_observations("upper-garage", at, at + 5)
+            incident = self.store.scene_incident(event_id=event["id"])
+            return ({o["id"] for o in acquired},
+                    {o["id"] for subject in incident["scene_objects"] for o in subject["observations"]})
+
+        before = observation_ids()
+        self.assertEqual([len(ids) for ids in before], [2, 2])
+        refined = self.store.refine_event_evidence(
+            event["id"], snapshot_path="snapshots/empty.webp", recording_path="main.mp4",
+            objects_json=json.dumps([{"status": "scene_observations", "observations": []}]))
+        self.assertTrue(refined["cover_kept"])
+        self.assertEqual(observation_ids(), before)
+        self.assertEqual(self._cover_files(event["id"]), ["snapshots/main.webp"] * 2)
+        self.assertEqual(self.store.scene_incident(event_id=event["id"])["objects"][0]["box"], main["box"])
+
+    def _add_live_parked_car(self, mode):
+        import numpy as np
+        from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
+        from survng.app.object_activity import ObjectActivityAttributor
+        from survng.app.stationary_policy import SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED
+
+        at = 1780000012
+        car = person(label="car", incident_eligible=True, frame_source="live_fast_path",
+                     frame_captured_at_epoch=at, detection_frame_width=1920, detection_frame_height=1080,
+                     box={"x1": 100, "y1": 100, "x2": 400, "y2": 400}, temporal_consensus=True,
+                     temporal_track_observations=4, temporal_pretrigger_observations=2,
+                     temporal_posttrigger_observations=2, temporal_center_displacement_ratio=.001,
+                     temporal_center_path_ratio=.003)
+        activity = ObjectActivityAttributor(mode)
+        for index in range(2):
+            activity.admit([car], {}, event_key=f"prior-{index}",
+                           observed_at_epoch=at - SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED + index * 60)
+        handler = MotionDecisionHandler(
+            camera_id="upper-garage", events=self.store, activity_attributor=activity,
+            detection_provider=lambda *_: (np.zeros((1080, 1920, 3), dtype=np.uint8), [car], ""),
+            snapshot_writer=lambda *_: "snapshots/car.webp", object_serializer=json.dumps)
+        result = handler.handle("onvif/motion", "motion", datetime.fromtimestamp(at, timezone.utc), {})
+        self.assertEqual(result.object_activity["scene_context"], 1)
+        self.assertEqual(result.object_activity["final_admitted"], int(mode == "shadow"))
+        self.assertTrue(car["incident_eligible"])
+        return result.event_id
+
+    def test_live_stationary_decision_controls_retained_cover_ranking(self):
+        first = self.add(snapshot_path="snapshots/person.webp", objects=[person(
+            incident_eligible=True, snapshot_primary_subject=True,
+            detection_frame_width=640, detection_frame_height=360)])
+        car_id = self._add_live_parked_car("enforce")
+        # Existing incidents have the final decision but no cover hint.
+        with self.store._connect() as conn:
+            conn.execute("update scene_observations set payload_json=json_remove(payload_json,'$.cover_scene_context') "
+                         "where event_id=?", (car_id,))
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/person.webp"] * 2)
+
+        # The card query must rank before limiting to one image. A later
+        # Python check alone would discard the car but miss this better view.
+        self.store.record_scene_observations(first["id"], [person(
+            captured_at_epoch=1780000010, frame_source="recorded_main", snapshot_path="snapshots/better.webp",
+            alert_eligible=False, alert_reasons=["object_not_motion_correlated"],
+            detection_frame_width=1280, detection_frame_height=720)])
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/better.webp"] * 2)
+
+    def test_shadow_attribution_ranks_the_car_as_context_without_suppressing_it(self):
+        first = self.add(snapshot_path="snapshots/person.webp", objects=[person(
+            detection_frame_width=640, detection_frame_height=360)])
+        self._add_live_parked_car("shadow")
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/person.webp"] * 2)
+
+    def test_event_subject_without_a_matching_retained_row_beats_larger_context(self):
+        first = self.add(snapshot_path="snapshots/person.webp", objects=[
+            person(detection_frame_width=640, detection_frame_height=360),
+            {"status": "scene_observations", "observations": [person(snapshot_visible=False)]},
+        ])
+        self._add_live_parked_car("enforce")
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/person.webp"] * 2)
+
     def test_retained_image_of_the_subject_outranks_a_larger_one_of_a_bystander(self):
         snapshots = self.root / "snapshots"
         snapshots.mkdir()
