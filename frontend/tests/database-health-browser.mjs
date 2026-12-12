@@ -52,6 +52,7 @@ try {
   await card.getByRole("button", { name: "Run quick check" }).click();
   await card.getByText(/^ok ·/).waitFor();
   assert.equal(checks, 1);
+  await page.evaluate(() => { document.documentElement.style.fontSize = "125%"; });
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await card.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
   assert.deepEqual(errors, []);

@@ -1,20 +1,20 @@
 .db-health { min-width: 0; grid-column: 1 / -1; }
 .db-health .db-caption, .db-health small { color: var(--muted); }
-.db-health small { display: block; font-size: 12px; margin-top: 3px; }
-.db-health p { margin: 6px 0; line-height: 1.5; font-size: 13px; }
+.db-health small { display: block; font-size: var(--text-xs); margin-top: 3px; }
+.db-health p { margin: 6px 0; line-height: 1.5; font-size: var(--text-sm); }
 .db-store { border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .db-store summary {
   cursor: pointer; display: grid; align-items: center; gap: 12px;
-  grid-template-columns: 12px 1.6fr repeat(5, 1fr); padding: 12px 4px; font-size: 14px;
+  grid-template-columns: 12px 1.6fr repeat(5, 1fr); padding: 12px 4px; font-size: var(--text-md);
 }
-.db-store summary::before { content: "›"; font-size: 22px; color: var(--accent); }
+.db-store summary::before { content: "›"; font-size: var(--text-xl); color: var(--accent); }
 .db-store[open] summary::before { transform: rotate(90deg); }
 .db-detail {
   background: var(--control-muted); padding: 12px 16px; border-radius: 10px;
   display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 14px;
   overflow-wrap: anywhere;
 }
-.db-health h4 { font-size: 14px; margin: 8px 0; }
+.db-health h4 { font-size: var(--text-md); margin: 8px 0; }
 .db-retention { border-top: 1px solid var(--line); padding-top: 8px; }
 @media (max-width: 1000px) {
   .db-store summary { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; overflow-wrap: anywhere; }
