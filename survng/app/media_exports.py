@@ -32,6 +32,7 @@ from .media_sessions import (
 
 LOGGER = logging.getLogger(__name__)
 ACTIVE_STATUSES = {"queued", "running", "cancelling"}
+DELETION_BATCH_SIZE = 250
 
 
 def _utc_now() -> str:
@@ -93,7 +94,7 @@ class MediaExportStore:
             connection.execute(
                 "UPDATE media_exports SET status = 'failed', phase = 'Interrupted by restart', "
                 "error = 'export interrupted by server restart', finished_at = ? "
-                "WHERE status IN ('running', 'cancelling', 'deleting')",
+                "WHERE status IN ('running', 'cancelling')",
                 (_utc_now(),),
             )
 
@@ -191,7 +192,7 @@ class MediaExportStore:
             if status == "active":
                 clauses.append("status IN ('queued', 'running', 'cancelling')")
             elif status == "terminal":
-                clauses.append("status IN ('completed', 'failed', 'cancelled')")
+                clauses.append("status IN ('completed', 'failed', 'cancelled', 'deleting')")
             else:
                 clauses.append("status = ?")
                 parameters.append(status)
@@ -223,6 +224,15 @@ class MediaExportStore:
                 (*updates.values(), job_id),
             )
 
+    def request_cancel(self, job_id: str) -> bool:
+        """A stale request must not overwrite a completed or deleting export."""
+        with self._connect() as connection:
+            return bool(connection.execute(
+                "UPDATE media_exports SET cancel_requested = 1, status = 'cancelling', phase = 'Cancelling' "
+                "WHERE id = ? AND status IN ('queued', 'running', 'cancelling')",
+                (job_id,),
+            ).rowcount)
+
     def delete(self, job_id: str) -> None:
         with self._connect() as connection:
             connection.execute("DELETE FROM media_exports WHERE id = ?", (job_id,))
@@ -246,11 +256,12 @@ class MediaExportStore:
             ).fetchall()
         return [self._row(row) for row in rows]
 
-    def completed_size_bytes(self) -> int:
+    def completed_size_bytes(self, *, include_pending: bool = True) -> int:
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT COALESCE(SUM(size_bytes), 0) FROM media_exports "
-                "WHERE status = 'completed'"
+                "WHERE status = 'completed' OR (? AND status IN ('deleting', 'failed', 'cancelled'))",
+                (include_pending,),
             ).fetchone()
         return int(row[0] if row else 0)
 
@@ -264,7 +275,7 @@ class MediaExportStore:
                     SUM(CASE WHEN status IN ('queued', 'running', 'cancelling') THEN 1 ELSE 0 END) AS active,
                     SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
                     SUM(CASE WHEN protected = 1 THEN 1 ELSE 0 END) AS protected,
-                    COALESCE(SUM(CASE WHEN status = 'completed' THEN size_bytes ELSE 0 END), 0) AS bytes,
+                    COALESCE(SUM(CASE WHEN status IN ('completed', 'deleting', 'failed', 'cancelled') THEN size_bytes ELSE 0 END), 0) AS bytes,
                     COALESCE(SUM(CASE WHEN status = 'completed' AND protected = 1 THEN size_bytes ELSE 0 END), 0) AS protected_bytes
                 FROM media_exports
                 """
@@ -288,11 +299,23 @@ class MediaExportStore:
         """Return jobs whose interrupted finalization may have left artifacts."""
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT id FROM media_exports WHERE phase = 'Interrupted by restart'"
+                "SELECT id FROM media_exports WHERE phase = 'Interrupted by restart' AND output_path = ''"
             ).fetchall()
         return [str(row["id"]) for row in rows]
 
-    def claim_unprotected_cleanup(self, job_id: str) -> dict[str, object] | None:
+    def pending_deletion_ids(self, after: str) -> list[str]:
+        """Resume committed claims, including a crash between unlink and row removal."""
+        with self._connect() as connection:
+            return [str(row[0]) for row in connection.execute(
+                "SELECT id FROM media_exports WHERE (status = 'deleting' OR "
+                "(status IN ('failed', 'cancelled') AND output_path != '')) "
+                "AND id > ? ORDER BY id LIMIT ?",
+                (after, DELETION_BATCH_SIZE),
+            )]
+
+    def claim_unprotected_cleanup(
+        self, job_id: str, *, force: bool = False, expired_before: str | None = None,
+    ) -> dict[str, object] | None:
         """Claim a terminal export before removing it from disk.
 
         The claim linearizes cleanup with a user protecting an export: either
@@ -304,12 +327,13 @@ class MediaExportStore:
             cursor = connection.execute(
                 """
                 UPDATE media_exports
-                SET status = 'deleting', phase = 'Cleaning up'
+                SET status = 'deleting', phase = 'Cleaning up', protected = 0
                 WHERE id = ?
                   AND status IN ('completed', 'failed', 'cancelled')
-                  AND protected = 0
+                  AND (protected = 0 OR ?)
+                  AND (? IS NULL OR (expires_at != '' AND expires_at < ?))
                 """,
-                (job_id,),
+                (job_id, force, expired_before, expired_before),
             )
             if not cursor.rowcount:
                 return None
@@ -393,6 +417,8 @@ class MediaExportManager:
         default_expiry = (datetime.now(timezone.utc) + timedelta(hours=self.retention_hours)).isoformat()
         for job in self.store.terminal_without_expiry():
             self.store.update(str(job["id"]), expires_at=default_expiry)
+        self._deletion_lock = threading.Lock()
+        self._pending_delete_after = ""
         self._cleanup_interrupted_artifacts()
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=100)
         self._stop = threading.Event()
@@ -495,18 +521,27 @@ class MediaExportManager:
             raise KeyError(job_id)
         status = str(job["status"])
         if status in ACTIVE_STATUSES:
-            self.store.update(job_id, cancel_requested=1, status="cancelling", phase="Cancelling")
+            if not self.store.request_cancel(job_id):
+                return self.get(job_id) or {"id": job_id, "deleted": True}
             with self._active_lock:
                 if self._active_job_id == job_id and self._active_cancel is not None:
                     self._active_cancel.set()
                     if self._active_process is not None:
                         self._terminate_process(self._active_process)
             return self.get(job_id) or {}
-        if bool(job.get("protected")) and not force:
-            raise PermissionError(job_id)
-        self._delete_job_files(job)
-        self.store.delete(job_id)
-        return {"id": job_id, "deleted": True}
+        with self._deletion_lock:
+            claimed = self.store.claim_unprotected_cleanup(job_id, force=force)
+            if claimed is None:
+                claimed = self.store.get(job_id)
+                if claimed is None:
+                    raise KeyError(job_id)
+                if claimed["protected"]:
+                    raise PermissionError(job_id)
+                if claimed["status"] != "deleting":
+                    return self.public_job(claimed)
+            if self._finish_deletion(claimed):
+                return {"id": job_id, "deleted": True}
+            return self.get(job_id) or {"id": job_id, "deleted": True}
 
     def set_protected(self, job_id: str, protected: bool) -> dict[str, object]:
         job = self.store.get(job_id)
@@ -544,7 +579,11 @@ class MediaExportManager:
                 elif action == "unprotect":
                     results.append(self.set_protected(job_id, False))
                 elif action == "delete":
-                    results.append(self.cancel_or_delete(job_id, force=True))
+                    result = self.cancel_or_delete(job_id, force=True)
+                    if result.get("status") == "deleting":
+                        errors.append({"id": job_id, "error": str(result["error"])})
+                    else:
+                        results.append(result)
                 else:
                     raise ValueError(f"unsupported batch action: {action}")
             except KeyError:
@@ -595,28 +634,63 @@ class MediaExportManager:
         payload["media_url"] = f"/api/exports/{job['id']}/media" if job.get("status") == "completed" else ""
         return payload
 
+    def _finish_deletion(self, job: dict[str, object]) -> bool:
+        """Keep the claim, path and budget until output and manifest are gone."""
+        job_id = str(job["id"])
+        try:
+            self._delete_job_files(job)
+        except (OSError, ValueError, RuntimeError) as exc:
+            # Show the failure without exposing filesystem paths via the API.
+            error = f"Export cleanup pending ({type(exc).__name__}). Will retry."
+            if job["error"] != error:
+                LOGGER.warning("Export %s cleanup deferred: %s", job_id, exc)
+                self.store.update(job_id, phase="Cleanup pending", error=error)
+            return False
+        self.store.delete(job_id)
+        return True
+
     def cleanup(self) -> None:
-        now = datetime.now(timezone.utc)
-        for job in self.store.expired(now.isoformat()):
-            claimed = self.store.claim_unprotected_cleanup(str(job["id"]))
-            if claimed is None:
-                continue
-            self._delete_job_files(claimed)
-            self.store.delete(str(claimed["id"]))
-        completed = self.store.completed_oldest_first()
-        # Protected files still consume the export storage budget. Delete only
-        # unprotected jobs, but account for all completed output so protection
-        # cannot silently expand the configured quota.
-        total = self.store.completed_size_bytes()
-        for job in completed:
-            if total <= self.max_storage_bytes:
-                break
-            total -= int(job.get("size_bytes") or 0)
-            claimed = self.store.claim_unprotected_cleanup(str(job["id"]))
-            if claimed is None:
-                continue
-            self._delete_job_files(claimed)
-            self.store.delete(str(claimed["id"]))
+        # Cycle through a bounded page even when the first volume stays offline.
+        pending = self.store.pending_deletion_ids(self._pending_delete_after)
+        self._pending_delete_after = pending[-1] if len(pending) == DELETION_BATCH_SIZE else ""
+        for job_id in pending:
+            with self._deletion_lock:
+                job = self.store.get(job_id)
+                if job and job["status"] == "deleting":
+                    self._finish_deletion(job)
+                elif job and job["status"] in {"failed", "cancelled"} and job["output_path"]:
+                    # Publication failed. Keep its original outcome and error
+                    # visible until normal expiry, even after the files are gone.
+                    try:
+                        self._delete_job_files(job)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        if job["phase"] != "Rollback pending":
+                            LOGGER.warning("Export %s rollback deferred: %s", job_id, exc)
+                            self.store.update(job_id, phase="Rollback pending")
+                    else:
+                        self.store.update(job_id, output_path="", size_bytes=0,
+                                          phase=str(job["status"]).capitalize())
+
+        now = _utc_now()
+        for job in self.store.expired(now):
+            with self._deletion_lock:
+                claimed = self.store.claim_unprotected_cleanup(str(job["id"]), expired_before=now)
+                if claimed is not None:
+                    self._finish_deletion(claimed)
+        # Report pending bytes until removal, but count their durable claims
+        # toward planned reclamation. Otherwise a single offline volume can
+        # cause every new export to be marked for deletion on every pass.
+        with self._deletion_lock:
+            projected = self.store.completed_size_bytes(include_pending=False)
+            if projected > self.max_storage_bytes:
+                for job in self.store.completed_oldest_first():
+                    claimed = self.store.claim_unprotected_cleanup(str(job["id"]))
+                    if claimed is None:
+                        continue
+                    self._finish_deletion(claimed)
+                    projected -= int(claimed["size_bytes"] or 0)
+                    if projected <= self.max_storage_bytes:
+                        break
         cutoff = time.time() - 3600
         partials = itertools.chain.from_iterable(
             root.rglob("*.partial") for root in self.export_roots
@@ -624,8 +698,8 @@ class MediaExportManager:
         for path in itertools.islice(partials, 250):
             try:
                 if path.stat().st_mtime < cutoff:
-                    path.unlink(missing_ok=True)
-            except OSError:
+                    self._remove_artifact(path)
+            except (OSError, ValueError, RuntimeError):
                 continue
         for directory in self.work_dir.iterdir():
             try:
@@ -773,7 +847,6 @@ class MediaExportManager:
             self.store.update(job_id, phase="Finalizing", progress=92)
             final_path, output_name = self._publish(job, output, cancel, exports_dir=exports_dir)
             if cancel.is_set() or self._stop.is_set():
-                final_path.unlink(missing_ok=True)
                 raise InterruptedError
             manifest = {
                 "job_id": job_id,
@@ -805,8 +878,8 @@ class MediaExportManager:
             final_path = None
         except BaseException:
             if final_path is not None:
-                final_path.unlink(missing_ok=True)
-            (exports_dir / "manifests" / f"{job_id}.json").unlink(missing_ok=True)
+                self._rollback_artifact(final_path)
+                self._rollback_artifact(exports_dir / "manifests" / f"{job_id}.json")
             raise
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -1328,10 +1401,13 @@ class MediaExportManager:
                 os.fsync(destination_handle.fileno())
             if cancel.is_set() or self._stop.is_set():
                 raise InterruptedError
+            # Commit responsibility before the rename. Even a crash before
+            # completion leaves the path and size available to rollback.
+            self.store.update(str(job["id"]), output_path=str(final), size_bytes=partial.stat().st_size)
             os.replace(partial, final)
             self._sync_directory(destination_dir)
         except BaseException:
-            partial.unlink(missing_ok=True)
+            self._rollback_artifact(partial)
             raise
         return final, name
 
@@ -1348,8 +1424,16 @@ class MediaExportManager:
                 os.fsync(handle.fileno())
             os.replace(temporary, final)
             self._sync_directory(manifest_dir)
-        finally:
-            temporary.unlink(missing_ok=True)
+        except BaseException:
+            self._rollback_artifact(temporary)
+            raise
+
+    def _rollback_artifact(self, path: Path) -> None:
+        """A cleanup failure must never replace the original failure or cancellation."""
+        try:
+            self._remove_artifact(path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            LOGGER.warning("Export artifact rollback deferred for %s: %s", path, exc)
 
     @staticmethod
     def _sync_directory(directory: Path) -> None:
@@ -1370,40 +1454,50 @@ class MediaExportManager:
                 except OSError:
                     pass
 
+    def _remove_artifact(self, path: Path) -> None:
+        # Never follow a substituted symlink to another export. An unavailable
+        # volume is not proof that an output or a manifest has been deleted.
+        if path != path.resolve(strict=False) or not any(
+            path.is_relative_to(root) for root in self.export_roots
+        ):
+            raise ValueError("unexpected export path")
+        if self.media_storage is not None:
+            self.media_storage.volume_gate().unlink(path, missing_ok=True)
+        else:
+            path.unlink(missing_ok=True)
+
     def _cleanup_interrupted_artifacts(self) -> None:
         """Remove final files published before an interrupted DB transition."""
         for job_id in self.store.interrupted_cleanup_ids():
-            for root in self.export_roots:
-                for kind in ("recording", "timelapse"):
-                    for path in (root / kind).glob(f"{job_id}-*"):
-                        try:
-                            if path.is_file():
-                                path.unlink()
-                        except OSError:
-                            LOGGER.warning("could not remove interrupted export artifact: %s", path)
-            self._delete_manifests(job_id)
-
-    def _delete_manifests(self, job_id: str) -> None:
-        for root in self.export_roots:
             try:
-                (root / "manifests" / f"{job_id}.json").unlink(missing_ok=True)
-            except OSError:
-                LOGGER.warning("could not remove export manifest: %s", job_id)
+                self._remove_unpublished_files(job_id)
+            except (OSError, ValueError, RuntimeError) as exc:
+                LOGGER.warning("Interrupted export %s cleanup deferred: %s", job_id, exc)
+
+    def _remove_unpublished_files(self, job_id: str) -> None:
+        for root in self.export_roots:
+            for kind in ("recording", "timelapse"):
+                try:
+                    for path in (root / kind).iterdir():
+                        if path.name.startswith(f"{job_id}-"):
+                            self._remove_artifact(path)
+                except FileNotFoundError:
+                    continue
+            self._remove_artifact(root / "manifests" / f"{job_id}.json")
 
     def _delete_job_files(self, job: dict[str, object]) -> None:
+        job_id = str(job["id"])
         raw = str(job.get("output_path") or "")
-        if raw:
-            try:
-                path = Path(raw).resolve(strict=False)
-                if self.media_storage is not None:
-                    if not self.media_storage.contains(path, "exports"):
-                        raise ValueError("outside configured export roots")
-                else:
-                    path.relative_to(self.exports_dir)
-                path.unlink(missing_ok=True)
-            except (OSError, ValueError):
-                LOGGER.warning("refused to delete export path outside export storage: %s", raw)
-        self._delete_manifests(str(job["id"]))
+        if not raw:
+            self._remove_unpublished_files(job_id)
+            return
+        path = Path(raw)
+        # The manifest is written to the same export root as the output.
+        root = next((root for root in self.export_roots if path.is_relative_to(root)), None)
+        if root is None:
+            raise ValueError("outside configured export roots")
+        self._remove_artifact(path)
+        self._remove_artifact(root / "manifests" / f"{job_id}.json")
 
     def _finish_cancelled(self, job_id: str) -> None:
         self.store.update(
