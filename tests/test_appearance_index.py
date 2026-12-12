@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -156,6 +158,100 @@ class AppearanceIndexTest(unittest.TestCase):
         self.assertEqual(matches[0]["event_id"], second_match["id"])
         self.assertTrue(all(item["anchor_track_id"] == 2 for item in matches))
         self.assertEqual(missing, [])
+
+    def test_oldest_exact_match_survives_more_than_ten_thousand_newer_vectors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            index = AppearanceIndex(store.db_path)
+            anchor, oldest, newer = (
+                store.add_event(camera, "motion")["id"] for camera in ("gate", "drive", "foyer")
+            )
+            exact = {
+                "model_kind": "person", "model_fingerprint": "v1", "label": "person",
+                "embedding": [1.0, 0.0], "created_at": "2026-08-01",
+            }
+            index.replace_event(anchor, "gate", [exact])
+            index.replace_event(oldest, "drive", [exact])
+            # Repeated timestamps and tracks of one incident span many batches.
+            orthogonal = np.array([0, 1], dtype=np.float32).tobytes()
+            with index._connect() as connection:
+                connection.executemany(
+                    """insert into appearance_embeddings (
+                        event_id, camera_id, track_id, label, model_kind, model_fingerprint,
+                        embedding_size, embedding_blob, match_threshold, created_at
+                    ) values (?, 'foyer', ?, 'person', 'person', 'v1', 2, ?, 0.8, '2026-08-02')""",
+                    ((newer, track, orthogonal) for track in range(10_000)),
+                )
+            matches = index.matches(anchor, limit=1, start_at="2026-08-01", end_at="2026-08-02")
+            self.assertEqual([(row["event_id"], row["similarity"]) for row in matches], [(oldest, 1.0)])
+
+    def test_best_per_event_and_ties_are_independent_of_batch_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            index = AppearanceIndex(store.db_path)
+            anchor, first, second, third = (
+                store.add_event(camera, "motion", created_at="2026-08-01T12:00:00+00:00")["id"]
+                for camera in ("gate", "drive", "foyer", "garage")
+            )
+            exact = {
+                "model_kind": "person", "model_fingerprint": "v1", "label": "person",
+                "embedding": [1.0, 0.0], "created_at": "2026-08-01",
+            }
+            index.replace_event(anchor, "gate", [exact])
+            index.replace_event(first, "drive", [{**exact, "track_id": 1, "embedding": [0.0, 1.0]}])
+            index.replace_event(second, "foyer", [exact])
+            index.replace_event(third, "garage", [exact])
+            index.append_event(first, "drive", [
+                {**exact, "track_id": 2},
+                {**exact, "track_id": 3},
+                {**exact, "track_id": 4, "embedding": [1.0, 0.0, 0.0]},
+                {**exact, "track_id": 5, "created_at": "2026-08-02"},
+            ])
+            for size in (1, 2, 512):
+                with self.subTest(size=size), patch.object(index, "CANDIDATE_BATCH_SIZE", size):
+                    matches = index.matches(anchor, limit=2, end_at="2026-08-01")
+                    self.assertEqual([row["event_id"] for row in matches], [first, second])
+                    self.assertEqual(matches[0]["candidate_track_id"], 3)
+
+    def test_rounding_cannot_displace_a_stronger_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            index = AppearanceIndex(store.db_path)
+            anchor, near, exact = (
+                store.add_event(camera, "motion")["id"] for camera in ("gate", "drive", "foyer")
+            )
+            common = {
+                "model_kind": "person", "model_fingerprint": "v1", "label": "person",
+                "embedding": [1.0, 0.0], "match_threshold": 1.0,
+            }
+            index.replace_event(anchor, "gate", [common])
+            index.replace_event(near, "drive", [{**common, "embedding": [1.0, 0.005]}])
+            index.replace_event(exact, "foyer", [common])
+            self.assertEqual(index.matches(anchor, limit=1)[0]["event_id"], exact)
+
+    def test_matches_use_one_snapshot_while_a_writer_replaces_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            index = AppearanceIndex(store.db_path)
+            anchor = store.add_event("gate", "motion")["id"]
+            other = store.add_event("drive", "motion")["id"]
+            exact = {
+                "model_kind": "person", "model_fingerprint": "v1", "label": "person",
+                "embedding": [1.0, 0.0],
+            }
+            index.replace_event(anchor, "gate", [exact])
+            index.replace_event(other, "drive", [exact])
+
+            def replace_after_read(row):
+                if row["event_id"] == anchor:
+                    writer.submit(index.replace_event, other, "drive", [
+                        {**exact, "embedding": [0.0, 1.0]},
+                    ]).result(timeout=5)
+                return AppearanceIndex._vector(row)
+
+            with ThreadPoolExecutor(1) as writer, patch.object(index, "_vector", replace_after_read):
+                self.assertEqual(index.matches(anchor)[0]["similarity"], 1.0)
+            self.assertEqual(index.matches(anchor)[0]["similarity"], 0.0)
 
     def test_invalid_replacement_does_not_erase_a_valid_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
