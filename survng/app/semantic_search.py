@@ -179,8 +179,7 @@ class _SemanticVectorCache:
     vectors: np.ndarray
     captured: np.ndarray
     positions: dict[int, int]
-    signature: tuple[int, int]
-    expected_signature: tuple[int, int]
+    expected_signature: int
     built_monotonic: float
     horizon: str = ""
     window_days: int = 0
@@ -458,9 +457,6 @@ class SemanticIndex:
         # no longer wait in turn on the cache lock; these reads are large.
         self._scan_slots = threading.BoundedSemaphore(self.CONCURRENT_VECTOR_READS)
         self._scan_rows_per_second = self.SCAN_ROWS_PER_SECOND
-        # The calling thread's stop check, set by the service's own threads so
-        # a stop can abort the index's long reads on them (and nowhere else).
-        self._thread_stop = threading.local()
         self._coverage_lock = threading.Lock()
         self._coverage_cache: dict[
             tuple[str, str] | None, tuple[float, int, dict[str, int]]
@@ -629,6 +625,56 @@ class SemanticIndex:
                 )
             """)
 
+            # Optional projection, also opened directly by offline indexing tools.
+            # An existing generation starts implicitly at zero. Reopening requires
+            # neither a data rewrite nor an aggregate over historical vectors.
+            connection.execute("begin immediate")
+            self._install_generation_revisions(connection)
+
+    @staticmethod
+    def _install_generation_revisions(connection: sqlite3.Connection) -> None:
+        connection.execute("""
+            create table if not exists semantic_generation_revisions (
+                model_fingerprint text not null,
+                preprocessing_fingerprint text not null,
+                revision integer not null,
+                primary key (model_fingerprint, preprocessing_fingerprint)
+            ) without rowid
+        """)
+        # DML triggers see external writers and foreign-key cascades and are
+        # rolled back with the vectors. Never reset an emptied generation.
+        for operation, row, condition in (
+            ("insert", "new", ""),
+            ("delete", "old", ""),
+            ("update", "new", ""),
+            ("update", "old", "when old.model_fingerprint != new.model_fingerprint "
+             "or old.preprocessing_fingerprint != new.preprocessing_fingerprint"),
+        ):
+            connection.execute(f"""
+                create trigger if not exists semantic_revision_{operation}_{row}
+                after {operation} on semantic_embeddings {condition}
+                begin
+                    insert into semantic_generation_revisions values (
+                        {row}.model_fingerprint, {row}.preprocessing_fingerprint, 1
+                    ) on conflict do update set revision=revision+1;
+                end
+            """)
+        # SQLite's REPLACE can silently delete the row with an explicit id
+        # without invoking delete triggers. Invalidate its former generation too.
+        for command, clause in (("insert", "insert"), ("update", "update of id, rowid, oid, _rowid_")):
+            connection.execute(f"""
+                create trigger if not exists semantic_revision_replace_{command}
+                before {clause} on semantic_embeddings
+                begin
+                    insert into semantic_generation_revisions
+                        select model_fingerprint, preprocessing_fingerprint, 1
+                        from semantic_embeddings where id=new.id
+                        and (model_fingerprint != new.model_fingerprint
+                             or preprocessing_fingerprint != new.preprocessing_fingerprint)
+                        on conflict do update set revision=revision+1;
+                end
+            """)
+
     def upsert(
         self,
         evidence: Iterable[SemanticEvidence],
@@ -677,6 +723,7 @@ class SemanticIndex:
                                          (expected_observation["id"],)).fetchone()
                 if row is None or any(row[key] != expected_observation[key] for key in ("snapshot_path", "payload_json")):
                     return 0
+            before = self._generation_signature(connection, identity)
             connection.executemany(
                 """
                 insert into semantic_embeddings (
@@ -756,7 +803,8 @@ class SemanticIndex:
                      int(expected_event.get("evidence_revision") or 0), str(expected_event.get("snapshot_path") or ""),
                      receipt["plan_key"], json.dumps(receipt)),
                 )
-        self._record_cache_mutation(identity, mutation_event_ids)
+            after = self._generation_signature(connection, identity)
+        self._record_cache_mutation(identity, mutation_event_ids, transition=(before, after))
         if prepared or reconcile_sources:
             self._notify_write_listeners(identity, mutation_event_ids)
         return len(prepared)
@@ -776,92 +824,45 @@ class SemanticIndex:
     def _generation_signature(
         connection: sqlite3.Connection,
         identity: SemanticModelIdentity,
-    ) -> tuple[int, int]:
-        """Row count and newest id: a delete or insert by any connection.
-
-        Both come from the generation index. A rewrite in place keeps its id,
-        so this does not see it. This process publishes its own rewrites to
-        the cache with their events. The other writer,
-        scripts/build-semantic-index.py, rewrites the active generation only
-        when pointed at the active model, and then with the same vectors and
-        times; the rebuild every VECTOR_CACHE_MAX_AGE_SECONDS covers it.
-        Reading the newest write time as well took seconds on a large install,
-        since it is stored after each row's vector.
-        """
+    ) -> int:
+        """One keyed lookup in the same snapshot as the vector reads."""
         row = connection.execute(
-            """
-            select count(*) as row_count, coalesce(max(id), 0) as maximum_id
-            from semantic_embeddings
-            where model_fingerprint = ? and preprocessing_fingerprint = ?
-            """,
+            "select revision from semantic_generation_revisions "
+            "where model_fingerprint=? and preprocessing_fingerprint=?",
             (identity.model_fingerprint, identity.preprocessing_fingerprint),
         ).fetchone()
-        return (
-            int(row["row_count"] if row else 0),
-            int(row["maximum_id"] if row else 0),
-        )
-
-    def bind_thread_stop(self, should_stop: Callable[[], bool] | None) -> None:
-        """Let ``should_stop`` abort long index reads made on the calling thread."""
-        self._thread_stop.check = should_stop
+        return int(row[0]) if row else 0
 
     def _record_cache_mutation(
         self,
         identity: SemanticModelIdentity | None,
         event_ids: Iterable[int] = (),
         *,
-        force_rebuild: bool = False,
+        transition: tuple[int, int] | None = None,
     ) -> None:
-        """Publish an in-process semantic write to an already-loaded cache.
+        """Publish local changes after commit without re-reading a newer snapshot.
 
-        Called after the write commits: marking the events before it would let
-        a search reload them uncommitted and clear the mark. Until this runs, a
-        search sees the cache as it was. A row rewritten across the window's
-        start in that moment is missed by that search, not scored stale as a
-        whole-generation cache would; the next search has it.
+        Capture both revisions inside the writer transaction. An intervening
+        external write or out-of-order notification breaks the chain, so a
+        targeted refresh alone could miss changes. Rebuild on the next read.
         """
         with self._cache_lock:
             cache = self._vector_cache
             if cache is None or (identity is not None and cache.generation != identity.generation):
                 return
-        if identity is None:
-            with self._cache_lock:
-                if self._vector_cache is cache:
-                    cache.force_rebuild = True
-            return
-        # The signature is one statement that can take a while on a large
-        # install; a stop must not wait for it. The write itself is committed.
-        should_stop: Callable[[], bool] | None = getattr(self._thread_stop, "check", None)
-        try:
-            with self._connect() as connection:
-                if should_stop is not None:
-                    connection.set_progress_handler(lambda: int(should_stop()), 10_000)
-                try:
-                    signature = self._generation_signature(connection, identity)
-                finally:
-                    if should_stop is not None:
-                        connection.set_progress_handler(None, 0)
-        except sqlite3.OperationalError:
-            if should_stop is None or not should_stop():
-                raise
-            with self._cache_lock:
-                if self._vector_cache is cache:
-                    cache.force_rebuild = True
-            return
-        with self._cache_lock:
-            if self._vector_cache is not cache:
+            if transition is None or transition[0] != cache.expected_signature:
+                cache.force_rebuild = True
                 return
-            cache.expected_signature = signature
+            cache.expected_signature = transition[1]
             cache.dirty_event_ids.update(
                 int(event_id) for event_id in event_ids if int(event_id) > 0
             )
-            cache.force_rebuild = cache.force_rebuild or force_rebuild
 
     def _build_vector_cache_locked(
         self,
         connection: sqlite3.Connection,
         identity: SemanticModelIdentity,
-        signature: tuple[int, int],
+        signature: int,
         window_days: int | None = None,
     ) -> _SemanticVectorCache:
         if window_days is None:
@@ -894,16 +895,19 @@ class SemanticIndex:
                     "semantic generation exceeds the exact vector cache memory budget"
                 )
 
-        # Checked before any row reaches Python, since an install over the
-        # budget tries again every VECTOR_CACHE_RETRY_SECONDS. The generation's
-        # count is known; a window is counted only when the generation is over.
-        if horizon and signature[0] * row_bytes > self.VECTOR_CACHE_MAX_BYTES:
+        # Count only on a cold load, before allocating Python objects. A
+        # window only needs a second count if the whole generation won't fit.
+        generation_rows = int(connection.execute(
+            "select count(*) from semantic_embeddings where model_fingerprint=? "
+            "and preprocessing_fingerprint=?", parameters[:2],
+        ).fetchone()[0])
+        if horizon and generation_rows * row_bytes > self.VECTOR_CACHE_MAX_BYTES:
             row = connection.execute(
                 f"select count(*) from semantic_embeddings where {generation}", parameters,
             ).fetchone()
             check_budget(int(row[0] if row else 0))
         else:
-            check_budget(signature[0])
+            check_budget(generation_rows)
         # Ids first, from the generation index alone (a fraction of a second
         # on a live install). Sorting them here keeps the cache in id order
         # without an ORDER BY over the vectors: that made SQLite sort every
@@ -979,12 +983,11 @@ class SemanticIndex:
             vectors=vectors,
             captured=captured,
             positions=positions,
-            signature=signature,
             expected_signature=signature,
             built_monotonic=time.monotonic(),
             horizon=horizon,
             window_days=window_days,
-            older_rows=max(0, signature[0] - row_count) if horizon else 0,
+            older_rows=max(0, generation_rows - row_count) if horizon else 0,
         )
         self._vector_cache = cache
         self._vector_cache_error = ""
@@ -1086,8 +1089,6 @@ class SemanticIndex:
             if not rebuild:
                 if cache.dirty_event_ids:
                     self._refresh_cache_events_locked(connection, cache, identity)
-                cache.signature = signature
-                cache.expected_signature = signature
                 rebuild = cache.force_rebuild or len(cache.overrides) > self.VECTOR_CACHE_MAX_DELTA_ROWS
             if rebuild:
                 # Let go of the old arrays first, so a rebuild does not hold
@@ -1134,8 +1135,8 @@ class SemanticIndex:
     ) -> None:
         """Load the active generation's cached window without delaying application startup.
 
-        ``should_stop`` aborts the load between SQLite steps. The generation
-        signature alone can take a while on a large install, and shutdown
+        ``should_stop`` aborts the load between SQLite steps. On large installations
+        a cold load can take several seconds, and shutdown
         allows the backfill thread only a few seconds to stop.
         """
         with self._cache_lock, self._connect() as connection:
@@ -1997,8 +1998,7 @@ class SemanticIndex:
         if source.generation == target.generation:
             return 0
         with self._lock, self._connect() as connection:
-            before = connection.total_changes
-            connection.execute(
+            cursor = connection.execute(
                 """
                 insert into semantic_embeddings (
                     event_id, camera_id, captured_at, source_kind, source_key,
@@ -2026,9 +2026,9 @@ class SemanticIndex:
                     source.preprocessing_fingerprint,
                 ),
             )
-            written = connection.total_changes - before
+            written = cursor.rowcount  # Exclude trigger writes to the revision table.
         if written:
-            self._record_cache_mutation(target, force_rebuild=True)
+            self._record_cache_mutation(target)
         return written
 
     def event_indexed(self, event_id: int, identity: SemanticModelIdentity) -> bool:
@@ -2105,7 +2105,7 @@ class SemanticIndex:
             )
         deleted = max(0, int(cursor.rowcount or 0))
         if deleted:
-            self._record_cache_mutation(identity, force_rebuild=True)
+            self._record_cache_mutation(identity)
             # No event ids: every event of the generation may have lost vectors.
             self._notify_write_listeners(identity, ())
         return deleted
@@ -2139,7 +2139,7 @@ class SemanticIndex:
             connection.execute("delete from semantic_projection_receipts where event_id=?", (int(event_id),))
         deleted = max(0, int(cursor.rowcount or 0))
         if deleted:
-            self._record_cache_mutation(None, force_rebuild=True)
+            self._record_cache_mutation(None)
             self._notify_write_listeners(None, {int(event_id)})
         return deleted
 
@@ -2176,12 +2176,15 @@ class SemanticIndex:
                 int(row["id"]) for row in rows
                 if (str(row["observation_id"]), str(row["image_path"])) not in desired
             ]
+            if not retired:
+                return 0
+            before = self._generation_signature(connection, identity)
             connection.executemany(
                 "delete from semantic_embeddings where id=?", ((row_id,) for row_id in retired),
             )
-        if retired:
-            self._record_cache_mutation(identity, [event_id])
-            self._notify_write_listeners(identity, {event_id})
+            after = self._generation_signature(connection, identity)
+        self._record_cache_mutation(identity, [event_id], transition=(before, after))
+        self._notify_write_listeners(identity, {event_id})
         return len(retired)
 
     def indexed_event_ids(self) -> set[int]:
@@ -3623,7 +3626,6 @@ class SemanticSearchService(DisabledSemanticSearch):
         # must not change the index the running service uses. First, so this
         # service's loads are for its own window.
         self.index.set_cache_window_days(self.config.search_cache_days)
-        self.index.bind_thread_stop(self._stop.is_set)
         retry_seconds = SEMANTIC_WORKER_RETRY_INITIAL_SECONDS
         configured_device = str(self.config.device)
         target_device = configured_device
@@ -3788,7 +3790,6 @@ class SemanticSearchService(DisabledSemanticSearch):
 
     def _run_backfill(self, event_store: Any) -> None:
         """Retry transient failures and periodically revisit quarantined media."""
-        self.index.bind_thread_stop(self._stop.is_set)
         while not self._stop.is_set():
             try:
                 self._set_backfill_running(True)
@@ -4157,7 +4158,6 @@ class SemanticSearchService(DisabledSemanticSearch):
         )
 
     def _run(self) -> None:
-        self.index.bind_thread_stop(self._stop.is_set)
         while not self._stop.is_set():
             try:
                 priority, _sequence, event = self._queue.get(timeout=0.5)

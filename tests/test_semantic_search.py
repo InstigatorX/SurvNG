@@ -420,6 +420,98 @@ class SemanticIndexTest(unittest.TestCase):
         self.assertEqual(status["rows"], 1)
         self.assertEqual(status["delta_rows"], 1)
 
+    def test_external_in_place_update_is_not_hidden_by_local_refresh(self) -> None:
+        first = SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp")
+        second = SemanticEvidence(2, "gate", "now", "full_frame", "frame", "two.webp")
+        self.index.upsert([first, second], [[1, 0, 0], [0, 1, 0]], self.identity)
+        self.index.warm_search_cache(self.identity)
+        with sqlite3.connect(self.database_path) as other:
+            other.execute(
+                "update semantic_embeddings set embedding_blob=? where event_id=1",
+                (np.array([0, 0, 1], dtype=np.float16).tobytes(),),
+            )
+        self.index.upsert([second], [[1, 0, 0]], self.identity)
+        best = self.index.search([0, 0, 1], self.identity)[0]
+        self.assertEqual(best.event_id, 1)
+        self.assertAlmostEqual(best.score, 1.0, places=3)
+
+    def test_warm_validation_is_bounded_and_skips_embedding_scan(self) -> None:
+        self.index.upsert(
+            [SemanticEvidence(1, "gate", "now", "full_frame", str(i), "one.webp")
+             for i in range(2000)],
+            [[1, 0, 0]] * 2000, self.identity,
+        )
+        self.index.warm_search_cache(self.identity)
+        with self.index._connect() as connection:
+            # Even an indexed generation aggregate exceeds this budget.
+            connection.set_progress_handler(lambda: 1, 500)
+            try:
+                self.assertIsNotNone(self.index._vector_cache_locked(connection, self.identity))
+            finally:
+                connection.set_progress_handler(None, 0)
+
+    def test_revision_bootstrap_existing_generation_and_external_mutations(self) -> None:
+        row = SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp")
+        self.index.upsert([row], [[1, 0, 0]], self.identity)
+        with self.index._connect() as conn:
+            # Simulate a populated v2.1 index from before revision tracking.
+            for trigger in conn.execute(
+                "select name from sqlite_schema where type='trigger' and name like 'semantic_revision_%'"
+            ).fetchall():
+                conn.execute(f"drop trigger {trigger[0]}")
+            conn.execute("drop table semantic_generation_revisions")
+        self.index = SemanticIndex(self.database_path)
+        self.assertEqual(self.index.search([1, 0, 0], self.identity)[0].score, 1.0)
+        other = SemanticModelIdentity("test", "model-a", "prep-b", 3)
+        with self.index._connect() as conn:
+            def revisions():
+                return tuple(self.index._generation_signature(conn, key)
+                             for key in (self.identity, other))
+
+            self.assertEqual(revisions(), (0, 0))
+            conn.execute("update semantic_embeddings set preprocessing_fingerprint='prep-b'")
+            self.assertEqual(revisions(), (1, 1))
+            conn.rollback()
+            self.assertEqual(revisions(), (0, 0))
+            conn.execute("update semantic_embeddings set preprocessing_fingerprint='prep-b'")
+            conn.commit()
+            self.assertEqual(self.index.search([1, 0, 0], self.identity), [])
+            self.assertEqual(self.index.search([1, 0, 0], other)[0].event_id, 1)
+            conn.execute("delete from events where id=1")
+            self.assertEqual(revisions(), (1, 2))
+        self.index = SemanticIndex(self.database_path)
+        with self.index._connect() as conn:
+            self.assertEqual(self.index._generation_signature(conn, other), 2)
+
+    def test_external_replace_with_explicit_id_invalidates_both_generations(self) -> None:
+        row = SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp")
+        self.index.upsert([row], [[1, 0, 0]], self.identity)
+        other = SemanticModelIdentity("test", "model-b", "prep-a", 3)
+        with self.index._connect() as conn:
+            conn.execute("pragma recursive_triggers=off")
+            columns = [r[1] for r in conn.execute("pragma table_info(semantic_embeddings)")]
+            values = ["'model-b'" if col == "model_fingerprint" else col for col in columns]
+            conn.execute(f"insert or replace into semantic_embeddings select {','.join(values)} "
+                         "from semantic_embeddings")
+            self.assertEqual(self.index._generation_signature(conn, self.identity), 2)
+            self.assertEqual(self.index._generation_signature(conn, other), 1)
+            conn.execute(
+                "insert into semantic_embeddings select "
+                + ", ".join("id+1" if col == "id" else "'model-a'" if col == "model_fingerprint" else col
+                            for col in columns)
+                + " from semantic_embeddings"
+            )
+            for key in ("id", "rowid", "oid", "_rowid_"):
+                with self.subTest(key=key):
+                    conn.execute("savepoint replace_key")
+                    try:
+                        conn.execute(f"update or replace semantic_embeddings set {key}=1 where id=2")
+                        self.assertEqual(self.index._generation_signature(conn, self.identity), 4)
+                        self.assertEqual(self.index._generation_signature(conn, other), 2)
+                    finally:
+                        conn.execute("rollback to replace_key")
+                        conn.execute("release replace_key")
+
     def test_external_retention_delete_rebuilds_the_vector_cache(self) -> None:
         evidence = [
             SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp"),
@@ -1214,8 +1306,6 @@ class SemanticIndexTest(unittest.TestCase):
             service._run_backfill(object())
 
         warm.assert_called_once_with(self.identity, should_stop=service._stop.is_set)
-        # The backfill thread's long index reads stop with the service.
-        self.assertEqual(service.index._thread_stop.check, service._stop.is_set)
         self.assertEqual(observed, [True])
         self.assertFalse(service.status()["backfill_active"])
 
@@ -1406,8 +1496,7 @@ class SemanticIndexTest(unittest.TestCase):
             service._backfill(Store())
 
     def test_stop_aborts_a_slow_cache_warm_without_disabling_the_cache(self) -> None:
-        # On a large install the generation signature alone takes seconds,
-        # longer than shutdown waits for the backfill thread.
+        # Even the first database read on the warm-up path must be cancellable.
         stop = threading.Event()
         started = threading.Event()
 
@@ -1443,45 +1532,26 @@ class SemanticIndexTest(unittest.TestCase):
         cache = SimpleNamespace(
             generation=self.identity.generation,
             force_rebuild=False,
-            expected_signature=(0, 0),
+            expected_signature=0,
             dirty_event_ids=set(),
             window_days=0,
         )
         self.index._vector_cache = cache
         return cache
 
-    def test_stop_aborts_the_signature_read_after_a_semantic_write(self) -> None:
-        # The worker records each write in the loaded cache by re-reading the
-        # generation signature, the same multi-second statement as the warm-up.
+    def test_publish_local_changes_needs_no_post_commit_read(self) -> None:
+        # No unbounded, interruptible post-commit signature read remains.
         cache = self._loaded_cache()
-        stop = threading.Event()
-
-        def slow_signature(connection: sqlite3.Connection, _identity: object) -> object:
-            stop.set()
-            connection.execute(
-                "with recursive n(x) as (select 1 union all select x + 1 from n "
-                "where x < 30000000) select count(*) from n"
-            ).fetchone()
-            raise AssertionError("the signature query was not interrupted")
-
-        self.index.bind_thread_stop(stop.is_set)
-        try:
-            with patch.object(SemanticIndex, "_generation_signature", side_effect=slow_signature):
-                started = time.monotonic()
-                self.index._record_cache_mutation(self.identity, [1])
-        finally:
-            self.index.bind_thread_stop(None)
-
-        self.assertLess(time.monotonic() - started, 1.0)
-        self.assertTrue(cache.force_rebuild)  # the committed write is picked up by a rebuild
-
-    def test_signature_read_after_a_write_is_unchanged_without_a_bound_stop(self) -> None:
-        cache = self._loaded_cache()
-        with patch.object(SemanticIndex, "_generation_signature", return_value=(3, 9)):
-            self.index._record_cache_mutation(self.identity, [1, 2])
-        self.assertEqual(cache.expected_signature, (3, 9))
+        with patch.object(self.index, "_connect", side_effect=AssertionError("extra read")):
+            self.index._record_cache_mutation(self.identity, [1, 2], transition=(0, 2))
+        self.assertEqual(cache.expected_signature, 2)
         self.assertEqual(cache.dirty_event_ids, {1, 2})
         self.assertFalse(cache.force_rebuild)
+
+    def test_discontinuous_local_changes_force_rebuild(self) -> None:
+        cache = self._loaded_cache()
+        self.index._record_cache_mutation(self.identity, [1], transition=(1, 2))
+        self.assertTrue(cache.force_rebuild)
 
     def test_stop_during_an_in_place_refresh_forces_the_next_load_to_rebuild(self) -> None:
         import time as clock
@@ -1499,7 +1569,7 @@ class SemanticIndexTest(unittest.TestCase):
             raise sqlite3.OperationalError("interrupted")
 
         with (
-            patch.object(SemanticIndex, "_generation_signature", return_value=(0, 0)),
+            patch.object(SemanticIndex, "_generation_signature", return_value=0),
             patch.object(self.index, "_refresh_cache_events_locked", side_effect=interrupted),
         ):
             self.index.warm_search_cache(self.identity, should_stop=stop.is_set)
@@ -2036,16 +2106,22 @@ class SemanticCacheWindowTest(unittest.TestCase):
         self.index.set_cache_window_days(30)
         self._ranked()
         with self.index._connect() as connection:
+            connection.execute("begin immediate")
+            before = self.index._generation_signature(connection, self.identity)
             connection.execute("update semantic_embeddings set embedding_blob=x'00' where event_id=2")
-        self.index._record_cache_mutation(self.identity, [2])
+            after = self.index._generation_signature(connection, self.identity)
+        self.index._record_cache_mutation(self.identity, [2], transition=(before, after))
         self.assertNotIn(2, [event_id for event_id, _score in self._ranked()])
 
     def test_an_unusable_row_that_was_never_loaded_does_not_rebuild(self) -> None:
         self.index.set_cache_window_days(30)
         self._ranked()
         with self.index._connect() as connection:
+            connection.execute("begin immediate")
+            before = self.index._generation_signature(connection, self.identity)
             connection.execute("update semantic_embeddings set embedding_blob=x'00' where event_id=1")
-        self.index._record_cache_mutation(self.identity, [1])
+            after = self.index._generation_signature(connection, self.identity)
+        self.index._record_cache_mutation(self.identity, [1], transition=(before, after))
         with patch.object(
             self.index, "_build_vector_cache_locked", wraps=self.index._build_vector_cache_locked,
         ) as build:
