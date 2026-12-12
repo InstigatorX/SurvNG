@@ -41,11 +41,12 @@ class _OptionalObjectRoute:
     worker: _InferenceWorker | None = None
 
     def reserve(self, occupied: set[_InferenceWorker]) -> bool:
-        while self.candidates:
-            candidate = self.candidates.pop(0)
+        # Busy peers remain eligible if this attempt fails. Only remove
+        # the peer actually reserved, so each worker is tried at most once.
+        for index, candidate in enumerate(self.candidates):
             if candidate not in occupied:
                 occupied.add(candidate)
-                self.worker = candidate
+                self.worker = self.candidates.pop(index)
                 return True
         return False
 

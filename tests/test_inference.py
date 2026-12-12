@@ -395,6 +395,34 @@ class InferenceSupervisorTest(unittest.TestCase):
                 supervisor._device_accepting = True
         self.assertEqual(supervisor.workload_status()["optional_active"], 0)
 
+    def test_tracking_failover_rechecks_a_previously_busy_peer(self) -> None:
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        for free_on_failure in (True, False):
+            with self.subTest(free_on_failure=free_on_failure):
+                supervisor = InferenceSupervisor(DetectorConfig(object_worker_count=3))
+                self.addCleanup(supervisor.stop)
+                reserved, healthy, unloaded = supervisor._object_workers
+                reserved.request = Mock()
+                healthy.request = Mock(return_value=[{"label": "person"}])
+                occupied = supervisor._optional_object_workers
+                occupied.add(healthy)
+
+                def unavailable(*args, **kwargs):
+                    if free_on_failure:
+                        occupied.remove(healthy)
+                    return [{"status": "detector_unavailable"}]
+
+                unloaded.request = Mock(side_effect=unavailable)
+                result = supervisor.detect_tracking(frame)
+                if free_on_failure:
+                    self.assertEqual(result, [{"label": "person"}])
+                else:
+                    self.assertEqual(result[0]["status"], "inference_deferred")
+                self.assertEqual(healthy.request.call_count, int(free_on_failure))
+                reserved.request.assert_not_called()
+                self.assertEqual(occupied, set() if free_on_failure else {healthy})
+                self.assertEqual(supervisor.workload_status()["optional_active"], 0)
+
     def test_optional_capacity_matches_eligible_workers(self) -> None:
         from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
         frame = np.zeros((8, 8, 3), dtype=np.uint8)
