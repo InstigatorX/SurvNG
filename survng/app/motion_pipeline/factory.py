@@ -4,8 +4,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from .contracts import MotionPipelineObserver, MotionStage
-from .pipeline import MotionErrorPolicy, MotionPipeline
+from .contracts import MotionPipelineObserver, MotionStage, NullMotionPipelineObserver
+from .pipeline import LoggingMotionPipelineObserver, MotionErrorPolicy, MotionPipeline
 from .registry import (
     MotionStageDependencies,
     MotionStageRegistration,
@@ -179,7 +179,8 @@ class MotionPipelineFactory:
             else:
                 execution_groups.append([len(stages) - 1])
             current_parallel_group = parallel_group
-        missing_outputs = set(required_artifacts) - available_artifacts
+        required_artifacts = frozenset(required_artifacts)
+        missing_outputs = required_artifacts - available_artifacts
         if missing_outputs:
             raise ValueError(
                 "motion pipeline does not provide required artifacts: "
@@ -303,6 +304,14 @@ class MotionPipelineFactory:
                 for stage, kinds in zip(stages, effective_observation_kinds, strict=True)
             },
             requires_observation_kind=requires_observation_kind,
+            background_image_required=(
+                "background_image" in required_artifacts
+                or any("background_image" in stage.requires for stage in registrations)
+                # An arbitrary observer may inspect any advertised artifact.
+                or type(self.observer) not in (
+                    type(None), NullMotionPipelineObserver, LoggingMotionPipelineObserver,
+                )
+            ),
             continuous_analysis=any(
                 registration.continuous_analysis
                 for registration in registrations

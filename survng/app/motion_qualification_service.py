@@ -33,11 +33,6 @@ class MotionQualificationState(Protocol):
 class MotionSampleSource(Protocol):
     def samples_since(self, captured_at: float) -> list[tuple[float, np.ndarray]]: ...
 
-    def qualification_results_since(
-        self,
-        captured_at: float,
-    ) -> list[tuple[float, MotionQualificationResult]]: ...
-
 
 class MotionQualificationService:
     """Own qualification configuration, pipeline execution, and fusion state."""
@@ -492,10 +487,19 @@ class MotionQualificationService:
         evaluated_windows: set[tuple[float, ...]] = set()
         samples: list[tuple[float, np.ndarray]] = []
         result_source = getattr(sample_source, "qualification_results_since", None)
+        # A continuous worker can be between samples or waiting for a limiter
+        # slot. Its empty result list is pending, never a request to replay a
+        # grayscale window on the decision thread. Only offline providers and
+        # graphs without continuous analysis need isolated replay.
+        continuous = callable(result_source) and self.continuous_primary_required()
         while not self.stop_event.is_set():
-            computed: list[tuple[float, MotionQualificationResult]] = []
-            if callable(result_source):
-                computed = result_source(received_at)
+            if continuous:
+                try:
+                    computed = result_source(received_at)
+                except Exception as error:
+                    return self.validation_fail_open_result(
+                        "continuous motion results", error
+                    ), self._diagnostics(received_at, event_epoch, len(evaluated_windows))
                 for result_at, result in computed:
                     key = (round(float(result_at), 3),)
                     if key in evaluated_windows:
@@ -511,16 +515,11 @@ class MotionQualificationService:
                         ), self._diagnostics(
                             received_at, event_epoch, len(evaluated_windows)
                         )
-            samples = sample_source.samples_since(
-                anchor - self.config.window_seconds
-            )
-            # Production supplies results from its continuously advancing EMA
-            # runtime. The clean-runtime replay is retained for deterministic
-            # tools and alternate sample providers only.
-            replay_indices = (
-                range(3, len(samples)) if not computed else ()
-            )
-            for end_index in replay_indices:
+            else:
+                samples = sample_source.samples_since(
+                    anchor - self.config.window_seconds
+                )
+            for end_index in range(3, len(samples)):
                 window_end = samples[end_index][0]
                 if window_end < received_at:
                     continue
@@ -664,6 +663,7 @@ class MotionQualificationService:
                 "sensitivity": sensitivity,
                 "stationary_object_tolerance": self.stationary_object_tolerance(),
                 "illumination_filter_enabled": self.illumination_filter_enabled(),
+                "materialize_background_image": capture_debug or pipeline.background_image_required,
                 "frame_width": frame_width,
                 **(
                     {"history_started_at": float(history_started_at)}

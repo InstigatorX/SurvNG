@@ -310,6 +310,7 @@ class CameraWorker:
         load_ema_route_candidates: (
             Callable[[str, float, float], list[tuple[float, dict[str, Any]]]] | None
         ) = None,
+        is_route_target: Callable[[str], bool] | None = None,
     ) -> None:
         self.camera = camera
         self.storage_dir = storage_dir
@@ -573,6 +574,7 @@ class CameraWorker:
             route_watch=route_detection_watch,
             record_ema_candidate=record_ema_route_candidate,
             load_ema_candidates=load_ema_route_candidates,
+            is_route_target=is_route_target,
         )
         self.lifecycle = CameraLifecycleService(
             camera_id=camera.id,

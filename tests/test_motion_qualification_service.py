@@ -1,14 +1,27 @@
 from __future__ import annotations
 
 import threading
-from unittest.mock import Mock
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 
 from survng.app.config import CameraConfig, DetectionZone, MotionQualificationConfig
 from survng.app.motion import MotionQualificationResult
-from survng.app.motion_pipeline import MotionDebugSnapshotStore
+from survng.app.motion_pipeline import (
+    MotionContext,
+    MotionDebugSnapshotStore,
+    MotionPipelineFactory,
+    MotionScoring,
+    MotionStageConfig,
+    MotionStageRegistration,
+    adaptive_motion_stage_configs,
+    build_builtin_motion_registry,
+)
+from survng.app.motion_pipeline.adaptive_stages import IlluminationChangeFilterStage
+from survng.app.motion_pipeline.runtime import MotionRuntimeState
 from survng.app.motion_qualification_service import (
     MotionQualificationService,
 )
@@ -241,3 +254,107 @@ def test_cached_derivatives_reach_matching_configured_preprocessor() -> None:
     context = service.qualification_pipeline.process.call_args.args[0]
     assert context.processed_frame_history == tuple(cached)
     assert context.processed_frame is cached[-1]
+
+
+def test_pending_continuous_result_keeps_color_illumination_verdict() -> None:
+    service = _service(config=MotionQualificationConfig(
+        post_trigger_seconds=0.5, illumination_filter_enabled=True,
+    ))
+    base = np.random.default_rng(7).integers(35, 220, (90, 160, 1), dtype=np.uint8)
+    colors = tuple(
+        np.repeat((base * brightness).astype(np.uint8), 3, axis=2)
+        for brightness in (1.0, 0.62, 0.42)
+    )
+    mask = np.full(base.shape[:2], 255, dtype=np.uint8)
+    context = MotionContext(
+        camera_id="gate", captured_at=100.6, original_frame=colors[-1],
+        frame_history=colors, motion_mask_history=(mask, mask),
+        configuration={"illumination_filter_enabled": True},
+        runtime=MotionRuntimeState(camera_id="gate"),
+        scoring=MotionScoring(True, 0.82, 0.48, "qualified", 3),
+    )
+    scoring = IlluminationChangeFilterStage("illumination").process(context).scoring
+    assert scoring.reason == "illumination_change"
+    rejected = MotionQualificationResult(
+        scoring.accepted, scoring.score, scoring.threshold, scoring.reason,
+        scoring.frame_count, scoring.features,
+    )
+    source = Mock()
+    source.samples_since.return_value = [
+        (99.0 + i * 0.2, colors[min(i, 2)][:, :, 0]) for i in range(8)
+    ]
+    source.qualification_results_since.side_effect = (
+        lambda _: [] if source.qualification_results_since.call_count == 1 else [(100.6, rejected)]
+    )
+    with (
+        patch.object(service, "run_pipeline", return_value=MotionQualificationResult(
+            True, 0.82, 0.48, "qualified", 8, {},
+        )) as replay,
+        patch.object(service, "with_source_evidence", side_effect=lambda result, *_: result),
+    ):
+        result, diagnostics = service.qualify_burst(
+            datetime.fromtimestamp(100.01, timezone.utc), 100.01, "balanced", source,
+        )
+    assert result == rejected
+    assert diagnostics["windows_evaluated"] == 1
+    replay.assert_not_called()
+    source.samples_since.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_continuous_unavailable_fails_open_without_replay(failure: bool) -> None:
+    service = _service(config=MotionQualificationConfig(post_trigger_seconds=0.5))
+    source = Mock()
+    if failure:
+        source.qualification_results_since.side_effect = RuntimeError("worker unavailable")
+    else:
+        source.qualification_results_since.return_value = []
+    source.samples_since.return_value = []
+    with (
+        patch.object(service, "run_pipeline") as replay,
+        patch.object(service, "with_source_evidence", side_effect=lambda result, *_: result),
+    ):
+        result, diagnostics = service.qualify_burst(
+            datetime.fromtimestamp(100.01, timezone.utc), 100.01, "balanced", source,
+        )
+    assert result.accepted
+    assert result.reason == ("validation_unavailable_fail_open" if failure else "insufficient_frames")
+    assert diagnostics["windows_evaluated"] == 0
+    if failure:
+        source.qualification_results_since.assert_called_once()
+    else:
+        assert 2 <= source.qualification_results_since.call_count <= 4
+    source.samples_since.assert_not_called()
+    replay.assert_not_called()
+
+
+@pytest.mark.parametrize("debug,custom", [(False, False), (True, False), (False, True)])
+def test_background_image_only_for_debug_or_declared_consumer(debug: bool, custom: bool) -> None:
+    service = _service()
+    registry = build_builtin_motion_registry()
+    stages = adaptive_motion_stage_configs()
+    consumed = []
+
+    def consume(context: MotionContext) -> MotionContext:
+        consumed.append(context.background_image)
+        return context
+
+    if custom:
+        registry.register(MotionStageRegistration(
+            implementation="consume_background",
+            builder=lambda stage_id, *_: SimpleNamespace(stage_id=stage_id, process=consume),
+            requires=frozenset({"background_image"}),
+        ))
+        stages.append(MotionStageConfig("consumer", "consume_background"))
+    pipeline = MotionPipelineFactory(registry).create("gate", stages)
+    service.qualification_pipeline = pipeline
+    frames = [np.full((40, 60), i, dtype=np.uint8) for i in (30, 35)]
+    try:
+        with patch.object(pipeline, "process", wraps=pipeline.process) as process:
+            service.run_pipeline(frames, "balanced", 100.0, isolated=False, capture_debug=debug)
+        context = process.call_args.args[0]
+        assert (context.background_image is not None) == (debug or custom)
+        if custom:
+            assert consumed[0] is context.background_image
+    finally:
+        pipeline.close()

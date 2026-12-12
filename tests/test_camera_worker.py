@@ -2078,7 +2078,7 @@ class CameraWorkerTest(unittest.TestCase):
                     datetime.fromtimestamp(received_at, timezone.utc),
                     received_at,
                     "balanced",
-                    worker.motion_analysis,
+                    SimpleNamespace(samples_since=worker.motion_analysis.samples_since),
                 )
 
             self.assertTrue(result.accepted)
@@ -3304,7 +3304,7 @@ class CameraWorkerTest(unittest.TestCase):
                 datetime.fromtimestamp(received_at, timezone.utc),
                 received_at,
                 "balanced",
-                worker.motion_analysis,
+                SimpleNamespace(samples_since=worker.motion_analysis.samples_since),
             )
 
             self.assertTrue(result.accepted)

@@ -66,7 +66,7 @@ class RouteDetectionWatch:
         maximum_route_hops: int = 16,
     ) -> None:
         self._lock = threading.Lock()
-        self._routes = tuple(route for route in routes if route.enabled)
+        self._set_routes(routes)
         self._maximum_watches = max(16, int(maximum_watches))
         self._maximum_route_hops = max(1, int(maximum_route_hops))
         self._watches: list[DetectionWatch] = []
@@ -82,9 +82,21 @@ class RouteDetectionWatch:
             "hop_limit_reached": 0,
         }
 
+    def _set_routes(self, routes: Iterable[CameraTransitionRoute]) -> None:
+        self._routes = tuple(route for route in routes if route.enabled)
+        self._inbound_targets = frozenset(
+            {route.to_camera for route in self._routes}
+            | {route.from_camera for route in self._routes if route.bidirectional}
+        )
+
+    def is_inbound_target(self, camera_id: str) -> bool:
+        """Keep pre-roll for configured targets even before a watch opens."""
+        with self._lock:
+            return camera_id in self._inbound_targets
+
     def reconfigure(self, routes: Iterable[CameraTransitionRoute]) -> None:
         with self._lock:
-            self._routes = tuple(route for route in routes if route.enabled)
+            self._set_routes(routes)
             self._watches.clear()
             self._observed_events.clear()
             self._observed_order.clear()

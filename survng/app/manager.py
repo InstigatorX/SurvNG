@@ -786,6 +786,7 @@ class AppManager:
                 route_target_admitted=self._route_target_admitted,
                 record_ema_route_candidate=self.ema_route_candidates.submit,
                 load_ema_route_candidates=self.ema_route_candidates.between,
+                is_route_target=self.detection_watch.is_inbound_target,
             )
         except BaseException:
             for pipeline in reversed(pipelines):
