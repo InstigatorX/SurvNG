@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Body, Query, Request
 from .event_store.scenes import SceneConflict, filter_values
 from .image_cache import image_version, revalidated_image_response
 from .incident_utils import snapshot_media_type
+from .incident_priority_routes import IncidentPriority, register_priority_rule_routes
 
 from .audit_ai import ai_provider_configured, motion_audit_interpretation
 from .cross_camera_trace import build_cross_camera_trace
@@ -257,11 +258,12 @@ class IncidentQueryService:
         gap_seconds: int,
         event_type: str,
         camera_id: str = "",
+        priority: str = "",
         object_label: str = "",
         zone: str = "",
     ) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
         page = manager.events.list_scene_incident_cards(limit=limit+1, offset=offset,
-            event_type=event_type, camera_id=camera_id, object_label=object_label, zone=zone)
+            event_type=event_type, camera_id=camera_id, object_label=object_label, zone=zone, priority=priority)
         # Facets are scalar metadata; unmatched frame histories are never hydrated.
         facets = manager.events.scene_incident_facets()
         return page[:limit], len(page)>limit, [facets]
@@ -396,6 +398,7 @@ class IncidentQueryService:
         *,
         event_type: str = "object",
         camera_id: str = "",
+        priority: str = "",
         object_label: str = "",
         zone: str = "",
         limit: int = 18,
@@ -414,6 +417,7 @@ class IncidentQueryService:
             camera_id=camera_id,
             object_label=object_label,
             zone=zone,
+            priority=priority,
         )
         facets = {
             "camera_ids": sorted(
@@ -491,6 +495,7 @@ class IncidentQueryService:
         day: str = "",
         time_zone: str = "America/New_York",
         camera_id: str = "",
+        priority: str = "",
         event_type: str = "motion",
         object_label: str = "",
         zone: str = "",
@@ -512,6 +517,8 @@ class IncidentQueryService:
         ranged = bool(start_day or end_day)
         bounds = {"start_epoch":day_start.timestamp(), "end_epoch":day_end.timestamp()}
         filters = {**bounds, "event_type":event_type, "camera_id":camera_id, "object_label":object_label, "zone":zone}
+        if priority:
+            filters["priority"] = priority
         if math.isfinite(min_confidence) and min_confidence > 0:
             filters["min_confidence"] = min(float(min_confidence), 1.0)
         if review in {"reviewed", "unreviewed"}:
@@ -589,6 +596,7 @@ class IncidentQueryService:
         end_day: str = "",
         time_zone: str = "America/New_York",
         camera_id: str = "",
+        priority: str = "",
         object_label: str = "",
         object_class: str = "",
     ) -> dict[str, Any]:
@@ -603,6 +611,8 @@ class IncidentQueryService:
             raise HTTPException(status_code=422, detail=f"at most {MAX_OBJECT_CLASS_VALUES} object_class values")
         filters = {"start_epoch": day_start.timestamp(), "end_epoch": day_end.timestamp(),
                    "camera_id": camera_id, "object_label": object_label, "object_class": object_class}
+        if priority:
+            filters["priority"] = priority
         people: set[int] = set()
         cursor = 0
         complete = True
@@ -631,6 +641,7 @@ class IncidentQueryService:
         day: str = "",
         time_zone: str = "America/New_York",
         camera_id: str = "",
+        priority: str = "",
         event_type: str = "object",
         object_label: str = "",
         zone: str = "",
@@ -642,7 +653,7 @@ class IncidentQueryService:
         day_end = day_start + timedelta(days=1)
         queue = manager.events.incident_review_queue(
             start_epoch=day_start.timestamp(), end_epoch=day_end.timestamp(), camera_id=camera_id,
-            event_type=event_type, object_label=object_label, zone=zone)
+            event_type=event_type, object_label=object_label, zone=zone, priority=priority)
         return {**queue, "day": day, "time_zone": time_zone}
 
     @staticmethod
@@ -845,6 +856,8 @@ def create_incident_query_router(
         ) as active_manager:
             return operation(active_manager)
 
+    register_priority_rule_routes(router, with_manager)
+
     @router.get("/api/events")
     def events(limit: int = 100) -> list[dict[str, Any]]:
         return with_manager(lambda active: service.events(active, limit))
@@ -877,12 +890,14 @@ def create_incident_query_router(
         limit: int = 18,
         offset: int = 0,
         gap_seconds: int = DEFAULT_INCIDENT_GAP_SECONDS,
+        priority: IncidentPriority | None = None,
     ) -> dict[str, Any]:
         return with_manager(
             lambda active: service.feed(
                 active,
                 event_type=event_type,
                 camera_id=camera_id,
+                priority=priority or "",
                 object_label=object_label,
                 zone=zone,
                 limit=limit,
@@ -921,6 +936,7 @@ def create_incident_query_router(
         object_class: str = "",
         start_day: str = "",
         end_day: str = "",
+        priority: IncidentPriority | None = None,
     ) -> dict[str, Any]:
         return with_manager(
             lambda active: service.search(
@@ -930,6 +946,7 @@ def create_incident_query_router(
                 end_day=end_day,
                 time_zone=time_zone,
                 camera_id=camera_id,
+                priority=priority or "",
                 event_type=event_type,
                 object_label=object_label,
                 zone=zone,
@@ -953,10 +970,11 @@ def create_incident_query_router(
         camera_id: str = "",
         object_label: str = "",
         object_class: str = "",
+        priority: IncidentPriority | None = None,
     ) -> dict[str, Any]:
         return with_manager(lambda active: service.people_facet(
             active, day=day, start_day=start_day, end_day=end_day, time_zone=time_zone,
-            camera_id=camera_id, object_label=object_label, object_class=object_class))
+            camera_id=camera_id, priority=priority or "", object_label=object_label, object_class=object_class))
 
     @router.get("/api/incidents/review-queue")
     def incident_review_queue(
@@ -966,9 +984,10 @@ def create_incident_query_router(
         event_type: str = "object",
         object_label: str = "",
         zone: str = "",
+        priority: IncidentPriority | None = None,
     ) -> dict[str, Any]:
         return with_manager(lambda active: service.review_queue(
-            active, day=day, time_zone=time_zone, camera_id=camera_id,
+            active, day=day, time_zone=time_zone, camera_id=camera_id, priority=priority or "",
             event_type=event_type, object_label=object_label, zone=zone))
 
     @router.get("/api/incidents/activity")

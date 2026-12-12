@@ -12,6 +12,9 @@ import {
 } from "../incidentStory.mjs";
 import { IncidentRecordingPlayer } from "./IncidentRecordingPlayer.jsx";
 import { ReplayAnalysisControls, ReplayAnalysisStats } from "./IncidentReplayAnalysis.jsx";
+import { PriorityBadge } from "./PriorityBadge.jsx";
+import { PriorityExplanation, PriorityRulesDialog } from "./IncidentPriority.jsx";
+import { sightingRuleSeed } from "../incidentPriority.mjs";
 import { IncidentAiReview } from "./IncidentAiReview.jsx";
 import { IncidentSections } from "./IncidentSections.jsx";
 import { IncidentTechnicalDetails } from "./IncidentTechnicalDetails.jsx";
@@ -166,7 +169,8 @@ function SmoothAside({ children, ...props }) {
   return <aside ref={aside} {...props}>{children}</aside>;
 }
 
-function SightingDetails({ incident, object, objects, cameraName, timeZone, frameCamera, canCorrect, similarRequest, onOpenEvent, onCorrected }) {
+function SightingDetails({ incident, object, objects, cameraName, timeZone, frameCamera, canCorrect, similarRequest, onOpenEvent, onCorrected, onSetPriority }) {
+  const ruleSeed = canCorrect ? sightingRuleSeed(incident, object, frameCamera) : null;
   const findSimilar = similarRequest?.objectId === object.id ? similarRequest : null;
   const [correcting, setCorrecting] = useState(object.kind === "uncertain" && !findSimilar);
   const content = useRef(null);
@@ -206,7 +210,7 @@ function SightingDetails({ incident, object, objects, cameraName, timeZone, fram
         ? <CorrectPanel incident={incident} object={object} objects={objects} cameraName={cameraName} timeZone={timeZone}
           canCorrect={canCorrect} onCorrected={onCorrected} onDone={() => switchView(false)} />
         : <PathPanel object={object} cameraName={cameraName} timeZone={timeZone} activeCameraId={frameCamera} canCorrect={canCorrect}
-          similarRequest={findSimilar} onCorrect={() => switchView(true)} onOpenEvent={onOpenEvent} />}
+          similarRequest={findSimilar} onSetPriority={ruleSeed ? () => onSetPriority(ruleSeed) : null} onCorrect={() => switchView(true)} onOpenEvent={onOpenEvent} />}
     </SmoothAside>
   </div>;
 }
@@ -265,6 +269,8 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const [notice, setNotice] = useState(null);
   const [queue, setQueue] = useState(null);
   const [queueRevision, setQueueRevision] = useState(0);
+  const [showPriority, setShowPriority] = useState(false);
+  const [ruleSeed, setRuleSeed] = useState(null);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [reviewError, setReviewError] = useState("");
   const [selectedFrame, setSelectedFrame] = useState(null);
@@ -304,7 +310,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
     setSelectedId(null); setExpandedSection("ai-review"); setCursor(null); setPlayback(null); setNotice(null); setReviewError(""); setSelectedFrame(null);
     setFaceNames([]);
     setFaceObjects({}); // the next incident's faces are looked up afresh
-    setSimilarRequest(null); setImageSize(null);
+    setSimilarRequest(null); setImageSize(null); setShowPriority(false); setRuleSeed(null);
   }, [currentId]);
 
   useEffect(() => {
@@ -466,7 +472,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   reviewRef.current = review;
   const keyHandler = useRef(null);
   keyHandler.current = (event) => {
-    if (!review) return;
+    if (!review || ruleSeed || showPriority) return;
     const action = reviewKeyAction(event);
     if (!action) return;
     event.preventDefault();
@@ -763,6 +769,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                 <p className="story-meta">
                   <time dateTime={incident.start_at}>{formatTimeOnly(startEpoch, zone)}</time> – <time dateTime={incident.end_at}>{formatTimeOnly(endEpoch, zone)}</time>
                   <span>· {formatSpan(endEpoch - startEpoch)}{cameraCount > 1 ? ` · ${cameraCount} cameras` : ""}</span>
+                  <PriorityBadge incident={incident} onExplain={() => setShowPriority(true)} />
                   {ongoing ? <span className="story-status">Ongoing</span> : null}
                   <span role="status" className={titleResult?.message || titleResult?.loading ? "story-ai-note" : "sr-only"}>
                     {titleResult?.message || (titleResult?.loading ? "Generating AI title…" : providerTitle ? `AI title generated: ${providerTitle}` : "")}
@@ -863,7 +870,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                 {incident.continuity_uncertain ? <p className="story-muted small">Some sightings may show the same subject.</p> : null}
                 {objects.length ? <ObjectCards objects={objects} selectedId={focusId} cameraName={cameraName} timeZone={zone} identities={cardNames} objectNames={faceObjects} onSelect={selectObject}
                   renderDetails={(object) => <SightingDetails incident={incident} object={object} objects={objects} cameraName={cameraName}
-                    timeZone={zone} frameCamera={frameCamera} canCorrect={canCorrectIncident} similarRequest={similarRequest}
+                    timeZone={zone} frameCamera={frameCamera} canCorrect={canCorrectIncident} similarRequest={similarRequest} onSetPriority={setRuleSeed}
                     onCorrected={(detail, keepId) => {
                       if (keepId && currentIdRef.current === currentId) {
                         setSelectedId((id) => id === object.id ? keepId : id);
@@ -885,6 +892,9 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
             </div>
           </div>
 
+          {showPriority && <PriorityExplanation incident={incident} onClose={() => setShowPriority(false)} />}
+          {ruleSeed && canCorrectIncident && <PriorityRulesDialog seed={ruleSeed} timeZone={zone} onClose={() => setRuleSeed(null)}
+            onChanged={() => setRetry((value) => value + 1)} />}
         </>}
   </main>;
 }

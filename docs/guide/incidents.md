@@ -30,6 +30,23 @@ The pane on the left narrows the gallery:
 
 **Clear filters** at the bottom puts everything back.
 
+## Incident priority
+
+Use the **Priority** filter to see High, Normal or Low incidents. Select a
+priority badge to see why an incident received that level.
+
+Administrators can select a sighting and choose **Set priority for similar activity**.
+For example, select a car on the road, choose Low and select the
+Road zone on each rear camera. Make a second rule for cars in the Driveway
+zones at the gate and garage and choose High. Use **Preview matches** to check
+recent examples before saving. Edit or remove saved rules using **Rules** beside
+the gallery’s **Priority** filter. Rules apply to new activity.
+
+When several sightings contribute to an incident, the highest priority wins.
+Activity without a matching rule counts as Normal. A passing car and a newly
+arrived car can therefore share a High incident. A parked car that was only
+in the background contributes no priority.
+
 ## Marking incidents as reviewed
 
 Tick the mark on a picture once you have looked at it. It leaves the list at the next refresh unless **Reviewed** is on. **Mark all shown** marks, or clears, the incidents currently loaded in the gallery after you confirm; incidents kept for later are left alone. Review marks are shared by everyone and only administrators can set them.

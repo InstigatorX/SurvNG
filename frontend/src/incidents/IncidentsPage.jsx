@@ -1,4 +1,6 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PriorityExplanation, PriorityRulesDialog } from "./IncidentPriority.jsx";
+import { priorityNames } from "../incidentPriority.mjs";
 import { SearchProgress } from "../shared/SearchProgress.jsx";
 import {
   ChevronLeft,
@@ -104,6 +106,9 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const thumbnailAnnotations = appConfig?.incident_thumbnail_annotations ?? false;
   const thumbnailObjectFocus = appConfig?.incident_thumbnail_object_focus ?? "off";
   const thumbnailObjectFocusZoom = appConfig?.incident_thumbnail_object_focus_zoom ?? 1;
+  const [priorityFilter, setPriorityFilter] = useState("all");
+  const [explainedIncident, setExplainedIncident] = useState(null);
+  const [managingPriority, setManagingPriority] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [personLink] = useState(linkedPersonFilters);
   const [eventFilter, setEventFilter] = useState(personLink ? "all" : "object");
@@ -177,7 +182,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   // The count belongs to one set of filters. Under any other it starts over, in
   // the same render as the filter change, so a change costs one search and not
   // a first one for the old count followed by a second for the reset.
-  const galleryScope = [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, incidentPersonFilter,
+  const galleryScope = [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentPersonFilter,
     incidentMinConfidence, reviewFilter, incidentDay, incidentRangeStart, semanticIncidentActiveQuery, incidentAttributes.join(",")].join("\u0001");
   const [galleryWantedState, setGalleryWantedState] = useState({ scope: galleryScope, count: INCIDENT_GALLERY_CHUNK });
   const galleryWanted = galleryWantedState.scope === galleryScope ? galleryWantedState.count : INCIDENT_GALLERY_CHUNK;
@@ -223,7 +228,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   }, [attributeGroups]);
   const attributesSettled = semanticAttributesSettled(semanticStatus);
   const confidenceApplies = eventFilter !== "motion";
-  const activeIncidentFilterCount = [incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, incidentPersonFilter].filter((value) => value !== "all").length
+  const activeIncidentFilterCount = [incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentPersonFilter].filter((value) => value !== "all").length
     + (confidenceApplies && incidentMinConfidence > 0 ? 1 : 0) + (incidentAttributes.length ? 1 : 0);
   const incidentResultSource = semanticIncidentActive ? semanticIncidentResults : incidents;
   const displayedIncidentTotal = semanticIncidentActive ? semanticIncidentResults.length : incidentTotal;
@@ -387,9 +392,10 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         camera: incidentCameraFilter,
         object: incidentObjectFilter,
         zone: incidentZoneFilter,
+        priority: priorityFilter,
       },
     });
-  }, [eventFilter, incidentCameraFilter, incidentDay, incidentRangeStart, incidentObjectFilter, incidentZoneFilter, onAssistantContextChange]);
+  }, [eventFilter, incidentCameraFilter, incidentDay, incidentRangeStart, incidentObjectFilter, incidentZoneFilter, priorityFilter, onAssistantContextChange]);
 
   useEffect(() => {
     const link = incidentLinkParams();
@@ -586,6 +592,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           query: queryText,
           cameraFilter: incidentCameraFilter,
           objectFilter: incidentObjectFilter,
+          priorityFilter,
           startAt: new Date(startEpoch * 1000).toISOString(),
           endAt: new Date(endEpoch * 1000).toISOString(),
           attributes,
@@ -625,6 +632,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       const listed = new Map();
       const listFilters = new URLSearchParams({ ...incidentWindowParams(incidentRangeStart, incidentDay || today), time_zone: timeZone, event_type: "object", gap_seconds: "45", compact: "true", limit: "100" });
       if (reviewFilter !== "all") listFilters.set("review", reviewFilter);
+      if (priorityFilter !== "all") listFilters.set("priority", priorityFilter);
       if (incidentPersonFilter !== "all") listFilters.set("person_id", incidentPersonFilter);
       if (incidentClassFilter !== "all") listFilters.set("object_class", incidentClassFilter);
       for (let offset = 0; hydrated.some(Boolean) && offset < 1000; offset += 100) {
@@ -638,7 +646,8 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       if (semanticIncidentRequestRef.current !== controller) return;
       // With no review, people or class filter the list only supplies marks, so a match it did not reach is kept.
       const unfiltered = reviewFilter === "all" && incidentPersonFilter === "all" && incidentClassFilter === "all";
-      setSemanticIncidentResults(rankSemanticIncidentDetails(keepListedIncidents(hydrated, listed, { keepUnlisted: unfiltered }), incidentZoneFilter, {
+      const matchingPriority = priorityFilter === "all" ? hydrated : hydrated.filter((item) => item && (item.priority || "normal") === priorityFilter);
+      setSemanticIncidentResults(rankSemanticIncidentDetails(keepListedIncidents(matchingPriority, listed, { keepUnlisted: unfiltered }), incidentZoneFilter, {
         minConfidence: incidentMinConfidence / 100, labels: incidentFilterValues(incidentObjectFilter),
       }));
     } catch (error) {
@@ -699,6 +708,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     setIncidentObjectFilter("all");
     setIncidentClassFilter("all");
     setIncidentZoneFilter("all");
+    setPriorityFilter("all");
     setIncidentPersonFilter("all");
     setConfidenceDraft(0);
     setIncidentMinConfidence(0);
@@ -724,7 +734,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     }
     // The last attribute was unticked with nothing typed: back to the list.
     if (semanticIncidentRequestRef.current || semanticIncidentResults.length || semanticIncidentError) clearSemanticIncidentResults();
-  }, [incidentAttributes, incidentCameraFilter, incidentDay, incidentRangeStart, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, incidentMinConfidence, incidentPersonFilter, reviewFilter]);
+  }, [incidentAttributes, incidentCameraFilter, incidentDay, incidentRangeStart, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentMinConfidence, incidentPersonFilter, reviewFilter]);
 
   useEffect(() => {
     void loadSemanticStatus();
@@ -811,6 +821,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     if (incidentCameraFilter !== "all") query.set("camera_id", incidentCameraFilter);
     if (incidentObjectFilter !== "all") query.set("object_label", incidentObjectFilter);
     if (incidentClassFilter !== "all") query.set("object_class", incidentClassFilter);
+    if (priorityFilter !== "all") query.set("priority", priorityFilter);
     fetch(`/api/incidents/people?${query}`, { signal: controller.signal })
       .then((response) => response.ok ? response.json() : null)
       .then((payload) => {
@@ -821,7 +832,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         if (!controller.signal.aborted) setIncidentPeopleInScope(null);
       });
     return () => controller.abort();
-  }, [incidentDay, incidentRangeStart, today, timeZone, incidentCameraFilter, incidentObjectFilter, incidentClassFilter]);
+  }, [incidentDay, incidentRangeStart, today, timeZone, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, priorityFilter]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -977,6 +988,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       });
       if (incidentCameraFilter !== "all") filters.set("camera_id", incidentCameraFilter);
       if (incidentObjectFilter !== "all") filters.set("object_label", incidentObjectFilter);
+      if (priorityFilter !== "all") filters.set("priority", priorityFilter);
       if (incidentZoneFilter !== "all") filters.set("zone", incidentZoneFilter);
       if (incidentPersonFilter !== "all") filters.set("person_id", incidentPersonFilter);
       if (incidentClassFilter !== "all") filters.set("object_class", incidentClassFilter);
@@ -991,12 +1003,12 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       cancelled = true;
       superseded.abort();
     };
-  }, [incidentDay, incidentRangeStart, today, timeZone, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, confidenceApplies, reviewFilter, galleryWanted, incidentRefreshToken]);
+  }, [incidentDay, incidentRangeStart, today, timeZone, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentPersonFilter, incidentMinConfidence, confidenceApplies, reviewFilter, galleryWanted, incidentRefreshToken]);
 
   useEffect(() => {
     const list = incidentRailListRef.current || document.getElementById("incident-results");
     if (list) list.scrollTop = 0;
-  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, incidentPersonFilter, incidentMinConfidence, reviewFilter, incidentDay, incidentRangeStart]);
+  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentPersonFilter, incidentMinConfidence, reviewFilter, incidentDay, incidentRangeStart]);
 
   useEffect(() => {
     const context = incidentRecordingContext(selectedEvent);
@@ -1120,7 +1132,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     return <IncidentTile key={incident.id} incident={incident} cameraName={cameraNameById.get(incident.camera_id) || incident.camera_id} timeZone={timeZone}
       thumbnailAnnotations={thumbnailAnnotations} thumbnailObjectFocus={thumbnailObjectFocus}
       thumbnailObjectFocusZoom={thumbnailObjectFocusZoom} thumbnailWidth={tileThumbnailWidth} hud
-      reviewed={isReviewed(incident)} reviewDisabled={!canCorrectIncident} onReviewChange={reviewTile}
+      reviewed={isReviewed(incident)} reviewDisabled={!canCorrectIncident} onReviewChange={reviewTile} onExplainPriority={setExplainedIncident}
       onSelect={selectTile} onOpenOverlay={previewTile}
       hudBadges={chips?.element || null} hudBadgesLabel={chips?.label || ""} />;
   }
@@ -1225,6 +1237,22 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       </>}
     </div>
   );
+  const priorityControl = <section className="priority-filter" aria-label="Priority">
+    <div><strong>Priority</strong>
+      {canCorrectIncident && <button type="button" onClick={() => setManagingPriority(true)} aria-label="Priority rules">Rules</button>}
+    </div>
+    <div className="incident-filter-toggle compact incident-filter-segments priority-levels" role="group" aria-label="Priority filter">
+      {Object.entries(priorityNames).map(([value, name]) => <button key={value} type="button" aria-pressed={priorityFilter === value}
+        className={priorityFilter === value ? "active" : ""} onClick={() => setPriorityFilter(priorityFilter === value ? "all" : value)}>
+        {name}
+      </button>)}
+    </div>
+  </section>;
+  const priorityDialog = explainedIncident
+    ? <PriorityExplanation incident={explainedIncident} onClose={() => setExplainedIncident(null)} />
+    : managingPriority && canCorrectIncident
+      ? <PriorityRulesDialog labels={incidentObjectOptions} timeZone={timeZone} onClose={() => setManagingPriority(false)}
+          onChanged={() => refreshIncidentEvidence(true)} /> : null;
   const confidenceControl = (
     <section className="incident-filter-section incident-filter-confidence">
       <h3 id="incident-confidence-heading">Confidence threshold</h3>
@@ -1278,6 +1306,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
                 })}
               </div>
               {reviewFilterControl}
+              {priorityControl}
               {semanticIncidentControl}
               {incidentDayControl()}
             </div>
@@ -1315,6 +1344,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
             </aside>
           </div>
         </section>
+        {priorityDialog}
         {/* The same incident overlay the Live page opens. */}
         {selectedEvent ? <EventOverlay livePreview loading={incidentPreviewLoading} cameraNameById={cameraNameById} event={selectedEvent} events={visibleIncidents}
           timeZone={timeZone} canCorrectIncident={canCorrectIncident} onClose={closeOpenedIncident} onSelect={openIncidentOverlay} onRefresh={refresh} /> : null}
@@ -1348,6 +1378,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
             {incidentDayControl()}
           </div>
           {reviewFilterControl}
+          {priorityControl}
           {semanticIncidentControl}
           <div className="mobile-filter-actions">
             <button type="button" onClick={() => { clearIncidentFilters(); showIncidentDay(today); setEventFilter("object"); resetSemanticIncidentSearch(); }}>Reset filters</button>
@@ -1364,6 +1395,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         </div>
         {galleryStatus}
       </section>
+      {priorityDialog}
       {selectedEvent ? <EventOverlay event={selectedEvent} events={visibleIncidents} timeZone={timeZone} canCorrectIncident={canCorrectIncident} onClose={closeOpenedIncident} onSelect={openIncidentOverlay} onRefresh={refresh} /> : null}
     </main>
   );

@@ -19,6 +19,9 @@
   recorded. When an incident falls back to a retained image, one showing the
   incident's subject is chosen ahead of a larger one showing only a bystander
   such as a parked car.
+- **Incident priority.** Assign Low, Normal, or High priority to activity by
+  object, camera and zone. Preview a rule on recent incidents, filter the
+  gallery by priority and read the reason on the incident or in its notification.
 - **Inspect incident evidence in one viewer.** Select a sighting, cross-camera
   candidate, match, or evidence image to see it in the main viewer. Sightings
   are ordered by time. The side panel shows the objects and confidence scores

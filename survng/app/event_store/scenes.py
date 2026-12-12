@@ -13,6 +13,7 @@ import uuid
 from copy import deepcopy
 from functools import wraps
 from datetime import datetime, timezone
+from .incident_priority import LEVELS as PRIORITY_LEVELS, activity_and_candidates, priority_fields
 from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
@@ -1161,6 +1162,7 @@ class EventStoreSceneMixin:
         if payload is None:
             return None
         payload.pop("evidence_images", None)
+        payload.pop("priority_candidates", None)
         # Notifications carry the entire roster, with representative
         # evidence per object. The canonical detail owns per-frame history.
         for subject in payload.get("scene_objects",[]):
@@ -1192,7 +1194,11 @@ class EventStoreSceneMixin:
         ).fetchone()
         if not incident:
             return None
-        episodes = conn.execute("select * from scene_episodes where incident_id=? order by start_epoch,id",(incident_id,)).fetchall()
+        episodes = conn.execute(
+            "select p.*,q.priority_rank,q.priority_reason from scene_episodes p "
+            "left join scene_episode_priorities q on q.episode_id=p.id where p.incident_id=? order by p.start_epoch,p.id",
+            (incident_id,),
+        ).fetchall()
         rows = conn.execute("select e.* from events e join scene_event_membership m on m.event_id=e.id "
                             "join scene_episodes p on p.id=m.episode_id where p.incident_id=? order by e.created_at,e.id",(incident_id,)).fetchall()
         if not rows:
@@ -1255,10 +1261,11 @@ class EventStoreSceneMixin:
                              "event_ids":[r[0] for r in conn.execute("select event_id from scene_event_membership where episode_id=? order by event_id",(p["id"],))],
                              "last_activity_at":_iso(p["last_activity_epoch"]),"coverage":json.loads(p["coverage_json"])} for p in episodes]
         activity = []
-        supported_positions = {key for row in conn.execute(
-            "select d.evidence_json from scene_activity_decisions d join scene_activity_admissions a on a.decision_id=d.id "
+        decisions = conn.execute(
+            "select a.episode_id,d.evidence_json from scene_activity_decisions d join scene_activity_admissions a on a.decision_id=d.id "
             "join scene_episodes p on p.id=a.episode_id where p.incident_id=?", (incident_id,))
-            for key in json.loads(row[0]).get("supporting_observation_ids", [])}
+        supported_positions, payload["priority_candidates"] = activity_and_candidates(decisions, observations)
+        payload.update(priority_fields(episodes))
         for subject in scene_objects:
             per_camera = {}
             for observation in subject["observations"]:
@@ -1532,7 +1539,7 @@ class EventStoreSceneMixin:
         return result
 
     @staticmethod
-    def _scene_query_where(*, start_epoch=None, end_epoch=None, camera_id="", event_type="all", object_label="", zone="", min_confidence=0.0, review="", object_class=""):
+    def _scene_query_where(*, start_epoch=None, end_epoch=None, camera_id="", event_type="all", object_label="", zone="", min_confidence=0.0, review="", object_class="", priority=""):
         clauses=["i.state != 'unconfirmed'", "exists(select 1 from scene_episodes p join scene_event_membership m on m.episode_id=p.id where p.incident_id=i.id)"]
         args=[]
         if start_epoch is not None:
@@ -1542,6 +1549,13 @@ class EventStoreSceneMixin:
         # Cameras, labels and zones each take several values separated by commas;
         # within one filter any value matches, and the filters combine with "and".
         chosen=filter_values
+        priorities = chosen(priority)
+        if priorities:
+            ranks = [PRIORITY_LEVELS.index(value) for value in priorities if value in PRIORITY_LEVELS]
+            clauses.append("coalesce((select max(q.priority_rank) from scene_episodes p "
+                           "join scene_episode_priorities q on q.episode_id=p.id where p.incident_id=i.id),1) "
+                           "in (select value from json_each(?))")
+            args.append(json.dumps(ranks))
         cameras=chosen(camera_id)
         if cameras:
             clauses.append("exists(select 1 from scene_episodes p where p.incident_id=i.id and p.camera_id in ("+",".join("?"*len(cameras))+"))")
@@ -1739,13 +1753,13 @@ class EventStoreSceneMixin:
                 "truncated":truncated}
 
     def list_scene_incidents(self,*,start_epoch=None,end_epoch=None,start_at=None,end_at=None,camera_id="",limit=200,offset=0,
-                             event_type="all",object_label="",zone="",summary_only=False,min_confidence=0.0,review="",object_class=""):
+                             event_type="all",object_label="",zone="",summary_only=False,min_confidence=0.0,review="",object_class="",priority=""):
         if start_at is not None:
             start_epoch=_epoch(start_at)
         if end_at is not None:
             end_epoch=_epoch(end_at)
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,
-                                          event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review,object_class=object_class)
+                                          event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review,object_class=object_class,priority=priority)
         with self._connect() as conn:
             ids=conn.execute("select i.id,i.start_epoch from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ? offset ?",
                              (*args,max(1,min(int(limit),1000)),max(0,int(offset)))).fetchall()
@@ -1795,7 +1809,7 @@ class EventStoreSceneMixin:
         return found[0], dict(found[1])
 
     def list_scene_incident_cards(self,*,start_epoch=None,end_epoch=None,start_at=None,end_at=None,camera_id="",limit=200,offset=0,
-                                  event_type="all",object_label="",zone="",min_confidence=0.0,review="",object_class=""):
+                                  event_type="all",object_label="",zone="",min_confidence=0.0,review="",object_class="",priority=""):
         """Page rows for the incident rail: cover, labels, and time, without observation history."""
         from ..incident_presenter import _best_incident_event, _event_row
         if start_at is not None:
@@ -1803,7 +1817,7 @@ class EventStoreSceneMixin:
         if end_at is not None:
             end_epoch=_epoch(end_at)
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,
-                                          event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review,object_class=object_class)
+                                          event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review,object_class=object_class,priority=priority)
         with self._connect() as conn:
             ids=[row[0] for row in conn.execute(
                 "select i.id from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ? offset ?",
@@ -1816,7 +1830,9 @@ class EventStoreSceneMixin:
                 "t.revision ai_title_revision from scene_incidents i left join scene_ai_artifacts t "
                 f"on t.incident_id=i.id and t.kind='title' where i.id in ({placeholders})", ids)}
             episode_rows=conn.execute(
-                f"select incident_id,camera_id from scene_episodes where incident_id in ({placeholders}) order by start_epoch,id",
+                "select p.incident_id,p.camera_id,q.priority_rank,q.priority_reason from scene_episodes p "
+                "left join scene_episode_priorities q on q.episode_id=p.id "
+                f"where p.incident_id in ({placeholders}) order by p.start_epoch,p.id",
                 ids).fetchall()
             label_rows=conn.execute(
                 "select p.incident_id, coalesce(nullif(s.label_override,''), nullif(s.facet_label,'')) label "
@@ -1866,7 +1882,9 @@ class EventStoreSceneMixin:
                     "from scene_observations o join scene_episodes p on p.id=o.episode_id where "+clauses,
                     cover_args).fetchall()
         cameras_by={}
+        episodes_by = {}
         for row in episode_rows:
+            episodes_by.setdefault(row["incident_id"], []).append(row)
             cameras_by.setdefault(row["incident_id"], [])
             if row["camera_id"] and row["camera_id"] not in cameras_by[row["incident_id"]]:
                 cameras_by[row["incident_id"]].append(row["camera_id"])
@@ -1929,6 +1947,7 @@ class EventStoreSceneMixin:
                 cover_objects=[]
             cover_event_id=int(representative["id"]) if representative is not None and snapshot_path else None
             cards.append({
+                **priority_fields(episodes_by.get(incident_id, ())),
                 "id":incident_id,
                 "incident_id":incident_id,
                 "ai_title":incident["ai_title"],

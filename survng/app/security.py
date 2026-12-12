@@ -521,8 +521,8 @@ def required_api_scope(method: str, path: str) -> ApiScope:
         return "admin"
     if path == "/api/support-bundle":
         return "admin"
-    # Who changed which setting and when is administrative history.
-    if path == "/api/config/changes":
+    # Configuration history and the rule editor are administrative surfaces.
+    if path == "/api/config/changes" or path.startswith("/api/incident-priority-rules"):
         return "admin"
     if path.startswith("/api/tls"):
         return "admin"

@@ -25,6 +25,7 @@ import numpy as np
 import cv2
 
 from .config import SemanticSearchConfig
+from .event_store.incident_priority import LEVELS as PRIORITY_LEVELS
 from .incident_utils import event_snapshot_path
 from .semantic_attributes import (
     DEFAULT_PERSON_ATTRIBUTES,
@@ -1195,6 +1196,7 @@ class SemanticIndex:
         identity: SemanticModelIdentity,
         *,
         query_plan: SemanticQueryPlan | None = None,
+        priority: str = "",
         camera_ids: Sequence[str] = (),
         object_labels: Sequence[str] = (),
         source_kinds: Sequence[str] = (),
@@ -1326,6 +1328,18 @@ class SemanticIndex:
                 scan_clauses[label_clause] = f"({scan_clauses[label_clause]} or {corrected})"
             clauses = [clause.replace("object_label in", f"{effective_label} in") for clause in clauses]
             clauses.extend(scope_clauses)
+            if priority:
+                # Validate ranked hits before either top-k cutoff. Membership and
+                # the incident peak can change without re-embedding an event.
+                clauses.append(
+                    "exists(select 1 from scene_event_membership m "
+                    "join scene_episodes owner on owner.id=m.episode_id "
+                    "where m.event_id=semantic_embeddings.event_id and "
+                    "coalesce((select max(q.priority_rank) from scene_episodes p "
+                    "join scene_episode_priorities q on q.episode_id=p.id "
+                    "where p.incident_id=owner.incident_id),1)=?)"
+                )
+                parameters.append(PRIORITY_LEVELS.index(priority))
             if filter_bank is not None:
                 # Operator corrections are free text; compare like tagging does.
                 # Appended last so its parameter stays last.

@@ -41,6 +41,12 @@ To resume, send `Last-Event-ID` (or `last_event_id=`). While that event is still
 
 Each lifecycle payload carries `notifications_enabled` (the filters below), `incident_path` (`/incidents/{incident_id}`) and `event_url`. With a notification URL set, `event_url` and `snapshot_url` are absolute and `incidents_url` is added. `zone_alerts` entries name a camera, zone and object class that qualified during detection or confirmation, each with its own `notifications_enabled`; the Home Assistant integration raises them as `survng_zone_alert` events.
 
+Incident lifecycle payloads carry `priority` (`low`, `normal`, or `high`) and
+`priority_reason`, a short explanation for display. A Node-RED flow can send
+a driveway notification when it first receives `high` for an `incident_id`.
+Remember that ID across updates to avoid sending another notification when a
+better picture arrives. The delivery settings below still apply.
+
 ## Notification filters
 
 | Interface label | Configuration key | Default | Meaning |

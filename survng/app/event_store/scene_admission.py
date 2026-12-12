@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import time
 
+from .incident_priority import IncidentPriorityEvidenceMixin, record_priority
 from .scenes import (
     CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, SCENE_PROFILE_FIELDS,
     _display_confidence, _epoch, _json, _objects, timed_scene_phase,
@@ -65,7 +66,7 @@ def _event_observation_epoch(item, event_epoch):
     return _epoch(absolute, event_epoch)
 
 
-class EventStoreSceneAdmissionMixin:
+class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
     def _init_scene_admission_schema(self, conn):
         conn.executescript("""
             create table if not exists acquired_sample_episodes (
@@ -79,6 +80,16 @@ class EventStoreSceneAdmissionMixin:
             -- Foreign-key checks on database-retention deletes look this up.
             create index if not exists scene_event_establishment_decision
                 on scene_event_establishment(decision_id);
+            create table if not exists scene_priority_observations (
+                episode_id text not null references scene_episodes(id) on delete cascade,
+                observation_id text not null,
+                primary key(episode_id, observation_id)
+            ) without rowid;
+            create table if not exists scene_episode_priorities (
+                episode_id text primary key references scene_episodes(id) on delete cascade,
+                priority_rank integer not null check(priority_rank between 0 and 2),
+                priority_reason text not null
+            );
             create table if not exists scene_zone_alerts (
                 episode_id text not null references scene_episodes(id) on delete cascade,
                 zone text not null,
@@ -492,8 +503,11 @@ class EventStoreSceneAdmissionMixin:
         alerts_pending = force_revision
         episode = conn.execute("select p.* from scene_episodes p join scene_event_membership m on m.episode_id=p.id where m.event_id=?", (row["id"],)).fetchone()
         conn.execute("insert into scene_event_establishment values(?,?) on conflict(event_id) do update set decision_id=excluded.decision_id", (row["id"], decision_id))
+        priority_changed = False
         if supported:
             self._admit_scene_activity(conn, decision_id=decision_id, event_id=row["id"], episode_id=episode["id"])
+            if not historical and activity and (prior is None or held is not None):
+                priority_changed = record_priority(conn, episode["id"], decision)
             if candidate:
                 conn.execute("insert into scene_candidate_admissions values(?,?,?,?)",
                              (candidate["id"],candidate["lease_generation"],decision_id,row["id"]))
@@ -560,7 +574,7 @@ class EventStoreSceneAdmissionMixin:
                     "delete from scene_zone_alerts where published=0 and episode_id in "
                     "(select id from scene_episodes where incident_id=?)", (incident_id,))
         revision = conn.execute("select revision from scene_incidents where id=?", (incident_id,)).fetchone()[0]
-        if zone_alerts_added or revision != previous_revision:
+        if priority_changed or zone_alerts_added or revision != previous_revision:
             self._scene_changed(conn, incident_id, notify=notify and supported)
         return incident_id
 

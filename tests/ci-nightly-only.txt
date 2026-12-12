@@ -51,7 +51,6 @@ tests/test_incident_analysis_demand.py
 tests/test_incident_analysis_integration.py
 tests/test_incident_analysis_routes.py
 tests/test_incident_lifecycle.py
-tests/test_incident_queries.py
 tests/test_incident_utils.py
 tests/test_manager_access.py
 tests/test_manager_lifecycle.py
@@ -106,7 +105,6 @@ tests/test_scene_recording_projection.py
 tests/test_scene_review_regressions.py
 tests/test_scene_semantic_search.py
 tests/test_scene_tracking_jobs.py
-tests/test_scene_zone_admission.py
 tests/test_semantic_exporter.py
 tests/test_semantic_refresh.py
 tests/test_semantic_routes.py

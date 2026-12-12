@@ -120,6 +120,9 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET | `/api/incidents/detail`, `/api/incidents/by-event/{event_id}` | Incident by its events |
 | GET | `/api/incidents/by-event/{event_id}/cross-camera-trace` | Cross-camera trace |
 | GET | `/api/incidents/notification/{incident_id}` | Incident as sent in notifications |
+| GET, POST | `/api/incident-priority-rules` | List rules and configured camera zones, or create a rule (admin) |
+| PUT, DELETE | `/api/incident-priority-rules/{rule_id}` | Replace or delete a rule (admin) |
+| POST | `/api/incident-priority-rules/preview` | Preview a draft rule against recent incidents (admin) |
 | GET, POST | `/api/incidents/{incident_id}/analysis` | Analysis state; `POST ?start=true` starts analysis of a view that never had any (read) |
 | POST | `/api/incidents/{incident_id}/corrections` | Per-object correction with `expected_revision` (admin) |
 | GET | `/api/incidents/{incident_id}/title` | AI-worded title, when enabled |
@@ -138,6 +141,17 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET | `/api/observations`, `/api/observations/{record_id}`, `/api/observations/{sample_id}/snapshot` | Observations reached from Incidents |
 
 ### Search parameters
+
+An optional `priority=low`, `priority=normal` or `priority=high` narrows the
+incident search, feed, people facet and review queue. Each incident carries
+`priority` and a displayable `priority_reason`.
+
+The rule creation, replacement and preview endpoints accept the same body,
+for example `{"label":"car","priority":"high","targets":[{"camera_id":"gate","zone":"Driveway"},{"camera_id":"lower-garage","zone":"Driveway"}]}`.
+Use exact camera IDs and zone names from the rules listing. Each target must be
+an enabled incident zone that applies to the object label. Preview returns up to
+10 matching incidents from the most recent 100 established incidents. Saving a
+rule changes how subsequent activity is classified.
 
 `GET /api/incidents/search` takes `day` (or `start_day` and `end_day`, inclusive, at most 31 days; the first page then carries `day_counts`), `time_zone`, `event_type` (`object`, `motion`, or `all` for both; default `motion`, which returns motion-only incidents), `camera_id`, `object_label`, `zone`, `person_id`, `object_class`, `min_confidence`, `review` (`reviewed`, `unreviewed` or `all`), `compact`, `limit` (at most 100) and `offset`.
 
@@ -184,7 +198,7 @@ curl -s -X POST http://127.0.0.1:8088/api/exports -H 'Content-Type: application/
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/semantic-search/status` | Index and model status |
-| POST | `/api/semantic-search` | Search by description (`query`, `limit`) (read) |
+| POST | `/api/semantic-search` | Search by description (`query`, `limit`). Optional incident `priority` (`low`, `normal`, `high`) applies before the result limit (read) |
 | POST | `/api/semantic-search/visual` | Search by an event's object crop (`event_id`, `object_index`) (read) |
 | POST | `/api/semantic-search/visual-frame` | Search by a normalized crop of a recorded frame (`camera_id`, `epoch`, `source`, `x`, `y`, `width`, `height`) (read) |
 | GET | `/api/appearance-index/status` | Appearance index status |
