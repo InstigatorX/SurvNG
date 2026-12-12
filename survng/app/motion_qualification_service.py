@@ -11,7 +11,7 @@ from typing import Any, Callable, Protocol
 import numpy as np
 
 from .config import CameraConfig, DetectionZone, MotionQualificationConfig
-from .motion import MotionQualificationResult
+from .motion import ContinuousMotionFailure, MotionQualificationResult
 from .ema_v2 import EmaPolicy
 from .motion_topics import is_manual_topic
 from .motion_pipeline import (
@@ -32,11 +32,6 @@ class MotionQualificationState(Protocol):
 
 class MotionSampleSource(Protocol):
     def samples_since(self, captured_at: float) -> list[tuple[float, np.ndarray]]: ...
-
-    def qualification_results_since(
-        self,
-        captured_at: float,
-    ) -> list[tuple[float, MotionQualificationResult]]: ...
 
 
 class MotionQualificationService:
@@ -407,6 +402,7 @@ class MotionQualificationService:
         *,
         allow_detection: bool = True,
     ) -> MotionQualificationResult:
+        error_type = error.error_type if isinstance(error, ContinuousMotionFailure) else type(error).__name__
         self.state.increment_stat("validation_failures", 1)
         self.state.increment_stat("validation_fail_opens", int(allow_detection))
         LOGGER.error(
@@ -418,14 +414,14 @@ class MotionQualificationService:
                 if allow_detection
                 else "preserving rejected primary trigger"
             ),
-            type(error).__name__,
+            error_type,
         )
         features = dict(original.features) if original is not None else {}
         features.update({
             "validation_unavailable": True,
             "validation_fail_open": allow_detection,
             "validation_failure_component": component,
-            "validation_failure_type": type(error).__name__,
+            "validation_failure_type": error_type,
         })
         return MotionQualificationResult(
             allow_detection,
@@ -492,10 +488,19 @@ class MotionQualificationService:
         evaluated_windows: set[tuple[float, ...]] = set()
         samples: list[tuple[float, np.ndarray]] = []
         result_source = getattr(sample_source, "qualification_results_since", None)
+        # A continuous worker can be between samples or waiting for a limiter
+        # slot. Its empty result list is pending, never a request to replay a
+        # grayscale window on the decision thread. Only offline providers and
+        # graphs without continuous analysis need isolated replay.
+        continuous = callable(result_source) and self.continuous_primary_required()
         while not self.stop_event.is_set():
-            computed: list[tuple[float, MotionQualificationResult]] = []
-            if callable(result_source):
-                computed = result_source(received_at)
+            if continuous:
+                try:
+                    computed = result_source(received_at)
+                except Exception as error:
+                    return self.validation_fail_open_result(
+                        "continuous motion results", error
+                    ), self._diagnostics(received_at, event_epoch, len(evaluated_windows))
                 for result_at, result in computed:
                     key = (round(float(result_at), 3),)
                     if key in evaluated_windows:
@@ -511,16 +516,11 @@ class MotionQualificationService:
                         ), self._diagnostics(
                             received_at, event_epoch, len(evaluated_windows)
                         )
-            samples = sample_source.samples_since(
-                anchor - self.config.window_seconds
-            )
-            # Production supplies results from its continuously advancing EMA
-            # runtime. The clean-runtime replay is retained for deterministic
-            # tools and alternate sample providers only.
-            replay_indices = (
-                range(3, len(samples)) if not computed else ()
-            )
-            for end_index in replay_indices:
+            else:
+                samples = sample_source.samples_since(
+                    anchor - self.config.window_seconds
+                )
+            for end_index in range(3, len(samples)):
                 window_end = samples[end_index][0]
                 if window_end < received_at:
                     continue
@@ -664,6 +664,7 @@ class MotionQualificationService:
                 "sensitivity": sensitivity,
                 "stationary_object_tolerance": self.stationary_object_tolerance(),
                 "illumination_filter_enabled": self.illumination_filter_enabled(),
+                "materialize_background_image": capture_debug or pipeline.background_image_required,
                 "frame_width": frame_width,
                 **(
                     {"history_started_at": float(history_started_at)}

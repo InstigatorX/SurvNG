@@ -360,6 +360,16 @@ first accepted result; otherwise it keeps the strongest. If no usable result
 exists the burst fails open (`insufficient_frames`); an all-zero score also
 fails open (`no_temporal_signal`).
 
+When the continuous motion worker has no result yet, qualification waits
+within its existing post-trigger deadline. It uses the worker's color-aware
+decision when available. On timeout with no decision it fails open with
+`insufficient_frames`. A provider exception follows the validation-failure
+policy. Offline sample sources and noncontinuous graphs retain replay.
+
+Only enabled inbound route targets persist EMA pre-roll. Bidirectional routes
+include both endpoints. The target set changes with route configuration, so a
+watch that opens late can still replay earlier motion from a configured target.
+
 If shutdown interrupts coalescing, the coordinator releases all durable
 trigger leases in the partial batch. A replacement worker can claim those
 triggers immediately.
