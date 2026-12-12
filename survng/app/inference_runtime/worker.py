@@ -478,6 +478,15 @@ class _InferenceWorker:
         for item in result:
             if not isinstance(item, dict):
                 continue
+            polygon = item.get("mask_polygon")
+            if isinstance(polygon, (list, tuple)):
+                try:
+                    item["mask_polygon"] = [
+                        [float(x) * scale_x, float(y) * scale_y] for x, y in polygon
+                    ]
+                except (TypeError, ValueError):
+                    # Never return a malformed mask in a different space from its box.
+                    item.pop("mask_polygon", None)
             box = item.get("box")
             if isinstance(box, dict):
                 for key, factor in (

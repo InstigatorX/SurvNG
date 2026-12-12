@@ -629,6 +629,12 @@ source-coordinate boxes without serializing full NumPy frames through a process
 queue. Calls within each worker remain intentionally serialized to match the
 single-stream latency configuration.
 
+For resized inputs, both boxes and segmentation polygon vertices use the
+actual horizontal and vertical scale factors to return to source coordinates.
+The raw YOLO segmentation parser filters low-confidence and invalid anchors
+in bulk. It keeps the original row indices to pair each surviving box with
+its mask coefficients through non-maximum suppression.
+
 The workers have independent lifecycle supervision, crash counters, restart
 delays, and CPU fallback windows. A native face-model failure does not restart
 or interrupt object detection, and an object-detector failure does not discard
