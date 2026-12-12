@@ -132,6 +132,36 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         batch = next(o for o in result.objects if o.get("status") == "scene_observations")
         self.assertEqual([s["status"] for s in batch["samples"]], ["complete"] * 5)
 
+    def test_scene_shared_frame_is_satisfied_but_a_real_gap_is_failed(self):
+        from survng.app.motion_pipeline.object_detection import _DecodedRecordedFrame
+        from survng.app.scene_activity import evaluate_scene_activity
+
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                backend = self.backend()
+                backend._detect_objects.side_effect = lambda *args, **kwargs: []
+
+                def decode(path, offsets, **kwargs):
+                    # Two requested offsets share the same first frame after a gap.
+                    pts = {4: 4, 4.5: 5.25, 5: 5.25, 5.5: 5.75, 6: 6}
+                    return {
+                        t: _DecodedRecordedFrame(np.zeros((100, 100, 3), np.uint8), pts[t], True)
+                        for t in offsets if not (missing and t == 6)
+                    }, 1
+
+                backend._read_recorded_frames.side_effect = decode
+                result = backend.detect(self.event, {
+                    "scene_confirmation": True,
+                    "evidence_sampling": {"timeout_seconds": .2},
+                })
+                samples = next(o["samples"] for o in result.objects if o.get("status") == "scene_observations")
+                self.assertEqual(backend._detect_objects.call_count, 3 if missing else 4)
+                self.assertTrue(all(s["metadata"]["confirmation_complete"] for s in samples))
+                self.assertEqual([s["captured_epoch"] for s in samples], [999, 1000.25, 1000.75, 1001])
+                self.assertEqual([s["captured_epoch"] for s in samples if s["status"] == "failed"],
+                                 [1001] if missing else [])
+                self.assertEqual(evaluate_scene_activity(samples)["status"] == "incomplete", missing)
+
     def test_batch_timestamp_gap_does_not_invent_a_second_observation(self):
         backend = self.backend()
         backend.recorder.hardware_acceleration = "off"

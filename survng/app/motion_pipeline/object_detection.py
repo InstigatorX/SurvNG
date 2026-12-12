@@ -1169,6 +1169,13 @@ class RecordedMotionObjectDetector:
         samples_by_offset: dict[float, _RecordedDetectionSample] = {}
         samples_by_source_frame: dict[tuple, _RecordedDetectionSample] = {}
 
+        def missing_confirmation_offsets() -> tuple[float, ...] | None:
+            # Several satisfied slots can share a source frame. Deduplicating
+            # that evidence must not turn the other slots into failed reads.
+            if not scene_confirmation:
+                return None
+            return tuple(offset for offset in planned_offsets if offset not in samples_by_offset)
+
         def ordered_samples() -> list[_RecordedDetectionSample]:
             # Different requested slots can resolve to one source frame. Keep
             # those slots satisfied, but count their shared evidence only once.
@@ -1571,7 +1578,7 @@ class RecordedMotionObjectDetector:
                             ),
                             event_epoch=event_epoch,
                             analysis=analysis,
-                            confirmation_offsets=planned_offsets if scene_confirmation else None,
+                            confirmation_offsets=missing_confirmation_offsets(),
                             gallery_request=gallery_request,
                         )
                 if (
@@ -1652,7 +1659,7 @@ class RecordedMotionObjectDetector:
                 refinement_pending=refinement_pending,
                 event_epoch=event_epoch,
                 analysis=analysis,
-                confirmation_offsets=planned_offsets if scene_confirmation else None,
+                confirmation_offsets=missing_confirmation_offsets(),
                 gallery_request=gallery_request,
             )
 
