@@ -42,7 +42,6 @@ from typing import Any, Callable, Iterator, Sequence
 from .config import DatabaseRetentionConfig
 from .incident_utils import event_snapshot_path
 from .main_database import MainDatabaseConnection
-from .volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 
 LOGGER = logging.getLogger(__name__)
 
@@ -673,12 +672,7 @@ class DatabaseRetention:
             )
 
     def _motion_verdict(self, path: Path) -> str:
-        events = self._events
-        media_storage = getattr(events, "media_storage", None)
-        roots = list(media_storage._roots.values()) if media_storage is not None else []
-        store = VolumeIdentityStore(identity_db_path(Path(events.db_path), roots))
-        fallback = None if media_storage is not None else Path(events.storage_dir)
-        return VolumeGate(store, media_storage=media_storage, fallback_root=fallback).verdict(path)
+        return self._events._snapshot_gate().verdict(path)
 
     def _release_motion_work(self, raw: str) -> None:
         with self._events._lock, self._events._connect() as conn:
@@ -789,7 +783,7 @@ class DatabaseRetention:
                             )
                             continue
                     if verdict == "present":
-                        path.unlink()
+                        self._events._snapshot_gate().unlink(path)
                 except FileNotFoundError:
                     verdict = "vanished"
                 except (OSError, RuntimeError, ValueError) as error:

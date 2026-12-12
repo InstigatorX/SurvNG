@@ -198,12 +198,12 @@ class VolumeIdentityTests(unittest.TestCase):
             disk.mkdir()
             (root / "link").symlink_to(disk, target_is_directory=True)
             clip = disk / "recordings" / "gate" / "clip.mp4"
-            for configured in (str(root / "link"), "~/disk"):
+            for i, configured in enumerate((str(root / "link"), "~/disk")):
                 with self.subTest(configured=configured), patch.dict(os.environ, {"HOME": str(root)}):
                     registry = MediaStorageRegistry(root, MediaStorageConfig(locations=[
                         MediaStorageLocationConfig(id="archive", path=configured, require_mount=True),
                     ]))
-                    gate = VolumeGate(VolumeIdentityStore(root / "volume-identity.sqlite3"), media_storage=registry)
+                    gate = VolumeGate(VolumeIdentityStore(root / f"volume-identity-{i}.sqlite3"), media_storage=registry)
                     with (
                         patch("survng.app.volume_identity._mounted", return_value=False),
                         patch.object(MediaStorageRegistry, "_has_mounted_ancestor", return_value=False),
@@ -211,7 +211,145 @@ class VolumeIdentityTests(unittest.TestCase):
                         self.assertEqual(registry.status("archive").state, "not_mounted")
                         self.assertEqual(gate.verdict(clip), "unavailable")
                     with patch("survng.app.volume_identity._mounted", return_value=True):
+                        self.assertEqual(gate.verdict(clip), "unavailable")
+                        gate.store.note_mounted(disk)
                         self.assertEqual(gate.verdict(clip), "confirmed_absent")
+
+
+def test_split_identity_protects_retention_and_recovery(tmp_path, monkeypatch):
+    from survng.app.config import AppConfig
+    from survng.app.database_retention import DatabaseRetention
+    from survng.app.main_database import forget_startup_recovery
+    from survng.app.manager import AppManager
+
+    monkeypatch.setattr("survng.app.volume_identity._mounted", lambda _: True)
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: True))
+    disk = tmp_path / "external"
+    snapshot = disk / "snapshots" / "gate" / "old.jpg"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_bytes(b"original")
+    index = tmp_path / "index"
+    config = AppConfig(
+        storage_dir=str(tmp_path / "local"), database_dir=str(tmp_path / "db"),
+        recording_index_dir=str(index),
+        media_storage=MediaStorageConfig(locations=[
+            MediaStorageLocationConfig(id="disk", path=str(disk), require_mount=True),
+        ]),
+    )
+    # The pre-upgrade recorder has already enrolled the original disk.
+    store = VolumeIdentityStore(index / "volume-identity.sqlite3")
+    store.note_mounted(disk)
+    disk.rename(tmp_path / "original")
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_bytes(b"replacement")
+    manager = AppManager(config)
+    try:
+        events = manager.events
+        event = events.add_event("gate", "object", snapshot_path=str(snapshot),
+                                 created_at="2020-01-01T00:00:00+00:00")
+        assert manager.recorder._file_verdict(snapshot) == "unavailable"
+        assert events.apply_snapshot_retention(time.time(), 100)["deleted_files"] == 0
+        assert snapshot.read_bytes() == b"replacement"
+        assert events._snapshot_gate() is manager.recorder._volume_gate()
+        retention = DatabaseRetention(events, lambda: config.database_retention)
+        assert retention._motion_verdict(disk / "motion_samples" / "old.jpg") == "unavailable"
+        assert not (disk / WITNESS_NAME).exists()
+        snapshot.unlink()
+        with events._connect() as connection:
+            connection.execute("insert into media_deletion_claims(path, role, claimed_at) "
+                               "values (?, 'snapshot', 0)", (str(snapshot),))
+    finally:
+        manager.stop_all()
+    forget_startup_recovery()
+    manager = AppManager(config)
+    try:
+        with manager.events._connect() as connection:
+            assert connection.execute("select snapshot_path from events where id=?",
+                                      (event["id"],)).fetchone()[0] == str(snapshot)
+            assert connection.execute("select count(*) from media_deletion_claims").fetchone()[0] == 1
+    finally:
+        manager.stop_all()
+
+
+def test_metadata_remembers_legacy_volume_across_index_rebuild(tmp_path, monkeypatch):
+    monkeypatch.setattr("survng.app.volume_identity._mounted", lambda _: True)
+    disk = tmp_path / "media"
+    disk.mkdir()
+    old = VolumeIdentityStore(tmp_path / "old" / "volume-identity.sqlite3")
+    old.note_mounted(disk)
+    (disk / WITNESS_NAME).write_text("wrong-disk")
+    config = MediaStorageConfig(locations=[MediaStorageLocationConfig(
+        id="photos", path=str(disk), roles=["snapshots"],
+    )])
+    for index in (tmp_path / "old" / "index.v2", tmp_path / "rebuilt"):
+        registry = MediaStorageRegistry(tmp_path, config)
+        registry.configure_volume_identity(database_dir=tmp_path / "db", recording_index_dir=index)
+        gate = registry.volume_gate()
+        assert gate.store.get(disk) == old.get(disk)
+        assert gate.verdict(disk / "snapshots" / "gone.jpg") == "unavailable"
+        assert (disk / WITNESS_NAME).read_text() == "wrong-disk"
+
+
+def test_conflicting_identities_block_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr("survng.app.volume_identity._mounted", lambda _: True)
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    for directory, token in (("index", "old"), ("db", "new")):
+        (disk / WITNESS_NAME).write_text(token)
+        VolumeIdentityStore(tmp_path / directory / "volume-identity.sqlite3").note_mounted(disk)
+    registry = MediaStorageRegistry(tmp_path, MediaStorageConfig(locations=[
+        MediaStorageLocationConfig(id="archive", path=str(disk)),
+    ]))
+    registry.configure_volume_identity(database_dir=tmp_path / "db", recording_index_dir=tmp_path / "index")
+    assert registry.volume_gate().verdict(disk / "snapshots" / "old.jpg") == "unavailable"
+    assert (disk / WITNESS_NAME).read_text() == "new"
+
+
+def test_snapshot_only_late_mount_enrolled_on_first_write(tmp_path, monkeypatch):
+    disk = tmp_path / "disk"
+    mounted = False
+    monkeypatch.setattr("survng.app.volume_identity._mounted", lambda _: mounted)
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: mounted))
+    registry = MediaStorageRegistry(tmp_path, MediaStorageConfig(locations=[
+        MediaStorageLocationConfig(id="photos", path=str(disk), roles=["snapshots"], require_mount=True),
+    ]))
+    registry.configure_volume_identity(database_dir=tmp_path / "db", recording_index_dir=tmp_path / "index")
+    disk.mkdir()
+    mounted = True
+    photo = disk / "snapshots" / "example.jpg"
+    gate = registry.volume_gate()
+    assert gate.verdict(photo) == "unavailable"
+    assert not (disk / WITNESS_NAME).exists()
+    registry.directory("snapshots", "gate")
+    assert gate.verdict(photo) == "confirmed_absent"
+    (disk / WITNESS_NAME).unlink()
+    assert gate.verdict(photo) == "unavailable"
+
+
+
+
+def test_swap_between_stat_and_unlink_preserves_replacement(tmp_path):
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    photo = disk / "image.jpg"
+    photo.write_bytes(b"old")
+    store = VolumeIdentityStore(tmp_path / "db" / "volume-identity.sqlite3")
+    assert store.reconcile(disk, require_mount=False)
+    gate = VolumeGate(store, fallback_root=disk)
+
+    def replace_root(_fd):
+        disk.rename(tmp_path / "original")
+        disk.mkdir()
+        photo.write_bytes(b"new")
+
+    hook = before_final_witness.set(replace_root)
+    try:
+        with unittest.TestCase().assertRaises(OSError):
+            gate.unlink(photo)
+    finally:
+        before_final_witness.reset(hook)
+    assert photo.read_bytes() == b"new"
+    assert (tmp_path / "original" / photo.name).read_bytes() == b"old"
 
 
 if __name__ == "__main__":

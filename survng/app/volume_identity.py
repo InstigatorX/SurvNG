@@ -11,17 +11,21 @@ for that case.
 from __future__ import annotations
 
 import contextvars
+import logging
 import os
 import secrets
 import sqlite3
 import stat
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal
 
+from .main_database import closing_connection_factory
 from .media_storage import MediaStorageRegistry, path_presence
 
 
+LOGGER = logging.getLogger(__name__)
 WITNESS_NAME = ".survng-volume"
 VolumeVerdict = Literal["confirmed_absent", "present", "unavailable", "unknown"]
 
@@ -46,13 +50,11 @@ class VolumeIdentity:
 def identity_db_path(anchor: Path, media_roots: list[Path]) -> Path | None:
     """Return an identity-database path that is not inside a media root.
 
-    ``anchor`` may be a directory or a database file. None means every
+    ``anchor`` is a directory, even when its name contains dots. None means every
     candidate sits on a media volume, so callers must not invent an identity
     there during an outage.
     """
     resolved = anchor.expanduser().resolve(strict=False)
-    if resolved.suffix:
-        resolved = resolved.parent
     for root in media_roots:
         root_resolved = Path(root).expanduser().resolve(strict=False)
         try:
@@ -146,10 +148,43 @@ class VolumeIdentityStore:
 
     def __init__(self, path: Path | None) -> None:
         self.path = path
+        self._initialized = False
+        self._schema_lock = threading.Lock()
+        self._blocked: set[Path] = set()
+
+    def import_legacy(self, path: Path | None, roots: list[Path]) -> None:
+        """Read pre-upgrade index tokens without modifying the old file."""
+        if path is None or path == self.path or self.path is None:
+            return
+        try:
+            try:
+                path.stat()
+            except FileNotFoundError:
+                return
+            with sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True, timeout=5.0,
+                factory=closing_connection_factory("volume_identity"),
+            ) as legacy:
+                for root in roots:
+                    row = legacy.execute(
+                        "SELECT token, external FROM volume_identity WHERE root = ?", (str(root),)
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    token, external = row
+                    self._insert(root, token, external=bool(external))
+                    if self.get(root) != VolumeIdentity(str(root), token, bool(external)):
+                        self._blocked.add(root)
+                        LOGGER.error("Conflicting media volume identities for %s; cleanup blocked", root)
+        except (OSError, sqlite3.Error) as error:
+            LOGGER.error("Cannot verify volume identities in %s: %s", path, error)
+            self._blocked.update(roots)
 
     def get(self, root: Path) -> VolumeIdentity | None:
         if self.path is None:
             return None
+        if root in self._blocked:
+            raise VolumeStoreUnavailable("unresolved legacy volume identity")
         key = str(_abspath(root))
         try:
             with self._connect() as connection:
@@ -223,19 +258,33 @@ class VolumeIdentityStore:
     def _connect(self) -> sqlite3.Connection:
         if self.path is None:
             raise VolumeStoreUnavailable("volume identity database is not configured")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=5.0)
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS volume_identity (
-                root TEXT PRIMARY KEY,
-                token TEXT NOT NULL,
-                external INTEGER NOT NULL
+        try:
+            if not self._initialized:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(
+                self.path.absolute().as_uri() + ("?mode=rw" if self._initialized else "?mode=rwc"),
+                uri=True, timeout=5.0, factory=closing_connection_factory("volume_identity"),
             )
-            """
+        except OSError as error:
+            raise VolumeStoreUnavailable(str(error)) from error
+        try:
+            if not self._initialized:
+                with self._schema_lock:
+                    if not self._initialized:
+                        self._initialize(connection)
+                        self._initialized = True
+            return connection
+        except BaseException:
+            connection.close()
+            raise
+
+    @staticmethod
+    def _initialize(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS volume_identity ("
+            "root TEXT PRIMARY KEY, token TEXT NOT NULL, external INTEGER NOT NULL)"
         )
         connection.commit()
-        return connection
 
     def _insert(self, root: Path, token: str, *, external: bool) -> None:
         key = str(_abspath(root))
@@ -276,6 +325,53 @@ class VolumeGate:
         self.store = store
         self.media_storage = media_storage
         self.fallback_root = fallback_root
+        self._enrolled: set[Path] = set()
+
+    @classmethod
+    def for_registry(
+        cls, registry: MediaStorageRegistry, recording_index_dir: Path, database_dir: Path,
+    ) -> VolumeGate:
+        # Keep identity with durable metadata so rebuilding the recording
+        # index does not forget a disk. Import v2.1 tokens before enrollment.
+        roots = list(registry._roots.values())
+        index = recording_index_dir.expanduser().resolve(strict=False)
+        index_db = identity_db_path(index, roots)
+        store = VolumeIdentityStore(identity_db_path(database_dir, roots) or index_db)
+        store.import_legacy(index_db, roots)
+        if index.suffix:
+            # Older releases interpreted a dotted index directory as a file.
+            store.import_legacy(identity_db_path(index.parent, roots), roots)
+        gate = cls(store, media_storage=registry)
+        for location_id, root in registry._roots.items():
+            location = registry._locations[location_id]
+            if store.path is None and location.require_mount:
+                LOGGER.error(
+                    "Cannot verify required mount %s. Set database_dir or recording_index_dir "
+                    "outside the media roots to enable verified media access", root,
+                )
+            if location.enabled:
+                gate.enroll(root)
+        return gate
+
+    def enroll(self, root: Path) -> None:
+        """Enroll at startup or on a later writable placement, never from verdict()."""
+        if self.store.path is None or root in self._enrolled:
+            return
+        try:
+            if self.store.get(root) is None:
+                if not _mounted(root):
+                    # Ordinary local directories need no witness. Retry roots
+                    # that are absent or configured as required mounts.
+                    if not self._require_mount(root) and root.is_dir():
+                        self._enrolled.add(root)
+                    return
+                self.store.note_mounted(root)
+                if self.store.get(root) is None:
+                    return
+            self._enrolled.add(root)
+        except OSError:
+            # A transient outage must not prevent the other disks starting.
+            return
 
     def verdict(
         self,
@@ -283,36 +379,67 @@ class VolumeGate:
         *,
         presence: Callable[[Path | str], str] | None = None,
     ) -> VolumeVerdict:
-        file_path = Path(path)
+        return self._check(Path(path), presence=presence, remove=False)
+
+    def unlink(self, path: Path, *, missing_ok: bool = False) -> None:
+        """Remove relative to the verified root, even if its mount changes."""
+        verdict = self._check(path, presence=None, remove=True)
+        if verdict == "confirmed_absent":
+            if missing_ok:
+                return
+            raise FileNotFoundError(str(path))
+        if verdict != "present":
+            raise VolumeStoreUnavailable(f"cannot remove media: {verdict}")
+
+    def _check(
+        self, file_path: Path, *, presence: Callable[[Path | str], str] | None, remove: bool,
+    ) -> VolumeVerdict:
         root = self.root_for(file_path)
         if root is None:
-            if self.media_storage is None:
+            if self.media_storage is None and not remove:
                 return self._local_verdict(file_path, presence or path_presence)
             return "unavailable"
         try:
             identity = self.store.get(root)
         except VolumeStoreUnavailable:
             return "unavailable"
-        if self._require_mount(root) and not _mounted(root):
+        required = self._require_mount(root)
+        if required and (identity is None or not _mounted(root)):
             return "unavailable"
         relative = _relative(file_path, root)
         checker = presence or path_presence
         if relative is None:
-            if self.media_storage is None:
+            if self.media_storage is None and not remove:
                 return self._local_verdict(file_path, checker)
             return "unavailable"
         if identity is None:
+            # Never infer absence from a mounted root we failed to enroll.
+            if self.media_storage is not None and self.store.path is not None and _mounted(root):
+                return "unavailable"
             try:
                 if not root.is_dir():
                     return "unavailable"
             except OSError:
                 return "unavailable"
-            return self._local_verdict(file_path, checker)
+            verdict = self._local_verdict(file_path, checker)
+            if remove and verdict == "present":
+                file_path.unlink()
+            return verdict
         dir_fd = _open_dir(root)
         if dir_fd is None:
             return "unavailable"
         try:
-            return _fd_verdict(dir_fd, relative, identity.token)
+            verdict = _fd_verdict(dir_fd, relative, identity.token)
+            # A swap after opening root leaves the old descriptor valid. Do
+            # not classify the new path using the displaced disk's contents.
+            try:
+                if not os.path.samestat(os.fstat(dir_fd), root.stat()):
+                    return "unavailable"
+            except OSError:
+                return "unavailable"
+            if remove and verdict == "present":
+                os.unlink(relative, dir_fd=dir_fd)
+            return verdict
         finally:
             os.close(dir_fd)
 
