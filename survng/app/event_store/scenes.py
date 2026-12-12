@@ -11,12 +11,33 @@ import math
 import time
 import uuid
 from copy import deepcopy
+from functools import wraps
 from datetime import datetime, timezone
 from .incident_priority import LEVELS as PRIORITY_LEVELS, activity_and_candidates, priority_fields
 from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
+from ..perf_samples import ACQUISITION_PROFILE_FIELDS
 from ..scene_identity import observation_identity
 from ..motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
+
+# Inclusive timings: projection and sample loading can run inside ingestion.
+SCENE_PROFILE_FIELDS = (
+    "scene_ingest_ms", "scene_ingest_sql_ms", "scene_project_ms", "scene_project_sql_ms",
+    "sample_load_ms", "sample_load_sql_ms", "loaded_samples_count", "projection_candidates_count",
+)
+SCENE_INGEST_PROFILE_FIELDS = SCENE_PROFILE_FIELDS + ACQUISITION_PROFILE_FIELDS
+
+
+def timed_scene_phase(field, sql_field):
+    def decorate(method):
+        @wraps(method)
+        def measured(self, conn, *args, **kwargs):
+            with conn.time_phase(field, sql_field=sql_field):
+                return method(self, conn, *args, **kwargs)
+
+        return measured
+    return decorate
+
 
 # Each camera episode's recorded analysis is recomputed from all of its
 # observations, so one episode is bounded. Longer activity continues the same
@@ -850,6 +871,7 @@ class EventStoreSceneMixin:
             from kept f join kept l on l.object_id=f.object_id and l.outcome=f.outcome and l.latest=1
             where f.earliest=1""", (event_id,))
 
+    @timed_scene_phase("scene_project_ms", "scene_project_sql_ms")
     def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True, retrospective=False):
         row = dict(row)
         at = _epoch(row["created_at"])
@@ -888,6 +910,7 @@ class EventStoreSceneMixin:
             conn.execute("insert or ignore into scene_aliases values(?,?)", (f"incident-{camera_id}-{event_id}", episode["incident_id"]))
         episode_id, incident_id = episode["id"], episode["incident_id"]
         objects, candidates, presentation = self._scene_candidates(row, objects)
+        conn.count_phase_items("projection_candidates_count", len(candidates))
         changed = new_event or force_revision
         cover_observations = {}
         earliest = latest = at
@@ -1976,6 +1999,7 @@ class EventStoreSceneMixin:
 
     def record_scene_observations(self,event_id,observations,*,activity=True):
         with self._lock,self._connect() as conn:
+            conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
             row=conn.execute("select * from events where id=?",(event_id,)).fetchone()
             if row:

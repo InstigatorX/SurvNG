@@ -32,7 +32,7 @@ from .jobs import EventStoreJobsMixin
 from .evidence import EventStoreEvidenceMixin, EventSnapshotChangedError
 from .motion_intelligence import EventStoreMotionIntelligenceMixin
 from .gallery import EventStoreGalleryMixin
-from .scenes import EventStoreSceneMixin
+from .scenes import SCENE_INGEST_PROFILE_FIELDS, EventStoreSceneMixin
 from .scene_acquisition import EventStoreSceneAcquisitionMixin
 from .scene_admission import EventStoreSceneAdmissionMixin
 from .scene_review import EventStoreSceneReviewMixin
@@ -329,14 +329,15 @@ class EventStore(
         )
         resolved_root = os.path.realpath(configured_root)
         configured_prefix = configured_root + os.sep
+        root_is_cwd = self.storage_dir == Path(".")
         for row in rows:
             raw_path = str(row["recording_path"] or "")
             if not raw_path:
                 continue
-            path = Path(raw_path)
-            if not path.is_absolute():
-                path = self.storage_dir / path
-            lexical = os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
+            if root_is_cwd:
+                # With no directory prefix, "./~/clip" is home-relative.
+                raw_path = os.path.expanduser(str(Path(raw_path)))
+            lexical = os.path.normpath(os.path.join(configured_root, raw_path))
             protected.add(lexical)
             if resolved_root != configured_root and (
                 lexical == configured_root or lexical.startswith(configured_prefix)
@@ -480,7 +481,7 @@ class EventStore(
         created = False
         canonical_detection_intent_id = str(detection_intent_id or "")
         with self._lock, self._connect() as conn:
-            conn.profile_lookup("episode_lookup")
+            conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             if snapshot_path:
                 conn.execute("begin immediate")
                 if snapshot_deletion_claimed(conn, self.storage_dir, snapshot_path):
@@ -1197,7 +1198,7 @@ class EventStore(
         replaced_snapshot = ""
         kept_cover = False
         with self._lock, self._connect() as conn:
-            conn.profile_lookup("episode_lookup")
+            conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
             if portable_snapshot:
                 if snapshot_deletion_claimed(conn, self.storage_dir, portable_snapshot):

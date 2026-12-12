@@ -8,6 +8,8 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal
@@ -326,8 +328,36 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
     _profile_ms = 0.0
     _statement_calls = 0
 
-    def profile_lookup(self, label: str) -> None:
+    _phase_ms: dict[str, float] | None = None
+
+    def profile_phases(self, *fields: str) -> None:
+        """Attribute this transaction to the operation inside a shared write helper."""
+        self._transaction_site = caller_site(0)
+        self._phase_ms = dict.fromkeys(fields, 0.0)
+
+    @contextmanager
+    def time_phase(self, field: str, *, sql_field: str | None = None) -> Iterator[None]:
+        timings = self._phase_ms
+        if timings is None or field not in timings:
+            yield
+            return
+        statements_before = self._statements_ms
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            timings[field] += (time.perf_counter() - started) * 1000.0
+            if sql_field is not None:
+                timings[sql_field] += self._statements_ms - statements_before
+
+    def count_phase_items(self, field: str, count: int) -> None:
+        if self._phase_ms is not None and field in self._phase_ms:
+            self._phase_ms[field] += count
+
+    def profile_lookup(self, label: str, *, phases: tuple[str, ...] = ()) -> None:
         """Count SQL calls from this point and measure the named lookup through fetch."""
+        if phases:
+            self._phase_ms = dict.fromkeys(phases, 0.0)
         self._profile_label = label
         self._profile_calls = self._statement_calls = 0
         self._profile_ms = 0.0
@@ -367,6 +397,8 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             timings["statement_calls"] = self._statement_calls
             timings[f"{self._profile_label}_calls"] = self._profile_calls
             timings[f"{self._profile_label}_ms"] = self._profile_ms
+        if self._phase_ms is not None:
+            timings.update(self._phase_ms)
         return timings, self._slowest_statement_site
 
     def set_write_lock(self, write_lock: threading.RLock) -> None:

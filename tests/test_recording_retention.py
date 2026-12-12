@@ -600,7 +600,8 @@ class RecordingRetentionServiceTest(unittest.TestCase):
     def test_protected_paths_are_normalized_once_without_media_resolution(self, _usage) -> None:
         old = self.insert_recording(age_days=30)
         service = self.service()
-        service.protected_paths_provider = lambda: {str(old)}
+        relative = old.relative_to(service.storage_dir)
+        service.protected_paths_provider = lambda: {f"./redundant/../{relative}"}
 
         with patch(
             "survng.app.recording_retention.Path.resolve",

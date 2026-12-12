@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .main_database import database_metrics_snapshot
+from .perf_samples import ACQUISITION_PROFILE_FIELDS
 from .runtime_metrics import EventLoopLagMonitor
 from .security import redact_secret_text
 from .runtime_directory import SERVICE_RUNTIME_DIRECTORY, prepare_private_directory
@@ -246,8 +247,23 @@ _SLOW_SITE_FIELDS = (
     "max_statement_calls", "last_statement_calls",
     "max_episode_lookup_calls", "last_episode_lookup_calls",
     "max_episode_lookup_ms", "last_episode_lookup_ms",
+    "max_association_lookup_calls", "last_association_lookup_calls",
+    "max_association_lookup_ms", "last_association_lookup_ms",
+    "max_scene_ingest_ms", "last_scene_ingest_ms",
+    "max_scene_ingest_sql_ms", "last_scene_ingest_sql_ms",
+    "max_scene_project_ms", "last_scene_project_ms",
+    "max_scene_project_sql_ms", "last_scene_project_sql_ms",
+    "max_sample_load_ms", "last_sample_load_ms",
+    "max_sample_load_sql_ms", "last_sample_load_sql_ms",
+    *(prefix + field for field in ACQUISITION_PROFILE_FIELDS for prefix in ("last_", "max_")),
+    "max_loaded_samples_count", "last_loaded_samples_count",
+    "max_projection_candidates_count", "last_projection_candidates_count",
     "max_slowest_statement_ms", "last_slowest_statement_ms",
     "max_commit_ms", "last_commit_ms",
+    "max_sample_recheck_ms", "last_sample_recheck_ms",
+    "max_delete_measurements_ms", "last_delete_measurements_ms",
+    "max_delete_sample_observations_ms", "last_delete_sample_observations_ms",
+    "max_delete_samples_ms", "last_delete_samples_ms",
 )
 
 
