@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from ..config import CameraConfig, RecordingRetentionConfig
-from ..main_database import closing_connection_factory, create_index_logged
+from ..main_database import connect_database, create_index_logged
 from ..media_storage import path_presence
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..recording_retention import RETENTION_TOTALS_INDEX
@@ -71,14 +71,7 @@ class RecordingIndexMixin:
         return self._volume_gate().verdict(path, presence=path_presence)
 
     def _index_connection(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(
-            self.index_path,
-            timeout=10,
-            factory=closing_connection_factory("recording_index"),
-        )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 10000")
-        return connection
+        return connect_database(self.index_path, "recording_index")
 
     def _init_recording_index(self) -> None:
         with schema_bootstrap(self.index_path), self._index_connection() as connection:

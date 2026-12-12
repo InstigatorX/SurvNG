@@ -202,6 +202,8 @@ def test_runtime_status_reports_database_metrics_without_sensitive_text(tmp_path
     assert exports["busy_errors"] >= 1
     assert exports["transactions_failed"] >= 1
     assert exports["transaction_ms"]["count"] >= 1
+    assert exports["statements_ms"]["count"] >= 1
+    assert "commit_ms" in exports and "write_lock_wait_ms" in exports
     lock = databases["main_write_lock"]
     assert lock["available"] is True
     assert lock["acquisitions"] == 1

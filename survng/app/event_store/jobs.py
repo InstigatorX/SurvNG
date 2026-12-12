@@ -10,7 +10,7 @@ from typing import Any
 from ..database_polling import polling_connection
 from ..durable_payload import durable_json_dumps
 from ..main_database import (
-    closing_connection_factory,
+    connect_database,
     create_index_logged,
     mark_startup_recovered,
     stamp_startup_recovery,
@@ -214,22 +214,13 @@ class EventStoreJobsMixin:
     """Durable detection-job and motion-trigger ledger on detection-jobs.sqlite3."""
 
     def _connect_jobs(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            self.jobs_db_path,
-            timeout=10.0,
-            factory=closing_connection_factory("jobs"),
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute("pragma busy_timeout = 10000")
-        conn.execute("pragma synchronous = full")
-        return conn
+        return connect_database(self.jobs_db_path, "jobs")
 
     def _init_jobs_db(self) -> None:
         """Initialize the small local security-work ledger independently."""
         with self._connect_jobs() as conn:
             preflight_schema(conn, "jobs")
             conn.execute("pragma journal_mode = wal")
-            conn.execute("pragma synchronous = full")
             conn.execute(
                 """
                 create table if not exists detection_jobs (
@@ -302,7 +293,6 @@ class EventStoreJobsMixin:
         with self._lock, self._connect() as conn:
             preflight_schema(conn, "main")
             conn.execute("pragma journal_mode = wal")
-            conn.execute("pragma synchronous = normal")
             conn.execute(
                 """
                 create table if not exists events (

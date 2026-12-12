@@ -78,8 +78,6 @@ class DeferredAppearanceBackfill:
             self.database_path, timeout=10.0, write_lock=self._database_write_lock
         )
         connection.row_factory = sqlite3.Row
-        connection.execute("pragma busy_timeout = 10000")
-        connection.execute("pragma foreign_keys = on")
         return connection
 
     def _init_db(self) -> None:

@@ -334,9 +334,10 @@ def _database_snapshot(
         "domains": {
             name: {
                 **_numeric_fields(value, ("transactions_failed", "busy_errors")),
-                "transaction_ms": _histogram_snapshot(
-                    value.get("transaction_ms") if isinstance(value, dict) else None
-                ),
+                **{
+                    key: _histogram_snapshot(value.get(key) if isinstance(value, dict) else None)
+                    for key in ("transaction_ms", "statements_ms", "commit_ms", "write_lock_wait_ms")
+                },
             }
             for name, value in list(domains.items())[:MAX_DATABASE_DOMAINS]
             if _motion_identifier(name) is not None

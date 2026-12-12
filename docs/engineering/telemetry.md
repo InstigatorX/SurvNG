@@ -59,10 +59,15 @@ bucket holding that rank, capped at the window maximum).
   five minutes. `event_loop.probe_lag_ms` (one 10 ms probe per request) and
   `event_loop.tasks` are unchanged.
 - `databases.domains.<name>`: per SQLite contention domain (`main`, `jobs`,
-  `recording_index`, `telemetry`, `exports`, `face_dataset`; `other` for an
-  unlabelled `ClosingDatabaseConnection`). `transaction_ms` is the duration
-  of each `with connection:` block from enter to commit/rollback and close;
-  `transactions_failed` counts blocks that ended in an exception;
+  `recording_index`, `telemetry`, `exports`, `volume_identity`, `face`, `speech`,
+  `ema` and `face_dataset`). `transaction_ms` measures the whole connection
+  context. The EMA writer reuses its connection across batch contexts.
+  `statements_ms` measures cumulative execute time per context, excluding
+  subsequent cursor fetches. `commit_ms` measures explicit commit calls and
+  pending commits on context exit. `write_lock_wait_ms` measures acquisition
+  time for contexts that requested the main writer. SQL execution includes
+  SQLite's own busy handling, separate from this process-local lock.
+  `transactions_failed` counts blocks that ended in an exception.
   `busy_errors` counts those that ended in a SQLite "locked"/"busy"
   `OperationalError` after SQLite's own busy timeout. Connections used
   without a `with` block are not timed.

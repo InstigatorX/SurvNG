@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
-from .main_database import closing_connection_factory
+from .main_database import connect_database
 from .schema_bootstrap import schema_bootstrap
 from .schema_migrations import migrate_schema, preflight_schema
 from .telemetry_contract import TelemetryRetentionPolicy
@@ -88,16 +88,7 @@ class TelemetryStore:
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            self.path,
-            timeout=2.0,
-            factory=closing_connection_factory("telemetry"),
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute("pragma synchronous=normal")
-        conn.execute("pragma busy_timeout=2000")
-        conn.execute("pragma foreign_keys=on")
-        return conn
+        return connect_database(self.path, "telemetry")
 
     def _initialize(self) -> None:
         system_fields = ",\n".join(

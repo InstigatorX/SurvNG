@@ -496,15 +496,12 @@ class SemanticIndex:
             self.database_path, timeout=10.0, write_lock=self._database_write_lock
         )
         connection.row_factory = sqlite3.Row
-        connection.execute("pragma busy_timeout = 10000")
-        connection.execute("pragma foreign_keys = on")
         return connection
 
     def _init_db(self) -> None:
         with schema_bootstrap(self.database_path), self._connect() as connection:
             preflight_schema(connection, "main", projection=True)
             connection.execute("pragma journal_mode = wal")
-            connection.execute("pragma synchronous = normal")
             connection.execute(
                 """
                 create table if not exists semantic_embeddings (

@@ -312,8 +312,6 @@ class EventStore(
             self.db_path, timeout=10.0, write_lock=self._database_write_lock
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("pragma busy_timeout = 10000")
-        conn.execute("pragma foreign_keys = on")
         return conn
 
     def protected_recording_paths(self) -> set[str]:

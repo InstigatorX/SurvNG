@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from .perf_samples import SlowSiteTable, caller_site
 from .runtime_metrics import LatencyHistogram
@@ -21,18 +21,17 @@ LOGGER = logging.getLogger(__name__)
 MAX_DATABASE_METRIC_DOMAINS = 16
 _DOMAIN_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
-_WRITE_PREFIXES = (
-    "alter ",
-    "begin immediate",
-    "create ",
-    "delete ",
-    "drop ",
-    "insert ",
-    "pragma journal_mode",
-    "replace ",
-    "update ",
-    "vacuum",
-)
+# SQLite's authorizer reports both deferred and immediate transactions as
+# BEGIN. Allow the read-snapshot form alone. Any later mutation is separately
+# authorized by SQLite, including writes through CTEs, triggers and cursors.
+_DEFERRED_BEGIN = re.compile(r"\s*begin(?:\s+deferred)?(?:\s+transaction)?\s*;?\s*", re.I)
+_READ_ACTIONS = frozenset((
+    sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE,
+))
+_READ_PRAGMAS = frozenset((
+    "table_info", "table_xinfo", "table_list", "index_info", "index_xinfo", "index_list",
+    "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check",
+))
 
 
 class DatabaseMetrics:
@@ -42,6 +41,9 @@ class DatabaseMetrics:
         self.name = name
         self._lock = threading.Lock()
         self.transactions = LatencyHistogram()
+        self.statements = LatencyHistogram()
+        self.commits = LatencyHistogram()
+        self.writer_waits = LatencyHistogram()
         self._failed = 0
         self._busy = 0
 
@@ -61,6 +63,9 @@ class DatabaseMetrics:
             "transactions_failed": failed,
             "busy_errors": busy,
             "transaction_ms": self.transactions.snapshot(),
+            "statements_ms": self.statements.snapshot(),
+            "commit_ms": self.commits.snapshot(),
+            "write_lock_wait_ms": self.writer_waits.snapshot(),
         }
 
 
@@ -227,7 +232,14 @@ def _record_transaction_safely(
         return
     try:
         duration_ms = (time.perf_counter() - started) * 1000.0
-        database_metrics(domain).record_transaction(duration_ms, error)
+        metrics = database_metrics(domain)
+        metrics.record_transaction(duration_ms, error)
+        if timings_ms:
+            metrics.statements.record(timings_ms["statements_ms"])
+            if timings_ms["commit_ms"] > 0:
+                metrics.commits.record(timings_ms["commit_ms"])
+            if "write_lock_wait_ms" in timings_ms:
+                metrics.writer_waits.record(timings_ms["write_lock_wait_ms"])
         if site is not None and duration_ms >= SLOW_TRANSACTION_MS:
             SLOW_TRANSACTIONS.record(
                 f"{domain} {site}", duration_ms, slowest_site=slowest_site,
@@ -241,6 +253,22 @@ def _record_transaction_safely(
             )
 
 
+class _MeasuredCursor(sqlite3.Cursor):
+    connection: ClosingDatabaseConnection
+
+    def execute(self, sql: str, parameters: Any = (), /) -> Self:
+        self.connection._execute(super().execute, sql, parameters)
+        return self
+
+    def executemany(self, sql: str, parameters: Any, /) -> Self:
+        self.connection._batch(super().executemany, sql, parameters, transaction=True)
+        return self
+
+    def executescript(self, sql_script: str, /) -> Self:
+        self.connection._batch(super().executescript, sql_script)
+        return self
+
+
 class ClosingDatabaseConnection(sqlite3.Connection):
     """A transaction context that also owns and closes its connection."""
 
@@ -249,11 +277,15 @@ class ClosingDatabaseConnection(sqlite3.Connection):
     _transaction_site: str | None = None
     # Milliseconds this connection held the shared write lock (main only).
     _write_lock_held_ms = 0.0
-    # Milliseconds spent committing or rolling back.
+    # The EMA worker owns its persistent connection across multiple batches.
+    close_on_exit = True
+    _statements_ms = 0.0
+    # Explicit commit time, plus context exit for a pending commit.
     _commit_ms = 0.0
 
     def __enter__(self) -> "ClosingDatabaseConnection":
         result = super().__enter__()
+        self._statements_ms = self._commit_ms = 0.0
         self._transaction_site = caller_site(1)
         self._transaction_started = time.perf_counter()
         return result
@@ -268,12 +300,15 @@ class ClosingDatabaseConnection(sqlite3.Connection):
         try:
             # sqlite3's own __exit__ commits (or rolls back) without calling
             # the Python-level commit(), so its cost is measured here.
+            committing = exc_type is None and self.in_transaction
             exit_started = time.perf_counter()
             try:
                 return super().__exit__(exc_type, exc_value, traceback)
             finally:
-                self._commit_ms += (time.perf_counter() - exit_started) * 1000.0
-                self.close()
+                if committing:
+                    self._commit_ms += (time.perf_counter() - exit_started) * 1000.0
+                if self.close_on_exit:
+                    self.close()
         except BaseException as exit_error:
             error = exit_error
             raise
@@ -287,7 +322,40 @@ class ClosingDatabaseConnection(sqlite3.Connection):
             )
 
     def _transaction_timings(self) -> tuple[dict[str, float], str]:
-        return {"write_lock_ms": self._write_lock_held_ms}, ""
+        return {"write_lock_ms": self._write_lock_held_ms, "statements_ms": self._statements_ms,
+                "commit_ms": self._commit_ms}, ""
+
+    def _timed(self, call: Any, *arguments: Any) -> Any:
+        started = time.perf_counter()
+        try:
+            return call(*arguments)
+        finally:
+            self._statements_ms += (time.perf_counter() - started) * 1000.0
+
+    def _execute(self, call: Any, sql: str, parameters: Any) -> sqlite3.Cursor:
+        return self._timed(call, sql, parameters)
+
+    def _batch(self, call: Any, *args: Any, transaction: bool = False) -> sqlite3.Cursor:
+        return self._timed(call, *args)
+
+    def cursor(self, factory: Any = _MeasuredCursor) -> Any:
+        return super().cursor(_MeasuredCursor if factory is None else factory)
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:
+        return self.cursor().executemany(sql, parameters)
+
+    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
+        return self.cursor().executescript(sql_script)
+
+    def commit(self) -> None:
+        started = time.perf_counter()
+        try:
+            super().commit()
+        finally:
+            self._commit_ms += (time.perf_counter() - started) * 1000.0
 
 
 _FACTORIES: dict[str, type[ClosingDatabaseConnection]] = {}
@@ -316,6 +384,10 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
     _write_lock: threading.RLock | None = None
     _writer_lock_held = False
     _write_lock_acquired_at = 0.0
+    _write_lock_wait_ms = 0.0
+    _pending_sql = ""
+    _needs_writer = False
+    _needs_transaction = False
     # Where a slow transaction's time went (diagnostic): inside SQLite
     # statements, in COMMIT (fsync, WAL checkpoint), or neither (Python work
     # between statements, row fetching, or waiting for the GIL).
@@ -393,6 +465,8 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             "slowest_statement_ms": self._slowest_statement_ms,
             "commit_ms": self._commit_ms,
         }
+        if self._write_lock_acquired_at:
+            timings["write_lock_wait_ms"] = self._write_lock_wait_ms
         if self._profile_label:
             timings["statement_calls"] = self._statement_calls
             timings[f"{self._profile_label}_calls"] = self._profile_calls
@@ -403,19 +477,50 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
 
     def set_write_lock(self, write_lock: threading.RLock) -> None:
         self._write_lock = write_lock
+        self.set_authorizer(self._authorize_read)
 
-    def _before_statement(self, statement: str) -> None:
-        normalized = statement.lstrip().lower()
-        if self._writer_lock_held or not normalized.startswith(_WRITE_PREFIXES):
+    def _authorize_read(
+        self, action: int, name: str | None, argument: str | None,
+        database: str | None, source: str | None,
+    ) -> int:
+        """Refuse writes at prepare time. Never wait on a lock inside SQLite."""
+        if action in _READ_ACTIONS:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_TRANSACTION:
+            if name != "BEGIN" or _DEFERRED_BEGIN.fullmatch(self._pending_sql):
+                return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_PRAGMA and name:
+            if name.lower() in _READ_PRAGMAS or (
+                argument is None and name.lower() not in {"wal_checkpoint", "optimize", "incremental_vacuum"}
+            ):
+                return sqlite3.SQLITE_OK
+        self._needs_writer = True
+        # Python's legacy sqlite3 transaction handling skips implicit BEGIN
+        # for DML introduced by WITH. Give it the same rollback as ordinary DML.
+        self._needs_transaction = (
+            action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE)
+            and name not in ("sqlite_master", "sqlite_temp_master")
+        )
+        return sqlite3.SQLITE_DENY
+
+    def _acquire_writer(self) -> None:
+        if self._writer_lock_held:
             return
         if self._write_lock is None:
             raise RuntimeError("main database connection has no write lock")
+        started = time.perf_counter()
         self._write_lock.acquire()
         self._writer_lock_held = True
         self._write_lock_acquired_at = time.perf_counter()
+        self._write_lock_wait_ms += (self._write_lock_acquired_at - started) * 1000.0
+        self.set_authorizer(None)
 
-    def _release_write_lock(self) -> None:
+    def _release_write_lock(self, *, closed: bool = False) -> None:
         if self._writer_lock_held:
+            # Reinstalling the authorizer invalidates prepared statements, so
+            # another transaction cannot reuse an already-authorized write.
+            if not closed:
+                self.set_authorizer(self._authorize_read)
             self._writer_lock_held = False
             self._write_lock_held_ms += (
                 time.perf_counter() - self._write_lock_acquired_at
@@ -423,37 +528,86 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             assert self._write_lock is not None
             self._write_lock.release()
 
-    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
-        self._before_statement(sql)
-        return self._timed(super().execute, sql, parameters)
+    def _execute(self, call: Any, sql: str, parameters: Any) -> sqlite3.Cursor:
+        if self._writer_lock_held:
+            return self._batch(call, sql, parameters)
 
-    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:
-        self._before_statement(sql)
-        return self._timed(super().executemany, sql, parameters)
+        self._needs_writer = False
+        self._pending_sql = sql
+        try:
+            return self._timed(call, sql, parameters)
+        except sqlite3.DatabaseError as error:
+            if not self._needs_writer or error.sqlite_errorcode != sqlite3.SQLITE_AUTH:
+                raise
+        finally:
+            self._pending_sql = ""
+        # The attempted prepare belongs to the same profiled SQL call.
+        if self._profile_label:
+            self._statement_calls -= 1
+        return self._batch(call, sql, parameters, transaction=self._needs_transaction)
 
-    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
-        self._before_statement(sql_script)
-        return self._timed(super().executescript, sql_script)
+    def _batch(self, call: Any, *args: Any, transaction: bool = False) -> sqlite3.Cursor:
+        # Batches can consume generators or commit earlier script statements.
+        # Acquire up front so no part of a batch can ever be replayed.
+        self._acquire_writer()
+        try:
+            if transaction and not self.in_transaction:
+                sqlite3.Connection.execute(self, "BEGIN")
+            return self._timed(call, *args)
+        finally:
+            # Scripts, pragmas, DDL, and SQL COMMIT/ROLLBACK can all finish
+            # without a transaction. Re-arm before the next prepare.
+            if not self.in_transaction:
+                self._release_write_lock()
 
     def commit(self) -> None:
-        started = time.perf_counter()
-        try:
-            super().commit()
-        finally:
-            self._commit_ms += (time.perf_counter() - started) * 1000.0
-            self._release_write_lock()
+        super().commit()
+        self._release_write_lock()
 
     def rollback(self) -> None:
-        try:
-            super().rollback()
-        finally:
-            self._release_write_lock()
+        super().rollback()
+        self._release_write_lock()
 
     def close(self) -> None:
         try:
             super().close()
         finally:
-            self._release_write_lock()
+            self._release_write_lock(closed=True)
+
+
+# The busy handler is installed by sqlite3.connect(timeout=...) in seconds.
+# Keep the short telemetry/speech and EMA worker budgets. FULL is the deployed
+# writer setting for main (NORMAL used to affect bootstrap connections alone).
+_TIMEOUTS = {
+    "jobs": 10.0, "recording_index": 10.0, "exports": 10.0, "face": 10.0,
+    "volume_identity": 5.0, "speech": 2.0, "telemetry": 2.0, "ema": 2.0,
+}
+
+
+def _configure(connection: ClosingDatabaseConnection) -> None:
+    try:
+        sqlite3.Connection.execute(connection, "pragma foreign_keys=on")
+        if connection.metrics_domain in {"speech", "telemetry"}:
+            sqlite3.Connection.execute(connection, "pragma synchronous=normal")
+        else:
+            sqlite3.Connection.execute(connection, "pragma synchronous=full")
+    except BaseException:
+        connection.close()
+        raise
+
+
+def connect_database(
+    path: str | Path, domain: str, *, uri: bool = False, timeout: float | None = None,
+) -> ClosingDatabaseConnection:
+    """Open a single-owner store. Main writes must use connect_main_database."""
+    default_timeout = _TIMEOUTS[domain]
+    connection = sqlite3.connect(
+        path, uri=uri, timeout=default_timeout if timeout is None else timeout,
+        factory=closing_connection_factory(domain),
+    )
+    _configure(connection)
+    connection.row_factory = sqlite3.Row
+    return connection
 
 
 def connect_main_database(
@@ -467,5 +621,6 @@ def connect_main_database(
         timeout=timeout,
         factory=MainDatabaseConnection,
     )
+    _configure(connection)
     connection.set_write_lock(write_lock)
     return connection

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal
 
-from .main_database import closing_connection_factory
+from .main_database import connect_database
 from .schema_bootstrap import schema_bootstrap
 from .schema_migrations import migrate_schema, preflight_schema
 from .media_storage import MediaStorageRegistry, path_presence
@@ -163,9 +163,8 @@ class VolumeIdentityStore:
                 path.stat()
             except FileNotFoundError:
                 return
-            with sqlite3.connect(
-                path.as_uri() + "?mode=ro", uri=True, timeout=5.0,
-                factory=closing_connection_factory("volume_identity"),
+            with connect_database(
+                path.as_uri() + "?mode=ro", "volume_identity", uri=True,
             ) as legacy:
                 preflight_schema(legacy, "volume_identity")
                 for root in roots:
@@ -264,9 +263,9 @@ class VolumeIdentityStore:
         try:
             if not self._initialized:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(
+            connection = connect_database(
                 self.path.absolute().as_uri() + ("?mode=rw" if self._initialized else "?mode=rwc"),
-                uri=True, timeout=5.0, factory=closing_connection_factory("volume_identity"),
+                "volume_identity", uri=True,
             )
         except OSError as error:
             raise VolumeStoreUnavailable(str(error)) from error
