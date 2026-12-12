@@ -151,6 +151,20 @@ def test_discovery_confirmation_follows_establishment_eligibility():
     assert discovery_requires_confirmation([ignored], zones, frame_width=0, frame_height=0) is True
 
 
+def test_unaligned_full_frame_review_never_assigns_optional_zones():
+    observation = {"label": "person", "box": box(20, 80), "confidence": .85, "frame_geometry_trusted": False}
+    for classes in ([], ["car"]):
+        zones = [zone("Yard", "incident", 0, 1)]
+        if classes:
+            zones.append(zone("Road", "ignore", 0, 1, classes=classes))
+        result = interpret_establishment_observation(
+            observation, policy(*zones, require=False, confidence_threshold=.6), frame_width=160, frame_height=100,
+        )
+        assert result["establishment_eligible"] and result["confidence_admitted"]
+        assert result["reason"] == "full_frame"
+        assert result["zones"] == []
+
+
 def test_untrusted_live_geometry_cannot_establish_or_exclude_a_zoned_subject():
     zones = restricting()
     samples = physical(["person"], [box(20, 80)], confidence=0.9)

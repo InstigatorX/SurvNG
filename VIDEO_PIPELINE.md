@@ -446,7 +446,10 @@ An accepted batch gets two object checks:
 Live discovery and fallback to a live frame when the recording is unavailable
 use the same alignment check as the fast check. An unaligned box remains in
 the evidence ledger. It cannot prove inclusion in a required incident zone
-or exclusion by an ignore zone, including during later scene review.
+or exclusion by an applicable ignore zone, including during later scene
+review. In full-frame mode a detection that meets the class threshold can
+still qualify without zone attribution. An optional zone cannot supply a
+confidence boost when alignment is unknown.
 
 A confirmed route watch uses the denser `event_route_refinement_stages`. Within
 each stage, inference stops early once temporal confirmation is satisfied.
@@ -582,7 +585,8 @@ therefore cannot queue ahead of a motion-triggered object request.
 
 When object detection is enabled, at least one object worker must load a
 usable model. If none do at startup, the service stays available and periodic
-maintenance retries the pool. A reload that leaves no usable model triggers
+maintenance retries the pool. It also checks for missing models after a
+worker respawns, without waiting for busy workers. A reload that leaves no usable model triggers
 rollback to the previous configuration.
 
 Each worker has its own reusable 64 MB shared-memory frame buffer and duplex IPC

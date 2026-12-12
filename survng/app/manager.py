@@ -677,7 +677,7 @@ class AppManager:
         retry: list[Any] = []
         now = time.time()
         for watch in restored:
-            if float(getattr(watch, "expires_at", now + 1.0)) < now:
+            if not self.detection_watch.is_active(watch, now):
                 continue
             target = self.workers.get(watch.target_camera_id)
             if target is None:
@@ -695,6 +695,9 @@ class AppManager:
             else:
                 if not replayed:
                     retry.append(watch)
+        # Live admission or a route reload can consume this exact instance
+        # while the target is reading its durable pre-roll.
+        retry = [watch for watch in retry if self.detection_watch.is_active(watch, time.time())]
         if retry:
             with retry_lock:
                 known = {
