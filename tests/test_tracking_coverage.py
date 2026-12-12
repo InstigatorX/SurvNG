@@ -528,3 +528,62 @@ def test_recorded_window_reports_boundary_even_without_detected_objects():
     assert updates[-1]["state"] == "interrupted"
     assert updates[-1]["completion_reason"] == "recorder_epoch_changed"
     assert updates[-1]["analyzed_through"] is None
+
+
+def test_activity_baseline_is_prepared_once_and_survives_capture_buffer_reuse():
+    from survng.app.scene_activity_evidence import frame_is_monochrome
+
+    def provider(start, end, seed, frame):
+        # One mutable buffer for the whole stream. The baseline advances from
+        # t=1 to t=11 before this local change is seen at t=12.
+        if start >= 12:
+            frame[10:80, 10:40] = 230
+        return [(seed + start, frame)]
+
+    with patch(
+        "survng.app.scene_activity_evidence.frame_is_monochrome", wraps=frame_is_monochrome,
+    ) as measured:
+        updates, _, seed = run_session(provider, fps=1, seconds=12, cap=1)
+    witnesses = [witness for update in updates for sample in update["scene_samples"]
+                 for witness in sample["metadata"]["activity_witnesses"]]
+    assert [(item["from_epoch"], item["to_epoch"]) for item in witnesses] == [(seed + 11, seed + 12)]
+    assert measured.call_count == updates[-1]["frames_processed"] == 12
+
+
+def test_tracking_comparisons_preserve_native_size_and_separate_sources():
+    from pathlib import Path
+    from survng.app.video_frames import DecodedVideoFrame, VideoFrameReference
+
+    def provider(start, end, seed, frame):
+        # Both sizes produce the same 320x320 thumbnail.
+        width = 400 if start == 1 else 800
+        image = np.zeros((width, width, 3), np.uint8)
+        if start in (2, 4):
+            image[10:80, 10:40] = 230
+        if start < 3:
+            return [(seed + start, image)]
+        ref = VideoFrameReference(Path("main.mp4"), start, int(start), start, 1, 1, seed + start)
+        return [DecodedVideoFrame(seed + start, image, ref)]
+
+    updates, _, seed = run_session(provider, fps=1, seconds=4, cap=1)
+    current = [update["scene_samples"][-1] for update in updates if update["scene_samples"]]
+    assert [item["metadata"]["frame_width"] for item in current] == [400, 800, 800, 800]
+    assert [item["metadata"]["source"] for item in current] == ["tracking"] * 2 + ["recorded_main"] * 2
+    assert all(not item["metadata"]["activity_witnesses"] for item in current[:3])
+    [witness] = current[-1]["metadata"]["activity_witnesses"]
+    assert witness["from_epoch"] == seed + 3
+    assert witness["to_epoch"] == seed + 4
+    assert witness["from_sample_id"] == current[2]["id"]
+    assert current[2]["metadata"]["frame_timestamp_exact"]
+
+
+def test_tracking_uses_one_summary_snapshot_per_persisted_frame():
+    from survng.app.object_track.sparse_identity import SparseIdentityObjectTracker
+
+    original = SparseIdentityObjectTracker.summaries
+    with patch.object(SparseIdentityObjectTracker, "summaries", autospec=True, side_effect=original) as snapshots:
+        updates, _, seed = run_session(frames_at([1, 2, 3]), fps=1, seconds=3)
+    assert updates[-1]["frames_processed"] == 3
+    assert updates[-1]["tracks"][0]["observations"] == 4
+    # Check the interior frame, distinct from seed and finalization.
+    assert sum(call.args[1] == seed + 2 for call in snapshots.call_args_list) == 1

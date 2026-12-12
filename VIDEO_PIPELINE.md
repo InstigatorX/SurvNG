@@ -577,8 +577,8 @@ zones. When not required, objects meeting the normal detector threshold remain
 eligible anywhere, while matching incident zones may still admit objects at a
 zone-specific threshold. Ignore zones always take precedence in both modes.
 
-Object detection and face embedding execute in two independent spawned
-inference processes. The object worker owns the configured detector and uses
+Object detection and face embedding execute in independent spawned
+inference processes. Each object worker owns its detector and uses
 the latency-focused GPU device. The face worker owns the embedding and landmark
 models and uses the independently configured CPU or AUTO device. Face backlog
 therefore cannot queue ahead of a motion-triggered object request.
@@ -588,6 +588,17 @@ usable model. If none do at startup, the service stays available and periodic
 maintenance retries the pool. It also checks for missing models after a
 worker respawns, without waiting for busy workers. A reload that leaves no usable model triggers
 rollback to the previous configuration.
+
+With multiple workers, tracking and enrichment leave the first worker
+available for incidents. Optional object requests reserve one available worker
+before admission. Saturated lanes defer the frame so the next incident waits
+only for work that is already running. A failed peer can hand the request to
+another free worker while no incident is waiting.
+
+Tracking below the baseline limit skips the burst health check. For a burst,
+the limiter checks worker pressure and available memory outside its lock and
+then rechecks capacity. Each update shares one track summary snapshot and
+retains a small independent grayscale image for activity comparisons.
 
 Each worker has its own reusable 64 MB shared-memory frame buffer and duplex IPC
 connection. Uvicorn sends only request metadata and compact results, preserving

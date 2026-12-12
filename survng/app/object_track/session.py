@@ -17,7 +17,7 @@ from ..config import CameraConfig, ObjectTrackingConfig
 from ..detector import detection_failure
 from ..domain_events import TrackingCompleted
 from ..motion_pipeline.scene_evidence import scene_observation
-from ..scene_activity_evidence import scene_sample_records
+from ..scene_activity_evidence import prepare_activity_image, scene_sample_records
 from ..object_activity import (
     ObjectActivityAttributor,
     annotate_box_history_motion,
@@ -1305,9 +1305,10 @@ class ObjectTrackingSession:
                 )
                 tracking_started = time.monotonic()
                 tracked = tracker.update(objects, sample_epoch)
+                summaries = tracker.summaries(sample_epoch)
                 histories = {
                     int(item["track_id"]): item.get("box_history") or []
-                    for item in tracker.summaries(sample_epoch)
+                    for item in summaries
                     if item.get("track_id") is not None
                 }
                 attributor = self.activity_attributor
@@ -1366,11 +1367,12 @@ class ObjectTrackingSession:
                             person_suppression=person_suppression,
                         )
                 # Physical evidence and object/alert associations have separate
-                # ownership. Keep only one prior image; persist the measurements
+                # ownership. Keep only a prepared thumbnail. Persist the measurements
                 # and both frame references, never infer activity from a new ID.
                 source = "recorded_main" if frame_reference is not None else "tracking"
                 current_sample = SimpleNamespace(
-                    offset=sample_epoch, frame=frame.copy(), objects=list(frame_observations.values()),
+                    offset=sample_epoch, frame=prepare_activity_image(frame),
+                    objects=list(frame_observations.values()),
                     recording_path=str(frame_reference.source_path) if frame_reference is not None else "",
                     requested_offset=sample_epoch, exact_timestamp=bool(frame_reference and frame_reference.exact),
                     source=source,
@@ -1391,7 +1393,6 @@ class ObjectTrackingSession:
                 self._pending_scene_observations.extend(frame_observations.values())
                 self._processing_metrics["tracker_update_ms"] += (time.monotonic() - tracking_started) * 1000
                 latest_tracked_objects = tracked
-                summaries = tracker.summaries(sample_epoch)
                 next_track_states = {
                     int(item["track_id"]): str(item.get("state") or "")
                     for item in summaries
@@ -1474,6 +1475,7 @@ class ObjectTrackingSession:
                         tracked,
                         frames_processed,
                         "active",
+                        summaries=summaries,
                     )
                     last_persisted_at = time.monotonic()
                     self._persist_interval_floor = min(
@@ -1821,13 +1823,17 @@ class ObjectTrackingSession:
                         "tracked evidence images failed for %s event %d",
                         self.camera.id, event_id,
                     )
-            self._persist(event_id, tracker, final_epoch, None, frames_processed, final_state)
+            final_summaries = tracker.summaries(final_epoch)
+            self._persist(
+                event_id, tracker, final_epoch, None, frames_processed, final_state,
+                summaries=final_summaries,
+            )
             self._set_status(
                 enabled=True,
                 active=False,
                 event_id=event_id,
-                track_count=len(tracker.summaries(final_epoch)),
-                confirmed_tracks=len(tracker.summaries(final_epoch)),
+                track_count=len(final_summaries),
+                confirmed_tracks=len(final_summaries),
                 frames_processed=frames_processed,
                 catchup_frames_processed=self._catchup_frames_processed,
             )
@@ -2039,8 +2045,7 @@ class ObjectTrackingSession:
             add(track, later=True)
         return [grouped[track_id] for track_id in order] + loose
 
-    def _replay_tracks(self, tracker: ObjectTrackerBackend | None, captured_at: float) -> list[dict[str, Any]]:
-        current = tracker.summaries(captured_at) if tracker is not None else []
+    def _replay_tracks(self, current: list[dict[str, Any]]) -> list[dict[str, Any]]:
         session_tracks = [*self._archived_replay_tracks, *self._tagged_replay_tracks(current)]
         return self._merge_carried_replay(session_tracks)
 
@@ -2053,8 +2058,12 @@ class ObjectTrackingSession:
         frames_processed: int,
         state: str,
         capacity_wait_seconds: float | None = None,
+        *,
+        summaries: list[dict[str, Any]] | None = None,
     ) -> None:
-        tracks = self._replay_tracks(tracker, captured_at)
+        if summaries is None:
+            summaries = tracker.summaries(captured_at)
+        tracks = self._replay_tracks(summaries)
         diagnostics_method = getattr(tracker, "diagnostics", None)
         tracker_diagnostics = (
             diagnostics_method() if callable(diagnostics_method) else {}
@@ -2187,7 +2196,7 @@ class ObjectTrackingSession:
         )
         if state in {"complete", "interrupted"}:
             self._publish_safely(event_id, payload)
-        self._publish_zone_occupancy(tracker, captured_at, state == "active")
+        self._publish_zone_occupancy(summaries, captured_at, state == "active")
 
     def _index_track_appearances(
         self,
@@ -2246,6 +2255,7 @@ class ObjectTrackingSession:
         error: Exception,
     ) -> None:
         captured_at = self._last_analyzed_epoch or time.time()
+        summaries = tracker.summaries(captured_at) if tracker is not None else []
         payload = {
             "implementation": self.config.implementation,
             "state": "failed",
@@ -2268,7 +2278,7 @@ class ObjectTrackingSession:
             **self._window_snapshot(),
             "updated_at": datetime.fromtimestamp(captured_at, timezone.utc).isoformat(),
             "error": redact_secret_text(error)[:240],
-            "tracks": self._replay_tracks(tracker, captured_at),
+            "tracks": self._replay_tracks(summaries),
         }
         try:
             self._commit_tracking(event_id, payload, None)
@@ -2280,27 +2290,25 @@ class ObjectTrackingSession:
                 event_id,
             )
         self._publish_safely(event_id, payload)
-        self._publish_zone_occupancy(tracker, captured_at, False)
+        self._publish_zone_occupancy(summaries, captured_at, False)
 
     def _publish_zone_occupancy(
         self,
-        tracker: ObjectTrackerBackend | None,
+        summaries: list[dict[str, Any]],
         captured_at: float,
         active: bool,
     ) -> None:
         """Publish the live occupied set. A recorded review must not drive it."""
         if self.publisher is None or self._recorded_window is not None:
             return
-        tracks = []
-        if tracker is not None:
-            for item in tracker.summaries(captured_at):
-                if item.get("state") != "confirmed":
-                    continue
-                tracks.append({
-                    "label": item.get("label"),
-                    "zones": list(item.get("zones") or []),
-                    "current_zones": list(item.get("current_zones") or []),
-                })
+        tracks = [
+            {
+                "label": item.get("label"),
+                "zones": list(item.get("zones") or []),
+                "current_zones": list(item.get("current_zones") or []),
+            }
+            for item in summaries if item.get("state") == "confirmed"
+        ]
         try:
             self.publisher("zone_occupancy_source", {
                 "camera_id": self.camera.id,
