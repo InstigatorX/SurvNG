@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import threading
 import time
 from typing import Any
@@ -31,6 +33,28 @@ from .worker import _InferenceWorker
 MAX_ENRICHMENT_SOURCES = 16
 
 
+@dataclass
+class _OptionalObjectRoute:
+    """Eligible peers left for this frame, plus its one reserved worker."""
+
+    candidates: list[_InferenceWorker] = field(default_factory=list)
+    worker: _InferenceWorker | None = None
+
+    def reserve(self, occupied: set[_InferenceWorker]) -> bool:
+        while self.candidates:
+            candidate = self.candidates.pop(0)
+            if candidate not in occupied:
+                occupied.add(candidate)
+                self.worker = candidate
+                return True
+        return False
+
+    def release(self, occupied: set[_InferenceWorker]) -> None:
+        if self.worker is not None:
+            occupied.remove(self.worker)
+            self.worker = None
+
+
 class InferenceSupervisor:
     def __init__(self, config: DetectorConfig) -> None:
         self._config_lock = threading.RLock()
@@ -54,6 +78,7 @@ class InferenceSupervisor:
         self._initial_active = 0
         self._refinement_active = 0
         self._optional_active = 0
+        self._optional_object_workers: set[_InferenceWorker] = set()
         self._interactive_active = 0
         self._offline_active = 0
         self._device_workload_stats: dict[InferenceWorkload, dict[str, float | int]] = {
@@ -157,6 +182,7 @@ class InferenceSupervisor:
         shed_optional: bool = True,
         timeout: float = INFERENCE_REQUEST_TIMEOUT_SECONDS,
         source: str = "",
+        route: _OptionalObjectRoute | None = None,
     ) -> bool:
         """Admit device work; attribute enrichment admissions to their job.
 
@@ -169,6 +195,7 @@ class InferenceSupervisor:
                 workload,
                 shed_optional=shed_optional,
                 timeout=timeout,
+                route=route,
             )
             return admitted
         finally:
@@ -192,6 +219,7 @@ class InferenceSupervisor:
         *,
         shed_optional: bool,
         timeout: float,
+        route: _OptionalObjectRoute | None = None,
     ) -> bool:
         """Cooperatively keep optional GPU work behind security inference."""
         check_evidence_cancellation()
@@ -272,6 +300,13 @@ class InferenceSupervisor:
                         self._device_workload_stats[workload]["timed_out"] += 1
                         return False
                     self._device_condition.wait(evidence_wait_timeout(remaining))
+                # Waiting in a worker queue must not count as running on the
+                # device. Reserve just one eligible peer before admission.
+                if route is not None:
+                    route.candidates = self._ordered_object_workers(workload)
+                    if not route.reserve(self._optional_object_workers):
+                        self._device_workload_stats[workload]["shed"] += 1
+                        return False
                 self._optional_active += 1
                 if interactive:
                     self._interactive_active += 1
@@ -285,8 +320,12 @@ class InferenceSupervisor:
             self._device_wait_samples[workload].add(wait_ms)
             return True
 
-    def _leave_device_workload(self, workload: InferenceWorkload) -> None:
+    def _leave_device_workload(
+        self, workload: InferenceWorkload, route: _OptionalObjectRoute | None = None,
+    ) -> None:
         with self._device_condition:
+            if route is not None:
+                route.release(self._optional_object_workers)
             if self._security_workload(workload):
                 self._security_active = max(0, self._security_active - 1)
                 if workload is InferenceWorkload.INCIDENT_INITIAL:
@@ -494,8 +533,6 @@ class InferenceSupervisor:
                 self.enabled = enabled
 
             def role_settings(role: str) -> tuple[_InferenceWorker, dict[str, Any], bool]:
-                if role == "object":
-                    return self._object, self._base_detector_status(), True
                 if role == "face":
                     return (
                         self._face,
@@ -890,34 +927,26 @@ class InferenceSupervisor:
             InferenceWorkload.TRACKING,
             InferenceWorkload.ENRICHMENT,
         }
+        route = _OptionalObjectRoute() if shed_optional else None
         if not self._enter_device_workload(
             workload,
             shed_optional=shed_optional,
             source=source,
+            route=route,
         ):
-            if recovering_cover:
-                raise EvidenceWorkPreempted()
-            # Optional consumers process timestamped samples. Once security
-            # work is pending, retaining that old sample is worse than
-            # dropping it and allowing the next fresh sample to recover.
-            if workload >= InferenceWorkload.TRACKING:
-                return [{
-                    "status": "inference_deferred",
-                    "error": f"{workload.name.lower()} inference deferred for security work",
-                }]
-            return [{
-                "status": "detector_unavailable",
-                "error": f"{workload.name.lower()} inference admission timed out",
-            }]
+            return self._deferred_detection(workload, recovering_cover)
         unavailable: list[str] = []
         engine_unavailable = False
         try:
-            workers = self._ordered_object_workers(workload)
-            fast_failover = bool(
-                workload is InferenceWorkload.INCIDENT_INITIAL
-                and len(workers) > 1
-            )
-            for worker in workers:
+            attempts: Iterator[_InferenceWorker]
+            if route is None:
+                workers = self._ordered_object_workers(workload)
+                fast_failover = workload is InferenceWorkload.INCIDENT_INITIAL and len(workers) > 1
+                attempts = iter(workers)
+            else:
+                fast_failover = False
+                attempts = self._optional_object_attempts(route)
+            for worker in attempts:
                 check_evidence_cancellation()
                 try:
                     result = list(
@@ -968,8 +997,42 @@ class InferenceSupervisor:
             error = "; ".join(dict.fromkeys(unavailable)) or "all object inference workers unavailable"
             LOGGER.error("Isolated object detection unavailable: %s", error)
             return [{"status": "detector_unavailable", "error": error}]
+        except InferenceShed:
+            return self._deferred_detection(workload, recovering_cover)
         finally:
-            self._leave_device_workload(workload)
+            self._leave_device_workload(workload, route)
+
+    def _optional_object_attempts(self, route: _OptionalObjectRoute) -> Iterator[_InferenceWorker]:
+        while route.worker is not None:
+            yield route.worker
+            if not route.candidates:
+                return
+            # A failed peer is not permission to queue on a busy peer or
+            # prolong an incident's wait. Transfer the reservation atomically.
+            with self._device_condition:
+                route.release(self._optional_object_workers)
+                if (
+                    not self._device_accepting
+                    or self._security_waiting
+                    or not route.reserve(self._optional_object_workers)
+                ):
+                    raise InferenceShed("optional object failover deferred")
+
+    @staticmethod
+    def _deferred_detection(
+        workload: InferenceWorkload, recovering_cover: bool,
+    ) -> list[dict[str, Any]]:
+        if recovering_cover:
+            raise EvidenceWorkPreempted()
+        if workload >= InferenceWorkload.TRACKING:
+            return [{
+                "status": "inference_deferred",
+                "error": f"{workload.name.lower()} inference deferred for device capacity",
+            }]
+        return [{
+            "status": "detector_unavailable",
+            "error": f"{workload.name.lower()} inference admission timed out",
+        }]
 
     def face_capture_unavailable(self) -> str:
         """Why face capture cannot run, from the face worker's last status; "" when it may.
@@ -1237,8 +1300,12 @@ class InferenceSupervisor:
         status["workers"] = self.worker_status()
         return status
 
+    def object_inference_idle(self) -> bool:
+        """Read only scheduling counters. Never wait on a worker IPC lock."""
+        return not any(worker.pending_requests() for worker in self._object_workers)
+
     def cached_object_status(self) -> dict[str, Any]:
-        """Read the last object-worker status without IPC from scheduling hot paths."""
+        """Read cached diagnostics. Scheduling uses object_inference_idle to avoid IPC locks."""
         statuses = [worker.cached_status() for worker in self._object_workers]
         status = self._aggregate_object_status(statuses)
         runtime = dict(status.get("runtime") or {})

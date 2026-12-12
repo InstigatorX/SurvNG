@@ -570,6 +570,26 @@ class ManagerLifecycleTest(unittest.TestCase):
         self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe([], {"pending_frames": 1}))
         self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe([], {"active_inferences": 1}))
 
+    def test_tracking_burst_guard_never_waits_for_worker_ipc(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from survng.app.inference import InferenceSupervisor
+
+        manager = manager_with_mocks()
+        detector = manager.detector = InferenceSupervisor(manager.config.detector)
+        self.addCleanup(detector.stop)
+        worker = detector._object_workers[-1]
+        with (
+            patch("survng.app.manager.system_memory_usage", return_value=(100, 50, 50)) as memory,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            with worker._lock:
+                with patch.object(worker, "pending_requests", return_value=1):
+                    self.assertFalse(pool.submit(manager._tracking_burst_available).result(timeout=1))
+                    memory.assert_not_called()
+                self.assertTrue(pool.submit(manager._tracking_burst_available).result(timeout=1))
+                memory.return_value = (100, 85, 85)
+                self.assertFalse(pool.submit(manager._tracking_burst_available).result(timeout=1))
+
     def test_tracking_burst_guard_fails_closed_during_manager_construction(self) -> None:
         manager = object.__new__(AppManager)
 
