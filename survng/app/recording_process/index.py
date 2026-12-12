@@ -48,6 +48,9 @@ OPEN_SEGMENT_OVERRUN_SECONDS = 5.0
 # for a late segment open. A real outage this short cannot be told apart.
 RECORDING_INDEX_HOLE_SECONDS = 1.5
 RECORDING_PATH_REBASE_BATCH_SIZE = 1000
+# Limit the end-time seek and its small sort to the recent edge. Historical
+# windows may have more data after them than before them.
+GRID_RECENT_SECONDS = 3600.0
 
 
 class RecordingIndexMixin:
@@ -580,22 +583,34 @@ class RecordingIndexMixin:
         if not unique_camera_ids:
             return result
         placeholders = ",".join("?" for _ in unique_camera_ids)
+        # SQLite normally prefers the start-time index to satisfy ORDER BY,
+        # reading weeks of segments for every near-live update. Seek on end
+        # instead and sort the matches. Keep both overlap predicates intact
+        # so even unusually long segments spanning the window are included.
+        recent = start_epoch >= time.time() - GRID_RECENT_SECONDS
+        hint = f"INDEXED BY {RETENTION_TOTALS_INDEX}" if recent else ""
+        query = """
+            SELECT camera_id, source, start_epoch, end_epoch,
+                   duration_seconds, playback_duration_seconds
+            FROM recordings {hint}
+            WHERE camera_id IN ({placeholders})
+                AND source IN ('main', 'live')
+                AND playable = 1
+                AND size_bytes > 1024
+                AND end_epoch > ?
+                AND start_epoch < ?
+            ORDER BY camera_id, source, start_epoch
+        """
+        params = (*unique_camera_ids, start_epoch, end_epoch)
         with self._index_connection() as connection:
-            indexed = connection.execute(
-                f"""
-                SELECT camera_id, source, start_epoch, end_epoch,
-                       duration_seconds, playback_duration_seconds
-                FROM recordings
-                WHERE camera_id IN ({placeholders})
-                    AND source IN ('main', 'live')
-                    AND playable = 1
-                    AND size_bytes > 1024
-                    AND end_epoch > ?
-                    AND start_epoch < ?
-                ORDER BY camera_id, source, start_epoch
-                """,
-                (*unique_camera_ids, start_epoch, end_epoch),
-            ).fetchall()
+            try:
+                indexed = connection.execute(query.format(hint=hint, placeholders=placeholders), params).fetchall()
+            except sqlite3.OperationalError as error:
+                if not hint or "no such index" not in str(error):
+                    raise
+                # Older indexes can still serve the same query without a hint.
+                LOGGER.debug("Recording grid falling back to the legacy index: %s", error)
+                indexed = connection.execute(query.format(hint="", placeholders=placeholders), params).fetchall()
         grouped: dict[tuple[str, str], list[dict]] = {}
         for indexed_row in indexed:
             row = self._bound_recording_availability(dict(indexed_row))
