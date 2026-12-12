@@ -83,6 +83,9 @@ class MediaExportTest(unittest.TestCase):
                     id=path.name, path=str(path), roles=["exports"], reserve_percent=15,
                 ) for path in media_roots],
             ))
+            registry.configure_volume_identity(
+                database_dir=root / "database", recording_index_dir=root / "recording-index",
+            )
             segment = root / "segment.mp4"
             segment.write_bytes(b"source")
             recorder = FakeRecorder([{
@@ -180,6 +183,9 @@ class MediaExportTest(unittest.TestCase):
                         id="second", path=str(second), roles=["exports"]
                     ),
                 ]),
+            )
+            registry.configure_volume_identity(
+                database_dir=root / "database", recording_index_dir=root / "recording-index",
             )
             manager = MediaExportManager(
                 root / "storage", root / "database",
