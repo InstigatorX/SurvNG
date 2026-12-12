@@ -12,9 +12,12 @@ import time
 from dataclasses import dataclass
 from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from .config import MediaStorageConfig, MediaStorageRole
+
+if TYPE_CHECKING:
+    from .volume_identity import VolumeGate
 
 LocationState = Literal["online", "low_space", "unavailable", "not_mounted", "read_only", "full"]
 PathPresence = Literal["present", "missing", "unknown"]
@@ -104,6 +107,27 @@ class MediaStorageRegistry:
             item.id: Path(item.path).expanduser().resolve(strict=False)
             for item in configured
         }
+
+        self._volume_gate: VolumeGate | None = None
+
+    def configure_volume_identity(self, *, database_dir: Path, recording_index_dir: Path) -> None:
+        """Bind all roles before any store can recover pending deletions."""
+        from .volume_identity import VolumeGate
+
+        with self._lock:
+            if self._volume_gate is not None:
+                raise RuntimeError("media volume identity already configured")
+            self._volume_gate = VolumeGate.for_registry(self, recording_index_dir, database_dir)
+
+    def volume_gate(self, default_dir: Path | None = None) -> VolumeGate:
+        """A standalone registry has no manager and never enrolls on lookup."""
+        from .volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
+
+        with self._lock:
+            if self._volume_gate is None:
+                path = identity_db_path(default_dir or self.storage_dir, list(self._roots.values()))
+                self._volume_gate = VolumeGate(VolumeIdentityStore(path), media_storage=self)
+            return self._volume_gate
 
     @property
     def location_ids(self) -> tuple[str, ...]:
@@ -297,6 +321,8 @@ class MediaStorageRegistry:
             directory = directory.joinpath(*relative)
         if create:
             directory.mkdir(parents=True, exist_ok=True)
+            if self._volume_gate is not None:
+                self._volume_gate.enroll(selected.path)
         return directory
 
     def contains(self, path: Path, role: MediaStorageRole | None = None) -> bool:

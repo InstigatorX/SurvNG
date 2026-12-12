@@ -55,10 +55,10 @@ class RecordingIndexMixin:
         gate = getattr(self, "_volume_gate_instance", None)
         if gate is not None:
             return gate
-        media_roots = list(self.media_storage._roots.values()) if self.media_storage is not None else []
-        store = VolumeIdentityStore(identity_db_path(Path(self.index_path).parent, media_roots))
-        fallback = None if self.media_storage is not None else self.recordings_dir
-        gate = VolumeGate(store, media_storage=self.media_storage, fallback_root=fallback)
+        if self.media_storage is not None:
+            return self.media_storage.volume_gate(Path(self.index_path).parent)
+        store = VolumeIdentityStore(identity_db_path(Path(self.index_path).parent, []))
+        gate = VolumeGate(store, fallback_root=self.recordings_dir)
         self._volume_gate_instance = gate
         return gate
 

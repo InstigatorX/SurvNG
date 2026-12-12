@@ -1917,13 +1917,10 @@ class EventStore(
         gate = getattr(self, "_snapshot_volume_gate", None)
         if gate is not None:
             return gate
-        roots = list(self.media_storage._roots.values()) if self.media_storage is not None else []
-        store = VolumeIdentityStore(identity_db_path(self.db_path, roots))
-        gate = VolumeGate(
-            store,
-            media_storage=self.media_storage,
-            fallback_root=None if self.media_storage is not None else self.storage_dir,
-        )
+        if self.media_storage is not None:
+            return self.media_storage.volume_gate(self.db_path.parent)
+        store = VolumeIdentityStore(identity_db_path(self.db_path.parent, []))
+        gate = VolumeGate(store, fallback_root=self.storage_dir)
         self._snapshot_volume_gate = gate
         return gate
 

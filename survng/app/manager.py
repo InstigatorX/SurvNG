@@ -280,6 +280,10 @@ class AppManager:
         self.image_cache = LocalImageCache(self.database_dir / "image-cache")
         self.image_writer = DurableImageWriter(config.image_storage)
         self.media_storage = MediaStorageRegistry(self.storage_dir, config.media_storage)
+        self.media_storage.configure_volume_identity(
+            database_dir=self.database_dir,
+            recording_index_dir=Path(config.recording_index_dir) if config.recording_index_dir else self.storage_dir,
+        )
         self.events = EventStore(
             self.storage_dir,
             database_dir=self.database_dir,

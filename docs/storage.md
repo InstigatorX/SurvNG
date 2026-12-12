@@ -86,6 +86,12 @@ The recording index stores each segment's absolute path and location ID. Playbac
 
 SurvNG does not rebuild missing media. Use **Require a real mount** for network and removable disks so an absent mount cannot fill the empty mountpoint on the root disk.
 
+## Verifying mounted media
+
+The recorder and cleanup workers share one `volume-identity.sqlite3` in the metadata directory, falling back to the recording index directory if necessary. Keep at least one directory outside all media roots. A required mount without a usable identity cannot be verified for indexed access or cleanup.
+
+At upgrade, keep both original database directories available. SurvNG imports earlier recording volume tokens before enrolling mounted locations, including snapshot-only locations. First enrollment pairs the database token with a `.survng-volume` file on the disk. An unavailable location can enroll on its next writable placement. A missing or mismatched witness for a known identity blocks verification. If the old databases disagree, preserve both and verify the original volume and backup before restoring matching records. Do not discard or regenerate a token to make cleanup run.
+
 ## Adding a location
 
 1. Create and mount the filesystem at a stable host path.
