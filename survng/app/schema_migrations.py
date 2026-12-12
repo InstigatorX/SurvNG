@@ -151,7 +151,10 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
          "tracking_delayed tracking_skipped"),
         ("system_metric_buckets", "sampled_at resolution_minutes cpu_load_percent memory_used_percent "
          "application_rss_bytes worker_rss_bytes inference_ms detection_fps detector_requests detector_failures"),
-    ),),
+    ), Migration("hourly database file sizes", sql=(
+        "create table database_file_sizes (hour integer not null, domain text not null, "
+        "size_bytes integer not null, primary key(hour, domain)) without rowid",
+    ))),
 }
 
 

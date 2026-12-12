@@ -205,6 +205,7 @@ class ApplicationRuntimeMonitor:
         *,
         inference: InferenceLifecycle,
         telemetry_store: TelemetryStore | None = None,
+        sample_database_sizes: Callable[[float], None] | None = None,
         state_events: StateEventBroker,
         camera_statuses: Callable[[], list[dict[str, Any]]],
         storage_status: Callable[[], dict[str, Any]] | None = None,
@@ -215,6 +216,7 @@ class ApplicationRuntimeMonitor:
     ) -> None:
         self._inference = inference
         self._telemetry_store = telemetry_store
+        self._sample_database_sizes = sample_database_sizes
         self._telemetry_collector = OperationalTelemetryCollector()
         self._diagnostics = (
             DiagnosticTelemetryController(telemetry_store)
@@ -401,6 +403,8 @@ class ApplicationRuntimeMonitor:
                         self._telemetry_store.refresh_rollups(sampled_at=sampled_at)
                         self._telemetry_store.enforce_retention(now=sampled_at)
                         self._telemetry_store.enforce_operational_budget()
+                        if self._sample_database_sizes is not None:
+                            self._sample_database_sizes(sampled_at.timestamp())
             except Exception:
                 LOGGER.exception("application runtime monitor failed")
             self._stop.wait(self._poll_interval_seconds)

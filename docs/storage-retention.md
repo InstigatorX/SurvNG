@@ -75,6 +75,34 @@ The same tab has **Database cleanup**, which removes working rows that no incide
 
 Changing the policy schedules a run about 10 minutes later; changing only `run_at` moves the next run.
 
+## Database health
+
+Open **Admin → Storage → Databases**. Refresh reads a snapshot cached for up to
+one minute. Expand a database to inspect selected table counts, the latest
+20 verified migration entries, latency percentiles and the most recent manual
+check for that domain in this manager session. A missing optional store may
+simply be disabled. A partial result means the query budget ran out.
+A ready status means the version history was readable. It does not certify
+that the file or media is intact.
+
+The telemetry worker records database file lengths once per UTC hour and
+keeps eight days of history. Changes compare the file with the corresponding
+hour one or seven days earlier. Missing hours show as pending. WAL sizes
+are separate and can include reusable space. SQLite 3.53 and later can
+also show outstanding frames using a read-only checkpoint query. No
+checkpoint is forced. A dash means a metric is unavailable. Timing
+percentiles use recent samples from this process. Busy and failure counts
+are cumulative. The cleanup panel reports the most recent run in this
+session. Dry runs identify eligible rows without deleting them.
+
+Select **Run quick check** to inspect one file on demand, preferably during
+quiet periods. SQLite checks for structural errors and stops at the first
+problem. A progress handler requests cancellation after five seconds,
+but individual disk operations can take longer. A timeout or unavailable
+result is inconclusive. Checks never repair files. A successful check
+does not validate foreign keys, relationships between databases or media
+files. Use a consistent offline backup for deeper investigation.
+
 ## Repair
 
 **Admin → Storage Maintenance** reconciles the index with the files on disk. **Quick Check** covers recent media and the newest index rows; **Full Scan** walks every configured root and can be cancelled. Repair clears only index rows and media links confirmed missing, plus a small batch of older recording metadata; it never deletes media or incident history, and offline storage never causes valid records to be removed. API: `GET`, `POST` (`{"apply": bool, "full": bool}`) and `DELETE /api/maintenance/storage`.

@@ -179,6 +179,15 @@ class TelemetryStore:
             conn.commit()
             migrate_schema(conn, "telemetry")
 
+    def record_database_sizes(self, hour: int, sizes: dict[str, int]) -> None:
+        """One observation per domain per UTC hour, retained for eight days."""
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                "insert or ignore into database_file_sizes values (?, ?, ?)",
+                [(hour, name, size) for name, size in sizes.items()],
+            )
+            conn.execute("delete from database_file_sizes where hour < ?", (hour - 192,))
+
     @staticmethod
     def _schema_version(conn: sqlite3.Connection) -> int:
         row = conn.execute(

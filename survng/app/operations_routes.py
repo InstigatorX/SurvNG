@@ -94,6 +94,34 @@ def create_operations_router(deps: OperationsRouteDependencies) -> APIRouter:
                 apply=request.apply
             )
 
+    @router.get("/api/maintenance/databases")
+    def database_status() -> dict[str, Any]:
+        # Take only immutable path ownership under the manager lock. File I/O
+        # must never block manager replacement or camera operations.
+        with deps.manager_lock:
+            manager = deps.get_manager()
+        snapshot = manager.database_health.snapshot()
+        retention = manager.database_retention.status()
+        run = retention.get("last_run") or {}
+        return {**snapshot, "retention": {
+            "running": retention["running"], "enabled": retention["enabled"],
+            "error": bool(retention.get("last_error")),
+            "last_run": {key: run.get(key) for key in (
+                "started_at", "dry_run", "duration_seconds", "steps", "interrupted",
+            )} if run else None,
+        }}
+
+    @router.post("/api/maintenance/databases/{domain}/check")
+    def database_check(domain: str) -> dict[str, Any]:
+        with deps.manager_lock:
+            health = deps.get_manager().database_health
+        try:
+            return health.check(domain)
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="Unknown database") from error
+        except RuntimeError as error:
+            raise HTTPException(status_code=429, detail="A check is active or recently ran") from error
+
     @router.get("/api/maintenance/storage")
     def storage_maintenance_status() -> dict[str, Any]:
         return deps.storage_maintenance.status()
