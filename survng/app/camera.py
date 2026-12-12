@@ -352,7 +352,6 @@ class CameraWorker:
         )
         self.motion_object_detector = motion_object_detector_factory.create(
             camera=camera,
-            live_frame_provider=lambda: self._get_latest_frame(),
             timestamped_live_frame_provider=self._get_latest_detection_frame,
             timestamped_evidence_frame_provider=self._get_evidence_detection_frame,
             stop_requested=lambda: (

@@ -517,6 +517,23 @@ from the newest indexed segment), plus `event_refinement_settle_seconds`
 (0.75). It retries
 for up to `event_refinement_retry_seconds` (24) at
 `event_refinement_retry_interval_seconds` (1.0) intervals.
+A zero retry budget skips scheduling and settle waits. It checks available
+slots in the first applicable stage once, with the normal eight-second decode
+deadline or the caller's shorter budget. Future slots do not delay this pass.
+Scene confirmation has its own budget and retries missing slots even when
+the detected label is already confirmed.
+
+Adaptive refinement batches settled core frames in the same indexed file.
+Inference still runs in priority order and stops when the existing confirmation
+rules allow. A timestamp gap can map multiple slots to one observation.
+Within one job, image quality is reused for the same frame and crop bounds.
+Association is refreshed whenever the ordered source samples change.
+`refinement_early_exit_skipped` counts skipped inference slots, including
+any that were already decoded.
+
+The legacy `live_frame_provider` constructor argument is deprecated and
+ignored. Supply `timestamped_live_frame_provider` for live fallback.
+
 Segment starts come from file names, which carry whole seconds, and an index
 row that has not been validated is no longer than the configured segment. So a
 row can end before the video does, leaving an instant between two indexed
