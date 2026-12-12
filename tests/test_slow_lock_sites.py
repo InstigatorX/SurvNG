@@ -320,3 +320,61 @@ def test_scene_write_phases_report_under_the_original_operations(tmp_path, monke
     assert assoc["last_loaded_samples_count"] == assoc["last_association_lookup_calls"] == 1
     assert assoc["last_scene_ingest_ms"] == 0
     assert "loaded_samples_count=1," in caplog.text
+
+
+def test_acquisition_timings_on_event_insert_and_sample_replay(tmp_path, monkeypatch, caplog):
+    from survng.app.events import EventStore
+
+    store = EventStore(tmp_path)
+    table = SlowSiteTable("database transaction", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 0.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
+
+    def timings(operation):
+        status = _database_snapshot({"slow_transactions": table.snapshot()}, None)
+        return next(row for row in status["slow_transactions"]["sites"]
+                    if row["site"].endswith(" " + operation))
+
+    register = store._register_acquired_snapshot
+
+    def delayed_registration(conn, path, *args):
+        if path:
+            time.sleep(0.01)
+        return register(conn, path, *args)
+
+    monkeypatch.setattr(store, "_register_acquired_snapshot", delayed_registration)
+    observation = {"label": "person", "captured_at_epoch": 1000, "frame_source": "live",
+                   "snapshot_path": "snapshots/private-frame.jpg"}
+    witness = {"source": "test"}
+    store.add_event("gate", "motion", created_at="1970-01-01T00:16:40+00:00",
+                    objects_json=json.dumps([{
+                        "status": "scene_observations", "observations": [observation],
+                        "samples": [{"id": "inline", "captured_epoch": 1000, "source": "live",
+                                     "metadata": {"activity_witnesses": [witness]}}],
+                    }]))
+    row = timings("add_event")
+    for phase in ("measurements", "observations", "media", "readback"):
+        wall, sql = f"acquire_{phase}_ms", f"acquire_{phase}_sql_ms"
+        assert row["last_" + wall] >= row["last_" + sql] > 0
+        assert row["max_" + wall] == row["last_" + wall]
+        assert row["max_" + sql] == row["last_" + sql]
+        assert sql + "=" in caplog.text
+    assert row["last_acquire_media_ms"] - row["last_acquire_media_sql_ms"] >= 9
+    assert "private-frame" not in caplog.text
+    assert row["last_sample_load_ms"] >= sum(
+        row[f"last_acquire_{phase}_ms"] for phase in ("measurements", "observations", "media", "readback")
+    ) - 0.003  # The snapshot rounds each timing independently.
+
+    args = dict(sample_id="inline", camera_id="gate", captured_epoch=1000,
+                source="live", status="complete", observations=[])
+    replay = store.acquire_scene_sample(**args)
+    assert not replay["created"] and len(replay["observations"]) == 1
+    replay_row = timings("acquire_scene_sample")
+    assert replay_row["last_acquire_readback_ms"] == 0
+    assert replay_row["last_acquire_observations_ms"] == 0
+
+    refreshed = store.acquire_scene_sample(**args, metadata={"activity_witnesses": [{"source": "new"}]})
+    assert len(refreshed["metadata"]["activity_witnesses"]) == 2
+    refresh_row = timings("acquire_scene_sample")
+    assert refresh_row["last_acquire_measurements_sql_ms"] > 0
+    assert refresh_row["last_acquire_readback_sql_ms"] > 0

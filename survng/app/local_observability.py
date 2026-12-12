@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .main_database import database_metrics_snapshot
+from .perf_samples import ACQUISITION_PROFILE_FIELDS
 from .runtime_metrics import EventLoopLagMonitor
 from .security import redact_secret_text
 from .runtime_directory import SERVICE_RUNTIME_DIRECTORY, prepare_private_directory
@@ -254,6 +255,7 @@ _SLOW_SITE_FIELDS = (
     "max_scene_project_sql_ms", "last_scene_project_sql_ms",
     "max_sample_load_ms", "last_sample_load_ms",
     "max_sample_load_sql_ms", "last_sample_load_sql_ms",
+    *(prefix + field for field in ACQUISITION_PROFILE_FIELDS for prefix in ("last_", "max_")),
     "max_loaded_samples_count", "last_loaded_samples_count",
     "max_projection_candidates_count", "last_projection_candidates_count",
     "max_slowest_statement_ms", "last_slowest_statement_ms",

@@ -15,6 +15,7 @@ from functools import wraps
 from datetime import datetime, timezone
 from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
+from ..perf_samples import ACQUISITION_PROFILE_FIELDS
 from ..scene_identity import observation_identity
 from ..motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
 
@@ -23,6 +24,7 @@ SCENE_PROFILE_FIELDS = (
     "scene_ingest_ms", "scene_ingest_sql_ms", "scene_project_ms", "scene_project_sql_ms",
     "sample_load_ms", "sample_load_sql_ms", "loaded_samples_count", "projection_candidates_count",
 )
+SCENE_INGEST_PROFILE_FIELDS = SCENE_PROFILE_FIELDS + ACQUISITION_PROFILE_FIELDS
 
 
 def timed_scene_phase(field, sql_field):
@@ -1978,7 +1980,7 @@ class EventStoreSceneMixin:
 
     def record_scene_observations(self,event_id,observations,*,activity=True):
         with self._lock,self._connect() as conn:
-            conn.profile_lookup("episode_lookup", phases=SCENE_PROFILE_FIELDS)
+            conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
             row=conn.execute("select * from events where id=?",(event_id,)).fetchone()
             if row:

@@ -32,7 +32,7 @@ from .jobs import EventStoreJobsMixin
 from .evidence import EventStoreEvidenceMixin, EventSnapshotChangedError
 from .motion_intelligence import EventStoreMotionIntelligenceMixin
 from .gallery import EventStoreGalleryMixin
-from .scenes import SCENE_PROFILE_FIELDS, EventStoreSceneMixin
+from .scenes import SCENE_INGEST_PROFILE_FIELDS, EventStoreSceneMixin
 from .scene_acquisition import EventStoreSceneAcquisitionMixin
 from .scene_admission import EventStoreSceneAdmissionMixin
 from .scene_review import EventStoreSceneReviewMixin
@@ -478,7 +478,7 @@ class EventStore(
         created = False
         canonical_detection_intent_id = str(detection_intent_id or "")
         with self._lock, self._connect() as conn:
-            conn.profile_lookup("episode_lookup", phases=SCENE_PROFILE_FIELDS)
+            conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             if snapshot_path:
                 conn.execute("begin immediate")
                 if snapshot_deletion_claimed(conn, self.storage_dir, snapshot_path):
@@ -1195,7 +1195,7 @@ class EventStore(
         replaced_snapshot = ""
         kept_cover = False
         with self._lock, self._connect() as conn:
-            conn.profile_lookup("episode_lookup", phases=SCENE_PROFILE_FIELDS)
+            conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
             if portable_snapshot:
                 if snapshot_deletion_claimed(conn, self.storage_dir, portable_snapshot):
