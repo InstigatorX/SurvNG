@@ -301,12 +301,43 @@ class ManagerLifecycleTest(unittest.TestCase):
 
         assert manager.detection_watch.status(now.timestamp())["active"] == 0
 
+    def _restored_route_watch(self, manager, *, delay=0):
+        from survng.app.config import CameraTransitionRoute
+        manager.detection_watch = RouteDetectionWatch([CameraTransitionRoute(
+            from_camera="gate", to_camera="back-left", min_seconds=delay, max_seconds=30,
+        )])
+        return manager.detection_watch.observe_incident(
+            camera_id="gate", event_id=88, event_at=time.time(), objects=[person()],
+        )[0]
+
+    def test_restored_route_stops_retrying_when_identity_is_inactive(self) -> None:
+        for action in ("consume", "reconfigure", "during_replay"):
+            with self.subTest(action=action):
+                manager = object.__new__(AppManager)
+                watch = self._restored_route_watch(manager)
+                manager._restored_detection_watches = [watch]
+                worker = Mock()
+                manager.workers = {"back-left": worker}
+                manager._schedule_restored_watch_retry = Mock()
+
+                def consume(*args):
+                    manager.detection_watch.consume_origin("back-left", "gate", 88)
+                    return False
+
+                if action == "consume":
+                    consume()
+                elif action == "reconfigure":
+                    manager.detection_watch.reconfigure([])
+                else:
+                    worker.consider_route_detection_watch.side_effect = consume
+                manager._replay_restored_detection_watches()
+                self.assertEqual(manager._restored_detection_watches, [])
+                manager._schedule_restored_watch_retry.assert_not_called()
+                self.assertEqual(worker.consider_route_detection_watch.call_count, int(action == "during_replay"))
+
     def test_startup_replays_restored_watch_into_target_worker(self) -> None:
         manager = object.__new__(AppManager)
-        watch = SimpleNamespace(
-            target_camera_id="back-left",
-            source_event_id=88,
-        )
+        watch = self._restored_route_watch(manager)
         target = Mock()
         target.consider_route_detection_watch.return_value = True
         manager._restored_detection_watches = [watch]
@@ -319,11 +350,8 @@ class ManagerLifecycleTest(unittest.TestCase):
 
     def test_startup_route_replay_retries_false_and_exception_until_success(self) -> None:
         manager = object.__new__(AppManager)
-        watch = SimpleNamespace(
-            target_camera_id="back-left",
-            source_event_id=88,
-            expires_at=time.time() + 30.0,
-        )
+        # A future eligibility window is still active and must remain retryable.
+        watch = self._restored_route_watch(manager, delay=5)
         target = Mock()
         target.consider_route_detection_watch.side_effect = [
             False,

@@ -685,19 +685,35 @@ class _InferenceWorker:
         status["isolation"] = self.isolation_status()
         return status
 
+    def _object_model_state_locked(self) -> bool | None:
+        if self._process is None or not self._process.is_alive():
+            return None
+        return bool(
+            self._status.get("enabled")
+            and (
+                self._status.get("openvino_loaded")
+                or self._status.get("opencv_loaded")
+                or self._status.get("coreml_loaded")
+            )
+        )
+
     def object_model_loaded(self) -> bool:
         """Read the live generation's model state without a status round trip."""
         with self._lock:
-            return bool(
-                self._process is not None
-                and self._process.is_alive()
-                and self._status.get("enabled")
-                and (
-                    self._status.get("openvino_loaded")
-                    or self._status.get("opencv_loaded")
-                    or self._status.get("coreml_loaded")
-                )
-            )
+            return self._object_model_state_locked() is True
+
+    def live_object_model_unloaded(self) -> bool:
+        """Only a known unloaded generation warrants a maintenance respawn.
+
+        Leave a busy worker alone and let normal crash recovery own its
+        restart delay while there is no live generation.
+        """
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return not self._stopping and self._object_model_state_locked() is False
+        finally:
+            self._lock.release()
 
     def cached_status(self) -> dict[str, Any]:
         """Return worker readiness without adding an IPC request to a hot path."""

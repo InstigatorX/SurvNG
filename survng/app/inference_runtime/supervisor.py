@@ -41,11 +41,12 @@ class _OptionalObjectRoute:
     worker: _InferenceWorker | None = None
 
     def reserve(self, occupied: set[_InferenceWorker]) -> bool:
-        while self.candidates:
-            candidate = self.candidates.pop(0)
+        # Busy peers remain eligible if this attempt fails. Only remove
+        # the peer actually reserved, so each worker is tried at most once.
+        for index, candidate in enumerate(self.candidates):
             if candidate not in occupied:
                 occupied.add(candidate)
-                self.worker = candidate
+                self.worker = self.candidates.pop(index)
                 return True
         return False
 
@@ -769,6 +770,20 @@ class InferenceSupervisor:
             "max_incident_distance_m": depth.max_incident_distance_m,
             "store_heatmap": depth.store_heatmap,
         }
+
+    def maintenance_retry_needed(self, *, core_ready: bool) -> bool:
+        """Recheck model readiness after a request-driven worker restart."""
+        with self._device_condition:
+            if self._stopping or self._recovery_roles:
+                return False
+            if not core_ready:
+                return True
+            if not self._device_accepting or not self.config.enabled:
+                return False
+            if not all(worker.live_object_model_unloaded() for worker in self._object_workers):
+                return False
+            self._object_model_unavailable = True
+            return True
 
     def start(self) -> bool:
         with self._device_condition:

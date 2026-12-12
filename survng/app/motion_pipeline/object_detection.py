@@ -33,7 +33,7 @@ from ..recorded_decoder import (
     run_decoder,
 )
 from ..recording_media import mp4_video_dimensions
-from ..zones import apply_depth_zone_filters, apply_detection_zones
+from ..zones import apply_depth_zone_filters, apply_detection_zones, zone_geometry_required
 from .context import Frame
 from .recorded_decode_budget import RecordedDecodeBudget, refinement_frame_count
 from .recorded_evidence import (
@@ -758,7 +758,7 @@ class RecordedMotionObjectDetector:
     ) -> None:
         """Apply the same provenance and zone guard to every live-frame path."""
         trusted = bool(sample.geometry_trusted)
-        defer_zones = not trusted and any(
+        unaligned_zones = not trusted and any(
             zone.enabled and zone.behavior in {"incident", "ignore"} and len(zone.points) >= 3
             for zone in self.camera.zones
         )
@@ -778,12 +778,30 @@ class RecordedMotionObjectDetector:
             if frame_age is not None:
                 detected["provisional_detection"] = True
                 detected["frame_age_ms"] = round(max(0.0, frame_age) * 1000.0, 3)
-            if defer_zones:
-                # The substream crop may differ from the image used to draw
-                # zones. Retain the observation without admitting the box.
-                detected["provisional_zone_eligible"] = bool(detected.get("incident_eligible"))
-                detected["incident_eligible"] = False
-                detected["fast_geometry_untrusted"] = True
+            if unaligned_zones and detected.get("label"):
+                # Preserve full-frame eligibility only if it does not depend
+                # on a polygon or its lower confidence threshold.
+                required = zone_geometry_required(
+                    self.camera, str(detected["label"]), self.detector.config.require_incident_zone,
+                )
+                provisional = bool(detected.get("incident_eligible"))
+                threshold = detected.get("confidence_threshold", self.detector.config.confidence_threshold)
+                confident = _confidence(detected) >= threshold
+                eligible = provisional and confident and not required
+                detected.update({
+                    "provisional_zone_eligible": provisional,
+                    "fast_geometry_untrusted": True,
+                    "incident_eligible": eligible,
+                    "confidence_eligible": confident,
+                    "spatial_zone_eligible": not required,
+                    "zone_eligible": eligible,
+                    "zone_admission_reason": (
+                        "untrusted_geometry" if required else "full_frame" if confident else "below_confidence"
+                    ),
+                    "zones": [], "zone_matches": [], "spatial_zones": [], "spatial_zone_matches": [],
+                })
+                for key in ("zone_point", "depth_zone_matched", "depth_zone_filtered"):
+                    detected.pop(key, None)
 
     def _live_discovery_result(self, event_at: datetime) -> RecordedDetectionResult | None:
         """Sample fresh capture through shared inference without waiting for segment closure.
@@ -1168,6 +1186,13 @@ class RecordedMotionObjectDetector:
         refinement_deadline: float | None = None
         samples_by_offset: dict[float, _RecordedDetectionSample] = {}
         samples_by_source_frame: dict[tuple, _RecordedDetectionSample] = {}
+
+        def missing_confirmation_offsets() -> tuple[float, ...] | None:
+            # Several satisfied slots can share a source frame. Deduplicating
+            # that evidence must not turn the other slots into failed reads.
+            if not scene_confirmation:
+                return None
+            return tuple(offset for offset in planned_offsets if offset not in samples_by_offset)
 
         def ordered_samples() -> list[_RecordedDetectionSample]:
             # Different requested slots can resolve to one source frame. Keep
@@ -1571,7 +1596,7 @@ class RecordedMotionObjectDetector:
                             ),
                             event_epoch=event_epoch,
                             analysis=analysis,
-                            confirmation_offsets=planned_offsets if scene_confirmation else None,
+                            confirmation_offsets=missing_confirmation_offsets(),
                             gallery_request=gallery_request,
                         )
                 if (
@@ -1652,7 +1677,7 @@ class RecordedMotionObjectDetector:
                 refinement_pending=refinement_pending,
                 event_epoch=event_epoch,
                 analysis=analysis,
-                confirmation_offsets=planned_offsets if scene_confirmation else None,
+                confirmation_offsets=missing_confirmation_offsets(),
                 gallery_request=gallery_request,
             )
 

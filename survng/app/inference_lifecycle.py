@@ -397,9 +397,12 @@ class InferenceLifecycle:
             }
 
     def maintain(self) -> None:
-        """Retry retirement cleanup and a degraded inference startup."""
+        """Retry retirement cleanup and recover a degraded inference pool."""
         with self._lock:
-            if self._core_started and not getattr(self, "_core_ready", False) and not self._closed:
+            if self._core_started and not self._closed and self.detector.maintenance_retry_needed(
+                core_ready=self._core_ready,
+            ):
+                self._core_ready = False
                 try:
                     if self.detector.start():
                         self._core_ready = True

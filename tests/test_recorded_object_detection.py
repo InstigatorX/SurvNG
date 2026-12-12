@@ -132,6 +132,36 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         batch = next(o for o in result.objects if o.get("status") == "scene_observations")
         self.assertEqual([s["status"] for s in batch["samples"]], ["complete"] * 5)
 
+    def test_scene_shared_frame_is_satisfied_but_a_real_gap_is_failed(self):
+        from survng.app.motion_pipeline.object_detection import _DecodedRecordedFrame
+        from survng.app.scene_activity import evaluate_scene_activity
+
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                backend = self.backend()
+                backend._detect_objects.side_effect = lambda *args, **kwargs: []
+
+                def decode(path, offsets, **kwargs):
+                    # Two requested offsets share the same first frame after a gap.
+                    pts = {4: 4, 4.5: 5.25, 5: 5.25, 5.5: 5.75, 6: 6}
+                    return {
+                        t: _DecodedRecordedFrame(np.zeros((100, 100, 3), np.uint8), pts[t], True)
+                        for t in offsets if not (missing and t == 6)
+                    }, 1
+
+                backend._read_recorded_frames.side_effect = decode
+                result = backend.detect(self.event, {
+                    "scene_confirmation": True,
+                    "evidence_sampling": {"timeout_seconds": .2},
+                })
+                samples = next(o["samples"] for o in result.objects if o.get("status") == "scene_observations")
+                self.assertEqual(backend._detect_objects.call_count, 3 if missing else 4)
+                self.assertTrue(all(s["metadata"]["confirmation_complete"] for s in samples))
+                self.assertEqual([s["captured_epoch"] for s in samples], [999, 1000.25, 1000.75, 1001])
+                self.assertEqual([s["captured_epoch"] for s in samples if s["status"] == "failed"],
+                                 [1001] if missing else [])
+                self.assertEqual(evaluate_scene_activity(samples)["status"] == "incomplete", missing)
+
     def test_batch_timestamp_gap_does_not_invent_a_second_observation(self):
         backend = self.backend()
         backend.recorder.hardware_acceleration = "off"
@@ -2322,6 +2352,48 @@ class RecordedObjectConsensusTest(unittest.TestCase):
         self.assertFalse(result.objects[0]["incident_eligible"])
         self.assertTrue(result.objects[0]["provisional_zone_eligible"])
         self.assertTrue(result.objects[0]["fast_geometry_untrusted"])
+
+    def test_unaligned_live_admission_uses_only_full_frame_confidence(self) -> None:
+        for override, default, confidence, ignores, eligible in (
+            (False, True, .9, [], True),
+            (None, False, .9, ["car"], True),
+            (True, False, .9, [], False),
+            (False, True, .4, [], False),
+            (None, False, .9, ["person"], False),
+        ):
+            with self.subTest(override=override, confidence=confidence, ignores=ignores):
+                points = [{"x": x, "y": y} for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                zones = [{"name": "Yard", "behavior": "incident", "points": points, "confidence_threshold": .3}]
+                if ignores:
+                    zones.append({"name": "Road", "behavior": "ignore", "points": points, "object_classes": ignores})
+                camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main",
+                                      require_incident_zone=override, zones=zones)
+                event = datetime.now(timezone.utc)
+                sample = TimestampedLiveFrame(
+                    np.zeros((20, 20, 3), dtype=np.uint8), event.timestamp(), time.monotonic(),
+                    sequence=7, camera_generation=2, capture_generation=3, geometry_trusted=False,
+                )
+                backend = RecordedMotionObjectDetector(
+                    camera, SimpleNamespace(
+                        config=detector_config(
+                            require_incident_zone=default, confidence_threshold=.35,
+                            event_confirmation_frames=1,
+                            event_class_confidence_thresholds={"person": .6},
+                            event_refinement_stages=[[0]], event_refinement_retry_seconds=0,
+                            event_refinement_settle_seconds=0,
+                        ),
+                        detect=lambda *a, **kw: [detected("person", confidence, (5, 5, 15, 15))],
+                    ),
+                    SimpleNamespace(recording_at=lambda *_: None), lambda: None, lambda: sample,
+                )
+                for result in (backend.detect_initial(event), backend.detect(event),
+                               backend.detect(event, {"scene_discovery": True})):
+                    item = result.objects[0]
+                    self.assertIs(item["incident_eligible"], eligible)
+                    self.assertEqual(item["zones"], [])
+                    self.assertEqual(item["spatial_zones"], [])
+                    self.assertNotIn("zone_point", item)
+                    self.assertIs(item["confidence_eligible"], confidence >= .6)
 
     def test_live_fallback_preserves_geometry_and_zone_admission(self) -> None:
         event_at = datetime.now(timezone.utc)
