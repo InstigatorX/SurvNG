@@ -96,6 +96,7 @@ jobs:
             tests/test_worker_topology.py \
             tests/test_recording_path_indexes.py \
             tests/test_volume_identity.py \
+            tests/test_database_retention.py \
             tests/test_media_exports.py \
             tests/test_export_storage_recovery.py \
             tests/test_main_database_metrics.py \

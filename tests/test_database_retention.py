@@ -192,6 +192,64 @@ def test_prunes_only_unreferenced_rows_in_dependency_order(store: EventStore) ->
     assert all(step["deleted"] == 0 for step in again["steps"].values())
 
 
+def test_dry_run_seeks_past_earlier_pages(tmp_path, monkeypatch):
+    from survng.app.main_database import MainDatabaseConnection
+
+    store = EventStore(tmp_path)
+    page_size, pages = 64, 32
+    monkeypatch.setattr("survng.app.database_retention.SCAN_ROWS", page_size)
+    # Triples of identical timestamps straddle page boundaries.
+    rows = [(str(i), NOW - 40 * DAY + i // 3) for i in range(page_size * pages)]
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_samples values (?, 'gate', ?, 'live_discovery', "
+            "'complete', '{}', '', '', 0)", rows,
+        )
+        conn.executemany(
+            "insert into acquired_observations values (?, 'gate', ?, '{}', '', '')", rows,
+        )
+        conn.executemany(
+            "insert into motion_audits (camera_id, created_at, mode, sensitivity, score, "
+            "threshold, reason) values ('gate', ?, 'm', 'normal', 0, 0, 'clear')",
+            [(_iso(epoch),) for _, epoch in rows],
+        )
+
+    # Count SQLite instructions on the actual parameterized scans. Expanding
+    # the placeholders into literals can give SQLite a different query plan.
+    work = {"acquired_samples": [], "acquired_observations": [], "motion_audits": []}
+    execute = MainDatabaseConnection.execute
+
+    def measure(conn, sql, *args):
+        for table, counts in work.items():
+            if f"from {table} " in sql and "order by" in sql:
+                counts.append(0)
+
+                def progress():
+                    counts[-1] += 100
+                    return 0
+
+                conn.set_progress_handler(progress, 100)
+                break
+        return execute(conn, sql, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MainDatabaseConnection, "execute", measure)
+        result = _retention(store, dry_run=True).run_once()
+    for table, counts in work.items():
+        assert result["steps"][table] == {"eligible": len(rows), "deleted": 0}
+        assert len(counts) == pages + 1  # Includes the final empty page.
+        # Depending on the index order, a rescan can make either
+        # the earliest or the latest page more expensive.
+        full = counts[:-1]
+        assert 0 < min(full) and max(full) <= 2 * min(full), (table, counts)
+
+    # Resume using the last key even when the preceding page was deleted.
+    applied = _retention(store).run_once()
+    for table in work:
+        assert applied["steps"][table] == {"eligible": len(rows), "deleted": len(rows)}
+        assert not _ids(store, table)
+
+
 def test_status_reports_policy_and_last_run(store: EventStore) -> None:
     retention = _retention(store, dry_run=True)
     assert retention.status()["last_run"] is None
