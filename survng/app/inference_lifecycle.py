@@ -312,29 +312,39 @@ class InferenceLifecycle:
         roles: set[str],
         *,
         refresh_tracking: bool = False,
+        restore_degraded: bool = False,
     ) -> None:
         """Replace selected inference roles with complete rollback on failure."""
         with self._lock:
             self._ensure_open()
             previous_config = self.detector.config.model_copy(deep=True)
+            previous_degraded = "object" in roles and self.detector.object_model_unavailable()
             inference_applied = False
             tracking_applied = False
             try:
                 if refresh_tracking:
                     self._pause_tracking()
-                self.detector.reconfigure_roles(config, roles)
+                self.detector.reconfigure_roles(config, roles, restore_degraded=restore_degraded)
                 inference_applied = True
+                if "object" in roles and self.detector.object_model_unavailable():
+                    self._core_ready = False
                 self.person_reidentifier.config = self.detector.config.tracking
                 if refresh_tracking:
                     self.reconfigure_tracking(config)
                     tracking_applied = True
+                if "object" in roles and self._core_started and not self._core_ready and not restore_degraded:
+                    # A corrected model path can recover degraded startup now.
+                    # Check the other roles too before reopening admission.
+                    self._core_ready = self.detector.start()
             except BaseException:
                 if refresh_tracking:
                     self._pause_tracking(best_effort=True)
                 inference_restored = not inference_applied
                 if inference_applied:
                     try:
-                        self.detector.reconfigure_roles(previous_config, roles)
+                        self.detector.reconfigure_roles(previous_config, roles, restore_degraded=previous_degraded)
+                        if previous_degraded:
+                            self._core_ready = False
                         inference_restored = True
                     except Exception as error:
                         LOGGER.error(

@@ -745,6 +745,43 @@ class RecordedMotionObjectDetector:
                            "coverage":{"state":"incomplete","sampled_frames":0}}])
         return result
 
+    def _annotate_live_objects(
+        self,
+        objects: list[dict[str, Any]],
+        sample: TimestampedLiveFrame,
+        *,
+        frame_source: str,
+        frame_age: float | None = None,
+    ) -> None:
+        """Apply the same provenance and zone guard to every live-frame path."""
+        trusted = bool(sample.geometry_trusted)
+        defer_zones = not trusted and any(
+            zone.enabled and zone.behavior in {"incident", "ignore"} and len(zone.points) >= 3
+            for zone in self.camera.zones
+        )
+        for detected in objects:
+            if not isinstance(detected, dict):
+                continue
+            if frame_source == "live_discovery" and not detected.get("label"):
+                continue
+            detected.update({
+                "frame_source": frame_source,
+                "frame_captured_at_epoch": round(float(sample.captured_at_epoch), 6),
+                "frame_sequence": sample.sequence,
+                "camera_generation": sample.camera_generation,
+                "capture_generation": sample.capture_generation,
+                "frame_geometry_trusted": trusted,
+            })
+            if frame_age is not None:
+                detected["provisional_detection"] = True
+                detected["frame_age_ms"] = round(max(0.0, frame_age) * 1000.0, 3)
+            if defer_zones:
+                # The substream crop may differ from the image used to draw
+                # zones. Retain the observation without admitting the box.
+                detected["provisional_zone_eligible"] = bool(detected.get("incident_eligible"))
+                detected["incident_eligible"] = False
+                detected["fast_geometry_untrusted"] = True
+
     def _live_discovery_result(self, event_at: datetime) -> RecordedDetectionResult | None:
         """Sample fresh capture through shared inference without waiting for segment closure.
 
@@ -774,22 +811,7 @@ class RecordedMotionObjectDetector:
             return None
         timing = {"detector_request_ms": 0.0, "detection_enrichment_ms": 0.0}
         objects = self._detect_objects(sample.frame, timing=timing, workload="refinement")
-        zone_geometry_required = any(
-            zone.enabled and zone.behavior in {"incident", "ignore"} and len(zone.points) >= 3
-            for zone in self.camera.zones
-        )
-        for detected in objects:
-            if not detected.get("label"):
-                continue
-            detected.update({
-                "frame_source": "live_discovery", "frame_captured_at_epoch": captured,
-                "frame_sequence": sample.sequence, "camera_generation": sample.camera_generation,
-                "capture_generation": sample.capture_generation,
-                "frame_geometry_trusted": sample.geometry_trusted,
-            })
-            if zone_geometry_required and not sample.geometry_trusted:
-                detected["incident_eligible"] = False
-                detected["fast_geometry_untrusted"] = True
+        self._annotate_live_objects(objects, sample, frame_source="live_discovery")
         observations = [observation for detected in objects
                         if (observation := scene_observation(
                             detected, captured_at_epoch=captured, frame_source="live_discovery",
@@ -867,7 +889,6 @@ class RecordedMotionObjectDetector:
         generation = int(sample.camera_generation)
         capture_generation = int(sample.capture_generation)
         source = str(sample.source or "live")
-        geometry_trusted = bool(sample.geometry_trusted)
         provenance_valid = bool(
             source == "live"
             and sequence > 0
@@ -912,34 +933,7 @@ class RecordedMotionObjectDetector:
             timing=timing,
             workload="initial",
         )
-        zone_geometry_required = any(
-            zone.enabled
-            and zone.behavior in {"incident", "ignore"}
-            and len(zone.points) >= 3
-            for zone in self.camera.zones
-        )
-        for detected in objects:
-            if isinstance(detected, dict):
-                detected.update({
-                    "frame_source": "live_fast_path",
-                    "provisional_detection": True,
-                    "frame_captured_at_epoch": round(float(captured_at), 6),
-                    "frame_age_ms": round(max(0.0, frame_age) * 1000.0, 3),
-                    "frame_sequence": sequence,
-                    "camera_generation": generation,
-                    "capture_generation": capture_generation,
-                    "frame_geometry_trusted": geometry_trusted,
-                })
-                if zone_geometry_required and not geometry_trusted:
-                    # A substream may use a different crop/FOV than the main
-                    # image on which zones were drawn. Preserve the fast
-                    # observation, but wait for the main-recording refinement
-                    # before allowing zone-based object admission or tracking.
-                    detected["provisional_zone_eligible"] = bool(
-                        detected.get("incident_eligible")
-                    )
-                    detected["incident_eligible"] = False
-                    detected["fast_geometry_untrusted"] = True
+        self._annotate_live_objects(objects, sample, frame_source="live_fast_path", frame_age=frame_age)
         return self._result(
             frame,
             objects,
@@ -1690,29 +1684,18 @@ class RecordedMotionObjectDetector:
             if self.timestamped_live_frame_provider is not None
             else None
         )
-        fallback = (
-            fallback_sample.frame
-            if isinstance(fallback_sample, TimestampedLiveFrame)
-            else None
-        )
-        fallback_captured_at = (
-            float(fallback_sample.captured_at_epoch)
-            if isinstance(fallback_sample, TimestampedLiveFrame)
-            else None
-        )
-        fallback_valid = bool(
-            isinstance(fallback_sample, TimestampedLiveFrame)
+        if not (
+            fallback_sample is not None
+            and fallback_sample.frame is not None
             and fallback_sample.source == "live"
             and fallback_sample.sequence > 0
             and fallback_sample.camera_generation > 0
             and fallback_sample.capture_generation > 0
             and math.isfinite(float(fallback_sample.captured_at_monotonic))
-            and fallback_captured_at is not None
-            and math.isfinite(fallback_captured_at)
-            and abs(fallback_captured_at - event_epoch)
+            and math.isfinite(float(fallback_sample.captured_at_epoch))
+            and abs(float(fallback_sample.captured_at_epoch) - event_epoch)
             <= RECORDED_LIVE_FALLBACK_EVENT_TOLERANCE_SECONDS
-        )
-        if fallback is None or not fallback_valid:
+        ):
             return self._result(
                 None,
                 [{"status": "no_recorded_frame"}],
@@ -1721,33 +1704,18 @@ class RecordedMotionObjectDetector:
                 workflow_started,
                 refinement_pending=refinement_pending,
             )
-        objects = self._detect_objects(
-            fallback,
-            timing=timing,
-            workload="refinement",
-        )
-        if objects:
-            for detected in objects:
-                detected["frame_source"] = "live_fallback"
-                detected["recording_status"] = "no_recorded_frame"
-            return self._result(
-                fallback,
-                objects,
-                "",
-                timing,
-                workflow_started,
-                refinement_pending=refinement_pending,
-                frame_captured_at_epoch=fallback_captured_at,
-                frame_source="live_fallback",
-            )
+        objects = self._detect_objects(fallback_sample.frame, timing=timing, workload="refinement")
+        self._annotate_live_objects(objects, fallback_sample, frame_source="live_fallback")
+        for detected in objects:
+            detected["recording_status"] = "no_recorded_frame"
         return self._result(
-            fallback,
-            [{"status": "no_recorded_frame", "frame_source": "live_fallback"}],
+            fallback_sample.frame,
+            objects or [{"status": "no_recorded_frame", "frame_source": "live_fallback"}],
             "",
             timing,
             workflow_started,
             refinement_pending=refinement_pending,
-            frame_captured_at_epoch=fallback_captured_at,
+            frame_captured_at_epoch=float(fallback_sample.captured_at_epoch),
             frame_source="live_fallback",
         )
 

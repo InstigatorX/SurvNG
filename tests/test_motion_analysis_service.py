@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
+from survng.app.events import EventStore
 from survng.app.motion import MotionQualificationResult
 from survng.app.motion_analysis import FairMotionAnalysisLimiter
 from survng.app.motion_analysis_service import (
@@ -1451,6 +1452,66 @@ def test_route_watch_accelerates_below_score_ema_verification() -> None:
     onvif_observer.assert_not_called()
 
 
+def test_overlapping_route_replays_keep_their_own_durable_occurrences(tmp_path) -> None:
+    service = _service(_hooks())
+    store = EventStore(tmp_path)
+    service.events = MotionEventCoordinator(
+        camera_id="gate", queue_size=4, retry_limit=2, durable_store=store,
+    )
+    watches = RouteDetectionWatch([
+        CameraTransitionRoute(from_camera=source, to_camera="gate", max_seconds=30)
+        for source in ("garage", "drive")
+    ])
+    service.set_security_verification_context(route_watch=watches.match)
+    older, newer = [
+        watches.observe_incident(
+            camera_id=source, event_id=event_id, event_at=at, objects=[{"label": "car"}],
+        )[0]
+        for source, event_id, at in (("garage", 1, 100.0), ("drive", 2, 105.0))
+    ]
+    result = MotionQualificationResult(True, 0.56, 0.48, "qualified", 3, {})
+    service.recent_accepted_results.append((107.0, result))
+
+    assert watches.match("gate", 107.0) is newer
+    assert service.consider_route_watch(older)
+    assert service.consider_route_watch(newer)
+    assert service.consider_route_watch(older)
+    assert store.motion_trigger_status("gate") == {"queued": 2}
+    assert service.events.queue.qsize() == 2
+    for watch in (older, newer):
+        trigger = service.events.next_trigger(timeout=0.1)
+        assert trigger is not None
+        assert trigger.detection_intent_id == f"route:gate:{watch.source_camera_id}:{watch.source_event_id}"
+        assert trigger.prequalified.features["route_detection_watch"] == watch.as_dict()
+
+    # A consumed watch must not fall through to an unrelated live match.
+    assert watches.consume_origin("gate", "garage", 1) == (older,)
+    assert not service.consider_route_watch(older)
+    assert watches.match("gate", 107.0) is newer
+    # Expired watches stay expired even with historical samples in memory.
+    assert watches.snapshot(136.0) == ()
+    assert not service.consider_route_watch(newer)
+
+
+def test_route_replay_returns_false_when_queue_rejects_trigger() -> None:
+    service = _service(_hooks())
+    watches = RouteDetectionWatch([
+        CameraTransitionRoute(from_camera="garage", to_camera="gate", max_seconds=30)
+    ])
+    watch = watches.observe_incident(
+        camera_id="garage", event_id=1, event_at=100.0, objects=[{"label": "car"}],
+    )[0]
+    service.set_security_verification_context(route_watch=watches.match)
+    service.recent_accepted_results.append((
+        107.0, MotionQualificationResult(True, 0.56, 0.48, "qualified", 3, {}),
+    ))
+    service.events.enqueue = Mock(return_value=False)
+
+    assert not service.consider_route_watch(watch)
+    service.events.enqueue.assert_called_once()
+    service.state.publish_event.assert_not_called()
+
+
 def test_route_watch_replays_recent_accepted_ema_seen_before_confirmation() -> None:
     service = _service(_hooks())
     accepted = MotionQualificationResult(True, 0.56, 0.48, "qualified", 3, {})
@@ -1466,7 +1527,7 @@ def test_route_watch_replays_recent_accepted_ema_seen_before_confirmation() -> N
         },
     )
     service.set_security_verification_context(
-        route_watch=lambda _camera_id, captured_at: (
+        route_watch=lambda _camera_id, captured_at, _requested=None: (
             watch if 100.0 <= captured_at <= 110.0 else None
         ),
     )
@@ -1494,7 +1555,7 @@ def test_route_watch_replays_durable_ema_after_service_restart() -> None:
         },
     )
     service.set_security_verification_context(
-        route_watch=lambda _camera_id, captured_at: (
+        route_watch=lambda _camera_id, captured_at, _requested=None: (
             watch if 100.0 <= captured_at <= 110.0 else None
         ),
         load_ema_candidates=lambda _camera_id, _start, _end: [(

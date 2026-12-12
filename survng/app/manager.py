@@ -1667,12 +1667,16 @@ class AppManager:
                 config.tracking.camera_transition_routes
             )
 
+    def object_model_unavailable(self) -> bool:
+        return self.detector.object_model_unavailable()
+
     def reconfigure_inference(
         self,
         config: DetectorConfig,
         roles: set[str],
         *,
         refresh_tracking: bool = False,
+        restore_degraded: bool = False,
     ) -> None:
         """Restart selected inference roles without restarting camera workers."""
         with self._lifecycle_lock:
@@ -1682,6 +1686,7 @@ class AppManager:
                 config,
                 roles,
                 refresh_tracking=refresh_tracking,
+                restore_degraded=restore_degraded,
             )
             if refresh_tracking:
                 self.detection_watch.reconfigure(

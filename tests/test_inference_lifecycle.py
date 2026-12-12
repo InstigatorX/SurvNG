@@ -6,7 +6,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
-from survng.app.config import AppConfig
+from survng.app.config import AppConfig, DetectorConfig
 from survng.app.config_application import TargetedConfigApplication
 from survng.app.inference import InferenceRollbackIncomplete, InferenceSupervisor, IsolatedPersonReidentifier
 from survng.app.inference_lifecycle import InferenceLifecycle
@@ -24,6 +24,7 @@ def _lifecycle() -> InferenceLifecycle:
     service.tracking_burst_guard = Mock(return_value=True)
     service.database_dir = Path("/database")
     service.detector = Mock()
+    service.detector.object_model_unavailable.return_value = False
     service.detector.config = config
     service.person_reidentifier = Mock()
     service.semantic_search = Mock()
@@ -140,6 +141,96 @@ def test_degraded_inference_start_retries_during_maintenance() -> None:
     assert service.status()["core_ready"]
 
 
+@pytest.mark.parametrize("recovery", ["maintenance", "reconfigure"])
+def test_missing_object_model_recovers_when_it_appears(tmp_path: Path, recovery: str) -> None:
+    import numpy as np
+
+    from tests.test_detector_model_settings import export_test_model
+
+    service = _lifecycle()
+    service.detector = InferenceSupervisor(DetectorConfig(
+        enabled=True, model_path=str(tmp_path / "model.xml"), cache_enabled=False,
+        object_worker_count=2,
+    ))
+    frame = np.full((32, 32, 3), 255, dtype=np.uint8)
+    try:
+        service.start_core()
+        assert not service.status()["core_ready"]
+        assert service.detector.workload_status()["accepting"]
+        assert service.detector.isolation_status()["alive_workers"] == 2
+        for _ in range(2):
+            assert service.detector.detect_initial(frame)[0]["status"] == "detector_unavailable"
+            assert service.detector.detect_tracking(frame)[0]["status"] == "detector_unavailable"
+        assert all(
+            worker.isolation_status()["ipc"]["frame_copy_bytes_total"] == 0
+            for worker in service.detector._object_workers
+        )
+
+        replacement = tmp_path if recovery == "maintenance" else tmp_path / "replacement"
+        replacement.mkdir(exist_ok=True)
+        model = export_test_model(replacement)
+        assert service.detector.inspect_model(str(model))["input_shape"] == [1, 3, 32, 32]
+        assert not service.detector.probe_devices()["error"]
+        if recovery == "maintenance":
+            service.maintain()
+        else:
+            incoming = service.detector.config.model_copy(update={
+                "model_path": str(model),
+            })
+            service.reconfigure_roles(incoming, {"object"})
+        assert service.status()["core_ready"]
+        assert service.detector.workload_status()["accepting"]
+        assert service.detector.detect_initial(frame)[0]["label"] == "person"
+    finally:
+        service.detector.stop()
+
+
+@pytest.mark.parametrize("failure", ["face", "resize_face", "tracking", "policy"])
+def test_rejected_recovery_restores_missing_model(tmp_path: Path, failure: str) -> None:
+    from tests.test_detector_model_settings import export_test_model
+
+    current = AppConfig.model_validate({"detector": {
+        "enabled": True, "model_path": str(tmp_path / "absent.xml"),
+        "object_worker_count": 1, "cache_enabled": False, "tracking": {"enabled": False},
+    }})
+    incoming = current.model_copy(deep=True)
+    incoming.detector.model_path = str(export_test_model(tmp_path))
+    if failure == "resize_face":
+        incoming.detector.object_worker_count = 2
+    service = _lifecycle()
+    service.detector = InferenceSupervisor(current.detector)
+    service.reconfigure_tracking = Mock()
+    try:
+        service.start_core()
+        assert not service.status()["core_ready"]
+        error = RuntimeError("reject replacement")
+        with pytest.raises(RuntimeError, match="reject replacement"):
+            if failure == "policy":
+                incoming.detector.scene_discovery_enabled = not current.detector.scene_discovery_enabled
+                runtime = Mock(config=current)
+                runtime.object_model_unavailable.side_effect = service.detector.object_model_unavailable
+                runtime.reconfigure_inference.side_effect = service.reconfigure_roles
+                runtime.reconfigure_detector_policy.side_effect = [error, None]
+                application = TargetedConfigApplication(
+                    lock=threading.RLock(), save=Mock(), active_exports=lambda: [],
+                )
+                application.apply(current, incoming, runtime, persist=False)
+            elif failure == "tracking":
+                service.reconfigure_tracking.side_effect = error
+                service.reconfigure_roles(incoming.detector, {"object"}, refresh_tracking=True)
+            else:
+                with patch.object(service.detector._face, "reconfigure", side_effect=error):
+                    service.reconfigure_roles(incoming.detector, {"object", "face"})
+        assert service.detector.config == current.detector
+        assert len(service.detector._object_workers) == 1
+        assert service.detector._object.config == current.detector
+        service.maintain()
+        assert not service.status()["core_ready"]
+        assert not service.detector._object.object_model_loaded()
+    finally:
+        service.detector.stop()
+
+
 def test_targeted_compensation_restores_inference_admission_after_failed_inner_rollback() -> None:
     import numpy as np
 
@@ -151,6 +242,7 @@ def test_targeted_compensation_restores_inference_admission_after_failed_inner_r
     service = _lifecycle()
     service.detector = InferenceSupervisor(current.detector)
     runtime = Mock(config=current)
+    runtime.object_model_unavailable.side_effect = service.detector.object_model_unavailable
     runtime.reconfigure_inference.side_effect = service.reconfigure_roles
     save = Mock()
     application = TargetedConfigApplication(
@@ -360,8 +452,8 @@ def test_role_refresh_rolls_back_inference_and_resumes_tracking() -> None:
         )
 
     assert service.detector.reconfigure_roles.call_args_list == [
-        call(next_config, {"object"}),
-        call(previous, {"object"}),
+        call(next_config, {"object"}, restore_degraded=False),
+        call(previous, {"object"}, restore_degraded=False),
     ]
     assert worker.pause_object_tracking_session.call_count == 2
     worker.resume_object_tracking_session.assert_called_once_with()

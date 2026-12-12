@@ -2184,6 +2184,54 @@ class RecordedObjectConsensusTest(unittest.TestCase):
         self.assertTrue(result.objects[0]["provisional_zone_eligible"])
         self.assertTrue(result.objects[0]["fast_geometry_untrusted"])
 
+    def test_live_fallback_preserves_geometry_and_zone_admission(self) -> None:
+        event_at = datetime.now(timezone.utc)
+        frame = np.zeros((20, 20, 3), dtype=np.uint8)
+        for behavior, trusted, eligible in (
+            ("incident", False, False),
+            ("incident", True, True),
+            ("ignore", False, False),
+            ("ignore", True, False),
+            (None, False, True),
+        ):
+            with self.subTest(behavior=behavior, trusted=trusted):
+                camera = CameraConfig(
+                    id="gate", name="Gate", stream_url="rtsp://example.invalid/main",
+                    zones=[{
+                        "name": "Yard", "behavior": behavior,
+                        "points": [{"x": x, "y": y} for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))],
+                    }] if behavior else [],
+                )
+                sample = TimestampedLiveFrame(
+                    frame=frame, captured_at_epoch=event_at.timestamp(),
+                    captured_at_monotonic=time.monotonic(), sequence=7,
+                    camera_generation=2, capture_generation=3, geometry_trusted=trusted,
+                )
+                backend = RecordedMotionObjectDetector(
+                    camera,
+                    SimpleNamespace(
+                        config=detector_config(
+                            event_refinement_stages=[[0.0]], event_refinement_settle_seconds=0.0,
+                            event_refinement_retry_seconds=0.0, require_incident_zone=True,
+                        ),
+                        detect=lambda *_args, **_kwargs: [detected("person", 0.9, (5, 5, 15, 15))],
+                    ),
+                    SimpleNamespace(recording_at=lambda *_args: None),
+                    lambda: None,
+                    timestamped_live_frame_provider=lambda: sample,
+                )
+                result = backend.detect(event_at)
+                self.assertEqual(result.frame_source, "live_fallback")
+                self.assertFalse(result.refinement_pending)
+                observation = result.objects[-1]["observations"][0]
+                for item in (result.objects[0], observation):
+                    self.assertIs(item["incident_eligible"], eligible)
+                    self.assertIs(item["frame_geometry_trusted"], trusted)
+                    self.assertEqual(item["frame_sequence"], 7)
+                    self.assertEqual(item["camera_generation"], 2)
+                    self.assertEqual(item["capture_generation"], 3)
+                    self.assertEqual(bool(item.get("fast_geometry_untrusted")), bool(behavior and not trusted))
+
     def test_initial_and_refinement_use_distinct_inference_workloads(self) -> None:
         event_epoch = 1_800_000_000.0
         calls: list[str] = []

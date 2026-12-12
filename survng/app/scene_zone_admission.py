@@ -248,6 +248,11 @@ def discovery_requires_confirmation(observations, policy: dict[str, Any] | None,
         if not isinstance(observation, dict):
             continue
         saw_box = True
+        # An unaligned substream cannot prove that a subject is excluded.
+        # Request main-stream evidence even for an apparent ignore-zone hit.
+        payload = observation.get("payload", observation)
+        if isinstance(payload, dict) and payload.get("frame_geometry_trusted") is False:
+            return True
         if interpret_establishment_observation(
             observation, policy, frame_width=frame_width, frame_height=frame_height,
         )["establishment_eligible"]:
@@ -297,6 +302,8 @@ def interpret_establishment_observation(observation: dict[str, Any], policy: dic
     base = {"observation_id": identifier, "establishment_eligible": False, "reason": "insufficient_spatial_evidence",
             "zones": [], "behaviors": []}
     if not isinstance(policy, dict) or not label or not isinstance(box, dict) or width <= 0 or height <= 0:
+        return base
+    if payload.get("frame_geometry_trusted") is False and policy_restricts(policy):
         return base
     try:
         camera = _camera_from_policy(policy)

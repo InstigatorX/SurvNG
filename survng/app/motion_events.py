@@ -493,6 +493,9 @@ class MotionEventCoordinator:
             except queue.Empty:
                 break
             if item is None:
+                # The stop sentinel exits before the decision worker owns an
+                # active batch. Return every claim made so far to the store.
+                self.release_deliveries(MotionTriggerBatch(tuple(triggers)))
                 return None
             if self.durable_store is not None:
                 claimed = self.durable_store.claim_motion_trigger(

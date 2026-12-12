@@ -151,6 +151,21 @@ def test_discovery_confirmation_follows_establishment_eligibility():
     assert discovery_requires_confirmation([ignored], zones, frame_width=0, frame_height=0) is True
 
 
+def test_untrusted_live_geometry_cannot_establish_or_exclude_a_zoned_subject():
+    zones = restricting()
+    samples = physical(["person"], [box(20, 80)], confidence=0.9)
+    observation = samples[0]["observations"][0]
+    observation.update(frame_source="live_fallback", frame_geometry_trusted=False)
+    result = evaluate_scene_establishment(samples, policy=zones, notice={"source": "motion", "epoch": 1000})
+    assert result["status"] == "unsupported"
+    assert result["reason"] == "insufficient_spatial_evidence"
+    # A substream box appearing to be in an ignore zone is equally inconclusive.
+    observation.update(frame_source="live_discovery", box=box(20, 40))
+    assert discovery_requires_confirmation([{"payload": observation}], zones, frame_width=160, frame_height=100)
+    observation["frame_geometry_trusted"] = True
+    assert not discovery_requires_confirmation([{"payload": observation}], zones, frame_width=160, frame_height=100)
+
+
 def test_ignore_only_discovery_stays_in_the_ledger_without_confirmation(tmp_path):
     store = EventStore(tmp_path)
     frame = np.zeros((100, 160, 3), dtype=np.uint8)

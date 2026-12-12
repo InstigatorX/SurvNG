@@ -360,6 +360,10 @@ first accepted result; otherwise it keeps the strongest. If no usable result
 exists the burst fails open (`insufficient_frames`); an all-zero score also
 fails open (`no_temporal_signal`).
 
+If shutdown interrupts coalescing, the coordinator releases all durable
+trigger leases in the partial batch. A replacement worker can claim those
+triggers immediately.
+
 A rejected score within `borderline_margin` (default 0.03) of the threshold is
 still sent to the detector when borderline rescue is enabled, and accepted
 only if an eligible object is found. A sampled fraction of other rejections
@@ -387,6 +391,11 @@ The episode controller then applies `visual_backup_cooldown_seconds` (20) and
 `visual_backup_max_triggers_5m` (3), except for a one-shot route watch. A
 backup invocation never creates an empty incident: the recorded refinement must
 find an incident-eligible object that moved or explains the EMA motion region.
+
+Live motion uses the newest matching route watch. A replay of cached EMA
+evidence must match the specific active watch that requested it. Overlapping
+upstream events retain separate delivery IDs, while retries of the same
+occurrence reuse its ID.
 
 In `adaptive` mode every accepted EMA sample is a qualified edge for the
 episode controller.
@@ -433,6 +442,11 @@ An accepted batch gets two object checks:
 ```text
 [-1.0, -0.5, 0.0, +0.5, +1.0]  [1.5 ... 3.0]  [3.5 ... 4.5]  [8.0, 8.5]  [12.0, 12.5]
 ```
+
+Live discovery and fallback to a live frame when the recording is unavailable
+use the same alignment check as the fast check. An unaligned box remains in
+the evidence ledger. It cannot prove inclusion in a required incident zone
+or exclusion by an ignore zone, including during later scene review.
 
 A confirmed route watch uses the denser `event_route_refinement_stages`. Within
 each stage, inference stops early once temporal confirmation is satisfied.
@@ -565,6 +579,11 @@ inference processes. The object worker owns the configured detector and uses
 the latency-focused GPU device. The face worker owns the embedding and landmark
 models and uses the independently configured CPU or AUTO device. Face backlog
 therefore cannot queue ahead of a motion-triggered object request.
+
+When object detection is enabled, at least one object worker must load a
+usable model. If none do at startup, the service stays available and periodic
+maintenance retries the pool. A reload that leaves no usable model triggers
+rollback to the previous configuration.
 
 Each worker has its own reusable 64 MB shared-memory frame buffer and duplex IPC
 connection. Uvicorn sends only request metadata and compact results, preserving

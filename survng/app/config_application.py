@@ -40,7 +40,8 @@ class ConfigurableRuntime(Protocol):
     def reconfigure_database_retention(self, config: AppConfig) -> None: ...
     def reconfigure_image_storage(self, config: Any) -> None: ...
     def reconfigure_semantic_search(self, config: Any) -> None: ...
-    def reconfigure_inference(self, config: Any, roles: set[str], *, refresh_tracking: bool) -> None: ...
+    def object_model_unavailable(self) -> bool: ...
+    def reconfigure_inference(self, config: Any, roles: set[str], *, refresh_tracking: bool, restore_degraded: bool = False) -> None: ...
     def reconfigure_object_tracking(self, config: Any) -> None: ...
     def reconfigure_detector_policy(self, config: AppConfig) -> None: ...
     def reconfigure_speech(self, config: AppConfig) -> None: ...
@@ -276,6 +277,8 @@ class TargetedConfigApplication:
             if recorder_changes and (exports := self._active_exports()):
                 kinds = sorted({str(job.get("kind") or "media") for job in exports})
                 raise self._storage_error([f"media {'/'.join(kinds)} export"])
+            # Only compensation may restore a model that was already unavailable.
+            previous_degraded = "object" in roles and runtime.object_model_unavailable()
             if persist: self._save(incoming, assign_ids=False)
             runtime.config = incoming
             applied: list[str] = []
@@ -289,7 +292,13 @@ class TargetedConfigApplication:
                     (image_changed, "image_storage", lambda c: runtime.reconfigure_image_storage(c.image_storage), lambda c: runtime.reconfigure_image_storage(c.image_storage)),
                     (semantic_changed, "semantic_search", lambda c: runtime.reconfigure_semantic_search(c.semantic_search), lambda c: runtime.reconfigure_semantic_search(c.semantic_search)),
                     (speech_changed, "speech", runtime.reconfigure_speech, runtime.reconfigure_speech),
-                    (bool(roles), "inference", lambda c: runtime.reconfigure_inference(c.detector, roles, refresh_tracking=refresh), lambda c: runtime.reconfigure_inference(c.detector, roles, refresh_tracking=refresh)),
+                    (
+                        bool(roles), "inference",
+                        lambda c: runtime.reconfigure_inference(c.detector, roles, refresh_tracking=refresh),
+                        lambda c: runtime.reconfigure_inference(
+                            c.detector, roles, refresh_tracking=refresh, restore_degraded=previous_degraded,
+                        ),
+                    ),
                     (tracking_changed and not refresh, "tracking", lambda c: runtime.reconfigure_object_tracking(c.detector), lambda c: runtime.reconfigure_object_tracking(c.detector)),
                     (policy_changed, "policy", runtime.reconfigure_detector_policy, runtime.reconfigure_detector_policy),
                     (

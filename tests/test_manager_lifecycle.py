@@ -755,6 +755,7 @@ class ManagerLifecycleTest(unittest.TestCase):
             next_detector,
             {"object"},
             refresh_tracking=False,
+            restore_degraded=False,
         )
         manager.workers["gate"].stop.assert_not_called()
         manager.workers["gate"].start.assert_not_called()
@@ -779,6 +780,7 @@ class ManagerLifecycleTest(unittest.TestCase):
             next_detector,
             {"object"},
             refresh_tracking=True,
+            restore_degraded=False,
         )
         manager.workers["gate"].stop.assert_not_called()
 
@@ -801,6 +803,7 @@ class ManagerLifecycleTest(unittest.TestCase):
             next_detector,
             {"object"},
             refresh_tracking=True,
+            restore_degraded=False,
         )
 
     def test_failed_face_role_change_leaves_cameras_running(self) -> None:
@@ -816,6 +819,7 @@ class ManagerLifecycleTest(unittest.TestCase):
             next_detector,
             {"face"},
             refresh_tracking=False,
+            restore_degraded=False,
         )
         manager.workers["gate"].stop.assert_not_called()
 
