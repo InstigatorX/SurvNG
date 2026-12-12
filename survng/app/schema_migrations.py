@@ -67,6 +67,33 @@ _CLASSIFIER_HINTS = Migration(
         "where hint_class != ''",
     ),
 )
+# External-content FTS5 tables see the transcript rows even when their
+# postings are empty. rank=1 checks postings against the actual transcripts.
+_SPEECH_FTS_CHECK = "insert into speech_segments_fts(speech_segments_fts, rank) values('integrity-check', 1)"
+_SPEECH_FTS_TRIGGERS = ("speech_segments_ai", "speech_segments_ad", "speech_segments_au")
+_DROP_SPEECH_TRIGGERS = tuple(f"drop trigger if exists {name}" for name in _SPEECH_FTS_TRIGGERS)
+_SPEECH_FTS = Migration(
+    "rebuild and verify transcript search",
+    sql=(
+        "create virtual table if not exists speech_segments_fts using fts5("
+        "text, content='speech_segments', content_rowid='id')",
+        *_DROP_SPEECH_TRIGGERS,
+        """create trigger speech_segments_ai after insert on speech_segments begin
+            insert into speech_segments_fts (rowid, text) values (new.id, new.text);
+        end""",
+        """create trigger speech_segments_ad after delete on speech_segments begin
+            insert into speech_segments_fts (speech_segments_fts, rowid, text)
+                values ('delete', old.id, old.text);
+        end""",
+        """create trigger speech_segments_au after update of text on speech_segments begin
+            insert into speech_segments_fts (speech_segments_fts, rowid, text)
+                values ('delete', old.id, old.text);
+            insert into speech_segments_fts (rowid, text) values (new.id, new.text);
+        end""",
+        "insert into speech_segments_fts(speech_segments_fts) values('rebuild')",
+        _SPEECH_FTS_CHECK,
+    ),
+)
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
     "main": (
         _baseline(
@@ -116,7 +143,7 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
         ("speech_segments", "id camera_id started_at ended_at peak_probability status text language "
          "score model device reason created_at updated_at content_expired voiced_dbfs noise_dbfs "
          "conversation_id chunk_index conversation_final conversation_interrupted transcript_in_conversation"),
-    ),),
+    ), _SPEECH_FTS),
     "telemetry": (_baseline(
         ("camera_metric_buckets", "camera_id sampled_at resolution_minutes expected available live_fps "
          "main_fps capture_interruptions ema_frames_sampled ema_frames_superseded ema_credible_episodes "
@@ -289,3 +316,39 @@ def migrate_schema(conn: sqlite3.Connection, database: str) -> None:
         except BaseException:
             conn.rollback()
             raise
+
+
+def migrate_speech_schema(conn: sqlite3.Connection, previous_version: int) -> bool:
+    """Return whether speech writes and searches can use the optional FTS5 index."""
+    try:
+        migrate_schema(conn, "speech")
+        if previous_version >= 2:
+            # A restore or a previous start without FTS5 can leave a valid
+            # ledger but missing triggers or postings. Never replay a receipt.
+            conn.execute("begin immediate")
+            triggers = {row[0] for row in conn.execute(
+                "select name from sqlite_master where type='trigger' and tbl_name='speech_segments'"
+            )}
+            if _has_table(conn, "speech_segments_fts") and triggers.issuperset(_SPEECH_FTS_TRIGGERS):
+                try:
+                    conn.execute(_SPEECH_FTS_CHECK)
+                except sqlite3.DatabaseError as error:
+                    if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_CORRUPT_VTAB:
+                        raise
+                else:
+                    conn.commit()
+                    return True
+            _SPEECH_FTS.apply(conn, "speech")
+            conn.commit()
+        return True
+    except sqlite3.OperationalError as error:
+        if str(error).lower() != "no such module: fts5":
+            raise
+        # A build without FTS5 must still support insert, expiry and deletion.
+        # The absent triggers signal a rebuild when support returns.
+        conn.rollback()
+        conn.execute("begin immediate")
+        for statement in _DROP_SPEECH_TRIGGERS:
+            conn.execute(statement)
+        conn.commit()
+        return False

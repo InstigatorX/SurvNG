@@ -49,7 +49,12 @@ def test_each_store_adopts_its_database_once(tmp_path):
             with closing(sqlite3.connect(path)) as conn:
                 rows = _history(conn)
                 database = rows[0][1]
-                assert preflight_schema(conn, database) == len(MIGRATIONS[database])
+                expected = len(MIGRATIONS[database])
+                if database == "speech" and not conn.execute(
+                    "select 1 from pragma_module_list where name='fts5'"
+                ).fetchone():
+                    expected = 1
+                assert preflight_schema(conn, database) == expected
                 assert conn.execute("pragma user_version").fetchone()[0] == len(rows)
                 assert conn.execute("pragma quick_check").fetchone()[0] == "ok"
                 assert conn.execute("pragma foreign_key_check").fetchall() == []

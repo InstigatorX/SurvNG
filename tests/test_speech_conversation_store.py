@@ -1,6 +1,9 @@
 import sqlite3
 from pathlib import Path
 
+import pytest
+
+from survng.app.main_database import ClosingDatabaseConnection
 from survng.app.speech.store import SpeechStore
 
 
@@ -164,3 +167,119 @@ def test_schema_migration_preserves_legacy_transcripts(tmp_path: Path) -> None:
     assert segment["voiced_dbfs"] == -37
     assert "conversation_id" not in segment
     assert store.get(segment["id"]) == segment
+
+    assert store.list_segments(query="Original") == [segment]
+    assert store.expire_content([segment["id"]]) == 1
+    assert store.list_segments(query="Original") == []
+
+
+def _previous_store(tmp_path: Path) -> SpeechStore:
+    store = SpeechStore(tmp_path)
+    if not store.fts_enabled:
+        pytest.skip("Upgrade to FTS5 requires a build with FTS5")
+    _chunk(store, "old", 0, text="Existing transcript", final=True)
+    with store._connect() as conn:
+        # A v1 ledger with triggers but no postings for the external content.
+        conn.execute("delete from schema_migrations where version > 1")
+        conn.execute("pragma user_version=1")
+        conn.execute("insert into speech_segments_fts(speech_segments_fts) values('delete-all')")
+    return store
+
+
+def test_fts_repair_and_restart(tmp_path: Path, monkeypatch) -> None:
+    old = _previous_store(tmp_path)
+    assert old.list_segments(view="conversation", query="Existing") == []
+    statements = []
+    original = SpeechStore._connect
+
+    def traced_connect(self):
+        conn = original(self)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(SpeechStore, "_connect", traced_connect)
+    store = SpeechStore(tmp_path)
+    [hit] = store.list_segments(view="conversation", query="Existing")
+    assert store.fts_enabled
+    assert any("'rebuild'" in sql for sql in statements)
+    with store._connect() as conn:
+        assert conn.execute("pragma user_version").fetchone()[0] == 2
+    statements.clear()
+    store = SpeechStore(tmp_path)
+    assert not any("'rebuild'" in sql for sql in statements)
+    assert store.delete_segments([hit["id"]]) == 1
+    assert store.list_segments(view="conversation", query="Existing") == []
+
+
+@pytest.mark.parametrize("damage", [
+    "drop table speech_segments_fts",
+    "drop trigger speech_segments_au",
+    "insert into speech_segments_fts(speech_segments_fts) values('delete-all')",
+])
+def test_repair_damaged_fts_after_adoption(tmp_path: Path, damage: str) -> None:
+    store = SpeechStore(tmp_path)
+    if not store.fts_enabled:
+        pytest.skip("Requires FTS5")
+    segment = _chunk(store, "one", 0, text="Needle", final=True)
+    with store._connect() as conn:
+        conn.execute(damage)
+    store = SpeechStore(tmp_path)
+    assert store.list_segments(query="Needle", view="transcript")[0]["id"] == segment
+    assert store.expire_content([segment]) == 1
+    assert store.list_segments(view="transcript", query="Needle") == []
+
+
+def test_interrupted_fts_rebuild_is_never_stamped(tmp_path: Path, monkeypatch) -> None:
+    store = _previous_store(tmp_path)
+    original = ClosingDatabaseConnection.execute
+
+    def interrupted(conn, sql, parameters=()):
+        cursor = original(conn, sql, parameters)
+        if "'rebuild'" in sql:
+            raise sqlite3.OperationalError("interrupted")
+        return cursor
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ClosingDatabaseConnection, "execute", interrupted)
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            SpeechStore(tmp_path)
+    with store._connect() as conn:
+        assert conn.execute("pragma user_version").fetchone()[0] == 1
+        assert conn.execute("select count(*) from schema_migrations").fetchone()[0] == 1
+    assert store.list_segments(view="conversation", query="Existing") == []
+    assert SpeechStore(tmp_path).list_segments(view="conversation", query="Existing")
+
+
+@pytest.mark.parametrize("adopted", [False, True])
+def test_fts_unavailable_keeps_writes_safe_until_next_upgrade(tmp_path: Path, monkeypatch, adopted: bool) -> None:
+    if adopted:
+        store = SpeechStore(tmp_path)
+        if not store.fts_enabled:
+            pytest.skip("Requires FTS5 to exercise the transition")
+        _chunk(store, "old", 0, text="Existing transcript", final=True)
+    else:
+        store = _previous_store(tmp_path)
+    original = ClosingDatabaseConnection.execute
+
+    def without_fts(conn, sql, parameters=()):
+        if "speech_segments_fts" in sql and ("insert into" in sql or "create virtual table" in sql):
+            raise sqlite3.OperationalError("no such module: fts5")
+        return original(conn, sql, parameters)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ClosingDatabaseConnection, "execute", without_fts)
+        store = SpeechStore(tmp_path)
+        assert not store.fts_enabled
+        [old] = store.list_segments(view="transcript", query="Existing")
+        assert store.expire_content([old["id"]]) == 1
+        segment = _chunk(store, "new", 0, text="Fallback transcript", final=True)
+        with store._connect() as conn:
+            assert conn.execute("pragma user_version").fetchone()[0] == (2 if adopted else 1)
+            assert not conn.execute(
+                "select name from sqlite_master where type='trigger' and tbl_name='speech_segments'"
+            ).fetchall()
+    store = SpeechStore(tmp_path)
+    assert store.fts_enabled
+    assert store.list_segments(view="transcript", query="Existing") == []
+    assert store.list_segments(view="transcript", query="Fallback")[0]["id"] == segment
+    assert store.delete_segments([segment]) == 1
