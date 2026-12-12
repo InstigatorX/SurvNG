@@ -1579,7 +1579,10 @@ class InferenceSupervisorTest(unittest.TestCase):
 
         ipc_frame, scale = worker._prepare_object_frame(frame)
         result = worker._restore_object_boxes(
-            [{"box": {"x1": 100, "y1": 50, "x2": 500, "y2": 300}}],
+            [{
+                "box": {"x1": 100, "y1": 50, "x2": 500, "y2": 300},
+                "mask_polygon": [[100, 50], [500, 50], [500, 300]],
+            }],
             scale,
         )
 
@@ -1589,12 +1592,35 @@ class InferenceSupervisorTest(unittest.TestCase):
             result[0]["box"],
             {"x1": 300.0, "y1": 150.0, "x2": 1500.0, "y2": 900.0},
         )
+        self.assertEqual(result[0]["mask_polygon"], [[300, 150], [1500, 150], [1500, 900]])
 
         list_result = worker._restore_object_boxes(
             [{"box": [100, 50, 500, 300]}],
             scale,
         )
         self.assertEqual(list_result[0]["box"], [300.0, 150.0, 1500.0, 900.0])
+
+    def test_object_worker_restores_polygon_using_actual_per_axis_ipc_scale(self) -> None:
+        worker = _InferenceWorker(
+            DetectorConfig(enabled=False), "object", {"input_shape": [640, 640]},
+            start_enabled=False,
+        )
+        for height, width in ((1081, 1920), (640, 640)):
+            with self.subTest(size=(height, width)):
+                frame, scale = worker._prepare_object_frame(np.zeros((height, width, 3), np.uint8))
+                h, w = frame.shape[:2]
+                result = worker._restore_object_boxes([{
+                    "box": [0, 0, w, h],
+                    "mask_polygon": [[0, 0], [w, h], [1, 1]],
+                }], scale)
+                self.assertEqual(result[0]["box"], [0, 0, width, height])
+                self.assertEqual(result[0]["mask_polygon"], [[0, 0], [width, height], [width / w, height / h]])
+
+    def test_malformed_polygon_does_not_discard_restored_box(self) -> None:
+        result = _InferenceWorker._restore_object_boxes(
+            [{"box": [2, 3, 5, 7], "mask_polygon": [[2, 3], [5], [5, 7]]}], (2.0, 3.0),
+        )
+        self.assertEqual(result, [{"box": [4, 9, 10, 21]}])
 
     def test_object_frame_resize_runs_before_waiting_for_busy_worker(self) -> None:
         worker = _InferenceWorker(

@@ -444,6 +444,53 @@ class OpenVinoDetectorTest(unittest.TestCase):
         self.assertEqual(objects[0]["label"], "person")
         self.assertEqual(objects[0]["box"], {"x1": 80, "y1": 70, "x2": 120, "y2": 130})
 
+    def test_raw_segmentation_keeps_mask_rows_aligned_after_filtering_and_nms(self) -> None:
+        detector = make_detector()
+        detector.output_format = "yolo-seg"
+        metadata = dict(image_width=640, image_height=640, scale=1.0, pad_x=0, pad_y=0)
+        prototypes = np.zeros((1, 32, 8, 8), dtype=np.float32)
+        # The sign of coefficient zero selects the left or right half of the box.
+        prototypes[0, 0, :, :4] = 1
+        prototypes[0, 0, :, 4:] = -1
+        rows = np.zeros((1201, 38), dtype=np.float32)
+        rows[:, :4] = [320, 320, 640, 640]
+        rows[0, 4:7] = [np.nan, .99, 1]
+        rows[1, 4:7] = [.99, .1, 1]
+        rows[1, 0] = np.inf
+        rows[2, 4:7] = [.99, .1, 1]
+        rows[2, 2] = -1
+        rows[3, 4:7] = [.8, .1, -1]  # Suppressed by the higher scoring person.
+        rows[4, 4:7] = [.1, .95, -1]
+        rows[5, 4:7] = [.9, .1, 1]
+        rows[6, 4:7] = [.1, .99, -1]
+        rows[6, 0] = -640  # Entirely outside the image.
+        expected = parse_yolo_output_scalar_reference(detector, rows[None, :, :6], metadata)
+        for size in (7, 1201):
+            for output in (rows[:size], rows[:size].T):
+                with self.subTest(shape=output.shape):
+                    result = detector._parse_yolo_seg_outputs([output[None], prototypes], metadata)
+                    masks = [item.pop("mask_polygon") for item in result]
+                    self.assertEqual(result, expected)
+                    self.assertEqual([sorted(polygon) for polygon in masks], [
+                        [[320, 0], [320, 560], [560, 0], [560, 560]],
+                        [[0, 0], [0, 560], [240, 0], [240, 560]],
+                    ])
+
+    def test_raw_segmentation_respects_threshold_at_float32_boundary(self) -> None:
+        detector = make_detector(["person"])
+        detector.output_format = "yolo-seg"
+        metadata = dict(image_width=640, image_height=640, scale=1.0, pad_x=0, pad_y=0)
+        rows = np.zeros((1201, 37), dtype=np.float32)
+        rows[:, :4] = [100, 100, 50, 50]
+        rows[0, 4] = np.nextafter(np.float32(.25), np.float32(0))
+        rows[1, 4] = np.nextafter(np.float32(.25), np.float32(1))
+        rows[1, 0] = 300
+        result = detector._parse_yolo_seg_outputs(
+            [rows[None], np.zeros((1, 32, 8, 8), np.float32)], metadata, confidence_threshold=.25,
+        )
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["box"]["x1"], 275)
+
     def test_e2e_segmentation_output_is_not_confused_with_two_class_raw_output(self) -> None:
         detector = make_detector(["person", "car"])
         metadata = {
