@@ -1570,6 +1570,64 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(availability["gate"]["main"]["segment_count"], 0)
         self.assertEqual(availability["missing"]["live"]["ranges"], [])
 
+    def test_grid_availability_does_not_scan_history_for_live_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            now = int(time.time())
+            first = now - 120_000
+            with recorder._index_connection() as connection:
+                connection.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, "
+                    "modified_at, start_epoch, duration_seconds, end_epoch) "
+                    "VALUES (?, 'gate', 'main', 'clip', 2048, 0, ?, 10, ?)",
+                    ((str(start), start, start + 10) for start in range(first, now, 10)),
+                )
+
+            # The most recent and oldest minutes should each cost a small
+            # range lookup. Scanning all 12,000 segments takes > 80k VM steps.
+            for start in (now - 60, first):
+                with self.subTest(start=start):
+                    steps = 0
+
+                    def progress():
+                        nonlocal steps
+                        steps += 100
+                        return 0
+
+                    connection = recorder._index_connection()
+                    connection.set_progress_handler(progress, 100)
+                    with patch.object(recorder, "_index_connection", return_value=connection):
+                        grid = recorder.recording_grid_availability_between(["gate"], start, start + 60)
+                    self.assertEqual(grid["gate"]["main"]["segment_count"], 6)
+                    self.assertLess(steps, 10_000)
+
+    def test_live_grid_keeps_long_overlaps_and_matches_legacy_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            now = int(time.time())
+            with recorder._index_connection() as connection:
+                connection.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, "
+                    "modified_at, start_epoch, duration_seconds, end_epoch, playback_duration_seconds) "
+                    "VALUES (?, ?, ?, 'clip', 2048, 0, ?, ?, ?, ?)",
+                    [
+                        ("long", "gate", "main", now - 7200, 7150, now - 50, None),
+                        ("normal", "gate", "main", now - 30, 10, now - 20, None),
+                        ("short", "gate", "live", now - 65, 10, now - 55, 2),
+                        ("overlap", "yard", "live", now - 3, 10, now + 7, None),
+                        ("end", "gate", "main", now, 10, now + 10, None),
+                    ],
+                )
+            cameras = ["gate", "yard", "gate"]
+            live = recorder.recording_grid_availability_between(cameras, now - 60, now)
+            self.assertEqual(live["gate"]["main"]["segment_count"], 2)
+            self.assertEqual(live["gate"]["main"]["ranges"][0]["start_epoch"], now - 60)
+            self.assertEqual(live["gate"]["live"]["segment_count"], 0)
+            self.assertEqual(live["yard"]["live"]["ranges"][0]["end_epoch"], now)
+            with recorder._index_connection() as connection:
+                connection.execute("DROP INDEX recordings_retention_totals")
+            self.assertEqual(recorder.recording_grid_availability_between(cameras, now - 60, now), live)
+
     def test_grid_availability_bounds_short_restart_tail_to_playable_media(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
