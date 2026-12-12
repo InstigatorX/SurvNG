@@ -1804,6 +1804,16 @@ class EventStoreTest(unittest.TestCase):
 
             self.assertEqual(protected, {str(root / "secondary" / "recordings" / "gate" / "segment.mp4")})
 
+    def test_protected_recording_paths_expand_home_with_current_directory_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir) / "home"
+            store = EventStore(Path("."), database_dir=Path(tmpdir))
+            event = store.add_event("gate", "motion")
+            with store._connect() as conn:
+                conn.execute("update events set recording_path=? where id=?", ("./~/segment.mp4", event["id"]))
+            with patch.dict("os.environ", {"HOME": str(home)}):
+                self.assertEqual(store.protected_recording_paths(), {str(home / "segment.mp4")})
+
     def test_protected_recording_paths_include_resolved_storage_root(self) -> None:
         """Retention compares these keys to the resolved recording index.
 
