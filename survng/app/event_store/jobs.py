@@ -16,6 +16,7 @@ from ..main_database import (
     stamp_startup_recovery,
     startup_recovery_pending,
 )
+from ..schema_migrations import migrate_schema, preflight_schema
 
 LOGGER = logging.getLogger(__name__)
 
@@ -226,6 +227,7 @@ class EventStoreJobsMixin:
     def _init_jobs_db(self) -> None:
         """Initialize the small local security-work ledger independently."""
         with self._connect_jobs() as conn:
+            preflight_schema(conn, "jobs")
             conn.execute("pragma journal_mode = wal")
             conn.execute("pragma synchronous = full")
             conn.execute(
@@ -293,10 +295,12 @@ class EventStoreJobsMixin:
                 )
                 """
             )
+            migrate_schema(conn, "jobs")
 
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
+            preflight_schema(conn, "main")
             conn.execute("pragma journal_mode = wal")
             conn.execute("pragma synchronous = normal")
             conn.execute(

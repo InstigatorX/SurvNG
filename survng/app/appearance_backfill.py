@@ -26,6 +26,8 @@ from .main_database import (
     startup_recovery_pending,
 )
 from .media_storage import MediaStorageRegistry
+from .schema_bootstrap import schema_bootstrap
+from .schema_migrations import preflight_schema
 
 
 LOGGER = logging.getLogger(__name__)
@@ -81,7 +83,8 @@ class DeferredAppearanceBackfill:
         return connection
 
     def _init_db(self) -> None:
-        with self._connect() as connection:
+        with schema_bootstrap(self.database_path), self._connect() as connection:
+            preflight_schema(connection, "main", projection=True)
             connection.execute(
                 """
                 create table if not exists appearance_backfill_jobs (

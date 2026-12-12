@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
 from .main_database import closing_connection_factory
+from .schema_bootstrap import schema_bootstrap
+from .schema_migrations import migrate_schema, preflight_schema
 from .telemetry_contract import TelemetryRetentionPolicy
 
 
@@ -92,7 +94,6 @@ class TelemetryStore:
             factory=closing_connection_factory("telemetry"),
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("pragma journal_mode=wal")
         conn.execute("pragma synchronous=normal")
         conn.execute("pragma busy_timeout=2000")
         conn.execute("pragma foreign_keys=on")
@@ -107,7 +108,9 @@ class TelemetryStore:
             f"{name} {'integer' if name not in {'expected', 'available', 'live_fps', 'main_fps'} else 'real'} not null default 0"
             for name in CAMERA_COLUMNS
         )
-        with self._lock, self._connect() as conn:
+        with schema_bootstrap(self.path), self._lock, self._connect() as conn:
+            preflight_schema(conn, "telemetry")
+            conn.execute("pragma journal_mode=wal")
             conn.executescript(
                 f"""
                 create table if not exists telemetry_metadata (
@@ -182,6 +185,8 @@ class TelemetryStore:
                 "insert or replace into telemetry_metadata (key, value) values ('schema_version', ?)",
                 (str(self.SCHEMA_VERSION),),
             )
+            conn.commit()
+            migrate_schema(conn, "telemetry")
 
     @staticmethod
     def _schema_version(conn: sqlite3.Connection) -> int:

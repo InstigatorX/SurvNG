@@ -176,12 +176,6 @@ class EventStoreObjectClassMixin:
     def _init_object_class_db(self) -> None:
         with self._lock, self._connect() as conn:
             conn.executescript(_SCHEMA)
-            columns = {row[1] for row in conn.execute("pragma table_info(object_crop_classes)")}
-            if "hint_class" not in columns:  # added by the Classifier page
-                conn.execute("alter table object_crop_classes add column hint_class text not null default ''")
-                conn.execute("alter table object_crop_classes add column hint_score real not null default 0")
-            conn.execute("create index if not exists object_crop_classes_hint on object_crop_classes(classifier_id) "
-                         "where hint_class != ''")
             # Earlier builds kept a deleted classifier's rescore state and reused its
             # id: never hand out an id that has state, and drop state with no classifier.
             state_ids = [int(key.split(":", 1)[1]) for (key,) in conn.execute(

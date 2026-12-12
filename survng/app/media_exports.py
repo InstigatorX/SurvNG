@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Callable
 
 from .main_database import closing_connection_factory
+from .schema_bootstrap import schema_bootstrap
+from .schema_migrations import migrate_schema, preflight_schema
 from .recording_media import concatenated_clip_timing
 from .recorder import Recorder
 from .media_storage import MediaStorageRegistry
@@ -61,7 +63,8 @@ class MediaExportStore:
         return connection
 
     def _initialize(self) -> None:
-        with self._connect() as connection:
+        with schema_bootstrap(self.path), self._connect() as connection:
+            preflight_schema(connection, "exports")
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute(
                 """
@@ -91,6 +94,7 @@ class MediaExportStore:
                 )
                 """
             )
+            migrate_schema(connection, "exports")
             connection.execute(
                 "UPDATE media_exports SET status = 'failed', phase = 'Interrupted by restart', "
                 "error = 'export interrupted by server restart', finished_at = ? "
