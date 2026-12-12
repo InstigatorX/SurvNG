@@ -185,6 +185,93 @@ def test_missing_object_model_recovers_when_it_appears(tmp_path: Path, recovery:
         service.detector.stop()
 
 
+@pytest.mark.parametrize("restore_before_maintenance", [False, True])
+def test_maintenance_recovers_unloaded_respawn(tmp_path: Path, restore_before_maintenance: bool) -> None:
+    import time
+
+    import numpy as np
+
+    from tests.test_detector_model_settings import export_test_model
+
+    model = export_test_model(tmp_path)
+    service = _lifecycle()
+    service.detector = InferenceSupervisor(DetectorConfig(
+        enabled=True, model_path=str(model), cache_enabled=False,
+        object_worker_count=1, tracking={"enabled": False},
+    ))
+    [worker] = service.detector._object_workers
+    frame = np.full((32, 32, 3), 255, dtype=np.uint8)
+    try:
+        service.start_core()
+        assert service.status()["core_ready"]
+        saved = model.rename(tmp_path / "removed.xml")
+        worker._process.terminate()
+        worker._process.join(timeout=5)
+        worker.status()
+        assert worker._process is None
+        service.maintain()
+        assert worker._process is None  # Leave the crash restart delay intact.
+        time.sleep(max(0.0, worker._next_restart_at - time.monotonic()))
+        worker.status()
+        assert worker._process.is_alive()
+        assert not worker.object_model_loaded()
+        if not restore_before_maintenance:
+            service.maintain()
+            assert not service.status()["core_ready"]
+            assert service.detector.object_model_unavailable()
+            with patch.object(worker, "request") as request:
+                assert service.detector.detect_initial(frame)[0]["status"] == "detector_unavailable"
+                request.assert_not_called()
+        saved.rename(model)
+        service.maintain()
+        assert service.status()["core_ready"]
+        assert worker.object_model_loaded()
+        assert service.detector.detect_initial(frame)[0]["label"] == "person"
+    finally:
+        service.close()
+
+
+def test_maintenance_leaves_busy_and_healthy_object_peers_alone() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    service = _lifecycle()
+    service.detector = InferenceSupervisor(DetectorConfig(enabled=True, object_worker_count=2))
+    first, second = service.detector._object_workers
+    with (
+        patch.object(first, "_process", Mock()),
+        patch.object(second, "_process", Mock()),
+        patch.object(service.detector, "start", return_value=True) as start,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        service.start_core()
+        with second._lock:
+            executor.submit(service.maintain).result(timeout=1)
+        second._status = {"enabled": True, "opencv_loaded": True}
+        service.maintain()
+        start.assert_called_once_with()
+        assert service.status()["core_ready"]
+        assert not service.detector.object_model_unavailable()
+
+
+@pytest.mark.parametrize("fence", ["shutdown", "rollback"])
+def test_maintenance_does_not_reopen_fenced_inference(fence: str) -> None:
+    service = _lifecycle()
+    service.detector = InferenceSupervisor(DetectorConfig(enabled=True))
+    with patch.object(service.detector, "start", return_value=False) as start:
+        service.start_core()
+        if fence == "shutdown":
+            service.detector.stop()
+        else:
+            with (
+                patch.object(service.detector, "_reconfigure_roles_unfenced", side_effect=InferenceRollbackIncomplete()),
+                pytest.raises(InferenceRollbackIncomplete),
+            ):
+                service.detector.reconfigure_roles(service.detector.config, {"object"})
+        service.maintain()
+        start.assert_called_once_with()
+        assert not service.detector.workload_status()["accepting"]
+
+
 @pytest.mark.parametrize("failure", ["face", "resize_face", "tracking", "policy"])
 def test_rejected_recovery_restores_missing_model(tmp_path: Path, failure: str) -> None:
     from tests.test_detector_model_settings import export_test_model

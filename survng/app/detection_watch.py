@@ -180,6 +180,11 @@ class RouteDetectionWatch:
             self._trim(float(event_at))
             return tuple(created)
 
+    def is_active(self, watch: DetectionWatch, now: float) -> bool:
+        """A future window is retryable, a consumed or replaced instance is not."""
+        with self._lock:
+            return watch.expires_at >= now and any(item is watch for item in self._watches)
+
     def match(
         self,
         camera_id: str,
