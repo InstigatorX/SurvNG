@@ -24,6 +24,8 @@ from ..main_database import (
 from ..media_storage import MediaStorageRegistry, path_presence
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..object_motion import tracking_motion_promotions
+from ..schema_bootstrap import schema_bootstrap
+from ..schema_migrations import migrate_schema, repair_classifier_hints
 from ..stationary_policy import policy_person_suppression
 from ..perf_samples import SlowSiteTable, TimedLock
 from .best_cover import EventStoreBestCoverMixin
@@ -274,6 +276,12 @@ class EventStore(
         self._scene_notification_cache = OrderedDict()
         self._scene_notification_cache_lock = threading.Lock()
         self._scene_notification_cache_bytes = 0
+        with schema_bootstrap(self.db_path):
+            self._initialize_event_database()
+        with schema_bootstrap(self.jobs_db_path):
+            self._init_jobs_db()
+
+    def _initialize_event_database(self) -> None:
         self._init_db()
         self._init_scene_context_db()
         self._init_evidence_db()
@@ -286,8 +294,10 @@ class EventStore(
         with self._connect() as conn:
             self._init_scene_tracking_schema(conn)
         self._init_best_cover_db()
+        with self._connect() as conn:
+            migrate_schema(conn, "main")
+            repair_classifier_hints(conn)
         self._recover_snapshot_deletion_claims()
-        self._init_jobs_db()
 
     def lock_wait_status(self) -> dict[str, dict[str, int | float | None]]:
         """Contended waits on the in-process serialization locks."""

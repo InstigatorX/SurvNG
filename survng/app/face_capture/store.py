@@ -14,6 +14,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+from ..schema_bootstrap import schema_bootstrap
+from ..schema_migrations import migrate_schema, preflight_schema
 from .groups import drop_empty_groups, ensure_group_schema, recompute_group
 from .pipeline import CapturedFace, CaptureResult
 
@@ -133,13 +135,15 @@ class FaceCaptureStore:
         # The reset counter last seen (see take_dependents_reset).
         self._resets_seen: int | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as connection:
+        with schema_bootstrap(self.path), self._connect() as connection:
+            preflight_schema(connection, "face")
+            connection.execute("pragma journal_mode = wal")
             connection.executescript(SCHEMA)
             ensure_group_schema(connection)
+            migrate_schema(connection, "face")
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=10.0, factory=ClosingConnection)
-        connection.execute("pragma journal_mode = wal")
         connection.row_factory = sqlite3.Row
         return connection
 

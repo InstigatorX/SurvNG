@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Callable, Literal
 
 from .main_database import closing_connection_factory
+from .schema_bootstrap import schema_bootstrap
+from .schema_migrations import migrate_schema, preflight_schema
 from .media_storage import MediaStorageRegistry, path_presence
 
 
@@ -165,6 +167,7 @@ class VolumeIdentityStore:
                 path.as_uri() + "?mode=ro", uri=True, timeout=5.0,
                 factory=closing_connection_factory("volume_identity"),
             ) as legacy:
+                preflight_schema(legacy, "volume_identity")
                 for root in roots:
                     row = legacy.execute(
                         "SELECT token, external FROM volume_identity WHERE root = ?", (str(root),)
@@ -271,7 +274,8 @@ class VolumeIdentityStore:
             if not self._initialized:
                 with self._schema_lock:
                     if not self._initialized:
-                        self._initialize(connection)
+                        with schema_bootstrap(self.path):
+                            self._initialize(connection)
                         self._initialized = True
             return connection
         except BaseException:
@@ -280,11 +284,12 @@ class VolumeIdentityStore:
 
     @staticmethod
     def _initialize(connection: sqlite3.Connection) -> None:
+        preflight_schema(connection, "volume_identity")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS volume_identity ("
             "root TEXT PRIMARY KEY, token TEXT NOT NULL, external INTEGER NOT NULL)"
         )
-        connection.commit()
+        migrate_schema(connection, "volume_identity")
 
     def _insert(self, root: Path, token: str, *, external: bool) -> None:
         key = str(_abspath(root))

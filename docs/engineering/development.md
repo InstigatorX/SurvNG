@@ -26,6 +26,41 @@ deliberately long campaign. Runs are serialized with a lock file
 | `recording` | Recorder lifecycle, retention and recording route leases |
 | `media` | Fragmented MP4 remuxing with local FFmpeg and ffprobe |
 
+## SQLite schema changes
+
+Each first-party database adopts the v2.1 baseline independently when its
+store initializes. Existing data stays in place. The store checks the file
+before writing, runs its existing v2.1 schema setup, then validates the
+required columns and records version 1. A fresh file follows the same path.
+The main store also completes both classifier hint columns at version 2.
+The legacy speech and telemetry metadata counters stay at 4.
+
+Concurrent local openers serialize schema setup using an advisory lock
+on a persistent, empty `.<database filename>.schema.lock` file alongside
+the database. Keep that file in place while SurvNG runs. Closing the
+handle releases the lock, including on process exit.
+
+For a new change, append a `Migration` to the owning tuple in
+[`schema_migrations.py`](../../survng/app/schema_migrations.py). The tuple
+position gives its version. Keep released steps immutable. Use `additions`
+for missing columns and `sql` for individual statements. Leave transaction
+control to the runner. Keep restart recovery and large resumable backfills
+separate. Update the consumer and add a populated previous-version fixture,
+a failure-and-retry test and a clean-install test in
+[`test_schema_migrations.py`](../../tests/test_schema_migrations.py).
+
+Each step holds a SQLite writer reservation, rechecks the history and commits
+its changes, SHA-256 receipt and `PRAGMA user_version` together. Inspect
+`SELECT * FROM schema_migrations ORDER BY version` for receipt details.
+An incompatible or damaged history stops that store's initialization.
+The receipts cover the migration definitions. They do not verify user data.
+
+Before upgrading, stop writers and take a consistent backup of both database
+directories and related media. Avoid mixed-version writers. For a downgrade,
+restore the matching backup with the application stopped. Never decrement
+a version marker or delete the history to force a downgrade. Older binaries
+that predate the framework cannot enforce this check.
+
 ## Recording playback soak test
 
 Install the Playwright browser once, then scrub a day that has enough

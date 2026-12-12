@@ -8,6 +8,8 @@ from typing import Any, Iterable
 import numpy as np
 
 from .main_database import connect_main_database, create_index_logged
+from .schema_bootstrap import schema_bootstrap
+from .schema_migrations import preflight_schema
 
 
 class AppearanceIndex:
@@ -36,7 +38,8 @@ class AppearanceIndex:
         return connection
 
     def _init_db(self) -> None:
-        with self._connect() as connection:
+        with schema_bootstrap(self.database_path), self._connect() as connection:
+            preflight_schema(connection, "main", projection=True)
             connection.execute("pragma journal_mode = wal")
             connection.execute("pragma synchronous = normal")
             connection.execute(

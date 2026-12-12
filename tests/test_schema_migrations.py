@@ -1,0 +1,265 @@
+"""v2.1 adoption, restart, concurrent startup, and downgrade protection."""
+
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+
+import pytest
+
+from survng.app.appearance_index import AppearanceIndex
+from survng.app.ema_route_cache import EmaRouteCandidateCache
+from survng.app.events import EventStore
+from survng.app.face_capture.store import FaceCaptureStore
+from survng.app.media_exports import MediaExportStore
+from survng.app.recording_process.index import RecordingIndexMixin
+from survng.app.schema_migrations import (
+    MIGRATIONS,
+    Migration,
+    SchemaMigrationError,
+    migrate_schema,
+    preflight_schema,
+)
+from survng.app.speech.store import SpeechStore
+from survng.app.telemetry_store import TelemetryStore
+
+
+def _history(conn):
+    return [tuple(row) for row in conn.execute("select * from schema_migrations order by version")]
+
+
+def test_each_store_adopts_its_database_once(tmp_path):
+    def open_stores():
+        EventStore(tmp_path)
+        MediaExportStore(tmp_path)
+        FaceCaptureStore(tmp_path)
+        SpeechStore(tmp_path)
+        TelemetryStore(tmp_path)
+        recordings = RecordingIndexMixin()
+        recordings.index_path = tmp_path / "recordings.sqlite3"
+        recordings.recordings_dir = tmp_path / "recordings"
+        recordings._init_recording_index()
+        ema = EmaRouteCandidateCache(tmp_path / "ema.sqlite3")
+        ema.start()
+        ema.close()
+
+    def histories():
+        result = {}
+        for path in tmp_path.glob("*.sqlite3"):
+            with closing(sqlite3.connect(path)) as conn:
+                rows = _history(conn)
+                database = rows[0][1]
+                assert preflight_schema(conn, database) == len(MIGRATIONS[database])
+                assert conn.execute("pragma user_version").fetchone()[0] == len(rows)
+                assert conn.execute("pragma quick_check").fetchone()[0] == "ok"
+                assert conn.execute("pragma foreign_key_check").fetchall() == []
+                result[database] = rows
+        return result
+
+    open_stores()
+    before = histories()
+    assert set(before) == {"main", "jobs", "exports", "face", "speech", "telemetry", "recordings", "ema"}
+    open_stores()
+    assert histories() == before
+
+
+@pytest.mark.parametrize("missing", ["hint_score", "hint_class", "both", "neither"])
+def test_adopt_untracked_v21_and_preserve_partial_classifier_data(tmp_path, missing):
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion")
+    with store._connect() as conn:
+        conn.execute("drop table schema_migrations")
+        conn.execute("pragma user_version=0")
+        conn.execute("drop index object_crop_classes_hint")
+        conn.execute(
+            "insert into object_crop_classes values "
+            "('o1',1,'fedex','t','m','p',0,'s','ups',0.75)"
+        )
+        for column in ("hint_score", "hint_class"):
+            if missing in {column, "both"}:
+                conn.execute(f"alter table object_crop_classes drop column {column}")
+
+    reopened = EventStore(tmp_path)
+    assert reopened.get(event["id"])["camera_id"] == "gate"
+    with reopened._connect() as conn:
+        rows = _history(conn)
+        assert [row[0] for row in rows] == [1, 2]
+        assert tuple(conn.execute(
+            "select class_key, hint_class, hint_score from object_crop_classes"
+        ).fetchone()) == (
+            "fedex", "" if missing in {"hint_class", "both"} else "ups",
+            0 if missing in {"hint_score", "both"} else 0.75,
+        )
+        assert "object_crop_classes_hint" in {row[1] for row in conn.execute("pragma index_list(object_crop_classes)")}
+    with EventStore(tmp_path)._connect() as conn:
+        assert _history(conn) == rows
+
+
+def test_failed_step_rolls_back_ddl_data_and_receipt_then_resumes(monkeypatch):
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("create table volume_identity(root text primary key, token text, external integer)")
+        conn.execute("insert into volume_identity values('path', 'original', 1)")
+        conn.commit()
+        original = MIGRATIONS["volume_identity"]
+        update = ("alter table volume_identity add column label text", "update volume_identity set label=token")
+        monkeypatch.setitem(MIGRATIONS, "volume_identity", original + (
+            Migration("copy token", sql=(*update, "insert into missing values(1)")),
+        ))
+        with pytest.raises(sqlite3.OperationalError, match="missing"):
+            migrate_schema(conn, "volume_identity")
+        assert not conn.in_transaction
+        assert conn.execute("select * from volume_identity").fetchall() == [("path", "original", 1)]
+        baseline = _history(conn)
+        assert len(baseline) == 1
+        assert conn.execute("pragma user_version").fetchone()[0] == 1
+        monkeypatch.setitem(MIGRATIONS, "volume_identity", original + (Migration("copy token", sql=update),))
+        migrate_schema(conn, "volume_identity")
+        assert _history(conn)[:1] == baseline
+        assert preflight_schema(conn, "volume_identity") == 2
+        assert conn.execute("select label from volume_identity").fetchone()[0] == "original"
+
+
+def test_invalid_baseline_and_existing_transaction_are_never_stamped():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("create table volume_identity(root text)")
+        conn.execute("insert into volume_identity values('keep')")
+        with pytest.raises(SchemaMigrationError, match="idle"):
+            migrate_schema(conn, "volume_identity")
+        assert conn.in_transaction
+        conn.commit()
+        with pytest.raises(SchemaMigrationError, match="missing"):
+            migrate_schema(conn, "volume_identity")
+        assert conn.execute("select * from volume_identity").fetchall() == [("keep",)]
+        assert conn.execute("pragma user_version").fetchone()[0] == 0
+        assert conn.execute("select 1 from sqlite_master where name='schema_migrations'").fetchone() is None
+
+
+@pytest.mark.parametrize("sql, reason", [
+    ("update schema_migrations set checksum='bad'", "checksum"),
+    ("update schema_migrations set database_name='face'", "belongs"),
+    ("delete from schema_migrations where version=1", "non-contiguous"),
+    ("delete from schema_migrations where version=2", "user_version"),
+    ("drop table schema_migrations", "missing"),
+    ("pragma user_version=99", "newer"),
+    ("insert into schema_migrations values(3,'main','new','new','t',0)", "newer"),
+])
+def test_invalid_history_stops_main_and_projection_writes_before_bootstrap(tmp_path, sql, reason):
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.execute("create table face_people(id integer primary key)")  # v2.1 startup normally drops this
+        conn.execute(sql)
+    with pytest.raises(SchemaMigrationError, match=reason):
+        EventStore(tmp_path)
+    with pytest.raises(SchemaMigrationError, match=reason):
+        AppearanceIndex(store.db_path)
+    with store._connect() as conn:
+        tables = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
+        assert "face_people" in tables
+        assert "appearance_embeddings" not in tables
+
+
+@pytest.mark.parametrize("factory, name", [(SpeechStore, "speech"), (TelemetryStore, "telemetry")])
+def test_newer_legacy_metadata_is_not_overwritten(tmp_path, factory, name):
+    with closing(sqlite3.connect(tmp_path / f"{name}.sqlite3")) as conn:
+        conn.execute(f"create table {name}_metadata(key text primary key, value text)")
+        conn.execute(f"insert into {name}_metadata values ('schema_version', '99')")
+        conn.commit()
+        with pytest.raises(SchemaMigrationError, match="newer"):
+            factory(tmp_path)
+        assert conn.execute(f"select value from {name}_metadata").fetchone()[0] == "99"
+        assert conn.execute("pragma user_version").fetchone()[0] == 0
+
+
+def test_concurrent_openers_apply_each_step_once(tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("create table sample(id integer)")
+    monkeypatch.setitem(MIGRATIONS, "test", (
+        Migration("baseline", required=(("sample", "id"),)),
+        Migration("add a row", sql=("insert into sample values(1)",)),
+    ))
+    start = threading.Barrier(4, timeout=10)
+
+    def initialize():
+        with closing(sqlite3.connect(path)) as conn:
+            start.wait()
+            migrate_schema(conn, "test")
+            return _history(conn)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        calls = [workers.submit(initialize) for _ in range(4)]
+        results = [call.result(timeout=10) for call in calls]
+    assert all(rows == results[0] for rows in results)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("select * from sample").fetchall() == [(1,)]
+
+
+def test_wrong_file_is_rejected_before_adoption(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "exports.sqlite3")) as conn:
+        conn.execute("create table events(id integer primary key)")
+        with pytest.raises(SchemaMigrationError, match="unrecognized"):
+            MediaExportStore(tmp_path)
+        assert conn.execute("select name from sqlite_master").fetchall() == [("events",)]
+        assert conn.execute("pragma user_version").fetchone()[0] == 0
+
+
+def test_newer_export_schema_blocks_restart_recovery(tmp_path):
+    store = MediaExportStore(tmp_path)
+    job = store.create(dict(kind="recording", camera_id="yard", source="main", start_epoch=1, end_epoch=2))
+    store.update(job["id"], status="running")
+    with store._connect() as conn:
+        conn.execute("pragma user_version=99")
+    with pytest.raises(SchemaMigrationError, match="newer"):
+        MediaExportStore(tmp_path)
+    assert store.get(job["id"])["status"] == "running"
+
+
+@pytest.mark.parametrize("factory, name, definition", [
+    (EventStore, "survng", "events(id integer primary key)"),
+    (MediaExportStore, "exports", "media_exports(id text primary key, status text, "
+     "output_path text, protected integer, size_bytes integer)"),
+])
+def test_similarly_named_legacy_table_is_rejected_without_modifying_file(tmp_path, factory, name, definition):
+    path = tmp_path / f"{name}.sqlite3"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"create table {definition}")
+        conn.execute(f"insert into {definition.split('(')[0]}(id) values (1)")
+        conn.commit()
+    before = path.read_bytes()
+    with pytest.raises(SchemaMigrationError, match="missing"):
+        factory(tmp_path)
+    assert path.read_bytes() == before
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("pragma user_version").fetchone()[0] == 0
+        assert conn.execute("select 1 from sqlite_master where name='schema_migrations'").fetchone() is None
+
+
+def test_projection_can_use_partial_events_without_adopting_the_file():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("create table events(id integer primary key)")
+        assert preflight_schema(conn, "main", projection=True) == 0
+        with pytest.raises(SchemaMigrationError, match="events"):
+            migrate_schema(conn, "main")
+        assert conn.execute("pragma user_version").fetchone()[0] == 0
+        conn.execute("pragma user_version=99")
+        with pytest.raises(SchemaMigrationError, match="newer"):
+            preflight_schema(conn, "main", projection=True)
+
+
+def test_v21_event_bootstrap_owns_additive_columns(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "survng.sqlite3")) as conn:
+        conn.execute(
+            "create table events(id integer primary key autoincrement, camera_id text not null, "
+            "kind text not null, topic text, message text, snapshot_path text, "
+            "snapshot_size_bytes integer not null default 0, recording_path text, "
+            "objects_json text not null default '[]', created_at text not null)"
+        )
+        conn.execute(
+            "insert into events(camera_id,kind,created_at) values('gate','motion','2026-11-01T12:00:00Z')"
+        )
+        conn.commit()
+    with EventStore(tmp_path)._connect() as conn:
+        assert tuple(conn.execute(
+            "select camera_id, detection_intent_id, evidence_revision, scene_media_revision from events"
+        ).fetchone()) == ("gate", None, 0, 0)
+        assert preflight_schema(conn, "main") == 2

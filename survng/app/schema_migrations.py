@@ -1,0 +1,291 @@
+"""Per-file, forward-only SQLite migrations starting with the v2.1 schema.
+
+Only use this during store initialization. Database recovery and potentially
+large data backfills keep their own lifecycle and progress markers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+
+class SchemaMigrationError(sqlite3.DatabaseError):
+    """The database cannot safely be opened by this build."""
+
+
+@dataclass(frozen=True)
+class Migration:
+    name: str
+    # Identifiers and declarations are trusted constants from this module.
+    required: tuple[tuple[str, str], ...] = ()
+    additions: tuple[tuple[str, str, str], ...] = ()
+    sql: tuple[str, ...] = ()
+
+    def checksum(self, database: str, version: int) -> str:
+        payload = (database, version, self.name, self.required, self.additions, self.sql)
+        return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+
+    def apply(self, conn: sqlite3.Connection, database: str) -> None:
+        for table, fields in self.required:
+            missing = set(fields.split()) - _columns(conn, table)
+            if missing:
+                raise SchemaMigrationError(
+                    f"{database}: {self.name} missing {table} columns {sorted(missing)}"
+                )
+        for table, column, declaration in self.additions:
+            if column not in _columns(conn, table):
+                conn.execute(f"alter table {table} add column {column} {declaration}")
+        for statement in self.sql:
+            # One statement at a time. executescript implicitly commits pending work.
+            conn.execute(statement)
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"pragma table_info({table})")}
+
+
+def _baseline(*tables: tuple[str, str]) -> Migration:
+    return Migration("v2.1 baseline", required=tables)
+
+
+# Versions are 1-based positions. Only append to these sequences. Required
+# columns identify the owning store after its v2.1 bootstrap, not optional
+# projections such as semantic embeddings that may be created later.
+_CLASSIFIER_HINTS = Migration(
+    "complete classifier hints",
+    additions=(
+        ("object_crop_classes", "hint_class", "text not null default ''"),
+        ("object_crop_classes", "hint_score", "real not null default 0"),
+    ),
+    sql=(
+        "create index if not exists object_crop_classes_hint on object_crop_classes(classifier_id) "
+        "where hint_class != ''",
+    ),
+)
+MIGRATIONS: dict[str, tuple[Migration, ...]] = {
+    "main": (
+        _baseline(
+            ("events", "id camera_id kind topic message snapshot_path snapshot_size_bytes recording_path "
+             "objects_json created_at detection_intent_id evidence_revision scene_media_revision"),
+            ("scene_incidents", "id revision start_epoch end_epoch state historical"),
+            ("scene_episodes", "id incident_id camera_id start_epoch end_epoch last_activity_epoch "
+             "coverage_json boundary_locked"),
+            ("scene_event_membership", "event_id episode_id"),
+            ("scene_observations", "id event_id episode_id object_id camera_id captured_epoch track_key "
+             "object_index payload_json snapshot_path recording_path source_observation_id"),
+            ("motion_audits", "id event_id related_event_id decision_id camera_id snapshot_path created_at mode "
+             "sensitivity score threshold reason object_detected trigger_count features_json category"),
+            ("object_crop_classes", "observation_id classifier_id class_key embedding_created_at "
+             "model_fingerprint preprocessing_fingerprint classifier_revision scored_at"),
+        ),
+        _CLASSIFIER_HINTS,
+    ),
+    "jobs": (_baseline(
+        ("detection_jobs", "id camera_id dedupe_key payload_json state attempts available_at "
+         "lease_expires_at lease_owner event_id last_error created_at updated_at"),
+        ("motion_trigger_jobs", "id camera_id payload_json state attempts available_at lease_expires_at "
+         "lease_owner last_error created_at updated_at"),
+        ("route_watch_consumptions", "target_camera_id source_event_id consumed_at"),
+    ),),
+    "recordings": (_baseline(
+        ("recordings", "path camera_id source name size_bytes modified_at start_epoch duration_seconds "
+         "end_epoch playable health_error validated stream_fingerprint fingerprint_checked "
+         "playback_duration_seconds location_id"),
+        ("recording_index_metadata", "key value"),
+    ),),
+    "exports": (_baseline(
+        ("media_exports", "id kind camera_id source start_epoch end_epoch options_json status phase progress "
+         "output_path output_name size_bytes error created_at started_at finished_at expires_at "
+         "cancel_requested protected label origin"),
+    ),),
+    "ema": (_baseline(("ema_route_candidates", "camera_id captured_at payload_json created_at")),),
+    "volume_identity": (_baseline(("volume_identity", "root token external")),),
+    "face": (_baseline(
+        ("face_captures", "id event_id camera_id track offset_seconds captured_epoch box_json landmarks_json "
+         "detector confidence norm embedding embedding_model crop_path capture_version created_at "
+         "group_id assignment frame_width frame_height"),
+        ("face_capture_events", "event_id camera_id event_epoch capture_version state attempts faces "
+         "candidates moment_source sub_frames main_frames seconds error updated_at"),
+    ),),
+    "speech": (_baseline(
+        ("speech_segments", "id camera_id started_at ended_at peak_probability status text language "
+         "score model device reason created_at updated_at content_expired voiced_dbfs noise_dbfs "
+         "conversation_id chunk_index conversation_final conversation_interrupted transcript_in_conversation"),
+    ),),
+    "telemetry": (_baseline(
+        ("camera_metric_buckets", "camera_id sampled_at resolution_minutes expected available live_fps "
+         "main_fps capture_interruptions ema_frames_sampled ema_frames_superseded ema_credible_episodes "
+         "object_checks_admitted object_checks_completed object_check_failures tracking_requested "
+         "tracking_delayed tracking_skipped"),
+        ("system_metric_buckets", "sampled_at resolution_minutes cpu_load_percent memory_used_percent "
+         "application_rss_bytes worker_rss_bytes inference_ms detection_fps detector_requests detector_failures"),
+    ),),
+}
+
+
+# Only these columns may be absent *before* v2.1's bootstrap. The baseline
+# receipt requires every column in the catalog after bootstrap succeeds.
+_BOOTSTRAP_ADDITIONS = {
+    "events": "detection_intent_id evidence_revision scene_media_revision",
+    "scene_observations": "source_observation_id",
+    "face_captures": "group_id assignment frame_width frame_height",
+    "speech_segments": "content_expired voiced_dbfs noise_dbfs conversation_id chunk_index "
+                       "conversation_final conversation_interrupted transcript_in_conversation",
+    "camera_metric_buckets": "expected",
+    "system_metric_buckets": "detection_fps",
+}
+
+
+def _validate_existing_tables(
+    conn: sqlite3.Connection, database: str, tables: set[str], legacy: int,
+) -> None:
+    # CREATE TABLE IF NOT EXISTS cannot fix a name collision. Check existing
+    # tables before index creation, legacy cleanup or interrupted-job recovery.
+    # Absent tables are safe for the store's normal first-use bootstrap.
+    for table, fields in MIGRATIONS[database][0].required:
+        if table not in tables:
+            continue
+        required = set(fields.split())
+        if database == "telemetry" and legacy < 3:
+            # The pre-v3 path rebuilds typed buckets from the available metrics.
+            required &= {"sampled_at", "camera_id", "resolution_minutes"}
+        elif database != "telemetry" or (table == "system_metric_buckets" and legacy < 4):
+            required.difference_update(_BOOTSTRAP_ADDITIONS.get(table, "").split())
+        missing = required - _columns(conn, table)
+        if missing:
+            raise SchemaMigrationError(f"{database}: v2.1 missing {table} columns {sorted(missing)}")
+
+
+def repair_classifier_hints(conn: sqlite3.Connection) -> None:
+    """Support a v2.1 crop-results table restored independently of the ledger."""
+    if {"hint_class", "hint_score"} <= _columns(conn, "object_crop_classes") and conn.execute(
+        "select 1 from sqlite_master where type='index' and name='object_crop_classes_hint'"
+    ).fetchone():
+        return
+    conn.execute("begin immediate")
+    _CLASSIFIER_HINTS.apply(conn, "main")
+
+
+def _has_table(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "select 1 from sqlite_master where type='table' and name=?", (table,)
+    ).fetchone() is not None
+
+
+def preflight_schema(
+    conn: sqlite3.Connection, database: str, *, projection: bool = False,
+) -> int:
+    """Read-only compatibility check before any bootstrap or restart writes."""
+    # A concurrent opener may commit the receipt and header together. Read
+    # both in a single snapshot even when called before a store's first DDL.
+    if conn.in_transaction:
+        return _read_history(conn, database, projection)
+    conn.execute("begin")
+    try:
+        return _read_history(conn, database, projection)
+    finally:
+        conn.rollback()
+
+
+def _read_history(conn: sqlite3.Connection, database: str, projection: bool) -> int:
+    steps = MIGRATIONS[database]
+    legacy = 0
+    header = conn.execute("pragma user_version").fetchone()[0]
+    if header > len(steps):
+        raise SchemaMigrationError(f"{database}: newer schema version {header}, upgrade SurvNG")
+    if database in ("speech", "telemetry"):
+        # These are v2.1's original, independent metadata versions.
+        metadata = f"{database}_metadata"
+        if _has_table(conn, metadata):
+            row = conn.execute(
+                f"select value from {metadata} where key='schema_version'"
+            ).fetchone()
+            if row is not None:
+                try:
+                    legacy = int(row[0])
+                except (ValueError, TypeError) as exc:
+                    raise SchemaMigrationError(f"{database}: invalid legacy schema version") from exc
+                if legacy > 4:
+                    raise SchemaMigrationError(f"{database}: newer legacy schema version {legacy}")
+    if not _has_table(conn, "schema_migrations"):
+        if header:
+            raise SchemaMigrationError(f"{database}: missing migration history")
+        # Do not run a store's CREATE/UPDATE statements against an unrelated
+        # SQLite file. A projection or metadata table may be the first table
+        # created during a v2.1 bootstrap interrupted before adoption.
+        tables = {row[0] for row in conn.execute(
+            "select name from sqlite_master where type='table' and name not glob 'sqlite_*'"
+        )}
+        anchors = {table for table, _ in steps[0].required}
+        if database == "main":
+            anchors.update(("appearance_embeddings", "appearance_backfill_jobs", "semantic_embeddings"))
+        if database in ("speech", "telemetry"):
+            anchors.add(f"{database}_metadata")
+        if tables and anchors and tables.isdisjoint(anchors):
+            raise SchemaMigrationError(f"{database}: unrecognized v2.1 database")
+        # Offline projection tools may open a minimal events table. They
+        # cannot adopt the main store or issue migration receipts.
+        if not (projection and database == "main"):
+            _validate_existing_tables(conn, database, tables, legacy)
+        return 0
+    count = 0
+    for row in conn.execute(
+        "select version, database_name, name, checksum from schema_migrations order by version"
+    ):
+        version, owner, name, checksum = row
+        if owner != database:
+            raise SchemaMigrationError(f"{database}: migration history belongs to {owner}")
+        if version != count + 1:
+            raise SchemaMigrationError(f"{database}: non-contiguous migration history at {version}")
+        if version > len(steps):
+            raise SchemaMigrationError(f"{database}: newer schema version {version}, upgrade SurvNG")
+        step = steps[count]
+        if name != step.name or checksum != step.checksum(database, version):
+            raise SchemaMigrationError(f"{database}: migration {version} checksum or name mismatch")
+        count = version
+    if not count or count != header:
+        raise SchemaMigrationError(f"{database}: migration history does not match user_version")
+    return count
+
+
+def migrate_schema(conn: sqlite3.Connection, database: str) -> None:
+    """Validate and adopt v2.1, then commit each new step together with its receipt."""
+    if conn.in_transaction:
+        raise SchemaMigrationError(f"{database}: migration requires an idle connection")
+    steps = MIGRATIONS[database]
+    version = preflight_schema(conn, database)
+    while version < len(steps):
+        conn.execute("begin immediate")
+        try:
+            # A different opener may have finished while this one waited.
+            version = preflight_schema(conn, database)
+            if version == len(steps):
+                conn.commit()
+                return
+            if not version:
+                conn.execute(
+                    "create table schema_migrations (version integer primary key, "
+                    "database_name text not null, name text not null, checksum text not null, "
+                    "applied_at text not null, duration_ms real not null)"
+                )
+            step = steps[version]
+            started = time.monotonic()
+            step.apply(conn, database)
+            version += 1
+            conn.execute(
+                "insert into schema_migrations "
+                "(version, database_name, name, checksum, applied_at, duration_ms) "
+                "values (?, ?, ?, ?, ?, ?)",
+                (version, database, step.name, step.checksum(database, version),
+                 datetime.now(timezone.utc).isoformat(), (time.monotonic() - started) * 1000),
+            )
+            conn.execute(f"pragma user_version = {version}")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise

@@ -18,6 +18,8 @@ from ..main_database import closing_connection_factory, create_index_logged
 from ..media_storage import path_presence
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..recording_retention import RETENTION_TOTALS_INDEX
+from ..schema_bootstrap import schema_bootstrap
+from ..schema_migrations import migrate_schema, preflight_schema
 from ..recording_media import (
     fragmented_readable_progress,
     fragmented_readable_seconds,
@@ -79,7 +81,8 @@ class RecordingIndexMixin:
         return connection
 
     def _init_recording_index(self) -> None:
-        with self._index_connection() as connection:
+        with schema_bootstrap(self.index_path), self._index_connection() as connection:
+            preflight_schema(connection, "recordings")
             fresh = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recordings'"
             ).fetchone() is None
@@ -136,6 +139,7 @@ class RecordingIndexMixin:
                 WHERE fingerprint_checked = 0
                 """
             )
+            migrate_schema(connection, "recordings")
             if fresh:
                 connection.execute(
                     "INSERT OR IGNORE INTO recording_index_metadata(key,value) VALUES('recordings_root',?)",
