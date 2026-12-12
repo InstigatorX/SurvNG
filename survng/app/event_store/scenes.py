@@ -31,10 +31,17 @@ SCENE_NOTIFICATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
 # Card cover choices kept in memory, one per incident listed recently.
 _CARD_COVER_CACHE_ENTRIES = 4000
 
-# incident_subject as SQL, for ranking a card's retained image before loading payloads.
+# Live acquisition can precede activity attribution. The observation's
+# stationary decision survives later cover changes. Other alert rejections
+# (e.g. motion correlation) do not make a detection a bystander.
 _INCIDENT_SUBJECT_SQL = (
     "(coalesce(json_extract(o.payload_json,'$.incident_eligible'),1)!=0 and "
-    "coalesce(json_extract(o.payload_json,'$.activity_role'),'')!='scene_context')"
+    "coalesce(json_extract(o.payload_json,'$.activity_role'),'')!='scene_context' and "
+    "coalesce(json_extract(o.payload_json,'$.cover_scene_context'),0)=0 and "
+    "not exists(select 1 from scene_observation_decisions d "
+    "where d.observation_id=o.id and json_extract(d.payload_json,'$.eligible')=0 "
+    "and exists(select 1 from json_each(d.payload_json,'$.reasons') "
+    "where value='stationary_scene_context')))"
 )
 
 # display_confidence as SQL, for bounded card/label queries before loading payloads.
@@ -187,7 +194,7 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
     # An image of the incident's subject outranks a larger one of a bystander.
     cover, evidence = max(
         available,
-        key=lambda pair: (incident_subject(pair[1]), _scene_pixels(pair[1]), float(pair[1].get("confidence") or 0)),
+        key=lambda pair: (pair[0]["cover_subject"], _scene_pixels(pair[1]), float(pair[1].get("confidence") or 0)),
     )
     # A recorded main-stream observation larger than any retained image means
     # the picture was promoted to that stream, unless the picture's own
@@ -197,13 +204,15 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
         bool(representative["snapshot_path"]) and not current_pixels
         and recorded_pixels > _scene_pixels(evidence)
     )
-    # The event's picture is kept only while it shows a detection, and not
-    # when it shows only bystanders while a retained image shows the subject.
-    # Larger recorded observations without an image of their own do not make
-    # an empty picture a better cover than a retained one with the subject on it.
-    shows_subject = any(incident_subject(item) for item in shown) or not incident_subject(evidence)
-    if shown and shows_subject and (promoted_cover or _scene_pixels(evidence) <= current_pixels):
-        return None
+    # The event picture may have no corresponding retained row. Compare
+    # subject presence in both directions before comparing resolution.
+    if shown:
+        shows_subject = any(incident_subject(item) for item in shown)
+        retained_subject = bool(cover["cover_subject"])
+        if shows_subject and not retained_subject:
+            return None
+        if shows_subject == retained_subject and (promoted_cover or _scene_pixels(evidence) <= current_pixels):
+            return None
     return {
         "row": cover,
         "objects": [
@@ -728,7 +737,10 @@ class EventStoreSceneMixin:
         candidates = []
         presentation = []
         for index, item in enumerate(objects):
-            if item.get("label"):
+            # A promoted box uses the new picture's coordinates but retains
+            # the original detection time. Never acquire or match it again
+            # when a later refinement keeps that picture.
+            if item.get("label") and not item.get("snapshot_presentation_only"):
                 presentation.append((index, dict(item)))
             if item.get("status") == "scene_observations":
                 candidates.extend((None, dict(o)) for o in item.get("observations", []) if isinstance(o,dict) and o.get("label"))
@@ -989,6 +1001,12 @@ class EventStoreSceneMixin:
                              "set created_at=max(created_at,excluded.created_at),snapshot_size_bytes=max(snapshot_size_bytes,excluded.snapshot_size_bytes)",
                              (snapshot,camera_id,_iso(captured),int(row.get("snapshot_size_bytes") or 0)))
             recording = portable_media_path(self.storage_dir,str(item.get("recording_path") or row.get("recording_path") or ""))
+            # Only a matched presentation box knows the final live role.
+            # Shadow mode records no suppression decision. Keep this hint
+            # on the scene copy, leaving acquisition and alert policy alone.
+            if (index is not None and item.get("activity_role") != "scene_context"
+                    and objects[index].get("activity_role") == "scene_context"):
+                item["cover_scene_context"] = True
             item.pop("snapshot_path",None)
             item.pop("recording_path",None)
             conn.execute("insert into scene_observations(id,event_id,episode_id,object_id,camera_id,captured_epoch,track_key,object_index,payload_json,snapshot_path,recording_path,source_observation_id) values(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1175,7 +1193,9 @@ class EventStoreSceneMixin:
         if not rows:
             return None
         payload = _incident_row(rows[0]["camera_id"],[_event_row(dict(r)) for r in rows])
-        observations = conn.execute("select o.*,s.label_override,s.association_locked from scene_observations o join scene_objects s on s.id=o.object_id "
+        observations = conn.execute("select o.*,s.label_override,s.association_locked, "
+                                    "case when o.snapshot_path!='' then " + _INCIDENT_SUBJECT_SQL + " end as cover_subject "
+                                    "from scene_observations o join scene_objects s on s.id=o.object_id "
                                     "join scene_episodes p on p.id=o.episode_id where p.incident_id=? order by o.captured_epoch,o.id",(incident_id,)).fetchall()
         observations = [row for row in observations if _display_confidence(json.loads(row["payload_json"]))]
         grouped = {}
@@ -1839,7 +1859,8 @@ class EventStoreSceneMixin:
                 clauses=" or ".join("(p.incident_id=? and o.snapshot_path=?)" for _ in cover_rows)
                 cover_args=[value for row in cover_rows for value in (row["incident_id"],row["snapshot_path"])]
                 observation_rows=conn.execute(
-                    "select p.incident_id,o.id,o.event_id,o.camera_id,o.captured_epoch,o.payload_json,o.snapshot_path "
+                    "select p.incident_id,o.id,o.event_id,o.camera_id,o.captured_epoch,o.payload_json,o.snapshot_path, "
+                    + _INCIDENT_SUBJECT_SQL + " as cover_subject "
                     "from scene_observations o join scene_episodes p on p.id=o.episode_id where "+clauses,
                     cover_args).fetchall()
         cameras_by={}

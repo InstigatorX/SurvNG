@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keeping a promoted incident picture after an empty refinement no longer
+  creates another sighting. Incident cards and detail pages prioritize the
+  subject over larger images of stationary objects, including in shadow mode.
 - **Incident covers no longer land on a picture that shows nothing.** An
   incident with several triggers picked its cover from stored framing scores,
   including those of detections made on a different frame or kept below the
