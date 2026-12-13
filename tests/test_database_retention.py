@@ -192,9 +192,37 @@ def test_prunes_only_unreferenced_rows_in_dependency_order(store: EventStore) ->
     assert all(step["deleted"] == 0 for step in again["steps"].values())
 
 
-def test_dry_run_seeks_past_earlier_pages(tmp_path, monkeypatch):
+def _measure_dry_run(store, monkeypatch):
     from survng.app.main_database import MainDatabaseConnection
 
+    # Measure the bound queries. One page uses one connection, even when
+    # spanning two index ranges. Count all statements on that page.
+    work = {"acquired_samples": [], "acquired_observations": [], "motion_audits": []}
+    execute = MainDatabaseConnection.execute
+    measured = None
+
+    def measure(conn, sql, *args):
+        nonlocal measured
+        for table, counts in work.items():
+            if conn is not measured and f"from {table} " in sql and "order by" in sql:
+                measured = conn
+                counts.append(0)
+
+                def progress():
+                    counts[-1] += 100
+                    return 0
+
+                conn.set_progress_handler(progress, 100)
+                break
+        return execute(conn, sql, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MainDatabaseConnection, "execute", measure)
+        result = _retention(store, dry_run=True).run_once()
+    return result, work
+
+
+def test_dry_run_seeks_past_earlier_pages(tmp_path, monkeypatch):
     store = EventStore(tmp_path)
     page_size, pages = 64, 32
     monkeypatch.setattr("survng.app.database_retention.SCAN_ROWS", page_size)
@@ -214,27 +242,7 @@ def test_dry_run_seeks_past_earlier_pages(tmp_path, monkeypatch):
             [(_iso(epoch),) for _, epoch in rows],
         )
 
-    # Count SQLite instructions on the actual parameterized scans. Expanding
-    # the placeholders into literals can give SQLite a different query plan.
-    work = {"acquired_samples": [], "acquired_observations": [], "motion_audits": []}
-    execute = MainDatabaseConnection.execute
-
-    def measure(conn, sql, *args):
-        for table, counts in work.items():
-            if f"from {table} " in sql and "order by" in sql:
-                counts.append(0)
-
-                def progress():
-                    counts[-1] += 100
-                    return 0
-
-                conn.set_progress_handler(progress, 100)
-                break
-        return execute(conn, sql, *args)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(MainDatabaseConnection, "execute", measure)
-        result = _retention(store, dry_run=True).run_once()
+    result, work = _measure_dry_run(store, monkeypatch)
     for table, counts in work.items():
         assert result["steps"][table] == {"eligible": len(rows), "deleted": 0}
         assert len(counts) == pages + 1  # Includes the final empty page.
@@ -248,6 +256,35 @@ def test_dry_run_seeks_past_earlier_pages(tmp_path, monkeypatch):
     for table in work:
         assert applied["steps"][table] == {"eligible": len(rows), "deleted": len(rows)}
         assert not _ids(store, table)
+
+
+def test_motion_audit_cursor_seeks_within_one_large_timestamp(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event_id = store.add_event("gate", "motion")["id"]
+    created = _iso(NOW - 40 * DAY)
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into motion_audits (camera_id, created_at, mode, sensitivity, score, "
+            "threshold, reason, related_event_id) values (?, ?, 'm', 'normal', 0, 0, 'clear', ?)",
+            (("gate" if n % 2 else "yard", created, event_id if n == 40 else None)
+             for n in range(20_335)),
+        )
+    for analyze in (False, True):
+        if analyze:
+            with store._connect() as conn:
+                conn.execute("analyze motion_audits")
+        result, work = _measure_dry_run(store, monkeypatch)
+        assert result["steps"]["motion_audits"] == {"eligible": 20_334, "deleted": 0}
+        counts = work["motion_audits"]
+        assert len(counts) == 6
+        full, tail, empty = counts[:4], counts[4], counts[5]
+        # Four 5,000-row pages, 334 remaining candidates, then exhaustion.
+        # A timestamp-only seek revisits 20,000 rows on both final probes.
+        assert 0 < min(full) and max(full) < 2 * min(full), counts
+        assert tail < min(full) // 5 and empty < 5000, counts
+    applied = _retention(store).run_once()
+    assert applied["steps"]["motion_audits"] == {"eligible": 20_334, "deleted": 20_334}
+    assert _ids(store, "motion_audits") == {41}
 
 
 def test_status_reports_policy_and_last_run(store: EventStore) -> None:

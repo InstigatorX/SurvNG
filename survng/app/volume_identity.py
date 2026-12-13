@@ -137,11 +137,8 @@ def _stat_fd(dir_fd: int, relative: str) -> Literal["present", "missing", "unkno
 
 
 def _mounted(root: Path) -> bool:
-    try:
-        if os.path.ismount(root):
-            return True
-    except OSError:
-        return False
+    # The registry checks the root itself as well as non-root ancestors.
+    # Propagate probe errors so they cannot authorize local deletion.
     return MediaStorageRegistry._has_mounted_ancestor(root)
 
 
@@ -206,10 +203,8 @@ class VolumeIdentityStore:
         An identity that already exists is left alone, including when the
         witness is missing or belongs to a different disk.
         """
-        if self.path is None or not _mounted(root):
-            return
         try:
-            if self.get(root) is not None:
+            if self.path is None or self.get(root) is not None:
                 return
         except VolumeStoreUnavailable:
             return
@@ -217,45 +212,53 @@ class VolumeIdentityStore:
         if dir_fd is None:
             return
         try:
-            current = _read_witness(dir_fd)
-            token = current or secrets.token_hex(16)
-            if current is None and not _write_witness(dir_fd, token, overwrite=False):
-                return
+            self.bind_volume(root, dir_fd, mounted=True)
+        except OSError:
+            return
         finally:
             os.close(dir_fd)
-        try:
-            self._insert(root, token, external=True)
-        except VolumeStoreUnavailable:
+
+    def bind_volume(self, root: Path, dir_fd: int, *, mounted: bool) -> None:
+        """Pair a first placement with the inspected root, never replacing a token."""
+        if self.path is None or _mounted(root) != mounted:
             return
+        if not os.path.samestat(os.fstat(dir_fd), root.stat()):
+            return
+        current = _read_witness(dir_fd)
+        token = current or secrets.token_hex(16)
+        if current is None and not _write_witness(dir_fd, token, overwrite=False):
+            return
+        self._insert(root, token, external=mounted)
 
     def reconcile(self, root: Path, *, require_mount: bool) -> bool:
         """Operator action. Writes this location's token onto the current root.
 
-        Refuses a require_mount location that is not mounted. Does not run
-        from the delete path.
+        Never write a mounted disk's token onto its local mountpoint, or
+        vice versa. Does not run from the delete path.
         """
         if self.path is None:
             return False
-        if require_mount and not _mounted(root):
-            return False
-        try:
-            existing = self.get(root)
-        except VolumeStoreUnavailable:
-            return False
-        token = existing.token if existing is not None else secrets.token_hex(16)
         dir_fd = _open_dir(root)
         if dir_fd is None:
             return False
         try:
+            mounted = _mounted(root)
+            if require_mount and not mounted:
+                return False
+            existing = self.get(root)
+            if existing is not None and existing.external != mounted:
+                return False
+            if not os.path.samestat(os.fstat(dir_fd), root.stat()):
+                return False
+            token = existing.token if existing is not None else secrets.token_hex(16)
             if not _write_witness(dir_fd, token, overwrite=True):
                 return False
+            self._upsert(root, token, external=mounted)
+            return True
+        except OSError:
+            return False
         finally:
             os.close(dir_fd)
-        try:
-            self._upsert(root, token, external=bool(existing.external) if existing else _mounted(root))
-        except VolumeStoreUnavailable:
-            return False
-        return True
 
     def _connect(self) -> sqlite3.Connection:
         if self.path is None:
@@ -329,7 +332,6 @@ class VolumeGate:
         self.store = store
         self.media_storage = media_storage
         self.fallback_root = fallback_root
-        self._enrolled: set[Path] = set()
 
     @classmethod
     def for_registry(
@@ -354,28 +356,38 @@ class VolumeGate:
                     "outside the media roots to enable verified media access", root,
                 )
             if location.enabled:
-                gate.enroll(root)
+                gate.enroll(root, placement=False)
         return gate
 
-    def enroll(self, root: Path) -> None:
-        """Enroll at startup or on a later writable placement, never from verdict()."""
-        if self.store.path is None or root in self._enrolled:
-            return
+    def enroll(self, root: Path, *, placement: bool = True) -> bool:
+        """Verify every placement, including a previously local directory.
+
+        At startup an empty mountpoint must stay eligible for a late mount.
+        Once we place local media, bind that disk too so a later mount
+        cannot inherit its references. Never enroll from a lookup.
+        """
+        dir_fd = _open_dir(root)
+        if dir_fd is None:
+            return False
         try:
-            if self.store.get(root) is None:
-                if not _mounted(root):
-                    # Ordinary local directories need no witness. Retry roots
-                    # that are absent or configured as required mounts.
-                    if not self._require_mount(root) and root.is_dir():
-                        self._enrolled.add(root)
-                    return
-                self.store.note_mounted(root)
-                if self.store.get(root) is None:
-                    return
-            self._enrolled.add(root)
+            identity = self.store.get(root)
+            mounted = _mounted(root)
+            if not mounted and self._require_mount(root):
+                return False
+            if identity is None and (mounted or (placement and self.store.path is not None)):
+                self.store.bind_volume(root, dir_fd, mounted=mounted)
+                identity = self.store.get(root)
+                if identity is None:
+                    return False
+            if identity is not None:
+                if identity.external != mounted or _read_witness(dir_fd) != identity.token:
+                    return False
+            return os.path.samestat(os.fstat(dir_fd), root.stat())
         except OSError:
             # A transient outage must not prevent the other disks starting.
-            return
+            return False
+        finally:
+            os.close(dir_fd)
 
     def verdict(
         self,
@@ -405,10 +417,13 @@ class VolumeGate:
             return "unavailable"
         try:
             identity = self.store.get(root)
-        except VolumeStoreUnavailable:
-            return "unavailable"
-        required = self._require_mount(root)
-        if required and (identity is None or not _mounted(root)):
+            if self.media_storage is not None:
+                mounted = _mounted(root)
+                if not mounted and self._require_mount(root):
+                    return "unavailable"
+                if mounted != (identity.external if identity is not None else False):
+                    return "unavailable"
+        except OSError:
             return "unavailable"
         relative = _relative(file_path, root)
         checker = presence or path_presence
@@ -417,9 +432,6 @@ class VolumeGate:
                 return self._local_verdict(file_path, checker)
             return "unavailable"
         if identity is None:
-            # Never infer absence from a mounted root we failed to enroll.
-            if self.media_storage is not None and self.store.path is not None and _mounted(root):
-                return "unavailable"
             try:
                 if not root.is_dir():
                     return "unavailable"

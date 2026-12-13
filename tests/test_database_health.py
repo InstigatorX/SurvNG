@@ -11,6 +11,7 @@ from survng.app import database_health
 from survng.app.database_health import DatabaseHealth
 from survng.app.media_exports import MediaExportStore
 from survng.app.operations_routes import OperationsRouteDependencies, create_operations_router
+from survng.app.schema_migrations import SchemaMigrationError
 from survng.app.security import required_api_scope
 from survng.app.telemetry_store import TelemetryStore
 
@@ -44,6 +45,18 @@ def test_admin_status_is_cached_read_only_and_does_not_create_missing_stores(tmp
         assert not health.paths["recordings"].exists()
         assert "private-name" not in str(result) and str(tmp_path) not in str(result)
         assert health.snapshot() is result
+
+
+def test_adopted_telemetry_rejects_incomplete_growth_history(tmp_path):
+    store = TelemetryStore(tmp_path)
+    with store._connect() as c:
+        c.execute("alter table database_file_sizes drop column size_bytes")
+        before = c.execute("select * from schema_migrations order by version").fetchall()
+    with pytest.raises(SchemaMigrationError, match="size_bytes"):
+        TelemetryStore(tmp_path)
+    with store._connect() as c:
+        assert c.execute("select * from schema_migrations order by version").fetchall() == before
+        assert c.execute("pragma user_version").fetchone()[0] == 2
 
 
 def test_growth_survives_upgrade_restart_and_remains_bounded(tmp_path):
