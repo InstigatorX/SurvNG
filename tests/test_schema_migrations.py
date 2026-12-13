@@ -111,14 +111,14 @@ def test_failed_step_rolls_back_ddl_data_and_receipt_then_resumes(monkeypatch):
         with pytest.raises(sqlite3.OperationalError, match="missing"):
             migrate_schema(conn, "volume_identity")
         assert not conn.in_transaction
-        assert conn.execute("select * from volume_identity").fetchall() == [("path", "original", 1)]
+        assert conn.execute("select * from volume_identity").fetchall() == [("path", "original", 1, 0)]
         baseline = _history(conn)
-        assert len(baseline) == 1
-        assert conn.execute("pragma user_version").fetchone()[0] == 1
+        assert len(baseline) == len(original)
+        assert conn.execute("pragma user_version").fetchone()[0] == len(original)
         monkeypatch.setitem(MIGRATIONS, "volume_identity", original + (Migration("copy token", sql=update),))
         migrate_schema(conn, "volume_identity")
-        assert _history(conn)[:1] == baseline
-        assert preflight_schema(conn, "volume_identity") == 2
+        assert _history(conn)[:len(original)] == baseline
+        assert preflight_schema(conn, "volume_identity") == len(original) + 1
         assert conn.execute("select label from volume_identity").fetchone()[0] == "original"
 
 

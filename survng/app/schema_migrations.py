@@ -104,7 +104,12 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
          "cancel_requested protected label origin"),
     ),),
     "ema": (_baseline(("ema_route_candidates", "camera_id captured_at payload_json created_at")),),
-    "volume_identity": (_baseline(("volume_identity", "root token external")),),
+    "volume_identity": (
+        _baseline(("volume_identity", "root token external")),
+        Migration("track historical media verification", additions=(
+            ("volume_identity", "history_verified", "integer not null default 0"),
+        )),
+    ),
     "face": (_baseline(
         ("face_captures", "id event_id camera_id track offset_seconds captured_epoch box_json landmarks_json "
          "detector confidence norm embedding embedding_model crop_path capture_version created_at "

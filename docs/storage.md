@@ -94,11 +94,49 @@ At upgrade, keep both original database directories available. SurvNG imports ea
 
 An optional local directory stays unbound at startup. With an identity database configured, the first writable placement binds it to the local disk, even if the subsequent media write fails. Mounting another disk over that directory then blocks access until the original disk returns. Use **Require a real mount** before the first placement on removable storage. SurvNG tries another eligible location when it cannot verify a volume.
 
-### Historical media without a volume identity
+### Historical media and earlier automatic enrollments
 
 Before automatic enrollment, SurvNG checks for existing media references, deletion claims and export jobs. If records exist without a trusted volume identity, SurvNG defers cleanup and new placement on that root. An empty directory or matching filenames cannot establish ownership. Other verified locations remain eligible. The default local layout with both database directories on the media root does not require a separate identity for the local disk.
 
 If the historical media warning appears, keep the original databases and media together. Independently verify the disk and its contents against trusted inventory and backups before explicitly reconciling the original volume. Reconciliation authorizes pending cleanup, including expired exports. Never reconcile a replacement to silence the warning.
+
+The volume identity database advances to version 2. Back up the databases together before upgrading. Older builds reject this newer schema. A token from an earlier automatic enrollment may belong to a replacement that appeared after a snapshot or export was written. Even a matching witness on that replacement is insufficient. A required mount can retain its existing binding when a separate, matching pre-migration recording index identity confirms it. Newly guarded placements and explicit verification survive future restarts and index rebuilds.
+
+On a historical media warning, leave the root unavailable until you can verify it. Do not toggle the mount requirement or delete a witness. A reference lost on an earlier build can only be recovered from an independent source such as a backup.
+
+1. Stop SurvNG and keep the original metadata and index directories available. Save both identity databases, the witnesses and a consistent backup of the media records.
+2. Verify the original filesystem UUID or network export against an inventory from before enrollment. Compare media paths and hashes with trusted backups, including any files created after enrollment. If records refer to more than one physical volume at the same root, resolve them offline before authorizing **any** cleanup.
+3. Only after verification, use the service account, working directory and mount namespace. The offline example below requires an explicit config path and the affected location ID. It opens the identity registry without starting the recorder or recovery workers. It can enroll other eligible empty mounts as at startup.
+4. Keep `replace_unverified=False` for the verified disk bearing its own matching witness or a root without a binding. Set it to `True` **only** when an earlier automatic enrollment is known to identify the wrong disk and the independently verified original has no witness. This creates a fresh token on that original. It refuses to replace an imported identity or overwrite an existing witness. If verification fails, preserve the files and investigate the conflict before restart.
+
+```bash
+.venv/bin/python - /absolute/path/to/config.json LOCATION_ID <<'PYTHON'
+import sys
+from pathlib import Path
+from survng.app.config import load_config
+from survng.app.media_storage import MediaStorageRegistry
+
+path = Path(sys.argv[1]).resolve(strict=True)
+config = load_config(path)
+location, = [item for item in config.media_storage.locations if item.id == sys.argv[2]]
+root = Path(location.path).expanduser().resolve(strict=True)
+registry = MediaStorageRegistry(Path(config.storage_dir), config.media_storage)
+registry.configure_volume_identity(
+    database_dir=Path(config.database_dir or config.storage_dir),
+    recording_index_dir=Path(config.recording_index_dir or config.storage_dir),
+)
+gate = registry.volume_gate()
+if not gate.store.needs_verification(root):
+    raise SystemExit("No historical verification pending for this location")
+if not gate.store.reconcile(root, require_mount=location.require_mount, replace_unverified=False):
+    raise SystemExit("Reconciliation refused")
+if not gate.enroll(root, placement=False):
+    raise SystemExit("Recheck failed. Leave service stopped and inspect the mount.")
+print("Verified", location.id)
+PYTHON
+```
+
+Restart only after the recheck succeeds. Confirm the warning has cleared and monitor pending retention and export retries.
 
 ## Adding a location
 

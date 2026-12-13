@@ -3,7 +3,7 @@
 A witness file on the location root is paired with a token stored off that
 volume. Once an identity exists, a missing or mismatched witness preserves
 every row. A mounted replacement disk is not enrolled by the delete path.
-Unbound historical paths require independent verification before either
+Historical paths with uncertain enrollment require verification before either
 a placement or a cleanup can trust the visible disk.
 """
 
@@ -16,7 +16,7 @@ import secrets
 import sqlite3
 import stat
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -46,6 +46,8 @@ class VolumeIdentity:
     root: str
     token: str
     external: bool
+    # Provenance belongs to the store, not the identity being compared.
+    history_verified: bool = field(default=False, compare=False)
 
 
 def identity_db_path(anchor: Path, media_roots: list[Path]) -> Path | None:
@@ -206,14 +208,25 @@ class VolumeIdentityStore:
         self._schema_lock = threading.Lock()
         self._blocked: set[Path] = set()
         self._unverified: set[Path] = set()
+        self._checked_empty: set[Path] = set()
+        self._prior_mounts: set[Path] = set()
+        self._imported: set[Path] = set()
         self._local_roots: dict[Path, os.stat_result] = {}
 
     def guard_history(self, registry: MediaStorageRegistry, database_dir: Path, index: Path) -> None:
-        """Only an existing token or explicit reconciliation can vouch for old media."""
+        """A v1 token can have been enrolled after the files it appears to own."""
         for location_id, root in registry._roots.items():
             try:
-                if self.get(root) is not None:
-                    continue
+                identity = self.get(root)
+                if identity is not None:
+                    if identity.history_verified:
+                        continue
+                    # The pre-migration recorder tracked mounted disks in the
+                    # separate index. A v1 fallback store or today's mount
+                    # requirement alone cannot supply that prior evidence.
+                    if root in self._prior_mounts and registry._locations[location_id].require_mount:
+                        self._confirm_history(identity)
+                        continue
                 storage = registry.storage_dir
                 # In the default local layout, moving the media root also
                 # moves both metadata directories. Pin the directory for this
@@ -231,13 +244,30 @@ class VolumeIdentityStore:
                     )
                     or _has_media_history(index / "recordings.sqlite3", root, storage, (("recordings", "path"),))
                 ):
+                    if identity is None:
+                        self._checked_empty.add(root)
+                    else:
+                        self._confirm_history(identity)
                     continue
             except (sqlite3.Error, OSError) as exc:
                 LOGGER.error("Cannot inspect existing media records for %s: %s", root, exc)
                 self._blocked.add(root)
                 continue
-            LOGGER.warning("Historical media at %s has no verified identity. Verify the original volume", root)
+            LOGGER.warning(
+                "Historical media at %s has no verified identity. An older automatic enrollment "
+                "may postdate these records. Placement and cleanup deferred. Verify the original "
+                "volume before reconciliation (docs/storage.md)", root,
+            )
             self._unverified.add(root)
+
+    def _confirm_history(self, identity: VolumeIdentity) -> None:
+        with self._connect() as conn:
+            result = conn.execute(
+                "update volume_identity set history_verified=1 where root=? and token=? and external=?",
+                (identity.root, identity.token, int(identity.external)),
+            )
+            if result.rowcount != 1:
+                raise VolumeStoreUnavailable("volume identity changed during verification")
 
     def needs_verification(self, root: Path) -> bool:
         return root in self._unverified
@@ -249,13 +279,15 @@ class VolumeIdentityStore:
         try:
             try:
                 path.stat()
+                if self.path.exists() and self.path.samefile(path):
+                    return
             except FileNotFoundError:
                 return
             with sqlite3.connect(
                 path.as_uri() + "?mode=ro", uri=True, timeout=5.0,
                 factory=closing_connection_factory("volume_identity"),
             ) as legacy:
-                preflight_schema(legacy, "volume_identity")
+                version = preflight_schema(legacy, "volume_identity")
                 for root in roots:
                     row = legacy.execute(
                         "SELECT token, external FROM volume_identity WHERE root = ?", (str(root),)
@@ -263,10 +295,14 @@ class VolumeIdentityStore:
                     if row is None:
                         continue
                     token, external = row
-                    self._insert(root, token, external=bool(external))
-                    if self.get(root) != VolumeIdentity(str(root), token, bool(external)):
+                    self._insert(root, token, external=bool(external), history_verified=False)
+                    current = self.get(root)
+                    self._imported.add(root)
+                    if current is None or (current.token, current.external) != (token, bool(external)):
                         self._blocked.add(root)
                         LOGGER.error("Conflicting media volume identities for %s; cleanup blocked", root)
+                    elif version == 0 and external:
+                        self._prior_mounts.add(root)
         except (OSError, sqlite3.Error) as error:
             LOGGER.error("Cannot verify volume identities in %s: %s", path, error)
             self._blocked.update(roots)
@@ -283,14 +319,14 @@ class VolumeIdentityStore:
         try:
             with self._connect() as connection:
                 row = connection.execute(
-                    "SELECT root, token, external FROM volume_identity WHERE root = ?",
+                    "SELECT root, token, external, history_verified FROM volume_identity WHERE root = ?",
                     (key,),
                 ).fetchone()
         except sqlite3.Error as error:
             raise VolumeStoreUnavailable(str(error)) from error
         if row is None:
             return None
-        return VolumeIdentity(root=str(row[0]), token=str(row[1]), external=bool(row[2]))
+        return VolumeIdentity(str(row[0]), str(row[1]), bool(row[2]), row[3] == 1)
 
     def note_mounted(self, root: Path) -> None:
         """Remember a volume the first time this process sees it mounted.
@@ -323,13 +359,13 @@ class VolumeIdentityStore:
         token = current or secrets.token_hex(16)
         if current is None and not _write_witness(dir_fd, token, overwrite=False):
             return
-        self._insert(root, token, external=mounted)
+        self._insert(root, token, external=mounted, history_verified=root in self._checked_empty)
 
-    def reconcile(self, root: Path, *, require_mount: bool) -> bool:
-        """Operator action. Writes this location's token onto the current root.
+    def reconcile(self, root: Path, *, require_mount: bool, replace_unverified: bool = False) -> bool:
+        """Operator action after independent verification of the original disk.
 
-        Never write a mounted disk's token onto its local mountpoint, or
-        vice versa. Does not run from the delete path.
+        A mistaken automatic enrollment can only be retired explicitly,
+        without copying the replacement token to a different disk.
         """
         if self.path is None:
             return False
@@ -341,14 +377,24 @@ class VolumeIdentityStore:
             if require_mount and not mounted:
                 return False
             existing = self.get(root)
-            if existing is not None and existing.external != mounted:
+            if replace_unverified:
+                if (existing is None or existing.history_verified or root in self._imported
+                        or not self.needs_verification(root)):
+                    return False
+                token = secrets.token_hex(16)
+            else:
+                if existing is not None:
+                    if existing.external != mounted:
+                        return False
+                    if self.needs_verification(root) and _read_witness(dir_fd) != existing.token:
+                        return False
+                token = existing.token if existing is not None else secrets.token_hex(16)
+            if not os.path.samestat(os.fstat(dir_fd), root.stat()) or _mounted(root) != mounted:
                 return False
-            if not os.path.samestat(os.fstat(dir_fd), root.stat()):
-                return False
-            token = existing.token if existing is not None else secrets.token_hex(16)
-            if not _write_witness(dir_fd, token, overwrite=True):
+            if not _write_witness(dir_fd, token, overwrite=not replace_unverified):
                 return False
             self._upsert(root, token, external=mounted)
+            self._unverified.discard(root)
             return True
         except OSError:
             return False
@@ -388,13 +434,13 @@ class VolumeIdentityStore:
         )
         migrate_schema(connection, "volume_identity")
 
-    def _insert(self, root: Path, token: str, *, external: bool) -> None:
+    def _insert(self, root: Path, token: str, *, external: bool, history_verified: bool) -> None:
         key = str(_abspath(root))
         try:
             with self._connect() as connection:
                 connection.execute(
-                    "INSERT OR IGNORE INTO volume_identity (root, token, external) VALUES (?, ?, ?)",
-                    (key, token, int(external)),
+                    "INSERT OR IGNORE INTO volume_identity (root, token, external, history_verified) VALUES (?, ?, ?, ?)",
+                    (key, token, int(external), int(history_verified)),
                 )
         except sqlite3.Error as error:
             raise VolumeStoreUnavailable(str(error)) from error
@@ -405,8 +451,8 @@ class VolumeIdentityStore:
             with self._connect() as connection:
                 connection.execute(
                     """
-                    INSERT INTO volume_identity (root, token, external) VALUES (?, ?, ?)
-                    ON CONFLICT(root) DO UPDATE SET token = excluded.token, external = excluded.external
+                    INSERT INTO volume_identity (root, token, external, history_verified) VALUES (?, ?, ?, 1)
+                    ON CONFLICT(root) DO UPDATE SET token = excluded.token, external = excluded.external, history_verified = 1
                     """,
                     (key, token, int(external)),
                 )
@@ -467,7 +513,7 @@ class VolumeGate:
             return False
         try:
             identity = self.store.get(root)
-            if identity is None and self.store.needs_verification(root):
+            if self.store.needs_verification(root):
                 return False
             mounted = _mounted(root)
             if not mounted and self._require_mount(root):
@@ -515,7 +561,7 @@ class VolumeGate:
             return "unavailable"
         try:
             identity = self.store.get(root)
-            if identity is None and self.store.needs_verification(root):
+            if self.store.needs_verification(root):
                 return "unavailable"
             if self.media_storage is not None:
                 mounted = _mounted(root)

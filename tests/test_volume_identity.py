@@ -667,3 +667,132 @@ def test_unbound_snapshot_relative_to_storage_directory(tmp_path, monkeypatch, l
     assert owner.apply_snapshot_retention(time.time(), 100)["deleted_files"] == 0
     assert photo.read_bytes() == b"unrelated"
     assert not (disk / WITNESS_NAME).exists()
+
+
+def _prior_binding(path, root, monkeypatch, *, versioned=True, mounted=True):
+    """Model the recorder's untracked index or the intermediate v1 auto-enrollment."""
+    import sqlite3
+    from contextlib import closing
+    from survng.app.schema_migrations import MIGRATIONS, migrate_schema
+
+    path.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(path)) as conn, monkeypatch.context() as patcher:
+        conn.execute("create table volume_identity(root text primary key, token text, external integer)")
+        conn.execute("insert into volume_identity values(?, 'prior', ?)", (str(root), int(mounted)))
+        conn.commit()
+        if versioned:
+            patcher.setitem(MIGRATIONS, "volume_identity", MIGRATIONS["volume_identity"][:1])
+            migrate_schema(conn, "volume_identity")
+    (root / WITNESS_NAME).write_text("prior")
+
+
+@pytest.mark.parametrize("original_mounted", [False, True])
+@pytest.mark.parametrize("claim", [False, True])
+def test_intermediate_binding_does_not_authorize_historical_snapshots(
+    tmp_path, monkeypatch, original_mounted, claim,
+):
+    from survng.app.events import EventStore
+    from survng.app.main_database import forget_startup_recovery
+
+    mounted = original_mounted
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: mounted))
+    disk = tmp_path / "photos"
+    photo = disk / "snapshots/gate/sample.jpg"
+    photo.parent.mkdir(parents=True)
+    photo.write_bytes(b"original")
+    # The seed revision recorded the snapshot with no identity.
+    owner = EventStore(tmp_path / "local", tmp_path / "db")
+    event = owner.add_event("gate", "object", snapshot_path=str(photo), created_at="2020")
+    disk.rename(tmp_path / "original")
+    photo.parent.mkdir(parents=True)
+    photo.write_bytes(b"unrelated")
+    mounted = not original_mounted
+    # Intermediate startup or a later placement bound the replacement.
+    _prior_binding(tmp_path / "db/volume-identity.sqlite3", disk, monkeypatch, mounted=mounted)
+    if claim:
+        with owner._connect() as conn:
+            conn.execute("insert into media_deletion_claims values (?, 'snapshot', 0)", (str(photo),))
+
+    for _ in range(2):
+        forget_startup_recovery()
+        registry, owner = _start_optional_snapshots(tmp_path, disk)
+        gate = registry.volume_gate()
+        assert gate.verdict(photo) == gate.verdict(photo.with_name("missing.jpg")) == "unavailable"
+        with pytest.raises(OSError):
+            registry.directory("snapshots", "gate", "new")
+        assert owner.apply_snapshot_retention(time.time(), 100)["deleted_files"] == 0
+        assert photo.read_bytes() == b"unrelated"
+        with owner._connect() as conn:
+            assert conn.execute("select snapshot_path from events where id=?", (event["id"],)).fetchone()[0] == str(photo)
+            if claim:
+                assert conn.execute("select count(*) from media_deletion_claims").fetchone()[0] == 1
+
+    disk.rename(tmp_path / "replacement")
+    (tmp_path / "original").rename(disk)
+    mounted = original_mounted
+    assert gate.verdict(photo) == "unavailable"
+    assert not gate.store.reconcile(disk, require_mount=False)
+    assert gate.store.reconcile(disk, require_mount=False, replace_unverified=True)
+    assert (disk / WITNESS_NAME).read_text() != "prior"
+    registry, owner = _start_optional_snapshots(tmp_path, disk)
+    assert registry.volume_gate().verdict(photo) == "present"
+    assert owner.apply_snapshot_retention(time.time(), 100)["deleted_files"] == 1
+    assert owner.apply_snapshot_retention(time.time(), 100)["selected_files"] == 0
+    assert (tmp_path / "replacement" / photo.relative_to(disk)).read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize("prior_index,required,allowed", [
+    ("untracked", True, True), ("untracked", False, False), ("versioned", True, False),
+    ("none", True, False), ("samefile", True, False),
+])
+def test_only_independent_prior_recorder_anchor_confirms_required_mount(
+    tmp_path, monkeypatch, prior_index, required, allowed,
+):
+    from survng.app.events import EventStore
+
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: True))
+    disk = tmp_path / "photos"
+    photo = disk / "snapshots/gate/sample.jpg"
+    photo.parent.mkdir(parents=True)
+    photo.write_bytes(b"photo")
+    db, index = tmp_path / "db", tmp_path / "index"
+    owner = EventStore(tmp_path / "local", db)
+    owner.add_event("gate", "object", snapshot_path=str(photo), created_at="2020")
+    _prior_binding(db / "volume-identity.sqlite3", disk, monkeypatch)
+    if prior_index == "samefile":
+        index = db
+    elif prior_index != "none":
+        _prior_binding(index / "volume-identity.sqlite3", disk, monkeypatch, versioned=prior_index == "versioned")
+    for current_index in (index, tmp_path / "rebuilt"):
+        registry = MediaStorageRegistry(tmp_path, MediaStorageConfig(locations=[MediaStorageLocationConfig(
+            id="photos", path=str(disk), roles=["snapshots"], require_mount=required,
+        )]))
+        registry.configure_volume_identity(database_dir=db, recording_index_dir=current_index)
+        gate = registry.volume_gate()
+        assert gate.verdict(photo) == ("present" if allowed else "unavailable")
+        assert gate.enroll(disk) == allowed
+        assert (disk / WITNESS_NAME).read_text() == "prior"
+
+
+def test_verified_original_with_prior_witness_resumes_after_restart(tmp_path, monkeypatch):
+    from survng.app.events import EventStore
+
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: True))
+    disk = tmp_path / "photos"
+    photo = disk / "snapshots/gate/sample.jpg"
+    photo.parent.mkdir(parents=True)
+    photo.write_bytes(b"original")
+    owner = EventStore(tmp_path / "local", tmp_path / "db")
+    owner.add_event("gate", "object", snapshot_path=str(photo), created_at="2020")
+    _prior_binding(tmp_path / "db/volume-identity.sqlite3", disk, monkeypatch)
+    registry, _ = _start_optional_snapshots(tmp_path, disk)
+    gate = registry.volume_gate()
+    assert gate.store.needs_verification(disk)
+    assert not gate.store.reconcile(disk, require_mount=False, replace_unverified=True)
+    assert gate.store.reconcile(disk, require_mount=False)
+    assert (disk / WITNESS_NAME).read_text() == "prior"
+    assert gate.enroll(disk, placement=False)
+    registry, owner = _start_optional_snapshots(tmp_path, disk)
+    assert registry.volume_gate().verdict(photo) == "present"
+    assert owner.apply_snapshot_retention(time.time(), 100)["deleted_files"] == 1
+    assert not photo.exists()
