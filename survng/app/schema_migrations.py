@@ -46,7 +46,7 @@ class Migration:
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    return {row[1] for row in conn.execute(f"pragma table_info({table})")}
+    return {row[1] for row in conn.execute(f"pragma main.table_info({table})")}
 
 
 def _baseline(*tables: tuple[str, str]) -> Migration:
@@ -161,14 +161,77 @@ def _validate_existing_tables(
             raise SchemaMigrationError(f"{database}: v2.1 missing {table} columns {sorted(missing)}")
 
 
+# Supplemental physical requirements for tables created by SQL rather than
+# declared via Migration.required/additions. Never rewrite a released checksum.
+_ADOPTED_REQUIREMENTS = {
+    ("main", 1): (
+        ("media_deletion_claims", "path role claimed_at"),
+        ("survng_metadata", "key value"),
+    ),
+    ("speech", 1): (("speech_metadata", "key value"),),
+    ("telemetry", 1): (("telemetry_metadata", "key value"),),
+}
+
+# Two supported independent restores can lose optional, additive fields.
+# Validate all other physical requirements before allowing either repair.
+_OWNER_REPAIRS = {
+    "main": _CLASSIFIER_HINTS,
+    "face": Migration("complete face frame dimensions", additions=(
+        ("face_captures", "frame_width", "integer"),
+        ("face_captures", "frame_height", "integer"),
+    )),
+}
+
+
+class _IncompleteRestore(SchemaMigrationError):
+    """Only a store owner can complete an explicitly supported restore."""
+
+
+def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: int) -> None:
+    required: dict[str, set[str]] = {}
+    for number, step in enumerate(MIGRATIONS[database][:version], 1):
+        extra = _ADOPTED_REQUIREMENTS.get((database, number), ())
+        for table, fields in step.required + extra:
+            required.setdefault(table, set()).update(fields.split())
+        for table, column, _ in step.additions:
+            required.setdefault(table, set()).add(column)
+    missing = set()
+    for table, columns in required.items():
+        if not _has_table(conn, table):
+            raise SchemaMigrationError(f"{database}: missing table {table}")
+        missing.update((table, field) for field in columns - _columns(conn, table))
+    if missing:
+        repair = _OWNER_REPAIRS.get(database)
+        message = f"{database}: missing required columns {sorted(missing)}"
+        if repair and missing <= {(table, field) for table, field, _ in repair.additions}:
+            raise _IncompleteRestore(message)
+        raise SchemaMigrationError(message)
+
+
+def preflight_owner_schema(conn: sqlite3.Connection, database: str) -> None:
+    """Complete a supported partial restore before normal setup and recovery."""
+    try:
+        preflight_schema(conn, database)
+    except _IncompleteRestore:
+        conn.execute("begin immediate")
+        try:
+            try:
+                preflight_schema(conn, database)
+            except _IncompleteRestore:
+                _OWNER_REPAIRS[database].apply(conn, database)
+                preflight_schema(conn, database)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+
 def repair_classifier_hints(conn: sqlite3.Connection) -> None:
-    """Support a v2.1 crop-results table restored independently of the ledger."""
-    if {"hint_class", "hint_score"} <= _columns(conn, "object_crop_classes") and conn.execute(
+    """Restore a missing secondary index on an otherwise complete classifier table."""
+    if not conn.execute(
         "select 1 from sqlite_master where type='index' and name='object_crop_classes_hint'"
     ).fetchone():
-        return
-    conn.execute("begin immediate")
-    _CLASSIFIER_HINTS.apply(conn, "main")
+        conn.execute(_CLASSIFIER_HINTS.sql[0])
 
 
 def _has_table(conn: sqlite3.Connection, table: str) -> bool:
@@ -202,6 +265,9 @@ def _read_history(conn: sqlite3.Connection, database: str, projection: bool) -> 
         # These are v2.1's original, independent metadata versions.
         metadata = f"{database}_metadata"
         if _has_table(conn, metadata):
+            missing = {"key", "value"} - _columns(conn, metadata)
+            if missing:
+                raise SchemaMigrationError(f"{database}: missing {metadata} columns {sorted(missing)}")
             row = conn.execute(
                 f"select value from {metadata} where key='schema_version'"
             ).fetchone()
@@ -233,6 +299,10 @@ def _read_history(conn: sqlite3.Connection, database: str, projection: bool) -> 
         if not (projection and database == "main"):
             _validate_existing_tables(conn, database, tables, legacy)
         return 0
+    receipt = {"version", "database_name", "name", "checksum", "applied_at", "duration_ms"}
+    missing = receipt - _columns(conn, "schema_migrations")
+    if missing:
+        raise SchemaMigrationError(f"{database}: missing schema_migrations columns {sorted(missing)}")
     count = 0
     for row in conn.execute(
         "select version, database_name, name, checksum from schema_migrations order by version"
@@ -250,6 +320,9 @@ def _read_history(conn: sqlite3.Connection, database: str, projection: bool) -> 
         count = version
     if not count or count != header:
         raise SchemaMigrationError(f"{database}: migration history does not match user_version")
+    _validate_applied_schema(conn, database, count)
+    if database in ("speech", "telemetry") and legacy != 4:
+        raise SchemaMigrationError(f"{database}: missing or incompatible legacy schema version")
     return count
 
 
@@ -285,6 +358,8 @@ def migrate_schema(conn: sqlite3.Connection, database: str) -> None:
                  datetime.now(timezone.utc).isoformat(), (time.monotonic() - started) * 1000),
             )
             conn.execute(f"pragma user_version = {version}")
+            # A step must satisfy the same contract on adoption as on restart.
+            preflight_schema(conn, database)
             conn.commit()
         except BaseException:
             conn.rollback()

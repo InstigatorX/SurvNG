@@ -153,12 +153,15 @@ class MediaStorageRegistry:
         )
         if not location.enabled:
             return MediaLocationStatus(**base, state="unavailable", error="disabled")
-        if location.require_mount and not self._has_mounted_ancestor(path):
-            return MediaLocationStatus(
-                **base,
-                state="not_mounted",
-                error="required mount is absent",
-            )
+        try:
+            if location.require_mount and not self._has_mounted_ancestor(path):
+                return MediaLocationStatus(
+                    **base,
+                    state="not_mounted",
+                    error="required mount is absent",
+                )
+        except OSError as error:
+            return MediaLocationStatus(**base, state="unavailable", error=str(error))
         if not path.is_dir():
             return MediaLocationStatus(**base, state="unavailable", error="directory does not exist")
         if not os.access(path, os.W_OK | os.X_OK):
@@ -196,10 +199,22 @@ class MediaStorageRegistry:
         """
         current = path.resolve(strict=False)
         filesystem_root = Path(current.anchor)
+        # ismount() alone hides failed stat calls as False. Check the
+        # device boundary explicitly so I/O failures reach the caller.
+        while True:
+            try:
+                device = current.stat().st_dev
+                break
+            except FileNotFoundError:
+                if current == filesystem_root:
+                    raise
+                current = current.parent
         while current != filesystem_root:
-            if os.path.ismount(current):
+            parent_device = current.parent.stat().st_dev
+            if device != parent_device or os.path.ismount(current):
                 return True
             current = current.parent
+            device = parent_device
         return False
 
     def health_snapshot(self) -> MediaStorageSnapshot:
@@ -260,7 +275,9 @@ class MediaStorageRegistry:
         with self._lock:
             self._pressure_callback = callback
 
-    def choose(self, role: MediaStorageRole, assignment_key: str) -> MediaLocationStatus:
+    def choose(
+        self, role: MediaStorageRole, assignment_key: str, *, excluded: frozenset[str] = frozenset(),
+    ) -> MediaLocationStatus:
         cache_key = (role, assignment_key)
         snapshot = self.health_snapshot()
         with self._lock:
@@ -271,17 +288,17 @@ class MediaStorageRegistry:
             pressure_callback()
         with self._lock:
             previous = self._assignments.get(cache_key)
-            if previous is not None:
+            if previous is not None and previous not in excluded:
                 status = self.status(previous, snapshot=snapshot)
                 if role in status.roles and status.writable:
                     return status
             candidates = [
                 item for item in self.statuses(snapshot=snapshot)
-                if role in item.roles and item.writable
+                if role in item.roles and item.writable and item.id not in excluded
             ]
             if not candidates:
                 details = "; ".join(
-                    f"{item.name}: {item.error or item.state}"
+                    f"{item.name}: {'unverified volume' if item.id in excluded else item.error or item.state}"
                     for item in self.statuses(snapshot=snapshot)
                     if role in item.roles
                 )
@@ -315,14 +332,24 @@ class MediaStorageRegistry:
         *relative: str,
         create: bool = True,
     ) -> Path:
-        selected = self.choose(role, assignment_key)
+        excluded: frozenset[str] = frozenset()
+        while True:
+            selected = self.choose(role, assignment_key, excluded=excluded)
+            if not create:
+                break
+            root_stat = selected.path.stat()
+            if self.volume_gate().enroll(selected.path):
+                break
+            # Verify outside the registry lock. An unverified sticky target
+            # must not prevent another healthy location accepting the write.
+            excluded = excluded | {selected.id}
         directory = selected.path / self.ROLE_DIRECTORIES[role]
         if relative:
             directory = directory.joinpath(*relative)
         if create:
             directory.mkdir(parents=True, exist_ok=True)
-            if self._volume_gate is not None:
-                self._volume_gate.enroll(selected.path)
+            if not os.path.samestat(root_stat, selected.path.stat()):
+                raise OSError("media location changed during placement")
         return directory
 
     def contains(self, path: Path, role: MediaStorageRole | None = None) -> bool:
