@@ -3,9 +3,8 @@
 A witness file on the location root is paired with a token stored off that
 volume. Once an identity exists, a missing or mismatched witness preserves
 every row. A mounted replacement disk is not enrolled by the delete path.
-The first boot against a never-seen unmounted disk with require_mount false
-still looks like a local directory; require_mount is the operator signal
-for that case.
+Unbound historical paths require independent verification before either
+a placement or a cleanup can trust the visible disk.
 """
 
 from __future__ import annotations
@@ -142,6 +141,62 @@ def _mounted(root: Path) -> bool:
     return MediaStorageRegistry._has_mounted_ancestor(root)
 
 
+def _has_media_history(
+    path: Path, root: Path, storage_dir: Path, fields: tuple[tuple[str, str], ...],
+    *, unlocated_exports: bool = False,
+) -> bool:
+    """Inspect pre-bootstrap metadata without opening any store for recovery.
+
+    Compare stored paths lexically. Resolving old paths through whatever disk
+    happens to be present would let that disk influence the ownership check.
+    """
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    with sqlite3.connect(
+        path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2,
+        factory=closing_connection_factory("volume_identity"),
+    ) as conn:
+        conn.execute("begin")
+        tables = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
+        relative = "." if storage_dir.is_relative_to(root) else os.path.relpath(root, storage_dir)
+        for table, field in fields:
+            if table not in tables:
+                continue
+            # Fields are static schema names. Keep the partial-index predicate
+            # and stop on the first match, even for a large recording index.
+            for prefix in (str(root), relative):
+                if prefix == ".":
+                    predicate = f"substr({field},1,1) != '/'"
+                    args: tuple[str, ...] = ()
+                else:
+                    predicate = f"{field} >= ? and {field} < ?"
+                    # "/" sorts immediately before "0" under SQLite BINARY.
+                    args = (prefix + "/", prefix + "0")
+                if conn.execute(
+                    f"select 1 from {table} where {field} != '' and {predicate} limit 1", args,
+                ).fetchone():
+                    return True
+        # Interrupted jobs can leave a manifest or partial before output_path
+        # is durable. Their recovery searches every configured export root.
+        if unlocated_exports and "media_exports" in tables:
+            return conn.execute(
+                "select 1 from media_exports where output_path='' and status != 'queued' limit 1"
+            ).fetchone() is not None
+    return False
+
+
+_EVENT_PATHS = (
+    ("media_deletion_claims", "path"), ("events", "snapshot_path"),
+    ("scene_snapshot_assets", "snapshot_path"), ("scene_observations", "snapshot_path"),
+    ("scene_evidence_images", "snapshot_path"), ("motion_audits", "snapshot_path"),
+    ("acquired_samples", "snapshot_path"), ("acquired_observations", "snapshot_path"),
+    ("events", "recording_path"), ("scene_observations", "recording_path"),
+    ("acquired_observations", "recording_path"), ("acquired_samples", "recording_path"),
+)
+
+
 class VolumeIdentityStore:
     """Token store that must stay reachable when a media root is not."""
 
@@ -150,6 +205,42 @@ class VolumeIdentityStore:
         self._initialized = False
         self._schema_lock = threading.Lock()
         self._blocked: set[Path] = set()
+        self._unverified: set[Path] = set()
+        self._local_roots: dict[Path, os.stat_result] = {}
+
+    def guard_history(self, registry: MediaStorageRegistry, database_dir: Path, index: Path) -> None:
+        """Only an existing token or explicit reconciliation can vouch for old media."""
+        for location_id, root in registry._roots.items():
+            try:
+                if self.get(root) is not None:
+                    continue
+                storage = registry.storage_dir
+                # In the default local layout, moving the media root also
+                # moves both metadata directories. Pin the directory for this
+                # process. Mounted media still require an off-volume anchor.
+                if self.path is None and all(
+                    folder.resolve().is_relative_to(root) for folder in (database_dir, index)
+                ):
+                    self._local_roots[root] = root.stat()
+                    continue
+                if not (
+                    _has_media_history(database_dir / "survng.sqlite3", root, storage, _EVENT_PATHS)
+                    or _has_media_history(
+                        database_dir / "exports.sqlite3", root, storage, (("media_exports", "output_path"),),
+                        unlocated_exports="exports" in registry._locations[location_id].roles,
+                    )
+                    or _has_media_history(index / "recordings.sqlite3", root, storage, (("recordings", "path"),))
+                ):
+                    continue
+            except (sqlite3.Error, OSError) as exc:
+                LOGGER.error("Cannot inspect existing media records for %s: %s", root, exc)
+                self._blocked.add(root)
+                continue
+            LOGGER.warning("Historical media at %s has no verified identity. Verify the original volume", root)
+            self._unverified.add(root)
+
+    def needs_verification(self, root: Path) -> bool:
+        return root in self._unverified
 
     def import_legacy(self, path: Path | None, roots: list[Path]) -> None:
         """Read pre-upgrade index tokens without modifying the old file."""
@@ -181,10 +272,13 @@ class VolumeIdentityStore:
             self._blocked.update(roots)
 
     def get(self, root: Path) -> VolumeIdentity | None:
-        if self.path is None:
-            return None
         if root in self._blocked:
             raise VolumeStoreUnavailable("unresolved legacy volume identity")
+        if self.path is None:
+            original = self._local_roots.get(root)
+            if original is not None and not os.path.samestat(original, root.stat()):
+                raise VolumeStoreUnavailable("local media root changed")
+            return None
         key = str(_abspath(root))
         try:
             with self._connect() as connection:
@@ -221,7 +315,7 @@ class VolumeIdentityStore:
 
     def bind_volume(self, root: Path, dir_fd: int, *, mounted: bool) -> None:
         """Pair a first placement with the inspected root, never replacing a token."""
-        if self.path is None or _mounted(root) != mounted:
+        if self.path is None or self.needs_verification(root) or _mounted(root) != mounted:
             return
         if not os.path.samestat(os.fstat(dir_fd), root.stat()):
             return
@@ -348,6 +442,7 @@ class VolumeGate:
         if index.suffix:
             # Older releases interpreted a dotted index directory as a file.
             store.import_legacy(identity_db_path(index.parent, roots), roots)
+        store.guard_history(registry, database_dir.expanduser(), index)
         gate = cls(store, media_storage=registry)
         for location_id, root in registry._roots.items():
             location = registry._locations[location_id]
@@ -372,6 +467,8 @@ class VolumeGate:
             return False
         try:
             identity = self.store.get(root)
+            if identity is None and self.store.needs_verification(root):
+                return False
             mounted = _mounted(root)
             if not mounted and self._require_mount(root):
                 return False
@@ -418,6 +515,8 @@ class VolumeGate:
             return "unavailable"
         try:
             identity = self.store.get(root)
+            if identity is None and self.store.needs_verification(root):
+                return "unavailable"
             if self.media_storage is not None:
                 mounted = _mounted(root)
                 if not mounted and self._require_mount(root):

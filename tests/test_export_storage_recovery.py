@@ -1,4 +1,6 @@
 """Transient storage failures must not retire long-lived consumers."""
+import multiprocessing
+import os
 import sqlite3
 import threading
 from unittest.mock import Mock, patch
@@ -322,14 +324,15 @@ def test_partial_cleanup_failure_does_not_replace_publication_error(exports, tmp
                 exports._write_manifest("test", {}, exports_dir=exports.exports_dir)
 
 
-def _optional_export_manager(base, root):
+def _optional_export_manager(base, root, *, standalone=False):
     from survng.app.config import MediaStorageConfig, MediaStorageLocationConfig
     from survng.app.media_storage import MediaStorageRegistry
 
     registry = MediaStorageRegistry(base / "storage", MediaStorageConfig(locations=[
         MediaStorageLocationConfig(id="archive", path=str(root), roles=["exports"], require_mount=False),
     ]))
-    registry.configure_volume_identity(database_dir=base / "database", recording_index_dir=base / "index")
+    if not standalone:
+        registry.configure_volume_identity(database_dir=base / "database", recording_index_dir=base / "index")
     return MediaExportManager(base / "storage", base / "database", lambda: None,
                               lambda: "ffmpeg", lambda: "cpu", media_storage=registry)
 
@@ -474,3 +477,145 @@ def test_export_volume_replaced_during_job_update(tmp_path, monkeypatch):
     final = Path(manager.store.get(job["id"])["output_path"])
     assert final.read_bytes() == b"other"
     assert final.with_suffix(".mp4.partial").read_bytes() == b"unrelated"
+
+
+def _restart_unbound_exports(base, disk, mounted):
+    from survng.app.media_storage import MediaStorageRegistry
+
+    with patch.object(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: mounted)):
+        owner = _optional_export_manager(base, disk)
+        owner.cleanup()
+        with pytest.raises(OSError):
+            owner._prepare_output_directory()
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+@pytest.mark.parametrize("collision", [False, True])
+def test_unbound_export_upgrade_defers_every_artifact_until_owner_verifies(tmp_path, monkeypatch, mounted, collision):
+    from survng.app.media_storage import MediaStorageRegistry
+
+    disk = tmp_path / "media"
+    disk.mkdir()
+    # Legacy placements could publish without ever creating a witness.
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: False))
+    owner = _optional_export_manager(tmp_path, disk)
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: not mounted))
+    jobs, originals = {}, {}
+    for status in ("completed", "failed", "cancelled"):
+        key, output, manifest = _completed_export(owner, size=7)
+        error = "transcode failed" if status == "failed" else ""
+        owner.store.update(key, status=status, error=error)
+        jobs[key] = (output, status, error)
+        for path in (output, manifest):
+            partial = path.with_suffix(path.suffix + ".partial")
+            partial.write_bytes(b"partial")
+            originals[path] = path.read_bytes()
+            originals[partial] = partial.read_bytes()
+    assert owner.media_storage.volume_gate().store.get(disk) is None
+    disk.rename(tmp_path / "detached")
+    disk.mkdir()
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: mounted))
+    if collision:
+        for path in originals:
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(b"unrelated")
+            os.utime(path, (1, 1))  # Also exercise the stale partial sweep.
+
+    def check_pending(owner):
+        assert owner.summary()["bytes"] == 21
+        for key, (output, status, error) in jobs.items():
+            row = owner.store.get(key)
+            assert row["size_bytes"] == 7 and row["output_path"] == str(output)
+            if status == "completed":
+                assert row["status"] == "deleting"
+            else:
+                assert row["status"] == status and row["error"] == error
+        for path, original in originals.items():
+            assert (tmp_path / "detached" / path.relative_to(disk)).read_bytes() == original
+            if collision:
+                assert path.read_bytes() == b"unrelated"
+
+    # Standalone consumers must consult the actual exports database too.
+    owner = _optional_export_manager(tmp_path, disk, standalone=True)
+    owner.cleanup()
+    check_pending(owner)
+    child = multiprocessing.get_context("spawn").Process(target=_restart_unbound_exports, args=(tmp_path, disk, mounted))
+    child.start()
+    child.join(30)
+    if child.is_alive():
+        child.terminate()
+        child.join()
+        pytest.fail("export recovery hung")
+    assert child.exitcode == 0
+    check_pending(owner)
+    disk.rename(tmp_path / "replacement")
+    (tmp_path / "detached").rename(disk)
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: not mounted))
+    owner = _optional_export_manager(tmp_path, disk)
+    owner.cleanup()
+    assert owner.summary()["bytes"] == 21
+    assert all(path.read_bytes() == content for path, content in originals.items())
+    assert owner.media_storage.volume_gate().store.reconcile(disk, require_mount=False)
+    owner.cleanup()
+    assert owner.summary()["bytes"] == 0
+    assert all(not path.exists() for path in originals)
+    assert all(owner.store.get(key) is None for key in jobs)
+    with patch.object(owner, "_remove_artifact") as remove:
+        owner.cleanup()
+        remove.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_expiry_preserves_rollback_outcome_while_storage_unavailable(exports, status):
+    key, output, _ = _completed_export(exports, size=7)
+    exports.store.update(key, status=status, error="original failure")
+    with patch.object(exports, "_remove_artifact", side_effect=PermissionError("offline")):
+        exports.cleanup()
+        exports.cleanup()
+    row = exports.store.get(key)
+    assert row["status"] == status and row["error"] == "original failure"
+    assert row["output_path"] == str(output) and row["size_bytes"] == 7
+    exports.cleanup()
+    assert exports.store.get(key) is None and not output.exists()
+
+
+def test_pathless_interrupted_job_waits_for_verified_volume_before_retry(tmp_path, monkeypatch):
+    from survng.app.media_storage import MediaStorageRegistry
+
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: False))
+    disk = tmp_path / "media"
+    disk.mkdir()
+    manager = _optional_export_manager(tmp_path, disk)
+    key, output, manifest = _completed_export(manager, expired=False)
+    manager.store.update(key, status="running", output_path="", size_bytes=0)
+    disk.rename(tmp_path / "detached")
+    disk.mkdir()
+    for path in (output, manifest):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"unrelated")
+    owner = _optional_export_manager(tmp_path, disk)
+    owner.cleanup()
+    row = owner.store.get(key)
+    assert row["phase"] == "Rollback pending" and row["status"] == "failed"
+    assert output.read_bytes() == manifest.read_bytes() == b"unrelated"
+    disk.rename(tmp_path / "replacement")
+    (tmp_path / "detached").rename(disk)
+    assert owner.media_storage.volume_gate().store.reconcile(disk, require_mount=False)
+    owner.cleanup()
+    assert not output.exists() and not manifest.exists()
+    assert owner.store.get(key)["error"] == row["error"] == "export interrupted by server restart"
+    assert not owner.store.pending_deletion_ids("")
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_pathless_expiry_preserves_original_outcome_on_unverified_volume(exports, status):
+    key, output, manifest = _completed_export(exports, size=7)
+    exports.store.update(key, status=status, phase="Stopped", output_path="", error="original outcome")
+    with patch.object(exports, "_remove_artifact", side_effect=PermissionError("offline")):
+        exports.cleanup()
+        exports.cleanup()
+    row = exports.store.get(key)
+    assert row["status"] == status and row["error"] == "original outcome"
+    assert row["size_bytes"] == 7 and output.exists() and manifest.exists()
+    exports.cleanup()
+    assert exports.store.get(key) is None and not output.exists() and not manifest.exists()

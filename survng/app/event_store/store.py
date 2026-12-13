@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -256,6 +257,8 @@ class EventStore(
         self.db_path = (database_dir or storage_dir) / "survng.sqlite3"
         self.jobs_db_path = self.db_path.parent / "detection-jobs.sqlite3"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if media_storage is not None:
+            media_storage.volume_gate(self.db_path.parent)
         # Long holds are attributed to the acquiring call site (diagnostic):
         # every camera's event writes queue behind this lock.
         self._lock = TimedLock(
@@ -1863,9 +1866,12 @@ class EventStore(
     def _snapshot_path_for_retention(self, raw_path: str) -> Path:
         """Resolve a snapshot retention path even when its file is gone."""
         path = Path(raw_path)
-        resolved = (
-            path if path.is_absolute() else self.storage_dir / path
-        ).resolve(strict=False)
+        expected = path if path.is_absolute() else self.storage_dir.resolve() / path
+        resolved = expected.resolve(strict=False)
+        # A redirected path could otherwise be checked against a different,
+        # verified root and authorize removal of its unrelated image.
+        if self.media_storage is not None and (str(path) != raw_path or expected != resolved):
+            raise PermissionError("snapshot path changed")
         if resolved.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
             raise PermissionError("snapshot is not an image")
         if self.media_storage is None:
@@ -1992,6 +1998,24 @@ class EventStore(
                 (cutoff, limit),
             ).fetchall()
 
+    def _releasable_snapshot_claims(self, conn: sqlite3.Connection) -> list[tuple[str, str]]:
+        # An expired lease is not proof of ownership. Probe outside the
+        # writer lock and release only the same lease that we inspected.
+        stale_before = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        stale = conn.execute(
+            "select path, claimed_at from media_deletion_claims where role='snapshot' and claimed_at < ?",
+            (stale_before,),
+        ).fetchall()
+        releasable = []
+        for raw, stamp in stale:
+            try:
+                path = self._snapshot_path_for_retention(raw)
+                if self._snapshot_verdict(path) in {"present", "confirmed_absent"}:
+                    releasable.append((raw, stamp))
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return releasable
+
     def apply_snapshot_retention(self, cutoff_epoch: float, limit: int) -> dict[str, Any]:
         """Delete age-expired incident images and clear every stale reference."""
         cutoff = datetime.fromtimestamp(float(cutoff_epoch), timezone.utc).isoformat()
@@ -2002,13 +2026,15 @@ class EventStore(
         # between batches. A candidate can have gained a new reference since
         # discovery, so never claim based only on the read-only snapshot.
         for offset in range(0, max(1, len(candidates)), self.SNAPSHOT_REFERENCE_WRITE_BATCH):
-            with self._lock, self._connect() as conn:
+            # Acquire only after the filesystem probes, hold through commit.
+            with ExitStack() as locks, self._connect() as conn:
+                releasable = self._releasable_snapshot_claims(conn) if offset == 0 else []
+                locks.enter_context(self._lock)
                 conn.execute("begin immediate")
-                if offset == 0:
-                    conn.execute(
-                        "delete from media_deletion_claims "
-                        "where role = 'snapshot' and claimed_at < ?",
-                        ((datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),),
+                if releasable:
+                    conn.executemany(
+                        "delete from media_deletion_claims where role='snapshot' and path=? and claimed_at=?",
+                        releasable,
                     )
                 claimed_at = datetime.now(timezone.utc).isoformat()
                 for candidate in candidates[offset : offset + self.SNAPSHOT_REFERENCE_WRITE_BATCH]:
