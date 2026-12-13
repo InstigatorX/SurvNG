@@ -1653,6 +1653,68 @@ class SemanticIndexTest(unittest.TestCase):
         with self.assertRaises(SemanticMediaUnavailable):
             service._index_event(invalid)
 
+    def test_outbox_respects_durable_media_deadline_until_new_evidence(self):
+        from survng.app.config import SemanticSearchConfig
+        from survng.app.evidence_projection import EvidenceProjection
+        from survng.app.semantic_search import SEMANTIC_MEDIA_QUARANTINE_RETRY_SECONDS
+
+        event = {"id": 1, "snapshot_path": "missing.jpg", "objects": [{"label": "car"}],
+                 "evidence_revision": 5, "scene_media_revision": 8}
+
+        def reopen():
+            service = SemanticSearchService(
+                SemanticSearchConfig(enabled=True), SemanticIndex(self.database_path),
+                Path(self.temporary.name), {},
+            )
+            service.encoder = Mock(identity=self.identity)
+            return service
+
+        with patch("survng.app.semantic_search.time.time", return_value=1000) as clock:
+            for _ in range(3):
+                self.index.record_media_failure(self.identity, 1, RuntimeError("missing"), event=event)
+            service = reopen()
+            projection = EvidenceProjection(None, lambda: service, None, Mock())
+            for delay in (5, 10, 895):
+                clock.return_value = 1000 + delay
+                self.assertFalse(projection._semantic_current(service, event, delay))
+                self.assertTrue(service._queue.empty())
+            self.assertFalse(service.refresh_event(event))
+            service._event_store = Mock(spec=["get"], get=Mock(return_value=event))
+            compact = dict(event)
+            del compact["scene_media_revision"]
+            self.assertEqual(service._consume_backfill_rows(service._event_store, [compact]), [])
+            for change in ({"evidence_revision": 6}, {"scene_media_revision": 9}, {"snapshot_path": "new.jpg"}):
+                self.assertTrue(reopen().queue_event({**event, **change}))
+            clock.return_value = 1000 + SEMANTIC_MEDIA_QUARANTINE_RETRY_SECONDS
+            self.assertTrue(service.queue_event(event))
+            self.assertEqual(len(service._consume_backfill_rows(service._event_store, [compact])), 1)
+            self.assertEqual(service._queue.qsize(), 1)
+            self.assertEqual(service.index.due_media_failures(self.identity), [1])
+            service._retry_quarantined_media(Mock(get=Mock(return_value=event)))
+            self.assertEqual(service.index.due_media_failures(self.identity), [1])
+            self.assertTrue(service._queue.get_nowait()[2]["_semantic_revision"].historical)
+            service.index.clear_media_failure(self.identity, 1)
+            self.assertTrue(reopen().queue_event(event))
+
+    def test_quarantined_replacement_failure_stays_scheduled_without_outbox(self):
+        from survng.app.config import SemanticSearchConfig
+        from survng.app.semantic_search import SemanticMediaUnavailable
+
+        event = {"id": 1, "snapshot_path": "lost.jpg", "scene_media_revision": 2}
+        service = SemanticSearchService(SemanticSearchConfig(enabled=True), self.index,
+                                        Path(self.temporary.name), {})
+        service.encoder = Mock(identity=self.identity)
+        with patch("survng.app.semantic_search.time.time", return_value=1000) as clock:
+            for _ in range(3):
+                self.index.record_media_failure(self.identity, 1, RuntimeError("legacy"))
+            clock.return_value = 1901
+            with patch.object(service, "index_event", side_effect=SemanticMediaUnavailable("missing")):
+                service._retry_quarantined_media(Mock(get=Mock(return_value=event)))
+            self.assertEqual(self.index.due_media_failures(self.identity), [])
+            self.assertEqual(self.index.media_retry_at(self.identity, event), 2801)
+            clock.return_value = 2801
+            self.assertEqual(self.index.due_media_failures(self.identity), [1])
+
     def test_missing_historical_media_is_durably_quarantined_and_retried(self) -> None:
         from survng.app.config import SemanticSearchConfig
         from survng.app.semantic_search import (

@@ -26,7 +26,7 @@ from ..media_storage import MediaStorageRegistry, path_presence
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..object_motion import tracking_motion_promotions
 from ..schema_bootstrap import schema_bootstrap
-from ..schema_migrations import migrate_schema, repair_classifier_hints
+from ..schema_migrations import MEDIA_FAILURE_TABLE, migrate_schema, repair_classifier_hints
 from ..stationary_policy import policy_person_suppression
 from ..perf_samples import SlowSiteTable, TimedLock
 from .best_cover import EventStoreBestCoverMixin
@@ -298,6 +298,7 @@ class EventStore(
             self._init_scene_tracking_schema(conn)
         self._init_best_cover_db()
         with self._connect() as conn:
+            conn.execute(MEDIA_FAILURE_TABLE)
             migrate_schema(conn, "main")
             repair_classifier_hints(conn)
         self._recover_snapshot_deletion_claims()

@@ -43,7 +43,7 @@ from .semantic_attributes import (
 from .main_database import connect_main_database, create_index_logged
 from .media_storage import MediaStorageRegistry
 from .schema_bootstrap import schema_bootstrap
-from .schema_migrations import preflight_schema
+from .schema_migrations import MEDIA_FAILURE_REVISION, MEDIA_FAILURE_TABLE, SchemaMigrationError, preflight_schema
 from .openclip_tokenizer import OpenClipBpeTokenizer
 
 LOGGER = logging.getLogger("uvicorn.error")
@@ -506,7 +506,9 @@ class SemanticIndex:
 
     def _init_db(self) -> None:
         with schema_bootstrap(self.database_path), self._connect() as connection:
-            preflight_schema(connection, "main", projection=True)
+            version = preflight_schema(connection, "main", projection=True)
+            if 0 < version < 4:
+                raise SchemaMigrationError("open the event store to upgrade semantic retries first")
             connection.execute("pragma journal_mode = wal")
             connection.execute("pragma synchronous = normal")
             connection.execute(
@@ -616,18 +618,11 @@ class SemanticIndex:
                     primary key (model_fingerprint, preprocessing_fingerprint)
                 )
             """)
-            connection.execute("""
-                create table if not exists semantic_media_failures (
-                    event_id integer not null references events(id) on delete cascade,
-                    model_fingerprint text not null,
-                    preprocessing_fingerprint text not null,
-                    failure_count integer not null default 0,
-                    last_error text not null default '',
-                    last_attempt_at real not null,
-                    next_attempt_at real not null,
-                    primary key(event_id,model_fingerprint,preprocessing_fingerprint)
-                )
-            """)
+            # Offline tools can use a bare events table without adopting the
+            # main database. Only the event store can migrate a versioned file.
+            if not version:
+                connection.execute(MEDIA_FAILURE_TABLE)
+                MEDIA_FAILURE_REVISION.apply(connection, "main")
 
     def upsert(
         self,
@@ -2372,6 +2367,7 @@ class SemanticIndex:
 
     def record_media_failure(
         self, identity: SemanticModelIdentity, event_id: int, error: BaseException,
+        *, event: dict[str, Any] | None = None,
     ) -> bool:
         now = time.time()
         with self._lock, self._connect() as connection:
@@ -2379,15 +2375,16 @@ class SemanticIndex:
                 """
                 insert into semantic_media_failures(
                     event_id,model_fingerprint,preprocessing_fingerprint,
-                    failure_count,last_error,last_attempt_at,next_attempt_at
-                ) values(?,?,?,?,?,?,?)
+                    failure_count,last_error,last_attempt_at,next_attempt_at,evidence_key
+                ) values(?,?,?,?,?,?,?,?)
                 on conflict(event_id,model_fingerprint,preprocessing_fingerprint)
-                do update set failure_count=failure_count+1,
+                do update set failure_count=failure_count+1, evidence_key=excluded.evidence_key,
                     last_error=excluded.last_error,last_attempt_at=excluded.last_attempt_at,
                     next_attempt_at=excluded.next_attempt_at
                 """,
                 (int(event_id), identity.model_fingerprint, identity.preprocessing_fingerprint,
-                 1, str(error)[:500], now, now + SEMANTIC_MEDIA_QUARANTINE_RETRY_SECONDS),
+                 1, str(error)[:500], now, now + SEMANTIC_MEDIA_QUARANTINE_RETRY_SECONDS,
+                 _media_failure_key(event) if event is not None else ""),
             )
             count = connection.execute(
                 "select failure_count from semantic_media_failures where event_id=? "
@@ -2395,6 +2392,23 @@ class SemanticIndex:
                 (int(event_id), identity.model_fingerprint, identity.preprocessing_fingerprint),
             ).fetchone()[0]
         return int(count) >= SEMANTIC_MEDIA_QUARANTINE_ATTEMPTS
+
+    def media_retry_at(self, identity: SemanticModelIdentity, event: dict[str, Any]) -> float | None:
+        """Share the supervisor deadline with all producers of the same evidence."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "select evidence_key,next_attempt_at,failure_count from semantic_media_failures where event_id=? "
+                "and model_fingerprint=? and preprocessing_fingerprint=?",
+                (int(event["id"]), identity.model_fingerprint, identity.preprocessing_fingerprint),
+            ).fetchone()
+        if row is None:
+            return None
+        # A prior build lacked a revision key. Recheck changed or unknown
+        # evidence immediately, but preserve the historical retry count. A
+        # failed recheck still needs a supervisor even without an outbox row.
+        if not row[0] or row[0] != _media_failure_key(event) or row[2] < SEMANTIC_MEDIA_QUARANTINE_ATTEMPTS:
+            return 0.0
+        return float(row[1])
 
     def clear_media_failure(self, identity: SemanticModelIdentity, event_id: int) -> None:
         with self._lock, self._connect() as connection:
@@ -3311,6 +3325,15 @@ def _semantic_revision_value(value: object) -> int:
         return 0
 
 
+def _media_failure_key(event: Mapping[str, Any]) -> str:
+    # The revision counters include object changes. Avoid hashing the raw
+    # object representation, which differs between history and live reads.
+    key = (_semantic_revision_value(event.get("evidence_revision")),
+           _semantic_revision_value(event.get("scene_media_revision")),
+           str(event.get("snapshot_path") or ""))
+    return hashlib.sha256(json.dumps(key).encode()).hexdigest()
+
+
 def _semantic_evidence_identity(event: Mapping[str, Any]) -> tuple[Any, ...]:
     """Identity of the image and detections an in-flight embedding describes.
 
@@ -3830,14 +3853,23 @@ class SemanticSearchService(DisabledSemanticSearch):
                 if event is None:
                     self.index.clear_media_failure(encoder.identity, event_id)
                     continue
-                queued = self._revision_event(event, refresh=True)
-                revision = queued.get("_semantic_revision")
-                if isinstance(revision, _SemanticEventRevision):
+                with self._event_revision_lock:
+                    queued = self._revision_event(event, refresh=True)
+                    revision = queued["_semantic_revision"]
+                    if revision.pending:
+                        continue
+                    deadline = self.index.media_retry_at(encoder.identity, queued)
+                    if deadline is not None and time.time() < deadline:
+                        continue
                     revision.historical = True
-                self.index_event(queued)
-            except SemanticMediaUnavailable as exc:
-                self.index.record_media_failure(encoder.identity, event_id, exc)
-                continue
+                    revision.pending = True
+                try:
+                    self.index_event(queued)
+                except SemanticMediaUnavailable as exc:
+                    self.index.record_media_failure(encoder.identity, event_id, exc, event=queued)
+                    continue
+                finally:
+                    revision.pending = False
             except Exception as exc:
                 if _quarantine_failure_is_systemic(exc):
                     raise
@@ -4019,24 +4051,30 @@ class SemanticSearchService(DisabledSemanticSearch):
                 if not self._history_queue_has_capacity():
                     self._stop.wait(0.1)
                     continue
-                queued = self._revision_event(event)
-                revision = queued.get("_semantic_revision")
-                if isinstance(revision, _SemanticEventRevision):
+                with self._event_revision_lock:
+                    # A compact history row can lack the scene revision.
+                    # Resolve it after waiting for space and share in-flight
+                    # work with live submissions before advancing the cursor.
+                    queued = self._revision_event(event)
+                    revision = queued["_semantic_revision"]
+                    if revision.pending:
+                        revision.historical = True
+                        tokens.append(revision)
+                        break
+                    if self.encoder:
+                        deadline = self.index.media_retry_at(self.encoder.identity, queued)
+                        if deadline is not None and time.time() < deadline:
+                            break
                     revision.outcome = ""
                     revision.historical = True
                     revision.pending = True
-                try:
-                    self._queue.put(
-                        (1, next(self._queue_sequence), queued),
-                        timeout=0.5,
-                    )
-                except queue.Full:
-                    if isinstance(revision, _SemanticEventRevision):
+                    try:
+                        self._queue.put_nowait((1, next(self._queue_sequence), queued))
+                    except queue.Full:
                         revision.pending = False
-                    continue
-                if isinstance(revision, _SemanticEventRevision):
+                        continue
                     tokens.append(revision)
-                break
+                    break
             else:
                 return None
         return tokens
@@ -4101,11 +4139,17 @@ class SemanticSearchService(DisabledSemanticSearch):
         revision = event["_semantic_revision"]
         if revision.pending:
             return True
+        deadline = self.index.media_retry_at(self.encoder.identity, event)
+        if deadline is not None:
+            if time.time() < deadline:
+                return False
+            revision.historical = True
         try:
-            self._queue.put_nowait((0, next(self._queue_sequence), dict(event)))
             revision.pending = True
+            self._queue.put_nowait((0, next(self._queue_sequence), dict(event)))
             return True
         except queue.Full:
+            revision.pending = False
             self._error = "index queue is full"
             return False
 
@@ -4183,7 +4227,7 @@ class SemanticSearchService(DisabledSemanticSearch):
                         and isinstance(exc, SemanticMediaUnavailable)
                         and self.encoder is not None
                         and self.index.record_media_failure(
-                            self.encoder.identity, int(event.get("id") or 0), exc,
+                            self.encoder.identity, int(event.get("id") or 0), exc, event=event,
                         )
                     )
                     revision.outcome = "quarantined" if quarantined else "failed"

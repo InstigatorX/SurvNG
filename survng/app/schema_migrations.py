@@ -67,6 +67,28 @@ _CLASSIFIER_HINTS = Migration(
         "where hint_class != ''",
     ),
 )
+# This projection was optional before main v4. Bootstrap its original shape
+# for stores where semantic search has never been enabled.
+MEDIA_FAILURE_TABLE = """
+create table if not exists semantic_media_failures (
+    event_id integer not null references events(id) on delete cascade,
+    model_fingerprint text not null,
+    preprocessing_fingerprint text not null,
+    failure_count integer not null default 0,
+    last_error text not null default '',
+    last_attempt_at real not null,
+    next_attempt_at real not null,
+    primary key(event_id,model_fingerprint,preprocessing_fingerprint)
+)
+"""
+MEDIA_FAILURE_REVISION = Migration(
+    "scope media retries to the failed evidence revision",
+    required=(("semantic_media_failures", "event_id model_fingerprint preprocessing_fingerprint "
+               "failure_count last_error last_attempt_at next_attempt_at"),),
+    additions=(("semantic_media_failures", "evidence_key", "text not null default ''"),),
+)
+
+
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
     "main": (
         _baseline(
@@ -97,6 +119,7 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
                 "on scene_analysis_jobs(end_epoch) where attempts > 1",
             ),
         ),
+        MEDIA_FAILURE_REVISION,
     ),
     "jobs": (_baseline(
         ("detection_jobs", "id camera_id dedupe_key payload_json state attempts available_at "

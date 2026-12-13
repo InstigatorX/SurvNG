@@ -395,3 +395,35 @@ def test_system_review_upgrade_uses_recent_ranges_and_retries_atomically(tmp_pat
         plans = [row[3] for sql in queries for row in conn.execute("explain query plan " + sql)]
         assert any("SEARCH" in p and "COVERING INDEX scene_review_decisions" in p for p in plans)
         assert any("SEARCH" in p and "scene_review_reclaims" in p for p in plans)
+
+
+def test_upgrade_existing_quarantine_preserves_attempts_and_recovers_from_failed_ddl(tmp_path, monkeypatch):
+    from survng.app.semantic_search import SemanticIndex
+
+    original = MIGRATIONS["main"]
+    monkeypatch.setitem(MIGRATIONS, "main", original[:3])
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion")
+    with store._connect() as conn:
+        conn.execute("insert into semantic_media_failures values(?, 'm', 'p', 45, 'missing', 10, 910)",
+                     (event["id"],))
+        before = _history(conn)
+    with pytest.raises(SchemaMigrationError, match="event store"):
+        SemanticIndex(store.db_path)
+    step = original[3]
+    monkeypatch.setitem(MIGRATIONS, "main", original[:3] + (
+        Migration("interrupt", additions=step.additions, sql=("select * from missing_test_table",)),
+    ))
+    with pytest.raises(sqlite3.OperationalError, match="missing_test_table"):
+        EventStore(tmp_path)
+    with store._connect() as conn:
+        assert _history(conn) == before
+        assert "evidence_key" not in {r[1] for r in conn.execute("pragma table_info(semantic_media_failures)")}
+        assert not conn.execute("select 1 from sqlite_master where name='semantic_embeddings'").fetchone()
+    monkeypatch.setitem(MIGRATIONS, "main", original)
+    with EventStore(tmp_path)._connect() as conn:
+        assert _history(conn)[:3] == before
+        assert tuple(conn.execute(
+            "select failure_count, next_attempt_at, evidence_key from semantic_media_failures"
+        ).fetchone()) == (45, 910, "")
+    SemanticIndex(store.db_path)
