@@ -16,7 +16,7 @@ from ..main_database import (
     stamp_startup_recovery,
     startup_recovery_pending,
 )
-from ..schema_migrations import migrate_schema, preflight_schema
+from ..schema_migrations import migrate_schema, preflight_owner_schema, preflight_schema
 
 LOGGER = logging.getLogger(__name__)
 
@@ -300,7 +300,7 @@ class EventStoreJobsMixin:
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
-            preflight_schema(conn, "main")
+            preflight_owner_schema(conn, "main")
             conn.execute("pragma journal_mode = wal")
             conn.execute("pragma synchronous = normal")
             conn.execute(
