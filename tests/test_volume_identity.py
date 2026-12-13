@@ -536,3 +536,134 @@ def test_swap_between_stat_and_unlink_preserves_replacement(tmp_path):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("original_mounted", [False, True])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_unbound_upgrade_requires_verified_original_before_cleanup(
+    tmp_path, monkeypatch, original_mounted, replacement,
+):
+    from survng.app.main_database import forget_startup_recovery
+
+    disk = tmp_path / "photos"
+    disk.mkdir()
+    mounted = False
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: mounted))
+    _, owner = _start_optional_snapshots(tmp_path, disk)
+    # The old writer created a file without ever recording a volume token.
+    mounted = original_mounted
+    photo = disk / "snapshots" / "gate" / "sample.jpg"
+    photo.parent.mkdir(parents=True)
+    photo.write_bytes(b"original")
+    event = owner.add_event("gate", "object", snapshot_path=str(photo), created_at="2020")
+    with owner._connect() as conn:
+        if not replacement:
+            conn.execute("insert into media_deletion_claims values (?, 'snapshot', 0)", (str(photo),))
+    disk.rename(tmp_path / "original")
+    mounted = not original_mounted
+    photo.parent.mkdir(parents=True)
+    if replacement:
+        photo.write_bytes(b"unrelated")
+    for _ in range(2):
+        forget_startup_recovery()
+        registry, owner = _start_optional_snapshots(tmp_path, disk)
+        gate = registry.volume_gate()
+        assert gate.verdict(photo) == "unavailable"
+        with pytest.raises(OSError):
+            registry.directory("snapshots", "gate", "gate")
+        gate.store.note_mounted(disk)
+        assert gate.store.get(disk) is None and not (disk / WITNESS_NAME).exists()
+        owner.apply_snapshot_retention(time.time(), 100)
+        with owner._connect() as conn:
+            assert conn.execute("select snapshot_path from events where id=?", (event["id"],)).fetchone()[0] == str(photo)
+            if not replacement:
+                assert conn.execute("select count(*) from media_deletion_claims").fetchone()[0] == 1
+        if replacement:
+            assert photo.read_bytes() == b"unrelated"
+
+    disk.rename(tmp_path / "replacement")
+    (tmp_path / "original").rename(disk)
+    mounted = original_mounted
+    assert gate.verdict(photo) == "unavailable"
+    assert photo.read_bytes() == b"original"
+    assert gate.store.reconcile(disk, require_mount=False)
+    assert owner.apply_snapshot_retention(time.time(), 100)["deleted_files"] == 1
+    assert not photo.exists()
+    assert owner.apply_snapshot_retention(time.time(), 100)["selected_files"] == 0
+    if replacement:
+        assert (tmp_path / "replacement" / photo.relative_to(disk)).read_bytes() == b"unrelated"
+
+
+def test_default_local_storage_with_colocated_databases_survives_reopen(tmp_path, monkeypatch):
+    from survng.app.events import EventStore
+
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: False))
+    config = MediaStorageConfig(locations=[MediaStorageLocationConfig(id="main", path=str(tmp_path))])
+
+    def start():
+        registry = MediaStorageRegistry(tmp_path, config)
+        registry.configure_volume_identity(database_dir=tmp_path, recording_index_dir=tmp_path)
+        return registry, EventStore(tmp_path, media_storage=registry)
+
+    registry, owner = start()
+    photo = registry.directory("snapshots", "gate") / "sample.jpg"
+    photo.write_bytes(b"original")
+    owner.add_event("gate", "object", snapshot_path=str(photo), created_at="2020")
+    registry, owner = start()
+    assert registry.directory("snapshots", "gate") == photo.parent
+    assert owner.apply_snapshot_retention(time.time(), 100)["deleted_files"] == 1
+    assert not photo.exists()
+
+
+def test_unverified_relative_claim_cannot_redirect_into_verified_sibling(tmp_path, monkeypatch):
+    from survng.app.events import EventStore
+    from survng.app.main_database import forget_startup_recovery
+
+    a, b = tmp_path / "media", tmp_path / "media-new"
+    for root in (a, b):
+        (root / "snapshots").mkdir(parents=True)
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: True))
+    database = tmp_path / "database"
+    store = EventStore(tmp_path, database)
+    raw = "media/snapshots/gate/sample.jpg"
+    with store._connect() as conn:
+        conn.execute("insert into media_deletion_claims values (?, 'snapshot', 0)", (raw,))
+    registry = MediaStorageRegistry(tmp_path, MediaStorageConfig(locations=[
+        MediaStorageLocationConfig(id="old", path=str(a), roles=["snapshots"]),
+        MediaStorageLocationConfig(id="new", path=str(b), roles=["snapshots"]),
+    ]))
+    registry.configure_volume_identity(database_dir=database, recording_index_dir=tmp_path / "index")
+    sibling = registry.directory("snapshots", "gate", "gate") / "sample.jpg"
+    assert sibling.is_relative_to(b)
+    sibling.write_bytes(b"unrelated")
+    (a / "snapshots" / "gate").symlink_to(sibling.parent, target_is_directory=True)
+    forget_startup_recovery()
+    store = EventStore(tmp_path, database, registry)
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from media_deletion_claims").fetchone()[0] == 1
+    with pytest.raises(PermissionError):
+        store._snapshot_path_for_retention(raw)
+    assert sibling.read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize("layout", ["inside", "equal", "outside"])
+def test_unbound_snapshot_relative_to_storage_directory(tmp_path, monkeypatch, layout):
+    from survng.app.events import EventStore
+
+    disk = tmp_path / "media"
+    base = {"inside": disk / "snapshots", "equal": disk, "outside": tmp_path}[layout]
+    photo = disk / "snapshots" / "gate" / "sample.jpg"
+    photo.parent.mkdir(parents=True)
+    db = tmp_path / "database"
+    owner = EventStore(base, db)
+    owner.add_event("gate", "object", snapshot_path=str(photo), created_at="2020")
+    photo.write_bytes(b"unrelated")
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: True))
+    registry = MediaStorageRegistry(base, MediaStorageConfig(locations=[
+        MediaStorageLocationConfig(id="media", path=str(disk), roles=["snapshots"]),
+    ]))
+    registry.configure_volume_identity(database_dir=db, recording_index_dir=tmp_path / "index")
+    owner = EventStore(base, db, registry)
+    assert owner.apply_snapshot_retention(time.time(), 100)["deleted_files"] == 0
+    assert photo.read_bytes() == b"unrelated"
+    assert not (disk / WITNESS_NAME).exists()
