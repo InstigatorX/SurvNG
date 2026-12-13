@@ -617,12 +617,25 @@ class DatabaseRetention:
         while True:
             self._check_stop()
             with self._events._connect() as conn:
+                # SQLite may seek only by timestamp for a tuple comparison
+                # with an INTEGER PRIMARY KEY, rescanning a large tie on every
+                # page. Finish the tie by ID, then fill from strictly later
+                # timestamps in the same read snapshot. Pin the composite index
+                # for the tie so ANALYZE cannot turn it into a rowid-only scan.
+                conn.execute("begin")
                 rows = conn.execute(
-                    f"select id, created_at from motion_audits where created_at < ? and {unlinked} "
-                    "and (created_at, id) > (?, ?) "
+                    "select id, created_at from motion_audits indexed by idx_motion_audits_created_at "
+                    f"where created_at = ? and id > ? and created_at < ? and {unlinked} "
                     "order by created_at, id limit ?",
-                    (cutoff, last_created, last_id, SCAN_ROWS),
+                    (last_created, last_id, cutoff, SCAN_ROWS),
                 ).fetchall()
+                if len(rows) < SCAN_ROWS:
+                    rows.extend(conn.execute(
+                        "select id, created_at from motion_audits "
+                        f"where created_at > ? and created_at < ? and {unlinked} "
+                        "order by created_at, id limit ?",
+                        (last_created, cutoff, SCAN_ROWS - len(rows)),
+                    ).fetchall())
             if not rows:
                 return
             last_created, last_id = str(rows[-1][1]), int(rows[-1][0])

@@ -320,3 +320,157 @@ def test_partial_cleanup_failure_does_not_replace_publication_error(exports, tmp
         with patch("survng.app.media_exports.os.replace", side_effect=OSError("publish failed")):
             with pytest.raises(OSError, match="publish failed"):
                 exports._write_manifest("test", {}, exports_dir=exports.exports_dir)
+
+
+def _optional_export_manager(base, root):
+    from survng.app.config import MediaStorageConfig, MediaStorageLocationConfig
+    from survng.app.media_storage import MediaStorageRegistry
+
+    registry = MediaStorageRegistry(base / "storage", MediaStorageConfig(locations=[
+        MediaStorageLocationConfig(id="archive", path=str(root), roles=["exports"], require_mount=False),
+    ]))
+    registry.configure_volume_identity(database_dir=base / "database", recording_index_dir=base / "index")
+    return MediaExportManager(base / "storage", base / "database", lambda: None,
+                              lambda: "ffmpeg", lambda: "cpu", media_storage=registry)
+
+
+@pytest.mark.parametrize("underlying_files", [False, True])
+def test_late_optional_mount_preserves_claim_and_bytes_through_restart(tmp_path, monkeypatch, underlying_files):
+    from survng.app.media_storage import MediaStorageRegistry
+
+    root = tmp_path / "archive"
+    root.mkdir()
+    mounted = False
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: mounted))
+    manager = _optional_export_manager(tmp_path, root)
+    # A local directory exists at startup. The first real placement is on a late mount.
+    root.rename(tmp_path / "underlying")
+    root.mkdir()
+    mounted = True
+    job = manager.store.create(dict(kind="recording", camera_id="gate", source="main",
+                                    start_epoch=100, end_epoch=110))
+    job_id = job["id"]
+    source = tmp_path / "render.mp4"
+    source.write_bytes(b"x" * 32)
+    output, name = manager._publish(job, source, threading.Event())
+    manager._write_manifest(job_id, {"source": "original"}, exports_dir=manager.exports_dir)
+    manifest = manager.manifest_dir / f"{job_id}.json"
+    manager.store.update(job_id, status="completed", output_name=name, expires_at="2000")
+    assert manager.output_path(job_id)[0] == output
+
+    root.rename(tmp_path / "disconnected")
+    (tmp_path / "underlying").rename(root)
+    mounted = False
+    if underlying_files:
+        for path in (output, manifest):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"unrelated")
+    manager.cleanup()
+    for owner in (manager, _optional_export_manager(tmp_path, root)):
+        owner.cleanup()
+        if underlying_files:
+            assert output.read_bytes() == manifest.read_bytes() == b"unrelated"
+        claim = owner.store.get(job_id)
+        assert claim and claim["status"] == "deleting" and claim["output_path"] == str(output)
+        assert claim["size_bytes"] == owner.summary()["bytes"] == 32
+    root.rename(tmp_path / "underlying")
+    (tmp_path / "disconnected").rename(root)
+    mounted = True
+    assert output.read_bytes() == source.read_bytes() and manifest.exists()
+    owner.cleanup()
+    owner.cleanup()
+    assert not output.exists() and not manifest.exists()
+    assert owner.store.get(job_id) is None and owner.summary()["bytes"] == 0
+
+
+def test_exports_recheck_identity_for_download_and_after_rendering(tmp_path, monkeypatch):
+    from survng.app.media_storage import MediaStorageRegistry
+
+    root = tmp_path / "media"
+    root.mkdir()
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: True))
+    manager = _optional_export_manager(tmp_path, root)
+    job_id, output, _ = _completed_export(manager)
+    assert manager.output_path(job_id)[0] == output
+    job = manager.store.create(dict(kind="recording", camera_id="gate", source="main",
+                                    start_epoch=200, end_epoch=210))
+    destination = manager._prepare_output_directory()
+    source = tmp_path / "render.mp4"
+    source.write_bytes(b"render")
+    root.rename(tmp_path / "original")
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"unrelated")
+    manager.manifest_dir.mkdir(parents=True)
+    with pytest.raises(FileNotFoundError):
+        manager.output_path(job_id)
+    with pytest.raises(OSError):
+        manager._publish(job, source, threading.Event(), exports_dir=destination)
+    with pytest.raises(OSError):
+        manager._write_manifest(job["id"], {}, exports_dir=destination)
+    assert list(output.parent.iterdir()) == [output] and not list(manager.manifest_dir.iterdir())
+    assert output.read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize("artifact", ["output", "manifest"])
+def test_interrupted_rename_retries_partial_before_releasing_bytes(exports, tmp_path, artifact):
+    job = exports.store.create(dict(kind="recording", camera_id="gate", source="main",
+                                    start_epoch=100, end_epoch=110))
+    exports.store.update(job["id"], status="running")
+    source = tmp_path / "render.mp4"
+    source.write_bytes(b"render")
+    if artifact == "manifest":
+        exports._publish(job, source, threading.Event())
+    with patch.object(exports, "_rollback_artifact"), patch(
+        "survng.app.media_exports.os.replace", side_effect=SystemExit
+    ), pytest.raises(SystemExit):
+        if artifact == "manifest":
+            exports._write_manifest(job["id"], {}, exports_dir=exports.exports_dir)
+        else:
+            exports._publish(job, source, threading.Event())
+    partial, = exports.exports_dir.rglob("*.partial")
+    restored = MediaExportManager(exports.storage_dir, exports.database_dir, lambda: None,
+                                  lambda: "ffmpeg", lambda: "cpu")
+    remove = restored._remove_artifact
+
+    def blocked(path):
+        if path == partial:
+            raise PermissionError("busy")
+        remove(path)
+
+    with patch.object(restored, "_remove_artifact", blocked):
+        restored.cleanup()
+    assert partial.exists()
+    assert restored.store.get(job["id"])["output_path"]
+    assert restored.summary()["bytes"] == len(b"render")
+    restored.cleanup()
+    assert not partial.exists() and restored.summary()["bytes"] == 0
+    assert restored.store.get(job["id"])["status"] == "failed"
+
+
+def test_export_volume_replaced_during_job_update(tmp_path, monkeypatch):
+    from pathlib import Path
+    from survng.app.media_storage import MediaStorageRegistry
+
+    root = tmp_path / "media"
+    root.mkdir()
+    monkeypatch.setattr(MediaStorageRegistry, "_has_mounted_ancestor", staticmethod(lambda _: True))
+    manager = _optional_export_manager(tmp_path, root)
+    job = manager.store.create(dict(kind="recording", camera_id="gate", source="main",
+                                    start_epoch=100, end_epoch=110))
+    source = tmp_path / "render.mp4"
+    source.write_bytes(b"render")
+    update = manager.store.update
+
+    def swap(job_id, **fields):
+        update(job_id, **fields)
+        final = Path(fields["output_path"])
+        root.rename(tmp_path / "original")
+        final.parent.mkdir(parents=True)
+        final.write_bytes(b"other")
+        final.with_suffix(".mp4.partial").write_bytes(b"unrelated")
+
+    with patch.object(manager.store, "update", swap), pytest.raises(OSError):
+        manager._publish(job, source, threading.Event())
+    final = Path(manager.store.get(job["id"])["output_path"])
+    assert final.read_bytes() == b"other"
+    assert final.with_suffix(".mp4.partial").read_bytes() == b"unrelated"
