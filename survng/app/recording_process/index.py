@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -29,7 +30,7 @@ from ..recording_media import (
 
 if TYPE_CHECKING:
     # Annotation-only: recorder.py imports this module, so a runtime import would cycle.
-    from .recorder import RecorderKey
+    from .recorder import ProcessItem, RecorderKey
 
 
 LOGGER = logging.getLogger("survng.app.recorder")
@@ -701,6 +702,108 @@ class RecordingIndexMixin:
                     files.append(path)
         return files
 
+    def _queue_final_index(self, key: RecorderKey, item: ProcessItem) -> None:
+        # Disabled cameras drop out of _wanted_keys immediately. The indexer
+        # still owes them a final pass, independent of policy and reader demand.
+        with self._lock:
+            self._final_index_pending[item[2]] = (key, time.time(), item)
+        if self._index_stop.is_set():
+            return  # stop_all drains the outstanding tails
+        if self._index_thread is not None and self._index_thread.is_alive():
+            self._index_wake.set()
+        else:
+            self._drain_final_index()
+
+    def _drain_final_index(self) -> None:
+        with self._lock:
+            pending = dict(self._final_index_pending)
+        for keeper, request in pending.items():
+            key, stopped_at, (process, _, _) = request
+            # A bounded stop/join can time out. Never use a stop request as
+            # proof that the last file is closed.
+            complete = False
+            try:
+                if process.poll() is not None and not keeper.is_alive():
+                    complete = self._index_stopped_tail(*key, stopped_at, keeper)
+            except Exception:
+                self._log_index_exception(
+                    f"final:{key}", "Final recording index refresh failed for %s/%s", *key,
+                )
+            if not complete:
+                if not self._index_stop.is_set() and time.time() - stopped_at < 300:
+                    continue
+                LOGGER.warning("Final recording discovery incomplete for %s/%s", *key)
+            with self._lock:
+                if self._final_index_pending.get(keeper) is request:
+                    del self._final_index_pending[keeper]
+
+    def _index_stopped_tail(
+        self, camera_id: str, source: str, stopped_at: float, keeper: threading.Thread,
+    ) -> bool:
+        # Prefer the closed writer's bounded list. It survives clock changes,
+        # slow disk catch-up, hour boundaries and a replacement writer.
+        published = getattr(keeper, "published_paths", None)
+        if isinstance(published, deque):
+            files = list(published)
+        else:
+            # Direct-to-disk writers have no journal. Cover the final open
+            # file plus at least two periodic discovery intervals.
+            files = self._recent_hour_recording_files(
+                camera_id, source, after_epoch=stopped_at - max(30.0, 3 * self.segment_seconds),
+            )
+            files.sort(key=lambda path: self.recording_start_epoch(path) or 0)
+        # Recheck the last two cuts even if a racing discovery saw them
+        # before close. Older indexed segments need no fresh media probes.
+        indexed = self.indexed_path_subset({str(path) for path in files[:-2]})
+        candidates = []
+        complete = True
+        for path in files:
+            if str(path) in indexed:
+                continue
+            verdict = self._file_verdict(path)
+            if verdict == "present":
+                candidates.append(path)
+            elif verdict != "confirmed_absent":
+                complete = False
+        rows = self._recording_rows_for_files(
+            camera_id, source, candidates, writer_closed=isinstance(published, deque),
+        )
+        finalized = []
+        for row in rows:
+            path = Path(row["path"])
+            before = path.stat()
+            duration, error = self._probe_recording(path)
+            fingerprint, video_seconds = mp4_playback_metadata(path)
+            after = path.stat()
+            if (
+                self._file_verdict(path) != "present"
+                or not os.path.samestat(before, after)
+                or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
+                or (before.st_size, before.st_mtime) != (row["size_bytes"], row["modified_at"])
+            ):
+                complete = False
+                continue
+            # Keep an unplayable row for an empty/header-only MP4. Otherwise
+            # ordinary on-demand discovery would recreate it as playable.
+            playable = not error and duration is not None
+            row.update(
+                playable=playable, validated=True, health_error=error,
+                stream_fingerprint=fingerprint, fingerprint_checked=True,
+            )
+            if playable:
+                seconds = duration
+                if video_seconds is not None and 0 < video_seconds <= max(60.0, 3 * self.segment_seconds):
+                    seconds = video_seconds
+                row.update(duration_seconds=seconds, end_epoch=row["start_epoch"] + seconds)
+            finalized.append(row)
+        self._store_recording_rows(camera_id, source, finalized)
+        for row in finalized:
+            if row["health_error"].startswith(("probe failed", "probe metadata")):
+                # A missing or timed-out probe is inconclusive. Retry in the
+                # maintenance worker without advertising the file in between.
+                self.schedule_revalidation(Path(row["path"]), row["health_error"])
+        return complete
+
     def refresh_recording_edge(
         self,
         camera_id: str,
@@ -749,7 +852,9 @@ class RecordingIndexMixin:
             })
         return ranges
 
-    def _recording_rows_for_files(self, camera_id: str, source: str, files: list[Path]) -> list[dict]:
+    def _recording_rows_for_files(
+        self, camera_id: str, source: str, files: list[Path], *, writer_closed: bool = False,
+    ) -> list[dict]:
         files = list({path for path in files if path.is_file()})
         def file_order(path: Path) -> float:
             start_epoch = self.recording_start_epoch(path)
@@ -765,7 +870,7 @@ class RecordingIndexMixin:
         with self._lock:
             item = self.processes.get((camera_id, source))
             recorder_active = item is not None and item[0].poll() is None
-        if recorder_active and files and self._recording_file_may_be_active(files[-1]):
+        if not writer_closed and recorder_active and files and self._recording_file_may_be_active(files[-1]):
             files = files[:-1]
         rows: list[dict] = []
         locations_by_directory: dict[Path, str] = {}
@@ -893,25 +998,32 @@ class RecordingIndexMixin:
                 ON CONFLICT(path) DO UPDATE SET
                     size_bytes=excluded.size_bytes,
                     modified_at=excluded.modified_at,
-                    duration_seconds=CASE WHEN recordings.validated = 1 AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
+                    duration_seconds=CASE WHEN excluded.validated = 1 THEN excluded.duration_seconds
+                        WHEN recordings.validated = 1 AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN recordings.duration_seconds ELSE excluded.duration_seconds END,
-                    end_epoch=CASE WHEN recordings.validated = 1 AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
+                    end_epoch=CASE WHEN excluded.validated = 1 THEN excluded.end_epoch
+                        WHEN recordings.validated = 1 AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN recordings.end_epoch ELSE excluded.end_epoch END,
                     playback_duration_seconds=CASE
                         WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN recordings.playback_duration_seconds ELSE NULL END,
-                    validated=CASE WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
+                    validated=CASE WHEN excluded.validated = 1 THEN excluded.validated
+                        WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN recordings.validated ELSE 0 END,
-                    playable=CASE WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
+                    playable=CASE WHEN excluded.validated = 1 THEN excluded.playable
+                        WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN recordings.playable ELSE excluded.playable END,
-                    health_error=CASE WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
+                    health_error=CASE WHEN excluded.validated = 1 THEN excluded.health_error
+                        WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN recordings.health_error ELSE '' END,
                     stream_fingerprint=CASE
+                        WHEN excluded.validated = 1 THEN excluded.stream_fingerprint
                         WHEN recordings.size_bytes != excluded.size_bytes OR recordings.modified_at != excluded.modified_at THEN ''
                         WHEN excluded.fingerprint_checked = 1 THEN excluded.stream_fingerprint
                         ELSE recordings.stream_fingerprint
                     END,
-                    fingerprint_checked=CASE WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
+                    fingerprint_checked=CASE WHEN excluded.validated = 1 THEN excluded.fingerprint_checked
+                        WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN MAX(recordings.fingerprint_checked, excluded.fingerprint_checked) ELSE 0 END,
                     location_id=excluded.location_id
                 """,
@@ -970,6 +1082,7 @@ class RecordingIndexMixin:
             self._index_wake.clear()
             if self._index_stop.is_set():
                 return
+            self._drain_final_index()
             for (camera_id, source), after_epoch in self._take_recording_edge_refreshes().items():
                 try:
                     self.refresh_recording_edge(camera_id, source, after_epoch)

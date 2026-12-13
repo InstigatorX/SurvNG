@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -541,6 +543,155 @@ class RecorderTest(unittest.TestCase):
 
         owned_recorders.assert_called_once_with({("front-door", "main")})
 
+    def test_stopping_indexes_final_stable_segments_while_recording_is_disabled(self) -> None:
+        for operation in ("disable", "shutdown", "exit"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as tmpdir:
+                recorder = Recorder("ffmpeg", Path(tmpdir))
+                now = int(time.time())
+                camera_id = "gate"
+                source = "live" if operation == "disable" else "main"
+                key = (camera_id, source)
+                files = [
+                    recorder._camera_dir(*key) / datetime.fromtimestamp(now - age).astimezone().strftime(
+                        "%Y-%m-%d/%H/%Y%m%d-%H%M%S%z.mp4"
+                    )
+                    for age in (12, 2, 1)
+                ]
+                process = Mock(pid=4321)
+                process.poll.return_value = None
+                keeper = Mock()
+                keeper.is_alive.return_value = False
+                recorder.processes[key] = (process, threading.Event(), keeper)
+
+                def writer_exit(timeout):
+                    process.poll.return_value = 0
+                    return 0
+
+                def publish(timeout):
+                    self.assertEqual(process.poll(), 0)
+                    for path, data in zip(files, (b"complete", b"short", b"header"), strict=True):
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+
+                process.wait.side_effect = writer_exit
+                keeper.join.side_effect = publish
+                with (
+                    patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
+                    patch("survng.app.recording_process.recorder.os.killpg"),
+                    patch.object(recorder, "_probe_recording", side_effect=lambda path: {
+                        b"complete": (10.0, ""), b"short": (0.033, ""),
+                        b"header": (None, "probe failed: no video"),
+                    }[path.read_bytes()]),
+                ):
+                    if operation == "disable":
+                        recorder.set_camera_enabled(camera_id, False)
+                        self.assertFalse(recorder.camera_enabled(camera_id))
+                    elif operation == "shutdown":
+                        recorder.stop_all()
+                    else:
+                        process.poll.return_value = 0
+                        recorder.status()
+                    recorder.stop(*key)
+                rows = recorder.recording_rows(camera_id, source=source)
+                self.assertEqual([row["path"] for row in rows], [str(path) for path in files[:2]])
+                self.assertEqual([row["duration_seconds"] for row in rows], [10.0, 0.033])
+                self.assertEqual(recorder.recording_at(camera_id, now - 1.99, source=source)["path"], str(files[1]))
+                # Later on-demand discovery cannot revive the header-only file.
+                discovered = recorder.recording_rows_between(camera_id, now - 15, now, source=source)
+                self.assertEqual([row["path"] for row in discovered], [str(path) for path in files[:2]])
+
+    def test_final_index_waits_for_the_writer_and_retries_a_changing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir))
+            key = ("gate", "main")
+            path = recorder._camera_dir(*key) / datetime.now().strftime("%Y-%m-%d/%H/%Y%m%d-%H%M%S.mp4")
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"first")
+            process = Mock()
+            process.poll.return_value = None
+            keeper = Mock()
+            keeper.is_alive.return_value = True
+            recorder._index_thread = Mock()
+            recorder._index_thread.is_alive.return_value = True
+
+            def growing(_path):
+                path.write_bytes(b"changed")
+                return 2.0, ""
+
+            with patch.object(recorder, "_probe_recording", side_effect=growing) as probe:
+                recorder._queue_final_index(key, (process, threading.Event(), keeper))
+                self.assertTrue(recorder._index_wake.is_set())
+                recorder._drain_final_index()
+                process.poll.return_value = 0
+                recorder._drain_final_index()
+                probe.assert_not_called()
+                keeper.is_alive.return_value = False
+                recorder._drain_final_index()
+                probe.assert_called_once_with(path)
+                self.assertEqual(recorder.recording_rows("gate"), [])
+            with patch.object(recorder, "_probe_recording", return_value=(3.0, "")) as probe:
+                recorder._drain_final_index()
+                recorder._drain_final_index()
+                probe.assert_called_once_with(path)
+            rows = recorder.recording_rows("gate")
+            self.assertEqual([(row["duration_seconds"], row["size_bytes"]) for row in rows], [(3.0, 7)])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_final_index_uses_the_closed_generation_and_exact_video_duration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir))
+            key = ("gate", "live")
+            # A delayed writer can publish older media outside the hours
+            # currently visible to the periodic scanner.
+            now = int(time.time()) - 86400
+            clips = [
+                recorder._camera_dir(*key) / datetime.fromtimestamp(now - age).astimezone().strftime(
+                    "%Y-%m-%d/%H/%Y%m%d-%H%M%S%z.mp4"
+                )
+                for age in (12, 2, 1)
+            ]
+            for clip in clips:
+                clip.parent.mkdir(parents=True, exist_ok=True)
+            for clip, frames in zip(clips[:2], (300, 1), strict=True):
+                subprocess.run([
+                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=30",
+                    "-frames:v", str(frames), "-c:v", "mpeg4", "-movflags",
+                    "+frag_keyframe+delay_moov+default_base_moof", str(clip),
+                ], check=True, timeout=15)
+            data = clips[1].read_bytes()
+            clips[2].write_bytes(data[:data.index(b"moof") - 4])
+            process = Mock()
+            process.poll.return_value = 0
+            keeper = Mock(published_paths=deque(clips))
+            keeper.is_alive.return_value = False
+            # Simulate an ordinary discovery that raced the last two closes.
+            rows = recorder._recording_rows_for_files(*key, clips[1:])
+            recorder._store_recording_rows(*key, rows)
+            recorder._index_thread = threading.Thread(target=recorder._recording_index_loop, args=({},))
+            done = threading.Event()
+            drain = recorder._drain_final_index
+
+            def finish():
+                drain()
+                done.set()
+
+            with patch.object(recorder, "_drain_final_index", side_effect=finish):
+                recorder._index_thread.start()
+                try:
+                    recorder._queue_final_index(key, (process, threading.Event(), keeper))
+                    self.assertTrue(done.wait(10))
+                finally:
+                    recorder._index_stop.set()
+                    recorder._index_wake.set()
+                    recorder._index_thread.join(timeout=10)
+            self.assertFalse(recorder._index_thread.is_alive())
+            self.assertFalse(recorder._final_index_pending)
+            rows = recorder.recording_rows("gate", source="live")
+            self.assertEqual([row["path"] for row in rows], [str(path) for path in clips[:2]])
+            self.assertAlmostEqual(rows[0]["duration_seconds"], 10.0)
+            self.assertAlmostEqual(rows[1]["duration_seconds"], 1 / 30, places=5)
+            self.assertTrue(all(row["validated"] for row in rows))
+
     def test_recording_rows_use_configured_segment_duration_from_local_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
@@ -625,7 +776,7 @@ class RecorderTest(unittest.TestCase):
                 recorder._stop_item((process, stop_event, keeper))
 
         stop_event.set.assert_called_once_with()
-        keeper.join.assert_called_once_with(timeout=1)
+        keeper.join.assert_called_once_with(timeout=3)
 
     def test_stop_item_reaps_ffmpeg_after_sigterm(self) -> None:
         process = Mock(pid=4321)
@@ -641,7 +792,7 @@ class RecorderTest(unittest.TestCase):
         killpg.assert_called_once_with(4321, __import__("signal").SIGTERM)
         process.wait.assert_called_once_with(timeout=5)
         stop_event.set.assert_called_once_with()
-        keeper.join.assert_called_once_with(timeout=1)
+        keeper.join.assert_called_once_with(timeout=3)
 
     def test_status_cleans_up_stopped_process_without_holding_state_lock(self) -> None:
         process = Mock()
@@ -656,7 +807,7 @@ class RecorderTest(unittest.TestCase):
 
         self.assertEqual(status, {})
         stop_event.set.assert_called_once_with()
-        keeper.join.assert_called_once_with(timeout=1)
+        keeper.join.assert_called_once_with(timeout=3)
 
     def test_recording_at_uses_local_index_without_scanning_media_storage(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

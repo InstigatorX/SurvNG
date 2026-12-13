@@ -93,6 +93,8 @@ class Recorder(RecordingIndexMixin):
         self._timestamp_rollover_pending: dict[RecorderKey, tuple[int, str]] = {}
         self._timestamp_rollover_history: dict[RecorderKey, deque[float]] = {}
         self._timestamp_health: dict[RecorderKey, dict[str, object]] = {}
+        # Keep generations distinct across a rapid disable/re-enable cycle.
+        self._final_index_pending: dict[threading.Thread, tuple[RecorderKey, float, ProcessItem]] = {}
         self._index_stop = threading.Event()
         self._index_wake = threading.Event()
         self._index_thread: threading.Thread | None = None
@@ -170,6 +172,9 @@ class Recorder(RecordingIndexMixin):
                 self.processes.pop(key, None)
             self._starting.add(key)
 
+        if existing is not None:
+            self._stop_item(existing)
+            self._queue_final_index(key, existing)
         stop_event = threading.Event()
         keeper: threading.Thread | None = None
         process: subprocess.Popen | None = None
@@ -538,6 +543,7 @@ class Recorder(RecordingIndexMixin):
                 self._starting.discard(key)
             if item is not None:
                 self._stop_item(item)
+                self._queue_final_index(key, item)
         for pids in self._owned_ffmpeg_recorders(stopped_keys).values():
             for pid in pids:
                 self._kill_pid(pid)
@@ -557,7 +563,6 @@ class Recorder(RecordingIndexMixin):
 
     def _stop_item(self, item: ProcessItem) -> None:
         process, stop_event, keeper = item
-        stop_event.set()
         try:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -569,10 +574,12 @@ class Recorder(RecordingIndexMixin):
                 process.wait(timeout=5)
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 pass
-        keeper.join(timeout=1)
+        # Allow the directory keeper to finish publishing after FFmpeg closes.
+        stop_event.set()
+        keeper.join(timeout=3)
 
     def status(self, keys: set[RecorderKey] | None = None) -> dict[RecorderKey, bool]:
-        stopped_items: list[ProcessItem] = []
+        stopped_items: list[tuple[RecorderKey, ProcessItem]] = []
         with self._lock:
             stopped = [
                 key
@@ -582,14 +589,14 @@ class Recorder(RecordingIndexMixin):
             for key in stopped:
                 item = self.processes.pop(key, None)
                 if item is not None:
-                    stopped_items.append(item)
+                    stopped_items.append((key, item))
             tracked = {key: True for key in self.processes}
 
         # Keeper joins may block. Never hold the recorder state lock while
         # cleaning up a process that has already exited.
-        for _process, stop_event, keeper in stopped_items:
-            stop_event.set()
-            keeper.join(timeout=1)
+        for key, item in stopped_items:
+            self._stop_item(item)
+            self._queue_final_index(key, item)
 
         if keys:
             for key, pids in self._owned_ffmpeg_recorders(keys).items():
@@ -619,7 +626,7 @@ class Recorder(RecordingIndexMixin):
                 self._watchdog_thread = None
         with self._lock:
             stopped_keys = set(self.processes)
-            items = list(self.processes.values())
+            items = dict(self.processes)
             self.processes.clear()
             self._starting.clear()
         shutdowns = [
@@ -629,7 +636,7 @@ class Recorder(RecordingIndexMixin):
                 name=f"stop-recorder-{item[0].pid}",
                 daemon=False,
             )
-            for item in items
+            for item in items.values()
         ]
         for thread in shutdowns:
             thread.start()
@@ -638,6 +645,12 @@ class Recorder(RecordingIndexMixin):
         for pids in self._owned_ffmpeg_recorders(stopped_keys).values():
             for pid in pids:
                 self._kill_pid(pid)
+
+        for key, item in items.items():
+            self._queue_final_index(key, item)
+        # The shared index worker has already stopped. Drain pending camera
+        # disables as well as the writers just stopped in parallel.
+        self._drain_final_index()
 
     def start_watchdog(self, cameras: list[CameraConfig], interval: float = 15.0) -> None:
         self._watchdog_stop.clear()
