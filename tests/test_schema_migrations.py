@@ -22,27 +22,30 @@ from survng.app.schema_migrations import (
 )
 from survng.app.speech.store import SpeechStore
 from survng.app.telemetry_store import TelemetryStore
+from survng.app.volume_identity import VolumeIdentityStore
 
 
 def _history(conn):
     return [tuple(row) for row in conn.execute("select * from schema_migrations order by version")]
 
 
-def test_each_store_adopts_its_database_once(tmp_path):
-    def open_stores():
-        EventStore(tmp_path)
-        MediaExportStore(tmp_path)
-        FaceCaptureStore(tmp_path)
-        SpeechStore(tmp_path)
-        TelemetryStore(tmp_path)
-        recordings = RecordingIndexMixin()
-        recordings.index_path = tmp_path / "recordings.sqlite3"
-        recordings.recordings_dir = tmp_path / "recordings"
-        recordings._init_recording_index()
-        ema = EmaRouteCandidateCache(tmp_path / "ema.sqlite3")
-        ema.start()
-        ema.close()
+def _open_stores(tmp_path):
+    EventStore(tmp_path)
+    MediaExportStore(tmp_path)
+    FaceCaptureStore(tmp_path)
+    SpeechStore(tmp_path)
+    TelemetryStore(tmp_path)
+    recordings = RecordingIndexMixin()
+    recordings.index_path = tmp_path / "recordings.sqlite3"
+    recordings.recordings_dir = tmp_path / "recordings"
+    recordings._init_recording_index()
+    ema = EmaRouteCandidateCache(tmp_path / "ema.sqlite3")
+    ema.start()
+    ema.close()
+    VolumeIdentityStore(tmp_path / "volume-identity.sqlite3").get(tmp_path)
 
+
+def test_each_store_adopts_its_database_once(tmp_path):
     def histories():
         result = {}
         for path in tmp_path.glob("*.sqlite3"):
@@ -61,10 +64,10 @@ def test_each_store_adopts_its_database_once(tmp_path):
                 result[database] = rows
         return result
 
-    open_stores()
+    _open_stores(tmp_path)
     before = histories()
-    assert set(before) == {"main", "jobs", "exports", "face", "speech", "telemetry", "recordings", "ema"}
-    open_stores()
+    assert set(before) == set(MIGRATIONS)
+    _open_stores(tmp_path)
     assert histories() == before
 
 
@@ -268,3 +271,95 @@ def test_v21_event_bootstrap_owns_additive_columns(tmp_path):
             "select camera_id, detection_intent_id, evidence_revision, scene_media_revision from events"
         ).fetchone()) == ("gate", None, 0, 0)
         assert preflight_schema(conn, "main") == 2
+
+
+def test_adopted_export_schema_is_checked_before_restart_recovery(tmp_path):
+    store = MediaExportStore(tmp_path)
+    job = store.create(dict(kind="recording", camera_id="yard", source="main", start_epoch=1, end_epoch=2))
+    store.update(job["id"], status="running")
+    with store._connect() as conn:
+        conn.execute("alter table media_exports drop column origin")
+        before = _history(conn)
+    with pytest.raises(SchemaMigrationError, match="origin"):
+        MediaExportStore(tmp_path)
+    with store._connect() as conn:
+        assert _history(conn) == before
+        assert conn.execute("select status from media_exports where id=?", (job["id"],)).fetchone()[0] == "running"
+
+
+@pytest.mark.parametrize("damage, missing", [
+    ("alter table events drop column evidence_revision", "evidence_revision"),
+    ("alter table media_deletion_claims drop column claimed_at", "claimed_at"),
+    ("drop table survng_metadata", "survng_metadata"),
+    ("alter table scene_incidents rename to lost", "scene_incidents"),
+    ("alter table schema_migrations drop column duration_ms", "duration_ms"),
+])
+def test_adopted_main_and_projections_require_physical_schema_before_writes(tmp_path, damage, missing):
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.execute("create table face_people(id integer primary key)")
+        conn.execute("alter table object_crop_classes drop column hint_score")
+        conn.execute(damage)
+    with pytest.raises(SchemaMigrationError, match=missing):
+        AppearanceIndex(store.db_path)
+    with pytest.raises(SchemaMigrationError, match=missing):
+        EventStore(tmp_path)
+    with store._connect() as conn:
+        tables = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
+        assert "face_people" in tables
+        assert "appearance_embeddings" not in tables
+        assert "hint_score" not in {r[1] for r in conn.execute("pragma table_info(object_crop_classes)")}
+
+
+def test_adopted_domains_reject_a_missing_table_even_if_a_view_exposes_all_columns(tmp_path):
+    _open_stores(tmp_path)
+    tables = {
+        "main": "object_crop_classes",
+        "jobs": "motion_trigger_jobs",
+        "recordings": "recording_index_metadata",
+        "exports": "media_exports",
+        "face": "face_capture_events",
+        "speech": "speech_segments",
+        "telemetry": "system_metric_buckets",
+        "ema": "ema_route_candidates",
+        "volume_identity": "volume_identity",
+    }
+    for path in tmp_path.glob("*.sqlite3"):
+        with closing(sqlite3.connect(path)) as conn:
+            database = _history(conn)[0][1]
+            table = tables.pop(database)
+            conn.execute(f"alter table {table} rename to saved_table")
+            conn.execute(f"create view {table} as select * from saved_table")
+            with pytest.raises(SchemaMigrationError, match=table):
+                preflight_schema(conn, database)
+    assert not tables
+
+
+@pytest.mark.parametrize("factory, name", [(SpeechStore, "speech"), (TelemetryStore, "telemetry")])
+def test_adopted_legacy_metadata_cannot_restart_bootstrap(tmp_path, factory, name):
+    factory(tmp_path)
+    with closing(sqlite3.connect(tmp_path / f"{name}.sqlite3")) as conn:
+        conn.execute(f"delete from {name}_metadata where key='schema_version'")
+        conn.commit()
+        with pytest.raises(SchemaMigrationError, match="legacy schema version"):
+            factory(tmp_path)
+        assert conn.execute(f"select value from {name}_metadata where key='schema_version'").fetchone() is None
+
+
+def test_only_applied_steps_are_required_and_only_owner_can_repair_hints(tmp_path):
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.execute("alter table object_crop_classes drop column hint_score")
+        before = _history(conn)
+    with pytest.raises(SchemaMigrationError, match="hint_score"):
+        AppearanceIndex(store.db_path)
+    with EventStore(tmp_path)._connect() as conn:
+        assert _history(conn) == before
+        assert preflight_schema(conn, "main") == 2
+        conn.execute("alter table object_crop_classes drop column hint_score")
+        conn.execute("delete from schema_migrations where version=2")
+        conn.execute("pragma user_version=1")
+        assert preflight_schema(conn, "main") == 1
+    with EventStore(tmp_path)._connect() as conn:
+        assert preflight_schema(conn, "main") == 2
+        assert _history(conn)[0] == before[0]
