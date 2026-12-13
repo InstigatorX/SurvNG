@@ -94,6 +94,12 @@ At upgrade, keep both original database directories available. SurvNG imports ea
 
 An optional local directory stays unbound at startup. With an identity database configured, the first writable placement binds it to the local disk, even if the subsequent media write fails. Mounting another disk over that directory then blocks access until the original disk returns. Use **Require a real mount** before the first placement on removable storage. SurvNG tries another eligible location when it cannot verify a volume.
 
+### Historical media without a volume identity
+
+Before automatic enrollment, SurvNG checks for existing media references, deletion claims and export jobs. If records exist without a trusted volume identity, SurvNG defers cleanup and new placement on that root. An empty directory or matching filenames cannot establish ownership. Other verified locations remain eligible. The default local layout with both database directories on the media root does not require a separate identity for the local disk.
+
+If the historical media warning appears, keep the original databases and media together. Independently verify the disk and its contents against trusted inventory and backups before explicitly reconciling the original volume. Reconciliation authorizes pending cleanup, including expired exports. Never reconcile a replacement to silence the warning.
+
 ## Adding a location
 
 1. Create and mount the filesystem at a stable host path.

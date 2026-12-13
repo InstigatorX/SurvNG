@@ -126,7 +126,10 @@ class MediaStorageRegistry:
         with self._lock:
             if self._volume_gate is None:
                 path = identity_db_path(default_dir or self.storage_dir, list(self._roots.values()))
-                self._volume_gate = VolumeGate(VolumeIdentityStore(path), media_storage=self)
+                store = VolumeIdentityStore(path)
+                metadata = default_dir or self.storage_dir
+                store.guard_history(self, metadata, metadata)
+                self._volume_gate = VolumeGate(store, media_storage=self)
             return self._volume_gate
 
     @property

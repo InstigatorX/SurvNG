@@ -241,7 +241,10 @@ class MediaExportStore:
     def expired(self, now_iso: str, *, limit: int = 250) -> list[dict[str, object]]:
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM media_exports WHERE status IN ('completed', 'failed', 'cancelled') "
+                # Failed publication owns its rollback until the verified files
+                # are gone. Expiry must not replace its outcome or original error.
+                "SELECT * FROM media_exports WHERE (status = 'completed' OR "
+                "(status IN ('failed', 'cancelled') AND output_path = '' AND phase != 'Rollback pending')) "
                 "AND protected = 0 AND expires_at != '' AND expires_at < ? "
                 "ORDER BY expires_at LIMIT ?",
                 (now_iso, max(1, int(limit))),
@@ -300,7 +303,7 @@ class MediaExportStore:
         """Return jobs whose interrupted finalization may have left artifacts."""
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT id FROM media_exports WHERE phase = 'Interrupted by restart' AND output_path = ''"
+                "SELECT id FROM media_exports WHERE phase = 'Interrupted by restart' AND output_path = '' AND protected = 0"
             ).fetchall()
         return [str(row["id"]) for row in rows]
 
@@ -309,7 +312,8 @@ class MediaExportStore:
         with self._connect() as connection:
             return [str(row[0]) for row in connection.execute(
                 "SELECT id FROM media_exports WHERE (status = 'deleting' OR "
-                "(status IN ('failed', 'cancelled') AND output_path != '')) "
+                "(status IN ('failed', 'cancelled') AND protected = 0 "
+                "AND (output_path != '' OR phase = 'Rollback pending'))) "
                 "AND id > ? ORDER BY id LIMIT ?",
                 (after, DELETION_BATCH_SIZE),
             )]
@@ -328,13 +332,15 @@ class MediaExportStore:
             cursor = connection.execute(
                 """
                 UPDATE media_exports
-                SET status = 'deleting', phase = 'Cleaning up', protected = 0
+                SET status = 'deleting', protected = 0,
+                    phase = CASE WHEN ? IS NOT NULL AND status IN ('failed', 'cancelled')
+                                 THEN 'Expiring ' || status ELSE 'Cleaning up' END
                 WHERE id = ?
                   AND status IN ('completed', 'failed', 'cancelled')
                   AND (protected = 0 OR ?)
                   AND (? IS NULL OR (expires_at != '' AND expires_at < ?))
                 """,
-                (job_id, force, expired_before, expired_before),
+                (expired_before, job_id, force, expired_before, expired_before),
             )
             if not cursor.rowcount:
                 return None
@@ -391,6 +397,10 @@ class MediaExportManager:
         self.storage_dir = storage_dir.resolve()
         self.database_dir = database_dir.resolve()
         self.media_storage = media_storage
+        if media_storage is not None:
+            # Standalone managers must check this store for historical paths
+            # before startup recovery or a placement can enroll a replacement.
+            media_storage.volume_gate(self.database_dir)
         # Reading existing exports must work even when every destination is
         # full or offline. Select writable storage per job.
         self.export_roots = (
@@ -647,9 +657,13 @@ class MediaExportManager:
         except (OSError, ValueError, RuntimeError) as exc:
             # Show the failure without exposing filesystem paths via the API.
             error = f"Export cleanup pending ({type(exc).__name__}). Will retry."
-            if job["error"] != error:
+            # A pathless terminal job may still own an interrupted artifact.
+            # The claim records the outcome even across a crash before unlink.
+            if job["phase"] in {"Expiring failed", "Expiring cancelled"}:
+                self.store.update(job_id, status=str(job["phase"]).split()[1], phase="Rollback pending")
+            elif job["phase"] != "Cleanup pending":
                 LOGGER.warning("Export %s cleanup deferred: %s", job_id, exc)
-                self.store.update(job_id, phase="Cleanup pending", error=error)
+                self.store.update(job_id, phase="Cleanup pending", error=job["error"] or error)
             return False
         self.store.delete(job_id)
         return True
@@ -663,7 +677,9 @@ class MediaExportManager:
                 job = self.store.get(job_id)
                 if job and job["status"] == "deleting":
                     self._finish_deletion(job)
-                elif job and job["status"] in {"failed", "cancelled"} and job["output_path"]:
+                elif job and job["status"] in {"failed", "cancelled"} and not job["protected"] and (
+                    job["output_path"] or job["phase"] == "Rollback pending"
+                ):
                     # Publication failed. Keep its original outcome and error
                     # visible until normal expiry, even after the files are gone.
                     try:
@@ -1505,6 +1521,7 @@ class MediaExportManager:
                 self._remove_unpublished_files(job_id)
             except (OSError, ValueError, RuntimeError) as exc:
                 LOGGER.warning("Interrupted export %s cleanup deferred: %s", job_id, exc)
+                self.store.update(job_id, phase="Rollback pending")
 
     def _remove_unpublished_files(self, job_id: str) -> None:
         for root in self.export_roots:
