@@ -88,9 +88,11 @@ SurvNG does not rebuild missing media. Use **Require a real mount** for network 
 
 ## Verifying mounted media
 
-The recorder and cleanup workers share one `volume-identity.sqlite3` in the metadata directory, falling back to the recording index directory if necessary. Keep at least one directory outside all media roots. A required mount without a usable identity cannot be verified for indexed access or cleanup.
+The recorder and cleanup workers share one `volume-identity.sqlite3` in the metadata directory, falling back to the recording index directory if necessary. Keep at least one directory outside all media roots. Every mounted location needs a usable identity for placement, indexed access and cleanup.
 
 At upgrade, keep both original database directories available. SurvNG imports earlier recording volume tokens before enrolling mounted locations, including snapshot-only locations. First enrollment pairs the database token with a `.survng-volume` file on the disk. An unavailable location can enroll on its next writable placement. A missing or mismatched witness for a known identity blocks verification. If the old databases disagree, preserve both and verify the original volume and backup before restoring matching records. Do not discard or regenerate a token to make cleanup run.
+
+An optional local directory stays unbound at startup. With an identity database configured, the first writable placement binds it to the local disk, even if the subsequent media write fails. Mounting another disk over that directory then blocks access until the original disk returns. Use **Require a real mount** before the first placement on removable storage. SurvNG tries another eligible location when it cannot verify a volume.
 
 ## Adding a location
 
