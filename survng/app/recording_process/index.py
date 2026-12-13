@@ -717,92 +717,122 @@ class RecordingIndexMixin:
     def _drain_final_index(self) -> None:
         with self._lock:
             pending = dict(self._final_index_pending)
+        batches = []
+        drained = []
         for keeper, request in pending.items():
             key, stopped_at, (process, _, _) = request
-            # A bounded stop/join can time out. Never use a stop request as
-            # proof that the last file is closed.
-            complete = False
-            try:
-                if process.poll() is not None and not keeper.is_alive():
-                    complete = self._index_stopped_tail(*key, stopped_at, keeper)
-            except Exception:
-                self._log_index_exception(
-                    f"final:{key}", "Final recording index refresh failed for %s/%s", *key,
-                )
-            if not complete:
-                if not self._index_stop.is_set() and time.time() - stopped_at < 300:
+            # Never probe a writer that has not exited. At shutdown checkpoint
+            # its published names for the next startup after stale cleanup.
+            if process.poll() is None or keeper.is_alive():
+                if not self._index_stop.is_set():
                     continue
-                LOGGER.warning("Final recording discovery incomplete for %s/%s", *key)
+            published = getattr(keeper, "published_paths", None)
+            if isinstance(published, deque):
+                # One bounded list per generation survives clock jumps,
+                # catch-up, hour boundaries and an immediate new writer.
+                files = list(published)
+            else:
+                # Direct-to-disk writers have no journal.
+                files = self._recent_hour_recording_files(
+                    *key, after_epoch=stopped_at - max(30.0, 3 * self.segment_seconds),
+                )
+                files.sort(key=lambda path: self.recording_start_epoch(path) or 0)
+            batches.append((*key, files))
+            drained.append(keeper)
+        if batches:
+            self._checkpoint_closed_recordings(batches)
             with self._lock:
-                if self._final_index_pending.get(keeper) is request:
-                    del self._final_index_pending[keeper]
+                for keeper in drained:
+                    if self._final_index_pending.get(keeper) is pending[keeper]:
+                        del self._final_index_pending[keeper]
+        # Production probes run on the maintenance worker. Standalone
+        # recorders without a worker can still finalize on a normal stop.
+        worker = self._index_maintenance_thread
+        if not self._index_stop.is_set() and (worker is None or not worker.is_alive()):
+            self._resume_final_index()
 
-    def _index_stopped_tail(
-        self, camera_id: str, source: str, stopped_at: float, keeper: threading.Thread,
-    ) -> bool:
-        # Prefer the closed writer's bounded list. It survives clock changes,
-        # slow disk catch-up, hour boundaries and a replacement writer.
-        published = getattr(keeper, "published_paths", None)
-        if isinstance(published, deque):
-            files = list(published)
-        else:
-            # Direct-to-disk writers have no journal. Cover the final open
-            # file plus at least two periodic discovery intervals.
-            files = self._recent_hour_recording_files(
-                camera_id, source, after_epoch=stopped_at - max(30.0, 3 * self.segment_seconds),
-            )
-            files.sort(key=lambda path: self.recording_start_epoch(path) or 0)
-        # Recheck the last two cuts even if a racing discovery saw them
-        # before close. Older indexed segments need no fresh media probes.
-        indexed = self.indexed_path_subset({str(path) for path in files[:-2]})
-        candidates = []
-        complete = True
-        for path in files:
-            if str(path) in indexed:
-                continue
-            verdict = self._file_verdict(path)
-            if verdict == "present":
-                candidates.append(path)
-            elif verdict != "confirmed_absent":
+    def _queue_closed_recordings(self, camera_id: str, source: str, paths: list[Path]) -> None:
+        """Accept the final files of a recovered generation, even when disabled."""
+        self._checkpoint_closed_recordings([(camera_id, source, paths)])
+
+    def _checkpoint_closed_recordings(self, batches: list[tuple[str, str, list[Path]]]) -> None:
+        # One local transaction for all shutdown tails. No per-file media
+        # reads or probes. Repeat requests for the same path coalesce.
+        values = []
+        for camera_id, source, files in batches:
+            for i, path in enumerate(files):
+                # Recheck the last two cuts even if discovery raced close.
+                values.append((
+                    "final-index:" + str(path), json.dumps([camera_id, source, str(path)]),
+                    i >= len(files) - 2, str(path),
+                ))
+        if values:
+            with self._index_connection() as connection:
+                connection.executemany(
+                    """INSERT OR IGNORE INTO recording_index_metadata(key, value)
+                       SELECT ?, ? WHERE ? OR NOT EXISTS (SELECT 1 FROM recordings WHERE path = ?)""",
+                    values,
+                )
+
+    def _resume_final_index(self, limit: int = 20) -> None:
+        # Always commit validated data before acknowledging its work item.
+        # Replay after a crash is idempotent by recording path. Rotate deferred
+        # items behind other disks so an outage cannot starve healthy readers.
+        with self._index_connection() as connection:
+            pending = connection.execute(
+                """SELECT key, value FROM recording_index_metadata
+                   WHERE key GLOB 'final-index:*' ORDER BY rowid LIMIT ?""", (limit,),
+            ).fetchall()
+        deadline = time.monotonic() + 2.0
+        for key, value in pending:
+            if self._index_stop.is_set() or time.monotonic() >= deadline:
+                break
+            try:
+                camera_id, source, path = json.loads(value)
+                complete = self._index_closed_recording(camera_id, source, Path(path))
+            except Exception:
+                self._log_index_exception("final-index", "Final recording index refresh failed")
                 complete = False
-        rows = self._recording_rows_for_files(
-            camera_id, source, candidates, writer_closed=isinstance(published, deque),
+            with self._index_connection() as connection:
+                if complete:
+                    connection.execute("DELETE FROM recording_index_metadata WHERE key = ?", (key,))
+                else:
+                    connection.execute(
+                        "INSERT OR REPLACE INTO recording_index_metadata(key, value) VALUES (?, ?)", (key, value),
+                    )
+
+    def _index_closed_recording(self, camera_id: str, source: str, path: Path) -> bool:
+        verdict = self._file_verdict(path)
+        if verdict != "present":
+            return verdict == "confirmed_absent"
+        before = path.stat()
+        rows = self._recording_rows_for_files(camera_id, source, [path], writer_closed=True)
+        if not rows:
+            return False
+        duration, error = self._probe_recording(path)
+        if error.startswith("probe failed: temporary"):
+            return False
+        fingerprint, video_seconds = mp4_playback_metadata(path)
+        after = path.stat()
+        if (
+            self._file_verdict(path) != "present"
+            or not os.path.samestat(before, after)
+            or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
+        ):
+            return False
+        # Keep an unplayable row for an empty/header-only MP4. Otherwise
+        # ordinary on-demand discovery would recreate it as playable.
+        row = rows[0]
+        row.update(
+            playable=not error and duration is not None, validated=True, health_error=error,
+            stream_fingerprint=fingerprint, fingerprint_checked=True,
         )
-        finalized = []
-        for row in rows:
-            path = Path(row["path"])
-            before = path.stat()
-            duration, error = self._probe_recording(path)
-            fingerprint, video_seconds = mp4_playback_metadata(path)
-            after = path.stat()
-            if (
-                self._file_verdict(path) != "present"
-                or not os.path.samestat(before, after)
-                or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
-                or (before.st_size, before.st_mtime) != (row["size_bytes"], row["modified_at"])
-            ):
-                complete = False
-                continue
-            # Keep an unplayable row for an empty/header-only MP4. Otherwise
-            # ordinary on-demand discovery would recreate it as playable.
-            playable = not error and duration is not None
-            row.update(
-                playable=playable, validated=True, health_error=error,
-                stream_fingerprint=fingerprint, fingerprint_checked=True,
-            )
-            if playable:
-                seconds = duration
-                if video_seconds is not None and 0 < video_seconds <= max(60.0, 3 * self.segment_seconds):
-                    seconds = video_seconds
-                row.update(duration_seconds=seconds, end_epoch=row["start_epoch"] + seconds)
-            finalized.append(row)
-        self._store_recording_rows(camera_id, source, finalized)
-        for row in finalized:
-            if row["health_error"].startswith(("probe failed", "probe metadata")):
-                # A missing or timed-out probe is inconclusive. Retry in the
-                # maintenance worker without advertising the file in between.
-                self.schedule_revalidation(Path(row["path"]), row["health_error"])
-        return complete
+        if not error and duration is not None:
+            if video_seconds is not None and 0 < video_seconds <= max(60.0, 3 * self.segment_seconds):
+                duration = video_seconds
+            row.update(duration_seconds=duration, end_epoch=row["start_epoch"] + duration)
+        self._store_recording_rows(camera_id, source, rows)
+        return True
 
     def refresh_recording_edge(
         self,
@@ -985,12 +1015,11 @@ class RecordingIndexMixin:
                 str(row.get("stream_fingerprint") or ""),
                 1 if row.get("fingerprint_checked", False) else 0,
                 str(row.get("location_id") or "default"),
+                None, None,  # compare-and-swap only after a verified identity change
             )
             for row in rows
         ]
-        with self._index_connection() as connection:
-            connection.executemany(
-                """
+        upsert = """
                 INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, start_epoch,
                                        duration_seconds, end_epoch, playable, health_error, validated,
                                        stream_fingerprint, fingerprint_checked, location_id)
@@ -1026,9 +1055,43 @@ class RecordingIndexMixin:
                         WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN MAX(recordings.fingerprint_checked, excluded.fingerprint_checked) ELSE 0 END,
                     location_id=excluded.location_id
-                """,
-                values,
-            )
+                WHERE recordings.validated = 0 OR excluded.validated = 1
+                    OR (recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at)
+                    OR (recordings.size_bytes = ? AND recordings.modified_at = ?)
+                """
+        with self._index_connection() as connection:
+            changed = connection.executemany(upsert, values).rowcount
+        if changed < len(values):
+            # Ordinary discovery can race writer close. Only revisit a
+            # conflicting validated identity if the discovery still describes
+            # the file on disk. Never stat media inside a write transaction.
+            retry = []
+            by_path = {row["path"]: (row, value) for row, value in zip(rows, values, strict=True)}
+            paths = list(by_path)
+            with self._index_connection() as connection:
+                for offset in range(0, len(paths), 500):
+                    batch = paths[offset:offset + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    conflicts = connection.execute(
+                        f"SELECT path, size_bytes, modified_at FROM recordings "
+                        f"WHERE validated = 1 AND path IN ({placeholders})", batch,
+                    ).fetchall()
+                    for path_value, size, modified in conflicts:
+                        row, value = by_path[path_value]
+                        identity = row["size_bytes"], row["modified_at"]
+                        if identity == (size, modified):
+                            continue
+                        path = Path(path_value)
+                        if self._file_verdict(path) != "present":
+                            continue
+                        try:
+                            stat = path.stat()
+                        except OSError:
+                            continue
+                        if (stat.st_size, stat.st_mtime) == identity:
+                            retry.append((*value[:-2], size, modified))
+                if retry:
+                    connection.executemany(upsert, retry)
         if new_metadata_rows:
             self.resolve_recording_playback_metadata(new_metadata_rows)
 
@@ -1082,7 +1145,10 @@ class RecordingIndexMixin:
             self._index_wake.clear()
             if self._index_stop.is_set():
                 return
-            self._drain_final_index()
+            try:
+                self._drain_final_index()
+            except Exception:
+                self._log_index_exception("final-queue", "Could not checkpoint closed recording paths")
             for (camera_id, source), after_epoch in self._take_recording_edge_refreshes().items():
                 try:
                     self.refresh_recording_edge(camera_id, source, after_epoch)
@@ -1109,6 +1175,10 @@ class RecordingIndexMixin:
                 next_discovery = time.monotonic() + 10.0
 
     def _recording_index_maintenance_loop(self, camera_map: dict[str, CameraConfig]) -> None:
+        try:
+            self._resume_final_index()
+        except Exception:
+            self._log_index_exception("final-startup", "Could not resume closed recording checks")
         if self._index_stop.wait(30):
             return
         next_snapshot_size_migration = 0.0
@@ -1121,6 +1191,7 @@ class RecordingIndexMixin:
                 ):
                     self._migrate_snapshot_sizes(limit=50, write_batch_size=25)
                     next_snapshot_size_migration = now + 30.0
+                self._resume_final_index()
                 self._validate_index_batch(limit=20)
                 self._backfill_stream_fingerprints(limit=20)
             except Exception:
@@ -1734,7 +1805,7 @@ class RecordingIndexMixin:
                 timeout=8,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return None, f"probe failed: {exc}"
+            return None, f"probe failed: temporary {exc}"
         if result.returncode != 0:
             return None, f"probe failed: {(result.stderr or 'invalid media').strip()[-240:]}"
         try:

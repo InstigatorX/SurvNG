@@ -588,6 +588,8 @@ class RecorderTest(unittest.TestCase):
                         self.assertFalse(recorder.camera_enabled(camera_id))
                     elif operation == "shutdown":
                         recorder.stop_all()
+                        recorder._index_stop.clear()
+                        recorder._resume_final_index()
                     else:
                         process.poll.return_value = 0
                         recorder.status()
@@ -599,6 +601,67 @@ class RecorderTest(unittest.TestCase):
                 # Later on-demand discovery cannot revive the header-only file.
                 discovered = recorder.recording_rows_between(camera_id, now - 15, now, source=source)
                 self.assertEqual([row["path"] for row in discovered], [str(path) for path in files[:2]])
+
+    def test_shutdown_checkpoints_all_closed_paths_without_starting_slow_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir))
+            paths = set()
+            for number in range(18):
+                key = (f"gate-{number}", "main")
+                keeper = Mock(published_paths=deque())
+                keeper.is_alive.return_value = False
+                process = Mock(pid=4000 + number)
+                process.poll.return_value = 0
+                recorder.processes[key] = (process, threading.Event(), keeper)
+                for i in range(2):
+                    path = recorder._camera_dir(*key) / f"2026-12-13/01/20261213-0100{i}0.mp4"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"media")
+                    keeper.published_paths.append(path)
+                    paths.add(str(path))
+
+            def slow_probe(path):
+                time.sleep(0.05)
+                return 1.0, ""
+
+            with (
+                patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
+                patch.object(recorder, "_probe_recording", side_effect=slow_probe) as probe,
+            ):
+                recorder.stop_all()
+                probe.assert_not_called()
+            self.assertEqual(recorder.indexed_path_subset(paths), set())
+            reopened = Recorder("ffmpeg", Path(tmpdir))
+            with patch.object(reopened, "_probe_recording", return_value=(1.0, "")):
+                reopened._resume_final_index(limit=7)
+            self.assertEqual(len(reopened.indexed_path_subset(paths)), 7)
+            reopened = Recorder("ffmpeg", Path(tmpdir))
+            with patch.object(reopened, "_probe_recording", return_value=(1.0, "")) as probe:
+                reopened._resume_final_index()
+                reopened._resume_final_index()
+                reopened._resume_final_index()
+                self.assertEqual(probe.call_count, 29)
+            self.assertEqual(reopened.indexed_path_subset(paths), paths)
+
+    def test_late_discovery_cannot_undo_finalization_but_genuine_truncation_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir))
+            path = recorder._camera_dir("gate") / "2026-12-13/01/20261213-010000.mp4"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"part")
+            stale = recorder._recording_rows_for_files("gate", "main", [path])
+            path.write_bytes(b"completed")
+            with patch.object(recorder, "_probe_recording", return_value=(0.25, "")):
+                recorder._index_closed_recording("gate", "main", path)
+            recorder._store_recording_rows("gate", "main", stale)
+            row = recorder.recording_rows("gate")[0]
+            self.assertEqual((row["size_bytes"], row["validated"], row["duration_seconds"]), (9, 1, 0.25))
+            path.write_bytes(b"x")
+            os.utime(path, (123, 123))
+            fresh = recorder._recording_rows_for_files("gate", "main", [path])
+            recorder._store_recording_rows("gate", "main", fresh)
+            row = recorder.recording_rows("gate")[0]
+            self.assertEqual((row["size_bytes"], row["validated"]), (1, 0))
 
     def test_final_index_waits_for_the_writer_and_retries_a_changing_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
