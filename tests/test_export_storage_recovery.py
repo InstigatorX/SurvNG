@@ -310,15 +310,16 @@ def test_failed_publication_retains_original_outcome_and_retries_cleanup(exports
     assert restored.store.get(job_id)["status"] == row["status"]
 
 
-def test_partial_cleanup_failure_does_not_replace_publication_error(exports, tmp_path):
+def test_partial_accounting_failure_does_not_replace_publication_error(exports, tmp_path):
     job = {"id": "test", "camera_id": "gate", "start_epoch": 100, "kind": "recording"}
     output = tmp_path / "render.mp4"
     output.write_bytes(b"render")
     cancelled = threading.Event()
     cancelled.set()
-    with patch.object(exports, "_remove_artifact", side_effect=OSError("offline")):
+    with patch.object(exports.store, "update", side_effect=sqlite3.OperationalError("offline")) as update:
         with pytest.raises(InterruptedError):
             exports._publish(job, output, cancelled)
+        update.assert_called_once()
         with patch("survng.app.media_exports.os.replace", side_effect=OSError("publish failed")):
             with pytest.raises(OSError, match="publish failed"):
                 exports._write_manifest("test", {}, exports_dir=exports.exports_dir)
@@ -423,9 +424,7 @@ def test_interrupted_rename_retries_partial_before_releasing_bytes(exports, tmp_
     source.write_bytes(b"render")
     if artifact == "manifest":
         exports._publish(job, source, threading.Event())
-    with patch.object(exports, "_rollback_artifact"), patch(
-        "survng.app.media_exports.os.replace", side_effect=SystemExit
-    ), pytest.raises(SystemExit):
+    with patch("survng.app.media_exports.os.replace", side_effect=SystemExit), pytest.raises(SystemExit):
         if artifact == "manifest":
             exports._write_manifest(job["id"], {}, exports_dir=exports.exports_dir)
         else:
@@ -596,7 +595,9 @@ def test_pathless_interrupted_job_waits_for_verified_volume_before_retry(tmp_pat
     owner = _optional_export_manager(tmp_path, disk)
     owner.cleanup()
     row = owner.store.get(key)
-    assert row["phase"] == "Rollback pending" and row["status"] == "failed"
+    assert row["phase"] == "Rolling back" and row["status"] == "failed"
+    with pytest.raises(RuntimeError):
+        owner.set_protected(key, True)
     assert output.read_bytes() == manifest.read_bytes() == b"unrelated"
     disk.rename(tmp_path / "replacement")
     (tmp_path / "detached").rename(disk)
@@ -619,3 +620,176 @@ def test_pathless_expiry_preserves_original_outcome_on_unverified_volume(exports
     assert row["size_bytes"] == 7 and output.exists() and manifest.exists()
     exports.cleanup()
     assert exports.store.get(key) is None and not output.exists() and not manifest.exists()
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+@pytest.mark.parametrize("crash", ["before", "after_output", "after_manifest"])
+def test_rollback_excludes_protect_across_crash(exports, status, crash):
+    key, output, manifest = _completed_export(exports, expired=False, size=7)
+    exports.store.update(key, status=status, phase="Rollback pending", error="original")
+    remove = exports._remove_artifact
+
+    def reject_protect(owner):
+        with pytest.raises(RuntimeError):
+            owner.set_protected(key, True)
+        batch = owner.batch([key], "protect")
+        assert not batch["results"] and batch["errors"][0]["id"] == key
+        row = owner.store.get(key)
+        assert row["status"] == status and row["error"] == "original" and not row["protected"]
+        assert row["output_path"] == str(output) and owner.summary()["bytes"] == 7
+
+    def interrupt(path):
+        if crash == "before":
+            reject_protect(exports)
+            raise SystemExit
+        remove(path)
+        if (crash == "after_output" and path == output) or (crash == "after_manifest" and path == manifest):
+            reject_protect(exports)
+            raise SystemExit
+
+    with patch.object(exports, "_remove_artifact", interrupt), pytest.raises(SystemExit):
+        exports.cleanup()
+    assert output.exists() == (crash == "before")
+    assert manifest.exists() == (crash != "after_manifest")
+    restored = MediaExportManager(exports.storage_dir, exports.database_dir, lambda: None,
+                                  lambda: "ffmpeg", lambda: "cpu")
+    reject_protect(restored)
+    with patch.object(restored, "_remove_artifact", side_effect=OSError("offline")):
+        restored.cleanup()
+    reject_protect(restored)
+    restored.cleanup()
+    assert not output.exists() and not manifest.exists() and restored.summary()["bytes"] == 0
+    row = restored.store.get(key)
+    assert row["status"] == status and row["error"] == "original" and not row["output_path"]
+    with patch.object(restored, "_remove_artifact") as unlink:
+        restored.cleanup()
+        unlink.assert_not_called()
+    restored.store.update(key, expires_at="2000")
+    restored.cleanup()
+    assert restored.store.get(key) is None
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_protection_wins_after_pending_list_and_keeps_stale_partials(exports, status):
+    key, output, manifest = _completed_export(exports, expired=False, size=7)
+    exports.store.update(key, status=status, phase="Rollback pending", error="original")
+    artifacts = {path: path.read_bytes() for path in (output, manifest)}
+    for path in (output, manifest):
+        partial = path.with_suffix(path.suffix + ".partial")
+        partial.write_bytes(b"unfinished")
+        os.utime(partial, (1, 1))
+        artifacts[partial] = partial.read_bytes()
+    pending = exports.store.pending_deletion_ids
+
+    def protect_first(after):
+        ids = pending(after)
+        assert key in ids and exports.batch([key], "protect")["results"][0]["protected"]
+        return ids
+
+    with patch.object(exports.store, "pending_deletion_ids", protect_first):
+        exports.cleanup()
+    restored = MediaExportManager(exports.storage_dir, exports.database_dir, lambda: None,
+                                  lambda: "ffmpeg", lambda: "cpu")
+    restored.cleanup()
+    row = restored.store.get(key)
+    assert row["status"] == status and row["error"] == "original" and row["protected"]
+    assert row["output_path"] == str(output) and restored.summary()["bytes"] == 7
+    assert all(path.read_bytes() == data for path, data in artifacts.items())
+    restored.set_protected(key, False)
+    restored.cleanup()
+    assert all(not path.exists() for path in artifacts) and restored.summary()["bytes"] == 0
+
+
+def test_stale_protect_update_cannot_win_after_rollback(exports):
+    key, output, manifest = _completed_export(exports, expired=False, size=7)
+    exports.store.update(key, status="failed", phase="Rollback pending")
+    protect = exports.store.set_protected_if_not_deleting
+
+    def rollback_first(*args, **kwargs):
+        exports.cleanup()
+        return protect(*args, **kwargs)
+
+    with patch.object(exports.store, "set_protected_if_not_deleting", rollback_first), pytest.raises(RuntimeError):
+        exports.set_protected(key, True)
+    assert not output.exists() and not manifest.exists()
+    assert not exports.store.get(key)["protected"]
+
+
+@pytest.mark.parametrize("failed_at", ["output_rename", "manifest_rename", "after_manifest"])
+def test_protected_publication_failure_keeps_job_artifacts_for_unprotect(exports, tmp_path, failed_at):
+    job = exports.store.create(dict(kind="recording", camera_id="gate", source="main",
+                                    start_epoch=100, end_epoch=110))
+    key = job["id"]
+    rendered = tmp_path / "video.mp4"
+    rendered.write_bytes(b"seven!!")
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [{"path": str(rendered)}]
+    exports._recorder = lambda: recorder
+    exports._queue.put_nowait(key)
+    exports._queue.put_nowait(None)
+    replace = os.replace
+
+    def fail_rename(src, dst, **kwargs):
+        if (failed_at == "output_rename" and dst.endswith(".mp4")
+                or failed_at == "manifest_rename" and dst.endswith(".json")):
+            assert exports.set_protected(key, True)["protected"]
+            raise OSError("publication failed")
+        replace(src, dst, **kwargs)
+
+    write = exports._write_manifest
+
+    def fail_after_manifest(*args, **kwargs):
+        write(*args, **kwargs)
+        if failed_at == "after_manifest":
+            assert exports.set_protected(key, True)["protected"]
+            raise InterruptedError
+
+    with patch.object(exports, "_build_recording", return_value=(rendered, [])), \
+         patch.object(exports, "_write_manifest", side_effect=fail_after_manifest), \
+         patch("survng.app.media_exports.os.replace", side_effect=fail_rename):
+        exports._run()
+    restored = MediaExportManager(exports.storage_dir, exports.database_dir, lambda: None,
+                                  lambda: "ffmpeg", lambda: "cpu")
+    restored.cleanup()
+    row = restored.store.get(key)
+    assert row["protected"] and row["output_path"] and restored.summary()["bytes"] == 7
+    media, = restored.recording_dir.iterdir()
+    assert media.read_bytes() == rendered.read_bytes()
+    assert media.name.endswith(".partial") == (failed_at == "output_rename")
+    if failed_at != "output_rename":
+        manifest, = restored.manifest_dir.iterdir()
+        assert manifest.name.endswith(".partial") == (failed_at == "manifest_rename")
+    if failed_at == "after_manifest":
+        assert row["status"] == "cancelled"
+    else:
+        assert row["status"] == "failed" and row["error"] == "publication failed"
+    restored.set_protected(key, False)
+    restored.cleanup()
+    assert restored.summary()["bytes"] == 0
+    assert not list(restored.recording_dir.iterdir()) and not list(restored.manifest_dir.iterdir())
+
+
+def test_protected_interrupted_copy_keeps_written_partial_and_budget(exports):
+    job = exports.store.create(dict(kind="recording", camera_id="gate", source="main",
+                                    start_epoch=100, end_epoch=110))
+    key = job["id"]
+    exports.store.update(key, status="running")
+    exports._prepare_output_directory()
+    final = exports.recording_dir / f"{key}-example.mp4"
+    partial = final.with_suffix(".mp4.partial")
+    with pytest.raises(InterruptedError):
+        with exports._publication(final, job_id=key) as writer:
+            writer.write(b"partial")
+            assert exports.set_protected(key, True)["protected"]
+            raise InterruptedError
+    exports._finish_cancelled(key)
+    os.utime(partial, (1, 1))
+    restored = MediaExportManager(exports.storage_dir, exports.database_dir, lambda: None,
+                                  lambda: "ffmpeg", lambda: "cpu")
+    restored.cleanup()
+    row = restored.store.get(key)
+    assert row["output_path"] == str(partial) and restored.summary()["bytes"] == 7
+    assert partial.read_bytes() == b"partial" and not final.exists()
+    restored.set_protected(key, False)
+    restored.cleanup()
+    assert not partial.exists() and restored.summary()["bytes"] == 0

@@ -758,9 +758,12 @@ class MediaExportTest(unittest.TestCase):
             manager._build_recording = lambda *_args: (rendered, [])  # type: ignore[method-assign]
             manager._write_manifest = Mock(side_effect=OSError("disk full"))  # type: ignore[method-assign]
 
-            with self.assertRaises(OSError):
-                manager._execute(job, threading.Event())
+            manager._queue.put_nowait(job["id"])
+            manager._queue.put_nowait(None)
+            manager._run()
 
+            failed = manager.store.get(str(job["id"]))
+            self.assertEqual((failed["status"], failed["error"]), ("failed", "disk full"))
             self.assertFalse(any(manager.recording_dir.iterdir()))
             self.assertFalse(any(manager.manifest_dir.iterdir()))
 

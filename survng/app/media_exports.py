@@ -38,6 +38,10 @@ ACTIVE_STATUSES = {"queued", "running", "cancelling"}
 DELETION_BATCH_SIZE = 250
 
 
+class ExportDeletionConflict(RuntimeError):
+    """The job has already committed to removing its artifacts."""
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -248,7 +252,8 @@ class MediaExportStore:
                 # Failed publication owns its rollback until the verified files
                 # are gone. Expiry must not replace its outcome or original error.
                 "SELECT * FROM media_exports WHERE (status = 'completed' OR "
-                "(status IN ('failed', 'cancelled') AND output_path = '' AND phase != 'Rollback pending')) "
+                "(status IN ('failed', 'cancelled') AND output_path = '' "
+                "AND phase NOT IN ('Rollback pending', 'Rolling back', 'Interrupted by restart'))) "
                 "AND protected = 0 AND expires_at != '' AND expires_at < ? "
                 "ORDER BY expires_at LIMIT ?",
                 (now_iso, max(1, int(limit))),
@@ -317,10 +322,26 @@ class MediaExportStore:
             return [str(row[0]) for row in connection.execute(
                 "SELECT id FROM media_exports WHERE (status = 'deleting' OR "
                 "(status IN ('failed', 'cancelled') AND protected = 0 "
-                "AND (output_path != '' OR phase = 'Rollback pending'))) "
+                "AND (output_path != '' OR phase IN ('Rollback pending', 'Rolling back', 'Interrupted by restart')))) "
                 "AND id > ? ORDER BY id LIMIT ?",
                 (after, DELETION_BATCH_SIZE),
             )]
+
+    def claim_rollback(self, job_id: str) -> dict[str, object] | None:
+        """Commit the decision before any unlink, preserving the original outcome."""
+        with self._connect() as connection:
+            claimed = connection.execute(
+                """
+                UPDATE media_exports SET phase = 'Rolling back'
+                WHERE id = ? AND protected = 0 AND status IN ('failed', 'cancelled')
+                  AND (output_path != '' OR phase IN ('Rollback pending', 'Rolling back', 'Interrupted by restart'))
+                """,
+                (job_id,),
+            )
+            if not claimed.rowcount:
+                return None
+            row = connection.execute("SELECT * FROM media_exports WHERE id = ?", (job_id,)).fetchone()
+        return self._row(row)
 
     def claim_unprotected_cleanup(
         self, job_id: str, *, force: bool = False, expired_before: str | None = None,
@@ -363,6 +384,7 @@ class MediaExportStore:
                 UPDATE media_exports
                 SET protected = ?, expires_at = ?
                 WHERE id = ? AND status != 'deleting'
+                  AND phase NOT IN ('Rolling back', 'Rolled back')
                 """,
                 (1 if protected else 0, expires_at, job_id),
             )
@@ -563,7 +585,7 @@ class MediaExportManager:
         if job is None:
             raise KeyError(job_id)
         if str(job.get("status") or "") == "deleting":
-            raise RuntimeError("export is currently being deleted")
+            raise ExportDeletionConflict("export is currently being deleted")
         expires_at = ""
         if not protected and str(job.get("status") or "") not in ACTIVE_STATUSES:
             expires_at = (
@@ -575,7 +597,7 @@ class MediaExportManager:
             latest = self.store.get(job_id)
             if latest is None:
                 raise KeyError(job_id)
-            raise RuntimeError("export is currently being deleted")
+            raise ExportDeletionConflict("export cleanup has already started")
         return self.get(job_id) or {}
 
     def set_label(self, job_id: str, label: str) -> dict[str, object]:
@@ -664,13 +686,28 @@ class MediaExportManager:
             # A pathless terminal job may still own an interrupted artifact.
             # The claim records the outcome even across a crash before unlink.
             if job["phase"] in {"Expiring failed", "Expiring cancelled"}:
-                self.store.update(job_id, status=str(job["phase"]).split()[1], phase="Rollback pending")
+                self.store.update(job_id, status=str(job["phase"]).split()[1], phase="Rolling back")
             elif job["phase"] != "Cleanup pending":
                 LOGGER.warning("Export %s cleanup deferred: %s", job_id, exc)
                 self.store.update(job_id, phase="Cleanup pending", error=job["error"] or error)
             return False
         self.store.delete(job_id)
         return True
+
+    def _rollback_publication(self, job: dict[str, object]) -> None:
+        job_id = str(job["id"])
+        claimed = self.store.claim_rollback(job_id)
+        if claimed is None:
+            return
+        try:
+            self._delete_job_files(claimed)
+        except (OSError, ValueError, RuntimeError) as exc:
+            if job["phase"] != "Rolling back":
+                LOGGER.warning("Export %s rollback deferred: %s", job_id, exc)
+            return
+        # Keep the decision visible until normal expiry. A Protect request
+        # may have read the row before we claimed it and only now reach SQLite.
+        self.store.update(job_id, output_path="", size_bytes=0, phase="Rolled back")
 
     def cleanup(self) -> None:
         # Cycle through a bounded page even when the first volume stays offline.
@@ -681,20 +718,8 @@ class MediaExportManager:
                 job = self.store.get(job_id)
                 if job and job["status"] == "deleting":
                     self._finish_deletion(job)
-                elif job and job["status"] in {"failed", "cancelled"} and not job["protected"] and (
-                    job["output_path"] or job["phase"] == "Rollback pending"
-                ):
-                    # Publication failed. Keep its original outcome and error
-                    # visible until normal expiry, even after the files are gone.
-                    try:
-                        self._delete_job_files(job)
-                    except (OSError, ValueError, RuntimeError) as exc:
-                        if job["phase"] != "Rollback pending":
-                            LOGGER.warning("Export %s rollback deferred: %s", job_id, exc)
-                            self.store.update(job_id, phase="Rollback pending")
-                    else:
-                        self.store.update(job_id, output_path="", size_bytes=0,
-                                          phase=str(job["status"]).capitalize())
+                elif job:
+                    self._rollback_publication(job)
 
         now = _utc_now()
         for job in self.store.expired(now):
@@ -723,7 +748,11 @@ class MediaExportManager:
         for path in itertools.islice(partials, 250):
             try:
                 if path.stat().st_mtime < cutoff:
-                    self._remove_artifact(path)
+                    # A stale partial can belong to a protected export or to
+                    # an interrupted rename. Only sweep genuine orphans.
+                    owner = path.name.split("-", 1)[0].removesuffix(".json.partial")
+                    if self.store.get(owner) is None:
+                        self._remove_artifact(path)
             except (OSError, ValueError, RuntimeError):
                 continue
         for directory in self.work_dir.iterdir():
@@ -838,6 +867,8 @@ class MediaExportManager:
                     self._active_job_id = ""
                     self._active_cancel = None
                     self._active_process = None
+                # All tracked publication rollback runs here after the terminal
+                # write, through the same durable claim as a restart or retry.
                 self._cleanup_safely()
                 next_cleanup = time.monotonic() + 60.0
 
@@ -861,7 +892,6 @@ class MediaExportManager:
         if cancel.is_set() or self._stop.is_set():
             raise InterruptedError
         work = Path(tempfile.mkdtemp(prefix=f"{job_id}-", dir=self.work_dir))
-        final_path: Path | None = None
         try:
             if job["kind"] == "recording":
                 output, gaps = self._build_recording(job, rows, work, cancel)
@@ -900,12 +930,6 @@ class MediaExportManager:
                 finished_at=_utc_now(),
                 expires_at=expires.isoformat(),
             )
-            final_path = None
-        except BaseException:
-            if final_path is not None:
-                self._rollback_artifact(final_path)
-                self._rollback_artifact(exports_dir / "manifests" / f"{job_id}.json")
-            raise
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -1448,6 +1472,9 @@ class MediaExportManager:
         # disappears during a copy or while SQLite waits for a writer.
         partial = final.with_suffix(final.suffix + ".partial")
         directory = os.open(final.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        # The manifest belongs to an already recorded output. Worker cleanup
+        # must claim that job before removing either it or any of its partials.
+        tracked = False
         created = False
         try:
             self._verify_destination(partial)
@@ -1466,6 +1493,7 @@ class MediaExportManager:
             if job_id is not None:
                 # Persist responsibility before rename, including crash recovery.
                 self.store.update(job_id, output_path=str(final), size_bytes=written.st_size)
+                tracked = True
                 self._verify_destination(final)
             if not os.path.samestat(os.fstat(directory), final.parent.stat()) or not os.path.samestat(
                 written, os.stat(partial.name, dir_fd=directory, follow_symlinks=False)
@@ -1474,18 +1502,19 @@ class MediaExportManager:
             os.replace(partial.name, final.name, src_dir_fd=directory, dst_dir_fd=directory)
             self._sync_directory(final.parent)
         except BaseException:
-            if created:
-                self._rollback_artifact(partial)
+            if created and not tracked and job_id is not None:
+                # The copy stopped before its final path was recorded. Track
+                # only the partial we created, never an unclaimed final file.
+                try:
+                    size = os.stat(partial.name, dir_fd=directory, follow_symlinks=False).st_size
+                    self.store.update(job_id, output_path=str(partial), size_bytes=size)
+                except (sqlite3.Error, OSError) as exc:
+                    # Preserve the original failure. Pathless jobs still own
+                    # their ID-prefixed artifacts through expiry and restart.
+                    LOGGER.warning("Could not account for interrupted export %s: %s", job_id, exc)
             raise
         finally:
             os.close(directory)
-
-    def _rollback_artifact(self, path: Path) -> None:
-        """A cleanup failure must never replace the original failure or cancellation."""
-        try:
-            self._remove_artifact(path)
-        except (OSError, ValueError, RuntimeError) as exc:
-            LOGGER.warning("Export artifact rollback deferred for %s: %s", path, exc)
 
     @staticmethod
     def _sync_directory(directory: Path) -> None:
@@ -1521,11 +1550,9 @@ class MediaExportManager:
     def _cleanup_interrupted_artifacts(self) -> None:
         """Remove final files published before an interrupted DB transition."""
         for job_id in self.store.interrupted_cleanup_ids():
-            try:
-                self._remove_unpublished_files(job_id)
-            except (OSError, ValueError, RuntimeError) as exc:
-                LOGGER.warning("Interrupted export %s cleanup deferred: %s", job_id, exc)
-                self.store.update(job_id, phase="Rollback pending")
+            job = self.store.get(job_id)
+            if job:
+                self._rollback_publication(job)
 
     def _remove_unpublished_files(self, job_id: str) -> None:
         for root in self.export_roots:
@@ -1551,7 +1578,7 @@ class MediaExportManager:
         if root is None:
             raise ValueError("outside configured export roots")
         # A crash after the durable claim can leave either rename unfinished.
-        if path.name.startswith(f"{job_id}-"):
+        if path.name.startswith(f"{job_id}-") and path.suffix != ".partial":
             self._remove_artifact(path.with_suffix(path.suffix + ".partial"))
         self._remove_artifact(root / "manifests" / f"{job_id}.json.partial")
         self._remove_artifact(path)

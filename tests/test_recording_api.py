@@ -420,6 +420,30 @@ class RecordingApiTest(unittest.TestCase):
         export_manager.set_protected.assert_called_once_with("job-1", True)
         self.assertTrue(payload["protected"])
 
+    def test_export_protection_conflict_is_visible_to_individual_and_batch_requests(self) -> None:
+        from survng.app.media_exports import MediaExportManager
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            exports = MediaExportManager(root / "storage", root / "database", lambda: None,
+                                         lambda: "ffmpeg", lambda: "cpu")
+            job = exports.store.create(dict(kind="recording", camera_id="gate", source="main",
+                                            start_epoch=100, end_epoch=110))
+            key = str(job["id"])
+            exports.store.update(key, status="failed", phase="Rollback pending")
+            self.assertIsNotNone(exports.store.claim_rollback(key))
+            with patch.object(main._recording_media_runtime, "_media_export_manager", return_value=exports):
+                with self.assertRaises(HTTPException) as conflict:
+                    main._recording_route_bundle.handlers["protect_media_export"](
+                        key, MediaExportProtectionRequest(protected=True)
+                    )
+                self.assertEqual(conflict.exception.status_code, 409)
+                batch = main._recording_route_bundle.handlers["batch_media_exports"](
+                    MediaExportBatchRequest(ids=[key], action="protect")
+                )
+                self.assertEqual(batch["results"], [])
+                self.assertEqual(batch["errors"], [{"id": key, "error": conflict.exception.detail}])
+
     def test_export_metadata_and_summary_apis_use_shared_manager(self) -> None:
         export_manager = Mock()
         export_manager.set_label.return_value = {

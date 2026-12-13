@@ -46,7 +46,7 @@ from .growing_playlists import (
     day_playlist_entry_lines,
     merge_rows,
 )
-from .media_exports import MediaExportManager
+from .media_exports import ExportDeletionConflict, MediaExportManager
 from .manager_access import (
     ManagerAccessCoordinator,
     guard_manager_generation,
@@ -882,6 +882,8 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             return _public_media_export(
                 deps.get_media_exports().set_protected(job_id, request.protected)
             )
+        except ExportDeletionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
         except KeyError:
             raise HTTPException(status_code=404, detail="export not found") from None
 
