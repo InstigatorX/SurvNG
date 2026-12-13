@@ -681,6 +681,98 @@ class RecordingRetentionServiceTest(unittest.TestCase):
 
         self.assertEqual([str(row["path"]) for row in candidates], [str(yard), str(gate)])
 
+    def test_candidates_stop_after_global_batch_and_skip_unexpired_tail(self) -> None:
+        now = 2_000_000
+        groups = [
+            {"camera_id": camera, "source": "main", "retention_days": days}
+            for camera, days in (("gate", 7), ("yard", 7), ("shop", 10))
+        ]
+        segments = []
+        for i in range(4_000):
+            for offset, camera in enumerate(("gate", "yard", "shop")):
+                start = now - 8 * 86400 + 10 * i + offset
+                segments.append((f"/{camera}/{i}", camera, start, start + 10))
+        with self.connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO recordings
+                    (path, camera_id, source, name, size_bytes, modified_at,
+                     start_epoch, duration_seconds, end_epoch)
+                VALUES (?, ?, 'main', 'test.mp4', 1, 0, ?, 10, ?)
+                """,
+                segments,
+            )
+
+        # Count actual SQLite work, independent of cache state or machine speed.
+        ticks = 0
+
+        def tick() -> int:
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        def measured_connection() -> sqlite3.Connection:
+            connection = self.connection()
+            connection.set_progress_handler(tick, 100)
+            return connection
+
+        service = self.service()
+        service.connection_factory = measured_connection
+        service.protected_paths_provider = lambda: {"/gate/0"}
+        service._delete_retry_after["/yard/0"] = float("inf")
+        rows = service._candidates(
+            {"policy": {"cleanup_batch_files": 100}, "per_camera": groups},
+            now_epoch=now,
+            quota_reclaim_bytes=0,
+            free_reclaim_by_location={},
+        )
+        self.assertEqual(
+            [row["path"] for row in rows],
+            [f"/{camera}/{i}" for i in range(1, 51) for camera in ("gate", "yard")],
+        )
+        # No scan over shop's recent history or 400-row fetch per old stream.
+        self.assertLess(ticks, 80)
+
+        # Quota and free-space cleanup also stop at the shared byte budget.
+        for group in groups:
+            group["retention_days"] = 10
+        for quota, pressure in ((1, {}), (0, {"default": 1})):
+            with self.subTest(quota=quota, pressure=pressure):
+                ticks = 0
+                rows = service._candidates(
+                    {"per_camera": groups},
+                    now_epoch=now,
+                    quota_reclaim_bytes=quota,
+                    free_reclaim_by_location=pressure,
+                )
+                self.assertEqual([row["path"] for row in rows], ["/shop/0"])
+                self.assertLess(ticks, 80)
+
+    def test_candidates_preserve_strict_end_cutoff_and_start_order(self) -> None:
+        cutoff = 1_000_000
+        with self.connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO recordings
+                    (path, camera_id, source, name, size_bytes, modified_at,
+                     start_epoch, duration_seconds, end_epoch)
+                VALUES (?, 'gate', 'main', 'test.mp4', 1, 0, ?, ?, ?)
+                """,
+                [
+                    ("/crossing", cutoff - 40, 50, cutoff + 10),
+                    ("/boundary", cutoff - 30, 30, cutoff),
+                    ("/earlier", cutoff - 20, 19, cutoff - 1),
+                    ("/later", cutoff - 10, 5, cutoff - 5),
+                ],
+            )
+        rows = self.service()._candidates(
+            {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
+            now_epoch=cutoff + 7 * 86400,
+            quota_reclaim_bytes=0,
+            free_reclaim_by_location={},
+        )
+        self.assertEqual([row["path"] for row in rows], ["/earlier", "/later"])
+
     @patch("survng.app.recording_retention.shutil.disk_usage", return_value=DiskUsage(1000, 500, 500))
     def test_slow_candidate_selection_does_not_starve_bounded_deletion(self, _usage) -> None:
         oldest = self.insert_recording(age_days=10)

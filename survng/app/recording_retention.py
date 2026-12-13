@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1138,15 +1139,7 @@ class RecordingRetentionService:
             deterministic=True,
         )
 
-    @staticmethod
-    def _merge_oldest_rows(
-        row_groups: list[list[sqlite3.Row]],
-    ) -> Iterator[sqlite3.Row]:
-        return heapq.merge(
-            *row_groups,
-            key=lambda row: float(row["start_epoch"] or 0),
-        )
-
+    @contextmanager
     def _oldest_group_rows(
         self,
         connection: sqlite3.Connection,
@@ -1157,42 +1150,49 @@ class RecordingRetentionService:
         age_limited: bool,
         now_epoch: float,
         location_ids: Sequence[str] = (),
-    ) -> list[list[sqlite3.Row]]:
-        row_groups: list[list[sqlite3.Row]] = []
+    ) -> Iterator[Iterator[sqlite3.Row]]:
+        """Read only the oldest rows needed to satisfy the shared batch or budget.
+
+        A segment ends at or after its start. The start bound lets recordings_range
+        seek past a stream's entire unexpired tail. Keep the strict end test too,
+        including for long recordings that span the cutoff.
+        """
         location_clause = ""
         location_parameters: tuple[object, ...] = ()
         if location_ids:
             placeholders = ",".join("?" for _ in location_ids)
             location_clause = f" AND location_id IN ({placeholders})"
             location_parameters = tuple(location_ids)
-        index_name = "recordings_range"
-        for group in groups:
-            cutoff = protected_cutoff
-            if age_limited:
-                cutoff = min(
-                    cutoff,
-                    now_epoch
-                    - int(group["retention_days"]) * SECONDS_PER_DAY,
+        # Release unfinished statements immediately on early exit, even if
+        # another pressure group is about to query the same connection.
+        with ExitStack() as stack:
+            streams: list[sqlite3.Cursor] = []
+            for group in groups:
+                cutoff = protected_cutoff
+                if age_limited:
+                    cutoff = min(
+                        cutoff,
+                        now_epoch - int(group["retention_days"]) * SECONDS_PER_DAY,
+                    )
+                cursor = connection.execute(
+                    f"""
+                    SELECT path, size_bytes, start_epoch, location_id FROM recordings
+                    INDEXED BY recordings_range
+                    WHERE camera_id = ? AND source = ? AND start_epoch < ? AND end_epoch < ?
+                      {location_clause} AND survng_path_protected(path) = 0
+                    ORDER BY start_epoch ASC LIMIT ?
+                    """,
+                    (
+                        group["camera_id"],
+                        group["source"],
+                        cutoff,
+                        cutoff,
+                        *location_parameters,
+                        limit_per_group,
+                    ),
                 )
-            rows = connection.execute(
-                f"""
-                SELECT path, size_bytes, start_epoch, location_id FROM recordings
-                INDEXED BY {index_name}
-                WHERE camera_id = ? AND source = ? AND end_epoch < ?
-                  AND survng_path_protected(path) = 0{location_clause}
-                ORDER BY start_epoch ASC LIMIT ?
-                """,
-                (
-                    group["camera_id"],
-                    group["source"],
-                    cutoff,
-                    *location_parameters,
-                    limit_per_group,
-                ),
-            ).fetchall()
-            if rows:
-                row_groups.append(rows)
-        return row_groups
+                streams.append(stack.enter_context(closing(cursor)))
+            yield heapq.merge(*streams, key=lambda row: float(row["start_epoch"] or 0))
 
     @staticmethod
     def _per_camera_storage(
@@ -1252,21 +1252,21 @@ class RecordingRetentionService:
             self._register_protection_function(connection, protected_paths)
             expiring_groups = list(groups)
             if expiring_groups:
-                row_groups = self._oldest_group_rows(
+                with self._oldest_group_rows(
                     connection,
                     expiring_groups,
                     protected_cutoff=protected_cutoff,
                     limit_per_group=limit * 4,
                     age_limited=True,
                     now_epoch=now_epoch,
-                )
-                for row in self._merge_oldest_rows(row_groups):
-                    path_key = str(row["path"])
-                    if not self._candidate_retry_ready(path_key):
-                        continue
-                    candidates[path_key] = row
-                    if len(candidates) >= limit:
-                        break
+                ) as rows:
+                    for row in rows:
+                        path_key = str(row["path"])
+                        if not self._candidate_retry_ready(path_key):
+                            continue
+                        candidates[path_key] = row
+                        if len(candidates) >= limit:
+                            break
             quota_remaining = max(0, int(quota_reclaim_bytes or 0))
             location_budgets = {
                 str(key): max(0, int(value or 0))
@@ -1296,7 +1296,7 @@ class RecordingRetentionService:
                 )
                 if budget <= already_selected:
                     continue
-                row_groups = self._oldest_group_rows(
+                with self._oldest_group_rows(
                     connection,
                     expiring_groups,
                     protected_cutoff=protected_cutoff,
@@ -1304,45 +1304,45 @@ class RecordingRetentionService:
                     age_limited=False,
                     now_epoch=now_epoch,
                     location_ids=tuple(dict.fromkeys(member_ids)),
-                )
-                for row in self._merge_oldest_rows(row_groups):
-                    path_key = str(row["path"])
-                    row_location = str(row["location_id"] or "default")
-                    if (
-                        path_key not in candidates
-                        and self._candidate_retry_ready(path_key)
-                    ):
-                        candidates[path_key] = row
-                        row_bytes = int(row["size_bytes"] or 0)
-                        selected_bytes += row_bytes
-                        selected_by_location[row_location] = (
-                            selected_by_location.get(row_location, 0) + row_bytes
+                ) as rows:
+                    for row in rows:
+                        path_key = str(row["path"])
+                        row_location = str(row["location_id"] or "default")
+                        if (
+                            path_key not in candidates
+                            and self._candidate_retry_ready(path_key)
+                        ):
+                            candidates[path_key] = row
+                            row_bytes = int(row["size_bytes"] or 0)
+                            selected_bytes += row_bytes
+                            selected_by_location[row_location] = (
+                                selected_by_location.get(row_location, 0) + row_bytes
+                            )
+                        group_selected = sum(
+                            selected_by_location.get(member_id, 0)
+                            for member_id in member_ids
                         )
-                    group_selected = sum(
-                        selected_by_location.get(member_id, 0)
-                        for member_id in member_ids
-                    )
-                    if len(candidates) >= limit or group_selected >= budget:
-                        break
+                        if len(candidates) >= limit or group_selected >= budget:
+                            break
             if quota_remaining > selected_bytes and len(candidates) < limit:
-                row_groups = self._oldest_group_rows(
+                with self._oldest_group_rows(
                     connection,
                     expiring_groups,
                     protected_cutoff=protected_cutoff,
                     limit_per_group=limit * 2,
                     age_limited=False,
                     now_epoch=now_epoch,
-                )
-                for row in self._merge_oldest_rows(row_groups):
-                    path_key = str(row["path"])
-                    if (
-                        path_key not in candidates
-                        and self._candidate_retry_ready(path_key)
-                    ):
-                        candidates[path_key] = row
-                        selected_bytes += int(row["size_bytes"] or 0)
-                    if len(candidates) >= limit or selected_bytes >= quota_remaining:
-                        break
+                ) as rows:
+                    for row in rows:
+                        path_key = str(row["path"])
+                        if (
+                            path_key not in candidates
+                            and self._candidate_retry_ready(path_key)
+                        ):
+                            candidates[path_key] = row
+                            selected_bytes += int(row["size_bytes"] or 0)
+                        if len(candidates) >= limit or selected_bytes >= quota_remaining:
+                            break
         return sorted(candidates.values(), key=lambda row: float(row["start_epoch"] or 0))[:limit]
 
     def _deletion_verdict(self, path: Path) -> str:
