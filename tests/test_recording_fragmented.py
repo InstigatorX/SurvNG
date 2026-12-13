@@ -1,6 +1,7 @@
 """Fragmented recording segments: written by the recorder, read like plain ones."""
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,6 +17,7 @@ from survng.app.recording_media import (
     mp4_video_dimensions,
 )
 from survng.app.recording_process.recorder import Recorder
+from survng.app.recording_process.segments import SegmentPublisher
 
 
 def _camera(**overrides) -> CameraConfig:
@@ -251,3 +253,184 @@ def test_index_resolves_exact_playback_duration_for_fragmented_rows(segments, tm
     assert row["stream_fingerprint"] == mp4_stream_fingerprint(segments.plain[2])
     assert row["duration_seconds"] == pytest.approx(_probe_duration(path), abs=0.001)
     assert row["end_epoch"] == pytest.approx(1000.0 + row["duration_seconds"])
+
+
+@pytest.mark.parametrize("fragmented", [True, False])
+def test_catch_up_preserves_all_frames_and_index_times_across_recorder_restarts(tmp_path, fragmented):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg unavailable")
+
+    def decoded(paths):
+        frames = []
+        for path in paths:
+            output = subprocess.check_output([
+                ffmpeg, "-v", "error", "-i", str(path), "-map", "0:v", "-fps_mode",
+                "passthrough", "-f", "framemd5", "-",
+            ], timeout=15)
+            frames.extend(line.split(b",")[-1].strip() for line in output.splitlines() if not line.startswith(b"#"))
+        return frames
+
+    # Feed four segments in a burst. A wall-clock filename overwrites the
+    # previous segment when two keyframes cross cut points in the same second.
+    source = tmp_path / "camera.mkv"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=8",
+        "-c:v", "libx264", "-g", "10", "-bf", "0", str(source),
+    ], check=True, timeout=15)
+    original = decoded([source])
+    assert len(set(original)) == 80
+    recorder = Recorder(ffmpeg, tmp_path, segment_seconds=2)
+    camera = _camera(recording_fragmented=fragmented)
+    previous = set()
+    with (
+        patch.object(recorder, "_audio_output_args", return_value=[]),
+        patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
+        patch("survng.app.recording_process.recorder.ffmpeg_input_args", return_value=["-i", str(source)]),
+    ):
+        for _ in range(2):
+            recorder.start(camera)
+            process = recorder.processes[(camera.id, "main")][0]
+            try:
+                assert process.wait(timeout=15) == 0
+            finally:
+                recorder.stop(camera.id)
+            paths = set(recorder.recordings_dir.glob("gate/main/????-??-??/??/*.mp4"))
+            assert previous <= paths
+            rows = recorder._recording_rows_for_files(camera.id, "main", list(paths - previous))
+            assert len(rows) == 4
+            assert decoded([row["path"] for row in rows]) == original
+            starts = [row["start_epoch"] for row in rows]
+            assert [t - starts[0] for t in starts] == pytest.approx([0, 2, 4, 6], abs=0.001)
+            recorder._store_recording_rows(camera.id, "main", rows)
+            assert recorder.indexed_path_subset(set(map(str, paths))) == set(map(str, paths))
+            previous = paths
+
+
+def test_open_segment_survives_a_clock_step_and_crash_recovery_is_idempotent(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path)
+    root = recorder._camera_dir("gate")
+    root.mkdir(parents=True)
+    recorder._queue_closed_recordings = Mock()
+    publisher = SegmentPublisher.start(root)
+    anchor = 1_800_003_599.75
+    try:
+        first = publisher.directory / "000000000.mp4"
+        with first.open("wb", buffering=0) as stream:
+            stream.write(b"fragment")
+            with patch("time.time", return_value=anchor):
+                publisher.publish()
+            published = publisher.published_paths[0]
+            stream.write(b"-tail")
+            assert published.read_bytes() == b"fragment-tail"
+        # A late keyframe cuts at 11.25s instead of the 10s target. The
+        # second open occurs after a backward wall-clock step.
+        publisher.journal.write_text("000000000.mp4,0,11.25\n")
+        pending = publisher.directory / "000000001.mp4"
+        pending.write_bytes(b"next")
+        os.utime(pending, (anchor - 300, anchor - 300))
+        recorder._recover_recording_segments("gate", "main")
+        assert pending.exists()  # still leased
+        with patch.object(Path, "unlink", side_effect=OSError("interrupted after link")):
+            with pytest.raises(OSError):
+                publisher.publish()
+    finally:
+        publisher.close()
+    recorder._recover_recording_segments("gate", "main")
+    recorder._recover_recording_segments("gate", "main")
+    assert not publisher.directory.exists()
+    recorder._queue_closed_recordings.assert_called_once()
+    rows = recorder._recording_rows_for_files("gate", "main", list(root.glob("????-??-??/??/*.mp4")))
+    assert [row["start_epoch"] for row in rows] == [anchor, anchor + 11.25]
+    assert [Path(row["path"]).read_bytes() for row in rows] == [b"fragment-tail", b"next"]
+
+
+def test_publisher_refuses_to_replace_an_unrelated_file_and_retries(tmp_path):
+    publisher = SegmentPublisher.start(tmp_path)
+    pending = publisher.directory / "000000000.mp4"
+    pending.write_bytes(b"original")
+    try:
+        actual_link = os.link
+
+        def arrive_before_link(src, dst, **kwargs):
+            dst.write_bytes(b"unrelated")
+            actual_link(src, dst, **kwargs)
+
+        with patch("os.link", side_effect=arrive_before_link) as link:
+            with pytest.raises(FileExistsError):
+                publisher.publish()
+        target = link.call_args.args[1]
+        assert target.read_bytes() == b"unrelated"
+        assert pending.read_bytes() == b"original"
+        target.unlink()
+        publisher.publish()
+        assert target.read_bytes() == b"original"
+        publisher.cleanup()
+    finally:
+        publisher.close()
+
+
+def test_recorder_recognizes_its_own_generation_template_only(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path)
+    camera = recorder._camera_dir("gate")
+    template = f".survng-{'a'*32}/%09d.mp4"
+    ps = (
+        f"101 ffmpeg -f segment {camera}/{template}\n"
+        f"102 ffmpeg -f segment {camera}/.survng-other/%09d.mp4\n"
+        f"103 ffmpeg -f segment {camera}/{template} extra\n"
+        f"104 ffmpeg -f segment {camera.parent}/live/{template}\n"
+    )
+    with patch("subprocess.check_output", return_value=ps):
+        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101]}
+
+
+def test_startup_recovers_a_disabled_stream_on_the_previous_disk_only_after_verification(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path)
+    recorder.recording_roots.append(tmp_path / "previous" / "recordings")
+    former = recorder.recording_roots[-1] / "gate" / "live"
+    former.mkdir(parents=True)
+    publisher = SegmentPublisher.start(former)
+    pending = publisher.directory / "000000000.mp4"
+    pending.write_bytes(b"pending")
+    recorder._queue_closed_recordings = Mock()
+    with (
+        patch.object(recorder.retention, "start"),
+        patch("survng.app.recording_process.index.threading.Thread"),
+        patch.object(recorder, "_file_verdict", return_value="unavailable") as verdict,
+        patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
+    ):
+        recorder.start_indexer([_camera(record=False, record_sub=False)])
+        recorder._queue_closed_recordings.assert_not_called()
+        verdict.return_value = "present"
+        recorder.reconcile({})
+        assert pending.exists()
+        # A late writer exit releases its generation even when policy never
+        # authorizes a new writer to start on this volume.
+        publisher.close()
+        recorder.reconcile({})
+        recorder.reconcile({})
+        recorder._queue_closed_recordings.assert_called_once()
+        camera_id, source, paths = recorder._queue_closed_recordings.call_args.args
+        assert (camera_id, source) == ("gate", "live")
+        assert len(paths) == 1 and paths[0].read_bytes() == b"pending"
+        assert paths[0].is_relative_to(former)
+        assert not publisher.directory.exists()
+
+
+def test_publication_leaves_nfs_placeholders_to_the_client(tmp_path):
+    publisher = SegmentPublisher.start(tmp_path)
+    marker = publisher.directory / ".nfs123"
+    marker.write_bytes(b"client-owned")
+    publisher.journal.touch()
+    try:
+        with patch("time.sleep"):
+            with pytest.raises(OSError):
+                publisher.cleanup()
+        assert marker.read_bytes() == b"client-owned"
+        assert publisher.owner.exists() and publisher.journal.exists()
+        with patch("time.sleep", side_effect=lambda _: marker.unlink()):
+            publisher.cleanup()
+        assert not publisher.directory.exists()
+        assert publisher.fd == -1
+    finally:
+        publisher.close()

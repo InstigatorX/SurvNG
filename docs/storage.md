@@ -42,6 +42,16 @@ Saving a change to locations, placement or the directories above rebuilds camera
 | **Clips** | `clips` | `event_clips/` |
 | **Exports** | `exports` | `exports/` |
 
+### Recording segments and storage compatibility
+
+Each recorder start uses its own private `.survng-<generation>` directory under the camera and source. FFmpeg writes numbered MP4 files there. SurvNG publishes each file in its normal date and hour directory as soon as it sees the open file. The name includes local time with an explicit UTC offset, a generation ID and the cut number. Existing timestamp-only names remain readable. No old recordings need to be renamed.
+
+The first observed open anchors the recording clock. Later times use FFmpeg's media offsets so delayed writes can catch up without overwriting a file or compressing the timeline. These are recorder-side estimates of capture time. A camera discontinuity or clock drift can still affect them.
+
+The recording filesystem must support advisory file locks and hard links within the same mount. SurvNG checks both before launching FFmpeg. For NFS, verify that the server and mount support these operations and that the service user can link files between directories. The link publishes the same file without copying the video. An existing destination is never overwritten.
+
+While recording, the private directory holds a lease and a timing journal. A clean stop removes them after publication. After an interrupted stop, startup looks for pending files on each verified recording root for configured cameras, including disabled streams. A generation still leased by an earlier writer waits for that writer to exit. If publication keeps failing, preserve the directory and journal and check storage health and permissions. An interrupted MP4 may itself be incomplete.
+
 ## Location health
 
 | State | Meaning | New writes |

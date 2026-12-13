@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import threading
@@ -1097,6 +1098,11 @@ class RecordingIndexMixin:
 
     def start_indexer(self, cameras: list[CameraConfig]) -> None:
         self._rebase_recording_index_paths()
+        # Recover abandoned writers even if policy disabled this stream, or
+        # the next placement goes to a different recording root.
+        for camera in cameras:
+            for source in ("main", "live"):
+                self._recover_recording_segments(camera.id, source)
         camera_map = {camera.id: camera for camera in cameras if camera.record or camera.record_sub}
         self._index_stop.clear()
         self._index_wake.clear()
@@ -1918,6 +1924,10 @@ class RecordingIndexMixin:
             previous = self._previous_segments.get(key)
             generation = self._recorder_generation.get(key, 0)
             started_at = self._recorder_started_at.get(key, 0.0)
+            item = self.processes.get(key)
+            published = getattr(item[2], "published_paths", None) if item else None
+            if isinstance(published, deque) and cached and published and cached[0] != published[-1]:
+                cached = None
         # A segment stays open for at least segment_seconds from its start, and
         # closes at the next keyframe after that. Until then the listing is not
         # repeated. Around the rollover, and while no file can be the open one
@@ -1956,6 +1966,8 @@ class RecordingIndexMixin:
                     self._open_segments[key] = listed
                     if closed is not None:
                         self._previous_segments[key] = previous
+                else:
+                    return None
             cached = listed
         path, start_epoch, _listed_at = cached
         if path is not None and epoch >= start_epoch:
@@ -2055,6 +2067,25 @@ class RecordingIndexMixin:
         Either may be None. The second carries whether a newer file exists,
         which is what shows it is closed.
         """
+        with self._lock:
+            item = self.processes.get((camera_id, source))
+            published = getattr(item[2], "published_paths", None) if item else None
+        if isinstance(published, deque):
+            # A restarted process can share the previous writer's second,
+            # or start earlier after a clock correction. Only this generation
+            # can have an open file. Its publication order identifies the tail.
+            recent = list(published)[-2:]
+            if not recent:
+                return None, None
+            latest = self.recording_start_epoch(recent[-1])
+            if latest is None:
+                return None, None
+            if now >= latest + self.segment_seconds + OPEN_SEGMENT_OVERRUN_SECONDS:
+                return None, (recent[-1], latest, False)
+            previous = self.recording_start_epoch(recent[0]) if len(recent) == 2 else None
+            closed = (recent[0], previous, True) if previous is not None else None
+            return (recent[-1], latest), closed
+
         named: list[tuple[float, Path]] = []
         # Wide enough to still see the closed file when the open one is at the
         # end of its run; how long that file may be used is bounded elsewhere.
@@ -2225,6 +2256,8 @@ class RecordingIndexMixin:
 
     def recording_start_epoch(self, path: Path) -> float | None:
         try:
+            if re.fullmatch(r"[0-9]{8}-[0-9]{6}\.[0-9]{6}[+-][0-9]{4}-[0-9a-f]{32}-[0-9]{9,10}", path.stem):
+                return datetime.strptime(path.stem[:27], "%Y%m%d-%H%M%S.%f%z").timestamp()
             value = datetime.strptime(path.stem, "%Y%m%d-%H%M%S%z")
             return value.timestamp()
         except ValueError:

@@ -503,8 +503,15 @@ def test_a_restarted_recorder_forgets_the_segment_it_was_writing(tmp_path, fragm
             assert key not in recorder._previous_segments
             assert recorder._recorder_generation[key] == 1
             assert key not in recorder._open_segments
-            new = _segment_path(tmp_path, "gate", float(int(time.time())))
+            # An old file can share this second or appear newer after a
+            # backwards clock step. This generation has not opened a file.
+            stamp = float(int(time.time()))
+            stale = _segment_path(tmp_path, "gate", stamp)
+            stale.write_bytes(_written_until(fragmented_bytes, 2))
+            assert recorder.open_recording("gate", time.time() + 0.5) is None
+            new = _segment_path(tmp_path, "gate", stamp - 1)
             new.write_bytes(_written_until(fragmented_bytes, 1))
+            recorder.processes[key][2].published_paths.append(new)
             assert recorder.open_recording("gate", time.time() + 0.5)["path"] == str(new)
         finally:
             recorder.stop("gate", "main")
