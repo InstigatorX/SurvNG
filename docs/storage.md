@@ -90,6 +90,8 @@ SurvNG does not rebuild missing media. Use **Require a real mount** for network 
 
 The recorder and cleanup workers share one `volume-identity.sqlite3` in the metadata directory, falling back to the recording index directory if necessary. Keep at least one directory outside all media roots. Every mounted location needs a usable identity for placement, indexed access and cleanup.
 
+**Before starting the upgraded service**, verify the history of each root against an independent inventory or backup, including required mounts. Older recorders could first enroll a disk when recording began. If a disk was swapped after a snapshot or export was created but before that first recording, the legacy index, current database and witness can all agree on the replacement. SurvNG may accept that binding without a warning. A match establishes continuity only back to enrollment. Check earlier files and pending deletions against records from before enrollment. If ownership is uncertain, keep the service stopped and resolve the affected paths offline before upgrading.
+
 At upgrade, keep both original database directories available. SurvNG imports earlier recording volume tokens before enrolling mounted locations, including snapshot-only locations. First enrollment pairs the database token with a `.survng-volume` file on the disk. An unavailable location can enroll on its next writable placement. A missing or mismatched witness for a known identity blocks verification. If the old databases disagree, preserve both and verify the original volume and backup before restoring matching records. Do not discard or regenerate a token to make cleanup run.
 
 An optional local directory stays unbound at startup. With an identity database configured, the first writable placement binds it to the local disk, even if the subsequent media write fails. Mounting another disk over that directory then blocks access until the original disk returns. Use **Require a real mount** before the first placement on removable storage. SurvNG tries another eligible location when it cannot verify a volume.
@@ -104,7 +106,7 @@ The volume identity database advances to version 2. Back up the databases togeth
 
 On a historical media warning, leave the root unavailable until you can verify it. Do not toggle the mount requirement or delete a witness. A reference lost on an earlier build can only be recovered from an independent source such as a backup.
 
-1. Stop SurvNG and keep the original metadata and index directories available. Save both identity databases, the witnesses and a consistent backup of the media records.
+1. Stop SurvNG and keep the original metadata and index directories available. Save a consistent pre-reconciliation snapshot of the media and both database directories. Record the filesystem identity and whether each root has a witness.
 2. Verify the original filesystem UUID or network export against an inventory from before enrollment. Compare media paths and hashes with trusted backups, including any files created after enrollment. If records refer to more than one physical volume at the same root, resolve them offline before authorizing **any** cleanup.
 3. Only after verification, use the service account, working directory and mount namespace. The offline example below requires an explicit config path and the affected location ID. It opens the identity registry without starting the recorder or recovery workers. It can enroll other eligible empty mounts as at startup.
 4. Keep `replace_unverified=False` for the verified disk bearing its own matching witness or a root without a binding. Set it to `True` **only** when an earlier automatic enrollment is known to identify the wrong disk and the independently verified original has no witness. This creates a fresh token on that original. It refuses to replace an imported identity or overwrite an existing witness. If verification fails, preserve the files and investigate the conflict before restart.
@@ -137,6 +139,14 @@ PYTHON
 ```
 
 Restart only after the recheck succeeds. Confirm the warning has cleared and monitor pending retention and export retries.
+
+### Interrupted historical verification
+
+With `replace_unverified=True`, SurvNG creates a new witness before committing its token to the identity database. An interruption between these writes can leave the old unverified row and a new witness. Verification stays blocked. The normal check refuses a mismatch and a second replacement attempt refuses to overwrite an existing witness.
+
+1. Keep SurvNG stopped. Preserve the interrupted state, both databases including any SQLite sidecars, and the witness. Do not remove the live witness, copy its token into the database or repeatedly attempt reconciliation.
+2. Compare read-only copies with the pre-reconciliation snapshot and confirm the original filesystem and media independently. Check whether the database commit actually succeeded. If the verified row and witness already match, recheck the root with `gate.enroll(root, placement=False)` in the offline registry above, skipping the reconciliation call. A failed check still blocks restart.
+3. For a mismatch, restore the complete pre-reconciliation snapshot to an isolated recovery environment with the original paths and mount topology. Confirm the restored root was witness-free and the prior row was unverified. Repeat the offline procedure on that restored set only after independent verification. Validate the resulting binding and media records together before returning the recovered set to service. Keep the interrupted originals intact. If a consistent snapshot or independent ownership evidence is missing, leave the service stopped until the conflict can be resolved.
 
 ## Adding a location
 
