@@ -246,6 +246,22 @@ class MediaExportStore:
         with self._connect() as connection:
             connection.execute("DELETE FROM media_exports WHERE id = ?", (job_id,))
 
+    def delete_rolled_back(
+        self, job_id: str, *, force: bool = False, expired_before: str | None = None,
+    ) -> bool:
+        """Retire only the outcome. Successful rollback relinquished all paths."""
+        with self._connect() as connection:
+            return bool(connection.execute(
+                """
+                DELETE FROM media_exports
+                WHERE id = ? AND status IN ('failed', 'cancelled')
+                  AND phase = 'Rolled back' AND output_path = '' AND size_bytes = 0
+                  AND (protected = 0 OR ?)
+                  AND (? IS NULL OR (expires_at != '' AND expires_at < ?))
+                """,
+                (job_id, force, expired_before, expired_before),
+            ).rowcount)
+
     def expired(self, now_iso: str, *, limit: int = 250) -> list[dict[str, object]]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -362,6 +378,7 @@ class MediaExportStore:
                                  THEN 'Expiring ' || status ELSE 'Cleaning up' END
                 WHERE id = ?
                   AND status IN ('completed', 'failed', 'cancelled')
+                  AND phase != 'Rolled back'
                   AND (protected = 0 OR ?)
                   AND (? IS NULL OR (expires_at != '' AND expires_at < ?))
                 """,
@@ -572,6 +589,8 @@ class MediaExportManager:
                 claimed = self.store.get(job_id)
                 if claimed is None:
                     raise KeyError(job_id)
+                if claimed["phase"] == "Rolled back" and self.store.delete_rolled_back(job_id, force=force):
+                    return {"id": job_id, "deleted": True}
                 if claimed["protected"]:
                     raise PermissionError(job_id)
                 if claimed["status"] != "deleting":
@@ -724,6 +743,9 @@ class MediaExportManager:
         now = _utc_now()
         for job in self.store.expired(now):
             with self._deletion_lock:
+                if job["phase"] == "Rolled back":
+                    self.store.delete_rolled_back(str(job["id"]), expired_before=now)
+                    continue
                 claimed = self.store.claim_unprotected_cleanup(str(job["id"]), expired_before=now)
                 if claimed is not None:
                     self._finish_deletion(claimed)

@@ -793,3 +793,37 @@ def test_protected_interrupted_copy_keeps_written_partial_and_budget(exports):
     restored.set_protected(key, False)
     restored.cleanup()
     assert not partial.exists() and restored.summary()["bytes"] == 0
+
+
+@pytest.mark.parametrize("operation", ["expiry", "manual", "batch"])
+def test_resolved_rollback_only_retires_row(exports, tmp_path, operation):
+    key, output, manifest = _completed_export(exports, expired=False, size=7)
+    exports.store.update(key, status="failed", error="original")
+    exports.cleanup()
+    row = exports.store.get(key)
+    assert row["phase"] == "Rolled back" and not row["output_path"] and row["size_bytes"] == 0
+    assert not output.exists() and not manifest.exists()
+
+    # A resolved job owns no files, even if its old names are reused.
+    output.write_bytes(b"new recording")
+    manifest.write_bytes(b"new manifest")
+    other = tmp_path / "offline" / "exports"
+    exports.export_roots.append(other)
+    remove = exports._remove_artifact
+
+    def offline(path):
+        if path.is_relative_to(other):
+            raise OSError("unrelated volume unavailable")
+        remove(path)
+
+    with patch.object(exports, "_remove_artifact", side_effect=offline) as unlink:
+        if operation == "expiry":
+            exports.store.update(key, expires_at="2000")
+            exports.cleanup()
+        elif operation == "manual":
+            assert exports.cancel_or_delete(key)["deleted"]
+        else:
+            assert exports.batch([key], "delete")["results"][0]["deleted"]
+        unlink.assert_not_called()
+    assert exports.store.get(key) is None
+    assert output.read_bytes() == b"new recording" and manifest.read_bytes() == b"new manifest"
