@@ -86,7 +86,7 @@ def test_adopt_untracked_v21_and_preserve_partial_classifier_data(tmp_path, miss
     assert reopened.get(event["id"])["camera_id"] == "gate"
     with reopened._connect() as conn:
         rows = _history(conn)
-        assert [row[0] for row in rows] == [1, 2]
+        assert [row[0] for row in rows] == list(range(1, len(MIGRATIONS["main"]) + 1))
         assert tuple(conn.execute(
             "select class_key, hint_class, hint_score from object_crop_classes"
         ).fetchone()) == (
@@ -141,10 +141,10 @@ def test_invalid_baseline_and_existing_transaction_are_never_stamped():
     ("update schema_migrations set checksum='bad'", "checksum"),
     ("update schema_migrations set database_name='face'", "belongs"),
     ("delete from schema_migrations where version=1", "non-contiguous"),
-    ("delete from schema_migrations where version=2", "user_version"),
+    ("delete from schema_migrations where version=(select max(version) from schema_migrations)", "user_version"),
     ("drop table schema_migrations", "missing"),
     ("pragma user_version=99", "newer"),
-    ("insert into schema_migrations values(3,'main','new','new','t',0)", "newer"),
+    (f"insert into schema_migrations values({len(MIGRATIONS['main']) + 1},'main','new','new','t',0)", "newer"),
 ])
 def test_invalid_history_stops_main_and_projection_writes_before_bootstrap(tmp_path, sql, reason):
     store = EventStore(tmp_path)
@@ -265,7 +265,7 @@ def test_v21_event_bootstrap_owns_additive_columns(tmp_path):
         assert tuple(conn.execute(
             "select camera_id, detection_intent_id, evidence_revision, scene_media_revision from events"
         ).fetchone()) == ("gate", None, 0, 0)
-        assert preflight_schema(conn, "main") == 2
+        assert preflight_schema(conn, "main") == len(MIGRATIONS["main"])
 
 
 def test_adopted_export_schema_is_checked_before_restart_recovery(tmp_path):
@@ -350,11 +350,48 @@ def test_only_applied_steps_are_required_and_only_owner_can_repair_hints(tmp_pat
         AppearanceIndex(store.db_path)
     with EventStore(tmp_path)._connect() as conn:
         assert _history(conn) == before
-        assert preflight_schema(conn, "main") == 2
+        assert preflight_schema(conn, "main") == len(MIGRATIONS["main"])
         conn.execute("alter table object_crop_classes drop column hint_score")
-        conn.execute("delete from schema_migrations where version=2")
+        conn.execute("delete from schema_migrations where version>=2")
         conn.execute("pragma user_version=1")
         assert preflight_schema(conn, "main") == 1
     with EventStore(tmp_path)._connect() as conn:
-        assert preflight_schema(conn, "main") == 2
+        assert preflight_schema(conn, "main") == len(MIGRATIONS["main"])
         assert _history(conn)[0] == before[0]
+
+
+def test_system_review_upgrade_uses_recent_ranges_and_retries_atomically(tmp_path, monkeypatch):
+    from survng.app.system_review import collect_stored_signals
+
+    original = MIGRATIONS["main"]
+    monkeypatch.setitem(MIGRATIONS, "main", original[:2])
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.execute("""
+            insert into scene_activity_decisions values
+            ('old','gate','[]','unsupported',null,'noise','1','{}',9),
+            ('new','gate','[]','unsupported',null,'filtered','1','{}',10)
+        """)
+        before = _history(conn)
+        expected = collect_stored_signals(conn, 10)
+        assert expected["establishment_reasons"] == {"filtered": 1}
+    step = original[2]
+    monkeypatch.setitem(MIGRATIONS, "main", original[:2] + (
+        Migration("interrupted", sql=step.sql + ("select * from missing_test_table",)),
+    ))
+    with pytest.raises(sqlite3.OperationalError, match="missing_test_table"):
+        EventStore(tmp_path)
+    with store._connect() as conn:
+        assert _history(conn) == before
+        assert not conn.execute("select 1 from sqlite_master where name like 'scene_review_%'").fetchone()
+
+    monkeypatch.setitem(MIGRATIONS, "main", original)
+    with EventStore(tmp_path)._connect() as conn:
+        assert _history(conn)[:2] == before
+        queries = []
+        conn.set_trace_callback(queries.append)
+        assert collect_stored_signals(conn, 10) == expected
+        conn.set_trace_callback(None)
+        plans = [row[3] for sql in queries for row in conn.execute("explain query plan " + sql)]
+        assert any("SEARCH" in p and "COVERING INDEX scene_review_decisions" in p for p in plans)
+        assert any("SEARCH" in p and "scene_review_reclaims" in p for p in plans)

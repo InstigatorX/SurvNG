@@ -84,6 +84,19 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
              "model_fingerprint preprocessing_fingerprint classifier_revision scored_at"),
         ),
         _CLASSIFIER_HINTS,
+        Migration(
+            "seek recent system review evidence",
+            required=(
+                ("scene_activity_decisions", "created_at reason"),
+                ("scene_analysis_jobs", "attempts end_epoch"),
+            ),
+            sql=(
+                "create index if not exists scene_review_decisions "
+                "on scene_activity_decisions(created_at,reason)",
+                "create index if not exists scene_review_reclaims "
+                "on scene_analysis_jobs(end_epoch) where attempts > 1",
+            ),
+        ),
     ),
     "jobs": (_baseline(
         ("detection_jobs", "id camera_id dedupe_key payload_json state attempts available_at "
