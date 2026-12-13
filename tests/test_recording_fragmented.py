@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
+import threading
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -402,6 +404,7 @@ def test_startup_recovers_a_disabled_stream_on_the_previous_disk_only_after_veri
         recorder.start_indexer([_camera(record=False, record_sub=False)])
         recorder._queue_closed_recordings.assert_not_called()
         verdict.return_value = "present"
+        recorder._recovery_root_after.clear()
         recorder.reconcile({})
         assert pending.exists()
         # A late writer exit releases its generation even when policy never
@@ -434,3 +437,93 @@ def test_publication_leaves_nfs_placeholders_to_the_client(tmp_path):
         assert publisher.fd == -1
     finally:
         publisher.close()
+
+
+@pytest.mark.parametrize("stop_requested", [True, False])
+def test_exit_checkpoints_before_cleanup_and_survives_a_crash_before_drain(tmp_path, segments, stop_requested):
+    recorder = Recorder(segments.ffmpeg, tmp_path)
+    camera_dir = recorder._camera_dir("gate")
+    camera_dir.mkdir(parents=True)
+    publisher = SegmentPublisher.start(camera_dir)
+    shutil.copyfile(segments.fragmented[0], publisher.directory / "000000000.mp4")
+    publisher.journal.write_text("000000000.mp4,0,3\n")
+    process = Mock()
+    process.poll.return_value = None if stop_requested else 0
+    stop = threading.Event()
+    if stop_requested:
+        stop.set()
+
+    def checkpoint(paths):
+        assert publisher.owner.exists() and publisher.journal.exists()
+        recorder._queue_closed_recordings("gate", "main", paths)
+
+    publisher.run(process, stop, 3, checkpoint, lambda: pytest.fail("unexpected deferral"))
+    assert not publisher.directory.exists()
+    assert not publisher.published_paths  # the normal stop path must not enqueue it again
+    assert not recorder.recording_rows("gate")
+    # Simulate a crash between the publisher's exit and the parent's normal
+    # status/stop path. No camera restart or recording directory scan follows.
+    reopened = Recorder(segments.ffmpeg, tmp_path)
+    reopened.set_camera_enabled("gate", False)
+    with patch.object(reopened, "_probe_recording", wraps=reopened._probe_recording) as probe:
+        reopened._resume_final_index()
+        reopened._resume_final_index()
+    assert probe.call_count == 1
+    assert len(reopened.recording_rows("gate")) == 1
+
+
+def test_failed_exit_checkpoint_keeps_recovery_evidence(tmp_path):
+    publisher = SegmentPublisher.start(tmp_path)
+    (publisher.directory / "000000000.mp4").write_bytes(b"capture")
+    publisher.journal.write_text("000000000.mp4,0,3\n")
+    process = Mock()
+    process.poll.return_value = 0
+    defer = Mock()
+    publisher.run(process, threading.Event(), 3, Mock(side_effect=sqlite3.OperationalError("busy")), defer)
+    defer.assert_called_once()
+    assert publisher.owner.exists() and publisher.journal.exists()
+    paths = list(publisher.published_paths)
+    assert len(paths) == 1 and paths[0].read_bytes() == b"capture"
+    queue = Mock()
+    SegmentPublisher.recover(tmp_path, verified=lambda _: True, queue=queue)
+    queue.assert_called_once_with(paths)
+    assert not publisher.directory.exists()
+
+
+def test_recovery_retries_a_late_mount_and_temporary_queue_failure_without_a_new_writer(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path)
+    root = recorder.recordings_dir
+    camera_dir = recorder._camera_dir("gate")
+    camera_dir.mkdir(parents=True)
+    publisher = SegmentPublisher.start(camera_dir)
+    (publisher.directory / "000000000.mp4").write_bytes(b"first")
+    publisher.publish()
+    journal = "".join(f"{seq:09d}.mp4,{seq*10:.6f},{(seq+1)*10:.6f}\n" for seq in range(1000))
+    publisher.journal.write_text(journal)
+    assert len(journal) > 4096 and journal[-769] != "\n"
+    (publisher.directory / "000001000.mp4").write_bytes(b"delayed")
+    publisher.close()
+    detached = tmp_path / "detached"
+    root.rename(detached)
+    failed = sqlite3.OperationalError("busy")
+    queue = Mock(side_effect=[failed, None])
+    recorder._queue_closed_recordings = queue
+    with (
+        patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
+        patch("time.monotonic", return_value=100.0) as clock,
+    ):
+        recorder._recover_recording_segments("gate", "main")
+        detached.rename(root)
+        recorder.reconcile({})
+        queue.assert_not_called()
+        clock.return_value = 161.0
+        recorder.reconcile({})
+        assert queue.call_count == 1
+        assert publisher.owner.exists() and publisher.journal.exists()
+        recorder.reconcile({})
+        recorder.reconcile({})
+        assert queue.call_count == 2
+        assert not publisher.directory.exists()
+        paths = queue.call_args.args[2]
+        assert [path.read_bytes() for path in paths] == [b"first", b"delayed"]
+        assert recorder.recording_start_epoch(paths[1]) - recorder.recording_start_epoch(paths[0]) == 10000

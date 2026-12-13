@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -83,6 +84,8 @@ class Recorder(RecordingIndexMixin):
         self.processes: dict[RecorderKey, ProcessItem] = {}
         self._starting: set[RecorderKey] = set()
         self._recovery_pending: set[RecorderKey] = set()
+        self._recovery_root_after: dict[Path, float] = {}
+        self._recovery_warning_after: dict[RecorderKey, float] = {}
         self._retry_after: dict[RecorderKey, float] = {}
         self._audio_stream_cache: dict[tuple[str, str, str], AudioStreamInfo] = {}
         self._audio_probe_unavailable_hosts: set[str] = set()
@@ -157,6 +160,10 @@ class Recorder(RecordingIndexMixin):
             volume_verdict=self._file_verdict,
         )
 
+    def _defer_segment_recovery(self, key: RecorderKey) -> None:
+        with self._lock:
+            self._recovery_pending.add(key)
+
     def _recover_recording_segments(self, camera_id: str, source: str) -> None:
         key = (camera_id, source)
         with self._lock:
@@ -164,7 +171,21 @@ class Recorder(RecordingIndexMixin):
             active = getattr(item[2], "stage", None) if item else None
             self._recovery_pending.discard(key)
         for directory in self._recording_search_dirs(camera_id, source):
+            root = directory.parent.parent
+            now = time.monotonic()
+            with self._lock:
+                after = self._recovery_root_after.get(root, 0.0)
+            if now < after:
+                self._defer_segment_recovery(key)
+                continue
             try:
+                # An absent mount can expose an empty local directory. Its
+                # empty glob must not retire the disabled camera's retry.
+                if not root.is_dir() or self._file_verdict(root) in {"unavailable", "unknown"}:
+                    with self._lock:
+                        self._recovery_root_after[root] = now + 60.0
+                    self._defer_segment_recovery(key)
+                    continue
                 retry = SegmentPublisher.recover(
                     directory.absolute(),
                     verified=lambda owner: self._file_verdict(owner) == "present",
@@ -172,9 +193,13 @@ class Recorder(RecordingIndexMixin):
                     active=active,
                 )
                 if retry:
-                    with self._lock:
-                        self._recovery_pending.add(key)
-            except OSError as error:
+                    self._defer_segment_recovery(key)
+            except (OSError, ValueError, OverflowError, sqlite3.Error) as error:
+                self._defer_segment_recovery(key)
+                with self._lock:
+                    if now < self._recovery_warning_after.get(key, 0.0):
+                        continue
+                    self._recovery_warning_after[key] = now + 60.0
                 LOGGER.warning("Cannot recover %s/%s recordings (%s)", camera_id, source, type(error).__name__)
 
     def start(self, camera: CameraConfig, source: str = "main") -> None:
@@ -258,7 +283,10 @@ class Recorder(RecordingIndexMixin):
                 start_new_session=True,
             )
             keeper = threading.Thread(
-                target=publisher.run, args=(process, stop_event, self.segment_seconds),
+                target=publisher.run,
+                args=(process, stop_event, self.segment_seconds,
+                      lambda paths: self._queue_closed_recordings(camera.id, source, paths),
+                      lambda: self._defer_segment_recovery(key)),
                 name=f"recorder-publish-{camera.id}-{source}", daemon=True,
             )
             keeper.stage = publisher.directory

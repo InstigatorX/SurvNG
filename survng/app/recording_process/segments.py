@@ -85,6 +85,7 @@ class SegmentPublisher:
         active: Path | None = None,
     ) -> bool:
         retry = False
+        failure = None
         for directory in camera_dir.glob(".survng-*"):
             if directory == active or not re.fullmatch(STAGE, directory.name) or directory.is_symlink():
                 continue
@@ -98,8 +99,8 @@ class SegmentPublisher:
                 continue
             except FileNotFoundError:
                 continue
-            except (OSError, ValueError) as error:
-                LOGGER.warning("Cannot inspect a staged recording (%s)", type(error).__name__)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                failure = error
                 continue
             try:
                 pending = sorted(path for path in directory.iterdir() if re.fullmatch(r"[0-9]{9,10}\.mp4", path.name))
@@ -115,9 +116,11 @@ class SegmentPublisher:
                     queue(paths)
                 old.cleanup()
             except (OSError, ValueError, OverflowError, sqlite3.Error) as error:
-                LOGGER.error("Staged recordings preserved for another recovery (%s)", type(error).__name__)
+                failure = error
             finally:
                 old.close()
+        if failure is not None:
+            raise failure
         return retry
 
     def recovered_tail(self) -> list[Path]:
@@ -232,7 +235,20 @@ class SegmentPublisher:
             self.published_paths.append(target)
             self.sequence += 1
 
-    def run(self, process: subprocess.Popen, stop: threading.Event, seconds: float) -> None:
+    def _checkpoint_and_cleanup(self, queue: Callable[[list[Path]], None]) -> None:
+        # The process has exited. Persist the work before removing the last
+        # recovery evidence, even when the parent has yet to reap the writer.
+        # Consume the shared tail only after commit so the normal stop path
+        # cannot enqueue the same probes again after maintenance drains them.
+        if self.published_paths:
+            queue(list(self.published_paths))
+            self.published_paths.clear()
+        self.cleanup()
+
+    def run(
+        self, process: subprocess.Popen, stop: threading.Event, seconds: float,
+        queue: Callable[[list[Path]], None], defer: Callable[[], None],
+    ) -> None:
         last_error = -math.inf
         try:
             while True:
@@ -240,7 +256,7 @@ class SegmentPublisher:
                 try:
                     self.publish()
                     if exited:
-                        self.cleanup()
+                        self._checkpoint_and_cleanup(queue)
                         return
                     # Check promptly for the first open, then sleep until
                     # near the expected next cut instead of polling at 10 Hz.
@@ -248,23 +264,25 @@ class SegmentPublisher:
                         seconds, max(0.5, self.anchor + self.sequence * seconds - time.time() - 0.25)
                     )
                 except (OSError, ValueError, OverflowError) as error:
-                    if exited or time.monotonic() - last_error >= 60:
+                    if exited:
+                        raise
+                    if time.monotonic() - last_error >= 60:
                         LOGGER.error("Recording publication deferred at cut %d (%s)", self.sequence, type(error).__name__)
                         last_error = time.monotonic()
-                    if exited:
-                        return
                     delay = 1.0
                 if stop.wait(delay):
                     # The owner may signal shutdown just before SIGTERM.
                     try:
                         process.wait(timeout=11)
                     except subprocess.TimeoutExpired:
+                        defer()
                         LOGGER.error("Recorder still running at publisher shutdown")
                         return
                     self.publish()
-                    self.cleanup()
+                    self._checkpoint_and_cleanup(queue)
                     return
-        except (OSError, ValueError, OverflowError) as error:
+        except (OSError, ValueError, OverflowError, sqlite3.Error) as error:
+            defer()
             LOGGER.error("Recording publication incomplete at shutdown (%s)", type(error).__name__)
         finally:
             self.close()
