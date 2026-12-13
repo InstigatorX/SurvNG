@@ -16,7 +16,7 @@ import numpy as np
 
 from ..main_database import connect_database
 from ..schema_bootstrap import schema_bootstrap
-from ..schema_migrations import migrate_schema, preflight_schema
+from ..schema_migrations import migrate_schema, preflight_owner_schema
 from .groups import drop_empty_groups, ensure_group_schema, recompute_group
 from .pipeline import CapturedFace, CaptureResult
 
@@ -137,7 +137,7 @@ class FaceCaptureStore:
         self._resets_seen: int | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with schema_bootstrap(self.path), self._connect() as connection:
-            preflight_schema(connection, "face")
+            preflight_owner_schema(connection, "face")
             connection.execute("pragma journal_mode = wal")
             connection.executescript(SCHEMA)
             ensure_group_schema(connection)

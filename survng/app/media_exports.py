@@ -14,9 +14,10 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable, Iterator
 
 from .main_database import connect_database
 from .schema_bootstrap import schema_bootstrap
@@ -617,7 +618,11 @@ class MediaExportManager:
         raw = str(job.get("output_path") or "")
         path = Path(raw).resolve(strict=True)
         if self.media_storage is not None:
-            if not self.media_storage.contains(path, "exports"):
+            if (
+                Path(raw) != path
+                or not self.media_storage.contains(path, "exports")
+                or self.media_storage.volume_gate().verdict(path) != "present"
+            ):
                 raise FileNotFoundError(job_id)
         else:
             path.relative_to(self.exports_dir)
@@ -1369,6 +1374,16 @@ class MediaExportManager:
             (root / kind).mkdir(parents=True, exist_ok=True)
         return root
 
+    def _verify_destination(self, path: Path) -> None:
+        # Rendering and copying can take minutes. A path chosen before either
+        # step may now point to a different volume, or to the local mount stub.
+        if self.media_storage is not None and (
+            path != path.resolve(strict=False)
+            or not self.media_storage.contains(path, "exports")
+            or self.media_storage.volume_gate().verdict(path) != "confirmed_absent"
+        ):
+            raise OSError("Cannot verify unused export destination")
+
     def _publish(
         self,
         job: dict[str, object],
@@ -1384,46 +1399,63 @@ class MediaExportManager:
         name = f"{camera}-{timestamp}-{str(job['kind'])}{suffix}"
         destination_dir = exports_dir / ("recording" if job["kind"] == "recording" else "timelapse")
         final = destination_dir / f"{job['id']}-{name}"
-        partial = final.with_suffix(final.suffix + ".partial")
-        try:
-            with source.open("rb") as source_handle, partial.open("wb") as destination_handle:
-                while True:
-                    if cancel.is_set() or self._stop.is_set():
-                        raise InterruptedError
-                    chunk = source_handle.read(8 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    destination_handle.write(chunk)
-                destination_handle.flush()
-                os.fsync(destination_handle.fileno())
-            if cancel.is_set() or self._stop.is_set():
-                raise InterruptedError
-            # Commit responsibility before the rename. Even a crash before
-            # completion leaves the path and size available to rollback.
-            self.store.update(str(job["id"]), output_path=str(final), size_bytes=partial.stat().st_size)
-            os.replace(partial, final)
-            self._sync_directory(destination_dir)
-        except BaseException:
-            self._rollback_artifact(partial)
-            raise
+        with source.open("rb") as source_handle, self._publication(
+            final, job_id=str(job["id"]), cancel=cancel,
+        ) as destination_handle:
+            while True:
+                if cancel.is_set() or self._stop.is_set():
+                    raise InterruptedError
+                chunk = source_handle.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                destination_handle.write(chunk)
         return final, name
 
     def _write_manifest(
         self, job_id: str, payload: dict[str, object], *, exports_dir: Path
     ) -> None:
-        manifest_dir = exports_dir / "manifests"
-        final = manifest_dir / f"{job_id}.json"
-        temporary = final.with_suffix(".json.partial")
+        with self._publication(exports_dir / "manifests" / f"{job_id}.json") as handle:
+            handle.write((json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+
+    @contextmanager
+    def _publication(
+        self, final: Path, *, job_id: str | None = None, cancel: threading.Event | None = None,
+    ) -> Iterator[BinaryIO]:
+        # Keep creation and rename on the same directory even if a mount
+        # disappears during a copy or while SQLite waits for a writer.
+        partial = final.with_suffix(final.suffix + ".partial")
+        directory = os.open(final.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        created = False
         try:
-            with temporary.open("w", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, indent=2) + "\n")
+            self._verify_destination(partial)
+            if not os.path.samestat(os.fstat(directory), final.parent.stat()):
+                raise OSError("Export directory changed")
+            fd = os.open(partial.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666, dir_fd=directory)
+            created = True
+            with os.fdopen(fd, "wb") as handle:
+                yield handle
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, final)
-            self._sync_directory(manifest_dir)
+                written = os.fstat(handle.fileno())
+            if cancel is not None and (cancel.is_set() or self._stop.is_set()):
+                raise InterruptedError
+            self._verify_destination(final)
+            if job_id is not None:
+                # Persist responsibility before rename, including crash recovery.
+                self.store.update(job_id, output_path=str(final), size_bytes=written.st_size)
+                self._verify_destination(final)
+            if not os.path.samestat(os.fstat(directory), final.parent.stat()) or not os.path.samestat(
+                written, os.stat(partial.name, dir_fd=directory, follow_symlinks=False)
+            ):
+                raise OSError("Export destination changed")
+            os.replace(partial.name, final.name, src_dir_fd=directory, dst_dir_fd=directory)
+            self._sync_directory(final.parent)
         except BaseException:
-            self._rollback_artifact(temporary)
+            if created:
+                self._rollback_artifact(partial)
             raise
+        finally:
+            os.close(directory)
 
     def _rollback_artifact(self, path: Path) -> None:
         """A cleanup failure must never replace the original failure or cancellation."""
@@ -1480,6 +1512,7 @@ class MediaExportManager:
                             self._remove_artifact(path)
                 except FileNotFoundError:
                     continue
+            self._remove_artifact(root / "manifests" / f"{job_id}.json.partial")
             self._remove_artifact(root / "manifests" / f"{job_id}.json")
 
     def _delete_job_files(self, job: dict[str, object]) -> None:
@@ -1493,6 +1526,10 @@ class MediaExportManager:
         root = next((root for root in self.export_roots if path.is_relative_to(root)), None)
         if root is None:
             raise ValueError("outside configured export roots")
+        # A crash after the durable claim can leave either rename unfinished.
+        if path.name.startswith(f"{job_id}-"):
+            self._remove_artifact(path.with_suffix(path.suffix + ".partial"))
+        self._remove_artifact(root / "manifests" / f"{job_id}.json.partial")
         self._remove_artifact(path)
         self._remove_artifact(root / "manifests" / f"{job_id}.json")
 
