@@ -508,6 +508,42 @@ class SemanticIndexTest(unittest.TestCase):
         hits = self.index.search([0, 0, 1], self.identity)
         self.assertEqual([hit.event_id for hit in hits], [2, 1])
 
+    def test_live_insert_does_not_mask_an_external_replacement(self) -> None:
+        other = SemanticIndex(self.database_path)
+        first = SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp")
+        second = SemanticEvidence(2, "gate", "now", "full_frame", "frame", "two.webp")
+        self.index.upsert([first], [[0, 0, 1]], self.identity)
+        self.index.warm_search_cache(self.identity)
+        # The external replacement keeps the same row count. A later local
+        # insert also accounts for the newest id, but not both new rows.
+        other.delete_event(1)
+        other.upsert([first], [[1, 0, 0]], self.identity)
+        self.index.upsert([second], [[0, 1, 0]], self.identity)
+        hits = self.index.search([1, 0, 0], self.identity)
+        self.assertEqual([(hit.event_id, hit.score) for hit in hits], [(1, 1.0), (2, 0.0)])
+        self.assertEqual(self.index.search_cache_status()["last_build"]["reason"], "signature")
+
+    def test_new_ids_from_other_generations_allow_a_bounded_refresh(self) -> None:
+        other = SemanticModelIdentity("test", "model-b", "prep-a", 3)
+        first = SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp")
+        second = SemanticEvidence(2, "gate", "now", "full_frame", "frame", "two.webp")
+        self.index.warm_search_cache(self.identity)
+        self.index.upsert([first], [[0, 1, 0]], other)
+        self.index.upsert([second], [[1, 0, 0]], self.identity)
+        self.index.warm_search_cache(self.identity)
+        self.assertEqual(self.index.search_cache_status()["build_counts"], {"cold": 1})
+        self.assertEqual(self.index.search_cache_status()["delta_rows"], 1)
+
+        # With three rows to check and a two-row budget, rebuild conservatively.
+        self.index.VECTOR_CACHE_MAX_DELTA_ROWS = 2
+        crop = SemanticEvidence(2, "gate", "now", "object_crop", "crop", "two.webp")
+        self.index.upsert([second, crop], [[0, 0, 1], [0, 1, 0]], other)
+        self.index.upsert([first], [[0, 1, 0]], self.identity)
+        hits = self.index.search([1, 0, 0], self.identity)
+        self.assertEqual([hit.event_id for hit in hits], [2, 1])
+        self.assertEqual(self.index.search_cache_status()["rows"], 2)
+        self.assertEqual(self.index.search_cache_status()["last_build"]["reason"], "signature")
+
     def test_external_retention_delete_rebuilds_the_vector_cache(self) -> None:
         evidence = [
             SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp"),
