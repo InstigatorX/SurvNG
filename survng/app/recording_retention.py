@@ -658,6 +658,7 @@ class RecordingRetentionService:
                 quota_reclaim_bytes=quota_reclaim_bytes,
                 free_reclaim_by_location=free_reclaim_by_location,
             )
+            result["cancelled"] = self._stop.is_set()
             # Selection on a large index (including legacy storage-path checks)
             # can exceed the deletion budget. Start that budget only once work
             # is ready, or every pass can expire before removing its first file.
@@ -1172,27 +1173,57 @@ class RecordingRetentionService:
             deterministic=True,
         )
 
-    def _protection_filter(self) -> Callable[[Iterator[sqlite3.Row]], Iterator[sqlite3.Row]]:
-        """Share a full fallback only within this selection, across every pressure pass."""
+    def _selection_protection(self) -> Callable[[set[str]], set[str]]:
+        """Use fresh subset reads or one full snapshot for this selection only."""
         lookup = self.protected_subset_provider
-        protected = self._normalized_protected_paths() if lookup is None else None
+        if lookup is None:
+            return self._normalized_protected_paths().intersection
+        protected: set[str] | None = None
 
-        def eligible(rows: Iterator[sqlite3.Row]) -> Iterator[sqlite3.Row]:
+        def excluded(paths: set[str]) -> set[str]:
             nonlocal protected
-            # Protected rows do not count toward the stream's limit.
-            while protected is None and lookup is not None:
-                page = list(islice(rows, 128))
-                if not page:
-                    return
-                excluded = lookup({row["path"] for row in page})
-                if excluded is None:
-                    protected = excluded = self._normalized_protected_paths()
-                yield from (row for row in page if row["path"] not in excluded)
             if protected is None:
-                raise RuntimeError("missing recording protection provider")
-            yield from (row for row in rows if row["path"] not in protected)
+                subset = lookup(paths)
+                if subset is not None:
+                    return subset
+                if self._stop.is_set():
+                    return paths
+                protected = self._normalized_protected_paths()
+            return protected.intersection(paths)
 
-        return eligible
+        return excluded
+
+    def _eligible_rows(
+        self,
+        streams: Sequence[Iterator[sqlite3.Row]],
+        limit_per_group: int,
+        excluded: Callable[[set[str]], set[str]],
+    ) -> Iterator[sqlite3.Row]:
+        remaining = [limit_per_group] * len(streams)
+
+        def tagged(group: int, rows: Iterator[sqlite3.Row]) -> Iterator[tuple[int, sqlite3.Row]]:
+            for row in rows:
+                if not remaining[group]:
+                    return
+                yield group, row
+
+        # Merge raw rows first. Asking each stream for its first eligible row
+        # could scan an entire protected stream newer than the whole batch.
+        heads = [tagged(group, rows) for group, rows in enumerate(streams)]
+        with closing(heapq.merge(*heads, key=lambda item: float(item[1]["start_epoch"] or 0))) as merged:
+            while not self._stop.is_set():
+                page = list(islice(merged, 128))
+                if not page or self._stop.is_set():
+                    return
+                protected = excluded({row["path"] for _, row in page})
+                if self._stop.is_set():
+                    return
+                for group, row in page:
+                    # Count eligible rows before retry filtering, as in the
+                    # original per-stream limit. A page can span this limit.
+                    if remaining[group] and row["path"] not in protected:
+                        remaining[group] -= 1
+                        yield row
 
     @contextmanager
     def _oldest_group_rows(
@@ -1200,7 +1231,7 @@ class RecordingRetentionService:
         connection: sqlite3.Connection,
         groups: Sequence[Mapping[str, Any]],
         *,
-        eligible: Callable[[Iterator[sqlite3.Row]], Iterator[sqlite3.Row]],
+        excluded: Callable[[set[str]], set[str]],
         protected_cutoff: float,
         limit_per_group: int,
         age_limited: bool,
@@ -1215,6 +1246,8 @@ class RecordingRetentionService:
         with ExitStack() as stack:
             streams: list[Iterator[sqlite3.Row]] = []
             for group in groups:
+                if self._stop.is_set():
+                    break
                 cutoff = protected_cutoff
                 if age_limited:
                     cutoff = min(
@@ -1238,10 +1271,9 @@ class RecordingRetentionService:
                 ordered = heapq.merge(
                     *members, key=lambda row: (row["start_epoch"], row["end_epoch"], row["rowid"]),
                 )
-                stack.enter_context(closing(ordered))
-                streams.append(islice(eligible(ordered), limit_per_group))
-            with closing(heapq.merge(*streams, key=lambda row: float(row["start_epoch"] or 0))) as merged:
-                yield merged
+                streams.append(stack.enter_context(closing(ordered)))
+            with closing(self._eligible_rows(streams, limit_per_group, excluded)) as rows:
+                yield rows
 
     @staticmethod
     def _per_camera_storage(
@@ -1287,6 +1319,8 @@ class RecordingRetentionService:
         """Probe the current index before loading incident history for an age-only batch."""
         with self.connection_factory() as connection:
             for group in groups:
+                if self._stop.is_set():
+                    return False
                 cutoff = now_epoch - int(group["retention_days"]) * SECONDS_PER_DAY
                 if connection.execute(
                     "SELECT 1 FROM recordings WHERE camera_id = ? AND source = ? "
@@ -1304,6 +1338,8 @@ class RecordingRetentionService:
         quota_reclaim_bytes: int,
         free_reclaim_by_location: Mapping[str, int],
     ) -> list[sqlite3.Row]:
+        if self._stop.is_set():
+            return []
         limit = max(
             1,
             int(plan.get("policy", {}).get("cleanup_batch_files") or 100),
@@ -1319,7 +1355,7 @@ class RecordingRetentionService:
         ):
             return []
         protected_cutoff = now_epoch - RECENT_RECORDING_PROTECTION_SECONDS
-        eligible = self._protection_filter()
+        excluded = self._selection_protection()
         candidates: dict[str, sqlite3.Row] = {}
         with self.connection_factory() as connection:
             expiring_groups = list(groups)
@@ -1327,7 +1363,7 @@ class RecordingRetentionService:
                 with self._oldest_group_rows(
                     connection,
                     expiring_groups,
-                    eligible=eligible,
+                    excluded=excluded,
                     protected_cutoff=protected_cutoff,
                     limit_per_group=limit * 4,
                     age_limited=True,
@@ -1372,7 +1408,7 @@ class RecordingRetentionService:
                 with self._oldest_group_rows(
                     connection,
                     expiring_groups,
-                    eligible=eligible,
+                    excluded=excluded,
                     protected_cutoff=protected_cutoff,
                     limit_per_group=limit * 2,
                     age_limited=False,
@@ -1402,7 +1438,7 @@ class RecordingRetentionService:
                 with self._oldest_group_rows(
                     connection,
                     expiring_groups,
-                    eligible=eligible,
+                    excluded=excluded,
                     protected_cutoff=protected_cutoff,
                     limit_per_group=limit * 2,
                     age_limited=False,
@@ -1418,7 +1454,18 @@ class RecordingRetentionService:
                             selected_bytes += int(row["size_bytes"] or 0)
                         if len(candidates) >= limit or selected_bytes >= quota_remaining:
                             break
-        return sorted(candidates.values(), key=lambda row: float(row["start_epoch"] or 0))[:limit]
+        if not candidates or self._stop.is_set():
+            return []
+        # Page reads can see different commits. Recheck the entire bounded
+        # batch against one incident snapshot after releasing the index reader.
+        # Don't refill from unchecked rows. Playback is checked again at unlink.
+        protected = excluded(set(candidates))
+        if self._stop.is_set():
+            return []
+        return sorted(
+            (row for path, row in candidates.items() if path not in protected),
+            key=lambda row: float(row["start_epoch"] or 0),
+        )[:limit]
 
     def _deletion_verdict(self, path: Path) -> str:
         if self.volume_verdict is not None:
