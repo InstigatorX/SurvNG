@@ -151,7 +151,6 @@ class ManagerGenerationLifecycle:
             previous_stop_attempted = False
             previous_stopped = False
             try:
-                preferences = previous_manager.runtime_preferences()
                 self._hooks.stop_prewarmer()
                 if not self._hooks.wait_for_manager_idle(previous_manager):
                     LOGGER.warning(
@@ -159,6 +158,9 @@ class ManagerGenerationLifecycle:
                         "finish in time; the active manager was not stopped"
                     )
                     raise ManagerReloadBusy()
+                # Admitted control routes can change preferences until their
+                # generation leases drain, including rolling back failed ONs.
+                preferences = previous_manager.runtime_preferences()
                 previous_stop_attempted = True
                 previous_manager.stop_all_with_runtime_preferences()
                 previous_stopped = True

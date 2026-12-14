@@ -1507,7 +1507,7 @@ class AppManager:
     ) -> None:
         """Apply EMA policy live and replace only structurally affected cameras."""
         cameras = {camera.id: camera for camera in config.cameras}
-        with self._lifecycle_lock:
+        with self._lifecycle_lock, self.camera_controls.serialize_reconfiguration():
             if self._stopping or self._closed:
                 raise RuntimeError("application manager is stopping")
             if getattr(self, "_motion_reconfiguration_fenced", False):
@@ -1670,7 +1670,7 @@ class AppManager:
 
     def reconfigure_object_tracking(self, config: DetectorConfig) -> None:
         """Replace tracking sessions without restarting camera-owned services."""
-        with self._lifecycle_lock:
+        with self._lifecycle_lock, self.camera_controls.serialize_reconfiguration():
             if self._stopping or self._closed:
                 raise RuntimeError("application manager is stopping")
             self.inference.reconfigure_tracking(config)
@@ -1686,7 +1686,7 @@ class AppManager:
         refresh_tracking: bool = False,
     ) -> None:
         """Restart selected inference roles without restarting camera workers."""
-        with self._lifecycle_lock:
+        with self._lifecycle_lock, self.camera_controls.serialize_reconfiguration():
             if self._stopping or self._closed:
                 raise RuntimeError("application manager is stopping")
             self.inference.reconfigure_roles(

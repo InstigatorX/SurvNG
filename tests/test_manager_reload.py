@@ -90,6 +90,22 @@ class ManagerGenerationLifecycleTest(unittest.TestCase):
         self.assertEqual(order[:2], ["drain-requests", "stop-old"])
         wait_for_manager_idle.assert_called_once_with(previous)
 
+    def test_reload_transfers_preferences_after_leased_control_finishes(self) -> None:
+        previous, candidate = Mock(), Mock()
+        previous.runtime_preferences.return_value = {"detection_enabled": {"gate": True}}
+        final = {"detection_enabled": {"gate": False}}
+
+        def drain(active):
+            active.runtime_preferences.return_value = final
+            return True
+
+        hooks = replace(self.hooks(), wait_for_manager_idle=drain)
+        self.lifecycle(Mock(return_value=candidate), hooks).reload(
+            AppConfig(), previous, AppConfig(base_path="/new"), persist=False
+        )
+        candidate.apply_runtime_preferences.assert_any_call(final)
+        candidate.apply_runtime_preferences.assert_called_with(final, persist=True)
+
     def test_reload_refuses_to_stop_manager_when_request_drain_times_out(self) -> None:
         previous = Mock()
         previous.runtime_preferences.return_value = {"camera_enabled": {}}
