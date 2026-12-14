@@ -324,11 +324,14 @@ class EventStore(
         """Return continuous segments still referenced by incident history."""
         # One WAL read snapshot is consistent without blocking event writers.
         # Retention already releases this snapshot before selecting deletions.
+        # Merge the three ordered covering indexes instead of building a
+        # temporary B-tree of all distinct incident paths.
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT recording_path FROM events WHERE recording_path != '' "
                 "UNION SELECT recording_path FROM scene_observations WHERE recording_path != '' "
-                "UNION SELECT recording_path FROM acquired_observations WHERE recording_path != ''"
+                "UNION SELECT recording_path FROM acquired_observations WHERE recording_path != '' "
+                "ORDER BY recording_path"
             ).fetchall()
         protected: set[str] = set()
         # The recording index stores paths under the resolved media root.

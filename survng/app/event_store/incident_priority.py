@@ -77,9 +77,12 @@ def activity_and_candidates(decisions, observations):
 def _supporting_subjects(conn, camera, zones_by_id):
     if not zones_by_id:
         return
+    # Drive the lookup from the unique requested IDs. Starting with camera_id
+    # can scan the camera's entire history under the event writer lock.
     observations = conn.execute(
-        "select id,json_extract(payload_json,'$.label') label from acquired_observations "
-        "where id in (select value from json_each(?)) and camera_id=? order by id",
+        "select a.id,json_extract(a.payload_json,'$.label') label "
+        "from json_each(?) as requested cross join acquired_observations as a "
+        "where a.id=requested.value and a.camera_id=? order by a.id",
         (json.dumps(list(zones_by_id)), camera),
     )
     for row in observations:

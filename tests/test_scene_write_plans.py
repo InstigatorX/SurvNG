@@ -10,8 +10,11 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from survng.app.appearance_index import AppearanceIndex
 from survng.app.event_store import EventStore
+from survng.app.event_store.incident_priority import _supporting_subjects
 from survng.app.event_store.scene_acquisition import REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL
 from survng.app.event_store.scenes import (
     JOIN_SUBJECT_ALIASES_SQL,
@@ -25,6 +28,41 @@ def _plan(db_path: Path, sql: str) -> list[str]:
         return [row[3] for row in connection.execute("explain query plan " + sql, ("a", "b"))]
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize("analyzed", [False, True])
+def test_priority_lookup_work_depends_on_requested_ids(tmp_path: Path, analyzed: bool) -> None:
+    store = EventStore(tmp_path)
+    with store._connect() as connection:
+        connection.executemany(
+            "insert into acquired_observations values(?,?,?,?,'','')",
+            ((f"old-{i}", "gate", i, '{}') for i in range(5_000)),
+        )
+        connection.executemany(
+            "insert into acquired_observations values(?,?,0,?,'','')",
+            [("a", "gate", '{"label":" Person "}'), ("b", "yard", '{"label":"dog"}'),
+             ("c", "gate", '{"label":"CAR"}')],
+        )
+        if analyzed:
+            connection.execute("analyze")
+        ticks = 0
+
+        def tick() -> int:
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        # Ties in priority are resolved in observation ID order.
+        zones = {"c": ["road"], "missing": [], "b": ["yard"], "a": ["door", "path"]}
+        connection.set_progress_handler(tick, 100)
+        try:
+            assert list(_supporting_subjects(connection, "gate", zones)) == [
+                ("person", ["door", "path"]), ("car", ["road"]),
+            ]
+            assert list(_supporting_subjects(connection, "gate", {})) == []
+        finally:
+            connection.set_progress_handler(None, 0)
+        assert ticks < 30
 
 
 def test_scene_write_statements_search_indexes(tmp_path: Path) -> None:

@@ -49,16 +49,21 @@ _TOTALS_INDEX_WARNED = False
 GROUP_TOTALS_SQL = """
     SELECT r.camera_id, r.source, count(*) AS file_count,
            coalesce(sum(r.size_bytes), 0) AS bytes,
-           min(r.start_epoch) AS oldest, max(r.end_epoch) AS newest,
-           coalesce(sum(CASE WHEN r.end_epoch < policy.cutoff THEN 1 ELSE 0 END), 0)
-               AS expired_file_count,
-           coalesce(sum(CASE WHEN r.end_epoch < policy.cutoff THEN r.size_bytes ELSE 0 END), 0)
-               AS expired_bytes
+           min(r.start_epoch) AS oldest, max(r.end_epoch) AS newest
     FROM recordings AS r {hint}
-    JOIN retention_policy AS policy
-      ON policy.camera_id = r.camera_id AND policy.source = r.source
     GROUP BY r.camera_id, r.source
     ORDER BY r.camera_id, r.source
+"""
+# Seek to the expired prefix of each stream. Only the small-expiry protection
+# check needs the path from the table; totals stay on the covering index.
+EXPIRED_TOTALS_SQL = """
+    SELECT policy.camera_id, policy.source, count(*) AS file_count,
+           coalesce(sum(r.size_bytes), 0) AS bytes
+    FROM retention_policy AS policy
+    CROSS JOIN recordings AS r {hint}
+    WHERE r.camera_id = policy.camera_id AND r.source = policy.source
+      AND r.end_epoch < policy.cutoff {protection}
+    GROUP BY policy.camera_id, policy.source
 """
 # CROSS JOIN keeps the protected set as the outer loop: one primary-key
 # lookup per protected path instead of one per segment.
@@ -279,17 +284,12 @@ class RecordingRetentionService:
             "batches_completed": self._cleanup_batches_completed,
         }
 
-    def _group_totals(self, connection: sqlite3.Connection) -> list[dict[str, Any]]:
-        """Per camera and source: all segments, and expired ones split by protection.
-
-        Needs the ``retention_policy`` and ``retention_protected`` temp tables.
-        Totals and expiry come from one scan of the covering retention index;
-        protected expired segments are found from the protected paths (usually
-        far fewer than segments) and subtracted. Joining every segment to the
-        protected set and reading its table row cost ~90 s on production.
-        """
+    @staticmethod
+    def _group_totals(connection: sqlite3.Connection) -> tuple[list[sqlite3.Row], str]:
+        """Discover streams and aggregate their usage in one covering scan."""
+        hint = f"INDEXED BY {RETENTION_TOTALS_INDEX}"
         try:
-            totals = connection.execute(GROUP_TOTALS_SQL.format(hint=f"INDEXED BY {RETENTION_TOTALS_INDEX}")).fetchall()
+            return connection.execute(GROUP_TOTALS_SQL.format(hint=hint)).fetchall(), hint
         except sqlite3.OperationalError as error:
             if "no such index" not in str(error):
                 raise
@@ -300,28 +300,41 @@ class RecordingRetentionService:
                     "Recording index lacks %s; retention planning reads table rows",
                     RETENTION_TOTALS_INDEX,
                 )
-            totals = connection.execute(GROUP_TOTALS_SQL.format(hint="")).fetchall()
-        protected = {
-            (str(row["camera_id"]), str(row["source"])): (int(row["file_count"]), int(row["bytes"]))
-            for row in connection.execute(PROTECTED_EXPIRED_SQL).fetchall()
+            return connection.execute(GROUP_TOTALS_SQL.format(hint="")).fetchall(), ""
+
+    @staticmethod
+    def _expiry_counts(
+        connection: sqlite3.Connection, sql: str,
+    ) -> dict[tuple[str, str], tuple[int, int]]:
+        return {
+            (row["camera_id"], row["source"]): (row["file_count"], row["bytes"])
+            for row in connection.execute(sql)
         }
-        groups: list[dict[str, Any]] = []
-        for row in totals:
-            key = (str(row["camera_id"]), str(row["source"]))
-            protected_files, protected_bytes = protected.get(key, (0, 0))
-            groups.append({
-                "camera_id": row["camera_id"],
-                "source": row["source"],
-                "file_count": row["file_count"],
-                "bytes": row["bytes"],
-                "oldest": row["oldest"],
-                "newest": row["newest"],
-                "expired_file_count": int(row["expired_file_count"] or 0) - protected_files,
-                "expired_bytes": int(row["expired_bytes"] or 0) - protected_bytes,
-                "protected_file_count": protected_files,
-                "protected_bytes": protected_bytes,
-            })
-        return groups
+
+    def _protected_expired(
+        self, connection: sqlite3.Connection, hint: str, expired_count: int,
+    ) -> dict[tuple[str, str], tuple[int, int]]:
+        """Read paths from the smaller side of the expiry/protection intersection."""
+        if not expired_count:
+            return {}
+        paths = self._normalized_protected_paths()
+        if not paths:
+            return {}
+        if expired_count <= len(paths):
+            self._register_protection_function(connection, paths)
+            sql = EXPIRED_TOTALS_SQL.format(
+                hint=hint, protection="AND survng_path_protected(r.path) = 1",
+            )
+        else:
+            # For a large backlog, avoid fetching every expired segment's table row.
+            connection.execute(
+                "CREATE TEMP TABLE retention_protected (path TEXT PRIMARY KEY) WITHOUT ROWID"
+            )
+            connection.executemany(
+                "INSERT INTO retention_protected(path) VALUES (?)", ((path,) for path in paths),
+            )
+            sql = PROTECTED_EXPIRED_SQL
+        return self._expiry_counts(connection, sql)
 
     def plan(self, *, now_epoch: float | None = None) -> dict[str, Any]:
         now = time.time() if now_epoch is None else float(now_epoch)
@@ -346,21 +359,25 @@ class RecordingRetentionService:
         total_bytes = sum(item["total_bytes"] for item in capacity_groups)
         free_bytes = sum(item["free_bytes"] for item in capacity_groups)
         used_bytes = max(0, total_bytes - free_bytes)
-        protected_paths = self._normalized_protected_paths()
         with self.connection_factory() as connection:
+            connection.set_progress_handler(lambda: int(self._stop.is_set()), 10_000)
+            # SELECT alone does not open a transaction in sqlite3's legacy mode.
+            # Keep totals and both expiry queries on the same recording snapshot.
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            groups, hint = self._group_totals(connection)
+            # Only streams with a known retention policy may enter cleanup.
+            groups = [row for row in groups if row["source"] in ("main", "live")]
             connection.execute(
                 "CREATE TEMP TABLE retention_policy ("
                 "camera_id TEXT NOT NULL, source TEXT NOT NULL, cutoff REAL NOT NULL, "
                 "PRIMARY KEY (camera_id, source)) WITHOUT ROWID"
             )
-            group_keys = connection.execute(
-                "SELECT DISTINCT camera_id, source FROM recordings"
-            ).fetchall()
             policy_rows: list[tuple[str, str, float]] = []
             retention_days_by_group: dict[tuple[str, str], int] = {}
-            for key in group_keys:
+            for key in groups:
                 camera_id = str(key["camera_id"])
-                source = "main" if str(key["source"]) == "main" else "live"
+                source = str(key["source"])
                 camera = cameras.get(camera_id)
                 override = None
                 if camera is not None:
@@ -379,18 +396,12 @@ class RecordingRetentionService:
                 "INSERT INTO retention_policy(camera_id, source, cutoff) VALUES (?, ?, ?)",
                 policy_rows,
             )
-            connection.execute(
-                "CREATE TEMP TABLE retention_protected (path TEXT PRIMARY KEY) WITHOUT ROWID"
+            expired = self._expiry_counts(
+                connection, EXPIRED_TOTALS_SQL.format(hint=hint, protection=""),
             )
-            connection.executemany(
-                "INSERT OR IGNORE INTO retention_protected(path) VALUES (?)",
-                ((path,) for path in protected_paths),
+            protected = self._protected_expired(
+                connection, hint, sum(count for count, _ in expired.values()),
             )
-            connection.set_progress_handler(
-                lambda: int(self._stop.is_set()),
-                10_000,
-            )
-            groups = self._group_totals(connection)
 
             totals: dict[str, int | float | None] = {
                 "file_count": 0,
@@ -405,12 +416,13 @@ class RecordingRetentionService:
             protected_expired_bytes = 0
             for row in groups:
                 camera_id = str(row["camera_id"])
-                source = "main" if str(row["source"]) == "main" else "live"
-                retention_days = retention_days_by_group[(camera_id, source)]
-                group_protected_expired_files = int(row["protected_file_count"] or 0)
-                group_protected_expired_bytes = int(row["protected_bytes"] or 0)
-                eligible_expired_files = int(row["expired_file_count"] or 0)
-                eligible_expired_bytes = int(row["expired_bytes"] or 0)
+                source = str(row["source"])
+                key = (camera_id, source)
+                retention_days = retention_days_by_group[key]
+                group_protected_expired_files, group_protected_expired_bytes = protected.get(key, (0, 0))
+                group_expired_files, group_expired_bytes = expired.get(key, (0, 0))
+                eligible_expired_files = group_expired_files - group_protected_expired_files
+                eligible_expired_bytes = group_expired_bytes - group_protected_expired_bytes
                 group_bytes = int(row["bytes"] or 0)
                 oldest = _optional_float(row["oldest"])
                 newest = _optional_float(row["newest"])
@@ -1232,6 +1244,21 @@ class RecordingRetentionService:
             item["snapshot_files"] += int(row.get("file_count") or 0)
         return [by_camera[camera_id] for camera_id in sorted(by_camera)]
 
+    def _has_expired_recordings(
+        self, groups: Sequence[Mapping[str, Any]], now_epoch: float,
+    ) -> bool:
+        """Probe the current index before loading incident history for an age-only batch."""
+        with self.connection_factory() as connection:
+            for group in groups:
+                cutoff = now_epoch - int(group["retention_days"]) * SECONDS_PER_DAY
+                if connection.execute(
+                    "SELECT 1 FROM recordings WHERE camera_id = ? AND source = ? "
+                    "AND start_epoch < ? AND end_epoch < ? LIMIT 1",
+                    (group["camera_id"], group["source"], cutoff, cutoff),
+                ).fetchone():
+                    return True
+        return False
+
     def _candidates(
         self,
         plan: Mapping[str, Any],
@@ -1244,9 +1271,18 @@ class RecordingRetentionService:
             1,
             int(plan.get("policy", {}).get("cleanup_batch_files") or 100),
         )
+        groups = plan.get("per_camera", [])
+        # Only probe for an idle age-only pass. A stale daily plan can suggest
+        # work but cannot rule it out, and pressure can select unexpired files.
+        if (
+            not quota_reclaim_bytes
+            and not any(free_reclaim_by_location.values())
+            and not any(g.get("expired_files") or g.get("protected_expired_files") for g in groups)
+            and not self._has_expired_recordings(groups, now_epoch)
+        ):
+            return []
         protected_cutoff = now_epoch - RECENT_RECORDING_PROTECTION_SECONDS
         protected_paths = self._normalized_protected_paths()
-        groups = plan.get("per_camera", [])
         candidates: dict[str, sqlite3.Row] = {}
         with self.connection_factory() as connection:
             self._register_protection_function(connection, protected_paths)
