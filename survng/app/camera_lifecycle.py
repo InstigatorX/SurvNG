@@ -554,6 +554,7 @@ class CameraLifecycleService:
             self._detection_recovery_required = False
             LOGGER.info("completed delayed detection shutdown for %s", self.camera_id)
         except Exception as error:
+            self._pending_detection_join = None
             LOGGER.error(
                 "delayed detection cleanup failed for %s: %s",
                 self.camera_id, redact_secret_text(error),
