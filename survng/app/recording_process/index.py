@@ -541,6 +541,77 @@ class RecordingIndexMixin:
         for token in expired_active:
             self._playback_active_leases.pop(token, None)
 
+    def _retired_generation_settled(self, stage: Path) -> bool:
+        # A retired UUID is never reused. Its directory survives every
+        # unacknowledged correction, including interrupted recovery.
+        try:
+            stage.lstat()
+        except FileNotFoundError:
+            # An empty mount point alone is not proof of completion.
+            return self._file_verdict(stage / "owner") == "confirmed_absent"
+        return False
+
+    def _unsettled_recording_timings(self, rows: list[sqlite3.Row]) -> dict[str, str]:
+        """Map each vetoed path to the path or generation to defer next pass."""
+        roots = tuple(root.absolute() for root in self.recording_roots)
+        with self._lock:
+            writers = {getattr(item[2], "stage", None): item[2] for item in self.processes.values()}
+        limits: dict[Path, int] = {}
+        selected: dict[str, tuple[float, float]] = {}
+        blocked: dict[str, str] = {}
+        for row in rows:
+            raw = str(row["path"])
+            path = Path(raw)
+            if not _GENERATED_STEM.fullmatch(path.stem):
+                continue
+            # A changed range, pending final probe, or invalid path says
+            # nothing about the eligibility of other cuts in its generation.
+            blocked[raw] = raw
+            if (".." in path.parts or len(path.parents) < 6 or path.parents[4] not in roots
+                    or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", path.parents[1].name)
+                    or not re.fullmatch(r"[0-9]{2}", path.parent.name)):
+                continue
+            _, generation, sequence = path.stem.rsplit("-", 2)
+            stage = path.parents[2] / (".survng-" + generation)
+            if stage not in limits:
+                writer = writers.get(stage)
+                limits[stage] = 0
+                if writer is not None:
+                    limits[stage] = writer.settled_sequence_limit()
+                else:
+                    # Check once per generation per page outside any lock or
+                    # database snapshot. Unknown storage stays protected.
+                    try:
+                        if self._retired_generation_settled(stage):
+                            limits[stage] = 10**10
+                    except OSError:
+                        self._log_index_exception("retention-generation", "Could not verify recording generation")
+            if limits[stage] == 0:
+                blocked[raw] = generation
+            elif int(sequence) < limits[stage]:
+                selected[raw] = (row["start_epoch"], row["end_epoch"])
+        if selected:
+            # Take a fresh snapshot *after* checking ownership. A correction
+            # can commit and release the generation during selection. A final
+            # probe can also change duration after the journal is released.
+            placeholders = ",".join("?" for _ in selected)
+            try:
+                with self._index_connection() as connection:
+                    current = connection.execute(
+                        f"""SELECT path, start_epoch, end_epoch FROM recordings
+                            WHERE path IN ({placeholders}) AND NOT EXISTS (
+                                SELECT 1 FROM recording_index_metadata
+                                WHERE key = 'final-index:' || recordings.path
+                            )""", tuple(selected),
+                    ).fetchall()
+            except sqlite3.Error:
+                self._log_index_exception("retention-timing", "Could not confirm recording timing")
+            else:
+                for row in current:
+                    if selected.get(row["path"]) == (row["start_epoch"], row["end_epoch"]):
+                        blocked.pop(row["path"], None)
+        return blocked
+
     def _delete_recording_for_retention(self, path: Path) -> bool:
         """Atomically recheck playback ownership immediately before unlink."""
         resolved = str(path.resolve(strict=False))

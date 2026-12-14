@@ -89,6 +89,24 @@ A standalone `Recorder` without index maintenance checkpoints its tail on
 the affected cameras configured, even if recording is disabled, and verify
 the pending directories and metadata keys have cleared before rollback.
 
+Retention checks generated files in pages of 128 after selection. It
+protects the live writer’s last two cuts and any cuts from the earliest
+pending correction onward. A retired generation remains protected until
+its staging directory is gone on a verified volume. Final probes and
+changes to indexed times can also defer removal. These checks assume
+the original recorder layout and one owner of each generation. An alias
+that resolves to a different generated path is protected.
+
+If a journal cannot drain, retention defers that generation. A pending
+final probe or a change to one indexed time range only defers that file.
+Retention remembers up to 10,000 paths and generation IDs in total and
+retries them after a pass with no new timing conflicts. A manual pass
+can finish without deleting anything. Other eligible files get a turn
+on subsequent passes. A stale directory, even an empty one missing its
+lease, may require operator investigation. Verify the original volume
+and recovery evidence before any repair. Do not delete a directory to
+force cleanup.
+
 Back up the recording index with the matching media. Published filenames
 stay stable for open readers. A closed cut's corrected start is persisted
 in the index and cannot be reconstructed from a filename alone after

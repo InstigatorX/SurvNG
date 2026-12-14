@@ -681,3 +681,47 @@ def test_subset_only_cannot_fall_back_to_unprotected_cleanup(tmp_path: Path) -> 
             tmp_path, tmp_path / "recordings", _connect(tmp_path / "index.db"),
             RecordingRetentionConfig(), protected_subset_provider=lambda _: None,
         )
+
+
+@pytest.mark.parametrize("mode", ["age", "quota", "pooled"])
+def test_deferred_younger_generation_is_not_drained_before_the_oldest_batch(tmp_path: Path, mode: str) -> None:
+    index = _recording_index(tmp_path)
+    generation = "f" * 32
+    oldest = [(f"/old/{i}", "first", i, i + 1, "a") for i in range(150)]
+    later = [
+        (f"/later/20250101-000000.000000+0000-{generation}-{i:09}.mp4",
+         "second", 200 + i, 201 + i, "b")
+        for i in range(8192)
+    ]
+    _insert_clips(index, oldest + later)
+    fetched = 0
+
+    def count_rows(cursor, values):
+        nonlocal fetched
+        fetched += 1
+        return sqlite3.Row(cursor, values)
+
+    def connect():
+        conn = sqlite3.connect(index)
+        conn.row_factory = count_rows
+        return conn
+
+    shared = set()
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", connect, RecordingRetentionConfig(),
+        protected_paths_provider=set, protected_subset_provider=lambda paths: shared,
+    )
+    service._deferred_timings.add(generation)
+    groups = [
+        {"camera_id": camera, "source": "main", "retention_days": 7 if mode == "age" else 30}
+        for camera in ("first", "second")
+    ]
+    selected = service._candidates(
+        {"per_camera": groups, "policy": {"cleanup_batch_files": 100},
+         "reclaim": {"pressure_location_ids": {"pool": ["a", "b"]}}},
+        now_epoch=2_000_000, quota_reclaim_bytes=100 if mode == "quota" else 0,
+        free_reclaim_by_location={"pool": 100} if mode == "pooled" else {},
+    )
+    assert [row["path"] for row in selected] == [row[0] for row in oldest[:100]]
+    assert fetched <= 256
+    assert not shared
