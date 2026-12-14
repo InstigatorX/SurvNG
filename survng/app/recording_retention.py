@@ -32,6 +32,8 @@ RETENTION_INITIAL_DELAY_SECONDS = 5
 RETENTION_BATCH_TIME_BUDGET_SECONDS = 10.0
 RETENTION_FAILURE_RETRY_MAX_SECONDS = 15 * 60
 RETENTION_PRESSURE_IDLE_RETRY_SECONDS = 60
+_PROTECTION_PAGE_SIZE = 128
+_MAX_PROTECTION_PAGE_SIZE = 1024
 # Match storage repair: a low-space, full, or read-only location can still prove
 # a file is gone. Offline, unmounted, or unavailable locations cannot. Low space
 # is the state that triggers pressure cleanup, so it must not block deletion.
@@ -1210,14 +1212,21 @@ class RecordingRetentionService:
         # Merge raw rows first. Asking each stream for its first eligible row
         # could scan an entire protected stream newer than the whole batch.
         heads = [tagged(group, rows) for group, rows in enumerate(streams)]
+        page_size = _PROTECTION_PAGE_SIZE
         with closing(heapq.merge(*heads, key=lambda item: float(item[1]["start_epoch"] or 0))) as merged:
             while not self._stop.is_set():
-                page = list(islice(merged, 128))
+                page = list(islice(merged, page_size))
                 if not page or self._stop.is_set():
                     return
                 protected = excluded({row["path"] for _, row in page})
                 if self._stop.is_set():
                     return
+                # A long protected prefix otherwise opens a main database
+                # connection per small page. Bound read-ahead and stop latency.
+                if all(row["path"] in protected for _, row in page):
+                    page_size = min(page_size * 2, _MAX_PROTECTION_PAGE_SIZE)
+                    continue
+                page_size = _PROTECTION_PAGE_SIZE
                 for group, row in page:
                     # Count eligible rows before retry filtering, as in the
                     # original per-stream limit. A page can span this limit.

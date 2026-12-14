@@ -332,6 +332,32 @@ def test_global_batch_bounds_probes_of_younger_protected_stream(tmp_path: Path, 
     assert sum(len(call.args[0]) for call in subset.call_args_list) <= 256
 
 
+def test_long_protected_prefix_uses_fewer_bounded_lookups(tmp_path: Path) -> None:
+    index = _recording_index(tmp_path)
+    clips = [(f"/gate/{i}", "gate", i, i + 1, "a") for i in range(8192 + 100)]
+    _insert_clips(index, clips)
+    protected = {row[0] for row in clips[:8192]}
+    sizes = []
+
+    def subset(paths):
+        sizes.append(len(paths))
+        paths.intersection_update(protected)
+        return paths
+
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(index), RecordingRetentionConfig(),
+        protected_paths_provider=lambda: pytest.fail("unexpected full scan"),
+        protected_subset_provider=subset,
+    )
+    rows = service._candidates(
+        {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
+        now_epoch=2_000_000, quota_reclaim_bytes=0, free_reclaim_by_location={},
+    )
+    assert [row["path"] for row in rows] == [row[0] for row in clips[8192:]]
+    assert max(sizes) <= 1024
+    assert len(sizes) <= 16
+
+
 def test_stop_during_protected_prefix_cancels_remaining_passes(tmp_path: Path) -> None:
     index = _recording_index(tmp_path)
     _insert_clips(index, [(f"/clip/{i}", "gate", i, i + 1, "a") for i in range(1024)])
