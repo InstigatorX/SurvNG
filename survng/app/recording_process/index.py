@@ -510,7 +510,8 @@ class RecordingIndexMixin:
 
     def _protected_recording_subset(self, paths: set[str]) -> set[str] | None:
         provider = self._external_protected_recording_subset
-        protected = provider(paths) if provider is not None else None
+        # A provider filtering in place must not narrow the playback lease check.
+        protected = provider(paths.copy()) if provider is not None else None
         if protected is None:
             return None
         return self._with_playback_leases(protected) & paths
