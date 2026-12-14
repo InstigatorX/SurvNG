@@ -11,6 +11,7 @@ import re
 import socket
 import stat
 import struct
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,9 @@ PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 4096
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 DEFAULT_IO_TIMEOUT_SECONDS = 5.0
+# Allow an interactive check alongside a sampler, including providers whose
+# clients have timed out while the underlying thread still holds a lease.
+MAX_STATUS_PROVIDERS = 2
 SOCKET_ENVIRONMENT_VARIABLE = "SURVNG_OBSERVABILITY_SOCKET"
 MAX_RECENT_LOG_ROWS = 100
 MAX_RECENT_LOG_BYTES = 32 * 1024
@@ -1115,6 +1119,7 @@ class LocalObservabilityServer:
         self.socket_path = Path(socket_path) if socket_path is not None else default_socket_path()
         self._server: asyncio.AbstractServer | None = None
         self._clients: set[asyncio.Task[None]] = set()
+        self._status_tasks: set[asyncio.Task[dict[str, Any]]] = set()
         self._socket_identity: tuple[int, int] | None = None
 
     @staticmethod
@@ -1172,6 +1177,35 @@ class LocalObservabilityServer:
             return False
         return peer_uid in {0, os.geteuid()}
 
+    async def _read_status(self) -> dict[str, Any]:
+        if len(self._status_tasks) >= MAX_STATUS_PROVIDERS:
+            raise ValueError("runtime status is busy")
+        abandoned = threading.Event()
+
+        def read() -> dict[str, Any]:
+            # A queued executor call might otherwise first touch the manager
+            # after its client and the observability server have shut down.
+            if abandoned.is_set():
+                return {}
+            return self.status_provider()
+
+        task = asyncio.create_task(asyncio.to_thread(read))
+        self._status_tasks.add(task)
+        task.add_done_callback(self._status_tasks.discard)
+        try:
+            # Cancelling the await cannot stop a running thread. Keep the
+            # provider counted until it has actually returned its lease.
+            return await asyncio.wait_for(asyncio.shield(task), DEFAULT_IO_TIMEOUT_SECONDS)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            abandoned.set()
+            task.add_done_callback(self._observe_late_result)
+            raise
+
+    @staticmethod
+    def _observe_late_result(task: asyncio.Task[dict[str, Any]]) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            LOGGER.warning("late local status provider failed (%s)", type(error).__name__)
+
     async def _handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -1194,7 +1228,7 @@ class LocalObservabilityServer:
                 probe_started = loop.time()
                 await asyncio.sleep(0.01)
                 probe_lag_ms = max(0.0, (loop.time() - probe_started - 0.01) * 1000)
-                status_payload = await asyncio.to_thread(self.status_provider)
+                status_payload = await self._read_status()
                 status_payload = {
                     **status_payload,
                     "event_loop": {
@@ -1204,9 +1238,12 @@ class LocalObservabilityServer:
                     },
                 }
                 response = {"ok": True, "status": status_payload}
-        except (ValueError, json.JSONDecodeError, asyncio.TimeoutError) as error:
+        except asyncio.TimeoutError:
+            response = {"ok": False, "error": "runtime status timed out"}
+        except (ValueError, json.JSONDecodeError) as error:
             response = {"ok": False, "error": str(error)}
         except asyncio.CancelledError:
+            writer.close()
             raise
         except Exception as error:
             LOGGER.warning(
