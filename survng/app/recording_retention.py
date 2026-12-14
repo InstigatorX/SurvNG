@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from itertools import islice
@@ -34,6 +34,7 @@ RETENTION_FAILURE_RETRY_MAX_SECONDS = 15 * 60
 RETENTION_PRESSURE_IDLE_RETRY_SECONDS = 60
 _PROTECTION_PAGE_SIZE = 128
 _MAX_PROTECTION_PAGE_SIZE = 1024
+_SMALL_EXPIRY_LIMIT = 4096
 # Match storage repair: a low-space, full, or read-only location can still prove
 # a file is gone. Offline, unmounted, or unavailable locations cannot. Low space
 # is the state that triggers pressure cleanup, so it must not block deletion.
@@ -318,13 +319,25 @@ class RecordingRetentionService:
             for row in connection.execute(sql)
         }
 
+    @staticmethod
+    def _count_protected_rows(
+        rows: Iterable[sqlite3.Row], paths: set[str],
+    ) -> dict[tuple[str, str], tuple[int, int]]:
+        counts: dict[tuple[str, str], tuple[int, int]] = {}
+        for path, camera, source, size in rows:
+            if path in paths:
+                key = (camera, source)
+                count, total = counts.get(key, (0, 0))
+                counts[key] = count + 1, total + size
+        return counts
+
     def _protected_expired(
         self, connection: sqlite3.Connection, hint: str, expired_count: int,
     ) -> dict[tuple[str, str], tuple[int, int]]:
         """Read paths from the smaller side of the expiry/protection intersection."""
         if not expired_count:
             return {}
-        if self.protected_subset_provider is not None and expired_count <= 4096:
+        if self.protected_subset_provider is not None and expired_count <= _SMALL_EXPIRY_LIMIT:
             # Stay on the same recording snapshot as the usage/expiry totals.
             rows = connection.execute(
                 f"SELECT r.path, r.camera_id, r.source, r.size_bytes "
@@ -333,17 +346,23 @@ class RecordingRetentionService:
             ).fetchall()
             protected = self.protected_subset_provider({row["path"] for row in rows})
             if protected is not None:
-                counts: dict[tuple[str, str], tuple[int, int]] = {}
-                for row in rows:
-                    if row["path"] in protected:
-                        key = (row["camera_id"], row["source"])
-                        count, size = counts.get(key, (0, 0))
-                        counts[key] = count + 1, size + row["size_bytes"]
-                return counts
+                return self._count_protected_rows(rows, protected)
         paths = self._normalized_protected_paths()
         if not paths:
             return {}
         if expired_count <= len(paths):
+            if hint and expired_count > _SMALL_EXPIRY_LIMIT:
+                # Collect just rowids from the covering index. Seeking paths
+                # in rowid order avoids rereading table pages for each stream.
+                # Count on the fly so a GROUP BY need not sort the matches.
+                rows_by_id = connection.execute(
+                    "SELECT r.path, r.camera_id, r.source, r.size_bytes "
+                    "FROM recordings AS r NOT INDEXED WHERE r.rowid IN ("
+                    "SELECT e.rowid FROM retention_policy AS p "
+                    f"CROSS JOIN recordings AS e {hint} "
+                    "WHERE e.camera_id=p.camera_id AND e.source=p.source AND e.end_epoch<p.cutoff)"
+                )
+                return self._count_protected_rows(rows_by_id, paths)
             self._register_protection_function(connection, paths)
             sql = EXPIRED_TOTALS_SQL.format(
                 hint=hint, protection="AND survng_path_protected(r.path) = 1",

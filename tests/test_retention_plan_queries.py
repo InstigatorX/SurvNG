@@ -138,6 +138,61 @@ def test_recording_plan_splits_expired_segments_by_protection(tmp_path: Path) ->
     assert groups[("yard", "main")]["protected_expired_files"] == 0  # protected but not expired
 
 
+def test_protected_expiry_reads_interleaved_segments_by_rowid(tmp_path: Path) -> None:
+    path = _recording_index(tmp_path)
+    now = 2_000_000.0
+    rows = []
+    protected = set()
+    # Interleave different stream policies on disk. Include the exact age
+    # boundary, protected keys outside the expired set and one unknown source.
+    for i in range(2051):
+        for camera, source, days, size in (("gate", "main", 7, 100), ("yard", "live", 21, 17)):
+            segment = str(tmp_path / f"{camera}-{i}.mp4")
+            end = now - days * DAY - i
+            rows.append((segment, camera, source, size, end - 10, end))
+            if i != 3:
+                protected.add(segment)
+    unknown = str(tmp_path / "other.mp4")
+    rows.append((unknown, "yard", "other", 999, 0, 10))
+    protected.add(unknown)
+    with sqlite3.connect(path) as conn:
+        conn.executemany(
+            "insert into recordings(path,camera_id,source,name,size_bytes,modified_at,"
+            "start_epoch,duration_seconds,end_epoch) values (?,?,?,'clip.mp4',?,0,?,10,?)",
+            rows,
+        )
+    queries = []
+
+    def measured():
+        conn = _connect(path)()
+        conn.set_trace_callback(queries.append)
+        return conn
+
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", measured,
+        RecordingRetentionConfig(main_days=7, live_days=21),
+        protected_paths_provider=lambda: protected,
+        protected_subset_provider=lambda _: pytest.fail("unexpected subset for large expiry"),
+    )
+    groups = service.plan(now_epoch=now)["per_camera"]
+    assert [
+        (row["source"], row["expired_files"], row["expired_bytes"],
+         row["protected_expired_files"], row["protected_expired_bytes"])
+        for row in groups
+    ] == [("main", 1, 100, 2049, 204900), ("live", 1, 17, 2049, 34833)]
+    lookups = [sql for sql in queries if "rowid in" in sql.lower()]
+    assert len(lookups) == 1
+    with sqlite3.connect(path) as conn:
+        conn.execute("create temp table retention_policy(camera_id text, source text, cutoff real)")
+        steps = _plan_steps(conn, lookups[0])
+        assert any(f"COVERING INDEX {RETENTION_TOTALS_INDEX}" in step for step in steps), steps
+        assert any("SEARCH" in step and "INTEGER PRIMARY KEY" in step for step in steps), steps
+        assert not any("TEMP B-TREE FOR GROUP BY" in step for step in steps), steps
+        conn.execute(f"drop index {RETENTION_TOTALS_INDEX}")
+    # An older index must preserve counts even without the covering hint.
+    assert service.plan(now_epoch=now)["per_camera"] == groups
+
+
 def test_snapshot_planning_reads_covering_index(tmp_path: Path) -> None:
     store = EventStore(tmp_path)
     ranked = EventStore._latest_snapshot_refs_cte()
