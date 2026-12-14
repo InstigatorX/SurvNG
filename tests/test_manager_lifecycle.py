@@ -11,7 +11,10 @@ from types import SimpleNamespace
 from urllib.parse import quote
 from unittest.mock import Mock, patch
 
-from survng.app.config import AppConfig, CameraConfig, DetectionZone, MediaStorageConfig, MediaStorageLocationConfig
+from survng.app.config import (
+    AppConfig, CameraConfig, DetectionZone, MediaStorageConfig,
+    MediaStorageLocationConfig, primary_media_storage,
+)
 from survng.app.camera_fleet import CameraFleetLifecycle
 from survng.app.camera_control import CameraControlService
 from survng.app.camera_startup import CameraStartupCoordinator
@@ -908,6 +911,7 @@ class ManagerLifecycleTest(unittest.TestCase):
             media.mkdir()
             manager = AppManager(AppConfig(
                 storage_dir=str(media),
+                media_storage=primary_media_storage(str(media)),
                 database_dir=str(root / "database"),
                 cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main", enabled=False)],
             ))
@@ -915,6 +919,7 @@ class ManagerLifecycleTest(unittest.TestCase):
                 manager.start_all()
                 self.assertTrue(manager._started)
                 self.assertIn("gate", manager.workers)
+                self.assertEqual(manager.media_storage.status("primary").path, media.resolve())
                 self.assertEqual(manager.media_storage.status("primary").state, "low_space")
                 self.assertFalse((media / "snapshots").exists())
             finally:
