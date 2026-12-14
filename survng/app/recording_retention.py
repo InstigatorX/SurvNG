@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from threading import Thread
@@ -93,12 +94,16 @@ class RecordingRetentionService:
         media_storage: MediaStorageRegistry | None = None,
         delete_recording_provider: Callable[[Path], bool] | None = None,
         volume_verdict: Callable[[Path], str] | None = None,
+        protected_subset_provider: Callable[[set[str]], set[str] | None] | None = None,
     ) -> None:
+        if protected_subset_provider is not None and protected_paths_provider is None:
+            raise ValueError("subset lookup requires a full protection provider")
         self.storage_dir = storage_dir.resolve()
         self.recordings_dir = recordings_dir.resolve()
         self.connection_factory = connection_factory
         self.config = config
-        self.protected_paths_provider = protected_paths_provider or set
+        self.protected_paths_provider = protected_paths_provider if protected_paths_provider is not None else set
+        self.protected_subset_provider = protected_subset_provider
         self.snapshot_plan_provider = snapshot_plan_provider
         self.snapshot_cleanup_provider = snapshot_cleanup_provider
         self.media_storage = media_storage
@@ -317,6 +322,22 @@ class RecordingRetentionService:
         """Read paths from the smaller side of the expiry/protection intersection."""
         if not expired_count:
             return {}
+        if self.protected_subset_provider is not None and expired_count <= 4096:
+            # Stay on the same recording snapshot as the usage/expiry totals.
+            rows = connection.execute(
+                f"SELECT r.path, r.camera_id, r.source, r.size_bytes "
+                f"FROM retention_policy AS p CROSS JOIN recordings AS r {hint} "
+                "WHERE r.camera_id=p.camera_id AND r.source=p.source AND r.end_epoch<p.cutoff"
+            ).fetchall()
+            protected = self.protected_subset_provider({row["path"] for row in rows})
+            if protected is not None:
+                counts: dict[tuple[str, str], tuple[int, int]] = {}
+                for row in rows:
+                    if row["path"] in protected:
+                        key = (row["camera_id"], row["source"])
+                        count, size = counts.get(key, (0, 0))
+                        counts[key] = count + 1, size + row["size_bytes"]
+                return counts
         paths = self._normalized_protected_paths()
         if not paths:
             return {}
@@ -1151,34 +1172,48 @@ class RecordingRetentionService:
             deterministic=True,
         )
 
+    def _protection_filter(self) -> Callable[[Iterator[sqlite3.Row]], Iterator[sqlite3.Row]]:
+        """Share a full fallback only within this selection, across every pressure pass."""
+        lookup = self.protected_subset_provider
+        protected = self._normalized_protected_paths() if lookup is None else None
+
+        def eligible(rows: Iterator[sqlite3.Row]) -> Iterator[sqlite3.Row]:
+            nonlocal protected
+            # Protected rows do not count toward the stream's limit.
+            while protected is None and lookup is not None:
+                page = list(islice(rows, 128))
+                if not page:
+                    return
+                excluded = lookup({row["path"] for row in page})
+                if excluded is None:
+                    protected = excluded = self._normalized_protected_paths()
+                yield from (row for row in page if row["path"] not in excluded)
+            if protected is None:
+                raise RuntimeError("missing recording protection provider")
+            yield from (row for row in rows if row["path"] not in protected)
+
+        return eligible
+
     @contextmanager
     def _oldest_group_rows(
         self,
         connection: sqlite3.Connection,
         groups: Sequence[Mapping[str, Any]],
         *,
+        eligible: Callable[[Iterator[sqlite3.Row]], Iterator[sqlite3.Row]],
         protected_cutoff: float,
         limit_per_group: int,
         age_limited: bool,
         now_epoch: float,
         location_ids: Sequence[str] = (),
     ) -> Iterator[Iterator[sqlite3.Row]]:
-        """Read only the oldest rows needed to satisfy the shared batch or budget.
-
-        A segment ends at or after its start. The start bound lets recordings_range
-        seek past a stream's entire unexpired tail. Keep the strict end test too,
-        including for long recordings that span the cutoff.
-        """
-        location_clause = ""
-        location_parameters: tuple[object, ...] = ()
-        if location_ids:
-            placeholders = ",".join("?" for _ in location_ids)
-            location_clause = f" AND location_id IN ({placeholders})"
-            location_parameters = tuple(location_ids)
-        # Release unfinished statements immediately on early exit, even if
-        # another pressure group is about to query the same connection.
+        """Merge oldest-first streams, seeking only the requested pressure locations."""
+        # An IN over several volumes can sort the whole backlog. Use one
+        # ordered seek per member, merging before the shared per-stream limit.
+        index = "recordings_location_retention" if location_ids else "recordings_range"
+        clause = "AND location_id = ?" if location_ids else ""
         with ExitStack() as stack:
-            streams: list[sqlite3.Cursor] = []
+            streams: list[Iterator[sqlite3.Row]] = []
             for group in groups:
                 cutoff = protected_cutoff
                 if age_limited:
@@ -1186,25 +1221,27 @@ class RecordingRetentionService:
                         cutoff,
                         now_epoch - int(group["retention_days"]) * SECONDS_PER_DAY,
                     )
-                cursor = connection.execute(
-                    f"""
-                    SELECT path, size_bytes, start_epoch, location_id FROM recordings
-                    INDEXED BY recordings_range
-                    WHERE camera_id = ? AND source = ? AND start_epoch < ? AND end_epoch < ?
-                      {location_clause} AND survng_path_protected(path) = 0
-                    ORDER BY start_epoch ASC LIMIT ?
-                    """,
-                    (
-                        group["camera_id"],
-                        group["source"],
-                        cutoff,
-                        cutoff,
-                        *location_parameters,
-                        limit_per_group,
-                    ),
+                members = []
+                for location in location_ids or (None,):
+                    params = (group["camera_id"], group["source"], cutoff, cutoff)
+                    cursor = connection.execute(
+                        f"""
+                        SELECT path, size_bytes, start_epoch, location_id, end_epoch, rowid
+                        FROM recordings INDEXED BY {index}
+                        WHERE camera_id = ? AND source = ? AND start_epoch < ? AND end_epoch < ?
+                          {clause}
+                        ORDER BY start_epoch, end_epoch, rowid
+                        """,
+                        params if location is None else (*params, location),
+                    )
+                    members.append(stack.enter_context(closing(cursor)))
+                ordered = heapq.merge(
+                    *members, key=lambda row: (row["start_epoch"], row["end_epoch"], row["rowid"]),
                 )
-                streams.append(stack.enter_context(closing(cursor)))
-            yield heapq.merge(*streams, key=lambda row: float(row["start_epoch"] or 0))
+                stack.enter_context(closing(ordered))
+                streams.append(islice(eligible(ordered), limit_per_group))
+            with closing(heapq.merge(*streams, key=lambda row: float(row["start_epoch"] or 0))) as merged:
+                yield merged
 
     @staticmethod
     def _per_camera_storage(
@@ -1282,15 +1319,15 @@ class RecordingRetentionService:
         ):
             return []
         protected_cutoff = now_epoch - RECENT_RECORDING_PROTECTION_SECONDS
-        protected_paths = self._normalized_protected_paths()
+        eligible = self._protection_filter()
         candidates: dict[str, sqlite3.Row] = {}
         with self.connection_factory() as connection:
-            self._register_protection_function(connection, protected_paths)
             expiring_groups = list(groups)
             if expiring_groups:
                 with self._oldest_group_rows(
                     connection,
                     expiring_groups,
+                    eligible=eligible,
                     protected_cutoff=protected_cutoff,
                     limit_per_group=limit * 4,
                     age_limited=True,
@@ -1335,6 +1372,7 @@ class RecordingRetentionService:
                 with self._oldest_group_rows(
                     connection,
                     expiring_groups,
+                    eligible=eligible,
                     protected_cutoff=protected_cutoff,
                     limit_per_group=limit * 2,
                     age_limited=False,
@@ -1364,6 +1402,7 @@ class RecordingRetentionService:
                 with self._oldest_group_rows(
                     connection,
                     expiring_groups,
+                    eligible=eligible,
                     protected_cutoff=protected_cutoff,
                     limit_per_group=limit * 2,
                     age_limited=False,

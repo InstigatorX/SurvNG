@@ -249,3 +249,154 @@ def test_retention_uses_one_recording_snapshot_while_writers_commit(tmp_path: Pa
     assert second["indexed"]["bytes"] == (40 if backlog else 0)
     assert second["reclaim"]["protected_expired_bytes"] == 0
     assert second["reclaim"]["expired_bytes"] == (40 if backlog else 0)
+
+
+def test_pressure_seeks_only_matching_locations_and_merges_streams(tmp_path: Path) -> None:
+    path = _recording_index(tmp_path)
+    now = 2_000_000
+    with sqlite3.connect(path) as conn:
+        conn.executemany(
+            "insert into recordings(path, camera_id, source, name, size_bytes, modified_at, "
+            "start_epoch, duration_seconds, end_epoch, location_id) "
+            "values (?, ?, 'main', 'clip.mp4', 1, 0, ?, 10, ?, ?)",
+            [(f"/other/{i}", "gate", i, i + 10, "other") for i in range(12000)]
+            + [("/a", "gate", 20000, 20010, "one"), ("/b", "gate", 19900, 19910, "two"),
+               ("/c", "yard", 19950, 19960, "one"), ("/d", "gate", 19800, 19810, "two")],
+        )
+
+    ticks = 0
+
+    def tick() -> int:
+        nonlocal ticks
+        ticks += 1
+        return 0
+
+    def measured():
+        conn = _connect(path)()
+        conn.set_progress_handler(tick, 100)
+        return conn
+
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", measured, RecordingRetentionConfig(),
+        protected_paths_provider=lambda: {"/d"},
+    )
+    groups = [{"camera_id": k, "source": "main", "retention_days": 30} for k in ("gate", "yard")]
+    rows = service._candidates(
+        {"per_camera": groups, "reclaim": {"pressure_location_ids": {"pool": ["one", "two"]}}},
+        now_epoch=now, quota_reclaim_bytes=0, free_reclaim_by_location={"pool": 2},
+    )
+    assert [row["path"] for row in rows] == ["/b", "/c"]
+    assert ticks < 50, ticks
+
+
+def test_recorder_checks_only_candidate_references_and_fresh_leases(tmp_path: Path) -> None:
+    from survng.app.recorder import Recorder
+
+    store = EventStore(tmp_path)
+    recorder = Recorder(
+        "ffmpeg", tmp_path, protected_recording_paths=lambda: pytest.fail("full history read"),
+        protected_recording_subset=store.protected_recording_subset,
+        retention_config=RecordingRetentionConfig(main_days=7),
+    )
+    paths = [str(tmp_path / "recordings" / f"{i}.mp4") for i in range(260)]
+    with recorder._index_connection() as conn:
+        conn.executemany(
+            "insert into recordings(path, camera_id, source, name, size_bytes, modified_at, "
+            "start_epoch, duration_seconds, end_epoch) values (?, 'gate','main','clip',1,0,?,1,?)",
+            [(p, i, i+1) for i, p in enumerate(paths)],
+        )
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
+            [(str(i), f"recordings/{i}.mp4") for i in range(257)],
+        )
+    service = recorder.retention
+    now = 2_000_000
+    plan = service.plan(now_epoch=now)
+    assert plan["reclaim"]["protected_expired_files"] == 257
+    service._delete_retry_after[paths[257]] = float("inf")
+    recorder._playback_leases[paths[258]] = float("inf")
+
+    def selected():
+        return [r["path"] for r in service._candidates(
+            plan, now_epoch=now, quota_reclaim_bytes=0, free_reclaim_by_location={},
+        )]
+
+    assert selected() == [paths[259]]
+    recorder._playback_leases.clear()
+    with store._connect() as conn:
+        conn.execute("update acquired_observations set recording_path=? where id='0'", (paths[259],))
+    assert selected() == [paths[0], paths[258]]
+
+
+def test_idle_snapshot_pass_skips_ranking_but_expired_asset_still_qualifies(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into scene_snapshot_assets values (?, 'gate', '2026-01-01', 10)",
+            [(f"snapshot/{i}.jpg",) for i in range(10_000)],
+        )
+    statements = []
+    connect = store._connect
+
+    def measured():
+        conn = connect()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", measured)
+    assert store._snapshot_retention_candidates("2026-01-01", 10) == []
+    assert not any("row_number" in sql.lower() for sql in statements)
+    with connect() as conn:
+        conn.execute("insert into scene_snapshot_assets values ('old.jpg','gate','2025-01-01',10)")
+    assert [row["snapshot_path"] for row in store._snapshot_retention_candidates(
+        "2026-01-01", 10,
+    )] == ["old.jpg"]
+
+
+def test_alias_heavy_selection_falls_back_once_and_refreshes_next_batch(tmp_path: Path) -> None:
+    store = EventStore(tmp_path)
+    path = _recording_index(tmp_path)
+    with sqlite3.connect(path) as conn:
+        conn.executemany(
+            "insert into recordings(path, camera_id, source, name, size_bytes, modified_at, "
+            "start_epoch, duration_seconds, end_epoch) values (?, 'gate','main','clip',1,0,?,1,?)",
+            [(str(tmp_path / f"{i}.mp4"), i, i+1) for i in range(501)],
+        )
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
+            [(str(i), f"./{i}.mp4") for i in range(500)],
+        )
+    full = Mock(wraps=store.protected_recording_paths)
+    subset = Mock(wraps=store.protected_recording_subset)
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(path), RecordingRetentionConfig(),
+        protected_paths_provider=full, protected_subset_provider=subset,
+    )
+    groups = [{"camera_id": "gate", "source": "main", "retention_days": 7}]
+
+    def selected():
+        return [row["path"] for row in service._candidates(
+            {"per_camera": groups}, now_epoch=2_000_000, quota_reclaim_bytes=2,
+            free_reclaim_by_location={"default": 2},
+        )]
+
+    assert selected() == [str(tmp_path / "500.mp4")]
+    assert full.call_count == subset.call_count == 1
+    with store._connect() as conn:
+        conn.execute("update acquired_observations set recording_path='./500.mp4' where id='1'")
+    assert selected() == [str(tmp_path / "1.mp4")]
+    assert full.call_count == subset.call_count == 2
+
+
+def test_subset_only_cannot_fall_back_to_unprotected_cleanup(tmp_path: Path) -> None:
+    from survng.app.recorder import Recorder
+
+    with pytest.raises(ValueError, match="full protection"):
+        Recorder("ffmpeg", tmp_path, protected_recording_subset=lambda _: None)
+    with pytest.raises(ValueError, match="full protection"):
+        RecordingRetentionService(
+            tmp_path, tmp_path / "recordings", _connect(tmp_path / "index.db"),
+            RecordingRetentionConfig(), protected_subset_provider=lambda _: None,
+        )

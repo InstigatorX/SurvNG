@@ -18,6 +18,7 @@ from ..incident_utils import event_snapshot_path, portable_media_path, snapshot_
 from ..main_database import (
     MainDatabaseConnection,
     connect_main_database,
+    create_index_logged,
     mark_startup_recovered,
     stamp_startup_recovery,
     startup_recovery_pending,
@@ -46,6 +47,17 @@ from .scene_context import EventStoreSceneContextMixin
 from .incident_reviews import EventStoreIncidentReviewMixin
 
 LOGGER = logging.getLogger(__name__)
+
+
+# Normal references can be probed by exact absolute or storage-relative path.
+# Keep a sparse index of legacy spellings that require lexical normalization.
+_RECORDING_TABLES = ("events", "scene_observations", "acquired_observations")
+_RECORDING_ALIAS = """recording_path != '' AND (
+    instr(recording_path, '//') OR substr(recording_path, -1) = '/'
+    OR instr('/' || recording_path || '/', '/./')
+    OR instr('/' || recording_path || '/', '/../')
+    OR typeof(recording_path) != 'text'
+)"""
 
 
 # Is a snapshot still referenced by any durable row? The events index on
@@ -301,6 +313,13 @@ class EventStore(
             conn.execute(MEDIA_FAILURE_TABLE)
             migrate_schema(conn, "main")
             repair_classifier_hints(conn)
+            for table in _RECORDING_TABLES:
+                index = f"{table}_recording_aliases"
+                create_index_logged(
+                    conn, index,
+                    f"CREATE INDEX IF NOT EXISTS {index} ON {table}(recording_path) "
+                    f"WHERE {_RECORDING_ALIAS}",
+                )
         self._recover_snapshot_deletion_claims()
 
     def lock_wait_status(self) -> dict[str, dict[str, int | float | None]]:
@@ -333,6 +352,53 @@ class EventStore(
                 "UNION SELECT recording_path FROM acquired_observations WHERE recording_path != '' "
                 "ORDER BY recording_path"
             ).fetchall()
+        return self._recording_keys((str(row[0] or "") for row in rows), *self._recording_roots())
+
+    def _recording_roots(self) -> tuple[str, str]:
+        root = os.path.normpath(os.path.abspath(os.path.expanduser(str(self.storage_dir))))
+        return root, os.path.realpath(root)
+
+    def protected_recording_subset(self, candidates: set[str]) -> set[str] | None:
+        """Check one WAL snapshot, returning None to require a full protection read."""
+        if not candidates:
+            return set()
+        root, real = self._recording_roots()
+        if os.sep != "/" or self.storage_dir == Path(".") or root == "/" or real == "/":
+            # Home expansion under the working directory is not invertible.
+            return None
+        probes = set(candidates)
+        for path in candidates:
+            if path.startswith(root + "/"):
+                probes.add(path[len(root) + 1:])
+            if path.startswith(real + "/"):
+                suffix = path[len(real) + 1:]
+                probes.update((suffix, os.path.join(root, suffix)))
+        keys = list(probes)
+        found: set[str] = set()
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            for table in _RECORDING_TABLES:
+                # A legacy store with many aliases is cheaper to normalize
+                # once per selection than to rescan on each candidate page.
+                aliases = conn.execute(
+                    f"SELECT recording_path FROM {table} "
+                    f"INDEXED BY {table}_recording_aliases WHERE {_RECORDING_ALIAS} LIMIT 129"
+                ).fetchall()
+                if len(aliases) > 128:
+                    return None
+                found.update(str(row[0]) for row in aliases)
+                for offset in range(0, len(keys), 500):
+                    page = keys[offset:offset + 500]
+                    marks = ",".join("?" for _ in page)
+                    found.update(str(row[0]) for row in conn.execute(
+                        f"SELECT DISTINCT recording_path FROM {table} "
+                        f"WHERE recording_path != '' AND recording_path IN ({marks})", page,
+                    ))
+        return self._recording_keys(found, root, real) & candidates
+
+    def _recording_keys(
+        self, paths: Iterable[str], configured_root: str, resolved_root: str,
+    ) -> set[str]:
         protected: set[str] = set()
         # The recording index stores paths under the resolved media root.
         # Incidents store a storage-relative reference, and lexical abspath()
@@ -341,14 +407,9 @@ class EventStore(
         # unprotected and deletes it. One realpath() of the storage root
         # covers every row; resolving each recording would stat the media
         # tree, including on NFS. Extra keys can only prevent deletion.
-        configured_root = os.path.normpath(
-            os.path.abspath(os.path.expanduser(str(self.storage_dir)))
-        )
-        resolved_root = os.path.realpath(configured_root)
         configured_prefix = configured_root + os.sep
         root_is_cwd = self.storage_dir == Path(".")
-        for row in rows:
-            raw_path = str(row["recording_path"] or "")
+        for raw_path in paths:
             if not raw_path:
                 continue
             if root_is_cwd:
@@ -1990,6 +2051,15 @@ class EventStore(
         # scan all retained history; eligibility is rechecked when claiming.
         ranked = self._latest_snapshot_refs_cte()
         with self._connect() as conn:
+            # Most passes have no expired snapshots. Seek both time indexes
+            # before ranking any history. Older non-snapshot events are safe
+            # false positives and still use the normal eligibility query.
+            if conn.execute(
+                "select 1 from events where created_at < ? union all "
+                "select 1 from scene_snapshot_assets where created_at < ? limit 1",
+                (cutoff, cutoff),
+            ).fetchone() is None:
+                return []
             return conn.execute(
                 ranked
                 + """

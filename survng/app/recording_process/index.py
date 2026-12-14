@@ -125,6 +125,11 @@ class RecordingIndexMixin:
                 f"CREATE INDEX IF NOT EXISTS {RETENTION_TOTALS_INDEX} "
                 "ON recordings(camera_id, source, end_epoch, start_epoch, size_bytes)",
             )
+            create_index_logged(
+                connection, "recordings_location_retention",
+                "CREATE INDEX IF NOT EXISTS recordings_location_retention "
+                "ON recordings(location_id, camera_id, source, start_epoch, end_epoch)",
+            )
             connection.execute("DROP INDEX IF EXISTS recordings_retention_expiry")
             connection.execute(
                 """
@@ -501,7 +506,16 @@ class RecordingIndexMixin:
         return existing
 
     def _protected_recording_paths(self) -> set[str]:
-        protected = set(self._external_protected_recording_paths())
+        return self._with_playback_leases(set(self._external_protected_recording_paths()))
+
+    def _protected_recording_subset(self, paths: set[str]) -> set[str] | None:
+        provider = self._external_protected_recording_subset
+        protected = provider(paths) if provider is not None else None
+        if protected is None:
+            return None
+        return self._with_playback_leases(protected) & paths
+
+    def _with_playback_leases(self, protected: set[str]) -> set[str]:
         with self._playback_lease_lock:
             self._discard_expired_playback_leases_locked()
             protected.update(self._playback_leases)

@@ -38,6 +38,7 @@ class RecordingLifecycle:
         apply_snapshot_retention: Callable[[float, int], Mapping[str, object]] | None = None,
         migrate_snapshot_sizes: Callable[..., int] | None = None,
         media_storage: MediaStorageRegistry | None = None,
+        protected_recording_subset: Callable[[set[str]], set[str] | None] | None = None,
         recorder: Recorder | None = None,
     ) -> None:
         recording_index_dir = (
@@ -53,6 +54,7 @@ class RecordingLifecycle:
             index_dir=recording_index_dir,
             retention_config=config.retention,
             protected_recording_paths=protected_recording_paths,
+            protected_recording_subset=protected_recording_subset,
             snapshot_retention_plan=snapshot_retention_plan,
             apply_snapshot_retention=apply_snapshot_retention,
             migrate_snapshot_sizes=migrate_snapshot_sizes,

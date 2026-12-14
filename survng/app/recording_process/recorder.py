@@ -61,7 +61,10 @@ class Recorder(RecordingIndexMixin):
         apply_snapshot_retention: Callable[[float, int], Mapping[str, Any]] | None = None,
         migrate_snapshot_sizes: Callable[..., int] | None = None,
         media_storage: MediaStorageRegistry | None = None,
+        protected_recording_subset: Callable[[set[str]], set[str] | None] | None = None,
     ) -> None:
+        if protected_recording_subset is not None and protected_recording_paths is None:
+            raise ValueError("subset lookup requires a full protection provider")
         self.ffmpeg_path = ffmpeg_path
         self.hardware_acceleration = hardware_acceleration
         self.go2rtc = go2rtc or Go2RtcAdapter(timeout=1.5, cache_seconds=120.0)
@@ -140,7 +143,8 @@ class Recorder(RecordingIndexMixin):
         self._validation_pending: deque[str] = deque()
         self._validation_pending_set: set[str] = set()
         self._validation_lock = threading.Lock()
-        self._external_protected_recording_paths = protected_recording_paths or set
+        self._external_protected_recording_paths = protected_recording_paths if protected_recording_paths is not None else set
+        self._external_protected_recording_subset = protected_recording_subset
         self._migrate_snapshot_sizes = migrate_snapshot_sizes
         self._playback_lease_lock = threading.Lock()
         self._playback_leases: dict[str, float] = {}
@@ -158,6 +162,9 @@ class Recorder(RecordingIndexMixin):
             media_storage=self.media_storage,
             delete_recording_provider=self._delete_recording_for_retention,
             volume_verdict=self._file_verdict,
+            protected_subset_provider=(
+                self._protected_recording_subset if protected_recording_subset is not None else None
+            ),
         )
 
     def _defer_segment_recovery(self, key: RecorderKey) -> None:
