@@ -768,7 +768,7 @@ class RecordingIndexMixin:
         # recorders without a worker can still finalize on a normal stop.
         worker = self._index_maintenance_thread
         if not self._index_stop.is_set() and (worker is None or not worker.is_alive()):
-            self._resume_final_index()
+            self._resume_final_index(recover=False)
 
     def _queue_closed_recordings(self, camera_id: str, source: str, paths: list[Path]) -> None:
         """Accept the final files of a recovered generation, even when disabled."""
@@ -793,7 +793,14 @@ class RecordingIndexMixin:
                     values,
                 )
 
-    def _resume_final_index(self, limit: int = 20) -> None:
+    def _resume_final_index(self, limit: int = 20, *, recover: bool = True) -> None:
+        # Only maintenance retries abandoned generations' timing writes.
+        # Rotate stream keys so a bad volume cannot monopolize the worker.
+        if recover and not self._index_stop.is_set():
+            with self._lock:
+                stream = next(iter(self._recovery_pending), None)
+            if stream is not None:
+                self._recover_recording_segments(*stream)
         # Always commit validated data before acknowledging its work item.
         # Replay after a crash is idempotent by recording path. Rotate deferred
         # items behind other disks so an outage cannot starve healthy readers.
@@ -1180,7 +1187,7 @@ class RecordingIndexMixin:
         # the next placement goes to a different recording root.
         for camera in cameras:
             for source in ("main", "live"):
-                self._recover_recording_segments(camera.id, source)
+                self._recover_recording_segments(camera.id, source, drain=False)
         camera_map = {camera.id: camera for camera in cameras if camera.record or camera.record_sub}
         self._index_stop.clear()
         self._index_wake.clear()
