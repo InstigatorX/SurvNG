@@ -27,6 +27,9 @@ OUTPUT = "%09d.mp4"
 # Keep the original v1 anchor readable in the first 128 bytes. Sparse
 # adjustments follow as (first sequence affected, cumulative seconds).
 _ADJUSTMENT = struct.Struct(">Qd")
+# A private empty marker carries the sequence, provisional and corrected
+# epochs, and duration. Create is atomic, with no partially written body.
+_TIMING = struct.Struct(">Qddd")
 
 
 class SegmentClock:
@@ -83,6 +86,8 @@ class SegmentPublisher:
         self.published_paths: deque[Path] = deque(maxlen=64)
         self.correct: Callable[[Path, float, float], None] | None = None
         self.closed_starts: deque[tuple[Path, float]] = deque(maxlen=2)
+        self.timing_ready = threading.Event()
+        self.timing_lock = threading.Lock()
         self.clock = SegmentClock()
         self.started: float | None = None
         self.adjustments: deque[tuple[int, float]] = deque(maxlen=66)
@@ -175,6 +180,7 @@ class SegmentPublisher:
                         old.cursor = max(0, old.journal.stat().st_size - (len(pending) + 2) * 256)
                     old.publish()
                 paths = old.recovered_tail()
+                old.drain_timings()
                 if paths:
                     queue(paths)
                 old.cleanup()
@@ -236,8 +242,57 @@ class SegmentPublisher:
         epoch = self._epoch(sequence, start)
         if self.closed_starts and self.closed_starts[-1] == (path, epoch):
             return
-        self.correct(path, epoch, end - start)
+        # Never wait for an index write before publishing the next file.
+        # Keep the work beyond the bounded tail, even across process exit.
+        work = _TIMING.pack(sequence, self._epoch(sequence, provisional), epoch, end - start)
+        marker = self.directory / ("timing-" + work.hex())
+        try:
+            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            if not stat.S_ISREG(marker.lstat().st_mode):
+                raise OSError("unexpected recording timing marker")
+        else:
+            os.close(fd)
         self.closed_starts.append((path, epoch))
+        self.timing_ready.set()
+
+    def drain_timings(self, limit: int | None = None) -> None:
+        """Run on the index worker, or after exit before releasing the lease."""
+        if limit is not None and not self.timing_ready.is_set():
+            return
+        with self.timing_lock:
+            if self.fd < 0:
+                return
+            # Clear before listing so publication during this pass requests
+            # another. An interrupted drain leaves the unacknowledged markers.
+            self.timing_ready.clear()
+            try:
+                if not os.path.samestat(os.fstat(self.fd), self.owner.lstat()):
+                    raise OSError("recording staging identity changed")
+                # Snapshot names before unlinking to avoid skipping directory
+                # entries on filesystems using unstable iteration cookies.
+                markers: list[str] = []
+                with os.scandir(self.directory) as entries:
+                    for entry in entries:
+                        if not re.fullmatch(r"timing-[a-f0-9]{64}", entry.name):
+                            continue
+                        if len(markers) == limit:
+                            self.timing_ready.set()
+                            break
+                        if not entry.is_file(follow_symlinks=False):
+                            raise OSError("unexpected recording timing marker")
+                        markers.append(entry.name)
+                for name in markers:
+                    if self.correct is None:
+                        raise OSError("unavailable recording timing correction")
+                    seq, opened, start, duration = _TIMING.unpack(bytes.fromhex(name[7:]))
+                    if seq >= 10**10 or not all(math.isfinite(x) for x in (opened, start, duration)) or duration <= 0:
+                        raise ValueError("invalid recording timing marker")
+                    self.correct(self._named_path(seq, opened), start, duration)
+                    (self.directory / name).unlink()
+            except BaseException:
+                self.timing_ready.set()
+                raise
 
     def _epoch(self, sequence: int, offset: float) -> float:
         assert self.anchor is not None
@@ -266,15 +321,18 @@ class SegmentPublisher:
         self.calibrated = self.sequence
 
     def _destination(self, sequence: int, offset: float) -> Path:
-        assert self.anchor is not None
-        stamp = datetime.fromtimestamp(self._epoch(sequence, offset)).astimezone()
+        return self._named_path(sequence, self._epoch(sequence, offset))
+
+    def _named_path(self, sequence: int, epoch: float) -> Path:
+        stamp = datetime.fromtimestamp(epoch).astimezone()
         folder = self.directory.parent / stamp.strftime("%Y-%m-%d") / stamp.strftime("%H")
         return folder / f"{stamp:%Y%m%d-%H%M%S.%f%z}-{self.generation}-{sequence:09d}.mp4"
 
     def close(self) -> None:
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
+        with self.timing_lock:
+            if self.fd >= 0:
+                os.close(self.fd)
+                self.fd = -1
 
     def cleanup(self) -> None:
         # Leave the journal and lease for recovery if publication was interrupted.
@@ -373,6 +431,7 @@ class SegmentPublisher:
         # cannot enqueue the same probes again after maintenance drains them.
         if self.published_paths:
             self._tail_offsets()  # the last cut may have no successor
+            self.drain_timings()
             queue(list(self.published_paths))
             self.published_paths.clear()
         self.cleanup()
