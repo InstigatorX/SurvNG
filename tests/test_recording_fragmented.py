@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import threading
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -791,3 +792,119 @@ def test_unconfirmed_compare_and_swap_preserves_correction_for_recovery(tmp_path
     (row,) = recorder.recording_rows("gate")
     assert row["start_epoch"] - publisher.anchor == pytest.approx(10, abs=1e-6)
     assert row["size_bytes"] == path.stat().st_size
+
+
+def _staged_timing_backlog(tmp_path, count):
+    publisher = SegmentPublisher.start(tmp_path)
+    publisher.correct = Mock()
+    for cut in range(count + 1):
+        _stage_cut(publisher, cut)
+    publisher.journal.write_text("".join(
+        f"{cut:09d}.mp4,{cut * 10 + (1 if cut else 0)},{(cut + 1) * 10}\n"
+        for cut in range(count + 1)
+    ))
+    publisher.publish()
+    return publisher
+
+
+def test_timing_backlog_checkpoints_tail_once_and_rotates_failures_on_restart(tmp_path):
+    publisher = _staged_timing_backlog(tmp_path, 42)
+    paths = list(publisher.published_paths)
+    publisher.close()  # interrupted while still running
+    queue = Mock()
+    attempts = []
+    blocked = set()
+
+    def correct(path, start, duration):
+        assert queue.call_count == 1
+        attempts.append(path)
+        if path in blocked or len(attempts) <= 17:
+            blocked.add(path)
+            raise OSError("unconfirmed recording identity")
+
+    def recover():
+        try:
+            SegmentPublisher.recover(tmp_path, verified=lambda _: True, queue=queue, correct=correct)
+        except OSError as exc:
+            assert str(exc) == "unconfirmed recording identity"
+
+    for _ in range(6):
+        before = len(attempts)
+        recover()
+        assert 0 < len(attempts) - before <= 16
+        assert publisher.owner.exists() and publisher.journal.exists()
+    assert set(attempts) == set(paths[1:])
+    assert all(attempts.count(path) == 1 for path in set(paths[1:]) - blocked)
+    queue.assert_called_once_with(paths)
+    blocked.clear()
+    for _ in range(3):
+        recover()
+    assert not publisher.directory.exists()
+    queue.assert_called_once_with(paths)
+
+
+def test_exit_defers_timing_backlog_without_running_index_writes(tmp_path):
+    publisher = _staged_timing_backlog(tmp_path, 42)
+    paths = list(publisher.published_paths)
+    queue, defer = Mock(), Mock()
+    publisher.run(Mock(), threading.Event(), 10, queue, defer)
+    queue.assert_called_once_with(paths)
+    publisher.correct.assert_not_called()
+    defer.assert_called_once()
+    assert not publisher.published_paths
+    assert publisher.owner.exists() and publisher.journal.exists()
+
+
+def test_malformed_timing_survives_without_starving_valid_cuts(tmp_path):
+    publisher = _staged_timing_backlog(tmp_path, 5)
+    try:
+        malformed = publisher.inbox / ("timing-" + "0" * 64)
+        malformed.touch()
+        with pytest.raises(ValueError, match="invalid recording timing marker"):
+            publisher.drain_timings()
+        assert malformed.exists()
+        assert publisher.correct.call_count == 4
+        _stage_cut(publisher, 6)
+        publisher.publish()
+        with pytest.raises(ValueError, match="invalid recording timing marker"):
+            publisher.drain_timings()
+        assert malformed.exists()
+        assert publisher.correct.call_count == 5
+    finally:
+        publisher.close()
+
+
+def test_slow_correction_retains_lease_without_holding_up_publisher_exit(tmp_path):
+    publisher = _staged_timing_backlog(tmp_path, 4)
+    paths = list(publisher.published_paths)
+    entered, release = threading.Event(), threading.Event()
+    queue, defer = Mock(), Mock()
+    corrected = []
+
+    def correct(path, start, duration):
+        entered.set()
+        assert release.wait(3)
+        corrected.append(path)
+
+    def recover():
+        return SegmentPublisher.recover(tmp_path, verified=lambda _: True, queue=queue, correct=correct)
+
+    publisher.correct = correct
+    with ThreadPoolExecutor(2) as pool:
+        draining = pool.submit(publisher.drain_timings)
+        try:
+            assert entered.wait(1)
+            exiting = pool.submit(publisher.run, Mock(), threading.Event(), 10, queue, defer)
+            exiting.result(timeout=1)
+            queue.assert_called_once_with(paths)
+            defer.assert_called_once()
+            assert recover()  # the in-flight correction still owns the lease
+        finally:
+            release.set()
+        draining.result(timeout=1)
+    assert len(corrected) == 1
+    assert recover()  # finish the interrupted batch
+    assert not recover()  # final closed cut from the next inbox
+    assert sorted(corrected) == sorted(paths[1:])
+    assert not publisher.directory.exists()
+    queue.assert_called_once_with(paths)
