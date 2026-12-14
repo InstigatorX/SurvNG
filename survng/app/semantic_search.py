@@ -1012,8 +1012,8 @@ class SemanticIndex:
         its signature. Count every new id, including rows outside the window
         or unusable for scoring, before trusting that signature.
         """
-        accounted_rows, previous_max = cache.signature
-        accounted_max = previous_max
+        previous_count, previous_max = cache.signature
+        new_rows = 0
         event_ids = sorted(cache.dirty_event_ids)
         cache.dirty_event_ids.clear()
         for offset in range(0, len(event_ids), 250):
@@ -1028,8 +1028,7 @@ class SemanticIndex:
             for row in rows:
                 row_id = int(row["id"])
                 if row_id > previous_max:
-                    accounted_rows += 1
-                    accounted_max = max(accounted_max, row_id)
+                    new_rows += 1
                 size = int(row["embedding_size"] or 0)
                 raw = row["embedding_blob"]
                 vector = (
@@ -1060,7 +1059,25 @@ class SemanticIndex:
                     vector, float("nan") if epoch is None else epoch,
                 )
         count, newest = cache.expected_signature
-        return count <= accounted_rows and newest <= accounted_max
+        if count > previous_count + new_rows:
+            return False
+        if newest - previous_max <= new_rows:
+            # No gap between refreshed ids for an external insert to occupy.
+            return True
+        if not new_rows:
+            return False
+        # An external delete and insert can cancel out in the count, with a
+        # local insert accounting for the newest id. Gaps can also be harmless
+        # (upserts or other generations). Check just the new rowid range in
+        # this snapshot, bounding work even across a long gap between loads.
+        checked, matching = connection.execute(
+            "select count(*), sum(model_fingerprint=? and preprocessing_fingerprint=?) "
+            "from (select model_fingerprint, preprocessing_fingerprint "
+            "from semantic_embeddings not indexed where id > ? and id <= ? limit ?)",
+            (identity.model_fingerprint, identity.preprocessing_fingerprint,
+             previous_max, newest, self.VECTOR_CACHE_MAX_DELTA_ROWS + 1),
+        ).fetchone()
+        return checked <= self.VECTOR_CACHE_MAX_DELTA_ROWS and matching == new_rows
 
     def _quarantined(self, now: float, window_days: int) -> bool:
         """Whether a recent failure to load this window holds off loading it."""
