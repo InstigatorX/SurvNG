@@ -911,3 +911,94 @@ def test_sample_batch_reports_recheck_iteration_and_delete_times(store, monkeypa
     for field in ("delete_measurements_ms", "delete_sample_observations_ms", "delete_samples_ms"):
         assert sample[f"last_{field}"] > 0
     assert "sample_recheck_ms=" in caplog.text
+
+
+def test_protected_acquisition_pages_skip_later_reference_probes(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    ids = [f"s{i:04d}" for i in range(1001)]
+    old = NOW - 40 * DAY
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_samples values (?, 'retired', ?, 'live_discovery', "
+            "'complete', '{}', '', '', 0)", [(key, old) for key in ids],
+        )
+        conn.executemany(
+            "insert into acquired_observations values (?, 'retired', ?, '{}', '', '')",
+            [(key, old) for key in ids],
+        )
+        conn.executemany(
+            "insert into acquired_sample_observations values (?, ?)", [(key, key) for key in ids],
+        )
+        conn.execute(
+            "insert into scene_activity_decisions values "
+            "('kept', 'retired', ?, 'supported', ?, 'ok', '1', '{}', ?)",
+            (json.dumps(ids), old, old),
+        )
+    kept, protected_work = _measure_dry_run(store, monkeypatch)
+    with store._connect() as conn:
+        conn.execute("delete from scene_activity_decisions where id='kept'")
+        conn.execute("delete from acquired_sample_observations")
+    due, unlinked_work = _measure_dry_run(store, monkeypatch)
+    for table in ("acquired_samples", "acquired_observations"):
+        assert kept["steps"][table]["eligible"] == 0
+        assert due["steps"][table]["eligible"] == len(ids)
+        # Read at most 1000 rows at once, including fully retained pages.
+        assert len(protected_work[table]) == len(unlinked_work[table]) == 3
+        # Use the same page, cursor and indexes for both measurements. A
+        # protected row should avoid the remaining dependency lookups.
+        assert protected_work[table][0] < 0.9 * unlinked_work[table][0]
+
+
+def test_sample_batches_bound_writer_work_and_recheck_new_links(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    ids = [f"s{i:04d}" for i in range(500)]
+    old = NOW - 40 * DAY
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_samples values (?, 'retired', ?, 'live_discovery', "
+            "'complete', '{}', '', '', 0)", [(key, old) for key in ids],
+        )
+    retention = _retention(store)
+    write = retention._write
+    sizes = []
+
+    def interleave(step, operation):
+        # A new link after the page scan must survive the in-transaction check.
+        if not sizes:
+            with store._connect() as conn:
+                conn.execute("insert into acquired_sample_events values (?, 1)", (ids[-1],))
+        before = step["deleted"]
+        write(step, operation)
+        sizes.append(step["deleted"] - before)
+
+    monkeypatch.setattr(retention, "_write", interleave)
+    result = retention.run_once()
+    assert result["steps"]["acquired_samples"] == {"eligible": 500, "deleted": 499}
+    assert _ids(store, "acquired_samples") == {ids[-1]}
+    assert max(sizes) <= 250
+
+
+def test_acquisition_cursors_include_retired_cameras_and_preserve_cutoffs(tmp_path):
+    store = EventStore(tmp_path)
+    samples = [
+        ("retired-old", "previous", 31, "recorded", "failed"),
+        ("activity-boundary", "previous", 30, "recorded", "complete"),
+        ("empty-old", "", 2, "live_discovery", "complete"),
+        ("empty-boundary", "", 1, "live_discovery", "complete"),
+        ("recent-failed", "another", 2, "live_discovery", "failed"),
+        ("recent-recorded", "another", 2, "recorded", "complete"),
+    ]
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_samples values (?, ?, ?, ?, ?, '{}', '', '', 0)",
+            [(key, cam, NOW - age * DAY, source, status) for key, cam, age, source, status in samples],
+        )
+        conn.executemany(
+            "insert into acquired_observations values (?, ?, ?, '{}', '', '')",
+            [("old", "removed", NOW - 31 * DAY), ("boundary", "previous", NOW - 30 * DAY)],
+        )
+    _retention(store).run_once()
+    assert _ids(store, "acquired_samples") == {
+        "activity-boundary", "empty-boundary", "recent-failed", "recent-recorded",
+    }
+    assert _ids(store, "acquired_observations") == {"boundary"}
