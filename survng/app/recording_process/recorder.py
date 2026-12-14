@@ -161,6 +161,7 @@ class Recorder(RecordingIndexMixin):
             snapshot_cleanup_provider=apply_snapshot_retention,
             media_storage=self.media_storage,
             delete_recording_provider=self._delete_recording_for_retention,
+            unsettled_timings_provider=self._unsettled_recording_timings,
             volume_verdict=self._file_verdict,
             protected_subset_provider=(
                 self._protected_recording_subset if protected_recording_subset is not None else None
@@ -303,6 +304,7 @@ class Recorder(RecordingIndexMixin):
             keeper.published_paths = publisher.published_paths
             keeper.closed_starts = publisher.closed_starts
             keeper.drain_timings = publisher.drain_timings
+            keeper.settled_sequence_limit = publisher.settled_sequence_limit
             keeper.start()
             threading.Thread(
                 target=self._monitor_ffmpeg_stderr,

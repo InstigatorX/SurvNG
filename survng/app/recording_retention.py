@@ -4,6 +4,7 @@ import copy
 import heapq
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -25,6 +26,7 @@ GIB = 1024**3
 TIB = 1024**4
 SECONDS_PER_DAY = 24 * 60 * 60
 RECENT_RECORDING_PROTECTION_SECONDS = 5 * 60
+_GENERATED_SUFFIX = re.compile(r"-([0-9a-f]{32})-[0-9]{9,10}\.mp4$")
 RETENTION_PLAN_INTERVAL_SECONDS = SECONDS_PER_DAY
 RETENTION_CLEANUP_INTERVAL_SECONDS = 15 * 60
 RETENTION_RETRY_SECONDS = 10
@@ -98,6 +100,7 @@ class RecordingRetentionService:
         delete_recording_provider: Callable[[Path], bool] | None = None,
         volume_verdict: Callable[[Path], str] | None = None,
         protected_subset_provider: Callable[[set[str]], set[str] | None] | None = None,
+        unsettled_timings_provider: Callable[[list[sqlite3.Row]], dict[str, str]] | None = None,
     ) -> None:
         if protected_subset_provider is not None and protected_paths_provider is None:
             raise ValueError("subset lookup requires a full protection provider")
@@ -107,6 +110,10 @@ class RecordingRetentionService:
         self.config = config
         self.protected_paths_provider = protected_paths_provider if protected_paths_provider is not None else set
         self.protected_subset_provider = protected_subset_provider
+        self.unsettled_timings_provider = unsettled_timings_provider
+        # Full paths for individual probes or stale rows, UUIDs only when
+        # the entire generation is unsettled. Neither grants permission.
+        self._deferred_timings: set[str] = set()
         self.snapshot_plan_provider = snapshot_plan_provider
         self.snapshot_cleanup_provider = snapshot_cleanup_provider
         self.media_storage = media_storage
@@ -673,12 +680,18 @@ class RecordingRetentionService:
             "remaining_planned_bytes": max(0, int(planned_reclaim_bytes)),
         }
         if apply:
-            candidates = self._candidates(
-                plan,
-                now_epoch=now_epoch,
-                quota_reclaim_bytes=quota_reclaim_bytes,
-                free_reclaim_by_location=free_reclaim_by_location,
-            )
+            try:
+                candidates = self._candidates(
+                    plan,
+                    now_epoch=now_epoch,
+                    quota_reclaim_bytes=quota_reclaim_bytes,
+                    free_reclaim_by_location=free_reclaim_by_location,
+                )
+            finally:
+                # Forget the previous skips even on an empty or interrupted
+                # selection. Every retry still needs fresh positive evidence.
+                previous = self._deferred_timings
+                self._deferred_timings = set()
             result["cancelled"] = self._stop.is_set()
             # Selection on a large index (including legacy storage-path checks)
             # can exceed the deletion budget. Start that budget only once work
@@ -687,7 +700,16 @@ class RecordingRetentionService:
             result["selected_files"] = len(candidates)
             removed_paths: list[str] = []
             empty_directory_candidates: set[Path] = set()
-            for row in candidates:
+            unsettled: dict[str, str] = {}
+            for i, row in enumerate(candidates):
+                if self.unsettled_timings_provider is not None and i % 128 == 0:
+                    if self._stop.is_set():
+                        result["cancelled"] = True
+                        break
+                    if time.monotonic() >= batch_deadline:
+                        result["batch_saturated"] = True
+                        break
+                    unsettled = self.unsettled_timings_provider(candidates[i:i + 128])
                 if self._stop.is_set():
                     result["cancelled"] = True
                     break
@@ -695,11 +717,24 @@ class RecordingRetentionService:
                     result["batch_saturated"] = True
                     break
                 raw_path = str(row["path"])
+                if raw_path in unsettled:
+                    result["protected_files"] += 1
+                    result["selected_files"] -= 1
+                    self._deferred_timings.add(unsettled[raw_path])
+                    continue
                 try:
                     path = self._safe_recording_path(raw_path)
                 except ValueError:
                     result["failed_files"] += 1
                     LOGGER.error("Retention rejected recording path outside storage: %s", raw_path)
+                    continue
+                if (self.unsettled_timings_provider is not None and str(path) != raw_path
+                        and _GENERATED_SUFFIX.search(path.name)):
+                    # The index page checked the published path, never a
+                    # symlink's target under another generation or volume.
+                    result["protected_files"] += 1
+                    result["selected_files"] -= 1
+                    self._deferred_timings.add(raw_path)
                     continue
                 verdict = self._deletion_verdict(path)
                 if verdict not in {"present", "confirmed_absent"}:
@@ -751,6 +786,12 @@ class RecordingRetentionService:
                     result["failed_files"] += 1
                     self._record_delete_failure(raw_path)
                     LOGGER.warning("Retention could not delete %s: %s", path, error)
+            # A stuck journal must not consume the oldest slot or the entire
+            # pressure budget every time. Accumulate skips until a clean pass,
+            # bounded by one maximum-size batch of paths and generation IDs.
+            if (self._deferred_timings and not result["cancelled"]
+                    and len(previous) + len(self._deferred_timings) <= 10_000):
+                self._deferred_timings.update(previous)
             if removed_paths:
                 for offset in range(0, len(removed_paths), 100):
                     with self.connection_factory() as connection:
@@ -1238,6 +1279,17 @@ class RecordingRetentionService:
                 page = list(islice(merged, page_size))
                 if not page or self._stop.is_set():
                     return
+                if self._deferred_timings:
+                    # Apply timing vetoes after merging. Filtering a cursor
+                    # first can drain a newer generation just to find its head.
+                    page = [
+                        (group, row) for group, row in page
+                        if row["path"] not in self._deferred_timings
+                        and self._timing_generation(row["path"]) not in self._deferred_timings
+                    ]
+                    if not page:
+                        page_size = min(page_size * 2, _MAX_PROTECTION_PAGE_SIZE)
+                        continue
                 protected = excluded({row["path"] for _, row in page})
                 if self._stop.is_set():
                     return
@@ -1253,6 +1305,11 @@ class RecordingRetentionService:
                     if remaining[group] and row["path"] not in protected:
                         remaining[group] -= 1
                         yield row
+
+    @staticmethod
+    def _timing_generation(path: str) -> str:
+        match = _GENERATED_SUFFIX.search(path)
+        return match.group(1) if match else path
 
     @contextmanager
     def _oldest_group_rows(

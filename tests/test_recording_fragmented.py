@@ -908,3 +908,248 @@ def test_slow_correction_retains_lease_without_holding_up_publisher_exit(tmp_pat
     assert sorted(corrected) == sorted(paths[1:])
     assert not publisher.directory.exists()
     queue.assert_called_once_with(paths)
+
+
+@pytest.mark.parametrize("correction", ["pending", "after_selection", "active"])
+@pytest.mark.parametrize("pressure", [False, True])
+def test_retention_keeps_a_cut_moved_over_its_cutoff_by_a_deferred_timing(tmp_path, correction, pressure):
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True)
+    now = 1_800_000_000
+    cutoff = now - (300 if pressure else 7 * 86400)
+    publisher = SegmentPublisher.start(root)
+    publisher.correct = lambda *args: recorder._store_segment_timing("gate", "main", *args)
+    # Cut 1 is outside the two final probes. Its provisional end is 1 s
+    # expired, but the muxer puts the actual end 1 s inside the safe range.
+    for cut in range(4):
+        _stage_cut(publisher, cut)
+    publisher.journal.write_text(
+        "000000000.mp4,0,8\n000000001.mp4,10,20\n000000002.mp4,20,30\n000000003.mp4,30,40\n"
+    )
+    with patch("time.time", return_value=cutoff - 19):
+        publisher.publish()
+    path = publisher.published_paths[1]
+    initial = recorder._recording_rows_for_files("gate", "main", [path], writer_closed=True)
+    assert initial[0]["end_epoch"] == cutoff - 1
+    recorder._store_recording_rows("gate", "main", initial)
+    if correction == "active":
+        keeper = SimpleNamespace(
+            stage=publisher.directory, settled_sequence_limit=publisher.settled_sequence_limit,
+            drain_timings=publisher.drain_timings,
+        )
+        recorder.processes["gate", "main"] = (Mock(), threading.Event(), keeper)
+    else:
+        publisher.close()
+        recorder._recover_recording_segments("gate", "main", drain=False)
+        with recorder._index_connection() as db:
+            assert not db.execute(
+                "SELECT 1 FROM recording_index_metadata WHERE key=?", ("final-index:" + str(path),),
+            ).fetchone()
+
+    def apply(epoch):
+        return recorder.retention._apply_plan(
+            {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
+            apply=True, now_epoch=epoch, quota_reclaim_bytes=int(pressure),
+            planned_reclaim_bytes=1, free_reclaim_by_location={},
+        )
+
+    select = recorder.retention._candidates
+
+    def selected(*args, **kwargs):
+        rows = select(*args, **kwargs)
+        assert [row["path"] for row in rows] == [str(path)]
+        if correction == "after_selection":
+            recorder._recover_recording_segments("gate", "main")
+            assert not publisher.directory.exists()
+        return rows
+
+    try:
+        with patch.object(recorder.retention, "_candidates", side_effect=selected):
+            result = apply(now)
+        assert result["deleted_files"] == 0 and path.exists()
+        if correction == "active":
+            recorder._drain_segment_timings()
+        else:
+            recorder._recover_recording_segments("gate", "main")
+        (saved,) = recorder.recording_rows("gate")
+        assert saved["end_epoch"] == cutoff + 1
+        assert apply(now)["deleted_files"] == 0
+        # Age and pressure both remain effective once it truly expires.
+        assert apply(now + 2)["deleted_files"] == 1
+        assert not path.exists()
+    finally:
+        publisher.close()
+
+
+def test_retention_fences_final_probes_and_uncertain_generation_state_per_page(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True)
+    publisher = SegmentPublisher.start(root)
+    for cut in range(4):
+        _stage_cut(publisher, cut)
+    publisher.journal.write_text("".join(f"{n:09d}.mp4,{n*10},{(n+1)*10}\n" for n in range(4)))
+    publisher.publish()
+    paths = list(publisher.published_paths)
+    selected = recorder._recording_rows_for_files("gate", "main", paths, writer_closed=True)
+    recorder._store_recording_rows("gate", "main", selected)
+    publisher.close()
+    recorder._recover_recording_segments("gate", "main", drain=False)
+    assert not publisher.directory.exists()
+    all_paths = {str(p) for p in paths}
+    with patch.object(recorder, "_file_verdict", return_value="unknown") as verdict:
+        assert recorder._unsettled_recording_timings(selected) == dict.fromkeys(all_paths, publisher.generation)
+    verdict.assert_called_once_with(publisher.owner)
+    with patch.object(recorder, "_index_connection", side_effect=sqlite3.OperationalError("busy")):
+        assert recorder._unsettled_recording_timings(selected) == {path: path for path in all_paths}
+    assert recorder._unsettled_recording_timings(selected) == {str(p): str(p) for p in paths[-2:]}
+
+
+def test_live_generation_keeps_its_confirmed_prefix_eligible_during_a_late_correction(tmp_path):
+    publisher = SegmentPublisher.start(tmp_path)
+    publisher.correct = Mock()
+    try:
+        for cut in range(8):
+            _stage_cut(publisher, cut)
+        publisher.journal.write_text("".join(
+            f"{n:09d}.mp4,{n*10 + (1 if n == 4 else 0)},{(n+1)*10}\n" for n in range(8)
+        ))
+        publisher.publish()
+        assert publisher.settled_sequence_limit() == 4
+        with publisher.timing_lock:
+            assert publisher.settled_sequence_limit() == 0
+        publisher.correct.side_effect = OSError("busy")
+        with pytest.raises(OSError, match="busy"):
+            publisher.drain_timings()
+        assert publisher.settled_sequence_limit() == 4
+        publisher.correct.side_effect = None
+        publisher.drain_timings()
+        assert publisher.settled_sequence_limit() == 6
+    finally:
+        publisher.close()
+
+
+def _timing_budget_pass(recorder, now, budget):
+    # Exercise the file cap independently from each one-byte pressure target.
+    return recorder.retention._apply_plan(
+        {
+            "policy": {"cleanup_batch_files": 1 if budget == "age" else 100},
+            "per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}],
+        },
+        apply=True, now_epoch=now, quota_reclaim_bytes=int(budget == "quota"),
+        planned_reclaim_bytes=1, free_reclaim_by_location={"default": 1} if budget == "free" else {},
+    )
+
+
+@pytest.mark.parametrize("budget", ["age", "quota", "free"])
+@pytest.mark.parametrize("reason", ["final_probe", "changed_range"])
+def test_deferred_cut_leaves_its_settled_sibling_eligible_next_pass(tmp_path, budget, reason):
+    recorder = Recorder("ffmpeg", tmp_path)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True)
+    now = 1_800_000_000
+    cutoff = now - (7 * 86400 if budget == "age" else 300)
+    publisher = SegmentPublisher.start(root)
+    try:
+        for cut in (0, 1):
+            _stage_cut(publisher, cut)
+        publisher.journal.write_text("000000000.mp4,0,10\n000000001.mp4,10,20\n")
+        with patch("time.time", return_value=cutoff - 60):
+            publisher.publish()
+        first, second = publisher.published_paths
+        publisher.cleanup()
+    finally:
+        publisher.close()
+    rows = recorder._recording_rows_for_files("gate", "main", [first, second], writer_closed=True)
+    recorder._store_recording_rows("gate", "main", rows)
+    if reason == "final_probe":
+        recorder._queue_closed_recordings("gate", "main", [first])
+
+    select = recorder.retention._candidates
+
+    def race(*args, **kwargs):
+        candidates = select(*args, **kwargs)
+        assert [row["path"] for row in candidates] == [str(first)]
+        if reason == "changed_range":
+            # Its timing changed since selection, though it remains expired.
+            with recorder._index_connection() as db:
+                db.execute(
+                    "UPDATE recordings SET end_epoch=end_epoch+1, duration_seconds=duration_seconds+1 WHERE path=?",
+                    (str(first),),
+                )
+        return candidates
+
+    with patch.object(recorder.retention, "_candidates", side_effect=race):
+        result = _timing_budget_pass(recorder, now, budget)
+    assert result["protected_files"] == 1 and result["deleted_files"] == 0
+    assert first.exists() and second.exists()
+    assert _timing_budget_pass(recorder, now, budget)["deleted_files"] == 1
+    assert first.exists() and not second.exists()
+
+    if reason == "final_probe":
+        with (
+            patch.object(recorder, "_probe_recording", return_value=(10.0, "")),
+            patch("survng.app.recording_process.index.mp4_playback_metadata", return_value=("", 10.0)),
+        ):
+            recorder._resume_final_index()
+    assert _timing_budget_pass(recorder, now, budget)["deleted_files"] == 1
+    assert not first.exists()
+
+
+@pytest.mark.parametrize("budget", ["age", "quota", "free"])
+def test_deferred_timing_generations_do_not_consume_the_cleanup_budget(tmp_path, budget):
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True)
+    now = 1_800_000_000
+    cutoff = now - (7 * 86400 if budget == "age" else 300)
+    publishers = []
+    paths = []
+    try:
+        for n in range(3):
+            publisher = SegmentPublisher.start(root)
+            publishers.append(publisher)
+            _stage_cut(publisher, 0)
+            with patch("time.time", return_value=cutoff - 60 + 10 * n):
+                publisher.publish()
+            paths.append(publisher.published_paths[-1])
+        publishers[-1].cleanup()
+        rows = recorder._recording_rows_for_files("gate", "main", paths, writer_closed=True)
+        recorder._store_recording_rows("gate", "main", rows)
+
+        for _ in range(2):
+            result = _timing_budget_pass(recorder, now, budget)
+            assert result["protected_files"] == 1
+            assert result["selected_files"] == result["deleted_files"] == 0
+        assert _timing_budget_pass(recorder, now, budget)["deleted_files"] == 1
+        assert [p.exists() for p in paths] == [True, True, False]
+        publishers[0].cleanup()
+        assert _timing_budget_pass(recorder, now, budget)["deleted_files"] == 1
+        assert [p.exists() for p in paths] == [False, True, False]
+    finally:
+        for publisher in publishers:
+            publisher.close()
+
+
+def test_legacy_alias_cannot_bypass_unsettled_generated_recording_protection(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True)
+    publisher = SegmentPublisher.start(root)
+    try:
+        _stage_cut(publisher, 0)
+        publisher.publish()
+        target = publisher.published_paths[0]
+        alias = target.parent / "20200101-120000+0000.mp4"
+        alias.symlink_to(target)
+        rows = recorder._recording_rows_for_files("gate", "main", [alias], writer_closed=True)
+        recorder._store_recording_rows("gate", "main", rows)
+        result = recorder.retention._apply_plan(
+            {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
+            apply=True, now_epoch=1_800_000_000, quota_reclaim_bytes=0,
+            planned_reclaim_bytes=1, free_reclaim_by_location={},
+        )
+        assert result["protected_files"] == 1 and target.is_file()
+    finally:
+        publisher.close()

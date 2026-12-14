@@ -91,6 +91,7 @@ class SegmentPublisher:
         self.timing_ready = threading.Event()
         self.timing_lock = threading.Lock()
         self.draining = False
+        self.first_pending_sequence = 0
         self.inbox = directory / "timing-inbox"
         self.batch = directory / "timing-batch"
         self.checkpoint = directory / "tail-queued"
@@ -285,6 +286,8 @@ class SegmentPublisher:
                 if not stat.S_ISREG(marker.lstat().st_mode):
                     raise OSError("unexpected recording timing marker")
             self.closed_starts.append((path, epoch))
+            if not self.draining and not self.timing_ready.is_set():
+                self.first_pending_sequence = sequence
             self.timing_ready.set()
 
     def _checkpointed(self) -> bool:
@@ -312,6 +315,22 @@ class SegmentPublisher:
 
     def _has_timings(self) -> bool:
         return self._timing_directory(self.batch) or self._timing_directory(self.inbox)
+
+    def settled_sequence_limit(self) -> int:
+        """Exclusive upper bound for retention, excluding the final two probes."""
+        if not self.timing_lock.acquire(blocking=False):
+            return 0
+        try:
+            if self.fd < 0:
+                return 0
+            # Each successor is published only after staging its predecessor's
+            # correction. Later cuts cannot change this closed prefix.
+            limit = max(0, self.sequence - 2)
+            if self.draining or self.timing_ready.is_set():
+                limit = min(limit, self.first_pending_sequence)
+            return limit
+        finally:
+            self.timing_lock.release()
 
     def drain_timings(self, limit: int = 16) -> None:
         """Process a bounded slice of a frozen batch, rotating failures behind it."""
