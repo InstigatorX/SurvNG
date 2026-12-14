@@ -301,6 +301,7 @@ class Recorder(RecordingIndexMixin):
             keeper.stage = publisher.directory
             keeper.published_paths = publisher.published_paths
             keeper.closed_starts = publisher.closed_starts
+            keeper.drain_timings = publisher.drain_timings
             keeper.start()
             threading.Thread(
                 target=self._monitor_ffmpeg_stderr,

@@ -61,6 +61,22 @@ restore the matching backup with the application stopped. Never decrement
 a version marker or delete the history to force a downgrade. Older binaries
 that predate the framework cannot enforce this check.
 
+## Recorder rollback
+
+Before switching to a build that predates recorder clock calibration,
+stop recording cleanly with the current build and let final indexing drain.
+Check every recording volume for pending `.survng-*` generation directories
+and the recording index for pending `final-index:*` metadata keys. If any
+remain, keep the matching build and storage available to complete recovery.
+Never delete the lease, CSV or pending timing markers to bypass recovery.
+Older builds cannot reconstruct calibrated names from a generation's initial
+timestamp alone.
+
+Back up the recording index with the matching media. Published filenames
+stay stable for open readers. A closed cut's corrected start is persisted
+in the index and cannot be reconstructed from a filename alone after
+the generation journal has been released.
+
 ## Recording playback soak test
 
 Install the Playwright browser once, then scrub a day that has enough

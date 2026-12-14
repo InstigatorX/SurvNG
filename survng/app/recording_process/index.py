@@ -51,6 +51,7 @@ OPEN_SEGMENT_OVERRUN_SECONDS = 5.0
 # name lands less than 1 s after the earlier video ends; the rest is allowance
 # for a late segment open. A real outage this short cannot be told apart.
 RECORDING_INDEX_HOLE_SECONDS = 1.5
+_GENERATED_STEM = re.compile(r"[0-9]{8}-[0-9]{6}\.[0-9]{6}[+-][0-9]{4}-[0-9a-f]{32}-[0-9]{9,10}")
 RECORDING_PATH_REBASE_BATCH_SIZE = 1000
 # Limit the end-time seek and its small sort to the recent edge. Historical
 # windows may have more data after them than before them.
@@ -995,7 +996,10 @@ class RecordingIndexMixin:
         """Store a closed cut's CSV range without replacing its published name."""
         verdict = self._file_verdict(path)
         if verdict == "confirmed_absent":
-            return  # retention may already have removed this file on recovery
+            # Retention may already have removed both the file and index row.
+            with self._index_connection() as connection:
+                if not connection.execute("SELECT 1 FROM recordings WHERE path = ?", (str(path),)).fetchone():
+                    return
         if verdict != "present":
             raise OSError("recording volume unavailable")
         rows = self._recording_rows_for_files(camera_id, source, [path], writer_closed=True)
@@ -1003,6 +1007,33 @@ class RecordingIndexMixin:
             raise OSError("recording timing correction deferred")
         rows[0].update(start_epoch=start, end_epoch=start + duration, duration_seconds=duration)
         self._store_recording_rows(camera_id, source, rows, closed_timing=True)
+        # Ordinary discovery may skip an identity conflict or lose the
+        # second compare-and-swap. Only acknowledge a committed correction
+        # for this file. A validated probe may supersede the CSV duration.
+        with self._index_connection() as connection:
+            saved = connection.execute(
+                """SELECT 1 FROM recordings WHERE path = ? AND camera_id = ? AND source = ?
+                   AND size_bytes = ? AND modified_at = ? AND start_epoch = ?
+                   AND (validated = 1 OR duration_seconds = ?)
+                   AND end_epoch = start_epoch + duration_seconds""",
+                (str(path), camera_id, source, rows[0]["size_bytes"], rows[0]["modified_at"], start, duration),
+            ).fetchone()
+        if not saved:
+            raise OSError("recording timing update unconfirmed")
+
+    def _drain_segment_timings(self) -> None:
+        # Never hold the recorder lock across storage or database access.
+        with self._lock:
+            keepers = [item[2] for item in self.processes.values()]
+        for keeper in keepers:
+            if self._index_stop.is_set():
+                return
+            drain = getattr(keeper, "drain_timings", None)
+            if drain is not None:
+                try:
+                    drain(limit=16)
+                except (OSError, ValueError, OverflowError, sqlite3.Error):
+                    self._log_index_exception("closed-timing", "Recording timing update deferred")
 
     def _store_recording_rows(
         self, camera_id: str, source: str, rows: list[dict], validate_new: bool = False, *, closed_timing: bool = False,
@@ -1234,6 +1265,7 @@ class RecordingIndexMixin:
         next_snapshot_size_migration = 0.0
         while not self._index_stop.is_set():
             try:
+                self._drain_segment_timings()
                 now = time.monotonic()
                 if (
                     self._migrate_snapshot_sizes is not None
@@ -2241,6 +2273,14 @@ class RecordingIndexMixin:
         later = self._bound_recording_availability(dict(following))
         if float(later["start_epoch"]) - video_end > RECORDING_INDEX_HOLE_SECONDS:
             return None
+        # A closed cut whose muxer start is later than its provisional
+        # filename has a known discontinuity. Do not supply a future frame
+        # to recorded detection via the legacy late-filename tolerance.
+        later_path = Path(str(later["path"]))
+        if _GENERATED_STEM.fullmatch(later_path.stem):
+            provisional = self.recording_start_epoch(later_path)
+            if provisional is not None and float(later["start_epoch"]) > provisional + 1e-6:
+                return None
         if self._file_verdict(str(later["path"])) != "present":
             return None
         return later
@@ -2305,7 +2345,7 @@ class RecordingIndexMixin:
 
     def recording_start_epoch(self, path: Path) -> float | None:
         try:
-            if re.fullmatch(r"[0-9]{8}-[0-9]{6}\.[0-9]{6}[+-][0-9]{4}-[0-9a-f]{32}-[0-9]{9,10}", path.stem):
+            if _GENERATED_STEM.fullmatch(path.stem):
                 return datetime.strptime(path.stem[:27], "%Y%m%d-%H%M%S.%f%z").timestamp()
             value = datetime.strptime(path.stem, "%Y%m%d-%H%M%S%z")
             return value.timestamp()

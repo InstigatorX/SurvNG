@@ -536,7 +536,7 @@ def _stage_cut(publisher: SegmentPublisher, cut: int) -> Path:
     return path
 
 
-@pytest.mark.parametrize("jump", [1.4, 3.5, -0.4])
+@pytest.mark.parametrize("jump", [1.4323, 3.5, -0.4])
 @pytest.mark.parametrize("recover", [False, True])
 def test_closed_cut_uses_its_own_start_and_keeps_its_path(tmp_path, jump, recover):
     recorder = Recorder("ffmpeg", tmp_path)
@@ -569,6 +569,7 @@ def test_closed_cut_uses_its_own_start_and_keeps_its_path(tmp_path, jump, recove
             _opened, closed = recorder._find_open_segment("gate", "main", anchor + 20)
             assert closed[0] == provisional
             assert closed[1] - anchor == pytest.approx(8 + jump, abs=1e-6)
+            recorder._drain_segment_timings()
         # Both delayed discovery and a final probe carry the filename time.
         recorder._store_recording_rows("gate", "main", initial)
         initial[-1].update(validated=True, duration_seconds=9.0, end_epoch=anchor + 17)
@@ -583,7 +584,12 @@ def test_closed_cut_uses_its_own_start_and_keeps_its_path(tmp_path, jump, recove
         if jump > 0:
             assert len(groups) == 2 and len(gaps) == 1
             assert gaps[0]["duration_seconds"] == pytest.approx(jump, abs=1e-6)
-            assert restarted.recording_at("gate", anchor + 8 + jump / 2) is None
+            midpoint = anchor + 8 + jump / 2
+            assert restarted.recording_at("gate", midpoint) is None
+            # Detection also consults a 1.5 s bridge for rounded legacy
+            # names. A measured muxer gap must never supply a future frame.
+            with patch("survng.app.recording_process.index.mp4_playback_metadata", return_value=("", 8)):
+                assert restarted.recording_for_index_hole("gate", midpoint) is None
         else:
             assert len(groups) == 1 and not gaps
         epoch = anchor + 8 + jump + 1
@@ -706,3 +712,82 @@ def test_muxer_gap_precedes_the_cut_in_real_playback_and_export(tmp_path):
     groups, gaps = MediaExportManager._continuous_groups(rows, origin, origin + 9)
     assert [len(g) for g in groups] == [1, 3]
     assert gaps[0]["duration_seconds"] == pytest.approx(1.6, abs=.001)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_timing_write_failure_does_not_block_other_cuts_or_expire_work(tmp_path, restart):
+    recorder = Recorder("ffmpeg", tmp_path)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True)
+    publisher = SegmentPublisher.start(root)
+    publisher.correct = lambda *args: recorder._store_segment_timing("gate", "main", *args)
+    recorder.processes["gate", "main"] = (Mock(), threading.Event(), publisher)
+    try:
+        with patch.object(recorder, "_store_segment_timing", side_effect=sqlite3.OperationalError("busy")) as store:
+            for cut in range(70):
+                _stage_cut(publisher, cut)
+                if cut:
+                    with publisher.journal.open("a") as stream:
+                        begin = (cut - 1) * 10 + (1.4323 if cut == 2 else 0)
+                        stream.write(f"{cut-1:09d}.mp4,{begin},{cut*10}\n")
+                publisher.publish()
+                assert publisher.sequence == cut + 1
+                if cut in (2, 3, 69):
+                    recorder._drain_segment_timings()
+            assert store.call_count == 3
+        assert len(list(root.glob("????-??-??/??/*.mp4"))) == 70
+        assert not list(publisher.directory.glob("*.mp4"))
+        if restart:
+            publisher.close()
+            recorder = Recorder("ffmpeg", tmp_path)
+            recorder._recover_recording_segments("gate", "main")
+            assert not publisher.directory.exists()
+        else:
+            recorder._drain_segment_timings()  # no new media to trigger the retry
+        (row,) = recorder.recording_rows("gate")
+        assert row["start_epoch"] - publisher.anchor == pytest.approx(11.4323, abs=1e-6)
+    finally:
+        publisher.close()
+
+
+@pytest.mark.parametrize("race", ["volume_unknown", "identity_changed"])
+def test_unconfirmed_compare_and_swap_preserves_correction_for_recovery(tmp_path, race):
+    recorder = Recorder("ffmpeg", tmp_path)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True)
+    publisher = SegmentPublisher.start(root)
+    _stage_cut(publisher, 0)
+    _stage_cut(publisher, 1)
+    publisher.journal.write_text("000000000.mp4,0,8\n000000001.mp4,10,16\n")
+    publisher.publish()
+    path = publisher.published_paths[-1]
+    stale = recorder._recording_rows_for_files("gate", "main", [path])
+    stale[0].update(validated=True)
+    recorder._store_recording_rows("gate", "main", stale)
+    path.write_bytes(b"finalized video")
+    publisher.close()
+    real_verdict = recorder._file_verdict
+    attempts = 0
+
+    def interrupt_retry(candidate):
+        nonlocal attempts
+        if candidate == path:
+            attempts += 1
+            if attempts == 2:
+                if race == "volume_unknown":
+                    return "unavailable"
+                # Change the indexed identity between reading the conflict
+                # and retrying the conditional update.
+                with recorder._index_connection() as conn:
+                    conn.execute("update recordings set size_bytes = size_bytes + 1")
+        return real_verdict(candidate)
+
+    with patch.object(recorder, "_file_verdict", side_effect=interrupt_retry):
+        recorder._recover_recording_segments("gate", "main")
+    assert attempts >= 2
+    assert publisher.owner.exists() and publisher.journal.exists()
+    recorder._recover_recording_segments("gate", "main")
+    assert not publisher.directory.exists()
+    (row,) = recorder.recording_rows("gate")
+    assert row["start_epoch"] - publisher.anchor == pytest.approx(10, abs=1e-6)
+    assert row["size_bytes"] == path.stat().st_size
