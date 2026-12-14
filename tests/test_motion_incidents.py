@@ -2054,6 +2054,87 @@ def test_refinement_timeout_identifies_job_and_stage(caplog):
         assert service.wait_stopped(2)
 
 
+@pytest.mark.parametrize("retry_off", [True, False])
+def test_late_refinement_exit_drains_once_at_original_off_cutoff(
+    recovery_store, retry_off, tmp_path, monkeypatch,
+):
+    from survng.app.camera_lifecycle import DetectionShutdownIncomplete
+    from survng.app.config import CameraConfig
+    from survng.app.evidence_work import report_evidence_stage
+    from tests.test_camera_worker import make_worker
+
+    camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
+    worker = make_worker(camera, tmp_path)
+    service = worker.motion_incidents
+    service.refinement_store = recovery_store
+    completion = Mock()
+    service.set_refinement_completion_handler(completion)
+    job_id = _enqueue_recovery(recovery_store, _recovery_job(existing_event_id=42))
+    entered, release = threading.Event(), threading.Event()
+
+    def refine(*args, **kwargs):
+        assert kwargs["existing_event_id"] == 42
+        if not entered.is_set():
+            report_evidence_stage("inference")
+            entered.set()
+            assert release.wait(3)
+        return MotionDecisionOutcome(42, "", False)
+
+    service.decision_processor.refine = Mock(side_effect=refine)
+    service.start_drain = Mock(wraps=service.start_drain)
+    monkeypatch.setattr(worker.capture, "start", lambda: True)
+    monkeypatch.setattr(worker.onvif, "start", lambda: None)
+    worker.lifecycle.start()
+    try:
+        assert entered.wait(2)
+        owner = service._refinement_thread
+        before_off = time.time()
+        with monkeypatch.context() as joining:
+            joining.setattr("survng.app.camera_lifecycle.MOTION_THREAD_STOP_TIMEOUT_SECONDS", 0.05)
+            with pytest.raises(DetectionShutdownIncomplete):
+                worker.set_detection_enabled(False)
+        after_off = time.time()
+        assert worker.lifecycle.runtime_status()["detection_cleanup_required"]
+        assert not worker.runtime_state.detection_enabled
+        assert not worker._stop.is_set()
+        assert owner.is_alive()
+        assert _recovery_row(recovery_store, job_id)["state"] == "running"
+        if not retry_off:
+            worker.lifecycle.reap_detection_stop()
+        service.start_drain.assert_not_called()
+        release.set()
+        owner.join(2)
+        assert not owner.is_alive()
+        row = _recovery_row(recovery_store, job_id)
+        assert row["state"] == "queued" and row["last_error"] == "detection_stopped"
+        assert row["attempts"] == 0 and row["lease_owner"] == "" and row["lease_expires_at"] is None
+        completion.assert_not_called()
+
+        if retry_off:
+            worker.set_detection_enabled(False)
+        else:
+            worker.lifecycle.reap_detection_stop()
+        service.start_drain.assert_called_once()
+        assert before_off <= service.start_drain.call_args.args[0] <= after_off
+        assert not worker.lifecycle.runtime_status()["detection_cleanup_required"]
+        assert not worker.runtime_state.detection_enabled
+        worker.set_detection_enabled(False)
+        worker.lifecycle.reap_detection_stop()
+        service.start_drain.assert_called_once()
+        deadline = time.monotonic() + 2
+        while recovery_store.pending_detection_job_ids("gate") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        row = _recovery_row(recovery_store, job_id)
+        assert row["state"] == "completed" and row["event_id"] == 42
+        assert row["attempts"] == 1 and row["lease_owner"] == ""
+        assert service.decision_processor.refine.call_count == 2
+        completion.assert_called_once()
+    finally:
+        release.set()
+        worker.stop()
+        assert not worker.motion_runtime.active_workers()
+
+
 @pytest.mark.parametrize("drain_seconds", [0, 30])
 def test_detection_off_worker_survives_drain_for_explicit_recorded_review(drain_seconds):
     service, decision = _queued_service()

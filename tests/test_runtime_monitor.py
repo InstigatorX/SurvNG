@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -159,6 +160,17 @@ def test_operational_collector_handles_one_detector_worker_counter_reset() -> No
 
 
 class ApplicationRuntimeMonitorTest(unittest.TestCase):
+    def test_periodic_reap_runs_independently_of_status_clients(self) -> None:
+        reaped = threading.Event()
+        monitor, *_ = runtime_monitor()
+        monitor._reap_detection_stops = reaped.set
+        monitor.start()
+        try:
+            self.assertTrue(reaped.wait(1.0))
+        finally:
+            monitor.stop()
+        self.assertFalse(monitor.running)
+
     def test_monitor_owns_periodic_telemetry_and_stops_cleanly(self) -> None:
         status = {
             "id": "gate",
