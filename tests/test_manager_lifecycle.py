@@ -773,6 +773,31 @@ class ManagerLifecycleTest(unittest.TestCase):
             change.result(timeout=1)
             self.assertTrue(replaced.is_set())
 
+    def test_automatic_drain_waits_for_reconfiguration_without_blocking_monitor(self) -> None:
+        manager = manager_with_mocks()
+        reap = manager.workers["gate"].lifecycle.reap_detection_stop
+        entered, release = threading.Event(), threading.Event()
+
+        def replace(*args, **kwargs):
+            entered.set()
+            assert release.wait(2)
+
+        manager.inference.reconfigure_roles.side_effect = replace
+        with ThreadPoolExecutor(2) as pool:
+            change = pool.submit(manager.reconfigure_inference, manager.config.detector, {"face"})
+            try:
+                self.assertTrue(entered.wait(1))
+                pool.submit(manager._reap_detection_stops).result(timeout=0.5)
+                reap.assert_not_called()
+            finally:
+                release.set()
+            change.result(timeout=1)
+        manager._reap_detection_stops()
+        reap.assert_called_once_with()
+        manager._stopping = True
+        manager._reap_detection_stops()
+        reap.assert_called_once_with()
+
     def test_inference_reconfiguration_keeps_camera_capture_running(self) -> None:
         manager = manager_with_mocks()
         manager.detector.config = manager.config.detector

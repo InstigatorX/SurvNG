@@ -811,9 +811,17 @@ class AppManager:
             yield camera
 
     def _reap_detection_stops(self) -> None:
-        if not self._stopping:
-            for worker in tuple(self.workers.values()):
+        # Skip this poll during replacement or shutdown. In particular, the
+        # shutdown owner can be waiting for this monitor thread to exit.
+        if not self._lifecycle_lock.acquire(blocking=False):
+            return
+        try:
+            if self._stopping or self._closed:
+                return
+            for worker in self.workers.values():
                 worker.lifecycle.reap_detection_stop()
+        finally:
+            self._lifecycle_lock.release()
 
     def recording_enabled(self, camera_id: str) -> bool:
         return self.camera_controls.recording_enabled(camera_id)
