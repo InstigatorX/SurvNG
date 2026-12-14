@@ -329,6 +329,23 @@ def test_recorder_checks_only_candidate_references_and_fresh_leases(tmp_path: Pa
     assert selected() == [paths[0], paths[258]]
 
 
+def test_playback_leases_do_not_mutate_borrowed_incident_protection(tmp_path: Path) -> None:
+    from survng.app.recorder import Recorder
+
+    clip = str(tmp_path / "recordings" / "leased.mp4")
+    references: set[str] = set()
+    recorder = Recorder(
+        "ffmpeg", tmp_path,
+        protected_recording_paths=lambda: references,
+        protected_recording_subset=lambda paths: references,
+    )
+    recorder._playback_leases[clip] = float("inf")
+    assert recorder._protected_recording_subset({clip}) == {clip}
+    recorder._playback_leases.clear()
+    assert recorder._protected_recording_subset({clip}) == set()
+    assert references == set()
+
+
 def test_idle_snapshot_pass_skips_ranking_but_expired_asset_still_qualifies(tmp_path, monkeypatch):
     store = EventStore(tmp_path)
     with store._connect() as conn:
