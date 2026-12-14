@@ -906,18 +906,24 @@ class TelemetryStore:
 
     def enforce_diagnostic_budget(self) -> int:
         """Bound logical diagnostic payload storage, oldest samples first."""
+        # SQLite 3.43+ can read the encoded size from the record header
+        # without fetching the overflow pages of each retained JSON payload.
+        size_sql = (
+            "octet_length(payload_json)" if sqlite3.sqlite_version_info >= (3, 43, 0)
+            else "length(cast(payload_json as blob))"
+        )
         budget = max(0, int(self.retention.diagnostic_budget_bytes))
         removed = 0
         with self._lock, self._connect() as conn:
             total = int(
                 conn.execute(
-                    "select coalesce(sum(length(payload_json)),0) from diagnostic_samples"
+                    f"select coalesce(sum({size_sql}),0) from diagnostic_samples"
                 ).fetchone()[0]
                 or 0
             )
             while total > budget:
                 rows = conn.execute(
-                    "select session_id,sampled_at,length(payload_json) as bytes "
+                    f"select session_id,sampled_at,{size_sql} as bytes "
                     "from diagnostic_samples order by sampled_at limit 500"
                 ).fetchall()
                 if not rows:
