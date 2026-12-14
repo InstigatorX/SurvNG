@@ -230,6 +230,28 @@ def test_detection_change_rolls_back_when_onvif_start_fails() -> None:
     owned.motion_runtime.request_stop.assert_called_once_with()
     owned.motion_runtime.wait_stopped.assert_called_once()
     assert not owned.state.stop_event.is_set()
+    initial, restored = owned.motion_runtime.start_drain.call_args_list
+    assert initial.args == restored.args
+    assert not service.runtime_status()["detection_cleanup_required"]
+    service.set_detection_enabled(False)
+    assert owned.motion_runtime.start_drain.call_count == 2
+
+
+def test_failed_drain_restoration_after_enable_can_retry_off() -> None:
+    service, owned = _service()
+    service.start()
+    service.set_detection_enabled(False)
+    owned.motion_runtime.start_drain.side_effect = [RuntimeError("handoff failed"), None]
+    owned.onvif.start.side_effect = RuntimeError("subscription failed")
+
+    with pytest.raises(RuntimeError, match="subscription failed"):
+        service.set_detection_enabled(True)
+    assert not owned.state.detection_enabled
+    assert service.runtime_status()["detection_cleanup_required"]
+    service.set_detection_enabled(False)
+    initial, failed, restored = owned.motion_runtime.start_drain.call_args_list
+    assert initial.args == failed.args == restored.args
+    assert not service.runtime_status()["detection_cleanup_required"]
 
 
 def test_detection_disable_timeout_keeps_admission_closed_and_can_retry() -> None:

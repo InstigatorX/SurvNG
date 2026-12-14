@@ -333,6 +333,7 @@ class MotionIncidentService:
         self._refinement_accepting = False
         self._drain_deadline: float | None = None
         self._drain_cutoff: float | None = None
+        self._last_drain: tuple[float, float] | None = None
         self._refinements_queued = 0
         self._refinements_completed = 0
         self._refinements_coalesced = 0
@@ -471,8 +472,14 @@ class MotionIncidentService:
             if self._refinement_thread is not None and self._refinement_thread.is_alive():
                 return False
             self._pending_scene_discovery = None
-            self._drain_deadline = time.monotonic() + max(0.0, float(seconds))
             self._drain_cutoff = float(cutoff_epoch)
+            deadline = time.monotonic() + max(0.0, float(seconds))
+            # Retrying the same OFF after a failed enable must not renew
+            # the time budget when the recorded worker changes hands.
+            if self._last_drain is not None and self._last_drain[0] == self._drain_cutoff:
+                deadline = min(deadline, self._last_drain[1])
+            self._drain_deadline = deadline
+            self._last_drain = (self._drain_cutoff, deadline)
         LOGGER.info("finishing pending detection work for %s after detection turned off", self.camera_id)
         self.start(threading.Event())
         return True
