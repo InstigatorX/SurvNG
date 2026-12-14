@@ -69,12 +69,25 @@ Check every recording volume for pending `.survng-*` generation directories
 and the recording index for pending `final-index:*` metadata keys. If any
 remain, keep the matching build and storage available to complete recovery.
 Never delete the lease, CSV or pending timing markers to bypass recovery.
-For an interrupted process, `tail-queued` marks a checkpointed tail.
-The index worker drains `timing-batch` and moves failures back to
-`timing-inbox` alongside new work. A pending marker survives a process
-restart. This is not a guarantee against power loss or storage failure.
 Older builds cannot reconstruct calibrated names from a generation's initial
 timestamp alone.
+
+For an interrupted process, `tail-queued` marks a checkpointed tail.
+The index worker drains `timing-batch` and moves failures back to
+`timing-inbox` alongside new work. Markers survive a process restart.
+Power loss and storage failure still require a recoverable backup.
+
+Startup, the watchdog and publisher exit defer timing corrections to
+index maintenance. Each pass attempts up to 16 corrections per generation
+and starts no further work in that batch after 250 ms. An individual
+storage or database operation can take longer. Recovery rotates through
+one pending camera stream per pass. Several abandoned generations for
+that stream each get a batch, so total pass time can grow with their count.
+
+A standalone `Recorder` without index maintenance checkpoints its tail on
+`stop()` but can leave corrections pending. Run the matching indexer with
+the affected cameras configured, even if recording is disabled, and verify
+the pending directories and metadata keys have cleared before rollback.
 
 Back up the recording index with the matching media. Published filenames
 stay stable for open readers. A closed cut's corrected start is persisted
