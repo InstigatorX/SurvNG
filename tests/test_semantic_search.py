@@ -420,6 +420,94 @@ class SemanticIndexTest(unittest.TestCase):
         self.assertEqual(status["rows"], 1)
         self.assertEqual(status["delta_rows"], 1)
 
+    def test_deletes_in_other_generations_leave_live_deltas_and_observations_intact(self) -> None:
+        other = SemanticModelIdentity("test", "model-a", "prep-b", 3)
+        frame = SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp")
+        scene = SemanticEvidence(1, "gate", "now", "object_crop", "crop", "scene.webp",
+                                 observation_id="observation")
+        self.index.upsert([frame], [[0, 0, 1]], other)
+        self.index.upsert([scene], [[1, 0, 0]], self.identity)
+        self.index.warm_search_cache(self.identity)
+        self.index.upsert([scene], [[0, 1, 0]], self.identity)
+        listener = Mock()
+        self.index.add_write_listener(listener)
+        with patch.object(
+            self.index, "_build_vector_cache_locked", wraps=self.index._build_vector_cache_locked,
+        ) as build:
+            self.assertEqual(self.index.delete_event(1, expected_event={"id": 1}), 1)
+            listener.assert_called_once_with(None, frozenset({1}))
+            self.index.warm_search_cache(self.identity)
+            self.assertEqual(self.index.search([0, 1, 0], self.identity)[0].score, 1.0)
+            build.assert_not_called()
+            self.assertEqual(self.index.delete_event(1, expected_event={"id": 1}, include_observations=True), 1)
+            self.assertEqual(self.index.search([0, 1, 0], self.identity), [])
+            build.assert_called_once()
+
+    def test_forced_rebuild_uses_committed_writes_without_scanning_between_them(self) -> None:
+        frame = SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp")
+        crop = SemanticEvidence(2, "gate", "now", "object_crop", "crop", "two.webp")
+        self.index.upsert([frame, crop], [[1, 0, 0], [0, 0, 1]], self.identity)
+        self.index.warm_search_cache(self.identity)
+        with patch.object(self.index, "_generation_signature", wraps=self.index._generation_signature) as scan:
+            self.assertEqual(self.index.delete_generation_source(self.identity, "object_crop"), 1)
+            self.index.upsert([frame], [[0, 1, 0]], self.identity)
+            scan.assert_not_called()
+        hits = self.index.search([0, 1, 0], self.identity)
+        self.assertEqual([(hit.event_id, hit.score) for hit in hits], [(1, 1.0)])
+
+    def test_delete_invalidates_a_generation_loaded_during_its_transaction(self) -> None:
+        from contextlib import contextmanager
+
+        other = SemanticModelIdentity("test", "model-b", "prep-a", 3)
+        frame = SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp")
+        self.index.upsert([frame], [[1, 0, 0]], other)
+        self.index.warm_search_cache(self.identity)
+        connect = self.index._connect
+
+        @contextmanager
+        def switch_before_commit():
+            with connect() as connection:
+                yield connection
+                with patch.object(self.index, "_connect", connect):
+                    self.index.warm_search_cache(other)
+                    self.assertEqual(self.index.search_cache_status(other)["rows"], 1)
+
+        with patch.object(self.index, "_connect", switch_before_commit):
+            self.assertEqual(self.index.delete_event(1), 1)
+        self.index.warm_search_cache(other)
+        status = self.index.search_cache_status(other)
+        self.assertEqual(status["rows"], 0)
+        self.assertEqual(status["build_counts"], {"cold": 1, "generation": 1, "forced": 1})
+        self.assertEqual(status["last_build"]["reason"], "forced")
+        for phase in ("signature_ms", "ids_ms", "vector_fetch_ms", "materialize_ms"):
+            self.assertGreaterEqual(status["last_build"][phase], 0)
+
+    def test_receipt_only_write_does_not_mask_an_external_insert(self) -> None:
+        self.index.warm_search_cache(self.identity)
+        other = SemanticIndex(self.database_path)
+        frame = SemanticEvidence(2, "gate", "now", "full_frame", "frame", "two.webp")
+        other.upsert([frame], [[1, 0, 0]], self.identity)
+        self.index.upsert([], [], self.identity, expected_event={"id": 1}, projection_receipt={"plan_key": "p"})
+        hits = self.index.search([1, 0, 0], self.identity)
+        self.assertEqual([hit.event_id for hit in hits], [2])
+        self.assertEqual(self.index.search_cache_status()["build_counts"], {"cold": 1, "signature": 1})
+
+    def test_live_delta_does_not_mask_an_external_insert(self) -> None:
+        other = SemanticIndex(self.database_path)
+        frame = SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp")
+        second = SemanticEvidence(2, "gate", "now", "full_frame", "frame", "two.webp")
+        self.index.warm_search_cache(self.identity)
+        other.upsert([second], [[1, 0, 0]], self.identity)
+        self.index.upsert([frame], [[0, 1, 0]], self.identity)
+        hits = self.index.search([1, 0, 0], self.identity)
+        self.assertEqual([hit.event_id for hit in hits], [2, 1])
+        # Removing and reinserting a different event leaves the count unchanged.
+        other.delete_event(2)
+        other.upsert([second], [[0, 0, 1]], self.identity)
+        self.index.upsert([frame], [[1, 0, 0]], self.identity)
+        hits = self.index.search([0, 0, 1], self.identity)
+        self.assertEqual([hit.event_id for hit in hits], [2, 1])
+
     def test_external_retention_delete_rebuilds_the_vector_cache(self) -> None:
         evidence = [
             SemanticEvidence(1, "gate", "now", "full_frame", "frame", "one.webp"),
