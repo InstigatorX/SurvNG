@@ -723,7 +723,9 @@ def test_turning_detection_back_on_preempts_a_drain_and_keeps_its_work() -> None
         for job in service.refinement_store._jobs.values():
             job["available_at"] = time.monotonic() + 30.0
 
-    assert service.start_drain(time.time())
+    cutoff = time.time()
+    assert service.start_drain(cutoff)
+    original_deadline = service._drain_deadline
     deadline = time.monotonic() + 1.0
     while service.drain_cutoff() is None and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -742,6 +744,15 @@ def test_turning_detection_back_on_preempts_a_drain_and_keeps_its_work() -> None
         assert service.wait_stopped(1.0)
     decision.refine.assert_not_called()
     assert service.status()["refinement_queue_depth"] == 1
+
+    # A failed enable hands the same work back with only its unused time.
+    assert service.start_drain(cutoff)
+    try:
+        assert original_deadline is not None
+        assert service._drain_deadline == original_deadline
+        assert not service._refinement_worker_accepting()
+    finally:
+        assert service.stop_drain(2.0)
 
 
 def test_live_probe_miss_does_not_queue_recorded_refinement() -> None:

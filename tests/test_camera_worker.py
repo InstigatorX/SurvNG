@@ -1033,6 +1033,12 @@ class CameraWorkerTest(unittest.TestCase):
                         remember.assert_not_called()
                         align.assert_not_called()
                     self.assertFalse(worker.motion_analysis.frames)
+                    with patch.object(worker.onvif, "start", side_effect=RuntimeError("subscription failed")):
+                        with self.assertRaisesRegex(RuntimeError, "subscription failed"):
+                            worker.lifecycle.set_detection_enabled(True)
+                    self.assertEqual(worker.motion_runtime.active_workers(), ["motion refinement"])
+                    self.assertFalse(worker.motion_incidents._refinement_worker_accepting())
+                    self.assertFalse(worker.runtime_state.detection_enabled)
                     worker.lifecycle.set_detection_enabled(True)
                     self.assertTrue(worker.motion_analysis.running())
                     worker._capture_frame(frame)
