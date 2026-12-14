@@ -37,7 +37,7 @@ import threading
 import time
 from datetime import datetime, time as clock_time, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Literal, Sequence
 
 from .config import DatabaseRetentionConfig
 from .incident_utils import event_snapshot_path
@@ -53,7 +53,13 @@ MAX_WAIT_SECONDS = 900.0
 # it) is skipped, so the job does not run twice in a row.
 MIN_RUN_GAP_SECONDS = 3600.0
 BATCH_ROWS = 500
+# Each sample also rechecks its links and deletes dependent rows under
+# the shared writer. Bound that work separately from the other stages.
+SAMPLE_BATCH_ROWS = 250
 SCAN_ROWS = 5000
+# Acquisition eligibility may probe several separate indexes per row.
+# Release the read snapshot sooner on sparse, cold or heavily linked pages.
+ACQUISITION_SCAN_ROWS = 1000
 BATCH_PAUSE_SECONDS = 0.05
 STEPS = (
     "candidate_jobs",
@@ -454,11 +460,12 @@ class DatabaseRetention:
 
     def _referenced_decisions(self) -> set[str]:
         """Preselect decisions already named by an event or candidate."""
+        # The set already deduplicates. Avoid also building a SQLite temp tree.
         with self._events._connect() as conn:
             return {str(row[0]) for row in conn.execute(
                 "select decision_id from scene_event_establishment "
-                "union select decision_id from scene_candidate_admissions "
-                "union select decision_id from scene_candidate_jobs where decision_id is not null"
+                "union all select decision_id from scene_candidate_admissions "
+                "union all select decision_id from scene_candidate_jobs where decision_id is not null"
             )}
 
     def _activity_decisions(
@@ -502,23 +509,40 @@ class DatabaseRetention:
             if float(rows[-1][3]) >= newest:
                 return
 
+    def _acquisition_cameras(
+        self, table: Literal["acquired_samples", "acquired_observations"],
+    ) -> list[str]:
+        # Seek to each new camera prefix in the time index. DISTINCT walks
+        # every retained row without statistics. Include retired cameras in one snapshot.
+        cameras = []
+        with self._events._connect() as conn:
+            conn.execute("begin")
+            key = conn.execute(f"select min(camera_id) from {table}").fetchone()[0]
+            while key is not None:
+                self._check_stop()
+                cameras.append(str(key))
+                key = conn.execute(
+                    f"select min(camera_id) from {table} where camera_id > ?", (key,),
+                ).fetchone()[0]
+        return cameras
+
     def _acquired_samples(
         self, step: dict[str, int], cutoffs: dict[str, float], dry: bool,
     ) -> None:
         unlinked = (
-            "not exists(select 1 from acquired_sample_events e where e.sample_id=s.id) "
+            "not exists(select 1 from scene_decision_samples d where d.sample_id=s.id) "
+            "and not exists(select 1 from acquired_sample_events e where e.sample_id=s.id) "
             "and not exists(select 1 from acquired_sample_episodes p where p.sample_id=s.id) "
-            "and not exists(select 1 from scene_candidate_seeds c where c.sample_id=s.id) "
-            "and not exists(select 1 from scene_decision_samples d where d.sample_id=s.id)"
+            "and not exists(select 1 from scene_candidate_seeds c where c.sample_id=s.id)"
         )
         empty = "not exists(select 1 from acquired_sample_observations o where o.sample_id=s.id)"
         # Empty live-discovery frames expire on the short schedule, everything
         # else on the activity schedule.
         due = (
-            f"((s.captured_epoch < ? and s.source='live_discovery' and s.status='complete' "
-            f"and {empty}) or s.captured_epoch < ?)"
+            f"(s.captured_epoch < ? or (s.captured_epoch < ? and s.source='live_discovery' "
+            f"and s.status='complete' and {empty}))"
         )
-        due_args = (cutoffs["empty"], cutoffs["activity"])
+        due_args = (cutoffs["activity"], cutoffs["empty"])
         newest = max(cutoffs["empty"], cutoffs["activity"])
 
         def delete_sample_batch(conn: MainDatabaseConnection, batch: Sequence[str]) -> int:
@@ -545,21 +569,23 @@ class DatabaseRetention:
         # Use row-value cursors matching the time/id indexes here and below.
         # An equivalent OR predicate with bound parameters can rescan every
         # preceding page when a dry run or retained links keep the rows.
-        with self._events._connect() as conn:
-            cameras = [str(row[0]) for row in conn.execute(
-                "select distinct camera_id from acquired_samples"
-            )]
+        page_size = min(SCAN_ROWS, ACQUISITION_SCAN_ROWS)
+        cameras = self._acquisition_cameras("acquired_samples")
         for camera_id in cameras:
             last_epoch, last_id = -1.0, ""
             while True:
                 self._check_stop()
                 with self._events._connect() as conn:
                     rows = conn.execute(
-                        f"select s.id, s.captured_epoch, ({due} and {unlinked}) as prunable "
+                        # SQLite evaluates both sides of a projected AND. A
+                        # CASE guard stops at the first retained link without
+                        # dropping the row needed to advance the page cursor.
+                        f"select s.id, s.captured_epoch, case when {unlinked} and {due} "
+                        "then 1 else 0 end as prunable "
                         "from acquired_samples s where s.camera_id=? and s.captured_epoch < ? "
                         "and (s.captured_epoch, s.id) > (?, ?) "
                         "order by s.captured_epoch, s.id limit ?",
-                        (*due_args, camera_id, newest, last_epoch, last_id, SCAN_ROWS),
+                        (*due_args, camera_id, newest, last_epoch, last_id, page_size),
                     ).fetchall()
                 if not rows:
                     break
@@ -567,7 +593,7 @@ class DatabaseRetention:
                 ids = [str(row[0]) for row in rows if row[2]]
                 step["eligible"] += len(ids)
                 if not dry:
-                    for batch in _chunks(ids, BATCH_ROWS):
+                    for batch in _chunks(ids, min(SAMPLE_BATCH_ROWS, BATCH_ROWS)):
                         self._write(step, lambda conn, batch=batch: delete_sample_batch(conn, batch))
 
     def _acquired_observations(
@@ -578,10 +604,8 @@ class DatabaseRetention:
             "and not exists(select 1 from scene_observations s where s.source_observation_id=o.id)"
         )
         cutoff = cutoffs["activity"]
-        with self._events._connect() as conn:
-            cameras = [str(row[0]) for row in conn.execute(
-                "select distinct camera_id from acquired_observations"
-            )]
+        page_size = min(SCAN_ROWS, ACQUISITION_SCAN_ROWS)
+        cameras = self._acquisition_cameras("acquired_observations")
         # In a dry run, samples are not removed, so observations they still
         # link are not counted here; a real run frees those in the same pass.
         for camera_id in cameras:
@@ -590,11 +614,11 @@ class DatabaseRetention:
                 self._check_stop()
                 with self._events._connect() as conn:
                     rows = conn.execute(
-                        f"select o.id, o.captured_epoch, ({unlinked}) as prunable "
+                        f"select o.id, o.captured_epoch, case when {unlinked} then 1 else 0 end as prunable "
                         "from acquired_observations o where o.camera_id=? and o.captured_epoch < ? "
                         "and (o.captured_epoch, o.id) > (?, ?) "
                         "order by o.captured_epoch, o.id limit ?",
-                        (camera_id, cutoff, last_epoch, last_id, SCAN_ROWS),
+                        (camera_id, cutoff, last_epoch, last_id, page_size),
                     ).fetchall()
                 if not rows:
                     break
