@@ -50,6 +50,16 @@ def _connect(path: Path):
     return connect
 
 
+def _insert_clips(index: Path, clips: list[tuple[str, str, int, int, str]]) -> None:
+    with sqlite3.connect(index) as conn:
+        conn.executemany(
+            "insert into recordings(path, camera_id, source, name, size_bytes, modified_at, "
+            "start_epoch, duration_seconds, end_epoch, location_id) "
+            "values (?, ?, 'main', 'clip.mp4', 1, 0, ?, 1, ?, ?)",
+            clips,
+        )
+
+
 def _plan_steps(connection: sqlite3.Connection, sql: str) -> list[str]:
     return [row[3] for row in connection.execute("explain query plan " + sql)]
 
@@ -289,6 +299,84 @@ def test_pressure_seeks_only_matching_locations_and_merges_streams(tmp_path: Pat
     assert ticks < 50, ticks
 
 
+@pytest.mark.parametrize("mode", ["age", "quota", "pooled"])
+def test_global_batch_bounds_probes_of_younger_protected_stream(tmp_path: Path, mode: str) -> None:
+    index = _recording_index(tmp_path)
+    cameras = ("gate", "yard", "shop")
+    # Ties preserve camera order, then rowid within a stream, even when the
+    # pressure group lists its two locations in the opposite insertion order.
+    oldest = [
+        (f"/clip/{i}", cameras[i % 4 // 2], i // 4, i // 4 + 1, "a" if i % 2 else "b")
+        for i in range(100)
+    ]
+    newer = [(f"/shop/{i}", "shop", 100 + i, 101 + i, "a") for i in range(8192)]
+    _insert_clips(index, oldest + newer)
+    protected = {row[0] for row in newer}
+    subset = Mock(side_effect=protected.intersection)
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(index), RecordingRetentionConfig(),
+        protected_paths_provider=lambda: pytest.fail("unexpected full scan"),
+        protected_subset_provider=subset,
+    )
+    groups = [
+        {"camera_id": camera, "source": "main", "retention_days": 7 if mode == "age" else 30}
+        for camera in cameras
+    ]
+    rows = service._candidates(
+        {"per_camera": groups, "policy": {"cleanup_batch_files": 100},
+         "reclaim": {"pressure_location_ids": {"pool": ["a", "b"]}}},
+        now_epoch=2_000_000, quota_reclaim_bytes=100 if mode == "quota" else 0,
+        free_reclaim_by_location={"pool": 100} if mode == "pooled" else {},
+    )
+    assert [row["path"] for row in rows] == [row[0] for row in oldest]
+    assert sum(len(call.args[0]) for call in subset.call_args_list) <= 256
+
+
+def test_stop_during_protected_prefix_cancels_remaining_passes(tmp_path: Path) -> None:
+    index = _recording_index(tmp_path)
+    _insert_clips(index, [(f"/clip/{i}", "gate", i, i + 1, "a") for i in range(1024)])
+    calls = []
+
+    def lookup(paths):
+        calls.append(len(paths))
+        service._stop.set()
+        return paths
+
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(index), RecordingRetentionConfig(),
+        protected_paths_provider=lambda: pytest.fail("unexpected full scan"),
+        protected_subset_provider=lookup,
+    )
+    result = service._apply_plan(
+        {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
+        apply=True, now_epoch=2_000_000, planned_reclaim_bytes=100,
+        quota_reclaim_bytes=100, free_reclaim_by_location={"a": 100},
+    )
+    assert len(calls) == 1
+    assert result["cancelled"] and result["selected_files"] == 0
+
+
+def test_merged_pages_preserve_stream_limits_before_retries(tmp_path: Path) -> None:
+    index = _recording_index(tmp_path)
+    gate = [(f"/gate/{i}", "gate", i, i + 1, "a") for i in range(420)]
+    yard = [("/yard/0", "yard", 1000, 1001, "b")]
+    _insert_clips(index, gate + yard)
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(index), RecordingRetentionConfig(),
+        protected_paths_provider=lambda: {"/gate/0"},
+        protected_subset_provider=lambda paths: paths & {"/gate/0"},
+    )
+    # The protected first clip does not consume a slot. The next 399 clips
+    # are waiting for retry and do count toward the 400-row age pass limit.
+    service._delete_retry_after = {f"/gate/{i}": float("inf") for i in range(1, 400)}
+    groups = [{"camera_id": c, "source": "main", "retention_days": 7} for c in ("gate", "yard")]
+    rows = service._candidates(
+        {"per_camera": groups, "policy": {"cleanup_batch_files": 100}},
+        now_epoch=2_000_000, quota_reclaim_bytes=0, free_reclaim_by_location={},
+    )
+    assert [row["path"] for row in rows] == ["/gate/400", "/yard/0"]
+
+
 def test_recorder_checks_only_candidate_references_and_fresh_leases(tmp_path: Path) -> None:
     from survng.app.recorder import Recorder
 
@@ -344,6 +432,50 @@ def test_playback_leases_do_not_mutate_borrowed_incident_protection(tmp_path: Pa
     recorder._playback_leases.clear()
     assert recorder._protected_recording_subset({clip}) == set()
     assert references == set()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_batch_rechecks_reference_moved_between_pages(tmp_path: Path, fallback: bool) -> None:
+    store = EventStore(tmp_path)
+    index = _recording_index(tmp_path)
+    clips = [str(tmp_path / "recordings" / f"{i}.mp4") for i in range(129)]
+    _insert_clips(index, [(path, "gate", i, i + 1, "default") for i, path in enumerate(clips)])
+    with store._connect() as writer:
+        writer.execute(
+            "insert into acquired_observations values('event', 'gate', 1, '{}', '', ?)",
+            (clips[-1],),
+        )
+
+    pages = []
+
+    def lookup(paths):
+        pages.append(paths)
+        if fallback and len(pages) == 2:
+            return None
+        protected = store.protected_recording_subset(paths)
+        if len(pages) == 1:
+            # Move the only reference to a file already checked in this page.
+            with store._connect() as writer:
+                writer.execute("update acquired_observations set recording_path=?", (clips[0],))
+        return protected
+
+    full = Mock(wraps=store.protected_recording_paths)
+    delete = Mock(return_value=False)
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(index), RecordingRetentionConfig(),
+        protected_paths_provider=full, protected_subset_provider=lookup,
+        volume_verdict=lambda path: "present", delete_recording_provider=delete,
+    )
+    service._apply_plan(
+        {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}],
+         "policy": {"cleanup_batch_files": len(clips)}},
+        apply=True, now_epoch=2_000_000, planned_reclaim_bytes=0,
+        quota_reclaim_bytes=0, free_reclaim_by_location={},
+    )
+
+    assert clips[0] in pages[0] and clips[-1] not in pages[0]
+    assert [str(call.args[0]) for call in delete.call_args_list] == clips[1:]
+    assert full.call_count == int(fallback)
 
 
 def test_idle_snapshot_pass_skips_ranking_but_expired_asset_still_qualifies(tmp_path, monkeypatch):
