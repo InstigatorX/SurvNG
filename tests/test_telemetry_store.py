@@ -421,18 +421,18 @@ def test_diagnostic_budget_counts_encoded_bytes_across_prune_batches(tmp_path, m
     size = len(payload.encode())
     store = TelemetryStore(tmp_path, retention=TelemetryRetentionPolicy(diagnostic_budget_bytes=size))
     start = datetime(2026, 8, 15, 12, 0, tzinfo=timezone.utc)
-    session = store.create_diagnostic_session(scope="system", duration_seconds=900, started_at=start)
+    session = store.create_diagnostic_session(scope="system", duration_seconds=1200, started_at=start)
     with store._connect() as conn:
         conn.executemany(
             "insert into diagnostic_samples(session_id,sampled_at,payload_json) values(?,?,?)",
-            [(session["id"], (start + timedelta(seconds=i)).isoformat(), payload) for i in range(501)],
+            [(session["id"], (start + timedelta(seconds=i)).isoformat(), payload) for i in range(1001)],
         )
 
-    assert store.enforce_diagnostic_budget() == 500
+    assert store.enforce_diagnostic_budget() == 1000
     assert store.enforce_diagnostic_budget() == 0
     with store._connect() as conn:
         row = conn.execute("select sampled_at from diagnostic_samples").fetchone()
-        assert row[0] == (start + timedelta(seconds=500)).isoformat()
+        assert row[0] == (start + timedelta(seconds=1000)).isoformat()
 
     store.retention = TelemetryRetentionPolicy(diagnostic_budget_bytes=size - 1)
     assert store.enforce_diagnostic_budget() == 1
