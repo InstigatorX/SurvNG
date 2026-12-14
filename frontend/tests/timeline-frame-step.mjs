@@ -390,14 +390,26 @@ async function run() {
     await page.waitForSelector(".recording-frame-step[data-drawn=true]");
     const scroller = page.locator(".event-rail-scroller");
     const box = await scroller.boundingBox();
+    const beforeWheel = await page.read();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.wheel(0, -40);
     await page.waitForFunction(() => !document.querySelector(".recording-frame-step"), null, { timeout: 3000 });
-    // The rail commits its scrub as a seek that plays; pause once it has.
-    await pauseWhenSettled(page);
+    // The overlay disappears at the start of a scrub. The rail commits the
+    // seek later, and a pending play() can still read as paused. Wait for
+    // playback at the new position in this 15-minute window before pausing.
+    await page.waitForFunction(previous => {
+      const state = window.timelineFixture.snapshot();
+      return state.readyState >= 2 && !state.seeking && !state.paused
+        && state.playhead > previous + 60 && Math.abs(state.currentTime - (state.playhead % 900)) < 2;
+    }, beforeWheel.playhead);
+    await page.hud.getByRole("button", { name: "Pause", exact: true }).click();
+    await page.waitForFunction(() => window.timelineFixture.snapshot().paused);
+    await page.hud.getByRole("button", { name: "Next frame", exact: true, disabled: false }).waitFor();
+    const scrubbed = await page.read();
 
     await page.keyboard.press(".");
     await page.waitForSelector(".recording-frame-step[data-drawn=true]");
+    assert.ok(Math.abs((await page.overlay()).epoch - scrubbed.playhead) < 1, "steps from the scrubbed position");
     await page.hud.getByRole("button", { name: "Back 10 seconds", exact: true }).click();
     await page.waitForFunction(() => !document.querySelector(".recording-frame-step"), null, { timeout: 3000 });
     await pauseWhenSettled(page);
