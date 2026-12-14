@@ -135,6 +135,8 @@ class CameraLifecycleService:
         self._operation_lock = threading.Lock()
         self._pending_shutdown: _PendingCameraShutdown | None = None
         self._detection_recovery_required = False
+        self._pending_drain_cutoff: float | None = None
+        self._pending_detection_join: tuple[int, int] | None = None
 
     def start(self) -> None:
         with self._operation_lock:
@@ -206,6 +208,14 @@ class CameraLifecycleService:
             with self.state.lock:
                 self._transition_locked(CameraLifecyclePhase.RUNNING)
             self._detection_recovery_required = False
+            self._pending_detection_join = None
+            self._pending_drain_cutoff = None if detection_enabled else time.time()
+            if not detection_enabled:
+                try:
+                    self._start_pending_drain()
+                except Exception:
+                    self._detection_recovery_required = True
+                    LOGGER.exception("pending detection drain failed to start for %s", self.camera_id)
 
     def stop(self) -> None:
         with self._operation_lock:
@@ -284,6 +294,8 @@ class CameraLifecycleService:
             self.state.accepting_motion_events = False
             self.state.stop_event.set()
             self._transition_locked(CameraLifecyclePhase.STOPPING)
+            self._pending_detection_join = None
+            self._pending_drain_cutoff = None
 
         # Broadcast first so all independent workers consume the same later
         # wait budget instead of nesting their individual timeout budgets.
@@ -506,12 +518,58 @@ class CameraLifecycleService:
                 self.state.stop_event.set()
                 self._transition_locked(CameraLifecyclePhase.CLOSED)
 
-    def _stop_detection_runtime(self) -> None:
+    def _start_pending_drain(self) -> None:
+        if self._pending_drain_cutoff is not None:
+            self.motion_runtime.start_drain(self._pending_drain_cutoff)
+            self._pending_drain_cutoff = None
+
+    def reap_detection_stop(self) -> None:
+        """Finish a timed-out OFF after its original workers have exited.
+
+        The monitor never queues behind a lifecycle operation or joins a live
+        worker. Other failures still need an explicit retry of the command.
+        """
+        if not self._operation_lock.acquire(blocking=False):
+            return
+        try:
+            if self._pending_detection_join is None:
+                return
+            with self.state.lock:
+                if (
+                    self._pending_detection_join != (self.state.generation, self.state.detection_generation)
+                    or self.state.phase is not CameraLifecyclePhase.RUNNING
+                    or self.state.detection_enabled
+                    or self.state.stop_event.is_set()
+                ):
+                    return
+            if self.motion_runtime.active_workers():
+                return
+            # One attempt per timed-out join. Preserve the cleanup flag and
+            # original cutoff for an explicit retry if reset or handoff fails.
+            self._pending_detection_join = None
+            if not self.motion_runtime.wait_stopped(analysis_timeout=0, decision_timeout=0):
+                return
+            self.tracking_frames.clear(reason="detection_disabled")
+            self._start_pending_drain()
+            self._detection_recovery_required = False
+            LOGGER.info("completed delayed detection shutdown for %s", self.camera_id)
+        except Exception as error:
+            LOGGER.error(
+                "delayed detection cleanup failed for %s: %s",
+                self.camera_id, redact_secret_text(error),
+            )
+        finally:
+            self._operation_lock.release()
+
+    def _stop_detection_runtime(self, *, reap_after_exit: bool = False) -> None:
         self.motion_runtime.request_stop()
         if not self.motion_runtime.wait_stopped(
             analysis_timeout=MOTION_THREAD_STOP_TIMEOUT_SECONDS,
             decision_timeout=MOTION_THREAD_STOP_TIMEOUT_SECONDS,
         ):
+            if reap_after_exit:
+                with self.state.lock:
+                    self._pending_detection_join = (self.state.generation, self.state.detection_generation)
             raise RuntimeError(f"motion runtime did not stop for {self.camera_id}")
         self.tracking_frames.clear(reason="detection_disabled")
 
@@ -523,39 +581,45 @@ class CameraLifecycleService:
                 phase = self.state.phase
                 if previous is desired and not self._detection_recovery_required:
                     return
+                self._pending_detection_join = None
+                if previous and not desired and phase is CameraLifecyclePhase.RUNNING:
+                    # Bound saved evidence at admission close, even if the
+                    # worker returns after the join deadline or OFF is retried.
+                    self._pending_drain_cutoff = time.time()
                 # Recovery must drain the old generation before admitting frames.
                 self.state.detection_enabled = desired and not self._detection_recovery_required
                 self.state.detection_generation += 1
             motion_changed = False
             try:
-                if not desired:
-                    # Cancel in-flight refinement before waiting for other workers.
+                if not desired or self._detection_recovery_required:
+                    # Whether retrying OFF or requesting ON after a timeout,
+                    # finish the old generation with admission still closed.
                     self.motion_runtime.request_stop()
-                if self._detection_recovery_required:
-                    self.onvif.stop()
-                    motion_changed = True
-                    self._stop_detection_runtime()
-                    if desired:
-                        with self.state.lock:
-                            self.state.detection_enabled = True
-                            self.state.detection_generation += 1
-                if not desired and not self.state.wait_detection_idle(
-                    MOTION_THREAD_STOP_TIMEOUT_SECONDS
-                ):
-                    raise RuntimeError(f"detection frame work did not stop for {self.camera_id}")
-                self.tracking.sync_accepting()
-                if not desired and self.tracking.running():
-                    raise RuntimeError(f"object tracking did not stop for {self.camera_id}")
-                if phase is CameraLifecyclePhase.RUNNING:
-                    if desired:
-                        motion_changed = True
-                        # Motion cancellation must not stop live capture.
-                        self.motion_runtime.start(threading.Event())
-                        self.onvif.start()
-                    else:
+                    if not self.state.wait_detection_idle(MOTION_THREAD_STOP_TIMEOUT_SECONDS):
+                        raise RuntimeError(f"detection frame work did not stop for {self.camera_id}")
+                    self.tracking.sync_accepting()
+                    if self.tracking.running():
+                        raise RuntimeError(f"object tracking did not stop for {self.camera_id}")
+                    if phase is CameraLifecyclePhase.RUNNING or self._detection_recovery_required:
                         self.onvif.stop()
-                        motion_changed = True
-                        self._stop_detection_runtime()
+                        self._stop_detection_runtime(
+                            reap_after_exit=phase is CameraLifecyclePhase.RUNNING,
+                        )
+                    if not desired:
+                        if phase is CameraLifecyclePhase.RUNNING:
+                            self._start_pending_drain()
+                        self._detection_recovery_required = False
+                        return
+                    with self.state.lock:
+                        self.state.detection_enabled = True
+                        self.state.detection_generation += 1
+                self.tracking.sync_accepting()
+                if phase is CameraLifecyclePhase.RUNNING:
+                    motion_changed = True
+                    # Motion cancellation must not stop live capture.
+                    self.motion_runtime.start(threading.Event())
+                    self.onvif.start()
+                self._pending_drain_cutoff = None
                 self._detection_recovery_required = False
             except BaseException as error:
                 if not desired:
@@ -570,10 +634,14 @@ class CameraLifecycleService:
                     if not isinstance(error, Exception):
                         raise
                     raise DetectionShutdownIncomplete(message) from None
-                rollback_failed = False
                 with self.state.lock:
+                    if not self.state.detection_enabled:
+                        # Recovery failed before ON could begin. Keep the
+                        # original stop ticket and do not wait a second time.
+                        raise
                     self.state.detection_enabled = previous
                     self.state.detection_generation += 1
+                rollback_failed = False
                 try:
                     self.tracking.sync_accepting()
                 except BaseException:
@@ -605,7 +673,7 @@ class CameraLifecycleService:
                             "detection runtime rollback failed for %s",
                             self.camera_id,
                         )
-                self._detection_recovery_required = rollback_failed
+                self._detection_recovery_required = rollback_failed or self._pending_drain_cutoff is not None
                 raise
 
     def runtime_status(self) -> dict[str, Any]:

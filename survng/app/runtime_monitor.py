@@ -207,6 +207,7 @@ class ApplicationRuntimeMonitor:
         telemetry_store: TelemetryStore | None = None,
         state_events: StateEventBroker,
         camera_statuses: Callable[[], list[dict[str, Any]]],
+        reap_detection_stops: Callable[[], None] | None = None,
         storage_status: Callable[[], dict[str, Any]] | None = None,
         camera_startup_status: Callable[[], dict[str, Any]] | None = None,
         sample_interval_seconds: float = 60.0,
@@ -223,6 +224,7 @@ class ApplicationRuntimeMonitor:
         )
         self._state_events = state_events
         self._camera_statuses = camera_statuses
+        self._reap_detection_stops = reap_detection_stops
         self._storage_status = storage_status or (lambda: {})
         self._camera_startup_status = camera_startup_status or (lambda: {"complete": True})
         self._sample_interval_seconds = max(0.01, float(sample_interval_seconds))
@@ -339,6 +341,8 @@ class ApplicationRuntimeMonitor:
         telemetry_sample_at = 0.0
         while not self._stop.is_set():
             try:
+                if self._reap_detection_stops is not None:
+                    self._reap_detection_stops()
                 statuses = self._camera_statuses()
                 for status in statuses:
                     camera_id = str(status.get("id") or "")

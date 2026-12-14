@@ -367,6 +367,14 @@ class MotionRuntimeService:
                 )
                 raise start_error
 
+    def start_drain(self, cutoff_epoch: float) -> None:
+        """Transfer recorded work only after the previous runtime has joined."""
+        with self._operation_lock:
+            if not self._generation_clean or self._stop_event is not None:
+                raise RuntimeError(f"motion runtime is not stopped for {self.camera_id}")
+            if not self.incidents.start_drain(cutoff_epoch):
+                raise RuntimeError(f"refinement worker is still active for {self.camera_id}")
+
     def request_stop(self) -> None:
         """Stop admission and wake both workers without blocking."""
         failures: list[BaseException] = []

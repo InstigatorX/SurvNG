@@ -516,6 +516,7 @@ class AppManager:
             telemetry_store=self.telemetry,
             state_events=self.state_events,
             camera_statuses=self.statuses,
+            reap_detection_stops=self._reap_detection_stops,
             storage_status=self.recorder.retention_status,
             camera_startup_status=self.camera_fleet.status,
         )
@@ -808,6 +809,11 @@ class AppManager:
                 continue
             seen.add(camera.id)
             yield camera
+
+    def _reap_detection_stops(self) -> None:
+        if not self._stopping:
+            for worker in tuple(self.workers.values()):
+                worker.lifecycle.reap_detection_stop()
 
     def recording_enabled(self, camera_id: str) -> bool:
         return self.camera_controls.recording_enabled(camera_id)
