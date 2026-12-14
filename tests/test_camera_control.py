@@ -268,8 +268,9 @@ class CameraControlServiceTest(unittest.TestCase):
             command.start()
             self.assertTrue(entered.wait(1.0))
             quiesced = threading.Event()
+            transfers = []
             shutdown = threading.Thread(
-                target=lambda: (controls.quiesce(), quiesced.set()),
+                target=lambda: (transfers.append(controls.quiesce()), quiesced.set()),
             )
             shutdown.start()
             time.sleep(0.02)
@@ -281,6 +282,10 @@ class CameraControlServiceTest(unittest.TestCase):
             self.assertTrue(quiesced.is_set())
             self.assertFalse(controls.set_detection("gate", True))
             self.assertEqual(worker.set_detection_enabled.call_count, 1)
+            self.assertEqual(transfers, [controls.snapshot()])
+            self.assertEqual(transfers[0]["detection_enabled"], {"gate": False})
+            transfers[0]["detection_enabled"]["gate"] = True
+            self.assertFalse(controls.snapshot()["detection_enabled"]["gate"])
 
     def test_recorder_reconfiguration_serializes_recording_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -1099,12 +1099,11 @@ class AppManager:
 
     def stop_all_with_runtime_preferences(self) -> dict[str, dict[str, bool]]:
         with self._lifecycle_lock:
-            preferences = self.runtime_preferences()
             if self._closed:
-                return preferences
+                return self.runtime_preferences()
             self._stopping = True
             try:
-                self._shutdown_components()
+                preferences = self._shutdown_components()
             except ManagerShutdownIncompleteError:
                 # Keep the manager retryable and, critically, keep shared
                 # inference/recording dependencies alive beneath residual
@@ -1127,7 +1126,7 @@ class AppManager:
                 return
             self.camera_fleet.quiesce_onvif()
 
-    def _shutdown_components(self) -> None:
+    def _shutdown_components(self) -> dict[str, dict[str, bool]]:
         errors: list[tuple[str, Exception]] = []
 
         retry_timer = getattr(self, "_restored_watch_retry_timer", None)
@@ -1147,7 +1146,7 @@ class AppManager:
             # Retain this generation and its dependencies if an owned worker
             # cannot be drained; a replacement must not share its identity.
             self.homekit.close()
-        self.camera_controls.quiesce()
+        preferences = self.camera_controls.quiesce()
         self.ema_route_candidates.close_admission()
         media_sessions = getattr(self, "media_sessions", None)
         if media_sessions is not None:
@@ -1225,7 +1224,7 @@ class AppManager:
             raise RuntimeError(
                 f"one or more shutdown steps failed: {labels}"
             ) from None
-
+        return preferences
 
     def camera(self, camera_id: str):
         return self.camera_fleet.camera(camera_id)

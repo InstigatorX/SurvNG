@@ -413,10 +413,8 @@ class ConfigReloadTest(unittest.TestCase):
             "detection_enabled": {"gate": True},
             "camera_enabled": {"gate": True},
         }
-        active.stop_all_with_runtime_preferences.return_value = {
-            "recording_enabled": {},
-            "detection_enabled": {},
-        }
+        # The old generation retains all its cameras until it quiesces.
+        active.stop_all_with_runtime_preferences.return_value = active.runtime_preferences.return_value
         candidate = Mock()
         candidate.start_all.side_effect = RuntimeError("startup failed")
         recovery = Mock()
@@ -516,10 +514,8 @@ class ConfigReloadTest(unittest.TestCase):
             "detection_enabled": {"removed": False},
             "camera_enabled": {"removed": False},
         }
-        active.stop_all_with_runtime_preferences.return_value = {
-            "recording_enabled": {},
-            "detection_enabled": {},
-        }
+        # The old generation still owns the camera omitted by the candidate.
+        active.stop_all_with_runtime_preferences.return_value = active.runtime_preferences.return_value
         candidate = Mock()
         recovery = Mock()
         main.config = AppConfig(base_path="/old")
