@@ -5,6 +5,7 @@ import threading
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -743,6 +744,34 @@ class ManagerLifecycleTest(unittest.TestCase):
         worker.stop.assert_not_called()
         worker.start.assert_not_called()
         manager.recorder.stop_all.assert_not_called()
+
+    def test_inference_cutover_waits_for_detection_stop_without_blocking_status(self) -> None:
+        manager = manager_with_mocks()
+        joining, release, replacing, replaced = (threading.Event() for _ in range(4))
+
+        def stop(_enabled):
+            joining.set()
+            assert release.wait(2)
+
+        def reconfigure():
+            replacing.set()
+            manager.reconfigure_inference(manager.config.detector, {"face"})
+
+        manager.workers["gate"].set_detection_enabled.side_effect = stop
+        manager.inference.reconfigure_roles.side_effect = lambda *a, **k: replaced.set()
+        with ThreadPoolExecutor(2) as pool:
+            off = pool.submit(manager.set_detection, "gate", False)
+            try:
+                self.assertTrue(joining.wait(1))
+                change = pool.submit(reconfigure)
+                self.assertTrue(replacing.wait(1))
+                self.assertFalse(replaced.wait(0.05))
+                self.assertFalse(manager.detection_enabled("gate"))
+            finally:
+                release.set()
+            self.assertTrue(off.result(timeout=1))
+            change.result(timeout=1)
+            self.assertTrue(replaced.is_set())
 
     def test_inference_reconfiguration_keeps_camera_capture_running(self) -> None:
         manager = manager_with_mocks()

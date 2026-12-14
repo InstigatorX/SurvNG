@@ -549,20 +549,20 @@ def create_camera_api_router(deps: CameraApiDependencies) -> CameraApiRouteBundl
     @router.post("/api/cameras/{camera_id}/recording/start")
     def start_recording(camera_id: str, source: str = "main") -> dict[str, Any]:
         del source
-        if not with_manager(lambda active: active.set_recording(camera_id, True)):
+        if not with_manager_lease(lambda active: active.set_recording(camera_id, True)):
             raise HTTPException(status_code=404, detail="camera not found")
         return {"ok": True, "recording_enabled": True}
 
     @router.post("/api/cameras/{camera_id}/recording/stop")
     def stop_recording(camera_id: str, source: str | None = None) -> dict[str, Any]:
         del source
-        if not with_manager(lambda active: active.set_recording(camera_id, False)):
+        if not with_manager_lease(lambda active: active.set_recording(camera_id, False)):
             raise HTTPException(status_code=404, detail="camera not found")
         return {"ok": True, "recording_enabled": False}
 
     @router.put("/api/cameras/{camera_id}/recording")
     def set_camera_recording(camera_id: str, state: CameraFeatureState) -> dict[str, Any]:
-        if not with_manager(
+        if not with_manager_lease(
             lambda active: active.set_recording(camera_id, state.enabled)
         ):
             raise HTTPException(status_code=404, detail="camera not found")
@@ -570,7 +570,7 @@ def create_camera_api_router(deps: CameraApiDependencies) -> CameraApiRouteBundl
 
     @router.put("/api/cameras/{camera_id}/detection")
     def set_camera_detection(camera_id: str, state: CameraFeatureState) -> dict[str, Any]:
-        if not with_manager(
+        if not with_manager_lease(
             lambda active: active.set_detection(camera_id, state.enabled)
         ):
             raise HTTPException(status_code=404, detail="camera not found")
