@@ -86,7 +86,7 @@ class Recorder(RecordingIndexMixin):
         self.index_path = resolved_index_dir / "recordings.sqlite3"
         self.processes: dict[RecorderKey, ProcessItem] = {}
         self._starting: set[RecorderKey] = set()
-        self._recovery_pending: set[RecorderKey] = set()
+        self._recovery_pending: dict[RecorderKey, None] = {}
         self._recovery_root_after: dict[Path, float] = {}
         self._recovery_warning_after: dict[RecorderKey, float] = {}
         self._retry_after: dict[RecorderKey, float] = {}
@@ -169,14 +169,14 @@ class Recorder(RecordingIndexMixin):
 
     def _defer_segment_recovery(self, key: RecorderKey) -> None:
         with self._lock:
-            self._recovery_pending.add(key)
+            self._recovery_pending[key] = None
 
-    def _recover_recording_segments(self, camera_id: str, source: str) -> None:
+    def _recover_recording_segments(self, camera_id: str, source: str, *, drain: bool = True) -> None:
         key = (camera_id, source)
         with self._lock:
             item = self.processes.get(key)
             active = getattr(item[2], "stage", None) if item else None
-            self._recovery_pending.discard(key)
+            self._recovery_pending.pop(key, None)
         for directory in self._recording_search_dirs(camera_id, source):
             root = directory.parent.parent
             now = time.monotonic()
@@ -198,6 +198,7 @@ class Recorder(RecordingIndexMixin):
                     verified=lambda owner: self._file_verdict(owner) == "present",
                     queue=lambda paths: self._queue_closed_recordings(camera_id, source, paths),
                     active=active,
+                    drain=drain,
                     correct=lambda *args: self._store_segment_timing(camera_id, source, *args),
                 )
                 if retry:
@@ -240,7 +241,7 @@ class Recorder(RecordingIndexMixin):
             if self.media_storage is None:
                 self._volume_gate().store.note_mounted(self.recordings_dir)
             self._ensure_recording_dirs(camera_dir)
-            self._recover_recording_segments(camera.id, source)
+            self._recover_recording_segments(camera.id, source, drain=False)
             audio_args = self._audio_output_args(camera, source)
             publisher = SegmentPublisher.start(camera_dir)
             publisher.correct = lambda *args: self._store_segment_timing(camera.id, source, *args)
@@ -754,8 +755,6 @@ class Recorder(RecordingIndexMixin):
     def reconcile(self, camera_map: dict[str, CameraConfig]) -> None:
         with self._lock:
             pending = list(self._recovery_pending)
-        for key in pending:
-            self._recover_recording_segments(*key)
         wanted = self._wanted_keys(camera_map)
         self._apply_timestamp_rollovers(wanted)
         with self._lock:
@@ -773,6 +772,8 @@ class Recorder(RecordingIndexMixin):
             if key not in active_keys:
                 self.start(camera, key[1])
         self.cleanup_duplicate_recorders(set(wanted))
+        for key in pending:
+            self._recover_recording_segments(*key, drain=False)
 
     def _apply_timestamp_rollovers(self, wanted: dict[RecorderKey, CameraConfig]) -> None:
         with self._lock:

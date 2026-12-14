@@ -69,6 +69,10 @@ Check every recording volume for pending `.survng-*` generation directories
 and the recording index for pending `final-index:*` metadata keys. If any
 remain, keep the matching build and storage available to complete recovery.
 Never delete the lease, CSV or pending timing markers to bypass recovery.
+For an interrupted process, `tail-queued` marks a checkpointed tail.
+The index worker drains `timing-batch` and moves failures back to
+`timing-inbox` alongside new work. A pending marker survives a process
+restart. This is not a guarantee against power loss or storage failure.
 Older builds cannot reconstruct calibrated names from a generation's initial
 timestamp alone.
 

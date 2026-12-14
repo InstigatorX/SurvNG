@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import logging
 import math
@@ -17,6 +18,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 
 LOGGER = logging.getLogger("survng.app.recorder")
@@ -88,6 +90,11 @@ class SegmentPublisher:
         self.closed_starts: deque[tuple[Path, float]] = deque(maxlen=2)
         self.timing_ready = threading.Event()
         self.timing_lock = threading.Lock()
+        self.draining = False
+        self.inbox = directory / "timing-inbox"
+        self.batch = directory / "timing-batch"
+        self.checkpoint = directory / "tail-queued"
+        self.last_closed: tuple[int, float, float, float] | None = None
         self.clock = SegmentClock()
         self.started: float | None = None
         self.adjustments: deque[tuple[int, float]] = deque(maxlen=66)
@@ -150,6 +157,7 @@ class SegmentPublisher:
         queue: Callable[[list[Path]], None],
         active: Path | None = None,
         correct: Callable[[Path, float, float], None] | None = None,
+        drain: bool = True,
     ) -> bool:
         retry = False
         failure: Exception | None = None
@@ -179,10 +187,21 @@ class SegmentPublisher:
                         # old cuts. Each FFmpeg CSV record fits in 256 bytes.
                         old.cursor = max(0, old.journal.stat().st_size - (len(pending) + 2) * 256)
                     old.publish()
-                paths = old.recovered_tail()
-                old.drain_timings()
-                if paths:
-                    queue(paths)
+                queued = old._checkpointed()
+                if pending or not queued:
+                    paths = old.recovered_tail()
+                    if paths:
+                        queue(paths)
+                    old._stage_last_cut()
+                if old._has_timings():
+                    if not queued:
+                        old.checkpoint.touch(mode=0o600, exist_ok=False)
+                    if drain:
+                        old.timing_ready.set()
+                        old.drain_timings()
+                    if old._has_timings():
+                        retry = True
+                        continue
                 old.cleanup()
             except (OSError, ValueError, OverflowError, sqlite3.Error) as error:
                 failure = error
@@ -207,6 +226,7 @@ class SegmentPublisher:
         offsets = []
         if self.journal.exists():
             previous = None
+            last = None
             with self.journal.open("rb") as journal:
                 journal.seek(max(0, journal.seek(0, os.SEEK_END) - 4096))
                 if journal.tell():
@@ -216,11 +236,22 @@ class SegmentPublisher:
                         continue
                     name, start, end = line.split(b",")
                     seq = int(name.removesuffix(b".mp4"))
-                    if previous is not None and seq == previous[0] and (self.recovering or seq == self.sequence - 1):
-                        self._correct_start(seq, previous[1], float(start), float(end))
+                    last = (seq, previous[1], float(start), float(end)) if previous and seq == previous[0] else None
                     previous = seq + 1, float(end)
                     offsets.append(previous)
+            self.last_closed = last
         return offsets
+
+    def _stage_last_cut(self) -> None:
+        # Publishing a successor already staged its predecessor's timing.
+        # Only the last closed cut can still need a marker. In particular
+        # do not replay acknowledged corrections on every recovery.
+        last = self.last_closed
+        if last and (
+            (self.recovering and not self._destination(last[0] + 1, last[3]).is_file())
+            or (not self.recovering and last[0] == self.sequence - 1)
+        ):
+            self._correct_start(*last)
 
     def _correct_start(self, sequence: int, provisional: float, start: float, end: float) -> None:
         # The current CSV line is unavailable until the muxer closes the
@@ -245,54 +276,109 @@ class SegmentPublisher:
         # Never wait for an index write before publishing the next file.
         # Keep the work beyond the bounded tail, even across process exit.
         work = _TIMING.pack(sequence, self._epoch(sequence, provisional), epoch, end - start)
-        marker = self.directory / ("timing-" + work.hex())
-        try:
-            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        except FileExistsError:
-            if not stat.S_ISREG(marker.lstat().st_mode):
-                raise OSError("unexpected recording timing marker")
-        else:
-            os.close(fd)
-        self.closed_starts.append((path, epoch))
-        self.timing_ready.set()
+        with self.timing_lock:
+            self._ensure_inbox()
+            marker = self.inbox / ("timing-" + work.hex())
+            try:
+                marker.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                if not stat.S_ISREG(marker.lstat().st_mode):
+                    raise OSError("unexpected recording timing marker")
+            self.closed_starts.append((path, epoch))
+            self.timing_ready.set()
 
-    def drain_timings(self, limit: int | None = None) -> None:
-        """Run on the index worker, or after exit before releasing the lease."""
-        if limit is not None and not self.timing_ready.is_set():
+    def _checkpointed(self) -> bool:
+        try:
+            info = self.checkpoint.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_size:
+            raise OSError("invalid recording tail checkpoint")
+        return True
+
+    @staticmethod
+    def _timing_directory(path: Path) -> bool:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError("invalid recording timing directory")
+        return True
+
+    def _ensure_inbox(self) -> None:
+        if not self._timing_directory(self.inbox):
+            self.inbox.mkdir(mode=0o700)
+
+    def _has_timings(self) -> bool:
+        return self._timing_directory(self.batch) or self._timing_directory(self.inbox)
+
+    def drain_timings(self, limit: int = 16) -> None:
+        """Process a bounded slice of a frozen batch, rotating failures behind it."""
+        if not self.timing_ready.is_set():
             return
         with self.timing_lock:
-            if self.fd < 0:
+            if self.fd < 0 or self.draining:
                 return
-            # Clear before listing so publication during this pass requests
-            # another. An interrupted drain leaves the unacknowledged markers.
+            # The publisher may exit during a slow database call. Retain the
+            # generation lease without making publication or exit wait for it.
+            lease = os.dup(self.fd)
+            self.draining = True
             self.timing_ready.clear()
-            try:
-                if not os.path.samestat(os.fstat(self.fd), self.owner.lstat()):
-                    raise OSError("recording staging identity changed")
-                # Snapshot names before unlinking to avoid skipping directory
-                # entries on filesystems using unstable iteration cookies.
-                markers: list[str] = []
-                with os.scandir(self.directory) as entries:
-                    for entry in entries:
-                        if not re.fullmatch(r"timing-[a-f0-9]{64}", entry.name):
-                            continue
-                        if len(markers) == limit:
-                            self.timing_ready.set()
-                            break
-                        if not entry.is_file(follow_symlinks=False):
-                            raise OSError("unexpected recording timing marker")
-                        markers.append(entry.name)
-                for name in markers:
-                    if self.correct is None:
-                        raise OSError("unavailable recording timing correction")
-                    seq, opened, start, duration = _TIMING.unpack(bytes.fromhex(name[7:]))
-                    if seq >= 10**10 or not all(math.isfinite(x) for x in (opened, start, duration)) or duration <= 0:
-                        raise ValueError("invalid recording timing marker")
-                    self.correct(self._named_path(seq, opened), start, duration)
-                    (self.directory / name).unlink()
-            except BaseException:
+        try:
+            if not os.path.samestat(os.fstat(lease), self.owner.lstat()):
+                raise OSError("recording staging identity changed")
+            with self.timing_lock:
+                if not self._timing_directory(self.batch):
+                    if not self._timing_directory(self.inbox):
+                        return
+                    self.inbox.rename(self.batch)
+            self._drain_batch(limit)
+            if self._has_timings():
                 self.timing_ready.set()
+        except BaseException:
+            self.timing_ready.set()
+            raise
+        finally:
+            with self.timing_lock:
+                self.draining = False
+                os.close(lease)
+
+    def _drain_batch(self, limit: int) -> None:
+        # Snapshot only a bounded prefix before mutating the directory.
+        # Failed and newly published cuts wait in the next inbox. Even an
+        # entire batch of bad markers cannot hide those later in this one.
+        with os.scandir(self.batch) as entries:
+            names = [entry.name for entry in islice(entries, limit)]
+        failure: Exception | None = None
+        deadline = time.monotonic() + 0.25
+        for i, name in enumerate(names):
+            if self.fd < 0 or (i and time.monotonic() >= deadline):
+                break
+            marker = self.batch / name
+            try:
+                info = marker.lstat()
+                if not re.fullmatch(r"timing-[a-f0-9]{64}", name) or not stat.S_ISREG(info.st_mode) or info.st_size:
+                    raise ValueError("unexpected recording timing marker")
+                if self.correct is None:
+                    raise OSError("unavailable recording timing correction")
+                seq, opened, start, duration = _TIMING.unpack(bytes.fromhex(name[7:]))
+                if seq >= 10**10 or not all(math.isfinite(x) for x in (opened, start, duration)) or duration <= 0:
+                    raise ValueError("invalid recording timing marker")
+                self.correct(self._named_path(seq, opened), start, duration)
+                marker.unlink()
+            except (OSError, ValueError, OverflowError, sqlite3.Error) as error:
+                failure = error
+                with self.timing_lock:
+                    self._ensure_inbox()
+                    marker.rename(self.inbox / name)
+        try:
+            self.batch.rmdir()
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
                 raise
+        if failure is not None:
+            raise failure
 
     def _epoch(self, sequence: int, offset: float) -> float:
         assert self.anchor is not None
@@ -341,13 +427,14 @@ class SegmentPublisher:
         # Never remove NFS's private names. A just-closed writer can leave
         # one briefly visible. Defer with the lease and journal if it persists.
         for attempt in range(4):
-            extra = set(self.directory.iterdir()) - {self.owner, self.journal}
+            extra = set(self.directory.iterdir()) - {self.owner, self.journal, self.checkpoint}
             if not extra:
                 break
             if attempt == 3 or any(not path.name.startswith(".nfs") for path in extra):
                 raise OSError("unpublished recording remains")
             time.sleep(0.05)
         self.journal.unlink(missing_ok=True)
+        self.checkpoint.unlink(missing_ok=True)
         # Close before unlink so the lease does not become a .nfs file itself.
         self.close()
         self.owner.unlink(missing_ok=True)
@@ -424,17 +511,24 @@ class SegmentPublisher:
             self.published_paths.append(target)
             self.sequence += 1
 
-    def _checkpoint_and_cleanup(self, queue: Callable[[list[Path]], None]) -> None:
+    def _checkpoint_and_cleanup(self, queue: Callable[[list[Path]], None]) -> bool:
         # The process has exited. Persist the work before removing the last
         # recovery evidence, even when the parent has yet to reap the writer.
         # Consume the shared tail only after commit so the normal stop path
         # cannot enqueue the same probes again after maintenance drains them.
         if self.published_paths:
-            self._tail_offsets()  # the last cut may have no successor
-            self.drain_timings()
             queue(list(self.published_paths))
             self.published_paths.clear()
+            self._tail_offsets()
+            self._stage_last_cut()
+        with self.timing_lock:
+            if self.draining or self.timing_ready.is_set():
+                # Defer all database corrections to maintenance. Recovery
+                # resumes this batch without re-enqueuing completed probes.
+                self.checkpoint.touch(mode=0o600, exist_ok=False)
+                return False
         self.cleanup()
+        return True
 
     def run(
         self, process: subprocess.Popen, stop: threading.Event, seconds: float,
@@ -447,7 +541,8 @@ class SegmentPublisher:
                 try:
                     self.publish()
                     if exited:
-                        self._checkpoint_and_cleanup(queue)
+                        if not self._checkpoint_and_cleanup(queue):
+                            defer()
                         return
                     # Check promptly for the first open, then sleep until
                     # near the expected next cut instead of polling at 10 Hz.
@@ -475,7 +570,8 @@ class SegmentPublisher:
                         LOGGER.error("Recorder still running at publisher shutdown")
                         return
                     self.publish()
-                    self._checkpoint_and_cleanup(queue)
+                    if not self._checkpoint_and_cleanup(queue):
+                        defer()
                     return
         except (OSError, ValueError, OverflowError, sqlite3.Error) as error:
             defer()
