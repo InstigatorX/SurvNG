@@ -506,7 +506,7 @@ class RecordingIndexMixin:
         return existing
 
     def _protected_recording_paths(self) -> set[str]:
-        return self._with_playback_leases(set(self._external_protected_recording_paths()))
+        return self._with_playback_leases(self._external_protected_recording_paths())
 
     def _protected_recording_subset(self, paths: set[str]) -> set[str] | None:
         provider = self._external_protected_recording_subset
@@ -515,7 +515,9 @@ class RecordingIndexMixin:
             return None
         return self._with_playback_leases(protected) & paths
 
-    def _with_playback_leases(self, protected: set[str]) -> set[str]:
+    def _with_playback_leases(self, references: set[str]) -> set[str]:
+        # Providers may reuse their result. A playback lease belongs only to this read.
+        protected = set(references)
         with self._playback_lease_lock:
             self._discard_expired_playback_leases_locked()
             protected.update(self._playback_leases)
