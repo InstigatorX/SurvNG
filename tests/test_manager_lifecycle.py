@@ -1094,6 +1094,18 @@ class ManagerLifecycleTest(unittest.TestCase):
         self.assertFalse(accepted)
         manager.recorder.start.assert_not_called()
 
+    def test_shutdown_transfers_command_accepted_while_homekit_is_closing(self) -> None:
+        manager = manager_with_mocks()
+        manager.homekit = Mock()
+        # The old generation still accepts MQTT commands before controls quiesce.
+        manager.homekit.close.side_effect = lambda: self.assertTrue(manager.set_detection("gate", False))
+
+        preferences = manager.stop_all_with_runtime_preferences()
+
+        self.assertEqual(preferences["detection_enabled"], {"gate": False})
+        self.assertFalse(manager.set_detection("gate", True))
+        self.assertEqual(manager.stop_all_with_runtime_preferences(), preferences)
+
     def test_camera_startup_failure_is_isolated_and_reported(self) -> None:
         manager = manager_with_mocks()
         manager.workers["gate"].start.side_effect = RuntimeError("capture failed")

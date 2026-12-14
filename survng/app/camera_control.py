@@ -109,10 +109,11 @@ class CameraControlService:
             for camera_id in camera_ids
         }
 
-    def quiesce(self) -> None:
-        """Reject new commands after any in-flight control transaction drains."""
+    def quiesce(self) -> dict[str, dict[str, bool]]:
+        """Finish in-flight commands, close admission and return their final state."""
         with self._lock:
             self._accepting_commands = False
+            return self._snapshot_locked()
 
     @contextmanager
     def serialize_reconfiguration(self) -> Iterator[None]:

@@ -99,12 +99,46 @@ class ManagerGenerationLifecycleTest(unittest.TestCase):
             active.runtime_preferences.return_value = final
             return True
 
+        previous.stop_all_with_runtime_preferences.side_effect = previous.runtime_preferences
         hooks = replace(self.hooks(), wait_for_manager_idle=drain)
         self.lifecycle(Mock(return_value=candidate), hooks).reload(
             AppConfig(), previous, AppConfig(base_path="/new"), persist=False
         )
-        candidate.apply_runtime_preferences.assert_any_call(final)
-        candidate.apply_runtime_preferences.assert_called_with(final, persist=True)
+        candidate.apply_runtime_preferences.assert_called_once_with(final, persist=True)
+
+    def test_reload_transfers_quiesced_preferences_before_candidate_accepts_commands(self) -> None:
+        previous, candidate = Mock(), Mock()
+        previous.runtime_preferences.return_value = {"detection_enabled": {"gate": True}}
+        final = {"detection_enabled": {"gate": False}}
+        previous.stop_all_with_runtime_preferences.return_value = final
+
+        def start():
+            candidate.apply_runtime_preferences.assert_called_once_with(final, persist=True)
+
+        candidate.start_all.side_effect = start
+        self.lifecycle(Mock(return_value=candidate), self.hooks()).reload(
+            AppConfig(), previous, AppConfig(base_path="/new"), persist=False
+        )
+        candidate.start_all.assert_called_once_with()
+        # A second application could overwrite commands accepted during startup.
+        candidate.apply_runtime_preferences.assert_called_once_with(final, persist=True)
+
+    def test_reload_recovery_uses_quiesced_old_generation_including_removed_cameras(self) -> None:
+        previous, candidate, recovery = Mock(), Mock(), Mock()
+        final = {
+            "camera_enabled": {"gate": True, "removed": False},
+            "recording_enabled": {"removed": False},
+            "detection_enabled": {"gate": False},
+        }
+        previous.runtime_preferences.return_value = {**final, "detection_enabled": {"gate": True}}
+        previous.stop_all_with_runtime_preferences.return_value = final
+        candidate.start_all.side_effect = RuntimeError("candidate failed")
+        lifecycle = self.lifecycle(Mock(side_effect=[candidate, recovery]), self.hooks())
+
+        with self.assertRaisesRegex(RuntimeError, "previous configuration was restored"):
+            lifecycle.reload(AppConfig(), previous, AppConfig(base_path="/new"), persist=False)
+
+        recovery.apply_runtime_preferences.assert_called_once_with(final, persist=True)
 
     def test_reload_refuses_to_stop_manager_when_request_drain_times_out(self) -> None:
         previous = Mock()
