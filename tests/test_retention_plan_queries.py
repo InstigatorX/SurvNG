@@ -514,6 +514,47 @@ def test_batch_rechecks_reference_moved_between_pages(tmp_path: Path, fallback: 
     assert full.call_count == int(fallback)
 
 
+@pytest.mark.parametrize("provider", ["full", "fallback", "mutating_fallback"])
+def test_batch_refreshes_full_protection_after_retry_filtering(tmp_path, monkeypatch, provider):
+    store = EventStore(tmp_path)
+    index = _recording_index(tmp_path)
+    clips = [str(tmp_path / "recordings" / f"{i}.mp4") for i in range(3)]
+    _insert_clips(index, [(path, "gate", i, i + 1, "default") for i, path in enumerate(clips)])
+
+    def reference(i):
+        with store._connect() as writer:
+            writer.execute(
+                "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
+                (str(i), f"./recordings/{i}.mp4"),
+            )
+
+    def lookup(paths):
+        if provider == "mutating_fallback":
+            paths.clear()
+        return None
+
+    def retry_ready(path):
+        if path == clips[1]:
+            reference(1)
+        return True
+
+    reference(0)
+    delete = Mock(return_value=False)
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(index), RecordingRetentionConfig(),
+        protected_paths_provider=store.protected_recording_paths,
+        protected_subset_provider=None if provider == "full" else lookup,
+        volume_verdict=lambda path: "present", delete_recording_provider=delete,
+    )
+    monkeypatch.setattr(service, "_candidate_retry_ready", retry_ready)
+    service._apply_plan(
+        {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
+        apply=True, now_epoch=2_000_000, planned_reclaim_bytes=0,
+        quota_reclaim_bytes=0, free_reclaim_by_location={},
+    )
+    delete.assert_called_once_with(Path(clips[2]))
+
+
 def test_idle_snapshot_pass_skips_ranking_but_expired_asset_still_qualifies(tmp_path, monkeypatch):
     store = EventStore(tmp_path)
     with store._connect() as conn:
@@ -539,7 +580,7 @@ def test_idle_snapshot_pass_skips_ranking_but_expired_asset_still_qualifies(tmp_
     )] == ["old.jpg"]
 
 
-def test_alias_heavy_selection_falls_back_once_and_refreshes_next_batch(tmp_path: Path) -> None:
+def test_alias_heavy_selection_falls_back_once_per_scan_and_final_check(tmp_path: Path) -> None:
     store = EventStore(tmp_path)
     path = _recording_index(tmp_path)
     with sqlite3.connect(path) as conn:
@@ -568,11 +609,11 @@ def test_alias_heavy_selection_falls_back_once_and_refreshes_next_batch(tmp_path
         )]
 
     assert selected() == [str(tmp_path / "500.mp4")]
-    assert full.call_count == subset.call_count == 1
+    assert full.call_count == subset.call_count == 2
     with store._connect() as conn:
         conn.execute("update acquired_observations set recording_path='./500.mp4' where id='1'")
     assert selected() == [str(tmp_path / "1.mp4")]
-    assert full.call_count == subset.call_count == 2
+    assert full.call_count == subset.call_count == 4
 
 
 def test_subset_only_cannot_fall_back_to_unprotected_cleanup(tmp_path: Path) -> None:
