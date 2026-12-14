@@ -443,18 +443,28 @@ def test_recorder_checks_only_candidate_references_and_fresh_leases(tmp_path: Pa
     assert selected() == [paths[0], paths[258]]
 
 
-def test_playback_leases_do_not_mutate_borrowed_incident_protection(tmp_path: Path) -> None:
+@pytest.mark.parametrize("in_place", [False, True])
+def test_playback_lease_and_incident_sets_stay_independent(tmp_path: Path, in_place: bool) -> None:
     from survng.app.recorder import Recorder
 
     clip = str(tmp_path / "recordings" / "leased.mp4")
     references: set[str] = set()
+
+    def subset(paths):
+        if in_place:
+            paths.intersection_update(references)
+            return paths
+        return references
+
     recorder = Recorder(
         "ffmpeg", tmp_path,
         protected_recording_paths=lambda: references,
-        protected_recording_subset=lambda paths: references,
+        protected_recording_subset=subset,
     )
+    requested = {clip}
     recorder._playback_leases[clip] = float("inf")
-    assert recorder._protected_recording_subset({clip}) == {clip}
+    assert recorder._protected_recording_subset(requested) == {clip}
+    assert requested == {clip}
     recorder._playback_leases.clear()
     assert recorder._protected_recording_subset({clip}) == set()
     assert references == set()
