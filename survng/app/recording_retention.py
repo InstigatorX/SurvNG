@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from itertools import islice
@@ -1176,7 +1176,7 @@ class RecordingRetentionService:
         )
 
     def _selection_protection(self) -> Callable[[set[str]], set[str]]:
-        """Use fresh subset reads or one full snapshot for this selection only."""
+        """Share a fallback snapshot across pages, never across the final check."""
         lookup = self.protected_subset_provider
         if lookup is None:
             return self._normalized_protected_paths().intersection
@@ -1185,7 +1185,8 @@ class RecordingRetentionService:
         def excluded(paths: set[str]) -> set[str]:
             nonlocal protected
             if protected is None:
-                subset = lookup(paths)
+                # A provider can filter its input in place before declining.
+                subset = lookup(paths.copy())
                 if subset is not None:
                     return subset
                 if self._stop.is_set():
@@ -1200,7 +1201,7 @@ class RecordingRetentionService:
         streams: Sequence[Iterator[sqlite3.Row]],
         limit_per_group: int,
         excluded: Callable[[set[str]], set[str]],
-    ) -> Iterator[sqlite3.Row]:
+    ) -> Generator[sqlite3.Row, None, None]:
         remaining = [limit_per_group] * len(streams)
 
         def tagged(group: int, rows: Iterator[sqlite3.Row]) -> Iterator[tuple[int, sqlite3.Row]]:
@@ -1468,7 +1469,9 @@ class RecordingRetentionService:
         # Page reads can see different commits. Recheck the entire bounded
         # batch against one incident snapshot after releasing the index reader.
         # Don't refill from unchecked rows. Playback is checked again at unlink.
-        protected = excluded(set(candidates))
+        del excluded  # Release any large cached fallback before reading again.
+        recheck = self._selection_protection()
+        protected = recheck(set(candidates))
         if self._stop.is_set():
             return []
         return sorted(
