@@ -992,7 +992,24 @@ class RecordingIndexMixin:
             return False
         return now_epoch - modified_at >= RECORDING_FINALIZE_GRACE_SECONDS
 
-    def _store_recording_rows(self, camera_id: str, source: str, rows: list[dict], validate_new: bool = False) -> None:
+    def _store_segment_timing(
+        self, camera_id: str, source: str, path: Path, start: float, duration: float,
+    ) -> None:
+        """Store a closed cut's CSV range without replacing its published name."""
+        verdict = self._file_verdict(path)
+        if verdict == "confirmed_absent":
+            return  # retention may already have removed this file on recovery
+        if verdict != "present":
+            raise OSError("recording volume unavailable")
+        rows = self._recording_rows_for_files(camera_id, source, [path], writer_closed=True)
+        if not rows:
+            raise OSError("recording timing correction deferred")
+        rows[0].update(start_epoch=start, end_epoch=start + duration, duration_seconds=duration)
+        self._store_recording_rows(camera_id, source, rows, closed_timing=True)
+
+    def _store_recording_rows(
+        self, camera_id: str, source: str, rows: list[dict], validate_new: bool = False, *, closed_timing: bool = False,
+    ) -> None:
         if not rows:
             return
         new_metadata_rows = []
@@ -1033,6 +1050,7 @@ class RecordingIndexMixin:
                 str(row.get("stream_fingerprint") or ""),
                 1 if row.get("fingerprint_checked", False) else 0,
                 str(row.get("location_id") or "default"),
+                closed_timing, closed_timing, closed_timing,
                 None, None,  # compare-and-swap only after a verified identity change
             )
             for row in rows
@@ -1045,11 +1063,23 @@ class RecordingIndexMixin:
                 ON CONFLICT(path) DO UPDATE SET
                     size_bytes=excluded.size_bytes,
                     modified_at=excluded.modified_at,
-                    duration_seconds=CASE WHEN excluded.validated = 1 THEN excluded.duration_seconds
+                    -- Only the muxer can correct a published filename time.
+                    -- Rediscovery must retain that correction. A later probe
+                    -- still supplies its measured duration at the corrected start.
+                    start_epoch=CASE WHEN ? THEN excluded.start_epoch ELSE recordings.start_epoch END,
+                    duration_seconds=CASE
+                        WHEN excluded.validated = 1 THEN excluded.duration_seconds
                         WHEN recordings.validated = 1 AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
-                        THEN recordings.duration_seconds ELSE excluded.duration_seconds END,
-                    end_epoch=CASE WHEN excluded.validated = 1 THEN excluded.end_epoch
-                        WHEN recordings.validated = 1 AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
+                        THEN recordings.duration_seconds
+                        WHEN ? OR recordings.start_epoch = excluded.start_epoch THEN excluded.duration_seconds
+                        ELSE recordings.duration_seconds END,
+                    end_epoch=CASE
+                        WHEN ? THEN excluded.start_epoch + CASE
+                            WHEN recordings.validated = 1 AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
+                            THEN recordings.duration_seconds ELSE excluded.duration_seconds END
+                        WHEN excluded.validated = 1 THEN recordings.start_epoch + excluded.duration_seconds
+                        WHEN recordings.start_epoch != excluded.start_epoch
+                            OR (recordings.validated = 1 AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at)
                         THEN recordings.end_epoch ELSE excluded.end_epoch END,
                     playback_duration_seconds=CASE
                         WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
@@ -2100,6 +2130,11 @@ class RecordingIndexMixin:
             if now >= latest + self.segment_seconds + OPEN_SEGMENT_OVERRUN_SECONDS:
                 return None, (recent[-1], latest, False)
             previous = self.recording_start_epoch(recent[0]) if len(recent) == 2 else None
+            corrections = getattr(item[2], "closed_starts", None) if item else None
+            if previous is not None and isinstance(corrections, deque) and corrections:
+                path, corrected = corrections[-1]
+                if path == recent[0]:
+                    previous = corrected
             closed = (recent[0], previous, True) if previous is not None else None
             return (recent[-1], latest), closed
 

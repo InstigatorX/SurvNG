@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import sqlite3
+import struct
 import subprocess
 import threading
 import time
@@ -21,6 +22,46 @@ from pathlib import Path
 LOGGER = logging.getLogger("survng.app.recorder")
 STAGE = r"\.survng-[0-9a-f]{32}"
 OUTPUT = "%09d.mp4"
+
+
+# Keep the original v1 anchor readable in the first 128 bytes. Sparse
+# adjustments follow as (first sequence affected, cumulative seconds).
+_ADJUSTMENT = struct.Struct(">Qd")
+
+
+class SegmentClock:
+    """Bound drift by the earliest deliveries, never by remote file times."""
+
+    def __init__(self) -> None:
+        self.shift = 0.0
+        self.samples: deque[tuple[float, float]] = deque()
+        self.changed = 0.0
+
+    def observe(self, offset: float, elapsed: float) -> float:
+        # A burst drained by a single poll is one clock observation. Delayed
+        # publication can only move the observation later. Require multiple
+        # independent cuts. Correct up to 50 ms per minute, or a proportional
+        # step for cameras with cuts longer than a minute.
+        if self.samples and elapsed - self.samples[-1][0] < 1:
+            return self.shift
+        if self.samples and elapsed - self.samples[-1][0] > 600:
+            self.samples.clear()
+        self.samples.append((elapsed, elapsed - offset))
+        while len(self.samples) > 6 and self.samples[0][0] < elapsed - 600:
+            self.samples.popleft()
+        if elapsed - self.changed >= 59 and len(self.samples) >= 6:
+            errors = sorted(error - self.shift for _, error in self.samples)
+            span = elapsed - self.samples[0][0]
+            step = min(0.25, max(0.05, span / (len(self.samples) - 1) / 1200))
+            if errors[2] < -0.05:
+                self.shift -= min(step, -errors[2])
+                self.changed = elapsed
+            elif span >= 480 and errors[0] > 1.0:
+                # A slow media clock and delayed delivery look alike. Only
+                # follow a persistent lag, leaving room for publisher jitter.
+                self.shift += step
+                self.changed = elapsed
+        return self.shift
 
 
 class SegmentPublisher:
@@ -40,6 +81,14 @@ class SegmentPublisher:
         self.recovering = not create
         self.header = f"SurvNG segments v1 {self.generation}\n".encode()
         self.published_paths: deque[Path] = deque(maxlen=64)
+        self.correct: Callable[[Path, float, float], None] | None = None
+        self.closed_starts: deque[tuple[Path, float]] = deque(maxlen=2)
+        self.clock = SegmentClock()
+        self.started: float | None = None
+        self.adjustments: deque[tuple[int, float]] = deque(maxlen=66)
+        self.last_offset: float | None = None
+        self.calibrated = -1
+        self.next_timing_warning = -math.inf
         if create:
             directory.mkdir(mode=0o700)
         flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT | os.O_EXCL if create else 0)
@@ -60,8 +109,20 @@ class SegmentPublisher:
                 contents = os.read(self.fd, 128)
                 if not contents.startswith(self.header):
                     raise ValueError("unknown recorder lease")
-                anchor = contents[len(self.header):]
+                anchor = contents[len(self.header):].strip()
                 self.anchor = float(anchor) if anchor else None
+                # One record at most per cut. Only the last 64 published
+                # names can be pending. A partial write preceded any link.
+                size = max(0, os.fstat(self.fd).st_size - 128)
+                end = size - size % _ADJUSTMENT.size
+                begin = max(0, end - 66 * _ADJUSTMENT.size)
+                data = os.pread(self.fd, end - begin, 128 + begin)
+                if len(data) != end - begin:
+                    raise OSError("incomplete recording clock")
+                for seq, shift in _ADJUSTMENT.iter_unpack(data):
+                    if not math.isfinite(shift) or (self.adjustments and seq <= self.adjustments[-1][0]):
+                        raise ValueError("invalid recording clock")
+                    self.adjustments.append((seq, shift))
         except BaseException:
             os.close(self.fd)
             if create:
@@ -83,9 +144,10 @@ class SegmentPublisher:
         verified: Callable[[Path], bool],
         queue: Callable[[list[Path]], None],
         active: Path | None = None,
+        correct: Callable[[Path, float, float], None] | None = None,
     ) -> bool:
         retry = False
-        failure = None
+        failure: Exception | None = None
         for directory in camera_dir.glob(".survng-*"):
             if directory == active or not re.fullmatch(STAGE, directory.name) or directory.is_symlink():
                 continue
@@ -94,6 +156,7 @@ class SegmentPublisher:
                     retry = True
                     continue
                 old = cls(directory, create=False)
+                old.correct = correct
             except BlockingIOError:
                 retry = True
                 continue
@@ -130,21 +193,81 @@ class SegmentPublisher:
             return []
         paths = set(self.published_paths)
         paths.add(self._destination(0, 0.0))
+        for sequence, offset in self._tail_offsets():
+            paths.add(self._destination(sequence, offset))
+        return sorted(path for path in paths if path.is_file())[-64:]
+
+    def _tail_offsets(self) -> list[tuple[int, float]]:
+        offsets = []
         if self.journal.exists():
+            previous = None
             with self.journal.open("rb") as journal:
                 journal.seek(max(0, journal.seek(0, os.SEEK_END) - 4096))
                 if journal.tell():
                     journal.readline()
-                for line in journal.readlines()[-64:]:
+                for line in journal.readlines()[-65:]:
                     if not line.endswith(b"\n"):
                         continue
-                    name, _, end = line.split(b",")
-                    paths.add(self._destination(int(name.removesuffix(b".mp4")) + 1, float(end)))
-        return sorted(path for path in paths if path.is_file())[-64:]
+                    name, start, end = line.split(b",")
+                    seq = int(name.removesuffix(b".mp4"))
+                    if previous is not None and seq == previous[0] and (self.recovering or seq == self.sequence - 1):
+                        self._correct_start(seq, previous[1], float(start), float(end))
+                    previous = seq + 1, float(end)
+                    offsets.append(previous)
+        return offsets
+
+    def _correct_start(self, sequence: int, provisional: float, start: float, end: float) -> None:
+        # The current CSV line is unavailable until the muxer closes the
+        # file. Preserve the public hard link and correct the index, including
+        # on replay. Avoid another index write for ordinary frame rounding.
+        if self.correct is None:
+            return
+        if not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end:
+            # A reset or truncated final cut can lack a usable video span.
+            # Keep its provisional start for the normal final media probe.
+            now = time.monotonic()
+            if now >= self.next_timing_warning:
+                LOGGER.warning("No usable closed video interval at cut %d", sequence)
+                self.next_timing_warning = now + 60
+            return
+        if abs(start - provisional) <= 0.1:
+            return
+        path = self._destination(sequence, provisional)
+        epoch = self._epoch(sequence, start)
+        if self.closed_starts and self.closed_starts[-1] == (path, epoch):
+            return
+        self.correct(path, epoch, end - start)
+        self.closed_starts.append((path, epoch))
+
+    def _epoch(self, sequence: int, offset: float) -> float:
+        assert self.anchor is not None
+        shift = next((value for cut, value in reversed(self.adjustments) if cut <= sequence), 0.0)
+        return self.anchor + offset + shift
+
+    def _calibrate(self, offset: float) -> None:
+        if self.started is None or not self.sequence:
+            return
+        if self.sequence == self.calibrated:
+            return  # a retry after link must derive exactly the same name
+        shift = self.clock.observe(offset, time.monotonic() - self.started)
+        if shift == (self.adjustments[-1][1] if self.adjustments else 0.0):
+            self.calibrated = self.sequence
+            return
+        data = _ADJUSTMENT.pack(self.sequence, shift)
+        pos = os.fstat(self.fd).st_size
+        try:
+            if os.pwrite(self.fd, data, pos) != len(data):
+                raise OSError("incomplete recording clock")
+            os.fsync(self.fd)
+        except OSError:
+            os.ftruncate(self.fd, pos)
+            raise
+        self.adjustments.append((self.sequence, shift))
+        self.calibrated = self.sequence
 
     def _destination(self, sequence: int, offset: float) -> Path:
         assert self.anchor is not None
-        stamp = datetime.fromtimestamp(self.anchor + offset).astimezone()
+        stamp = datetime.fromtimestamp(self._epoch(sequence, offset)).astimezone()
         folder = self.directory.parent / stamp.strftime("%Y-%m-%d") / stamp.strftime("%H")
         return folder / f"{stamp:%Y%m%d-%H%M%S.%f%z}-{self.generation}-{sequence:09d}.mp4"
 
@@ -189,13 +312,17 @@ class SegmentPublisher:
                 line = journal.readline(256)
                 if not line.endswith(b"\n"):
                     raise OSError("incomplete segment timing")
-                name, _, end = line.split(b",")
+                name, start, end = line.split(b",")
                 if name == expected:
                     offset = float(end)
                     if not math.isfinite(offset) or offset < 0:
                         raise ValueError("invalid segment timing")
+                    if self.last_offset is not None and self.sequence > 1:
+                        self._correct_start(self.sequence - 1, self.last_offset, float(start), offset)
                     self.cursor = journal.tell()
                     return offset
+                if self.recovering and name == f"{self.sequence - 2:09d}.mp4".encode():
+                    self.last_offset = float(end)
 
     def publish(self) -> None:
         while True:
@@ -212,7 +339,9 @@ class SegmentPublisher:
                 # The recorder and a remote filesystem may have different
                 # clocks. Only use mtime after an unobserved startup crash.
                 anchor = info.st_mtime if self.recovering else time.time()
-                data = str(anchor).encode()
+                if not self.recovering:
+                    self.started = time.monotonic()
+                data = str(anchor).encode().ljust(128 - len(self.header))
                 if os.pwrite(self.fd, data, len(self.header)) != len(data):
                     raise OSError("incomplete recording anchor")
                 os.fsync(self.fd)
@@ -220,6 +349,7 @@ class SegmentPublisher:
             cursor = self.cursor
             offset = self._read_offset()
             try:
+                self._calibrate(offset)
                 target = self._destination(self.sequence, offset)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 try:
@@ -232,6 +362,7 @@ class SegmentPublisher:
             except BaseException:
                 self.cursor = cursor
                 raise
+            self.last_offset = offset
             self.published_paths.append(target)
             self.sequence += 1
 
@@ -241,6 +372,7 @@ class SegmentPublisher:
         # Consume the shared tail only after commit so the normal stop path
         # cannot enqueue the same probes again after maintenance drains them.
         if self.published_paths:
+            self._tail_offsets()  # the last cut may have no successor
             queue(list(self.published_paths))
             self.published_paths.clear()
         self.cleanup()
@@ -260,10 +392,15 @@ class SegmentPublisher:
                         return
                     # Check promptly for the first open, then sleep until
                     # near the expected next cut instead of polling at 10 Hz.
-                    delay = 0.1 if self.anchor is None else min(
-                        seconds, max(0.5, self.anchor + self.sequence * seconds - time.time() - 0.25)
-                    )
-                except (OSError, ValueError, OverflowError) as error:
+                    if self.started is None:
+                        delay = 0.1
+                    else:
+                        due = self.started + self.sequence * seconds + self.clock.shift
+                        # Long segments need enough lead to observe an early
+                        # close across several successive clock samples.
+                        lead = max(0.25, 0.003 * seconds)
+                        delay = min(seconds, max(0.5, due - time.monotonic() - lead))
+                except (OSError, ValueError, OverflowError, sqlite3.Error) as error:
                     if exited:
                         raise
                     if time.monotonic() - last_error >= 60:

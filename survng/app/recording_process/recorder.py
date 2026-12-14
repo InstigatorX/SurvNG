@@ -198,6 +198,7 @@ class Recorder(RecordingIndexMixin):
                     verified=lambda owner: self._file_verdict(owner) == "present",
                     queue=lambda paths: self._queue_closed_recordings(camera_id, source, paths),
                     active=active,
+                    correct=lambda *args: self._store_segment_timing(camera_id, source, *args),
                 )
                 if retry:
                     self._defer_segment_recovery(key)
@@ -242,6 +243,7 @@ class Recorder(RecordingIndexMixin):
             self._recover_recording_segments(camera.id, source)
             audio_args = self._audio_output_args(camera, source)
             publisher = SegmentPublisher.start(camera_dir)
+            publisher.correct = lambda *args: self._store_segment_timing(camera.id, source, *args)
             output = str(publisher.directory).replace("%", "%%") + "/" + OUTPUT
             command = [
                 self.ffmpeg_path,
@@ -298,6 +300,7 @@ class Recorder(RecordingIndexMixin):
             )
             keeper.stage = publisher.directory
             keeper.published_paths = publisher.published_paths
+            keeper.closed_starts = publisher.closed_starts
             keeper.start()
             threading.Thread(
                 target=self._monitor_ffmpeg_stderr,
