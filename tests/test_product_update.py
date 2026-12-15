@@ -611,3 +611,148 @@ def test_homekit_rebuild_job_only_builds_and_reports_the_outcome(
     else:
         assert status["status"] == "complete"
         assert status["job"]["phase"] == "HomeKit worker rebuilt"
+
+
+def _repo_one_commit_behind(tmp_path: Path) -> Path:
+    repo = _init_survng_repo(tmp_path)
+    bare = tmp_path / "remote.git"
+    _git(tmp_path, "clone", "--bare", str(repo), str(bare))
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "fetch", "origin")
+    work = tmp_path / "publisher"
+    _git(tmp_path, "clone", str(bare), str(work))
+    _git(work, "config", "user.email", "test@example.com")
+    _git(work, "config", "user.name", "Test")
+    (work / "survng" / "marker.txt").write_text("next\n", encoding="utf-8")
+    _git(work, "add", "survng/marker.txt")
+    _git(work, "commit", "-m", "next change")
+    _git(work, "push", "origin", "main")
+    return repo
+
+
+def _skip_dependency_installs(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_run = subprocess.run
+    real_which = shutil.which
+
+    def fake_run(command, **kwargs):
+        cmd = [str(part) for part in command]
+        if len(cmd) >= 4 and cmd[1:4] == ["-m", "pip", "install"]:
+            return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr("survng.app.product_update.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "survng.app.product_update.shutil.which",
+        lambda name: None if name == "npm" else real_which(name),
+    )
+    monkeypatch.setattr("survng.app.product_update.time.sleep", lambda _seconds: None)
+
+
+def _wait_for_job(service: ProductUpdateService) -> dict:
+    for _ in range(200):
+        status = service.status(refresh_remote=False)
+        if status["status"] not in {"running"}:
+            return status
+        threading.Event().wait(0.05)
+    return service.status(refresh_remote=False)
+
+
+def test_native_update_is_unavailable_when_survng_cannot_restart_itself(tmp_path: Path) -> None:
+    repo = _repo_one_commit_behind(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD")
+    restart = Mock()
+    service = ProductUpdateService(
+        repo_root=repo,
+        request_server_restart=restart,
+        restart_unavailable_reason=lambda: "No service manager supervises SurvNG.",
+    )
+
+    status = service.status(refresh_remote=True)
+    assert status["behind_count"] == 1
+    assert status["can_update"] is False
+    assert status["message"].endswith(
+        "Updating from here is unavailable: No service manager supervises SurvNG."
+    )
+    with pytest.raises(RuntimeError, match="No service manager supervises SurvNG"):
+        service.start()
+    assert service.status()["status"] == "idle"
+    assert _git(repo, "rev-parse", "HEAD") == head
+    restart.assert_not_called()
+
+
+def test_an_update_whose_restart_fails_reports_it_is_installed_and_needs_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo_one_commit_behind(tmp_path)
+    _skip_dependency_installs(monkeypatch)
+    restart = Mock(side_effect=RuntimeError("SurvNG is already restarting or shutting down"))
+    service = ProductUpdateService(repo_root=repo, request_server_restart=restart)
+
+    service.start()
+    status = _wait_for_job(service)
+
+    assert status["status"] == "restart_required", status
+    assert (repo / "survng" / "marker.txt").is_file()
+    error = status["job"]["error"]
+    assert "is installed" in error and "already restarting" in error
+    assert "Restart SurvNG to finish the update" in error
+    assert status["message"] == error
+    restart.assert_called_once_with()
+    # Not stuck: a new job is not refused as "already running".
+    with pytest.raises(RuntimeError) as refused:
+        service.start()
+    assert "already running" not in str(refused.value)
+
+
+def test_a_restart_abandoned_after_it_was_scheduled_reports_restart_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo_one_commit_behind(tmp_path)
+    _skip_dependency_installs(monkeypatch)
+    restart = Mock(return_value={"ok": True, "status": "restart_scheduled", "instance_id": "abc"})
+    service = ProductUpdateService(repo_root=repo, request_server_restart=restart)
+
+    service.restart_failed("not for an idle job")
+    assert service.status()["status"] == "idle"
+
+    service.start()
+    assert _wait_for_job(service)["status"] == "restarting"
+    # The restart thread gave up, e.g. the managed server was detached.
+    service.restart_failed("the managed server was detached before the restart")
+
+    status = service.status(refresh_remote=False)
+    assert status["status"] == "restart_required"
+    assert service._restart_deadline is None
+    error = status["job"]["error"]
+    assert "is installed" in error
+    assert "itself: the managed server was detached before the restart. Restart SurvNG" in error
+    with pytest.raises(RuntimeError) as refused:
+        service.start()
+    assert "already running" not in str(refused.value)
+
+
+def test_a_restart_that_never_happens_stops_blocking_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from survng.app import product_update
+
+    repo = _repo_one_commit_behind(tmp_path)
+    _skip_dependency_installs(monkeypatch)
+    restart = Mock(return_value={"ok": True, "status": "restart_scheduled", "instance_id": "abc"})
+    service = ProductUpdateService(repo_root=repo, request_server_restart=restart)
+
+    service.start()
+    assert _wait_for_job(service)["status"] == "restarting"
+    with pytest.raises(RuntimeError, match="already running"):
+        service.start()
+
+    # The process was not replaced within the deadline.
+    assert service._restart_deadline is not None
+    assert service._restart_deadline - product_update.time.monotonic() > 60
+    service._restart_deadline = product_update.time.monotonic() - 1
+    status = service.status(refresh_remote=False)
+    assert status["status"] == "restart_required"
+    assert "did not restart" in status["job"]["error"]
+    with pytest.raises(RuntimeError) as refused:
+        service.start()
+    assert "already running" not in str(refused.value)

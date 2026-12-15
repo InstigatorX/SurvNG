@@ -1731,7 +1731,7 @@ class IntelligenceService:
         retention_plan = retention.get('plan') or {}
         retention_reclaim = retention_plan.get('reclaim') or {}
         last_retention_run = retention.get('last_run') or {}
-        next_actions: list[dict[str, str]] = [{'label': 'Open Telemetry', 'href': '/admin?section=telemetry'}]
+        next_actions: list[dict[str, str]] = [{'label': 'Open Telemetry', 'href': '/admin?section=telemetry&subsection=health'}]
         if unhealthy:
             first_id = str(unhealthy[0].get('camera_id') or '').strip()
             if first_id:
@@ -1742,7 +1742,7 @@ class IntelligenceService:
         payload = {'cameras': status.get('cameras'), 'unhealthy_cameras': unhealthy, 'storage': status.get('storage'), 'detector': {'enabled': detector.get('enabled'), 'backend': detector.get('loaded_backend'), 'device': detector.get('loaded_device'), 'ready': bool(detector.get('openvino_loaded') or detector.get('coreml_loaded')), 'average_inference_ms': runtime.get('average_inference_ms'), 'queue_depth': runtime.get('queue_depth'), 'failed_inferences': runtime.get('failed_inferences'), 'active_workers': runtime.get('active_workers'), 'configured_workers': runtime.get('configured_workers'), 'reid_ready': bool((detector.get('reid') or {}).get('loaded'))}, 'mqtt': {key: (status.get('mqtt') or {}).get(key) for key in ('enabled', 'connected', 'last_error', 'publish_failures', 'pending_incidents', 'server_lifecycle')}, 'go2rtc': status.get('go2rtc'), 'retention': {'state': retention.get('state'), 'enabled': retention.get('enabled'), 'automatic_cleanup': retention.get('automatic_cleanup'), 'last_plan_at': retention.get('last_plan_at'), 'last_run_at': retention.get('last_run_at'), 'error': retention.get('error'), 'planned_reclaim_bytes': retention_reclaim.get('planned_bytes'), 'last_deleted_files': last_retention_run.get('deleted_files'), 'last_deleted_bytes': last_retention_run.get('deleted_bytes')}, 'next_actions': next_actions}
         total = int((status.get('cameras') or {}).get('total') or 0)
         online = int((status.get('cameras') or {}).get('online') or 0)
-        return AssistantEvidence(evidence_id='E-system', kind='system_health', title='Current SurvNG health', summary=f'{online}/{total} cameras online; {len(unhealthy)} cameras need attention.', data=payload, href='/admin?section=telemetry', client_data={'next_actions': next_actions})
+        return AssistantEvidence(evidence_id='E-system', kind='system_health', title='Current SurvNG health', summary=f'{online}/{total} cameras online; {len(unhealthy)} cameras need attention.', data=payload, href='/admin?section=telemetry&subsection=health', client_data={'next_actions': next_actions})
 
     def _assistant_camera_evidence(self, active_manager: AppManager, camera_id: str) -> list[AssistantEvidence]:
         requested = camera_id.strip().lower()
@@ -1761,7 +1761,7 @@ class IntelligenceService:
                 {'label': 'Open System review', 'href': self._assistant_camera_advisor_href(current_id)},
             ]
             if not healthy:
-                next_actions.insert(1, {'label': 'Open Telemetry', 'href': '/admin?section=telemetry'})
+                next_actions.insert(1, {'label': 'Open Telemetry', 'href': '/admin?section=telemetry&subsection=health'})
             data['next_actions'] = next_actions
             evidence.append(AssistantEvidence(evidence_id=f'E-camera-{current_id}', kind='camera_health', title=label, summary=f'{current_id} is {('healthy' if healthy else 'not healthy')}; recording is {('active' if data['recording'] or data['sub_recording'] else 'inactive')}.', data=data, href=f'/?camera={quote(current_id, safe="")}', client_data={'next_actions': next_actions, 'camera_id': current_id}))
         return evidence

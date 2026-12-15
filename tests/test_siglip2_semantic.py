@@ -200,7 +200,9 @@ class Siglip2ContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "tokenizer.json"
             tokenizer.save(str(path))
-            encoded = Siglip2Tokenizer(path)(["RED truck", "red truck"])
+            loaded = Siglip2Tokenizer(path)
+            self.assertEqual(loaded.vocabulary_digest, hashlib.sha256(path.read_bytes()).hexdigest())
+            encoded = loaded(["RED truck", "red truck"])
 
         self.assertEqual(encoded["input_ids"].shape, (2, SIGLIP2_TEXT_LENGTH))
         self.assertTrue(np.array_equal(encoded["input_ids"][0], encoded["input_ids"][1]))

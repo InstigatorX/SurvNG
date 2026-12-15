@@ -45,6 +45,16 @@
   font-weight: 560;
 }
 
+/* Phone-only side-menu parts (shell/mobile.css). */
+@media (min-width: 761px) {
+  .search-mobile-toolbar,
+  .search-scope-backdrop,
+  .search-drawer-head,
+  .search-drawer-options {
+    display: none;
+  }
+}
+
 .search-scope-panel {
   border: 0;
   border-right: 1px solid var(--line);

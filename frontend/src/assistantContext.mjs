@@ -64,7 +64,11 @@ export function assistantContextLabel(value = {}, formatter = null) {
 export function assistantContextPrompts(value = {}) {
   const context = snapshotAssistantContext(value, value?.time_zone);
   const camera = cameraLabel(context) || "this camera";
-  if (context.page === "incidents" && context.incident_event_id) return ["Analyze this incident", "Trace this incident across cameras", "Open this incident in Timeline"];
+  if (context.page === "incidents" && context.incident_event_id) return [
+    "What triggered this incident?",
+    "What can you see in this incident’s image?",
+    "Which other cameras may have seen the same activity?",
+  ];
   if (context.page === "timeline") return ["Summarize activity around this time", `Create a timelapse for ${camera}`, "Find related incidents"];
   if (context.page === "search") return ["Find person incidents from the last 24 hours", "Summarize recent activity", "Is everything healthy?"];
   if (context.page === "people") return ["Summarize recent person activity", "Is everything healthy?", "Find person incidents from the last 24 hours"];

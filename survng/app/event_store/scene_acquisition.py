@@ -6,9 +6,12 @@ import json
 import math
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 
 from ..database_polling import polling_connection
 from ..incident_utils import portable_media_path, snapshot_deletion_claimed
+from ..main_database import MainDatabaseConnection, create_index_logged
+from ..perf_samples import ACQUISITION_PROFILE_FIELDS
 from ..scene_identity import observation_identity
 
 # Five evenly spaced confirmation frames must remain close enough for the
@@ -37,7 +40,29 @@ REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL = (
     "(select observation_id from acquired_sample_observations where sample_id=?)"
 )
 
+
+def _acquisition_phase(conn, phase):
+    # The acquisition ledger can also run on a plain SQLite connection.
+    if isinstance(conn, MainDatabaseConnection):
+        return conn.time_phase(f"acquire_{phase}_ms", sql_field=f"acquire_{phase}_sql_ms")
+    return nullcontext()
+
+
 class EventStoreSceneAcquisitionMixin:
+    # The standalone acquisition ledger has no event store, recording
+    # ownership or attachment projection. EventStore overrides this method.
+    _recordings = None
+
+    def _observation_recording(self, path):
+        if self._recordings is not None:
+            return self._recordings.portable(path)
+        return portable_media_path(self.storage_dir, path)
+
+    @contextmanager
+    def _recording_write(self, path, objects):
+        with self._lock, self._connect() as conn:
+            yield conn
+
     def _init_scene_acquisition_db(self):
         with self._lock, self._connect() as conn:
             conn.executescript("""
@@ -141,6 +166,12 @@ class EventStoreSceneAcquisitionMixin:
                     on scene_candidate_admissions(decision_id);
                 create table if not exists acquired_expired_snapshots (snapshot_path text primary key);
             """)
+            create_index_logged(
+                conn, "scene_candidate_job_decision",
+                "create index if not exists scene_candidate_job_decision "
+                "on scene_candidate_jobs(decision_id) where decision_id is not null",
+            )
+
     @staticmethod
     def _sample_payload(conn, sample_id):
         row = conn.execute("select * from acquired_samples where id=?", (sample_id,)).fetchone()
@@ -263,24 +294,39 @@ class EventStoreSceneAcquisitionMixin:
         if existing:
             if (existing["camera_id"], existing["captured_epoch"], existing["source"]) != (camera_id, captured_epoch, source):
                 raise ValueError("acquisition identity collision")
-            refresh = self._record_activity_measurements(conn, sample_id, metadata) > 0
-            snapshot = self._acquired_media_path(conn, snapshot_path)
-            if snapshot and not existing["snapshot_path"]:
-                refresh = True
-                conn.execute("update acquired_samples set snapshot_path=? where id=?", (snapshot,sample_id))
-                conn.execute(REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL, (snapshot,sample_id))
-                self._register_acquired_snapshot(conn,snapshot,camera_id,captured_epoch,(metadata or {}).get("snapshot_size_bytes",0))
+            with _acquisition_phase(conn, "measurements"):
+                refresh = self._record_activity_measurements(conn, sample_id, metadata) > 0
+            with _acquisition_phase(conn, "media"):
+                snapshot = self._acquired_media_path(conn, snapshot_path)
+                if snapshot and not existing["snapshot_path"]:
+                    refresh = True
+                    conn.execute("update acquired_samples set snapshot_path=? where id=?",
+                                 (snapshot, sample_id))
+                    conn.execute(REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL, (snapshot, sample_id))
+                    self._register_acquired_snapshot(conn, snapshot, camera_id, captured_epoch,
+                                                     (metadata or {}).get("snapshot_size_bytes", 0))
+            if self._recordings and getattr(conn, "recording_verdicts", None):
+                for key in existing["observation_ids"]:
+                    if self._recordings.retry(conn, "acquired_id", key):
+                        refresh = True
             if request_confirmation:
                 self._enqueue_scene_candidate(conn, camera_id, seed_sample_id=sample_id, **request_confirmation)
-            return {**(self._sample_payload(conn,sample_id) if refresh else existing), "created": False}
+            if refresh:
+                with _acquisition_phase(conn, "readback"):
+                    existing = self._sample_payload(conn, sample_id)
+            return {**existing, "created": False}
         if status == "failed" and observations:
             raise ValueError("failed acquisition cannot contain detections")
-        snapshot = self._acquired_media_path(conn, snapshot_path)
-        recording = portable_media_path(self.storage_dir, str(recording_path or ""))
+        with _acquisition_phase(conn, "media"):
+            snapshot = self._acquired_media_path(conn, snapshot_path)
+            recording = self._observation_recording(recording_path)
         conn.execute("insert into acquired_samples values(?,?,?,?,?,?,?,?,?)",
                      (sample_id,camera_id,captured_epoch,source,status,_json(metadata or {}),snapshot,recording,time.time()))
-        self._record_activity_measurements(conn, sample_id, metadata)
-        self._register_acquired_snapshot(conn, snapshot, camera_id, captured_epoch,(metadata or {}).get("snapshot_size_bytes",0))
+        with _acquisition_phase(conn, "measurements"):
+            self._record_activity_measurements(conn, sample_id, metadata)
+        with _acquisition_phase(conn, "media"):
+            self._register_acquired_snapshot(conn, snapshot, camera_id, captured_epoch,
+                                             (metadata or {}).get("snapshot_size_bytes", 0))
         for raw in observations:
             item = dict(raw)
             at = _epoch(item.get("captured_at_epoch", item.get("frame_captured_at_epoch", captured_epoch)))
@@ -291,22 +337,37 @@ class EventStoreSceneAcquisitionMixin:
             if not item.get("label"):
                 raise ValueError("acquired observation must have a label")
             observation_id = observation_identity(camera_id, at, item)
-            image = self._acquired_media_path(conn, item.pop("snapshot_path", ""))
-            movie = portable_media_path(self.storage_dir, str(item.pop("recording_path", "") or recording))
-            conn.execute("insert or ignore into acquired_observations values(?,?,?,?,?,?)",
-                         (observation_id,camera_id,at,_json(item),image,movie))
-            # Media acquisition may become available later; raw detector output
-            # remains the first acquired result for this source observation.
+            with _acquisition_phase(conn, "media"):
+                image = self._acquired_media_path(conn, item.pop("snapshot_path", ""))
+                movie = self._observation_recording(item.pop("recording_path", "") or recording)
+            with _acquisition_phase(conn, "observations"):
+                reason = self._recordings.reason(conn, movie) if self._recordings else ""
+                created = conn.execute("insert or ignore into acquired_observations values(?,?,?,?,?,?)",
+                                       (observation_id,camera_id,at,_json(item),image,"" if reason else movie))
+                if created.rowcount and reason:
+                    self._recordings.record_issue(conn, "acquired_id", observation_id, movie, reason)
+                elif not created.rowcount and self._recordings and movie and not reason:
+                    self._recordings.retry(conn, "acquired_id", observation_id)
+            # Later media can fill the snapshot on the first retained detection.
             if image:
-                conn.execute("update acquired_observations set snapshot_path=? where id=? and snapshot_path=''", (image,observation_id))
-                self._register_acquired_snapshot(conn,image,camera_id,at,item.get("snapshot_size_bytes",0))
-            conn.execute("insert into acquired_sample_observations values(?,?) on conflict do nothing",(sample_id,observation_id))
+                with _acquisition_phase(conn, "media"):
+                    conn.execute("update acquired_observations set snapshot_path=? where id=? and snapshot_path=''",
+                                 (image, observation_id))
+                    self._register_acquired_snapshot(conn, image, camera_id, at, item.get("snapshot_size_bytes", 0))
+            with _acquisition_phase(conn, "observations"):
+                conn.execute("insert into acquired_sample_observations values(?,?) on conflict do nothing",
+                             (sample_id, observation_id))
         if request_confirmation:
             self._enqueue_scene_candidate(conn, camera_id, seed_sample_id=sample_id, **request_confirmation)
-        return {**self._sample_payload(conn,sample_id), "created": True}
+        with _acquisition_phase(conn, "readback"):
+            sample = self._sample_payload(conn, sample_id)
+        return {**sample, "created": True}
 
     def acquire_scene_sample(self, **kwargs):
-        with self._lock, self._connect() as conn:
+        kwargs["observations"] = list(kwargs["observations"])
+        with self._recording_write(kwargs.get("recording_path") or "", kwargs["observations"]) as conn:
+            if isinstance(conn, MainDatabaseConnection):
+                conn.profile_phases(*ACQUISITION_PROFILE_FIELDS)
             conn.execute("begin immediate")
             return self._acquire_scene_sample(conn, **kwargs)
 

@@ -6,11 +6,11 @@ import asyncio
 import inspect
 import os
 import signal
-import subprocess
 import threading
 import time
 import traceback
 from collections import deque
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,7 +65,6 @@ from .manager_reload import (
 from . import process_exit
 from .local_observability import LocalObservabilityServer, build_runtime_status
 from .perf_samples import SlowSiteTable, TimedLock
-from .media_exports import MediaExportManager
 from .model_evaluation import ModelEvaluationRunner
 from .incident_queries import (
     IncidentQueryDependencies,
@@ -104,6 +103,7 @@ from .system_routes import SystemRouteDependencies, create_system_router
 from .tls_routes import TlsRouteDependencies, create_tls_router
 from .speech_routes import SpeechRouteDependencies, create_speech_router
 from .face_capture.routes import FaceCaptureRouteDependencies, create_face_capture_router
+from .object_classes.routes import ObjectClassRouteDependencies, create_object_class_router
 from .training_routes import TrainingRouteDependencies, create_training_router
 from .proxy import apply_trusted_proxy_headers, request_is_secure, scope_header
 from .security import (
@@ -125,10 +125,6 @@ config = load_config()
 MOTION_PIPELINE_REGISTRY = build_builtin_motion_registry()
 LOGGER = logging.getLogger(__name__)
 LOG_LINES: deque[dict] = deque(maxlen=1000)
-FACE_OBSERVATIONS_SYNCED = False
-FACE_OBSERVATIONS_SYNC_LOCK = threading.Lock()
-FACE_OBSERVATIONS_SYNC_THREAD_LOCK = threading.Lock()
-FACE_OBSERVATIONS_SYNC_THREAD: threading.Thread | None = None
 MANAGER_RELOAD_LOCK = threading.RLock()
 # Timed so the observability snapshot reports shared-writer wait/hold, and
 # which write statement's transaction held it for more than a second.
@@ -148,7 +144,6 @@ AI_ACTIVITY_CONDITION = threading.Condition(AI_ACTIVITY_LOCK)
 AI_ACTIVE_OPERATIONS: dict[str, int] = {}
 AI_SHUTDOWN_DRAIN_SECONDS = 30.0
 MANAGER_ACCESS_DRAIN_SECONDS = 15.0
-FACE_OBSERVATION_SYNC_STOP_SECONDS = 5.0
 SYSTEM_TELEMETRY = SystemTelemetryService()
 PROCESS_INSTANCE_ID = SYSTEM_TELEMETRY.process_instance_id
 INCIDENT_QUERIES = IncidentQueryService()
@@ -177,12 +172,17 @@ def __getattr__(name: str):
 
 PRODUCT_UPDATE = ProductUpdateService(
     request_server_restart=lambda: _request_server_restart(),
+    restart_unavailable_reason=lambda: _server_restart_unavailable_reason(),
     active_storage_tasks=lambda: _active_storage_tasks(get_manager()),
     homekit_node_path=lambda: config.homekit.node_path,
 )
 MODEL_EVALUATION = ModelEvaluationRunner(get_manager, lambda: config)
 SERVER_RESTART_LOCK = threading.Lock()
 SERVER_RESTART_SCHEDULED = False
+# Set by lifespan while the application runs: releases ONVIF PullPoint
+# subscriptions before Uvicorn drains connections, as ExecStop's SIGUSR1 does,
+# so an in-app restart frees camera subscription slots just as early.
+EARLY_SHUTDOWN_HOOK: Callable[[], None] | None = None
 
 
 def _begin_ai_operation(kind: str) -> None:
@@ -426,8 +426,9 @@ class SecurityBoundaryMiddleware:
             and APPLICATION_STOPPING.is_set()
             and str(scope.get("method") or "GET").upper() not in {"GET", "HEAD", "OPTIONS"}
             and api_path.startswith("/api/")
-            # Stopping without restarting (no supervisor): the restart is
-            # how the operator gets out of it.
+            # Stopping without restarting (no managed server): the Restart
+            # route answers 409 with how to restart SurvNG from its service
+            # manager, instead of this generic refusal.
             and not (
                 RESTART_REQUIRED.is_set()
                 and api_path in {"/api/system/restart", "/api/auth/login", "/api/auth/logout"}
@@ -738,8 +739,38 @@ def _active_storage_tasks(active_manager: AppManager) -> list[str]:
     return tasks
 
 
+def _server_restart_unavailable_reason() -> str | None:
+    """Why SurvNG cannot restart itself, or None when it can.
+
+    A restart stops the server with exit status 75 and relies on a supervisor
+    (systemd ``Restart=on-failure``, a Docker restart policy) to start it
+    again; without both, the process would just stop.
+    """
+    if not process_exit.managed_server_attached():
+        return (
+            "SurvNG cannot restart itself because it was not started with "
+            "'python -m survng.app' (it was started by uvicorn directly or with "
+            "--reload). Restart it from its service manager (systemctl or Docker), "
+            "and start it with 'python -m survng.app' under a supervisor to "
+            "restart it from here."
+        )
+    if process_exit.supervisor_detected() is None:
+        return (
+            "SurvNG cannot restart itself because no service manager (systemd or "
+            "Docker) is supervising it, so it would stop and not start again. "
+            "Restart it from wherever it was started, run 'python -m survng.app' "
+            "under systemd or Docker, or set SURVNG_SUPERVISED=1 if your "
+            "supervisor restarts it after it exits."
+        )
+    return None
+
+
 def _request_server_restart() -> dict[str, object]:
-    """Queue a supervisor-owned restart after the HTTP response can be sent."""
+    """Stop the server for a supervisor restart after the response is sent.
+
+    Raises RuntimeError (409 at the routes) without changing any state when
+    the restart cannot happen.
+    """
     global SERVER_RESTART_SCHEDULED
     with SERVER_RESTART_LOCK:
         # A saved change waiting for a manual restart leaves the process
@@ -748,6 +779,11 @@ def _request_server_restart() -> dict[str, object]:
             APPLICATION_STOPPING.is_set() and not RESTART_REQUIRED.is_set()
         ):
             raise RuntimeError("SurvNG is already restarting or shutting down")
+        # RESTART_REQUIRED is only set when no managed server is attached, so
+        # this normally refuses it with guidance to use the service manager.
+        unavailable = _server_restart_unavailable_reason()
+        if unavailable is not None:
+            raise RuntimeError(unavailable)
         # A required restart cannot wait for storage work: the operator could
         # not cancel it while settings are frozen.
         active_tasks = [] if RESTART_REQUIRED.is_set() else _active_storage_tasks(get_manager())
@@ -760,30 +796,37 @@ def _request_server_restart() -> dict[str, object]:
         SERVER_RESTART_SCHEDULED = True
         APPLICATION_STOPPING.set()
 
-    def restart_from_supervisor() -> None:
+    def undo(error: object) -> None:
         global SERVER_RESTART_SCHEDULED
-        # Give Uvicorn enough time to flush the accepted response before
-        # systemd begins SurvNG's normal graceful-stop sequence.
+        detail = redact_secret_text(error)
+        LOGGER.error("server restart request failed: %s", detail)
+        with SERVER_RESTART_LOCK:
+            SERVER_RESTART_SCHEDULED = False
+            # A process that was already stopping (a change waiting for
+            # this restart) must stay frozen; only undo our own stop.
+            if not already_stopping:
+                APPLICATION_STOPPING.clear()
+        # An update waiting for this restart now needs a manual one.
+        PRODUCT_UPDATE.restart_failed(detail)
+
+    def restart_from_supervisor() -> None:
+        # Give Uvicorn enough time to flush the accepted response first.
         time.sleep(0.75)
         try:
-            subprocess.run(
-                ["systemctl", "--no-block", "restart", "survng.service"],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-            )
+            if not process_exit.managed_server_attached():
+                raise RuntimeError("the managed server was detached before the restart")
+            hook = EARLY_SHUTDOWN_HOOK
+            if hook is not None:
+                # The ExecStop and container-entrypoint order: release ONVIF,
+                # wait a second, then stop the server.
+                hook()
+                time.sleep(1.0)
+            if not process_exit.request_supervisor_restart(
+                "restart requested by an administrator", requested=True,
+            ):
+                raise RuntimeError("the managed server was detached before the restart")
         except Exception as error:
-            LOGGER.error(
-                "server restart request failed: %s",
-                redact_secret_text(error),
-            )
-            with SERVER_RESTART_LOCK:
-                SERVER_RESTART_SCHEDULED = False
-                # A process that was already stopping (a change waiting for
-                # this restart) must stay frozen; only undo our own stop.
-                if not already_stopping:
-                    APPLICATION_STOPPING.clear()
+            undo(error)
 
     threading.Thread(
         target=restart_from_supervisor,
@@ -829,9 +872,6 @@ def reload_manager(
         manager = next_manager
 
     def refresh_runtime_caches() -> None:
-        global FACE_OBSERVATIONS_SYNCED
-        FACE_OBSERVATIONS_SYNCED = False
-        _start_face_observation_sync()
         _recording_media_runtime.rebind_media_exports()
         _recording_media_runtime.clear_runtime_caches()
 
@@ -1024,12 +1064,13 @@ def _record_process_lifecycle(kind: str) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global EARLY_SHUTDOWN_HOOK
     APPLICATION_STOPPING.clear()
+    SYSTEM_TELEMETRY.reopen()
     RESTART_REQUIRED.clear()
     loop = asyncio.get_running_loop()
     early_onvif_thread: threading.Thread | None = None
     early_onvif_lock = threading.Lock()
-    media_exports: MediaExportManager | None = None
     calibration_monitor_task: asyncio.Task | None = None
     local_observability: LocalObservabilityServer | None = None
 
@@ -1071,9 +1112,8 @@ async def lifespan(app: FastAPI):
     prepare_bootstrap_token(config)
     get_manager().start_all()
     try:
-        media_exports = _recording_media_runtime._media_export_manager()
-        media_exports.start()
-        _start_face_observation_sync()
+        EARLY_SHUTDOWN_HOOK = release_onvif_before_server_drain
+        _recording_media_runtime.start_media_exports()
         _recording_media_runtime._start_recording_prewarmer()
         calibration_monitor_task = asyncio.create_task(
             _intelligence_route_bundle.service._calibration_followup_monitor(),
@@ -1098,8 +1138,10 @@ async def lifespan(app: FastAPI):
         _record_process_lifecycle("startup_ready")
         yield
     finally:
+        EARLY_SHUTDOWN_HOOK = None
         _record_process_lifecycle("shutdown_requested")
         APPLICATION_STOPPING.set()
+        SYSTEM_TELEMETRY.close()
         if local_observability is not None:
             try:
                 await local_observability.stop()
@@ -1134,7 +1176,7 @@ async def lifespan(app: FastAPI):
                 )
         finally:
             try:
-                if media_exports is not None and not media_exports.stop(timeout=10.0):
+                if not _recording_media_runtime.stop_media_exports(timeout=10.0):
                     logging.getLogger("uvicorn.error").warning(
                         "media export worker did not stop before application shutdown"
                     )
@@ -1162,15 +1204,6 @@ async def lifespan(app: FastAPI):
                     finally:
                         if early_onvif_thread is not None and early_onvif_thread.is_alive():
                             early_onvif_thread.join()
-                        face_sync_thread = FACE_OBSERVATIONS_SYNC_THREAD
-                        if face_sync_thread is not None and face_sync_thread.is_alive():
-                            face_sync_thread.join(
-                                timeout=FACE_OBSERVATION_SYNC_STOP_SECONDS
-                            )
-                            if face_sync_thread.is_alive():
-                                logging.getLogger("uvicorn.error").warning(
-                                    "face observation sync did not stop before shutdown"
-                                )
                         try:
                             active = globals().get("manager")
                             if active is not None:
@@ -1321,49 +1354,6 @@ app.mount("/static", InterfaceStaticFiles(directory="survng/static"), name="stat
 
 
 
-def _sync_face_observations(limit: int = 5000) -> int:
-    global FACE_OBSERVATIONS_SYNCED
-    with FACE_OBSERVATIONS_SYNC_LOCK:
-        if FACE_OBSERVATIONS_SYNCED:
-            return 0
-        inserted = 0
-        while not APPLICATION_STOPPING.is_set():
-            with MANAGER_ACCESS.lease(
-                MANAGER_RELOAD_LOCK,
-                get_manager,
-            ) as active_manager:
-                inserted += active_manager.faces.ingest_events(
-                    active_manager.events.recent(max(1, min(limit, 20000)))
-                )
-            with MANAGER_RELOAD_LOCK:
-                if globals().get("manager") is active_manager:
-                    FACE_OBSERVATIONS_SYNCED = True
-                    return inserted
-        return inserted
-
-
-def _start_face_observation_sync() -> None:
-    global FACE_OBSERVATIONS_SYNC_THREAD
-    with FACE_OBSERVATIONS_SYNC_THREAD_LOCK:
-        if FACE_OBSERVATIONS_SYNCED:
-            return
-        if FACE_OBSERVATIONS_SYNC_THREAD is not None and FACE_OBSERVATIONS_SYNC_THREAD.is_alive():
-            return
-
-        def synchronize() -> None:
-            try:
-                _sync_face_observations()
-            except Exception:
-                logging.getLogger(__name__).exception("background face observation sync failed")
-
-        FACE_OBSERVATIONS_SYNC_THREAD = threading.Thread(
-            target=synchronize,
-            name="face-observation-sync",
-            daemon=True,
-        )
-        FACE_OBSERVATIONS_SYNC_THREAD.start()
-
-
 _recording_media_runtime = RecordingMediaRuntime(
     RecordingMediaDependencies(
         get_config=lambda: config,
@@ -1389,6 +1379,7 @@ app.include_router(
 app.include_router(create_onvif_inspector_router())
 app.include_router(create_speech_router(SpeechRouteDependencies(get_manager=get_manager)))
 app.include_router(create_face_capture_router(FaceCaptureRouteDependencies(get_manager=get_manager)))
+app.include_router(create_object_class_router(ObjectClassRouteDependencies(get_manager=get_manager)))
 
 _semantic_route_bundle = create_semantic_router(
     SemanticRouteDependencies(

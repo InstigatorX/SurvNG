@@ -54,6 +54,11 @@ try {
     if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
     if (path.endsWith("/semantic-search")) return route.fulfill({ json: { results: [1000, 1001, 1003].map((id, rank) => ({ event: { id }, score: .9 - rank / 10 })) } });
     if (path.includes("/incidents/by-event/")) return route.fulfill({ json: incidents[Number(path.split("/").pop()) - 1000] });
+    if (path.includes("/incidents/notification/")) {
+      const incident = incidents.find((item) => item.id === path.split("/").pop());
+      if (!incident) return route.fulfill({ status: 404, json: {} });
+      return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision } } });
+    }
     if (path.endsWith("/incidents/reviews")) {
       bulkReviews.push(route.request().postDataJSON());
       return route.fulfill({ json: {} });
@@ -195,7 +200,9 @@ try {
   assert.equal(reviewParams.at(-1), "unreviewed");
   assert.deepEqual(await pressed(), ["Unreviewed:true", "Reviewed:false"]);
   await page.waitForTimeout(600);
-  assert.equal(await page.getByLabel("Describe incidents to find").getAttribute("placeholder"), null);
+  assert.equal(await page.getByLabel("Describe incidents to find").getAttribute("placeholder"), "Describe what to find");
+  // The box searches on Enter; it has no Search button.
+  assert.equal(await page.getByRole("search", { name: "Semantic incident search" }).getByRole("button").count(), 0);
   await page.mouse.move(5, 5);
 
   // Filters sit in a pane left of the gallery.
@@ -331,16 +338,33 @@ try {
   await page.waitForFunction(() => document.querySelector(".incident-filter-pane-foot button").innerText.includes("(3)"));
   await page.waitForTimeout(300);
   assert.deepEqual([searches.at(-1).camera, searches.at(-1).zone, searches.at(-1).person], ["driveway,front-door", "Entry", "7,9"]);
-  assert.deepEqual(await pane.locator(".incident-filter-count").allInnerTexts(), ["2 selected", "All", "1 selected", "2 selected"]);
+  // Cameras, Objects, Class (object classifiers; none chosen), Zones, People.
+  assert.deepEqual(await pane.locator(".incident-filter-count").allInnerTexts(), ["2 selected", "All", "All", "1 selected", "2 selected"]);
   await pane.getByRole("button", { name: "Clear filters (3)" }).click();
   await page.waitForFunction(() => !document.querySelector(".incident-filter-pane input[type=checkbox]:checked"));
   assert.deepEqual([searches.at(-1).camera, searches.at(-1).zone, searches.at(-1).person], [null, null, null]);
+  // Objects and Motion are two toggles, as the review filter is: both pressed lists both kinds.
+  const kinds = pane.getByRole("group", { name: "Incident type filter" });
+  const kindsPressed = () => kinds.getByRole("button").evaluateAll((buttons) => buttons.map((button) => `${button.textContent}:${button.getAttribute("aria-pressed")}`));
+  const lastType = async (type) => {
+    for (let waited = 0; searches.at(-1).type !== type && waited < 5000; waited += 100) await page.waitForTimeout(100);
+    assert.equal(searches.at(-1).type, type);
+  };
+  assert.deepEqual(await kindsPressed(), ["Objects:true", "Motion:false"]);
+  await kinds.getByRole("button", { name: "Motion" }).click();
+  await lastType("all");
+  assert.deepEqual(await kindsPressed(), ["Objects:true", "Motion:true"]);
+  assert.equal(await page.locator(".incident-filter-confidence input").isDisabled(), false, "detections still have a confidence");
   // Motion-only incidents carry no detection confidence.
-  await pane.getByRole("button", { name: "Motion" }).click();
+  await kinds.getByRole("button", { name: "Objects" }).click();
   await page.waitForFunction(() => document.querySelector(".incident-filter-confidence input").disabled);
-  assert.equal(searches.at(-1).type, "motion");
+  await lastType("motion");
   assert.equal(searches.at(-1).floor, 0);
-  await pane.getByRole("button", { name: "Objects" }).click();
+  assert.deepEqual(await kindsPressed(), ["Objects:false", "Motion:true"]);
+  // Turning off the only pressed toggle switches to the other.
+  await kinds.getByRole("button", { name: "Motion" }).click();
+  await lastType("object");
+  assert.deepEqual(await kindsPressed(), ["Objects:true", "Motion:false"]);
   await tiles.first().waitFor();
 
   // A tile opens the same incident overlay as the Live page; the gallery stays behind it.
@@ -366,7 +390,7 @@ try {
   // Visual search matches follow the review filter and carry the review marks.
   honorReview = true;
   await page.getByLabel("Describe incidents to find").fill("someone at the door");
-  await page.getByRole("search", { name: "Semantic incident search" }).getByRole("button", { name: "Search", exact: true }).click();
+  await page.getByLabel("Describe incidents to find").press("Enter");
   await page.waitForFunction(() => document.querySelector(".incident-gallery-status").innerText.includes("All 2 matches"));
   assert.deepEqual(await tiles.evaluateAll((items) => items.map((item) => item.querySelector("time").textContent.length > 0)), [true, true]);
   assert.ok(searches.some((search) => search.limit === 100), "the list is asked which incidents pass the filters");
@@ -389,6 +413,13 @@ try {
     await linked.waitFor({ state: "detached" });
     assert.equal(new URL(page.url()).search, "", "closing a linked preview leaves the plain gallery address");
   }
+  const hudLink = tiles.nth(3).getByRole("link", { name: /^Open incident at / });
+  assert.equal(await hudLink.getAttribute("href"), "/survng/incidents/incident-3");
+  await hudLink.locator("time").click();
+  await page.waitForURL("**/survng/incidents/incident-3");
+  await page.locator(".story-meta time").first().waitFor();
+  assert.equal(await page.locator(".story-meta time").first().getAttribute("datetime"), incidents[3].start_at);
+  assert.equal(await page.getByRole("dialog", { name: "Incident preview" }).count(), 0);
   assert.deepEqual(errors, []);
   await page.close();
 
@@ -433,7 +464,7 @@ try {
   await phone.waitForFunction((count) => document.querySelectorAll("#incident-results .live-activity-item").length >= count, 2 * INCIDENT_GALLERY_CHUNK);
   await phone.evaluate(() => { document.querySelector("#incident-results").scrollTop = 0; window.scrollTo(0, 0); });
   // The filter sheet has the same lists and the confidence threshold.
-  await phone.getByRole("button", { name: "Filters", exact: true }).click();
+  await phone.getByRole("button", { name: "Menu", exact: true }).click();
   await phone.getByRole("checkbox", { name: "Front Driveway", exact: true }).check();
   await phone.getByRole("checkbox", { name: "Front Door", exact: true }).check();
   await phone.waitForFunction(() => document.querySelector(".incident-gallery-status")?.innerText.includes("of 150"));
@@ -448,6 +479,9 @@ try {
   // A picture opens the incident's own page.
   await phoneTiles.first().locator(".live-activity-select").click();
   await phone.waitForURL("**/survng/incidents/incident-1");
+  await phone.goBack();
+  await phoneTiles.first().getByRole("link", { name: /^Open incident at / }).locator("b").tap();
+  await phone.waitForURL("**/survng/incidents/incident-0");
   assert.deepEqual(phoneErrors, []);
   await phone.close();
   console.log("Incident gallery: default view, scroll loading, per-row sizing, picture overlay, multi-select filters, confidence, review marks, earlier days, incident preview, incident links and phone layout passed");

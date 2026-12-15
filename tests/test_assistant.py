@@ -203,6 +203,46 @@ class AssistantProviderTest(unittest.TestCase):
         self.assertEqual(fallback.model_for_tier("fast"), "shared-model")
         self.assertEqual(fallback.model_for_tier("deep"), "shared-model")
 
+    def structured_request_payloads(self, provider_name, reply):
+        config = self.config.model_copy(update={"provider": provider_name, "base_url": "https://example.test/v1"})
+        provider = AssistantProvider(config)
+        args = ("system", "scene facts", {"type": "object"}, "incident_title")
+        with patch.object(provider, "_request", return_value=reply) as request:
+            self.assertEqual(provider.complete_json(*args), "{}")
+            self.assertEqual(provider.complete_json(*args, images=[b"A", b"B"]), "{}")
+        return [call.args[1] for call in request.call_args_list]
+
+    def test_openai_structured_completion_keeps_ordered_jpegs(self):
+        reply = {"output": [{"content": [{"type": "output_text", "text": "{}"}]}]}
+        text, visual = self.structured_request_payloads("openai", reply)
+        prompt = {"type": "input_text", "text": "scene facts"}
+        self.assertEqual(text["input"][0]["content"], [prompt])
+        self.assertEqual(visual["input"][0]["content"], [
+            prompt,
+            {"type": "input_image", "image_url": "data:image/jpeg;base64,QQ=="},
+            {"type": "input_image", "image_url": "data:image/jpeg;base64,Qg=="},
+        ])
+
+    def test_compatible_structured_completion_keeps_ordered_jpegs(self):
+        reply = {"choices": [{"message": {"content": "{}"}}]}
+        text, visual = self.structured_request_payloads("openai_compatible", reply)
+        self.assertEqual(text["messages"][1]["content"], "scene facts")
+        self.assertEqual(visual["messages"][1]["content"], [
+            {"type": "text", "text": "scene facts"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QQ=="}},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,Qg=="}},
+        ])
+
+    def test_gemini_structured_completion_keeps_ordered_jpegs(self):
+        reply = {"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}
+        text, visual = self.structured_request_payloads("gemini", reply)
+        self.assertEqual(text["contents"][0]["parts"], [{"text": "scene facts"}])
+        self.assertEqual(visual["contents"][0]["parts"], [
+            {"text": "scene facts"},
+            {"inline_data": {"mime_type": "image/jpeg", "data": "QQ=="}},
+            {"inline_data": {"mime_type": "image/jpeg", "data": "Qg=="}},
+        ])
+
     def test_planner_always_uses_fast_model(self) -> None:
         response = json.dumps({
             "reasoning_tier": "deep",

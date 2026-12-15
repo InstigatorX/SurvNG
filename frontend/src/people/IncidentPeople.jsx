@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { EyeOff, UserCheck } from "lucide-react";
+import React, { useEffect, useId, useRef, useState } from "react";
+import { UserCheck, UserRound } from "lucide-react";
+import { formatTimeOnly } from "../shared/format.js";
 import { appUrl, fetch } from "../shared/api.js";
-import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 // Faces captured in an incident's events, grouped by person (face capture).
 // Admin-only data: for anyone else the API refuses and nothing is shown.
@@ -30,8 +30,7 @@ export async function fetchFacesForEvents(eventIds, signal) {
     Object.assign(events, part.events);
     for (const group of part.groups || []) {
       const seen = groups.get(group.id);
-      if (seen) seen.incident_faces = [...new Set([...(seen.incident_faces || []), ...(group.incident_faces || [])])];
-      else groups.set(group.id, { ...group });
+      if (!seen || betterCapture(group, seen)) groups.set(group.id, group);
     }
   }
   return { events, groups: [...groups.values()] };
@@ -81,18 +80,6 @@ export function FaceNameChips({ names }) {
   </span>;
 }
 
-function NameBox({ busy, onName }) {
-  const [value, setValue] = useState("");
-  return <form className="people-name-form" onSubmit={async (event) => {
-    event.preventDefault();
-    const name = value.trim();
-    if (name && await onName(name)) setValue("");
-  }}>
-    <input value={value} onChange={(event) => setValue(event.target.value)} placeholder="Who is this?" maxLength={80} aria-label="Name" disabled={busy} />
-    <button type="submit" disabled={busy || !value.trim()}><UserCheck size={14} />Name</button>
-  </form>;
-}
-
 async function fetchFacesForIncident(incidentId, signal) {
   const response = await fetch(`/api/face-captures/by-incident/${encodeURIComponent(incidentId)}`, { signal });
   if (!response.ok) return null;
@@ -111,72 +98,98 @@ export function objectNames(found) {
   return result;
 }
 
-export function IncidentPeople({ incidentId = null, revision = null, eventIds, onNames, onObjects }) {
-  const [found, setFound] = useState(null);
-  const [busy, setBusy] = useState(null);
-  const [error, setError] = useState("");
-  // The revision moves when scene observations arrive or a correction changes
-  // the tracked people, so their faces are bound afresh.
-  const idsKey = `${incidentId || ""}|${incidentId ? revision ?? "" : ""}|${(eventIds || []).join(",")}`;
-  const signalRef = useRef(null);
+function betterCapture(group, previous) {
+  const quality = group.incident_face_quality ?? 0;
+  const previousQuality = previous.incident_face_quality ?? 0;
+  return quality > previousQuality || (quality === previousQuality &&
+    (group.incident_faces?.[0] ?? Infinity) < (previous.incident_faces?.[0] ?? Infinity));
+}
 
-  const load = useCallback(async (signal) => {
-    const next = await (incidentId ? fetchFacesForIncident(incidentId, signal) : fetchFacesForEvents(eventIds, signal)).catch(() => null);
-    // A newer lookup, or another incident after navigation, owns the state now.
-    if (signal.aborted) return;
-    setFound(next);
-    onNames?.((next?.groups || []).filter((group) => group.person_name && !group.ignored).map((group) => group.person_name));
-    onObjects?.(objectNames(next));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [idsKey]);
+function FaceSample({ sample, name, timeZone }) {
+  const id = useId();
+  const preview = useRef(null);
+  const closeTimer = useRef(null);
+  const time = sample.captured_epoch != null ? formatTimeOnly(sample.captured_epoch, timeZone) : "";
+  const label = time ? `${name} at ${time}` : name;
 
+  function cancelClose() { window.clearTimeout(closeTimer.current); }
+  function closeSoon(event) {
+    if (event.pointerType === "touch") return;
+    cancelClose();
+    closeTimer.current = window.setTimeout(() => preview.current?.hidePopover(), 150);
+  }
+  useEffect(() => () => window.clearTimeout(closeTimer.current), []);
+
+  return <span className="incident-face-sample" onPointerLeave={closeSoon}>
+    <button type="button" className="incident-face-thumb" popoverTarget={id} popoverTargetAction="show"
+      aria-label={`Enlarge ${label}`}
+      onPointerEnter={event => {
+        cancelClose();
+        if (event.pointerType === "mouse") preview.current.showPopover({ source: event.currentTarget });
+      }}
+      onFocus={event => {
+        if (event.currentTarget.matches(":focus-visible")) preview.current.showPopover({ source: event.currentTarget });
+      }}
+      onBlur={() => preview.current?.hidePopover()}>
+      <img src={faceUrl(sample.id)} alt="" loading="lazy" />
+    </button>
+    <span id={id} ref={preview} popover="auto" className="incident-face-preview" onPointerEnter={cancelClose}>
+      <img src={faceUrl(sample.id)} alt={label} loading="lazy" />
+      {time && <time dateTime={new Date(sample.captured_epoch * 1000).toISOString()}>{time}</time>}
+    </span>
+  </span>;
+}
+
+function PersonRow({ group, day, timeZone }) {
+  const popupId = useId();
+  const filters = new URLSearchParams({ person_id: group.person_id });
+  if (day) filters.set("day", day);
+  return <li className="incident-person-row">
+    <button type="button" className="incident-person-button" popoverTarget={popupId}>
+      <span>{group.person_name}</span>
+    </button>
+    <span className="incident-person-samples">
+      {group.samples.length ? group.samples.map(sample =>
+        <FaceSample key={sample.id} sample={sample} name={group.person_name} timeZone={timeZone} />)
+        : <UserRound size={24} aria-hidden="true" />}
+    </span>
+    <nav id={popupId} popover="auto" className="incident-person-actions" aria-label={`Actions for ${group.person_name}`}>
+      <a href={appUrl(`/incidents?${filters}`)}>Find more incidents</a>
+      <a href={appUrl("/people")}>Open People page</a>
+    </nav>
+  </li>;
+}
+
+export function IncidentPeople({ incidentId, day, timeZone, revision, eventIds, onNames, onObjects }) {
+  const [people, setPeople] = useState([]);
+  const idsKey = incidentId ? "" : (eventIds || []).join(",");
   useEffect(() => {
     const controller = new AbortController();
-    signalRef.current = controller.signal;
-    void load(controller.signal);
+    const request = incidentId ? fetchFacesForIncident(incidentId, controller.signal)
+      : fetchFacesForEvents(idsKey.split(","), controller.signal);
+    request.catch(() => null).then((found) => {
+      if (controller.signal.aborted) return;
+      const named = new Map();
+      for (const group of found?.groups || []) {
+        if (group.ignored || !group.person_name || !group.person_id) continue;
+        const previous = named.get(group.person_id);
+        if (!previous || betterCapture(group, previous)) named.set(group.person_id, group);
+      }
+      const rows = [...named.values()].sort((a, b) => a.person_name.localeCompare(b.person_name));
+      setPeople(rows.map(group => ({
+        ...group,
+        samples: found.person_samples?.[group.person_id] ??
+          (group.incident_faces?.length ? [{ id: group.incident_faces[0] }] : []),
+      })));
+      onNames?.(rows.map(group => group.person_name));
+      onObjects?.(objectNames(found));
+    });
     return () => controller.abort();
-  }, [load]);
+  }, [incidentId, revision, idsKey, onNames, onObjects]);
 
-  async function act(groupId, path, body) {
-    setBusy(groupId);
-    setError("");
-    try {
-      const response = await fetch(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body || {}),
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(apiErrorDetail(payload, "That did not work."));
-      await load(signalRef.current);
-      return true;
-    } catch (reason) {
-      setError(reason.message);
-      return false;
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  const groups = (found?.groups || []).filter((group) => !group.ignored);
-  if (!found || !groups.length) return null;
-  return <section className="incident-people" aria-label="People in this incident">
-    <h2 className="story-aside-title">People</h2>
-    {error ? <p className="story-muted" role="alert">{error}</p> : null}
-    {groups.map((group) => <div key={group.id} className="incident-people-group">
-      <div className="incident-people-faces">
-        {(group.incident_faces || group.samples || []).slice(0, 4).map((id) => <img key={id} src={faceUrl(id)} alt="" loading="lazy" />)}
-      </div>
-      {group.person_name
-        ? <a className="incident-people-name" href={appUrl("/people")}><UserCheck size={14} />{group.person_name}</a>
-        : <div className="incident-people-unnamed">
-          <span className="story-muted">Unnamed person</span>
-          {group.suggestion ? <button type="button" disabled={busy === group.id} onClick={() => act(group.id, `/api/face-groups/${group.id}/name`, { name: group.suggestion.name })}>
-            <UserCheck size={14} />This is {group.suggestion.name}?</button> : null}
-          <NameBox busy={busy === group.id} onName={(name) => act(group.id, `/api/face-groups/${group.id}/name`, { name })} />
-          <button type="button" className="link-button" disabled={busy === group.id} onClick={() => act(group.id, `/api/face-groups/${group.id}/ignore`, { ignored: true })}>
-            <EyeOff size={13} />Not a person</button>
-        </div>}
-    </div>)}
+  if (!people.length) return null;
+  return <section className="incident-people story-context-section" aria-label="People in this incident">
+    <h2 className="story-context-heading">People</h2>
+    <ul>{people.map(group => <PersonRow key={group.person_id} group={group} day={day} timeZone={timeZone} />)}</ul>
   </section>;
 }

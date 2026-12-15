@@ -75,6 +75,108 @@ class SceneIncidentTest(unittest.TestCase):
         self.assertEqual(self.store._scene_notification_cache_bytes, 0)
         self.assertFalse(self.store._scene_notification_cache)
 
+    def test_notification_snapshot_avoids_discarded_gallery_reads(self):
+        event = self.add(objects=[person(), person(50)])
+        detail = self.store.scene_incident(event_id=event["id"])
+        self.assertIn("evidence_images", detail)
+        with patch.object(self.store, "_scene_gallery_payload", wraps=self.store._scene_gallery_payload) as gallery:
+            payload, = self.store.list_scene_incident_notifications()
+            gallery.assert_not_called()
+        detail.pop("evidence_images")
+        detail.pop("priority_candidates")
+        self.assertEqual(payload, detail)
+
+    def test_notification_snapshot_reads_signature_and_roster_together(self):
+        event = self.add()
+        before = self.store.scene_incident(event_id=event["id"])["events"][0]["scene_media_revision"]
+        original = self.store._scene_payload
+
+        def advance_media(*args, **kwargs):
+            # Commit a media change after signature lookup but before the
+            # roster is materialized. Both reads must share a snapshot.
+            with self.store._connect() as writer:
+                writer.execute("update events set scene_media_revision=scene_media_revision+1 where id=?",
+                               (event["id"],))
+            return original(*args, **kwargs)
+
+        with patch.object(self.store, "_scene_payload", side_effect=advance_media):
+            old, = self.store.list_scene_incident_notifications()
+        self.assertEqual(old["events"][0]["scene_media_revision"], before)
+        new, = self.store.list_scene_incident_notifications()
+        self.assertEqual(new["events"][0]["scene_media_revision"], before + 1)
+
+    def test_notification_snapshot_bounds_each_read_without_losing_order(self):
+        events = [self.add(seconds=i, camera=f"camera-{i}") for i in range(18)]
+        connect = self.store._connect
+        reads = []
+
+        def tracked():
+            conn = connect()
+            statements = []
+            reads.append(statements)
+            conn.set_trace_callback(lambda sql: statements.append(sql.lower()))
+            return conn
+
+        with patch.object(self.store, "_connect", side_effect=tracked):
+            payloads = self.store.list_scene_incident_notifications(limit=17)
+        self.assertEqual([p["event_ids"] for p in payloads], [[e["id"]] for e in events[:0:-1]])
+        signatures = [sum("sum(e.evidence_revision)" in sql for sql in statements) for statements in reads]
+        self.assertEqual(sum(signatures), len(payloads))
+        self.assertLessEqual(max(signatures), 8)
+
+    def test_notification_snapshot_coalesces_merge_between_batches(self):
+        self._verify_notification_merge(retain_newest=True)
+
+    def test_notification_reconnect_releases_each_cold_roster_and_batches_cache_hits(self):
+        for number in range(8):
+            self.add(camera=f"entry-{number}", objects=[person(), person(60)])
+        build = self.store._scene_payload
+        readers = []
+
+        def remember(reader, *args, **kwargs):
+            readers.append(reader)
+            return build(reader, *args, **kwargs)
+
+        with patch.object(self.store, "_scene_payload", side_effect=remember):
+            first = self.store.list_scene_incident_notifications()
+            with patch.object(self.store, "_connect", wraps=self.store._connect) as connect:
+                second = self.store.list_scene_incident_notifications()
+        self.assertEqual(len(first), 8)
+        self.assertEqual(second, first)
+        self.assertEqual(len(readers), len(first))
+        self.assertEqual(len(set(readers)), len(first))
+        self.assertLess(connect.call_count, len(first))
+        second[0]["scene_objects"][0]["observations"].clear()
+        self.assertEqual(self.store.list_scene_incident_notifications(), first)
+
+    def test_notification_snapshot_coalesces_already_emitted_merge_source(self):
+        self._verify_notification_merge(retain_newest=False)
+
+    def _verify_notification_merge(self, *, retain_newest):
+        first = self.add()
+        second = self.add(seconds=30, camera="gate")
+        older = self.store.scene_incident(event_id=first["id"])
+        newer = self.store.scene_incident(event_id=second["id"])
+        target, source = (newer, older) if retain_newest else (older, newer)
+        original = self.store._scene_payload
+        merged = []
+
+        def merge_after_first_read(*args, **kwargs):
+            payload = original(*args, **kwargs)
+            if not merged:
+                merged.append(True)
+                self.store.correct_scene_incident(target["id"], target["revision"], {
+                    "operation": "merge", "incident_ids": [source["id"]],
+                    "expected_revisions": {source["id"]: source["revision"]},
+                })
+            return payload
+
+        with patch("survng.app.event_store.scenes._NOTIFICATION_READ_BATCH", 1), \
+                patch.object(self.store, "_scene_payload", side_effect=merge_after_first_read):
+            result = self.store.list_scene_incident_notifications()
+        self.assertEqual([item["id"] for item in result], [target["id"]])
+        self.assertEqual(set(result[0]["event_ids"]), {first["id"], second["id"]})
+
     def test_80913_two_people_in_roster_and_alert_separate(self):
         event=self.add(objects=[person(confidence=.941,incident_eligible=True),person(50,incident_eligible=False,incident_ineligible_reasons=["outside_incident_zone"])])
         incident=self.store.scene_incident(event_id=event["id"])
@@ -83,6 +185,202 @@ class SceneIncidentTest(unittest.TestCase):
         self.assertEqual(incident["labels"],["person"])
         self.assertFalse(incident["alert_decisions"][0]["objects"][1]["eligible"])
         self.assertEqual(self.store.scene_pending_notifications()[0]["payload"]["scene_objects"],incident["scene_objects"])
+
+    def _store_event_picture(self, event_id, path, content=b"frame"):
+        """Give an event the row written before refinement kept its subject's picture:
+        the later frame, and none of the detections drawn on the earlier one."""
+        path.write_bytes(content)
+        with self.store._connect() as conn:
+            objects = json.loads(conn.execute("select objects_json from events where id=?", (event_id,)).fetchone()[0])
+            objects = [item for item in objects if not item.get("label") or item.get("snapshot_visible") is False]
+            conn.execute("update events set snapshot_path=?,objects_json=? where id=?",
+                         (f"snapshots/{path.name}", json.dumps(objects), event_id))
+
+    def test_refinement_that_shows_nothing_keeps_the_picture_of_the_subject(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        first = snapshots / "first.webp"
+        first.write_bytes(b"shows the car")
+        for name, replacement in (
+            ("empty", []),
+            ("faint", [person(confidence=.31, confidence_threshold=.5, confidence_eligible=False)]),
+        ):
+            with self.subTest(name):
+                event = self.add(12 * len(name), camera=name, snapshot_path=str(first), objects=[person(label="car")])
+                later = snapshots / f"{name}.webp"
+                later.write_bytes(b"later frame")
+                refined = self.store.refine_event_evidence(
+                    event["id"], snapshot_path=str(later), recording_path="", objects_json=json.dumps(replacement))
+                self.assertTrue(refined["cover_kept"])
+                self.assertEqual(self.store.get(event["id"])["snapshot_path"], "snapshots/first.webp")
+                self.assertFalse(later.exists())
+                stored = json.loads(self.store.get(event["id"])["objects_json"])
+                # Nothing from the frame that was not kept is placed on the picture
+                # that was, and that picture keeps the detection drawn on it.
+                self.assertEqual(
+                    [(item["label"], item.get("snapshot_visible", True)) for item in stored if item.get("label")],
+                    [(item["label"], False) for item in replacement] + [("car", True)])
+                incident = self.store.scene_incident(event_id=event["id"])
+                self.assertEqual([item["label"] for item in incident["objects"]], ["car"])
+                # A further empty frame is not installed over it either.
+                again = snapshots / f"{name}-again.webp"
+                again.write_bytes(b"another later frame")
+                refined = self.store.refine_event_evidence(
+                    event["id"], snapshot_path=str(again), recording_path="", objects_json="[]")
+                self.assertTrue(refined["cover_kept"])
+                self.assertEqual(self.store.get(event["id"])["snapshot_path"], "snapshots/first.webp")
+                self.assertFalse(again.exists())
+        self.assertTrue(first.exists())
+
+    def test_kept_promoted_cover_does_not_create_a_new_sighting(self):
+        at = 1780000000
+        live = person(provisional_detection=True, incident_eligible=True,
+                      frame_source="live_fast_path", frame_captured_at_epoch=at,
+                      detection_frame_width=640, detection_frame_height=360)
+        event = self.add(snapshot_path="snapshots/live.webp", objects=[
+            live, {"status": "scene_observations", "observations": [{**live, "captured_at_epoch": at}]},
+        ])
+        main = person(temporal_consensus=True, box={"x1": 32, "y1": 32, "x2": 70, "y2": 132})
+        self.store.record_scene_observations(event["id"], [{
+            **main, "frame_source": "recorded_main", "captured_at_epoch": at + 2,
+            "detection_frame_width": 1920, "detection_frame_height": 1080,
+            "snapshot_path": "snapshots/main.webp",
+        }])
+        promoted = self.store.promote_refinement_cover(
+            event["id"], snapshot_path="snapshots/main.webp", recording_path="main.mp4",
+            captured_at=at + 2, frame_width=1920, frame_height=1080,
+            cover_objects=[main], source="recorded_main", timestamp_exact=True)
+        self.assertIsNotNone(promoted)
+
+        def observation_ids():
+            acquired = self.store.scene_acquired_observations("upper-garage", at, at + 5)
+            incident = self.store.scene_incident(event_id=event["id"])
+            return ({o["id"] for o in acquired},
+                    {o["id"] for subject in incident["scene_objects"] for o in subject["observations"]})
+
+        before = observation_ids()
+        self.assertEqual([len(ids) for ids in before], [2, 2])
+        refined = self.store.refine_event_evidence(
+            event["id"], snapshot_path="snapshots/empty.webp", recording_path="main.mp4",
+            objects_json=json.dumps([{"status": "scene_observations", "observations": []}]))
+        self.assertTrue(refined["cover_kept"])
+        self.assertEqual(observation_ids(), before)
+        self.assertEqual(self._cover_files(event["id"]), ["snapshots/main.webp"] * 2)
+        self.assertEqual(self.store.scene_incident(event_id=event["id"])["objects"][0]["box"], main["box"])
+
+    def _add_live_parked_car(self, mode):
+        import numpy as np
+        from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
+        from survng.app.object_activity import ObjectActivityAttributor
+        from survng.app.stationary_policy import SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED
+
+        at = 1780000012
+        car = person(label="car", incident_eligible=True, frame_source="live_fast_path",
+                     frame_captured_at_epoch=at, detection_frame_width=1920, detection_frame_height=1080,
+                     box={"x1": 100, "y1": 100, "x2": 400, "y2": 400}, temporal_consensus=True,
+                     temporal_track_observations=4, temporal_pretrigger_observations=2,
+                     temporal_posttrigger_observations=2, temporal_center_displacement_ratio=.001,
+                     temporal_center_path_ratio=.003)
+        activity = ObjectActivityAttributor(mode)
+        for index in range(2):
+            activity.admit([car], {}, event_key=f"prior-{index}",
+                           observed_at_epoch=at - SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED + index * 60)
+        handler = MotionDecisionHandler(
+            camera_id="upper-garage", events=self.store, activity_attributor=activity,
+            detection_provider=lambda *_: (np.zeros((1080, 1920, 3), dtype=np.uint8), [car], ""),
+            snapshot_writer=lambda *_: "snapshots/car.webp", object_serializer=json.dumps)
+        result = handler.handle("onvif/motion", "motion", datetime.fromtimestamp(at, timezone.utc), {})
+        self.assertEqual(result.object_activity["scene_context"], 1)
+        self.assertEqual(result.object_activity["final_admitted"], int(mode == "shadow"))
+        self.assertTrue(car["incident_eligible"])
+        return result.event_id
+
+    def test_live_stationary_decision_controls_retained_cover_ranking(self):
+        first = self.add(snapshot_path="snapshots/person.webp", objects=[person(
+            incident_eligible=True, snapshot_primary_subject=True,
+            detection_frame_width=640, detection_frame_height=360)])
+        car_id = self._add_live_parked_car("enforce")
+        # Existing incidents have the final decision but no cover hint.
+        with self.store._connect() as conn:
+            conn.execute("update scene_observations set payload_json=json_remove(payload_json,'$.cover_scene_context') "
+                         "where event_id=?", (car_id,))
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/person.webp"] * 2)
+
+        # The card query must rank before limiting to one image. A later
+        # Python check alone would discard the car but miss this better view.
+        self.store.record_scene_observations(first["id"], [person(
+            captured_at_epoch=1780000010, frame_source="recorded_main", snapshot_path="snapshots/better.webp",
+            alert_eligible=False, alert_reasons=["object_not_motion_correlated"],
+            detection_frame_width=1280, detection_frame_height=720)])
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/better.webp"] * 2)
+
+    def test_shadow_attribution_ranks_the_car_as_context_without_suppressing_it(self):
+        first = self.add(snapshot_path="snapshots/person.webp", objects=[person(
+            detection_frame_width=640, detection_frame_height=360)])
+        self._add_live_parked_car("shadow")
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/person.webp"] * 2)
+
+    def test_event_subject_without_a_matching_retained_row_beats_larger_context(self):
+        first = self.add(snapshot_path="snapshots/person.webp", objects=[
+            person(detection_frame_width=640, detection_frame_height=360),
+            {"status": "scene_observations", "observations": [person(snapshot_visible=False)]},
+        ])
+        self._add_live_parked_car("enforce")
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/person.webp"] * 2)
+
+    def test_retained_image_of_the_subject_outranks_a_larger_one_of_a_bystander(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        subject = snapshots / "subject.webp"
+        subject.write_bytes(b"person, small")
+        bystander = snapshots / "bystander.webp"
+        bystander.write_bytes(b"parked car, large")
+        first = self.add(snapshot_path=str(subject), objects=[person(
+            detection_frame_width=640, detection_frame_height=360)])
+        second = self.add(12, snapshot_path=str(bystander), objects=[person(
+            60, label="car", confidence=.95, activity_role="scene_context",
+            detection_frame_width=2560, detection_frame_height=1440)])
+        for event in (first, second):
+            self._store_event_picture(event["id"], snapshots / f"empty-{event['id']}.webp")
+            with self.store._connect() as conn:
+                conn.execute("update events set objects_json='[]' where id=?", (event["id"],))
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/subject.webp"] * 2)
+
+    def test_kept_picture_yields_to_a_larger_retained_image_of_the_subject(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        kept = snapshots / "kept.webp"
+        kept.write_bytes(b"person, small")
+        larger = snapshots / "larger.webp"
+        larger.write_bytes(b"person, larger")
+        empty = snapshots / "empty.webp"
+        empty.write_bytes(b"main stream, nothing drawn")
+        first = self.add(snapshot_path=str(kept), objects=[person(
+            detection_frame_width=640, detection_frame_height=360)])
+        second = self.add(12, snapshot_path=str(larger), objects=[person(
+            detection_frame_width=1280, detection_frame_height=720)])
+        # Only the retained image of the second trigger still shows the person.
+        self._store_event_picture(second["id"], snapshots / "second-later.webp")
+        elsewhere = person(confidence=.9, frame_source="recorded_main", snapshot_visible=False,
+                           detection_frame_width=1920, detection_frame_height=1080)
+        refined = self.store.refine_event_evidence(first["id"], snapshot_path=str(empty), recording_path="",
+                                                   objects_json=json.dumps([
+                                                       elsewhere, {"status": "scene_observations", "observations": [elsewhere]}]))
+        self.assertTrue(refined["cover_kept"])
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/larger.webp"] * 2)
+
+    def test_retained_image_is_the_cover_when_the_representative_has_no_picture(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        retained = snapshots / "retained.webp"
+        retained.write_bytes(b"person")
+        event = self.add(snapshot_path=str(retained), objects=[person(
+            detection_frame_width=640, detection_frame_height=360)])
+        with self.store._connect() as conn:
+            # Its detections were made on a larger frame, none of which was stored.
+            conn.execute("update events set snapshot_path='',objects_json=? where id=?", (json.dumps([person(
+                detection_frame_width=1280, detection_frame_height=720)]), event["id"]))
+        self.assertEqual(self._cover_files(event["id"]), ["snapshots/retained.webp"] * 2)
 
     def test_cover_refinement_preserves_previous_object_and_source_image(self):
         snapshots=self.root/"snapshots";snapshots.mkdir()
@@ -98,7 +396,7 @@ class SceneIncidentTest(unittest.TestCase):
         observed=next(s for s in incident["scene_objects"] if s["label"]=="person")
         self.assertEqual(self.store.scene_observation(observed["observations"][0]["id"])["snapshot_path"],"snapshots/first.webp")
 
-    def test_empty_refined_cover_uses_retained_observation_image(self):
+    def test_empty_stored_cover_uses_retained_observation_image(self):
         from survng.app.incident_presenter import _incident_list_payload, _recording_grid_incident_payload
 
         snapshots = self.root / "snapshots"
@@ -111,12 +409,16 @@ class SceneIncidentTest(unittest.TestCase):
             label="car", detection_frame_width=640, detection_frame_height=366)])
         self.store.refine_event_evidence(event["id"], snapshot_path=str(empty),
                                         recording_path="", objects_json="[]")
+        self._store_event_picture(event["id"], empty)
         incident = self.store.scene_incident(event_id=event["id"])
         observation_id = incident["scene_objects"][0]["observations"][0]["id"]
         self.assertEqual(incident["snapshot_observation_id"], observation_id)
         self.assertEqual(incident["snapshot_url"], f"/api/incidents/observations/{observation_id}/snapshot")
         self.assertEqual(incident["objects"][0]["detection_frame_width"], 640)
         self.assertTrue(incident["objects"][0]["snapshot_visible"])
+        self.assertNotIn("image", incident["objects"][0])
+        self.assertIsNot(incident["objects"][0]["box"],
+                         incident["scene_objects"][0]["observations"][0]["box"])
         self.assertIsNone(incident["object_tracking"])
         with self.store._connect() as conn:
             stored_path = conn.execute("select snapshot_path from events where id=?", (event["id"],)).fetchone()[0]
@@ -144,13 +446,119 @@ class SceneIncidentTest(unittest.TestCase):
         event = self.add(snapshot_path=str(discovery), objects=[person(
             frame_source="live_discovery", detection_frame_width=1280, detection_frame_height=720)])
         self.store.refine_event_evidence(event["id"], snapshot_path=str(main), recording_path="", objects_json=json.dumps([
+            person(frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440),
             {"status": "scene_observations", "observations": [person(
-                frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440,
+                60, frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440,
                 snapshot_visible=False)]},
         ]))
         incident = self.store.scene_incident(event_id=event["id"])
         self.assertNotIn("snapshot_observation_id", incident)
         self.assertNotIn("/observations/", incident.get("snapshot_url") or "")
+        self.assertIsNone(self.store.list_scene_incident_cards()[0]["snapshot_observation_id"])
+
+    def _cover_files(self, event_id):
+        """The file the incident page and the incident card each show."""
+        files = []
+        for item in (self.store.scene_incident(event_id=event_id), self.store.list_scene_incident_cards()[0]):
+            observation_id = item.get("snapshot_observation_id")
+            source = (self.store.scene_observation(observation_id) if observation_id
+                      else self.store.get(item["representative_event_id"]))
+            files.append(source["snapshot_path"] if item["snapshot_path"] else "")
+        return files
+
+    def test_main_frame_without_a_detection_yields_to_a_retained_image_of_the_subject(self):
+        # Refinement can keep a main-stream frame on which nothing was detected,
+        # with its detections on other frames. Their size must not hold the cover.
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        discovery = snapshots / "discovery.webp"
+        discovery.write_bytes(b"shows the person")
+        main = snapshots / "main.webp"
+        main.write_bytes(b"empty scene")
+        event = self.add(snapshot_path=str(discovery), objects=[person(
+            frame_source="live_discovery", detection_frame_width=1280, detection_frame_height=720)])
+        elsewhere = person(frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440,
+                           snapshot_visible=False, snapshot_primary_subject=True)
+        self.store.refine_event_evidence(event["id"], snapshot_path=str(main), recording_path="", objects_json=json.dumps([
+            elsewhere, {"status": "scene_observations", "observations": [elsewhere]},
+        ]))
+        self._store_event_picture(event["id"], main)
+        self.assertEqual(self._cover_files(event["id"]), ["snapshots/discovery.webp"] * 2)
+        card = self.store.list_scene_incident_cards()[0]
+        self.assertEqual([item["label"] for item in card["objects"]], ["person"])
+
+    def test_cover_ignores_a_trigger_whose_detection_is_below_the_display_threshold(self):
+        # The later trigger scores higher on stored framing, on a picture that draws nothing.
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        shown = snapshots / "shown.webp"
+        shown.write_bytes(b"shows the person")
+        faint = snapshots / "faint.webp"
+        faint.write_bytes(b"nothing drawn")
+        seen = dict(confidence_threshold=.5, detection_frame_width=2560, detection_frame_height=1440,
+                    snapshot_primary_subject=True, snapshot_edge_clearance_ratio=.2, snapshot_quality_score=.8)
+        first = self.add(snapshot_path=str(shown), objects=[person(snapshot_subject_area_ratio=.01, **seen)])
+        self.add(12, snapshot_path=str(faint), objects=[person(
+            confidence=.31, confidence_eligible=False, snapshot_subject_area_ratio=.25, **seen)])
+        detail = self.store.scene_incident(event_id=first["id"])
+        self.assertEqual(detail["event_count"], 2)
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/shown.webp"] * 2)
+        # The event's own picture, not a retained image standing in for a worse choice.
+        for item in (detail, self.store.list_scene_incident_cards()[0]):
+            self.assertEqual(item["representative_event_id"], first["id"])
+            self.assertIsNone(item.get("snapshot_observation_id"))
+
+    def test_bystander_on_one_cover_does_not_take_the_cover_from_the_subject(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        car = snapshots / "car.webp"
+        car.write_bytes(b"parked car only")
+        subject = snapshots / "person.webp"
+        subject.write_bytes(b"shows the person")
+        later = snapshots / "later.webp"
+        later.write_bytes(b"person has left")
+        frame = dict(detection_frame_width=1280, detection_frame_height=720)
+        self.add(snapshot_path=str(car), objects=[person(60, label="car", incident_eligible=False, **frame)])
+        second = self.add(12, snapshot_path=str(subject), objects=[person(confidence=.9, **frame)])
+        self.store.refine_event_evidence(second["id"], snapshot_path=str(later), recording_path="", objects_json=json.dumps([
+            person(snapshot_visible=False, snapshot_primary_subject=True, **frame)]))
+        self._store_event_picture(second["id"], later)
+        self.assertEqual(self._cover_files(second["id"]), ["snapshots/person.webp"] * 2)
+
+    def test_card_and_detail_agree_when_a_hidden_recorded_detection_is_the_largest(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        small = snapshots / "small.webp"
+        small.write_bytes(b"small view")
+        large = snapshots / "large.webp"
+        large.write_bytes(b"larger view")
+        first = self.add(snapshot_path=str(small), objects=[person(
+            snapshot_primary_subject=True, detection_frame_width=640, detection_frame_height=360)])
+        self.add(12, snapshot_path=str(large), objects=[
+            person(detection_frame_width=1280, detection_frame_height=720),
+            person(60, confidence=.31, confidence_threshold=.5, confidence_eligible=False, snapshot_visible=False,
+                   frame_source="recorded_main", detection_frame_width=2560, detection_frame_height=1440),
+        ])
+        detail, card = self._cover_files(first["id"])
+        self.assertEqual(card, detail)
+
+    def test_card_and_detail_agree_when_the_largest_retained_image_shows_nothing(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        shown = snapshots / "shown.webp"
+        shown.write_bytes(b"shows the person")
+        refined = snapshots / "refined.webp"
+        refined.write_bytes(b"empty refined frame")
+        faint = snapshots / "faint.webp"
+        faint.write_bytes(b"larger, below threshold")
+        first = self.add(snapshot_path=str(shown), objects=[person(
+            confidence_threshold=.5, detection_frame_width=640, detection_frame_height=360)])
+        self.store.refine_event_evidence(first["id"], snapshot_path=str(refined), recording_path="", objects_json="[]")
+        self._store_event_picture(first["id"], refined)
+        self.add(12, snapshot_path=str(faint), objects=[person(
+            confidence=.31, confidence_threshold=.5, confidence_eligible=False,
+            detection_frame_width=2560, detection_frame_height=1440)])
+        self.assertEqual(self._cover_files(first["id"]), ["snapshots/shown.webp"] * 2)
 
     def test_card_and_detail_choose_the_same_multi_event_cover(self):
         snapshots = self.root / "snapshots"
@@ -191,11 +599,11 @@ class SceneIncidentTest(unittest.TestCase):
         self.store.correct_scene_incident(incident["id"], incident["revision"],
             {"operation":"label", "object_id":subject["id"], "label":"cat"})
         self.assertEqual(self.store.scene_incident_facets(start_epoch=1780000010, end_epoch=1780000030),
-                         {"camera_ids":["upper-garage"], "labels":["cat", "dog"], "zones":["front", "side"]})
+                         {"camera_ids":["upper-garage"], "labels":["cat", "dog"], "zones":["front", "side"], "object_classes":[]})
         self.assertEqual(self.store.scene_incident_facets(start_epoch=1780000200),
-                         {"camera_ids":[], "labels":[], "zones":[]})
+                         {"camera_ids":[], "labels":[], "zones":[], "object_classes":[]})
         self.assertEqual(self.store.scene_incident_facets(),
-                         {"camera_ids":["gate", "upper-garage"], "labels":["car", "cat", "dog"], "zones":["front", "road", "side"]})
+                         {"camera_ids":["gate", "upper-garage"], "labels":["car", "cat", "dog"], "zones":["front", "road", "side"], "object_classes":[]})
 
     def test_incident_cards_keep_zones_that_are_not_on_the_cover(self):
         driveway = self.add(objects=[person(label="car", zones=["Driveway"], confidence=.9, temporal_observations=2)])

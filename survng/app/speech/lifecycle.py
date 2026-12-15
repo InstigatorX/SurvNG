@@ -17,7 +17,7 @@ from typing import Any
 from ..config import AppConfig, CameraConfig
 from .attach import incident_speech
 from .conversation import ConversationChunk
-from .retention import apply_speech_retention
+from .retention import RecordingWindows, apply_speech_retention
 from .triggers import TriggerDispatcher, TriggerThrottle
 from .listener import ListenerEvent, SpeechListener
 from .segmenter import SpeechConfirmed, SpeechEnded, SpeechStarted
@@ -49,13 +49,17 @@ class SpeechLifecycle:
         transcriber_factory: Callable[..., TranscriptionService] = TranscriptionService,
         episode_windows: Callable[[str, float, float], list[tuple[float, float]]] | None = None,
         recording_ranges: Callable[[str, float, float], list[tuple[float, float]]] | None = None,
+        recording_windows: RecordingWindows | None = None,
         request_incident_check: Callable[[str, float], Any] | None = None,
+        initial_retention_ready: Callable[[], bool] | None = None,
     ) -> None:
+        self._initial_retention_ready = initial_retention_ready
         self.request_incident_check = request_incident_check
         self._throttles: dict[str, TriggerThrottle] = {}
         self._dispatcher: TriggerDispatcher | None = None
         self.episode_windows = episode_windows
         self.recording_ranges = recording_ranges
+        self.recording_windows = recording_windows
         self.config = config
         self.speech = config.speech
         self.database_dir = database_dir
@@ -185,11 +189,27 @@ class SpeechLifecycle:
         if abandoned:
             LOGGER.info("Speech: %d pending transcriptions were abandoned at restart", abandoned)
 
+    @property
+    def initial_retention_pending(self) -> bool:
+        return self._initial_retention_ready is not None and self._thread is not None and self._thread.is_alive()
+
     def _run(self) -> None:
         while not self._stop.wait(RECONCILE_INTERVAL_SECONDS):
             try:
                 if self._state == "running":
                     self._reconcile()
+                if self._initial_retention_ready is not None:
+                    if not self._initial_retention_ready():
+                        continue
+                    if self._stop.is_set():
+                        return
+                    started = time.monotonic()
+                    try:
+                        self._apply_retention()
+                    finally:
+                        self._initial_retention_ready = None
+                    LOGGER.info("Initial speech retention finished in %.3fs", time.monotonic() - started)
+                    continue
                 self._apply_retention()
             except Exception:
                 LOGGER.exception("Speech reconciliation failed")
@@ -242,6 +262,7 @@ class SpeechLifecycle:
             cutoff=now - self.speech.retention_days * 86400.0,
             episode_windows=self.episode_windows,
             recording_ranges=self.recording_ranges,
+            recording_windows=self.recording_windows,
         )
         if result.deleted or result.expired:
             LOGGER.info(

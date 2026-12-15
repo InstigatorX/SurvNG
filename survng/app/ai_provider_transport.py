@@ -100,6 +100,25 @@ def _http_failure(error: HTTPError) -> tuple[AiProviderTransportError, float | N
             retry_after,
             True,
         )
+    if status_code in {400, 422} and any(marker in provider_message for marker in (
+        "model does not support images",
+        "model does not support image input",
+        "model does not support vision",
+        "image input is not supported for this model",
+        "image inputs are not supported by this model",
+        "image input modality is not supported",
+        "image_url is only supported by certain models",
+        "image_url is only supported by vision models",
+    )):
+        return (
+            AiProviderTransportError(
+                "AI provider model does not accept image input",
+                status_code=status_code,
+                category="image_input_unsupported",
+            ),
+            None,
+            False,
+        )
     return (
         AiProviderTransportError(
             f"AI provider returned HTTP {status_code}",

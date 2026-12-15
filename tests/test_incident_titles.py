@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+from survng.app.ai_provider_transport import AiProviderTransportError
 from survng.app.audit_ai import AuditAiError
 from survng.app.config import AuditAiConfig
 from survng.app.incident_queries import IncidentQueryDependencies, IncidentQueryService, create_incident_query_router
@@ -19,10 +20,10 @@ def incident(revision=3, incident_id="incident-a", **extra):
         "episodes": [{"camera_id": "driveway"}, {"camera_id": "door"}],
         "identities": [{"name": "Alex Example"}],
         "scene_objects": [
-            {"id": "object-1", "label": "person", "certainty": "observed", "visible_intervals": [
+            {"id": "object-1", "label": "person", "certainty": "observed", "observations": [{"label": "person"}], "visible_intervals": [
                 {"camera_id": "driveway", "episode_id": "episode-1", "start_at": "2026-11-25T15:24:41+00:00", "end_at": "2026-11-25T15:25:09+00:00", "state": "moving", "zones": ["Driveway"]},
                 {"camera_id": "door", "episode_id": "episode-2", "start_at": "2026-11-25T15:25:07+00:00", "end_at": "2026-11-25T15:26:02+00:00", "state": "moving", "zones": ["Entry"]}]},
-            {"id": "object-2", "label": "dog", "certainty": "possible", "visible_intervals": []},
+            {"id": "object-2", "label": "dog", "certainty": "possible", "observations": [{"label": "dog"}], "visible_intervals": []},
         ],
         **extra,
     }
@@ -40,7 +41,8 @@ class Provider:
     def __call__(self, config):
         return self
 
-    def complete_json(self, system_prompt, prompt, schema, schema_name):
+    def complete_json(self, system_prompt, prompt, schema, schema_name, *, images):
+        self.images = images
         self.calls.append(json.loads(prompt))
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
@@ -64,7 +66,7 @@ def test_off_by_default_and_without_ai_features():
     assert provider.calls == []
 
 
-def test_facts_carry_scene_wording_but_no_identities_or_ids():
+def test_facts_carry_scene_wording_but_no_unverified_names_or_ids():
     facts = incident_title_facts(incident(), NAMES)
     assert facts["cameras"] == ["Front Driveway", "Front Door"]
     assert facts["objects"][0]["seen"][1] == {"camera": "Front Door", "from_second": 47, "to_second": 102, "state": "moving", "zones": ["Entry"]}
@@ -72,6 +74,34 @@ def test_facts_carry_scene_wording_but_no_identities_or_ids():
     encoded = json.dumps(facts)
     for private in ("Alex", "incident-a", "object-1", "episode-1", "driveway\""):
         assert private not in encoded
+
+
+def test_title_prompt_uses_resolved_object_classes_and_accepted_incident_names():
+    scene = incident(identities=[
+        {"name": "Morgan", "status": "automatic", "identity_id": 717},
+        {"name": "Morgan", "status": "confirmed", "identity_id": 717},
+        {"name": "Jamie", "status": "automatic", "identity_id": 719},
+        {"name": "Suggested name", "status": "possible"},
+        {"name": "Unknown Person 37", "status": "unknown"},
+    ])
+    scene["detector_labels"] = ["person", "cat", "dog"]
+    scene["scene_objects"][1]["label"] = "Cat"  # Corrected from dog to another detector class.
+    scene["scene_objects"][0]["classifications"] = [
+        {"classifier_name": "Uniform", "label": "Courier", "status": "automatic", "value": "uniform:courier"},
+        {"classifier_name": "Team", "label": "Visitor", "status": "confirmed"},
+    ]
+    provider = Provider(["Courier approaches the front door"])
+    IncidentTitleGenerator(provider_factory=provider).title(scene, ON, NAMES)
+    facts, = provider.calls
+    assert facts["incident_people"] == [{"name": "Morgan", "status": "confirmed"}, {"name": "Jamie", "status": "automatic"}]
+    assert facts["objects"][0]["classifications"] == [
+        {"classifier": "Uniform", "label": "Courier", "status": "automatic"},
+        {"classifier": "Team", "label": "Visitor", "status": "confirmed"},
+    ]
+    assert facts["objects"][1]["label"] == "cat"
+    assert "classifications" not in facts["objects"][1]
+    assert all(word not in json.dumps(facts) for word in ["Suggested name", "Unknown Person", "uniform:courier", "identity_id"])
+    assert "Morgan" not in json.dumps(facts["objects"])
 
 
 def test_title_is_cached_per_revision_and_reworded_at_most_once_a_minute():
@@ -145,6 +175,45 @@ def test_operator_typed_labels_are_not_sent():
     assert "Alex" not in json.dumps(facts)
 
 
+def test_frames_are_paired_with_chronology_and_loaded_only_for_generation():
+    provider = Provider(["Person carries a box up the front steps"])
+    generator = IncidentTitleGenerator(provider_factory=provider)
+    frames = [({"camera": "Driveway", "second": 2}, b"first"),
+              ({"camera": "Front Door", "second": 25}, b"next")]
+    scene = incident(activity=[{"kind": "zone_changed", "object_id": "object-1", "camera_id": "door",
+                                "captured_at": "2026-11-25T15:24:45+00:00", "from_zones": ["Steps"],
+                                "to_zones": ["Entry"], "label": "Private name"}])
+    assert generator.title(scene, ON, NAMES, load_images=lambda: frames)["status"] == "ready"
+    assert provider.images == [b"first", b"next"]
+    assert provider.calls[0]["frames"] == [frame[0] for frame in frames]
+    assert provider.calls[0]["zone_changes"] == [{"subject": "person", "uncertain": False, "camera": "Front Door",
+                                                  "second": 25, "from_zones": ["Steps"], "to_zones": ["Entry"]}]
+    assert generator.title(scene, ON, NAMES, load_images=lambda: pytest.fail("cached title loaded images"))["current"]
+
+
+def test_text_only_model_gets_one_facts_only_retry_without_frame_claims():
+    failure = AuditAiError("Images unsupported")
+    failure.__cause__ = AiProviderTransportError("Images unsupported", 400, "image_input_unsupported")
+    provider = Provider([failure, "Person moves from driveway to entry"])
+    generator = IncidentTitleGenerator(provider_factory=provider)
+    result = generator.title(incident(), ON, NAMES, load_images=lambda: [({"camera": "Entry", "second": 3}, b"frame")])
+    assert result["status"] == "ready"
+    assert [call["frames"] for call in provider.calls] == [[{"camera": "Entry", "second": 3}], []]
+    assert provider.images == []
+
+
+def test_motion_incident_can_use_pictures_without_detector_labels():
+    scene = incident(scene_objects=[], events=[{"snapshot_path": "available"}])
+    provider = Provider(["Gate swings open over the driveway"])
+    generator = IncidentTitleGenerator(provider_factory=provider)
+    assert generator.title(scene, ON, NAMES, load_images=lambda: [])["status"] == "skipped"
+    assert not provider.calls
+    frames = [({"camera": "Driveway", "second": 0}, b"closed"), ({"camera": "Driveway", "second": 3}, b"open")]
+    assert generator.title(scene, ON, NAMES, load_images=lambda: frames)["status"] == "ready"
+    assert provider.images == [b"closed", b"open"]
+    assert provider.calls[0]["objects"] == []
+
+
 def test_unconfigured_provider_and_empty_scenes_never_call_out():
     provider = Provider([])
     generator = IncidentTitleGenerator(provider_factory=provider)
@@ -157,10 +226,10 @@ def test_concurrent_requests_never_wait_on_the_provider():
     started, release = threading.Event(), threading.Event()
 
     class Slow(Provider):
-        def complete_json(self, *args):
+        def complete_json(self, *args, **kwargs):
             started.set()
             release.wait(5)
-            return super().complete_json(*args)
+            return super().complete_json(*args, **kwargs)
 
     provider = Slow(["Shared title", "Other title"])
     generator = IncidentTitleGenerator(provider_factory=provider)
@@ -192,7 +261,9 @@ def test_route_skips_the_payload_when_off_and_reports_missing_incidents():
 
     camera = SimpleNamespace(id="driveway", name="Front Driveway")
     config = SimpleNamespace(audit_ai=AuditAiConfig(), cameras=[camera])
-    manager = SimpleNamespace(events=SimpleNamespace(scene_incident=scene_incident), config=config)
+    manager = SimpleNamespace(events=SimpleNamespace(scene_incident=scene_incident,
+        scene_incident_version=lambda key: {"id": key, "revision": 3} if key == "incident-a" else None,
+        incident_ai_artifact=lambda *args: None), config=config)
     bundle = create_incident_query_router(IncidentQueryDependencies(lambda: manager, threading.RLock()), IncidentQueryService())
     route = next(item.endpoint for item in bundle.router.routes if item.path == "/api/incidents/{incident_id}/title")
     assert route("incident-a") == {"incident_id": "incident-a", "status": "disabled", "title": None}

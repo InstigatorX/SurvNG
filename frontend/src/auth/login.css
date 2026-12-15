@@ -7,7 +7,7 @@
   padding: 32px 18px;
   overflow: hidden;
   background:
-    radial-gradient(1200px 640px at 12% -10%, rgba(15, 118, 110, 0.28), transparent 58%),
+    radial-gradient(1200px 640px at 12% -10%, rgba(31, 95, 191, 0.28), transparent 58%),
     radial-gradient(900px 520px at 110% 8%, rgba(36, 90, 154, 0.22), transparent 52%),
     linear-gradient(180deg, #061015 0%, #08141b 48%, #050b0e 100%);
   color: #eef4f5;
@@ -30,7 +30,7 @@
   position: absolute;
   inset: 8% 12% auto;
   height: 42%;
-  background: linear-gradient(180deg, transparent, rgba(45, 212, 191, 0.09), transparent);
+  background: linear-gradient(180deg, transparent, rgba(107, 166, 232, 0.09), transparent);
   animation: login-scan 7.5s ease-in-out infinite;
 }
 
@@ -70,8 +70,8 @@
   width: 42px;
   height: 42px;
   border-radius: 12px;
-  background: linear-gradient(180deg, rgba(45, 212, 191, 0.2), rgba(15, 118, 110, 0.08));
-  box-shadow: 0 0 24px rgba(45, 212, 191, 0.18);
+  background: linear-gradient(180deg, rgba(107, 166, 232, 0.2), rgba(31, 95, 191, 0.08));
+  box-shadow: 0 0 24px rgba(107, 166, 232, 0.18);
 }
 
 .login-mark img {
@@ -135,7 +135,7 @@
 }
 
 .login-form input:focus {
-  outline: 2px solid rgba(45, 212, 191, 0.45);
+  outline: 2px solid rgba(107, 166, 232, 0.45);
   outline-offset: 1px;
 }
 
@@ -171,8 +171,8 @@
   margin-top: 6px;
   border: 0;
   border-radius: 11px;
-  background: linear-gradient(180deg, #14b8a6, #0f766e);
-  color: #04221f;
+  background: linear-gradient(180deg, #2f6fcf, #1f5fbf);
+  color: #ffffff;
   font-weight: 700;
 }
 

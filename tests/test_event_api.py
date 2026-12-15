@@ -492,7 +492,7 @@ class EventApiSerializationTest(unittest.TestCase):
                 ),
                 events=SimpleNamespace(
                     telemetry_activity=Mock(return_value=activity),
-                    tracking_capacity_activity=Mock(return_value=[]),
+                    tracking_capacity_samples=Mock(return_value=[]),
                 ),
                 telemetry=SimpleNamespace(
                     operational_history=Mock(return_value=[]),
@@ -509,21 +509,6 @@ class EventApiSerializationTest(unittest.TestCase):
                     "evidence_count": 245,
                     "queue_depth": 2,
                 }),
-                faces=SimpleNamespace(
-                    stats=Mock(return_value={
-                        "observations": 30,
-                        "candidate_frames": 72,
-                        "temporal_tracks": 20,
-                        "multi_frame_tracks": 18,
-                        "consensus_tracks": 12,
-                        "average_candidates_per_track": 3.6,
-                    }),
-                    recognition_status=Mock(return_value={
-                        "queue_depth": 2,
-                        "pending": 3,
-                        "failed": 1,
-                    }),
-                ),
                 statuses=Mock(return_value=[{
                     "id": "gate",
                     "name": "Gate",
@@ -588,8 +573,6 @@ class EventApiSerializationTest(unittest.TestCase):
             self.assertEqual(payload["activity"], activity)
             self.assertEqual(payload["semantic_search"]["state"], "ready")
             self.assertEqual(payload["semantic_search"]["event_count"], 120)
-            self.assertEqual(payload["face_recognition"]["candidate_frames"], 72)
-            self.assertEqual(payload["face_recognition"]["consensus_tracks"], 12)
             self.assertEqual(payload["cameras"][0]["activity"]["last_24h"]["events"], 2)
             self.assertEqual(payload["cameras"][0]["onvif"]["notifications"], 12)
             self.assertEqual(payload["cameras"][0]["motion"]["rejected"], 2)
@@ -620,15 +603,19 @@ class EventApiSerializationTest(unittest.TestCase):
             )
             fake_manager.events.telemetry_activity.assert_called_once_with(hours=24)
             self.assertEqual(fake_manager.telemetry.operational_history.call_count, 2)
-            self.assertEqual(fake_manager.events.tracking_capacity_activity.call_count, 2)
             for call in fake_manager.telemetry.operational_history.call_args_list:
                 self.assertEqual(call.kwargs["camera_id"], "gate")
-            for call in fake_manager.events.tracking_capacity_activity.call_args_list:
-                self.assertEqual(call.kwargs["camera_id"], "gate")
+            # One read of all cameras' tracking attempts; the camera scope is
+            # applied in memory so switching cameras reads nothing again.
+            fake_manager.events.tracking_capacity_samples.assert_called_once()
+            self.assertNotIn(
+                "camera_id",
+                fake_manager.events.tracking_capacity_samples.call_args.kwargs,
+            )
 
     def test_telemetry_history_survives_interruption_annotation_failure(self) -> None:
         events = SimpleNamespace(
-            tracking_capacity_activity=Mock(return_value=[]),
+            tracking_capacity_samples=Mock(return_value=[]),
         )
         telemetry = SimpleNamespace(
             sample_times=Mock(side_effect=RuntimeError("database busy")),
@@ -649,7 +636,7 @@ class EventApiSerializationTest(unittest.TestCase):
 
     def test_camera_telemetry_omits_system_interruption_annotations(self) -> None:
         events = SimpleNamespace(
-            tracking_capacity_activity=Mock(return_value=[]),
+            tracking_capacity_samples=Mock(return_value=[]),
         )
         telemetry = SimpleNamespace(
             sample_times=Mock(return_value=["2026-08-07T10:00:00+00:00"]),
@@ -1538,6 +1525,90 @@ class EventApiSerializationTest(unittest.TestCase):
         selected = _best_incident_event([distant, close])
 
         self.assertEqual(selected["id"], 23)
+
+    def test_incident_representative_ranks_only_what_its_picture_shows(self) -> None:
+        framing = {
+            "label": "person",
+            "confidence": 0.9,
+            "confidence_threshold": 0.5,
+            "incident_eligible": True,
+            "snapshot_primary_subject": True,
+            "snapshot_edge_clearance_ratio": 0.2,
+            "snapshot_quality_score": 0.8,
+        }
+        shown = _event_row({
+            "id": 30,
+            "snapshot_path": "snapshots/shown.webp",
+            "objects_json": json.dumps([{**framing, "snapshot_subject_area_ratio": 0.01}]),
+        })
+        better_framed = {**framing, "snapshot_subject_area_ratio": 0.25}
+        for reason, later in {
+            "detected on another frame": {
+                "snapshot_path": "snapshots/empty.webp",
+                "objects_json": json.dumps([{**better_framed, "snapshot_visible": False}]),
+            },
+            "below the display threshold": {
+                "snapshot_path": "snapshots/faint.webp",
+                "objects_json": json.dumps([{**better_framed, "confidence": 0.31}]),
+            },
+            "no picture": {"objects_json": json.dumps([better_framed])},
+        }.items():
+            with self.subTest(reason):
+                selected = _best_incident_event([shown, _event_row({"id": 31, **later})])
+
+                self.assertEqual(selected["id"], 30)
+
+    def test_incident_representative_prefers_an_event_with_a_picture_when_none_shows_a_subject(self) -> None:
+        off_frame = json.dumps([{"label": "person", "confidence": 0.9, "snapshot_visible": False}])
+        pictured = _event_row({"id": 40, "snapshot_path": "snapshots/frame.webp", "objects_json": off_frame})
+        unpictured = _event_row({"id": 41, "objects_json": off_frame})
+
+        self.assertEqual(_best_incident_event([pictured, unpictured])["id"], 40)
+
+    def test_incident_representative_is_not_the_event_showing_only_a_bystander(self) -> None:
+        bystander = _event_row({
+            "id": 50,
+            "snapshot_path": "snapshots/car.webp",
+            "objects_json": json.dumps([{"label": "car", "confidence": 0.9, "incident_eligible": False}]),
+        })
+        subject_elsewhere = _event_row({
+            "id": 51,
+            "snapshot_path": "snapshots/later.webp",
+            "objects_json": json.dumps([{
+                "label": "person", "confidence": 0.8, "incident_eligible": True,
+                "snapshot_primary_subject": True, "snapshot_visible": False,
+            }]),
+        })
+        subject_shown = _event_row({
+            "id": 49,
+            "snapshot_path": "snapshots/person.webp",
+            "objects_json": json.dumps([{"label": "person", "confidence": 0.6, "incident_eligible": True}]),
+        })
+
+        self.assertEqual(_best_incident_event([bystander, subject_elsewhere])["id"], 51)
+        self.assertEqual(_best_incident_event([subject_shown, bystander, subject_elsewhere])["id"], 49)
+
+    def test_incident_representative_shows_a_detection_when_none_is_a_subject(self) -> None:
+        shown = _event_row({
+            "id": 60,
+            "snapshot_path": "snapshots/outside-zone.webp",
+            "objects_json": json.dumps([{"label": "person", "confidence": 0.7, "incident_eligible": False}]),
+        })
+        empty = _event_row({
+            "id": 61,
+            "snapshot_path": "snapshots/empty.webp",
+            "objects_json": json.dumps([{
+                "label": "person", "confidence": 0.9, "incident_eligible": False, "snapshot_visible": False,
+                "snapshot_primary_subject": True, "snapshot_edge_clearance_ratio": 0.2,
+                "snapshot_subject_area_ratio": 0.3,
+            }]),
+        })
+
+        self.assertEqual(_best_incident_event([shown, empty])["id"], 60)
+        unpictured_subject = _event_row({
+            "id": 62, "objects_json": json.dumps([{"label": "person", "confidence": 0.9}]),
+        })
+        self.assertEqual(_best_incident_event([shown, unpictured_subject])["id"], 60)
 
     def test_linked_motion_observation_extends_incident_without_duplicate_event(self) -> None:
         incident = _incident_row("foyer", [{

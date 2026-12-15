@@ -14,16 +14,12 @@ const MODES = [
 // How a recording replay is drawn: plain, with stored tracks, or with
 // detection (and depth) run on the frames as they play. Choosing a mode
 // requests no incident analysis; AI and Depth run only while the recording plays.
-export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depthLayer = "both", depthConfigured = false, analysisStats = null, timeZone, onAnalysisModeChange, onDepthLayerChange }) {
+export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depthLayer = "both", depthConfigured = false, onAnalysisModeChange, onDepthLayerChange }) {
   const availability = replayModeAvailability(tracking, depthConfigured);
-  const objectTracks = tracking?.tracks || [];
-  const trackingWindowSeconds = Number(tracking?.window_end_epoch) - Number(tracking?.window_start_epoch);
-  const analyzedSeconds = tracking?.analyzed_through
-    ? Date.parse(tracking.analyzed_through) / 1000 - Number(tracking.window_start_epoch) : 0;
   return <>
     <div className="incident-analysis-modes" role="group" aria-label="Replay analysis mode">
       {MODES.map(({ mode, label, Icon, title }) => <button key={mode} type="button" className={analysisMode === mode ? "active" : ""} aria-pressed={analysisMode === mode}
-        onClick={() => onAnalysisModeChange?.(mode)} disabled={!availability[mode].enabled} title={availability[mode].reason || title}><Icon size={14} /> {label}</button>)}
+        aria-label={label} onClick={() => onAnalysisModeChange?.(mode)} disabled={!availability[mode].enabled} title={availability[mode].reason || title}><Icon size={14} aria-hidden="true" /><span>{label}</span></button>)}
     </div>
     {analysisMode === "depth" ? (
       <div className="incident-depth-layers" role="group" aria-label="Depth overlay layers">
@@ -32,6 +28,15 @@ export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depth
         <button type="button" className={depthLayer === "heatmap" ? "active" : ""} aria-pressed={depthLayer === "heatmap"} onClick={() => onDepthLayerChange?.("heatmap")} title="Show depth heatmap only">Heatmap</button>
       </div>
     ) : null}
+  </>;
+}
+
+export function ReplayAnalysisStats({ tracking, analysisMode, analysisStats, timeZone }) {
+  const objectTracks = tracking?.tracks || [];
+  const trackingWindowSeconds = Number(tracking?.window_end_epoch) - Number(tracking?.window_start_epoch);
+  const analyzedSeconds = tracking?.analyzed_through
+    ? Date.parse(tracking.analyzed_through) / 1000 - Number(tracking.window_start_epoch) : 0;
+  return <>
     {analysisMode === "tracks" && trackingWindowSeconds > 0 ? <progress
       className="incident-tracking-progress" aria-label="Tracking analysis coverage"
       max={trackingWindowSeconds} value={Math.max(0, Math.min(trackingWindowSeconds, analyzedSeconds))}

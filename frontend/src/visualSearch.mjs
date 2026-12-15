@@ -354,6 +354,29 @@ export function mergeHybridFindSimilarResults({
   return merged;
 }
 
+// The results of one image search run over two periods (the server's
+// window, then the time before it) as one list, best first. Image searches
+// rank by raw similarity, so a scene incident in both keeps its better score
+// and the top of the merged list is the top of an all-time search.
+export function mergeVisualSearchPeriods(recent, older, limit = 50) {
+  const best = new Map();
+  for (const result of [...(Array.isArray(recent) ? recent : []), ...(Array.isArray(older) ? older : [])]) {
+    const eventId = Number(result?.event?.id);
+    if (!Number.isInteger(eventId) || eventId <= 0) continue;
+    const key = result.incident_id ? `incident:${result.incident_id}` : `event:${eventId}`;
+    const current = best.get(key);
+    if (!current || scoreOf(result) > scoreOf(current)) best.set(key, result);
+  }
+  return [...best.values()]
+    .sort((left, right) => scoreOf(right) - scoreOf(left))
+    .slice(0, Math.max(1, Number(limit) || 50));
+}
+
+function scoreOf(result) {
+  const score = Number(result?.score);
+  return Number.isFinite(score) ? score : -Infinity;
+}
+
 export function hybridMatchLabel(result) {
   if (result?.query_mode === "appearance") {
     const similarity = Number(result.score);

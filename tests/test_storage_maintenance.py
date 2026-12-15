@@ -13,7 +13,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from survng.app.events import EventStore
-from survng.app.faces import FaceStore
 from survng.app.manager import AppManager
 from survng.app.operations_routes import (
     OperationsRouteDependencies,
@@ -92,7 +91,6 @@ class StorageReconcilerTest(unittest.TestCase):
             index = root / "recording-index"
             storage.mkdir()
             events = EventStore(storage, database_dir=database)
-            FaceStore(storage, start_recognition=False, database_dir=database)
             recorder = Recorder("ffmpeg", storage, segment_seconds=10, index_dir=index)
 
             known_snapshot = storage / "snapshots" / "gate" / "known.jpg"
@@ -107,19 +105,20 @@ class StorageReconcilerTest(unittest.TestCase):
 
             missing_snapshot = storage / "snapshots" / "gate" / "deleted.jpg"
             missing_recording = storage / "recordings" / "gate" / "main" / "deleted.mp4"
+            # Simulate loss after a valid attachment. New admissions refuse
+            # a file that is already missing, so it must exist at commit.
+            missing_recording.parent.mkdir(parents=True, exist_ok=True)
+            missing_recording.write_bytes(b"recording")
             event_id = events.add_event(
                 "gate", "object", snapshot_path=str(missing_snapshot),
                 recording_path=str(missing_recording),
             )["id"]
+            missing_recording.unlink()
             events.add_event("gate", "object", snapshot_path=str(known_snapshot))
             with sqlite3.connect(events.db_path) as connection:
                 connection.execute(
                     "INSERT INTO motion_audits(camera_id, snapshot_path, created_at, mode, sensitivity, score, threshold, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     ("gate", str(storage / "motion_samples" / "missing.jpg"), "2026-01-01T00:00:00+00:00", "audit", "balanced", 0.1, 0.5, "test"),
-                )
-                connection.execute(
-                    "INSERT INTO face_observations(event_id, object_index, camera_id, snapshot_path, box_json, observed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (event_id, 0, "gate", str(missing_snapshot), "{}", "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"),
                 )
 
             hour = storage / "recordings" / "gate" / "main" / "2026-01-01" / "00"
@@ -137,7 +136,6 @@ class StorageReconcilerTest(unittest.TestCase):
             self.assertEqual(summary["missing_event_snapshots"], 1)
             self.assertEqual(summary["missing_event_recordings"], 1)
             self.assertEqual(summary["missing_motion_snapshots"], 1)
-            self.assertEqual(summary["missing_face_snapshots"], 1)
             self.assertEqual(summary["orphan_media_files"], 1)
             self.assertEqual(summary["missing_index_rows"], 1)
             self.assertEqual(summary["unindexed_recording_files"], 1)
@@ -151,7 +149,6 @@ class StorageReconcilerTest(unittest.TestCase):
             self.assertEqual(repaired["repairs"]["recordings_reindexed"], 1)
             self.assertEqual(repaired["repairs"]["event_media_references_cleared"], 2)
             self.assertEqual(repaired["repairs"]["motion_sample_references_cleared"], 1)
-            self.assertEqual(repaired["repairs"]["face_media_references_cleared"], 1)
             self.assertEqual(repaired["summary"]["missing_index_rows"], 0)
             self.assertEqual(repaired["summary"]["unindexed_recording_files"], 0)
             self.assertTrue(repaired["summary"]["recording_snapshot_reused"])

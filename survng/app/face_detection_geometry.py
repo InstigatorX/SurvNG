@@ -1,45 +1,10 @@
-"""Upper-body window used by the dedicated face detector.
-
-The live path stretch-resizes this crop. Training crops must use the same
-window or the exported boxes will not match what the worker sees.
-"""
+"""Crop geometry shared by face capture: the upper-body window searched for
+faces and the padded copy of a person box."""
 from __future__ import annotations
 
 import math
-from typing import Any
 
-
-def box_tuple(box: dict[str, Any] | None) -> tuple[float, float, float, float] | None:
-    if not isinstance(box, dict):
-        return None
-    try:
-        x1 = float(box["x1"])
-        y1 = float(box["y1"])
-        x2 = float(box["x2"])
-        y2 = float(box["y2"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    if not all(math.isfinite(value) for value in (x1, y1, x2, y2)) or x2 <= x1 or y2 <= y1:
-        return None
-    return x1, y1, x2, y2
-
-
-def scale_box_to_frame(
-    box: tuple[float, float, float, float],
-    source_width: int,
-    source_height: int,
-    dest_width: int,
-    dest_height: int,
-) -> tuple[float, float, float, float]:
-    """Map a box from the detection coordinate plane onto a decoded frame."""
-    if source_width <= 0 or source_height <= 0 or dest_width <= 0 or dest_height <= 0:
-        return box
-    if source_width == dest_width and source_height == dest_height:
-        return box
-    scale_x = dest_width / source_width
-    scale_y = dest_height / source_height
-    x1, y1, x2, y2 = box
-    return x1 * scale_x, y1 * scale_y, x2 * scale_x, y2 * scale_y
+import numpy as np
 
 
 def upper_body_window(
@@ -47,7 +12,7 @@ def upper_body_window(
     frame_width: int,
     frame_height: int,
 ) -> tuple[int, int, int, int] | None:
-    """Return the inclusive-exclusive crop the face detector already uses.
+    """Return the inclusive-exclusive upper-body crop searched for faces.
 
     Padding is 8% of the person width on each side, 5% of the height above
     the box, and the window ends at 68% of the person height. Crops under
@@ -69,6 +34,31 @@ def upper_body_window(
     return left, top, right, bottom
 
 
-def window_dict(window: tuple[int, int, int, int]) -> dict[str, int]:
-    left, top, right, bottom = window
-    return {"x1": left, "y1": top, "x2": right, "y2": bottom}
+def padded_crop(
+    frame: np.ndarray,
+    box: tuple[float, float, float, float],
+    *,
+    padding: float = 0.2,
+) -> tuple[np.ndarray, dict[str, float]] | None:
+    """A read-only copy of ``box`` padded by ``padding`` of its size on each
+    side, and the box in the crop's coordinates; None when nothing is left."""
+    height, width = frame.shape[:2]
+    x1, y1, x2, y2 = box
+    pad_x = (x2 - x1) * padding
+    pad_y = (y2 - y1) * padding
+    left = max(0, min(width, int(math.floor(x1 - pad_x))))
+    top = max(0, min(height, int(math.floor(y1 - pad_y))))
+    right = max(left, min(width, int(math.ceil(x2 + pad_x))))
+    bottom = max(top, min(height, int(math.ceil(y2 + pad_y))))
+    if right <= left or bottom <= top:
+        return None
+    # The explicit copy establishes a small immutable ownership boundary and
+    # allows the much larger decoded sample frame to be released immediately.
+    crop = np.ascontiguousarray(frame[top:bottom, left:right]).copy()
+    crop.setflags(write=False)
+    return crop, {
+        "x1": float(x1 - left),
+        "y1": float(y1 - top),
+        "x2": float(x2 - left),
+        "y2": float(y2 - top),
+    }

@@ -146,10 +146,10 @@ class EventStoreIncidentReviewMixin:
                     )
             return {"verdict": verdict, "incident_ids": [incident["id"] for incident in incidents]}
 
-    def incident_review_queue(self, *, start_epoch, end_epoch, camera_id="", event_type="object", object_label="", zone=""):
+    def incident_review_queue(self, *, start_epoch, end_epoch, camera_id="", event_type="object", object_label="", zone="", priority=""):
         """Listed incidents in a window, newest first (the incident list order), with verdicts."""
         where, args = self._scene_query_where(start_epoch=start_epoch, end_epoch=end_epoch, camera_id=camera_id,
-                                              event_type=event_type, object_label=object_label, zone=zone)
+                                              event_type=event_type, object_label=object_label, zone=zone, priority=priority)
         with self._connect() as conn:
             # The evidence mark is computed only for incidents that have a verdict.
             rows = conn.execute(

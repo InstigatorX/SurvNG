@@ -1,90 +1,46 @@
 # Forensic visual search
 
-Click an object in one incident frame and find historically similar
-appearances across indexed evidence, then open the matching timeline or clip.
+How **Find similar** works: starting from an object in an incident, or an area of a recorded frame, and finding other incidents that look alike. It supports the guide pages [Search](guide/search.md) and [Timeline](guide/timeline.md#find-similar). The Smart Search index it searches is described in [Smart Search](semantic-search.md).
 
-This is **ranked visual similarity**, not forensic proof of identity. The UI
-and APIs must keep that distinction explicit (`visual_similarity`,
-`visually_similar`, match strength labels).
+Results are ranked visual similarity, not proof of identity. The interface labels them as matches and similarity, never as the same person or vehicle.
 
-## Product promise
+## Entry points
 
-| Entry | Retrieval | Best for |
+| Where | What is searched | Index |
 | --- | --- | --- |
-| Text description | MobileCLIP text → image/crop index | Open-world cues (`red backpack`) |
-| Click object crop | MobileCLIP image → image/crop index | Arbitrary detected classes |
-| Draw on timeline frame | MobileCLIP image → image/crop index | Objects between incident snapshots |
-| Click person/vehicle | Appearance/ReID index (optional CLIP broaden) | Instance continuity |
+| **Search** page, text | A description | Smart Search image and crop index |
+| Incident page, **Find similar** on an object | That object's crop; for a person or vehicle, also its appearance (ReID) track | Smart Search index, plus the appearance index |
+| Timeline, **Find similar** on a frame | A box drawn on the exact frame at the playhead | Smart Search index |
 
-Indexes today cover **incident snapshots and object crops**, not every frame of
-continuous recordings. “Every historical clip” means every matching indexed
-incident that can resolve to a recording window.
+The indexes cover incident snapshots and object crops. Continuous recordings are not indexed frame by frame, so a frame search finds incidents that look like the selected area, not every recorded moment.
 
-## Phases
+All entry points need Smart Search to be enabled and ready. The Timeline button stays disabled, with the reason, until it is.
 
-### Phase 0 — Contracts
+## Object Find similar (incident page)
 
-- Query modes: `text`, `visual`, later `appearance` / `hybrid`
-- Result shape: event + matched evidence (`source_kind`, `bbox`, `object_label`,
-  score, strength) + timeline deep link with `camera`, `at`, and `event`
-- Feature gates: Smart Search enabled/ready; ReID for appearance path
-- Search backend interface stays swappable (SQLite+NumPy now; ANN later)
+- For a person or vehicle, the appearance index is queried first, for the object's track within 24 hours either side of the incident on any camera. Only matches the appearance model calls visually similar are kept; they are tagged **Appearance**.
+- The object's crop is then searched in the Smart Search index (16 results), excluding the anchor incident. Those hits are tagged **Visual**.
+- Appearance hits rank first and visual hits fill the remaining places. Scores from the two indexes are never combined.
+- `object_index` is the position among the snapshot-visible labelled detections of the event, the same order Smart Search indexing uses.
 
-### Phase 1 — Selectable objects
+## Frame Find similar (Timeline)
 
-- Object boxes expose index / label / optional track id
-- Incident snapshot and inspector support selection
-- **Find similar** action when visual search or ReID is available
+1. The player freezes the exact frame (`preview.jpg?exact=true`, 1280 pixels wide) at the playhead.
+2. The user draws a box; the crop is previewed before searching.
+3. The box, as fractions of that image, is sent to `POST /api/semantic-search/visual-frame` (24 results).
+4. Results open a trail on the Timeline: each hit can be opened, and the previous and next arrows step through them across cameras and days.
 
-### Phase 2 — Visual (image-query) Smart Search
+## Search window
 
-- `POST /api/semantic-search/visual` with `event_id` + `object_index`
-- Crop-from-event only for MVP (no arbitrary upload)
-- Reuse `encode_images` + `SemanticIndex.search`
-- Optional `source_kinds` filter; exclude anchor event by default
+Image searches start with the period Smart Search scores from memory (**Fast search days**, default 30). When older vectors exist, the Timeline offers **Search further back**, which searches the time before that window and shows the expected extra time. If the anchor itself is older than the window, the whole history is searched at once. See [Smart Search](semantic-search.md#search-speed-and-memory).
 
-### Phase 3 — Find-similar UI
+## Timeline trail links
 
-- Results panel on Incidents (and Search when useful)
-- Match strength, camera/time, incident + timeline links with `event=`
+Find similar links to the Timeline carry `camera`, `at`, `event`, `trail` (the ordered result event ids) and `query_mode` (`appearance` or `visual`). The hit details for the trail are kept in the browser's session storage.
 
-### Phase 4 — Object-anchored appearance ✅
+## API
 
-- Appearance matches accept `track_id`
-- Person/vehicle selection prefers ReID, then broadens with CLIP visual search
-- Track id resolved from the object or a unique matching stored track
-
-### Phase 5 — Hybrid funnel ✅ (Find similar)
-
-- One Find similar panel tags each hit with `query_mode`: `appearance` or `visual`
-- Appearance hits rank first; visual hits fill remaining slots without score fusion
-- Text Smart Search remains the separate open-world entry point
-
-### Phase 6 — Timeline forensic walk ✅
-
-- Find similar Timeline links carry `trail=` ordered event IDs
-- Session stores hit metadata for camera/time/mode
-- Selected-incident rail shows Find similar prev/next and seeks across cameras/days
-
-### Phase 7 + 8 — Recording-frame anchor and practical hardening ✅
-
-- Freeze an exact frame at the Timeline playhead and draw a normalized crop
-- Preview the selected crop before searching the existing MobileCLIP visual index
-- Gate the tool on semantic-search readiness and report indexed incidents /
-  active historical indexing without a synthetic progress percentage
-- Return the normal hydrated visual results and Find similar timeline trail
-
-The evaluation harness, custom ranking weights, and ANN remain out of scope.
-
-### Phase 9 — Stretch
-
-- Dense/sparse embeddings of continuous recordings
-- FAISS / Qdrant (or similar) as a derived ANN index
-- External one-shot detectors only if CLIP crops prove insufficient
-
-## API sketch (MVP)
-
-### Visual search
+### Visual search from an incident object
 
 `POST /api/semantic-search/visual`
 
@@ -103,10 +59,7 @@ The evaluation harness, custom ranking weights, and ANN remain out of scope.
 }
 ```
 
-`object_index` is the index into snapshot-visible labeled detections (same
-ordering as semantic indexing / `semantic_event_objects`).
-
-### Recording-frame visual search
+### Visual search from a recording frame
 
 `POST /api/semantic-search/visual-frame`
 
@@ -125,55 +78,23 @@ ordering as semantic indexing / `semantic_event_objects`).
   "end_at": "",
   "limit": 50,
   "minimum_score": -1.0,
-  "source_kinds": []
+  "source_kinds": [],
+  "exclude_event_id": null
 }
 ```
 
-Crop coordinates are fractions of the exact 1280-pixel-wide preview image.
-The recording must cover `epoch`. The response uses `query_mode: "visual"` and
-the same hydrated result shape as object-crop visual search.
+`source` is `main` or `live`. The crop is in fractions of the 1280-pixel-wide exact preview of that time, and the recording must cover `epoch`. Both visual endpoints return `query_mode: "visual"` and the same hydrated result shape as text Smart Search: the event, the matched evidence (`source_kind`, `bbox`, `object_label`), score, `match_strength`, and a Timeline link. `limit` is 1 to 500 and is further capped by `semantic_search.max_results` (default 100).
 
-### Appearance (track-aware)
+### Appearance matches
 
-`GET /api/events/{event_id}/appearance-matches?track_id=2&hours=24&limit=12`
+`GET /api/events/{event_id}/appearance-matches?track_id=2&hours=24&limit=12&cross_camera_only=false`
 
-## Vector databases (later)
+`hours` is the window either side of the event (0.25 to 720), `limit` 1 to 100, and `cross_camera_only` defaults to `true`.
 
-Current semantic and appearance indexes keep embeddings in SQLite. Semantic
-search scores the complete active generation with an exact NumPy cache and uses
-a chunked exact scan when that cache cannot fit its memory budget. This provides
-full recall across all retained indexed incidents at current incident-scale
-volumes without making a second datastore authoritative.
+### Access
 
-A vector database enhances **scale, broad-query recall, and dense-archive
-ambition** — not detector quality or timeline UX:
+The three visual searches and the appearance lookup are read-only and need the `read` scope. See [HTTP API](http-api.md).
 
-| Option | Fit for SurvNG |
-| --- | --- |
-| Keep SQLite+NumPy | Exact full-generation incident search; simplest ops |
-| FAISS (in-process) | First ANN step; rebuildable sidecar |
-| Qdrant | Filtered ANN + payloads if Compose ops are acceptable |
-| Milvus | Usually overkill for single-host NVR |
+## Storage and scale
 
-Keep SQLite as system of record for events and media paths. Treat ANN as a
-derived index keyed by model generation fingerprints, cut over on backfill.
-
-Introduce ANN when exact full-generation p95 latency or memory use becomes
-unacceptable, or when Phase 9 dense frame indexing is committed. Preserve
-SQLite as the retention authority and treat any ANN index as rebuildable.
-
-## Ship cuts
-
-| Cut | Phases | Value |
-| --- | --- | --- |
-| MVP | 0–3 | Click any detected object → similar incidents |
-| Forensic | 4–5 | Person/vehicle appearance trail + visual broaden |
-| Timeline | 6 | Multi-hit timeline walk |
-| Full | +7–8 | Scrub-to-search + practical readiness and crop UX |
-| Research | 9 | Archive-wide dense search |
-
-## Related
-
-- [Smart Search model packages](semantic-search.md)
-- [Search guide](guide/search.md)
-- [Timeline guide](guide/timeline.md)
+Embeddings are stored in SQLite, which also decides retention and filters by camera, label and time. Scoring is exact (NumPy), with recent vectors held in memory. There is no approximate-nearest-neighbour index; SQLite remains the record of which evidence can be searched.

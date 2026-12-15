@@ -230,6 +230,28 @@ def test_detection_change_rolls_back_when_onvif_start_fails() -> None:
     owned.motion_runtime.request_stop.assert_called_once_with()
     owned.motion_runtime.wait_stopped.assert_called_once()
     assert not owned.state.stop_event.is_set()
+    initial, restored = owned.motion_runtime.start_drain.call_args_list
+    assert initial.args == restored.args
+    assert not service.runtime_status()["detection_cleanup_required"]
+    service.set_detection_enabled(False)
+    assert owned.motion_runtime.start_drain.call_count == 2
+
+
+def test_failed_drain_restoration_after_enable_can_retry_off() -> None:
+    service, owned = _service()
+    service.start()
+    service.set_detection_enabled(False)
+    owned.motion_runtime.start_drain.side_effect = [RuntimeError("handoff failed"), None]
+    owned.onvif.start.side_effect = RuntimeError("subscription failed")
+
+    with pytest.raises(RuntimeError, match="subscription failed"):
+        service.set_detection_enabled(True)
+    assert not owned.state.detection_enabled
+    assert service.runtime_status()["detection_cleanup_required"]
+    service.set_detection_enabled(False)
+    initial, failed, restored = owned.motion_runtime.start_drain.call_args_list
+    assert initial.args == failed.args == restored.args
+    assert not service.runtime_status()["detection_cleanup_required"]
 
 
 def test_detection_disable_timeout_keeps_admission_closed_and_can_retry() -> None:
@@ -268,6 +290,37 @@ def test_detection_disable_does_not_succeed_with_tracking_still_running() -> Non
     owned.motion_runtime.request_stop.assert_called_once_with()
 
 
+def test_delayed_cleanup_cannot_cross_camera_stop_or_reenable() -> None:
+    for reenable in (True, False):
+        service, owned = _service()
+        service.start()
+        owned.motion_runtime.wait_stopped.return_value = False
+        with pytest.raises(RuntimeError, match="motion runtime did not stop"):
+            service.set_detection_enabled(False)
+        owned.motion_runtime.wait_stopped.return_value = True
+        if reenable:
+            service.set_detection_enabled(True)
+        else:
+            service.stop()
+        joins = owned.motion_runtime.wait_stopped.call_count
+        service.reap_detection_stop()
+        assert owned.motion_runtime.wait_stopped.call_count == joins
+        owned.motion_runtime.start_drain.assert_not_called()
+
+
+def test_drain_failure_keeps_cleanup_retryable_at_original_cutoff() -> None:
+    service, owned = _service()
+    service.start()
+    owned.motion_runtime.start_drain.side_effect = [RuntimeError("not ready"), None]
+    with pytest.raises(RuntimeError, match="not ready"):
+        service.set_detection_enabled(False)
+    assert service.runtime_status()["detection_cleanup_required"]
+    service.set_detection_enabled(False)
+    assert not service.runtime_status()["detection_cleanup_required"]
+    first, second = owned.motion_runtime.start_drain.call_args_list
+    assert first.args == second.args
+
+
 def test_failed_detection_cleanup_must_finish_before_reenable(caplog) -> None:
     service, owned = _service()
     service.start()
@@ -281,6 +334,7 @@ def test_failed_detection_cleanup_must_finish_before_reenable(caplog) -> None:
     assert "detection remains disabled; workers=motion refinement" in caplog.text
     with pytest.raises(RuntimeError, match="motion runtime did not stop"):
         service.set_detection_enabled(True)
+    assert owned.motion_runtime.wait_stopped.call_count == 2
     assert owned.state.detection_enabled is False
     assert owned.motion_runtime.start.call_count == 1
 

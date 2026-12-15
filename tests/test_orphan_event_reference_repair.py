@@ -1,13 +1,10 @@
 from __future__ import annotations
 
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 from survng.app.events import EventStore
-from survng.app.faces import FaceStore
-from survng.app.main_database import forget_startup_recovery
 
 
 class OrphanEventReferenceRepairTest(unittest.TestCase):
@@ -49,52 +46,6 @@ class OrphanEventReferenceRepairTest(unittest.TestCase):
             self.assertEqual(row[0], None)
             self.assertEqual(row[1], None)
             self.assertEqual(remaining_events, 0)
-
-    def test_face_observation_orphans_are_deleted_on_store_init(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            storage = root / "media"
-            database = root / "database"
-            storage.mkdir()
-            events = EventStore(storage, database_dir=database)
-            FaceStore(storage, start_recognition=False, database_dir=database)
-            event = events.add_event("gate", "object")
-            with sqlite3.connect(events.db_path) as connection:
-                connection.execute(
-                    """
-                    insert into face_observations(
-                        event_id, object_index, camera_id, snapshot_path,
-                        box_json, observed_at, created_at
-                    ) values (?, 0, 'gate', 'snapshots/gate/gone.jpg', '{}', ?, ?)
-                    """,
-                    (
-                        event["id"],
-                        "2026-01-01T00:00:00+00:00",
-                        "2026-01-01T00:00:00+00:00",
-                    ),
-                )
-                connection.execute(
-                    """
-                    insert into face_unknown_members(
-                        observation_id, cluster_id, updated_at
-                    )
-                    select id, 1, created_at from face_observations
-                    """
-                )
-                connection.execute("delete from events where id = ?", (event["id"],))
-
-            forget_startup_recovery()  # simulate a new process
-            EventStore(storage, database_dir=database)
-
-            with sqlite3.connect(events.db_path) as connection:
-                observations = connection.execute(
-                    "select count(*) from face_observations"
-                ).fetchone()[0]
-                members = connection.execute(
-                    "select count(*) from face_unknown_members"
-                ).fetchone()[0]
-            self.assertEqual(observations, 0)
-            self.assertEqual(members, 0)
 
 
 if __name__ == "__main__":

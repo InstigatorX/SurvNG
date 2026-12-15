@@ -6,10 +6,24 @@ export function sceneObjectLabel(object) {
 
 export function sceneObjectDetection(object) {
   const label = String(object?.label || "object").replaceAll("_", " ");
-  const direct = Number(object?.confidence);
-  const observed = (object?.observations || []).map((item) => Number(item?.confidence)).filter(Number.isFinite);
-  const confidence = Number.isFinite(direct) && direct > 0 ? direct : Math.max(0, ...observed);
-  return { label, confidence: Number.isFinite(confidence) ? confidence : 0 };
+  const score = (value) => {
+    if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return null;
+    const numeric = Number(value);
+    return Number.isFinite(numeric) && numeric >= 0 && numeric <= 1 ? numeric : null;
+  };
+  const observations = object?.observations || [];
+  const sameLabel = (item) => String(item.label).replaceAll("_", " ").toLowerCase() === label.toLowerCase();
+  // The aggregate can describe a different detector label after an operator correction.
+  const mixedLabels = observations.some((item) => item?.label && !sameLabel(item));
+  let confidence = mixedLabels ? null : score(object?.confidence);
+  // The scene store initializes an unscored aggregate to zero. A recorded zero still counts below.
+  if (confidence === 0 && observations.length) confidence = null;
+  for (const item of observations) {
+    if (mixedLabels && (!item?.label || !sameLabel(item))) continue;
+    const observed = score(item?.confidence);
+    if (observed !== null && (confidence === null || observed > confidence)) confidence = observed;
+  }
+  return { label, confidence };
 }
 
 function median(values) {

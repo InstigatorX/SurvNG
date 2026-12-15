@@ -46,7 +46,7 @@ const STATES = {
 async function openPage(viewport = { width: 1360, height: 900 }) {
   const page = await browser.newPage({ viewport });
   page.setDefaultTimeout(10000);
-  const harness = { page, statuses: ["ready"], current: "ready", requests: [], errors: [], emptyWithAttributes: false, refuseAttributes: false, failWith503: false, statusReads: 0, extraCameras: [] };
+  const harness = { page, statuses: ["ready"], current: "ready", requests: [], periods: [], errors: [], emptyWithAttributes: false, refuseAttributes: false, failWith503: false, statusReads: 0, extraCameras: [] };
   page.on("pageerror", (error) => harness.errors.push(error.message));
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -62,7 +62,11 @@ async function openPage(viewport = { width: 1360, height: 900 }) {
     }
     if (path.endsWith("/api/semantic-search") && route.request().method() === "POST") {
       const body = JSON.parse(route.request().postData());
-      harness.requests.push(body);
+      // The period (start_at, and days in the URL) is checked once below;
+      // elsewhere these checks are about attributes.
+      harness.periods.push(body.start_at);
+      const { start_at: _startAt, ...attributeRequest } = body;
+      harness.requests.push(attributeRequest);
       // Like the server: attribute requests are refused until attributes
       // are offered (400 while starting, 503 during a prompt-encode backoff).
       if (body.attributes.length && harness.current === "waiting") return route.fulfill({ status: 400, json: { detail: "Smart Search is not ready." } });
@@ -80,19 +84,27 @@ async function openPage(viewport = { width: 1360, height: 900 }) {
   return harness;
 }
 
-const search = (url) => new URL(url).search;
+const search = (url) => {
+  const params = new URL(url).searchParams;
+  params.delete("days");
+  const text = params.toString();
+  return text ? `?${text}` : "";
+};
 const chips = (page) => page.locator(".person-attribute-chips li").allTextContents();
 
 try {
   // Attribute-only search, chips and URL; unticking the last attribute keeps the camera.
   {
-    const { page, requests, errors } = await openPage();
+    const { page, requests, periods, errors } = await openPage();
     await page.goto(base);
     await page.getByRole("button", { name: "Front Gate", exact: true }).click();
     await page.getByRole("checkbox", { name: "Hat" }).check();
     await page.getByText("1 visual matches for Hat").waitFor();
     assert.deepEqual(requests.at(-1), { query: "", camera_ids: ["gate"], attributes: ["hat"], limit: 100 });
     assert.equal(search(page.url()), "?camera=gate&attr=hat");
+    // With no search_cache in the status, the default 30-day window is searched.
+    assert.equal(new URL(page.url()).searchParams.get("days"), "30");
+    assert.ok(Math.abs(Date.now() - 30 * 86_400_000 - Date.parse(periods.at(-1))) < 60_000, "start_at is 30 days back");
     assert.deepEqual(await chips(page), ["Hat", "Male"]);
     await page.getByRole("checkbox", { name: "Hat" }).uncheck();
     await page.waitForFunction(() => !document.querySelector(".semantic-search-results article"));
@@ -361,7 +373,7 @@ try {
     await page.getByRole("checkbox", { name: "Hat" }).check();
     await page.getByText("1 visual matches for Hat").waitFor();
     await page.getByRole("checkbox", { name: "Hat" }).uncheck();
-    await page.waitForFunction(() => new URL(location.href).search === "?camera=gate");
+    await page.waitForFunction((expected) => { const params = new URL(location.href).searchParams; params.delete("days"); return `?${params}` === expected; }, "?camera=gate");
     harness.failWith503 = true;
     await page.getByRole("checkbox", { name: "Hat" }).check();
     await page.locator(".semantic-search-error").waitFor();
@@ -383,7 +395,7 @@ try {
     harness.refuseAttributes = true;
     harness.statuses = ["nohat"];
     await page.getByRole("checkbox", { name: "Male", exact: true }).check();
-    await page.waitForFunction(() => new URL(location.href).search === "?q=red+car");
+    await page.waitForFunction((expected) => { const params = new URL(location.href).searchParams; params.delete("days"); return `?${params}` === expected; }, "?q=red+car");
     assert.deepEqual(requests.at(-1), { query: "red car", camera_ids: [], attributes: [], limit: 100 });
     assert.deepEqual(harness.errors, []);
     await page.close();

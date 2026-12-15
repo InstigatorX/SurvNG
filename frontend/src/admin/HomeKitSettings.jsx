@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Home, KeyRound, RotateCcw } from "lucide-react";
+import { Cpu, Home, KeyRound, RotateCcw } from "lucide-react";
 import { fetch, appUrl } from "../shared/api.js";
 import "./homekit.css";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
+import { SettingsCard } from "./SettingsCard.jsx";
 
 const ERROR_LABELS = {
   state_in_use: "Waiting for the previous HomeKit camera worker to finish shutting down.",
@@ -223,7 +224,6 @@ export function HomeKitSettings({ config, updateConfig, cameraId = "" }) {
     const available = settings.enabled && options.enabled && live?.state === "running";
     return <section className="sub-panel homekit-settings homekit-camera camera-homekit-panel" aria-labelledby={`camera-homekit-title-${camera.id}`}>
       <div className="homekit-camera-head"><h3 id={`camera-homekit-title-${camera.id}`}><Home size={15} />HomeKit</h3><span className="homekit-badge">{live?.paired ? "Paired" : live?.state === "running" ? "Ready to pair" : live?.state || "Not enabled"}</span></div>
-      <p className="settings-help">Save camera settings to apply changes, then pair with Apple Home.</p>
       {!settings.enabled ? <p className="settings-help">Enable the service in <a href={appUrl("/admin?section=general&subsection=homekit")}>HomeKit settings</a> to start this camera.</p> : null}
       {error ? <p role="alert" className="settings-help homekit-error">{error} Status retries automatically.</p> : null}
       {!status && !error ? <p role="status">Loading HomeKit status…</p> : null}
@@ -253,26 +253,39 @@ export function HomeKitSettings({ config, updateConfig, cameraId = "" }) {
     </section>;
   }
 
-  return <div className="homekit-settings subsection-settings-content">
-    <div className="settings-heading"><div><h2><Home size={21} /> HomeKit</h2><p className="settings-help">Share selected SurvNG cameras with Apple Home. Manage live viewing and secure recording permissions in the Home app.</p></div><span className="homekit-badge">Experimental HKSV3</span></div>
-    <fieldset className="sub-panel">
-      <legend>HomeKit service</legend>
-      <label className="check-field"><input type="checkbox" checked={settings.enabled} onChange={(event) => { setPairing(null); update("enabled", event.target.checked); }} />Enable HomeKit</label>
-      <p className="settings-help">Save changes to apply them. Cameras stay paired when you disable HomeKit. HomeKit prefers verified Intel QSV HEVC encoding within SurvNG’s media limits; available capacity determines concurrent streams.</p>
-      <div className="homekit-fields">
+  return <div className="homekit-settings settings-section-body">
+    {/* The command bar above already names the page, so the service settings come first. */}
+    <SettingsCard
+      icon={Home}
+      title="HomeKit service"
+      className="homekit-service"
+      aside={<>
+        <span className="homekit-badge">Experimental HKSV3</span>
+        <label className="check-field"><input type="checkbox" checked={settings.enabled} onChange={(event) => { setPairing(null); update("enabled", event.target.checked); }} aria-label="Enable HomeKit" />Enabled</label>
+      </>}
+    >
+      <div className="settings-fields">
         <label>Server LAN IPv4 address<input value={settings.bind} placeholder="192.168.1.10" maxLength={64} required={settings.enabled} onChange={(event) => update("bind", event.target.value)} autoComplete="off" /><small>The address Apple devices use to reach this server.</small></label>
-        <label>Node.js 24 executable<input value={settings.node_path} placeholder="/usr/local/bin/node" maxLength={4096} onChange={(event) => update("node_path", event.target.value)} autoComplete="off" /><small>Use an absolute path when the server’s default Node version differs.</small></label>
+        <label>Node.js 24 executable<input value={settings.node_path} placeholder="/usr/local/bin/node" maxLength={4096} onChange={(event) => update("node_path", event.target.value)} autoComplete="off" /><small>An absolute path, when the server’s default Node version differs.</small></label>
       </div>
-    </fieldset>
-    <section className="homekit-nodes" aria-label="HomeKit encoders">
-      <label>Streaming upload origin (optional)<input type="url" value={settings.ingest_origin || ""} placeholder="https://media.example.com" maxLength={2048} onChange={(event) => update("ingest_origin", event.target.value)} autoComplete="off" /><small>Leave blank to use the primary’s private LAN listener when available. Enter an HTTPS origin to override it.</small></label>
+      <p className="settings-note">Cameras stay paired when HomeKit is off. HomeKit prefers verified Intel QSV HEVC encoding, and available capacity sets how many streams run at once. Set up each camera in <a href={appUrl("/admin?section=cameras")}>Camera settings</a>.</p>
+    </SettingsCard>
+    <SettingsCard
+      icon={Cpu}
+      title="Encoders"
+      className="homekit-nodes"
+      aria-label="HomeKit encoders"
+      aside={<button type="button" disabled={!!busy || !!status?.workerBuild} onClick={addEncoder}>{busy === "encoder" ? "Working…" : "Add encoder"}</button>}
+    >
+      <p className="settings-note">Run the installer once as root in a new container; the encoder checks in here. Apple Home still reaches this server.</p>
+      <div className="settings-fields">
+        <label className="wide-field">Streaming upload origin (optional)<input type="url" value={settings.ingest_origin || ""} placeholder="https://media.example.com" maxLength={2048} onChange={(event) => update("ingest_origin", event.target.value)} autoComplete="off" /><small>Blank uses the primary’s private LAN listener when available; an HTTPS origin overrides it.</small></label>
+      </div>
       {status?.workerBuild && (status.enabled || status.nodes?.length || status.workerBuildJob?.available) ? <WorkerBuild problem={status.workerBuild} job={status.workerBuildJob} onRetry={rebuildWorker} busy={busy === "rebuild"} requestError={buildError} /> : null}
       {status?.nodeError ? <p role="alert" className="settings-help homekit-error">HomeKit encoder state is unavailable. Check its private directory permissions and saved state.</p> : null}
-      <div className="telemetry-section-head"><div><h3>Encoders</h3><p>Run the installer once as root in a new container. It checks in here. Apple Home still reaches this server.</p></div><button type="button" disabled={!!busy || !!status?.workerBuild} onClick={addEncoder}>{busy === "encoder" ? "Working…" : "Add encoder"}</button></div>
       {installer ? <div className="homekit-installer" role="region" aria-label="Encoder installer"><p className="settings-help">This command is shown once and enrolls one encoder.</p><code>{installer}</code><button type="button" onClick={() => setInstaller("")}>Hide installer</button></div> : null}
-      {status?.nodes?.length ? status.nodes.map((node) => <HomeKitEncoder key={node.id} node={node} />) : <p className="settings-help">No encoder nodes have checked in. Cameras continue to encode on this server.</p>}
-    </section>
-    <p className="settings-help">Configure HomeKit for each camera in <a href={appUrl("/admin?section=cameras")}>Camera settings</a>, alongside live view framing.</p>
+      {status?.nodes?.length ? status.nodes.map((node) => <HomeKitEncoder key={node.id} node={node} />) : <p className="settings-note">No encoder nodes have checked in. Cameras continue to encode on this server.</p>}
+    </SettingsCard>
     {error ? <p role="alert" className="settings-help homekit-error">{error} Status retries automatically.</p> : null}
     {!status && !error ? <p role="status">Loading HomeKit status…</p> : null}
   </div>;

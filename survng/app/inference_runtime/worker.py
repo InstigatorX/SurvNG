@@ -92,7 +92,8 @@ class _InferenceWorker:
     @property
     def configured_device(self) -> str:
         if self.role == "face":
-            return self.config.face_recognition_device
+            # Face capture compiles its models for the CPU.
+            return "CPU"
         if self.role == "depth":
             return self.config.depth.device
         if self.role == "reid":
@@ -233,21 +234,16 @@ class _InferenceWorker:
     def _active_config_payload(self) -> dict[str, Any]:
         payload = self.config.model_dump(mode="json")
         if self.role == "object":
-            payload["face_recognition_enabled"] = False
             if time.monotonic() < self._fallback_until:
                 payload["device"] = "CPU"
         elif self.role == "face":
             payload["enabled"] = False
-            if time.monotonic() < self._fallback_until:
-                payload["face_recognition_device"] = "CPU"
         elif self.role == "depth":
             payload["enabled"] = False
-            payload["face_recognition_enabled"] = False
             if time.monotonic() < self._fallback_until:
                 payload["depth"]["device"] = "CPU"
         else:
             payload["enabled"] = False
-            payload["face_recognition_enabled"] = False
             if time.monotonic() < self._fallback_until:
                 payload["tracking"]["reid_device"] = "CPU"
                 payload["tracking"]["vehicle_reid_device"] = "CPU"
@@ -605,6 +601,10 @@ class _InferenceWorker:
                         # has started; ipc_frame is still the original here.
                         ipc_frame, box_scale = self._prepare_object_frame(ipc_frame)
                     request.update(self._write_frame_locked(ipc_frame))
+                # Startup and frame preparation can outlive a camera stop.
+                # Once sent, the request owns the shared frame and pipe until
+                # its matching reply arrives or the worker is retired.
+                check_evidence_cancellation()
                 try:
                     connection.send(request)
                     remaining = deadline - time.monotonic()
@@ -633,9 +633,10 @@ class _InferenceWorker:
                     raise RuntimeError(str(response.get("error") or f"{operation} failed"))
                 self._last_error = ""
                 completed = True
-                return self._restore_object_boxes(response.get("result"), box_scale)
             finally:
                 self._lock.release()
+            check_evidence_cancellation()
+            return self._restore_object_boxes(response.get("result"), box_scale)
         finally:
             with self._admission:
                 if admitted:

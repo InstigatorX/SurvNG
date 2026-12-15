@@ -46,7 +46,8 @@ export function formatSpan(seconds) {
 export function objectIntervals(object) {
   if (Array.isArray(object?.visible_intervals) && object.visible_intervals.length) {
     return object.visible_intervals.map((interval) => ({ ...interval, start: epochOf(interval.start_at), end: epochOf(interval.end_at) }))
-      .filter((interval) => Number.isFinite(interval.start) && Number.isFinite(interval.end));
+      .filter((interval) => Number.isFinite(interval.start) && Number.isFinite(interval.end))
+      .sort((left, right) => left.start - right.start);
   }
   const byCamera = new Map();
   for (const observation of object?.observations || []) {
@@ -63,14 +64,6 @@ export function objectIntervals(object) {
     return [{ camera_id: object.camera_id || "", episode_id: null, start: epochOf(object.first_seen_at), end: epochOf(object.last_seen_at || object.first_seen_at), state: "observed", zones: [] }];
   }
   return [...byCamera.values()].sort((left, right) => left.start - right.start);
-}
-
-const KIND_ORDER = { person: 0, vehicle: 1, other: 2, uncertain: 3 };
-
-// Card order: people, vehicles, other objects, then uncertain ones; each by first sighting.
-export function cardOrder(objects) {
-  return [...objects].sort((left, right) => (KIND_ORDER[left.kind] - KIND_ORDER[right.kind])
-    || ((left.intervals[0]?.start ?? Infinity) - (right.intervals[0]?.start ?? Infinity)));
 }
 
 export function storyObjects(incident) {
@@ -192,9 +185,19 @@ export function objectSummary(object, { cameraName, timeZone, identities = null 
   return [...names, first && cameraLabel(first.camera_id, cameraName), first && formatTimeOnly(first.start, timeZone)].filter(Boolean).join(" · ");
 }
 
+function headlineClass(objects) {
+  const names = new Set();
+  for (const object of objects) {
+    for (const item of object.classifications || []) {
+      if (item.label) names.add([item.label, item.noun].filter(Boolean).join(" "));
+    }
+  }
+  return names.size === 1 ? [...names][0] : "";
+}
+
 function clause(object, cameraName, person = "") {
   const intervals = object.intervals;
-  const label = object.kind === "person" && person ? person : String(object.label || "object").replaceAll("_", " ");
+  const label = object.kind === "person" && person ? person : headlineClass([object]) || String(object.label || "object").replaceAll("_", " ");
   const cameras = [...new Set(intervals.map((item) => item.camera_id))];
   const states = intervals.map((item) => item.state);
   const lastCamera = cameraLabel(cameras[cameras.length - 1], cameraName);
@@ -217,7 +220,8 @@ export function incidentStoryTitle(incident, { cameraName, objects = storyObject
     const labels = new Set(certain.map((object) => object.label));
     const cameras = new Set(certain.flatMap((object) => object.intervals.map((interval) => interval.camera_id)));
     if (certain.length > 1 && labels.size === 1 && cameras.size === 1) {
-      text = `${objectName(certain[0])} activity in ${cameraLabel(cameras.values().next().value, cameraName)}`;
+      const subject = headlineClass(certain) || objectName(certain[0]);
+      text = `${subject} activity in ${cameraLabel(cameras.values().next().value, cameraName)}`;
     } else {
       const clauses = [...new Set(certain.map((object) => clause(object, cameraName, name)))];
       text = clauses.slice(0, 2).join(", ");
@@ -226,7 +230,8 @@ export function incidentStoryTitle(incident, { cameraName, objects = storyObject
   } else if (objects.length) {
     const object = objects[0];
     const zone = object.intervals.flatMap((item) => item.zones || [])[0];
-    text = `possible ${String(object.label || "object").replaceAll("_", " ")} ${zone ? `in ${zone}` : `at ${cameraLabel(object.intervals[0]?.camera_id || incident?.camera_id, cameraName)}`}`;
+    const subject = headlineClass([object]) || String(object.label || "object").replaceAll("_", " ");
+    text = `possible ${subject} ${zone ? `in ${zone}` : `at ${cameraLabel(object.intervals[0]?.camera_id || incident?.camera_id, cameraName)}`}`;
   } else if (fallback) {
     return fallback;
   } else {
@@ -370,7 +375,7 @@ export function reviewKeyAction(event) {
   if (!event || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return null;
   const target = event.target;
   const tag = String(target?.tagName || "").toLowerCase();
-  if (target?.isContentEditable || ["input", "textarea", "select"].includes(tag) || target?.closest?.("dialog[open]")) return null;
+  if (target?.isContentEditable || ["input", "textarea", "select"].includes(tag) || target?.closest?.('dialog[open], [role="dialog"], #survng-assistant, .assistant-launcher-wrap')) return null;
   return REVIEW_KEYS[String(event.key || "").toLowerCase()] || null;
 }
 

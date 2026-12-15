@@ -21,19 +21,24 @@ GUIDE_PAGES = (
     ("live", "Live view"),
     ("property", "Property"),
     ("incidents", "Incidents"),
-    ("timeline", "Timeline & exports"),
+    ("timeline", "Timeline"),
+    ("exports", "Exports"),
     ("search", "Search"),
     ("people", "People"),
+    ("classifier", "Classifier"),
     ("admin", "Admin"),
     ("cameras", "Cameras"),
     ("motion-detection", "Motion & detection"),
     ("zones", "Zones"),
     ("storage", "Recordings & storage"),
+    ("weather", "Weather"),
     ("assistant", "AI assistant"),
     ("integrations", "Integrations"),
+    ("homekit", "HomeKit"),
     ("access", "Access"),
     ("reverse-proxy", "Reverse proxy"),
-    ("api", "HTTP API"),
+    ("troubleshooting", "Troubleshooting"),
+    ("addendum", "Technical addendum"),
 )
 
 _GUIDE_TITLES = dict(GUIDE_PAGES)
@@ -91,7 +96,7 @@ def create_help_router(deps: HelpRouteDependencies) -> APIRouter:
             raise HTTPException(status_code=404, detail="Reference page not found")
         source = path.read_text(encoding="utf-8")
         title = _title_from_markdown(source, slug)
-        body = _markdown_to_html(source, deps.base_path())
+        body = _markdown_to_html(source, deps.base_path(), reference=True)
         return HTMLResponse(
             _page_shell(
                 title=title,
@@ -176,8 +181,12 @@ def _title_from_markdown(source: str, fallback: str) -> str:
     return fallback.replace("-", " ").title()
 
 
-def _markdown_to_html(source: str, base_path: str) -> str:
+def _markdown_to_html(source: str, base_path: str, *, reference: bool = False) -> str:
+    """Render the guide's Markdown subset; ``reference`` marks an addendum page."""
     text = source.replace("\r\n", "\n")
+
+    def inline(value: str) -> str:
+        return _inline(value, base_path, reference=reference)
     fences: list[str] = []
 
     def stash_fence(match: re.Match[str]) -> str:
@@ -199,7 +208,7 @@ def _markdown_to_html(source: str, base_path: str) -> str:
         nonlocal paragraph
         if not paragraph:
             return
-        blocks.append(f"<p>{_inline(' '.join(paragraph), base_path)}</p>")
+        blocks.append(f"<p>{inline(' '.join(paragraph))}</p>")
         paragraph = []
 
     def flush_list() -> None:
@@ -209,7 +218,7 @@ def _markdown_to_html(source: str, base_path: str) -> str:
             list_items = []
             return
         tag = "ul" if list_kind == "ul" else "ol"
-        items = "".join(f"<li>{item}</li>" for item in list_items)
+        items = "".join(f"<li>{inline(item)}</li>" for item in list_items)
         blocks.append(f"<{tag}>{items}</{tag}>")
         list_kind = None
         list_items = []
@@ -222,10 +231,10 @@ def _markdown_to_html(source: str, base_path: str) -> str:
         # Skip markdown separator row like |---|---|
         if rows and all(re.fullmatch(r":?-{3,}:?", cell.strip()) for cell in rows[0]):
             rows = rows[1:]
-        thead = "".join(f"<th>{_inline(cell, base_path)}</th>" for cell in header)
+        thead = "".join(f"<th>{inline(cell)}</th>" for cell in header)
         body = "".join(
             "<tr>"
-            + "".join(f"<td>{_inline(cell, base_path)}</td>" for cell in row)
+            + "".join(f"<td>{inline(cell)}</td>" for cell in row)
             + "</tr>"
             for row in rows
         )
@@ -258,7 +267,7 @@ def _markdown_to_html(source: str, base_path: str) -> str:
             flush_list()
             flush_table()
             alt = html.escape(image.group(1))
-            src = html.escape(_rewrite_href(image.group(2).strip(), base_path), quote=True)
+            src = html.escape(_rewrite_href(image.group(2).strip(), base_path, reference=reference), quote=True)
             caption = f"<figcaption>{alt}</figcaption>" if image.group(1).strip() else ""
             blocks.append(
                 f'<figure class="help-figure"><img src="{src}" alt="{alt}" loading="lazy" />{caption}</figure>'
@@ -270,7 +279,7 @@ def _markdown_to_html(source: str, base_path: str) -> str:
             flush_list()
             flush_table()
             level = len(heading.group(1))
-            content = _inline(heading.group(2), base_path)
+            content = inline(heading.group(2))
             anchor = _anchor_id(heading.group(2))
             blocks.append(f'<h{level} id="{anchor}">{content}</h{level}>')
             continue
@@ -287,7 +296,7 @@ def _markdown_to_html(source: str, base_path: str) -> str:
             if list_kind not in (None, "ul"):
                 flush_list()
             list_kind = "ul"
-            list_items.append(_inline(ul.group(1), base_path))
+            list_items.append(ul.group(1))
             continue
         ol = _OL_RE.match(line)
         if ol:
@@ -296,9 +305,13 @@ def _markdown_to_html(source: str, base_path: str) -> str:
             if list_kind not in (None, "ol"):
                 flush_list()
             list_kind = "ol"
-            list_items.append(_inline(ol.group(2), base_path))
+            list_items.append(ol.group(2))
             continue
-        flush_list()
+        if list_items:
+            # A line right after a list item, with no blank line between,
+            # continues that item (wrapped Markdown source).
+            list_items[-1] = f"{list_items[-1]} {line.strip()}"
+            continue
         flush_table()
         paragraph.append(line.strip())
 
@@ -308,13 +321,13 @@ def _markdown_to_html(source: str, base_path: str) -> str:
     return "\n".join(blocks)
 
 
-def _inline(text: str, base_path: str) -> str:
+def _inline(text: str, base_path: str, *, reference: bool = False) -> str:
     pieces: list[str] = []
     cursor = 0
     for match in _LINK_RE.finditer(text):
         pieces.append(html.escape(text[cursor:match.start()]))
         label = html.escape(match.group(1))
-        href = html.escape(_rewrite_href(match.group(2).strip(), base_path), quote=True)
+        href = html.escape(_rewrite_href(match.group(2).strip(), base_path, reference=reference), quote=True)
         pieces.append(f'<a href="{href}">{label}</a>')
         cursor = match.end()
     pieces.append(html.escape(text[cursor:]))
@@ -324,7 +337,14 @@ def _inline(text: str, base_path: str) -> str:
     return result
 
 
-def _rewrite_href(target: str, base_path: str) -> str:
+def _rewrite_href(target: str, base_path: str, *, reference: bool = False) -> str:
+    """Map a Markdown link to its /help route.
+
+    Guide pages (``docs/guide``) link each other as ``name.md`` and the
+    technical addendum (``docs``) as ``../name.md``. Addendum pages link each
+    other as ``name.md`` and the guide as ``guide/name.md``. Either may carry
+    a ``#section`` anchor.
+    """
     if (
         target.startswith("#")
         or target.startswith("http://")
@@ -334,24 +354,35 @@ def _rewrite_href(target: str, base_path: str) -> str:
         return target
     prefix = base_path.rstrip("/")
     help_root = f"{prefix}/help" if prefix else "/help"
+    path, hash_mark, fragment = target.partition("#")
+    anchor = f"#{fragment}" if hash_mark and fragment else ""
 
     # Guide images: images/live-command-center.png
-    if re.fullmatch(r"images/[A-Za-z0-9_-]+\.(?:png|jpe?g|webp|gif|svg)", target):
-        return f"{help_root}/assets/{target}"
+    if re.fullmatch(r"images/[A-Za-z0-9_-]+\.(?:png|jpe?g|webp|gif|svg)", path):
+        return f"{help_root}/assets/{path}"
 
-    # Guide or same-folder markdown: concepts.md, ./getting-started.md, storage.md
-    if re.fullmatch(r"\.?/?(?:[A-Za-z0-9_-]+\.md)", target):
-        name = Path(target).stem
-        if name == "index":
-            return help_root
-        if name in _GUIDE_TITLES:
-            return f"{help_root}/{name}"
-        return f"{help_root}/reference/{name}"
+    def guide_page(name: str) -> str:
+        return (help_root if name == "index" else f"{help_root}/{name}") + anchor
 
-    # Technical reference from the guide tree: ../storage.md
-    if target.startswith("../") and target.endswith(".md") and "/" not in target[3:]:
-        name = Path(target).stem
-        return f"{help_root}/reference/{name}"
+    # Same-folder markdown: concepts.md, ./getting-started.md, storage.md
+    if re.fullmatch(r"\.?/?(?:[A-Za-z0-9_-]+\.md)", path):
+        name = Path(path).stem
+        if not reference and (name == "index" or name in _GUIDE_TITLES):
+            return guide_page(name)
+        return f"{help_root}/reference/{name}{anchor}"
+
+    # From the addendum into the guide: guide/live.md
+    if reference and re.fullmatch(r"guide/[A-Za-z0-9_-]+\.md", path):
+        return guide_page(Path(path).stem)
+
+    # From the guide into the addendum: ../storage.md
+    if (
+        not reference
+        and path.startswith("../")
+        and path.endswith(".md")
+        and "/" not in path[3:]
+    ):
+        return f"{help_root}/reference/{Path(path).stem}{anchor}"
 
     # Already a help path
     if target.startswith("/help"):

@@ -13,6 +13,7 @@ import cv2
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
+from .incident_priority_routes import IncidentPriority
 from .manager_access import ManagerAccessCoordinator, manager_generation_lease
 from .identity_projection import apply_event_identity
 from .semantic_search import SemanticAttributeError, semantic_event_objects
@@ -21,6 +22,7 @@ from .semantic_search import SemanticAttributeError, semantic_event_objects
 class SemanticSearchRequest(BaseModel):
     # Empty only when person attributes are given (an attribute-only search).
     query: str = Field(default="", max_length=500)
+    priority: IncidentPriority | None = None
     camera_ids: list[str] = Field(default_factory=list, max_length=100)
     object_labels: list[str] = Field(default_factory=list, max_length=100)
     attributes: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
@@ -279,6 +281,8 @@ def create_semantic_router(deps: SemanticRouteDependencies) -> SemanticRouteBund
             semantic_service = active_manager.semantic_search
             try:
                 search_filters: dict[str, Any] = {}
+                if request.priority:
+                    search_filters["priority"] = request.priority
                 if request.attributes:
                     search_filters["attributes"] = request.attributes
                 hits = semantic_service.search_text(

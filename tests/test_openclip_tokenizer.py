@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +16,9 @@ class OpenClipTokenizerTest(unittest.TestCase):
             from open_clip.tokenizer import default_bpe
         except ImportError:
             self.skipTest("OpenCLIP export dependency is not installed")
-        tokenizer = OpenClipBpeTokenizer(Path(default_bpe()))
+        path = Path(default_bpe())
+        tokenizer = OpenClipBpeTokenizer(path)
+        self.assertEqual(tokenizer.vocabulary_digest, hashlib.sha256(path.read_bytes()).hexdigest())
         expected = open_clip.get_tokenizer("MobileCLIP2-B")(["hello world", "red truck"])
 
         actual = tokenizer(["hello world", "red truck"])

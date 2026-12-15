@@ -1,0 +1,64 @@
+name: Publish SurvNG v3.0 images
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-ghcr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/v3.0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - target: runtime-intel
+            tag: v3.0-intel
+            dockerfile: Dockerfile
+          - target: model-installer
+            tag: v3.0-model-installer
+            dockerfile: Dockerfile.model-installer
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Free runner disk space
+        run: scripts/github-runner-cleanup.sh --publish
+
+      # Self-hosted runners may lack docker-buildx. Keep the default (legacy)
+      # builder; the Dockerfile avoids BuildKit-only features like COPY --chmod.
+      - name: Build and push
+        env:
+          TARGET: ${{ matrix.target }}
+          IMAGE_TAG: ${{ matrix.tag }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${IMAGE_TAG}"
+          docker build \
+            --file "${DOCKERFILE}" \
+            --target "${TARGET}" \
+            --build-arg "SURVNG_GIT_SHA=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "${image}" \
+            .
+          docker push "${image}"
+          echo "Pushed ${image}"
+          scripts/github-runner-cleanup.sh --publish

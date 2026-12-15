@@ -8,7 +8,11 @@ from __future__ import annotations
 import hashlib
 import time
 
-from .scenes import _display_confidence, _epoch, _json, _objects
+from .incident_priority import IncidentPriorityEvidenceMixin, record_priority
+from .scenes import (
+    CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, SCENE_PROFILE_FIELDS,
+    _display_confidence, _epoch, _json, _objects, timed_scene_phase,
+)
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
 from ..scene_identity import analysis_observation_ids, observation_identity
 from ..scene_zone_admission import (
@@ -17,6 +21,37 @@ from ..scene_zone_admission import (
     resolve_provisional_support,
     withdrawn_provisional_result,
 )
+
+
+# The two start ranges are disjoint. An episode starting before the
+# ordinary window can match only if it is in the long-episode index.
+# Preserve the original start-index traversal order for overlapping matches.
+_EPISODE_CONTEXT_SQL = f"""
+    select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id
+    where p.rowid in (
+        select rowid from scene_episodes
+        where camera_id=:camera and start_epoch between :earliest and :captured
+        union all
+        select rowid from scene_episodes
+        where camera_id=:camera and start_epoch<:earliest and {LONG_CONTEXT_EPISODE}
+    ) and (:include_locked or p.boundary_locked=0) and i.state!='unconfirmed'
+      and p.last_activity_epoch+:gap>=:captured
+    order by p.start_epoch,p.end_epoch,p.rowid
+"""
+
+
+def _context_episodes(conn, camera_id, captured, *, include_locked):
+    return conn.profiled_fetchall(
+        "association_lookup" if include_locked else "episode_lookup",
+        _EPISODE_CONTEXT_SQL,
+        {
+            "camera": camera_id, "captured": captured, "include_locked": include_locked,
+            "gap": DEFAULT_INCIDENT_GAP_SECONDS,
+            # Round the search window outward. The activity predicate above
+            # decides the exact (including fractional) boundaries.
+            "earliest": captured - DEFAULT_INCIDENT_GAP_SECONDS - CONTEXT_SPAN_SECONDS - 1,
+        },
+    )
 
 
 def _identity(value):
@@ -31,7 +66,7 @@ def _event_observation_epoch(item, event_epoch):
     return _epoch(absolute, event_epoch)
 
 
-class EventStoreSceneAdmissionMixin:
+class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
     def _init_scene_admission_schema(self, conn):
         conn.executescript("""
             create table if not exists acquired_sample_episodes (
@@ -45,6 +80,16 @@ class EventStoreSceneAdmissionMixin:
             -- Foreign-key checks on database-retention deletes look this up.
             create index if not exists scene_event_establishment_decision
                 on scene_event_establishment(decision_id);
+            create table if not exists scene_priority_observations (
+                episode_id text not null references scene_episodes(id) on delete cascade,
+                observation_id text not null,
+                primary key(episode_id, observation_id)
+            ) without rowid;
+            create table if not exists scene_episode_priorities (
+                episode_id text primary key references scene_episodes(id) on delete cascade,
+                priority_rank integer not null check(priority_rank between 0 and 2),
+                priority_reason text not null
+            );
             create table if not exists scene_zone_alerts (
                 episode_id text not null references scene_episodes(id) on delete cascade,
                 zone text not null,
@@ -100,6 +145,9 @@ class EventStoreSceneAdmissionMixin:
             groups[(at, "event_notice")] = []
         samples = []
         frame_metadata = {}
+        # Saved scene_observations samples carry observation_refs instead of
+        # copies (scene_sample_refs); from any sample, only identity, time,
+        # source, status and metadata are read here.
         for item in objects:
             batches = item.get("samples", []) if item.get("status") == "scene_observations" else item.get("object_tracking", {}).get("scene_samples", []) if item.get("status") == "object_tracking" else []
             for sample in batches:
@@ -284,6 +332,7 @@ class EventStoreSceneAdmissionMixin:
                     changed = bool(inserted.rowcount) or changed
         return changed
 
+    @timed_scene_phase("scene_ingest_ms", "scene_ingest_sql_ms")
     def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
                       objects=None, zone_alert_objects=None, retrospective=False):
         """``objects`` is the decoded ``row["objects_json"]`` when the caller has it; it is only read.
@@ -297,9 +346,11 @@ class EventStoreSceneAdmissionMixin:
         objects = _objects(row.get("objects_json")) if objects is None else objects
         qualification = next((o.get("motion_qualification", {}) for o in objects if o.get("status") == "motion_qualification"), {})
         sample_ids = qualification.get("scene_sample_ids") or []
-        samples = [self._scene_sample(conn, key) for key in sample_ids]
-        samples = [s for s in samples if s is not None]
-        samples.extend(self._acquire_event_samples(conn, row, objects))
+        with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+            samples = [self._scene_sample(conn, key) for key in sample_ids]
+            samples = [s for s in samples if s is not None]
+            samples.extend(self._acquire_event_samples(conn, row, objects))
+        conn.count_phase_items("loaded_samples_count", len(samples))
         sample_ids = list(dict.fromkeys(s["id"] for s in samples))
         at = _epoch(row["created_at"])
         decision_id = qualification.get("scene_activity_decision_id")
@@ -452,8 +503,11 @@ class EventStoreSceneAdmissionMixin:
         alerts_pending = force_revision
         episode = conn.execute("select p.* from scene_episodes p join scene_event_membership m on m.episode_id=p.id where m.event_id=?", (row["id"],)).fetchone()
         conn.execute("insert into scene_event_establishment values(?,?) on conflict(event_id) do update set decision_id=excluded.decision_id", (row["id"], decision_id))
+        priority_changed = False
         if supported:
             self._admit_scene_activity(conn, decision_id=decision_id, event_id=row["id"], episode_id=episode["id"])
+            if not historical and activity and (prior is None or held is not None):
+                priority_changed = record_priority(conn, episode["id"], decision)
             if candidate:
                 conn.execute("insert into scene_candidate_admissions values(?,?,?,?)",
                              (candidate["id"],candidate["lease_generation"],decision_id,row["id"]))
@@ -464,12 +518,17 @@ class EventStoreSceneAdmissionMixin:
         # these observations helped establish it or qualify for an alert.
         context_start = min(episode["start_epoch"], min(s["captured_epoch"] for s in samples))
         context_end = max(episode["end_epoch"], max(s["captured_epoch"] for s in samples))
-        ids = conn.execute("select s.id from acquired_samples s where s.camera_id=? and s.captured_epoch>=? and s.captured_epoch<=? "
-                           "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=?) "
-                           "order by s.captured_epoch,s.id limit 200", (row["camera_id"],context_start,context_end,episode["id"])).fetchall()
+        with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+            ids = conn.execute(
+                "select s.id from acquired_samples s where s.camera_id=? and s.captured_epoch>=? and s.captured_epoch<=? "
+                "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=?) "
+                "order by s.captured_epoch,s.id limit 200", (row["camera_id"],context_start,context_end,episode["id"]),
+            ).fetchall()
+            context_samples = self._sample_payloads(conn, [key[0] for key in ids]) if ids else []
+        conn.count_phase_items("loaded_samples_count", len(context_samples))
         if ids:
             if self._project_acquired_context(
-                conn, episode, row, self._sample_payloads(conn, [key[0] for key in ids]), notify=notify,
+                conn, episode, row, context_samples, notify=notify,
                 retrospective=retrospective,
             ):
                 alerts_pending = False
@@ -515,7 +574,7 @@ class EventStoreSceneAdmissionMixin:
                     "delete from scene_zone_alerts where published=0 and episode_id in "
                     "(select id from scene_episodes where incident_id=?)", (incident_id,))
         revision = conn.execute("select revision from scene_incidents where id=?", (incident_id,)).fetchone()[0]
-        if zone_alerts_added or revision != previous_revision:
+        if priority_changed or zone_alerts_added or revision != previous_revision:
             self._scene_changed(conn, incident_id, notify=notify and supported)
         return incident_id
 
@@ -596,12 +655,7 @@ class EventStoreSceneAdmissionMixin:
             captured = sample.get("captured_epoch")
             if captured is None:
                 continue
-            episodes = conn.execute(
-                "select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
-                "where i.state!='unconfirmed' and p.camera_id=? and p.boundary_locked=0 "
-                "and p.start_epoch<=? and p.last_activity_epoch+?>=?",
-                (row["camera_id"], captured, DEFAULT_INCIDENT_GAP_SECONDS, captured),
-            ).fetchall()
+            episodes = _context_episodes(conn, row["camera_id"], captured, include_locked=False)
             for episode in episodes:
                 anchor = conn.execute(
                     "select e.* from events e join scene_event_membership m on m.event_id=e.id "
@@ -615,14 +669,15 @@ class EventStoreSceneAdmissionMixin:
         """Attach context to existing bounds; never create or extend activity."""
         updates = {}
         with self._lock, self._connect() as conn:
+            conn.profile_lookup("association_lookup", phases=SCENE_PROFILE_FIELDS)
             conn.execute("begin immediate")
             for sample_id in sample_ids:
-                sample = self._scene_sample(conn, sample_id)
+                with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+                    sample = self._scene_sample(conn, sample_id)
                 if not sample:
                     continue
-                episodes = conn.execute("select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
-                                        "where i.state!='unconfirmed' and p.camera_id=? and p.start_epoch<=? "
-                                        "and p.last_activity_epoch+45>=?", (sample["camera_id"], sample["captured_epoch"], sample["captured_epoch"])).fetchall()
+                conn.count_phase_items("loaded_samples_count", 1)
+                episodes = _context_episodes(conn, sample["camera_id"], sample["captured_epoch"], include_locked=True)
                 for episode in episodes:
                     anchor = conn.execute("select e.* from events e join scene_event_membership m on m.event_id=e.id where m.episode_id=? order by e.id limit 1", (episode["id"],)).fetchone()
                     if anchor:

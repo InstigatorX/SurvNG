@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from .inference_runtime.adapters import (
     IsolatedDepthEstimator,
-    IsolatedFaceRecognizer,
     IsolatedPersonReidentifier,
 )
 from .inference_runtime.process import (
@@ -34,7 +33,6 @@ __all__ = [
     "InferenceUnavailable",
     "InferenceWorkload",
     "IsolatedDepthEstimator",
-    "IsolatedFaceRecognizer",
     "IsolatedPersonReidentifier",
     "PERSON_REID_REQUEST_TIMEOUT_SECONDS",
     "_InferenceWorker",

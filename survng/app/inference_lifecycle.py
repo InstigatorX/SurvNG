@@ -13,11 +13,9 @@ from .appearance_backfill import DeferredAppearanceBackfill
 from .appearance_index import AppearanceIndex
 from .config import DetectorConfig, SemanticSearchConfig
 from .events import EventStore
-from .faces import FaceStore
 from .inference import (
     InferenceSupervisor,
     IsolatedDepthEstimator,
-    IsolatedFaceRecognizer,
     IsolatedPersonReidentifier,
 )
 from .object_tracking import (
@@ -79,22 +77,11 @@ class InferenceLifecycle:
         self.media_storage = media_storage
         self.database_write_lock = database_write_lock or threading.RLock()
         self.detector = InferenceSupervisor(config)
-        faces: FaceStore | None = None
         semantic_search: DisabledSemanticSearch | None = None
         appearance_backfill: DeferredAppearanceBackfill | None = None
         try:
-            self.face_recognizer = IsolatedFaceRecognizer(self.detector)
             self.person_reidentifier = IsolatedPersonReidentifier(self.detector)
             self.depth_estimator = IsolatedDepthEstimator(self.detector)
-            faces = FaceStore(
-                storage_dir,
-                config.face_max_observations,
-                self.face_recognizer,
-                start_recognition=False,
-                database_dir=database_dir,
-                media_storage=media_storage,
-                database_write_lock=self.database_write_lock,
-            )
             semantic_search = build_semantic_search(
                 semantic_config,
                 semantic_index,
@@ -109,7 +96,6 @@ class InferenceLifecycle:
             for operation in (
                 getattr(appearance_backfill, "close", None),
                 getattr(semantic_search, "close", None),
-                getattr(faces, "close", None),
                 self.detector.stop,
             ):
                 if operation is None:
@@ -122,7 +108,6 @@ class InferenceLifecycle:
                         redact_secret_text(error),
                     )
             raise
-        self.faces = faces
         self.semantic_search = semantic_search
         self.appearance_backfill = appearance_backfill
         self._workers: dict[str, TrackingWorker] = {}
@@ -165,20 +150,14 @@ class InferenceLifecycle:
                     self._core_ready = False
                     LOGGER.warning("inference pool is unavailable at startup; retrying in maintenance")
                     return
-                self.faces.start()
             except BaseException:
-                for label, operation in (
-                    ("face queue", self.faces.close),
-                    ("detector", self.detector.stop),
-                ):
-                    try:
-                        operation()
-                    except Exception as error:
-                        LOGGER.error(
-                            "%s rollback failed after inference startup error: %s",
-                            label,
-                            redact_secret_text(error),
-                        )
+                try:
+                    self.detector.stop()
+                except Exception as error:
+                    LOGGER.error(
+                        "detector rollback failed after inference startup error: %s",
+                        redact_secret_text(error),
+                    )
                 raise
             self._core_started = True
             self._core_ready = True
@@ -219,7 +198,6 @@ class InferenceLifecycle:
                 return
             failures: list[tuple[str, BaseException]] = []
             operations = tuple(self._retired_cleanup) if self._closed else (
-                ("face recognition", self.faces.close),
                 ("semantic search", self.semantic_search.close),
                 ("appearance backfill", self.appearance_backfill.close),
                 *tuple(self._retired_cleanup),
@@ -255,26 +233,7 @@ class InferenceLifecycle:
     def reconfigure_policy(self, config: DetectorConfig) -> None:
         with self._lock:
             self._ensure_open()
-            previous = self.detector.config.model_copy(deep=True)
-            refresh_faces = (
-                previous.face_match_threshold != config.face_match_threshold
-                or previous.face_max_references != config.face_max_references
-                or previous.face_unknown_cluster_threshold != config.face_unknown_cluster_threshold
-            )
-            try:
-                self.detector.update_runtime_config(config)
-                self.faces.reconfigure_max_observations(config.face_max_observations)
-            except BaseException as error:
-                try:
-                    self.detector.update_runtime_config(previous)
-                except BaseException as rollback_error:
-                    raise RuntimeError(
-                        "detector policy rollback failed: "
-                        f"{redact_secret_text(rollback_error)}"
-                    ) from error
-                raise
-            if refresh_faces:
-                self.faces.request_match_refresh()
+            self.detector.update_runtime_config(config)
 
     def reconfigure_tracking(self, config: DetectorConfig) -> None:
         """Transactionally replace every camera tracking session and backfill."""
@@ -358,24 +317,17 @@ class InferenceLifecycle:
         with self._lock:
             self._ensure_open()
             previous_config = self.detector.config.model_copy(deep=True)
-            face_role = "face" in roles
             inference_applied = False
             tracking_applied = False
-            face_queue_stop_attempted = False
             try:
                 if refresh_tracking:
                     self._pause_tracking()
-                if face_role:
-                    face_queue_stop_attempted = True
-                    self.faces.close()
                 self.detector.reconfigure_roles(config, roles)
                 inference_applied = True
                 self.person_reidentifier.config = self.detector.config.tracking
                 if refresh_tracking:
                     self.reconfigure_tracking(config)
                     tracking_applied = True
-                if face_role:
-                    self.faces.start()
             except BaseException:
                 if refresh_tracking:
                     self._pause_tracking(best_effort=True)
@@ -400,14 +352,6 @@ class InferenceLifecycle:
                 elif refresh_tracking and inference_restored:
                     self._resume_tracking(best_effort=True)
                 self.person_reidentifier.config = self.detector.config.tracking
-                if face_queue_stop_attempted:
-                    try:
-                        self.faces.start()
-                    except Exception as error:
-                        LOGGER.error(
-                            "failed to restore face recognition queue: %s",
-                            redact_secret_text(error),
-                        )
                 raise
 
     def reconfigure_semantic_search(self, config: SemanticSearchConfig) -> None:
@@ -448,7 +392,6 @@ class InferenceLifecycle:
             if self._core_started and not getattr(self, "_core_ready", False) and not self._closed:
                 try:
                     if self.detector.start():
-                        self.faces.start()
                         self._core_ready = True
                         LOGGER.info("inference pool recovered during maintenance")
                 except Exception as error:

@@ -232,12 +232,12 @@ export function PropertyCanvas({
             const active = selected?.kind === "camera" && selected.id === camera.camera_id;
             return (
               <g key={`camera:${camera.camera_id}`}>
-                <polygon points={pointList(cone)} fill="rgba(15, 118, 110, 0.28)" stroke="#0f766e" strokeWidth={0.004 * mark} pointerEvents="none" />
+                <polygon points={pointList(cone)} fill="rgba(31, 95, 191, 0.28)" stroke="#1f5fbf" strokeWidth={0.004 * mark} pointerEvents="none" />
                 <circle
                   cx={camera.x}
                   cy={camera.y}
                   r={0.008 * mark}
-                  fill="#0f766e"
+                  fill="#1f5fbf"
                   stroke="#ffffff"
                   strokeWidth={0.002 * mark}
                   onPointerDown={(event) => beginDrag(event, { kind: "move-camera", cameraId: camera.camera_id })}
@@ -250,7 +250,7 @@ export function PropertyCanvas({
                     cy={tip.y}
                     r={0.007 * mark}
                     fill="#ffffff"
-                    stroke="#0f766e"
+                    stroke="#1f5fbf"
                     strokeWidth={0.002 * mark}
                     onPointerDown={(event) => beginDrag(event, {
                       kind: "aim-camera",

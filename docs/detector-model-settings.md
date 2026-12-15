@@ -1,36 +1,34 @@
 # Automatic detector model settings
 
-OpenVINO model loading reads the input size, FP16/FP32 input type, and NCHW/NHWC
-layout. Floating-point constant types are reported separately: compressed FP16
-weights do not imply FP16 inputs or FP16 execution on the selected device.
-Execution precision remains under OpenVINO's device policy.
+This page explains how SurvNG reads an object-detection model's inputs and outputs, and the overrides under **Admin → Detection → Object Detection → Model paths and startup options**. It supports the [Motion & detection](guide/motion-detection.md) guide page. Other detection settings are in [Detection settings](detection-settings.md).
 
-The output parser uses `metadata.yaml` beside the model, OpenVINO `model_info`
-runtime metadata, and NMS operations in the graph. Shape inference is the
-fallback. Explicit labels and label files retain priority over embedded labels.
-ONNX files loaded through OpenVINO receive the same graph inspection; export
-metadata that OpenVINO does not retain needs the adjacent `metadata.yaml`.
+## What is read from the model
 
-Admin → object detection → **Model paths and startup options** shows the loaded
-properties, errors, and warnings. `detector.model_output_format` defaults to
-`auto`; overrides are `yolo`, `yolo-e2e`, `yolo-seg`, `yolo-seg-e2e`, and `ssd`.
-The `e2e` choices mean final detections, including embedded-NMS exports. SurvNG
-does not apply NMS again to those outputs. Its NMS threshold affects raw outputs
-only; filtering already performed inside an export cannot be undone at runtime.
+OpenVINO model loading reads the input size, FP16 or FP32 input type, and NCHW or NHWC layout. Floating-point constant types are reported separately: compressed FP16 weights do not imply FP16 inputs or FP16 execution. Execution precision stays under OpenVINO's device policy.
 
-`detector.model_input_layout` defaults to `auto`, with `NCHW` and `NHWC` overrides
-for OpenVINO. Saving either override rebuilds the object detector workers and
-refreshes tracking through the existing configuration application boundary.
+The output parser uses, in order, `metadata.yaml` beside the model, OpenVINO `model_info` runtime metadata, and NMS operations in the graph; shape inference is the fallback. Explicit labels and label files take priority over embedded labels. ONNX files loaded through OpenVINO get the same graph inspection; export metadata that OpenVINO does not keep needs the adjacent `metadata.yaml`.
 
-Six-column outputs can also describe raw two-class models. When only shapes
-support the final-detection interpretation, Admin displays an inference warning
-and provides the override. Unsupported output contracts produce a model-settings
-error instead of silently being decoded as SSD.
+**Model paths and startup options** shows the loaded properties, errors and warnings.
 
-The supported preprocessing contract remains RGB, division by 255, and
-letterboxing with padding 114. Arbitrary normalization cannot be inferred from
-tensor shapes. Static three-channel single-image FP16/FP32 inputs are supported;
-dynamic image inputs and integer image inputs require a compatible re-export.
-Segmentation requires 32-channel mask prototypes. Core ML and OpenCV use the
-shared output resolver; input precision/layout inspection is OpenVINO-specific.
-OpenCV fallback requires FP32 NCHW input.
+## Overrides
+
+| Interface label | Key | Default | Values |
+| --- | --- | --- | --- |
+| **Output format** | `detector.model_output_format` | `auto` (Automatic) | `yolo` (Raw YOLO, apply NMS), `yolo-e2e` (Final detections, embedded NMS / end-to-end), `yolo-seg` (Raw YOLO segmentation), `yolo-seg-e2e` (Final YOLO segmentation), `ssd` |
+| **OpenVINO input layout** | `detector.model_input_layout` | `auto` (Automatic) | `NCHW`, `NHWC` |
+| **Labels path** | `detector.labels_path` | from metadata | Label file |
+| **Compiled model cache** / **Cache compiled model** | `detector.cache_dir` / `detector.cache_enabled` | `.cache/openvino` / `true` | OpenVINO compiled-model cache |
+| **Warm up at startup** | `detector.warmup_enabled` | `true` | Warm the model up when it loads |
+
+The `e2e` formats are final detections, including exports with embedded NMS; SurvNG does not apply NMS to them again. The NMS threshold affects raw outputs only, and filtering done inside an export cannot be undone at runtime.
+
+Six-column outputs can also describe raw two-class models. When only tensor shapes support the final-detection reading, Admin shows an inference warning and offers the override. An unsupported output contract produces a model-settings error instead of being decoded as SSD.
+
+Changing **Output format**, **OpenVINO input layout** or **Labels path** rebuilds the object detector workers and restarts tracking sessions. **Warm up at startup** rebuilds only the object workers. The compiled-model cache settings rebuild all inference workers. See [Configuration application](configuration-application.md).
+
+## Supported inputs
+
+- Preprocessing is RGB, divided by 255, letterboxed with padding 114. Other normalization cannot be inferred from tensor shapes.
+- Static three-channel single-image FP16 or FP32 inputs are supported. Dynamic image inputs and integer image inputs need a compatible re-export.
+- Segmentation models need 32-channel mask prototypes.
+- Core ML and OpenCV use the same output resolver; input precision and layout inspection is OpenVINO-only. The OpenCV fallback needs FP32 NCHW input.

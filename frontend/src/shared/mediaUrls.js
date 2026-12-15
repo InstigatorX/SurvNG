@@ -1,11 +1,12 @@
 import { appUrl } from "./api.js";
 
-export function eventSnapshotUrl(event) {
+export function eventSnapshotUrl(event, revision) {
   if (event?.snapshot_url) return appUrl(event.snapshot_url);
   const eventId = Number(event?.representative_event_id || event?.id);
   if (!Number.isFinite(eventId)) return "";
   const params = new URLSearchParams();
   if (event?.evidence_revision != null) params.set("v", String(event.evidence_revision));
+  if (revision != null) params.set("revision", String(revision));
   const query = params.size ? `?${params}` : "";
   return appUrl(`/api/events/${eventId}/snapshot.jpg${query}`);
 }
@@ -150,7 +151,9 @@ export function recordingDayHlsUrl(cameraId, startEpoch, endEpoch, source, start
 }
 
 export function recordingSegmentUrl(cameraId, epoch, source, transcode = false) {
-  const params = new URLSearchParams({ epoch: epoch.toFixed(3), source, mobile: String(transcode) });
+  // This lookup uses the inclusive start of a half-open index interval.
+  // Rounding down, even by a fraction of a millisecond, can select its predecessor.
+  const params = new URLSearchParams({ epoch: String(epoch), source, mobile: String(transcode) });
   return appUrl(`/api/cameras/${cameraId}/recordings/segment.mp4?${params.toString()}`);
 }
 

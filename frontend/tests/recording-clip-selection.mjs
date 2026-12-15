@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import * as playback from "../src/recordingPlayback.mjs";
 import {
   CLIP_MINIMUM_DURATION_SECONDS,
   canSetClipBoundaryAtPlayhead,
@@ -57,7 +58,8 @@ for (const useSegmentPlayback of [false, true]) {
     let continued = false;
     const context = vm.createContext({
       Number, videoRef: { current: video }, pendingSeekEpochRef: { current: null },
-      useSegmentPlayback, nativeSegment: { start_epoch: 90 },
+      useSegmentPlayback, nativeSegment: { start_epoch: 90.8, end_epoch: 101, video_lead_seconds: .8 },
+      recordingSegmentEpoch: playback.recordingSegmentEpoch,
       mediaTimeToEpoch: (time) => 190 + time,
       finishClipPreviewAtEnd(element, epoch) {
         assert.equal(element, video);

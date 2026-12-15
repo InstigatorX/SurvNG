@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .config import ApiScope, ApiTokenConfig, AppConfig, CameraConfig, DetectionZone, camera_by_id, slugify_camera_id
-from .config_secrets import SECRET_PLACEHOLDER, mask_url_password
+from .config_secrets import SECRET_PLACEHOLDER, mask_url_password, unresolved_secret_fields
 from .security import hash_api_token, redact_secret_text
 
 LOGGER = logging.getLogger(__name__)
@@ -97,6 +97,22 @@ class ConfigRouteDependencies:
     lock: threading.RLock
     probe_limiter: threading.BoundedSemaphore
     recent_changes: Callable[[int], list[dict[str, Any]]] | None = None
+
+
+def reject_unresolved_secret_placeholders(config: AppConfig) -> None:
+    """Refuse a configuration that would not load again after it is saved.
+
+    Masked secrets are restored first; any placeholder text left afterwards
+    (for example a password typed next to the placeholder, or the placeholder
+    in a URL path) is exactly what ``load_config`` rejects at startup.
+    """
+    fields = unresolved_secret_fields(config)
+    if fields:
+        raise ValueError(
+            "configuration contains the reserved secret placeholder in "
+            + ", ".join(fields)
+            + "; retype the password or leave the saved one unchanged"
+        )
 
 
 def _encoded_url_password(value: str | None) -> str | None:
@@ -337,6 +353,7 @@ def create_config_router(deps: ConfigRouteDependencies) -> APIRouter:
         with deps.lock:
             try:
                 next_config = restore_config_secrets(next_config, deps.get_config())
+                reject_unresolved_secret_placeholders(next_config)
                 deps.validate_config(next_config)
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
@@ -546,6 +563,7 @@ def create_config_router(deps: ConfigRouteDependencies) -> APIRouter:
             # A saved config with duplicate ids would fail to load at startup.
             raise HTTPException(status_code=422, detail="camera ids must be unique")
         try:
+            reject_unresolved_secret_placeholders(next_config)
             deps.validate_config(next_config)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error

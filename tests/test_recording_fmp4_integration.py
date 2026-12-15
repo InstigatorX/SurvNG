@@ -298,7 +298,7 @@ def test_first_playback_window_resolves_estimates_before_publishing_playlist(rec
         segment_seconds=2,
         recording_rows_between=lambda *_args, **_kwargs: [dict(row) for row in rows],
         discard_missing_recording_rows=lambda rows: rows,
-        lease_recordings_for_playback=lambda _rows: None,
+        lease_recordings_for_playback=lambda rows: rows,
         queue_stream_fingerprints=lambda _rows: None,
         resolve_recording_playback_metadata=Recorder("ffmpeg", root / "metadata-test").resolve_recording_playback_metadata,
     )

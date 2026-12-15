@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -541,6 +543,218 @@ class RecorderTest(unittest.TestCase):
 
         owned_recorders.assert_called_once_with({("front-door", "main")})
 
+    def test_stopping_indexes_final_stable_segments_while_recording_is_disabled(self) -> None:
+        for operation in ("disable", "shutdown", "exit"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as tmpdir:
+                recorder = Recorder("ffmpeg", Path(tmpdir))
+                now = int(time.time())
+                camera_id = "gate"
+                source = "live" if operation == "disable" else "main"
+                key = (camera_id, source)
+                files = [
+                    recorder._camera_dir(*key) / datetime.fromtimestamp(now - age).astimezone().strftime(
+                        "%Y-%m-%d/%H/%Y%m%d-%H%M%S%z.mp4"
+                    )
+                    for age in (12, 2, 1)
+                ]
+                process = Mock(pid=4321)
+                process.poll.return_value = None
+                keeper = Mock()
+                keeper.is_alive.return_value = False
+                recorder.processes[key] = (process, threading.Event(), keeper)
+
+                def writer_exit(timeout):
+                    process.poll.return_value = 0
+                    return 0
+
+                def publish(timeout):
+                    self.assertEqual(process.poll(), 0)
+                    for path, data in zip(files, (b"complete", b"short", b"header"), strict=True):
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+
+                process.wait.side_effect = writer_exit
+                keeper.join.side_effect = publish
+                with (
+                    patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
+                    patch("survng.app.recording_process.recorder.os.killpg"),
+                    patch.object(recorder, "_probe_recording", side_effect=lambda path: {
+                        b"complete": (10.0, ""), b"short": (0.033, ""),
+                        b"header": (None, "probe failed: no video"),
+                    }[path.read_bytes()]),
+                ):
+                    if operation == "disable":
+                        recorder.set_camera_enabled(camera_id, False)
+                        self.assertFalse(recorder.camera_enabled(camera_id))
+                    elif operation == "shutdown":
+                        recorder.stop_all()
+                        recorder._index_stop.clear()
+                        recorder._resume_final_index()
+                    else:
+                        process.poll.return_value = 0
+                        recorder.status()
+                    recorder.stop(*key)
+                rows = recorder.recording_rows(camera_id, source=source)
+                self.assertEqual([row["path"] for row in rows], [str(path) for path in files[:2]])
+                self.assertEqual([row["duration_seconds"] for row in rows], [10.0, 0.033])
+                self.assertEqual(recorder.recording_at(camera_id, now - 1.99, source=source)["path"], str(files[1]))
+                # Later on-demand discovery cannot revive the header-only file.
+                discovered = recorder.recording_rows_between(camera_id, now - 15, now, source=source)
+                self.assertEqual([row["path"] for row in discovered], [str(path) for path in files[:2]])
+
+    def test_shutdown_checkpoints_all_closed_paths_without_starting_slow_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir))
+            paths = set()
+            for number in range(18):
+                key = (f"gate-{number}", "main")
+                keeper = Mock(published_paths=deque())
+                keeper.is_alive.return_value = False
+                process = Mock(pid=4000 + number)
+                process.poll.return_value = 0
+                recorder.processes[key] = (process, threading.Event(), keeper)
+                for i in range(2):
+                    path = recorder._camera_dir(*key) / f"2026-12-13/01/20261213-0100{i}0.mp4"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"media")
+                    keeper.published_paths.append(path)
+                    paths.add(str(path))
+
+            def slow_probe(path):
+                time.sleep(0.05)
+                return 1.0, ""
+
+            with (
+                patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
+                patch.object(recorder, "_probe_recording", side_effect=slow_probe) as probe,
+            ):
+                recorder.stop_all()
+                probe.assert_not_called()
+            self.assertEqual(recorder.indexed_path_subset(paths), set())
+            reopened = Recorder("ffmpeg", Path(tmpdir))
+            with patch.object(reopened, "_probe_recording", return_value=(1.0, "")):
+                reopened._resume_final_index(limit=7)
+            self.assertEqual(len(reopened.indexed_path_subset(paths)), 7)
+            reopened = Recorder("ffmpeg", Path(tmpdir))
+            with patch.object(reopened, "_probe_recording", return_value=(1.0, "")) as probe:
+                reopened._resume_final_index()
+                reopened._resume_final_index()
+                reopened._resume_final_index()
+                self.assertEqual(probe.call_count, 29)
+            self.assertEqual(reopened.indexed_path_subset(paths), paths)
+
+    def test_late_discovery_cannot_undo_finalization_but_genuine_truncation_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir))
+            path = recorder._camera_dir("gate") / "2026-12-13/01/20261213-010000.mp4"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"part")
+            stale = recorder._recording_rows_for_files("gate", "main", [path])
+            path.write_bytes(b"completed")
+            with patch.object(recorder, "_probe_recording", return_value=(0.25, "")):
+                recorder._index_closed_recording("gate", "main", path)
+            recorder._store_recording_rows("gate", "main", stale)
+            row = recorder.recording_rows("gate")[0]
+            self.assertEqual((row["size_bytes"], row["validated"], row["duration_seconds"]), (9, 1, 0.25))
+            path.write_bytes(b"x")
+            os.utime(path, (123, 123))
+            fresh = recorder._recording_rows_for_files("gate", "main", [path])
+            recorder._store_recording_rows("gate", "main", fresh)
+            row = recorder.recording_rows("gate")[0]
+            self.assertEqual((row["size_bytes"], row["validated"]), (1, 0))
+
+    def test_final_index_waits_for_the_writer_and_retries_a_changing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir))
+            key = ("gate", "main")
+            path = recorder._camera_dir(*key) / datetime.now().strftime("%Y-%m-%d/%H/%Y%m%d-%H%M%S.mp4")
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"first")
+            process = Mock()
+            process.poll.return_value = None
+            keeper = Mock()
+            keeper.is_alive.return_value = True
+            recorder._index_thread = Mock()
+            recorder._index_thread.is_alive.return_value = True
+
+            def growing(_path):
+                path.write_bytes(b"changed")
+                return 2.0, ""
+
+            with patch.object(recorder, "_probe_recording", side_effect=growing) as probe:
+                recorder._queue_final_index(key, (process, threading.Event(), keeper))
+                self.assertTrue(recorder._index_wake.is_set())
+                recorder._drain_final_index()
+                process.poll.return_value = 0
+                recorder._drain_final_index()
+                probe.assert_not_called()
+                keeper.is_alive.return_value = False
+                recorder._drain_final_index()
+                probe.assert_called_once_with(path)
+                self.assertEqual(recorder.recording_rows("gate"), [])
+            with patch.object(recorder, "_probe_recording", return_value=(3.0, "")) as probe:
+                recorder._drain_final_index()
+                recorder._drain_final_index()
+                probe.assert_called_once_with(path)
+            rows = recorder.recording_rows("gate")
+            self.assertEqual([(row["duration_seconds"], row["size_bytes"]) for row in rows], [(3.0, 7)])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_final_index_uses_the_closed_generation_and_exact_video_duration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir))
+            key = ("gate", "live")
+            # A delayed writer can publish older media outside the hours
+            # currently visible to the periodic scanner.
+            now = int(time.time()) - 86400
+            clips = [
+                recorder._camera_dir(*key) / datetime.fromtimestamp(now - age).astimezone().strftime(
+                    "%Y-%m-%d/%H/%Y%m%d-%H%M%S%z.mp4"
+                )
+                for age in (12, 2, 1)
+            ]
+            for clip in clips:
+                clip.parent.mkdir(parents=True, exist_ok=True)
+            for clip, frames in zip(clips[:2], (300, 1), strict=True):
+                subprocess.run([
+                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=30",
+                    "-frames:v", str(frames), "-c:v", "mpeg4", "-movflags",
+                    "+frag_keyframe+delay_moov+default_base_moof", str(clip),
+                ], check=True, timeout=15)
+            data = clips[1].read_bytes()
+            clips[2].write_bytes(data[:data.index(b"moof") - 4])
+            process = Mock()
+            process.poll.return_value = 0
+            keeper = Mock(published_paths=deque(clips))
+            keeper.is_alive.return_value = False
+            # Simulate an ordinary discovery that raced the last two closes.
+            rows = recorder._recording_rows_for_files(*key, clips[1:])
+            recorder._store_recording_rows(*key, rows)
+            recorder._index_thread = threading.Thread(target=recorder._recording_index_loop, args=({},))
+            done = threading.Event()
+            drain = recorder._drain_final_index
+
+            def finish():
+                drain()
+                done.set()
+
+            with patch.object(recorder, "_drain_final_index", side_effect=finish):
+                recorder._index_thread.start()
+                try:
+                    recorder._queue_final_index(key, (process, threading.Event(), keeper))
+                    self.assertTrue(done.wait(10))
+                finally:
+                    recorder._index_stop.set()
+                    recorder._index_wake.set()
+                    recorder._index_thread.join(timeout=10)
+            self.assertFalse(recorder._index_thread.is_alive())
+            self.assertFalse(recorder._final_index_pending)
+            rows = recorder.recording_rows("gate", source="live")
+            self.assertEqual([row["path"] for row in rows], [str(path) for path in clips[:2]])
+            self.assertAlmostEqual(rows[0]["duration_seconds"], 10.0)
+            self.assertAlmostEqual(rows[1]["duration_seconds"], 1 / 30, places=5)
+            self.assertTrue(all(row["validated"] for row in rows))
+
     def test_recording_rows_use_configured_segment_duration_from_local_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
@@ -625,7 +839,7 @@ class RecorderTest(unittest.TestCase):
                 recorder._stop_item((process, stop_event, keeper))
 
         stop_event.set.assert_called_once_with()
-        keeper.join.assert_called_once_with(timeout=1)
+        keeper.join.assert_called_once_with(timeout=3)
 
     def test_stop_item_reaps_ffmpeg_after_sigterm(self) -> None:
         process = Mock(pid=4321)
@@ -641,7 +855,7 @@ class RecorderTest(unittest.TestCase):
         killpg.assert_called_once_with(4321, __import__("signal").SIGTERM)
         process.wait.assert_called_once_with(timeout=5)
         stop_event.set.assert_called_once_with()
-        keeper.join.assert_called_once_with(timeout=1)
+        keeper.join.assert_called_once_with(timeout=3)
 
     def test_status_cleans_up_stopped_process_without_holding_state_lock(self) -> None:
         process = Mock()
@@ -656,7 +870,7 @@ class RecorderTest(unittest.TestCase):
 
         self.assertEqual(status, {})
         stop_event.set.assert_called_once_with()
-        keeper.join.assert_called_once_with(timeout=1)
+        keeper.join.assert_called_once_with(timeout=3)
 
     def test_recording_at_uses_local_index_without_scanning_media_storage(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -920,6 +1134,232 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(indexed, 1)
 
 
+    def test_sparse_recording_windows_match_full_availability(self) -> None:
+        from survng.app.speech.retention import _covered, _fully_covered
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            with recorder._index_connection() as connection:
+                connection.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, "
+                    "start_epoch, duration_seconds, end_epoch, playback_duration_seconds, playable) "
+                    "VALUES (?, 'gate', ?, 'clip', ?, 0, ?, 10, ?, ?, ?)",
+                    [
+                        ("long", "main", 2048, -90_000, 20, None, 1),
+                        ("left", "main", 2048, 40, 50, None, 1),
+                        ("right", "main", 2048, 55, 60, None, 1),
+                        ("wide-left", "main", 2048, 80, 90, None, 1),
+                        ("wide-right", "main", 2048, 95.001, 100, None, 1),
+                        ("main", "main", 2048, 120, 130, None, 1),
+                        ("sub", "live", 2048, 134, 138, None, 1),
+                        ("clamped", "main", 2048, 150, 180, 3, 1),
+                        ("tie", "main", 2048, 150, 155, 1, 1),
+                        ("small", "main", 1024, 190, 197, None, 1),
+                        ("invalid", "live", 2048, 220, 228, None, 0),
+                        ("part-one", "main", 2048, 270, 280, None, 1),
+                        ("part-two", "live", 2048, 280, 290, None, 1),
+                        ("elsewhere", "main", 2048, 340, 360, None, 1),
+                        ("after", "live", 2048, 995, 1010, None, 1),
+                    ],
+                )
+            full = [
+                (r["start_epoch"], r["end_epoch"])
+                for source in ("main", "live")
+                for r in recorder.recording_availability_between(
+                    "gate", 10, 1000, source, discover_missing=False,
+                )["ranges"]
+            ]
+            windows = [
+                (995, 998), (20, 21), (51, 54), (91, 94), (131, 132), (152, 154), (157, 159),
+                (191, 194), (221, 224), (275, 285), (51, 54), (50, 52), (12, 19),
+            ]
+            sparse = recorder.recording_ranges_for_windows("gate", 10, 1000, windows)
+            self.assertIn((10, 20), sparse)
+            self.assertIn((995, 1000), sparse)
+            self.assertNotIn((340, 360), sparse)
+            for start, end in windows:
+                for decision in (_covered, _fully_covered):
+                    with self.subTest(window=(start, end), decision=decision.__name__):
+                        self.assertEqual(decision(start, end, sparse), decision(start, end, full))
+            # Legacy zero-length chunks can be covered by an earlier range.
+            zero = recorder.recording_ranges_for_windows("gate", 10, 1000, [(500, 500)])
+            self.assertEqual(_fully_covered(500, 500, zero), _fully_covered(500, 500, full))
+
+    def test_sparse_recording_windows_reject_unreadable_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            with recorder._index_connection() as writer:
+                writer.execute(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, "
+                    "start_epoch, duration_seconds, end_epoch) "
+                    "VALUES ('broken', 'gate', 'main', 'clip', 2048, 0, 100, 10, 'unknown')",
+                )
+            # Speech retention keeps the text on a read error. An unreadable
+            # interval must not be mistaken for a known gap.
+            with self.assertRaises(ValueError):
+                recorder.recording_availability_between("gate", 95, 115, discover_missing=False)
+            with self.assertRaises(ValueError):
+                recorder.recording_ranges_for_windows("gate", 95, 115, [(101, 103)])
+
+    def test_sparse_recording_windows_require_representable_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            with recorder._index_connection() as writer:
+                writer.execute(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, "
+                    "start_epoch, duration_seconds, end_epoch) "
+                    "VALUES ('clip', 'gate', 'main', 'clip', 2048, 0, -1e12, 10, 99)",
+                )
+            errors = (ValueError, OverflowError, OSError)
+            with self.assertRaises(errors):
+                recorder.recording_availability_between("gate", 96, 108, discover_missing=False)
+            with self.assertRaises(errors):
+                recorder.recording_ranges_for_windows("gate", 96, 108, [(101, 103)])
+
+            # Only starts are converted to UTC. Far-future ends still clip
+            # to the requested bounds in the existing availability reader.
+            with recorder._index_connection() as writer:
+                writer.execute("UPDATE recordings SET start_epoch=100, end_epoch=1e12")
+            full = recorder.recording_availability_between("gate", 96, 108, discover_missing=False)
+            sparse = recorder.recording_ranges_for_windows("gate", 96, 108, [(101, 103)])
+            self.assertEqual(sparse, [(r["start_epoch"], r["end_epoch"]) for r in full["ranges"]])
+
+    def test_sparse_recording_windows_use_one_snapshot_and_fetch_only_nearby_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            connect = recorder._index_connection
+            with connect() as writer:
+                writer.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, "
+                    "start_epoch, duration_seconds, end_epoch) VALUES (?, 'gate', ?, 'clip', 2048, 0, ?, 10, ?)",
+                    ((str(t), "main" if t < 100_000 else "live", t, t + 10) for t in range(0, 200_000, 10)),
+                )
+                writer.commit()
+                fetched = []
+
+                def measured():
+                    connection = connect()
+                    factory = connection.row_factory
+
+                    def count(cursor, values):
+                        names = {c[0] for c in cursor.description}
+                        if "start_epoch" in names:
+                            fetched.append(names)
+                            if len(fetched) == 1:
+                                writer.execute("UPDATE recordings SET playable=0 WHERE source='live'")
+                                writer.commit()
+                        return factory(cursor, values)
+
+                    connection.row_factory = count
+                    return connection
+
+                windows = [(12, 13), (199_975, 199_977)]
+                with patch.object(recorder, "_index_connection", side_effect=measured) as factory:
+                    ranges = recorder.recording_ranges_for_windows("gate", 0, 200_000, windows)
+                self.assertEqual(factory.call_count, 1)
+                self.assertTrue(0 < len(fetched) <= 10)
+                self.assertTrue(all("path" not in names and "stream_fingerprint" not in names for names in fetched))
+                self.assertTrue(all(any(a <= low and high <= b for a, b in ranges) for low, high in windows))
+                again = recorder.recording_ranges_for_windows("gate", 0, 200_000, windows)
+                self.assertFalse(any(a <= 199_975 <= b for a, b in again))
+
+    def test_recording_range_seek_cost_and_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            # An idle camera's last recording can be far from the current clock.
+            first = 1_700_000_000
+            last = first + 120_000
+            connect = recorder._index_connection
+            with connect() as connection:
+                connection.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, "
+                    "modified_at, start_epoch, duration_seconds, end_epoch) "
+                    "VALUES (?, 'gate', 'main', 'clip', 2048, 0, ?, 10, ?)",
+                    ((str(start), start, start + 10) for start in range(first, last, 10)),
+                )
+
+            def progress():
+                nonlocal steps
+                steps += 100
+                return 0
+
+            def measured():
+                connection = connect()
+                connection.set_progress_handler(progress, 100)
+                return connection
+
+            for start, end, discover in (
+                (first, first + 60, False),
+                (last - 60, last, False),
+                (last - 900, last, False),
+                (last - 60, last, True),
+            ):
+                with (
+                    self.subTest(start=start, discover=discover),
+                    patch.object(recorder, "_index_connection", side_effect=measured),
+                    patch.object(recorder, "_file_verdict", return_value="present"),
+                    patch.object(recorder, "_recording_search_dirs", return_value=[]),
+                ):
+                    steps = 0
+                    rows = recorder.recording_rows_between("gate", start, end, discover_missing=discover)
+                    self.assertEqual([row["path"] for row in rows], [str(t) for t in range(start, end, 10)])
+                    # Count all queries, including the discovery path check.
+                    # Walking the 12,000-row history costs > 80k VM steps.
+                    self.assertLess(steps, 10_000)
+
+            # The planner's work limit must never truncate actual results.
+            for start, end in ((first + 60_000, first + 60_060), (last - 7_000, last)):
+                rows = recorder.recording_rows_between("gate", start, end, discover_missing=False)
+                self.assertEqual([row["path"] for row in rows], [str(t) for t in range(start, end, 10)])
+
+    def test_recording_range_seek_matches_legacy_overlap_and_ties(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            with recorder._index_connection() as connection:
+                connection.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, "
+                    "start_epoch, duration_seconds, end_epoch, playback_duration_seconds, playable) "
+                    "VALUES (?, ?, ?, 'clip', ?, 0, ?, ?, ?, ?, ?)",
+                    [
+                        ("long", "gate", "main", 2048, 10, 9991, 10001, None, 1),
+                        ("touches-start", "gate", "main", 2048, 9990, 10, 10000, None, 1),
+                        ("short", "gate", "main", 2048, 9998, 10, 10008, 2, 1),
+                        ("first-tie", "gate", "main", 4096, 10001, 10, 10011, None, 1),
+                        ("second-tie", "gate", "main", 2048, 10001, 10, 10011, None, 1),
+                        ("earlier-end", "gate", "main", 2048, 10001, 8, 10009, None, 1),
+                        ("clamped", "gate", "main", 2048, 10005, 10, 10015, 1.5, 1),
+                        ("touches-end", "gate", "main", 2048, 10010, 10, 10020, None, 1),
+                        ("bad", "gate", "main", 2048, 10001, 10, 10011, None, 0),
+                        ("other", "other", "main", 2048, 10001, 10, 10011, None, 1),
+                        ("live", "gate", "live", 2048, 10001, 10, 10011, None, 1),
+                    ],
+                )
+            rows = recorder.recording_rows_between("gate", 10000, 10010, discover_missing=False)
+            self.assertEqual(
+                [row["path"] for row in rows],
+                ["long", "earlier-end", "first-tie", "second-tie", "clamped"],
+            )
+            self.assertEqual(rows[-1]["end_epoch"], 10006.5)
+            self.assertEqual(rows[-1]["duration_seconds"], 1.5)
+            with recorder._index_connection() as connection:
+                connection.execute("DROP INDEX recordings_retention_totals")
+            self.assertEqual(
+                recorder.recording_rows_between("gate", 10000, 10010, discover_missing=False), rows,
+            )
+
+    def test_recording_range_seek_discovery_keeps_indexed_unplayable_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            hour = Path(tmpdir) / "recordings" / "gate" / "main" / "2026-07-11" / "11"
+            hour.mkdir(parents=True)
+            clip = hour / "20260711-113000.mp4"
+            clip.write_bytes(b"x" * 2048)
+            start = recorder.recording_start_epoch(clip)
+            self.assertIsNotNone(start)
+            recorder._store_recording_rows("gate", "main", [dict(self._row(clip, start), playable=False)])
+            with patch.object(recorder, "_recording_rows_for_files", side_effect=AssertionError("rediscovered")):
+                self.assertEqual(recorder.recording_rows_between("gate", start, start + 10), [])
+
     def test_recording_range_removes_missing_index_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
@@ -1084,6 +1524,82 @@ class RecorderTest(unittest.TestCase):
             self.assertIsNotNone(token)
             with patch("survng.app.recording_process.index.time.monotonic", return_value=161.0):
                 self.assertTrue(recorder._delete_recording_for_retention(clip))
+
+    def test_playback_blocks_retention_in_another_recorder_until_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            clip = root / "recordings" / "segment.mp4"
+            clip.parent.mkdir()
+            clip.write_bytes(b"video")
+            alias = root / "linked"
+            alias.symlink_to(clip.parent, target_is_directory=True)
+            owner, replacement = Recorder("ffmpeg", root), Recorder("ffmpeg", root)
+            token = owner.acquire_recording_for_playback({"path": str(alias / clip.name)})
+            self.assertIsNotNone(token)
+            try:
+                self.assertFalse(replacement._delete_recording_for_retention(clip))
+                self.assertTrue(clip.exists())
+            finally:
+                owner.release_recording_playback(token)
+            self.assertTrue(replacement._delete_recording_for_retention(clip))
+            self.assertFalse(clip.exists())
+
+    def test_manifest_leases_only_free_segments_and_preserves_overlapping_ttls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "recordings").mkdir()
+            a, b, c = [root / "recordings" / name for name in ("a.mp4", "b.mp4", "c.mp4")]
+            for clip in (a, b, c):
+                clip.write_bytes(b"video")
+            owner, cleaner = Recorder("ffmpeg", root), Recorder("ffmpeg", root)
+            now = 100.0
+            clock = SimpleNamespace(monotonic=lambda: now)
+            with patch("survng.app.recording_process.index.time", clock):
+                with cleaner._recording_locks.exclusive([str(c)]):
+                    self.assertIsNone(owner.acquire_recording_for_playback({"path": str(c)}))
+                    rows = [{"path": str(p)} for p in (a, b, c)]
+                    self.assertEqual(owner.lease_recordings_for_playback(rows, require_all=True), [])
+                    self.assertFalse(owner.retention.protected_paths_provider())
+                    self.assertEqual(owner.lease_recordings_for_playback(rows, ttl_seconds=20), rows[:2])
+                    self.assertEqual(owner.lease_recordings_for_playback(rows, ttl_seconds=900, require_all=True), [])
+                    self.assertEqual(owner._playback_leases, {str(a): 120.0, str(b): 120.0})
+                    self.assertEqual(owner.retention.protected_paths_provider(), {str(a), str(b)})
+                    self.assertIs(owner._playback.handles[str(a)], owner._playback.handles[str(b)])
+                self.assertTrue(cleaner._delete_recording_for_retention(c))
+                now = 110.0
+                owner.lease_recordings_for_playback([{"path": str(a)}], ttl_seconds=40)
+                now = 121.0
+                self.assertEqual(owner.retention.protected_paths_provider(), {str(a)})
+                self.assertTrue(cleaner._delete_recording_for_retention(b))
+                self.assertFalse(cleaner._delete_recording_for_retention(a))
+                now = 151.0
+                self.assertEqual(owner.retention.protected_paths_provider(), set())
+                self.assertTrue(cleaner._delete_recording_for_retention(a))
+
+    def test_retired_recorder_expires_manifest_and_abandoned_active_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "recordings").mkdir()
+            active, manifest = [root / "recordings" / name for name in ("active.mp4", "manifest.mp4")]
+            for clip in (active, manifest):
+                clip.write_bytes(b"video")
+            owner, cleaner = Recorder("ffmpeg", root), Recorder("ffmpeg", root)
+            now = 100.0
+            with patch("survng.app.recording_process.index.time", SimpleNamespace(monotonic=lambda: now)):
+                self.assertIsNotNone(owner.acquire_recording_for_playback({"path": str(active)}, ttl_seconds=60))
+                owner.lease_recordings_for_playback([{"path": str(manifest)}], ttl_seconds=60)
+                leases = owner._playback
+                del owner
+                self.assertFalse(cleaner._delete_recording_for_retention(active))
+                self.assertFalse(cleaner._delete_recording_for_retention(manifest))
+                # Wake the expiry worker after advancing the synthetic clock.
+                # No API call on the retired recorder can drive cleanup.
+                with leases.changed:
+                    now = 161.0
+                    leases.changed.notify_all()
+                    self.assertTrue(leases.changed.wait_for(lambda: not leases.running, timeout=2.0))
+                self.assertTrue(cleaner._delete_recording_for_retention(active))
+                self.assertTrue(cleaner._delete_recording_for_retention(manifest))
 
     def test_manifest_validation_removes_missing_rows_from_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1569,6 +2085,64 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(availability["gate"]["live"]["segment_count"], 1)
         self.assertEqual(availability["gate"]["main"]["segment_count"], 0)
         self.assertEqual(availability["missing"]["live"]["ranges"], [])
+
+    def test_grid_availability_does_not_scan_history_for_live_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            now = int(time.time())
+            first = now - 120_000
+            with recorder._index_connection() as connection:
+                connection.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, "
+                    "modified_at, start_epoch, duration_seconds, end_epoch) "
+                    "VALUES (?, 'gate', 'main', 'clip', 2048, 0, ?, 10, ?)",
+                    ((str(start), start, start + 10) for start in range(first, now, 10)),
+                )
+
+            # The most recent and oldest minutes should each cost a small
+            # range lookup. Scanning all 12,000 segments takes > 80k VM steps.
+            for start in (now - 60, first):
+                with self.subTest(start=start):
+                    steps = 0
+
+                    def progress():
+                        nonlocal steps
+                        steps += 100
+                        return 0
+
+                    connection = recorder._index_connection()
+                    connection.set_progress_handler(progress, 100)
+                    with patch.object(recorder, "_index_connection", return_value=connection):
+                        grid = recorder.recording_grid_availability_between(["gate"], start, start + 60)
+                    self.assertEqual(grid["gate"]["main"]["segment_count"], 6)
+                    self.assertLess(steps, 10_000)
+
+    def test_live_grid_keeps_long_overlaps_and_matches_legacy_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            now = int(time.time())
+            with recorder._index_connection() as connection:
+                connection.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, "
+                    "modified_at, start_epoch, duration_seconds, end_epoch, playback_duration_seconds) "
+                    "VALUES (?, ?, ?, 'clip', 2048, 0, ?, ?, ?, ?)",
+                    [
+                        ("long", "gate", "main", now - 7200, 7150, now - 50, None),
+                        ("normal", "gate", "main", now - 30, 10, now - 20, None),
+                        ("short", "gate", "live", now - 65, 10, now - 55, 2),
+                        ("overlap", "yard", "live", now - 3, 10, now + 7, None),
+                        ("end", "gate", "main", now, 10, now + 10, None),
+                    ],
+                )
+            cameras = ["gate", "yard", "gate"]
+            live = recorder.recording_grid_availability_between(cameras, now - 60, now)
+            self.assertEqual(live["gate"]["main"]["segment_count"], 2)
+            self.assertEqual(live["gate"]["main"]["ranges"][0]["start_epoch"], now - 60)
+            self.assertEqual(live["gate"]["live"]["segment_count"], 0)
+            self.assertEqual(live["yard"]["live"]["ranges"][0]["end_epoch"], now)
+            with recorder._index_connection() as connection:
+                connection.execute("DROP INDEX recordings_retention_totals")
+            self.assertEqual(recorder.recording_grid_availability_between(cameras, now - 60, now), live)
 
     def test_grid_availability_bounds_short_restart_tail_to_playable_media(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

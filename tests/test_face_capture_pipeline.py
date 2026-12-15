@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from survng.app.face_capture.pipeline import (
+    _StreamSource,
     CaptureCancelled,
     CapturedFace,
     CaptureSettings,
@@ -14,6 +15,23 @@ from survng.app.inference_runtime.types import InferenceUnavailable
 
 PERSON = (100.0, 50.0, 300.0, 650.0)
 SETTINGS = CaptureSettings(min_norm=13.0, min_size=48.0, faces_per_track=2, margin_seconds=1.0, moment_radius_seconds=0.2)
+
+
+@pytest.mark.parametrize("filename,lead", [
+    (f"19700101-000140.000000+0000-{'a' * 32}-000000000.mp4", 1.5),
+    ("legacy.mp4", 0.0),
+])
+def test_first_cut_face_frames_keep_event_clock(monkeypatch, filename, lead):
+    row = {"path": filename, "start_epoch": 101.5}
+    source = _StreamSource("main", lambda *_: [row], 102.0, "ffmpeg", None)
+    monkeypatch.setattr(source, "_size", lambda _: (16, 16))
+
+    def frames(_ffmpeg, path, start, end, **kwargs):
+        assert (start, end) == (lead, lead + 1.5)
+        yield lead + 0.75, np.zeros((16, 16, 3), np.uint8)
+
+    monkeypatch.setattr("survng.app.recording_frame_runs.stream_frames", frames)
+    assert [offset for offset, _ in source(-1, 1)] == [0.25]
 
 
 def _frames(fps=10.0):

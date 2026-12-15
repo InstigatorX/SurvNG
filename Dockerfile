@@ -93,11 +93,11 @@ CMD ["python", "-m", "survng.app", "--host", "0.0.0.0", "--port", "8088", "--loo
 # each other, so move the build args together.
 FROM runtime-base AS runtime-intel
 USER root
-ARG INTEL_COMPUTE_VERSION=26.40.40196.15-1~24.04~ppa1
-ARG INTEL_IGC_VERSION=2.42.14-1~24.04
+ARG INTEL_COMPUTE_VERSION=26.44.40734.11-1~24.04~ppa1
+ARG INTEL_IGC_VERSION=2.43.10-1~24.04
 ARG INTEL_GMMLIB_VERSION=22.10.2-1~24.04~ppa1
 ARG INTEL_LEVEL_ZERO_VERSION=1.34.0-1~24.04~ppa1
-ARG INTEL_MEDIA_VERSION=26.4.1-1~24.04~ppa1
+ARG INTEL_MEDIA_VERSION=26.4.3-1~24.04~ppa1
 ARG INTEL_VPL_VERSION=1:2.17.0-1~24.04~ppa1
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

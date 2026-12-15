@@ -29,7 +29,6 @@ from .camera_startup import (
 )
 from .appearance_backfill import DeferredAppearanceBackfill
 from .appearance_index import AppearanceIndex
-from .person_visits import PersonVisitStore
 from .config import (
     AppConfig,
     CameraConfig,
@@ -79,6 +78,7 @@ from .motion_pipeline import (
 from .motion_pipeline.recorded_decode_budget import RecordedDecodeBudget
 from .database_retention import DatabaseRetention
 from .face_capture.service import FaceCaptureService
+from .object_classes.service import ObjectClassificationService
 from .evidence_projection import EvidenceProjection
 from .motion_analysis import FairMotionAnalysisLimiter
 from .recording_lifecycle import RecordingLifecycle
@@ -98,6 +98,11 @@ FACE_IDENTITY_LIVE_SECONDS = 30 * 60.0
 FACE_CAPTURE_IDENTITY_OFFSET = 1_000_000_000
 # A name sync that could not record anything waits this long to try again.
 IDENTITY_SYNC_RETRY_SECONDS = 60.0
+# Give the first recording pass priority. Even sustained storage pressure,
+# a stuck optional service or a large backfill must not starve later work.
+STARTUP_RETENTION_WAIT_SECONDS = 120.0
+STARTUP_SPEECH_WAIT_SECONDS = 30.0
+STARTUP_CACHE_WAIT_SECONDS = 60.0
 
 
 def _route_provenance_from_event(
@@ -280,6 +285,10 @@ class AppManager:
         self.image_cache = LocalImageCache(self.database_dir / "image-cache")
         self.image_writer = DurableImageWriter(config.image_storage)
         self.media_storage = MediaStorageRegistry(self.storage_dir, config.media_storage)
+        self.media_storage.configure_volume_identity(
+            database_dir=self.database_dir,
+            recording_index_dir=Path(config.recording_index_dir) if config.recording_index_dir else self.storage_dir,
+        )
         self.events = EventStore(
             self.storage_dir,
             database_dir=self.database_dir,
@@ -296,16 +305,19 @@ class AppManager:
             self.events.db_path, self.database_write_lock
         )
         self.semantic_index = SemanticIndex(
-            self.events.db_path, self.database_write_lock
+            self.events.db_path, self.database_write_lock,
+            initial_warm_ready=self._startup_cache_ready,
         )
         self.recording = RecordingLifecycle(
             config=config,
             storage_dir=self.storage_dir,
             protected_recording_paths=self.events.protected_recording_paths,
+            protected_recording_subset=self.events.protected_recording_subset,
             snapshot_retention_plan=self.events.snapshot_retention_plan,
             apply_snapshot_retention=self.events.apply_snapshot_retention,
             migrate_snapshot_sizes=self.events.migrate_snapshot_sizes,
             media_storage=self.media_storage,
+            initial_plan_ready=self._startup_cameras_ready,
         )
         # Compatibility handle for media APIs and camera dependencies. Shared
         # lifecycle/reconfiguration ownership lives in ``self.recording``.
@@ -381,14 +393,10 @@ class AppManager:
         # lifecycle replaces generations behind these supervisors, not the
         # supervisor objects themselves.
         self.detector = self.inference.detector
-        self.face_recognizer = self.inference.face_recognizer
         self.person_reidentifier = self.inference.person_reidentifier
-        self.faces = self.inference.faces
-        self.person_visits = PersonVisitStore(self.events.db_path, self.database_write_lock)
         self.motion_decision_handler_factory = MotionDecisionHandlerFactory(
             events=self.events,
             object_serializer=objects_to_json,
-            face_candidate_sink=self.faces.ingest_candidates,
         )
         self.motion_object_detector_factory = RecordedMotionObjectDetectorFactory(
             detector=self.detector,
@@ -407,6 +415,18 @@ class AppManager:
             recording_rows=lambda *args, **kwargs: self.recorder.recording_rows_between(*args, **kwargs),
             on_identities=self._face_capture_identities,
             on_sync_queued=self._start_identity_sync,
+        )
+        # Names Smart Search crops with the operator's object classifiers
+        # (docs/engineering/vehicle-classification-design.md). Reads the config each pass.
+        self.object_classes = ObjectClassificationService(
+            events=self.events,
+            semantic_index=self.semantic_index,
+            semantic_search=lambda: self.semantic_search,
+            enabled=lambda: bool(self.config.semantic_search.enabled and self.config.semantic_search.object_classifiers),
+            storage_dir=self.storage_dir,
+            media_storage=self.media_storage,
+            on_changes=self._object_class_changes,
+            initial_prune_ready=self._startup_prune_ready,
         )
         self.database_retention = DatabaseRetention(
             self.events, lambda: self.config.database_retention,
@@ -429,9 +449,6 @@ class AppManager:
                         redact_secret_text(error),
                     )
             raise
-        self.faces.set_identity_event_publisher(
-            self._publish_identity_update
-        )
         # One worker records names changed on the People page (queued in the
         # face capture store).
         self._identity_sync_lock = threading.Lock()
@@ -451,6 +468,7 @@ class AppManager:
         self._started = False
         self._closed = False
         self._startup_services_ready = False
+        self._startup_read_deadline = 0.0
         self._startup_timings: dict[str, float] = {}
         camera_startup = CameraStartupCoordinator(
             max_concurrency=CAMERA_STARTUP_MAX_CONCURRENCY,
@@ -507,6 +525,7 @@ class AppManager:
             telemetry_store=self.telemetry,
             state_events=self.state_events,
             camera_statuses=self.statuses,
+            reap_detection_stops=self._reap_detection_stops,
             storage_status=self.recorder.retention_status,
             camera_startup_status=self.camera_fleet.status,
         )
@@ -533,19 +552,6 @@ class AppManager:
                 payload,
                 retain=True,
             )
-
-    def _publish_identity_update(self, payload: dict) -> None:
-        event = dict(payload)
-        event.setdefault(
-            "published_at", datetime.now(timezone.utc).isoformat()
-        )
-        if self.names_from_face_capture():
-            # The previous recognizer's names are not what incidents show
-            # now; refreshing would overwrite face capture's names with its.
-            return
-        self.state_events.publish("identity_update", event)
-        self.mqtt.publish("events/identity", event)
-        self._refresh_incident_notification(str(event.get("camera_id") or ""), int(event.get("event_id") or 0))
 
     def _tracking_burst_available(self) -> bool:
         """Allow the optional extra tracker only while inference and memory are healthy."""
@@ -813,6 +819,19 @@ class AppManager:
             seen.add(camera.id)
             yield camera
 
+    def _reap_detection_stops(self) -> None:
+        # Skip this poll during replacement or shutdown. In particular, the
+        # shutdown owner can be waiting for this monitor thread to exit.
+        if not self._lifecycle_lock.acquire(blocking=False):
+            return
+        try:
+            if self._stopping or self._closed:
+                return
+            for worker in self.workers.values():
+                worker.lifecycle.reap_detection_stop()
+        finally:
+            self._lifecycle_lock.release()
+
     def recording_enabled(self, camera_id: str) -> bool:
         return self.camera_controls.recording_enabled(camera_id)
 
@@ -849,6 +868,7 @@ class AppManager:
             self._stopping = False
             self._startup_services_ready = False
             startup_started = time.monotonic()
+            self._startup_read_deadline = startup_started + STARTUP_RETENTION_WAIT_SECONDS
             phase_started = startup_started
             try:
                 self.ema_route_candidates.start()
@@ -896,6 +916,8 @@ class AppManager:
                 if getattr(self, "face_capture", None) is not None:
                     self.face_capture.start()
                     self._resume_identity_sync()
+                if getattr(self, "object_classes", None) is not None:
+                    self.object_classes.start()
                 self.camera_fleet.start_admission(
                     startup_tasks,
                     on_complete=self._camera_startup_completed,
@@ -932,6 +954,25 @@ class AppManager:
                 self._started = False
                 raise
 
+    def _startup_cameras_ready(self) -> bool:
+        return self._startup_services_ready and not self._stopping and self.wait_for_camera_startup(0)
+
+    def _startup_retention_ready(self) -> bool:
+        # These probes run on the existing background workers. Never wait
+        # on the manager lifecycle lock while shutdown may be joining them.
+        return time.monotonic() >= self._startup_read_deadline or (
+            self._startup_cameras_ready() and self.recorder.retention_status()["state"] == "idle"
+        )
+
+    def _startup_cache_ready(self) -> bool:
+        return time.monotonic() >= self._startup_read_deadline + STARTUP_SPEECH_WAIT_SECONDS or (
+            self._startup_retention_ready() and not self.speech.initial_retention_pending
+        )
+
+    def _startup_prune_ready(self) -> bool:
+        deadline = self._startup_read_deadline + STARTUP_SPEECH_WAIT_SECONDS + STARTUP_CACHE_WAIT_SECONDS
+        return time.monotonic() >= deadline or not self.semantic_index.initial_warm_pending
+
     def _build_speech(self, config: AppConfig) -> SpeechLifecycle:
         return SpeechLifecycle(
             config,
@@ -940,8 +981,9 @@ class AppManager:
             audio_available=self._speech_audio_available,
             publish=self.mqtt.publish,
             episode_windows=lambda camera_id, start, end: self.events.scene_episode_windows_overlapping(camera_id, start, end),
-            recording_ranges=self._speech_recording_ranges,
+            recording_windows=self._speech_recording_ranges,
             request_incident_check=self._speech_incident_check,
+            initial_retention_ready=self._startup_retention_ready,
         )
 
     def reconfigure_speech(self, config: AppConfig) -> None:
@@ -999,7 +1041,11 @@ class AppManager:
             return False
         return bool(handle(datetime.fromtimestamp(started_at, timezone.utc)))
 
-    def _speech_recording_ranges(self, camera_id: str, start: float, end: float) -> list[tuple[float, float]]:
+    def _speech_recording_ranges(
+        self, camera_id: str, start: float, end: float, windows: list[tuple[float, float]] | None = None,
+    ) -> list[tuple[float, float]]:
+        if windows is not None:
+            return self.recorder.recording_ranges_for_windows(camera_id, start, end, windows)
         ranges: list[tuple[float, float]] = []
         for source in ("main", "live"):
             availability = self.recorder.recording_availability_between(
@@ -1087,12 +1133,11 @@ class AppManager:
 
     def stop_all_with_runtime_preferences(self) -> dict[str, dict[str, bool]]:
         with self._lifecycle_lock:
-            preferences = self.runtime_preferences()
             if self._closed:
-                return preferences
+                return self.runtime_preferences()
             self._stopping = True
             try:
-                self._shutdown_components()
+                preferences = self._shutdown_components()
             except ManagerShutdownIncompleteError:
                 # Keep the manager retryable and, critically, keep shared
                 # inference/recording dependencies alive beneath residual
@@ -1115,7 +1160,7 @@ class AppManager:
                 return
             self.camera_fleet.quiesce_onvif()
 
-    def _shutdown_components(self) -> None:
+    def _shutdown_components(self) -> dict[str, dict[str, bool]]:
         errors: list[tuple[str, Exception]] = []
 
         retry_timer = getattr(self, "_restored_watch_retry_timer", None)
@@ -1135,7 +1180,7 @@ class AppManager:
             # Retain this generation and its dependencies if an owned worker
             # cannot be drained; a replacement must not share its identity.
             self.homekit.close()
-        self.camera_controls.quiesce()
+        preferences = self.camera_controls.quiesce()
         self.ema_route_candidates.close_admission()
         media_sessions = getattr(self, "media_sessions", None)
         if media_sessions is not None:
@@ -1164,6 +1209,8 @@ class AppManager:
             attempt("database retention", self.database_retention.stop)
         if getattr(self, "face_capture", None) is not None:
             attempt("face capture", self.face_capture.stop)
+        if getattr(self, "object_classes", None) is not None:
+            attempt("object classification", self.object_classes.stop)
         speech_swap_lock = getattr(self, "_speech_swap_lock", None)
         if speech_swap_lock is not None:
             # Waits for a replacement in progress, then stops whichever runs.
@@ -1211,7 +1258,7 @@ class AppManager:
             raise RuntimeError(
                 f"one or more shutdown steps failed: {labels}"
             ) from None
-
+        return preferences
 
     def camera(self, camera_id: str):
         return self.camera_fleet.camera(camera_id)
@@ -1501,7 +1548,7 @@ class AppManager:
     ) -> None:
         """Apply EMA policy live and replace only structurally affected cameras."""
         cameras = {camera.id: camera for camera in config.cameras}
-        with self._lifecycle_lock:
+        with self._lifecycle_lock, self.camera_controls.serialize_reconfiguration():
             if self._stopping or self._closed:
                 raise RuntimeError("application manager is stopping")
             if getattr(self, "_motion_reconfiguration_fenced", False):
@@ -1664,7 +1711,7 @@ class AppManager:
 
     def reconfigure_object_tracking(self, config: DetectorConfig) -> None:
         """Replace tracking sessions without restarting camera-owned services."""
-        with self._lifecycle_lock:
+        with self._lifecycle_lock, self.camera_controls.serialize_reconfiguration():
             if self._stopping or self._closed:
                 raise RuntimeError("application manager is stopping")
             self.inference.reconfigure_tracking(config)
@@ -1680,7 +1727,7 @@ class AppManager:
         refresh_tracking: bool = False,
     ) -> None:
         """Restart selected inference roles without restarting camera workers."""
-        with self._lifecycle_lock:
+        with self._lifecycle_lock, self.camera_controls.serialize_reconfiguration():
             if self._stopping or self._closed:
                 raise RuntimeError("application manager is stopping")
             self.inference.reconfigure_roles(
@@ -1867,36 +1914,34 @@ class AppManager:
             return camera.speech.notify == "always"
         return not self.config.integration_notifications.exclude_motion
 
-    def names_from_face_capture(self) -> bool:
-        """Names come from face capture unless only the previous recognizer is
-        on (capture off, recognition on). Its People page and the incident
-        person filter use the same people. The two number people separately,
-        so never both."""
-        face_capture = getattr(self, "face_capture", None)
-        if face_capture is None:
-            return False
-        detector = self.config.detector
-        return bool(detector.face_capture_enabled or not detector.face_recognition_enabled)
-
     def identity_people(self) -> list[dict]:
-        """Named people (id, name) from the source that names incidents: the
-        incident person filter and the Assistant's catalog use these."""
-        if self.names_from_face_capture():
-            if not self.face_capture.has_store():
-                return []
-            people = self.face_capture.groups.people()
-        else:
-            people = self.faces.people()
+        """People named on the People page (id, name): the incident person
+        filter and the Assistant's catalog use these."""
+        face_capture = getattr(self, "face_capture", None)
+        if face_capture is None or not face_capture.has_store():
+            return []
         return [{"id": int(person["id"]), "name": str(person.get("name") or "")}
-                for person in people if person.get("id") is not None]
+                for person in face_capture.groups.people() if person.get("id") is not None]
 
     def face_identity_observations(self, event_ids: list[int]) -> list[dict]:
-        """Named faces of these events, from the source names_from_face_capture picks."""
-        if self.names_from_face_capture():
-            if not self.face_capture.has_store():
-                return []  # never captured here: leave nothing on disk
-            return self.face_capture.groups.identity_observations(list(event_ids))
-        return list(self.faces.for_event_ids(list(event_ids)))
+        """Named faces of these events, from face capture."""
+        face_capture = getattr(self, "face_capture", None)
+        if face_capture is None or not face_capture.has_store():
+            return []  # never captured here: leave nothing on disk
+        return face_capture.groups.identity_observations(list(event_ids))
+
+    def _object_class_changes(self, payloads: list[dict]) -> None:
+        """Object classes that changed on live incidents: MQTT events/object_class
+        ('assigned' or 'cleared', best-effort like events/identity), and the
+        incident's notification refreshed with its new summary. The incident
+        itself was already re-published through the scene outbox."""
+        refreshed: set[tuple[str, int]] = set()
+        for payload in payloads:
+            self.state_events.publish("object_class_update", payload)
+            self.mqtt.publish("events/object_class", payload)
+            refreshed.add((str(payload["camera_id"]), int(payload["event_id"])))
+        for camera_id, event_id in sorted(refreshed):
+            self._refresh_incident_notification(camera_id, event_id)
 
     def _face_capture_identities(self, event_id: int, camera_id: str, epoch: float) -> None:
         """Names face capture found in an event reach its incident.
@@ -2204,7 +2249,6 @@ class AppManager:
             if event_id:
                 event = self.events.get(int(event_id))
                 if event:
-                    self.faces.ingest_events([event])
                     self.semantic_search.queue_event(event)
                     self.appearance_backfill.enqueue(int(event_id), camera_id)
             payload = {

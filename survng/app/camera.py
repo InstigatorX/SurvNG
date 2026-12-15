@@ -42,6 +42,7 @@ from .motion_decisions import MotionDecisionOrchestrator
 from .motion_incidents import MotionIncidentService
 from .motion_ingress import MotionEventIngressService
 from .recorded_decoder import decode_recording_still
+from .recording_media import recording_video_lead
 from .security import redact_secret_text
 from .motion_runtime import CameraMotionState, MotionRuntimeService
 from .object_tracking import ObjectTrackingSession, ObjectTrackingSessionFactory
@@ -641,8 +642,6 @@ class CameraWorker:
         self.lifecycle.start()
         if not already_running and detection_enabled:
             self._spawn_startup_spatial_alignment()
-        elif not already_running:
-            self._drain_pending_detection_work()
 
     def consider_route_detection_watch(self, watch: Any) -> bool:
         return self.motion_analysis.consider_route_watch(watch)
@@ -757,7 +756,7 @@ class CameraWorker:
             seek = 1.0
             if duration > 0:
                 seek = max(0.5, min(duration * 0.5, max(0.0, duration - 0.5)))
-            candidates.append((path, seek))
+            candidates.append((path, recording_video_lead(row) + seek))
         return candidates
 
     def latest_closed_main_recording(self) -> Path | None:
@@ -1033,25 +1032,14 @@ class CameraWorker:
         with self.runtime_state.lock:
             previously_enabled = bool(self.runtime_state.detection_enabled)
         self.lifecycle.set_detection_enabled(enabled)
-        with self.runtime_state.lock:
-            running = self.runtime_state.phase is CameraLifecyclePhase.RUNNING
         if bool(enabled) and not previously_enabled:
             self._request_spatial_alignment_calibration(reason="detection_enabled")
-        elif not enabled and previously_enabled and running:
-            self._drain_pending_detection_work()
 
     def recorded_analysis_available(self) -> bool:
         """Saved evidence can be reviewed without enabling live detection."""
         with self.runtime_state.lock:
             return (self.runtime_state.phase is CameraLifecyclePhase.RUNNING
                     and not self._stop.is_set())
-
-    def _drain_pending_detection_work(self) -> None:
-        """Finish work for footage recorded before detection turned off."""
-        try:
-            self.motion_incidents.start_drain(time.time())
-        except Exception:
-            LOGGER.exception("pending detection drain failed to start for %s", self.camera.id)
 
     def create_object_tracking_session(
         self,

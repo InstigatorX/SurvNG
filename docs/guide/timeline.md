@@ -1,102 +1,93 @@
-# Timeline & exports
+# Timeline
 
-**Timeline** answers: what happened around this time on this camera?
+**Timeline** plays back recorded video. Use it to find out what happened on a camera at a certain time.
 
-![Timeline workspace with scrubber and related events](images/timeline-workspace.png)
+![Timeline with the player and the event rail](images/timeline-workspace.png)
 
-## Scrub recorded video
+## Watch a recording
 
-1. Open **Timeline**.
-2. Pick a camera (or **All cameras** for a grid on larger screens).
-3. Choose the day with the date under the video (on a phone, the date at the top).
-4. Scroll or drag the rail beside the video until the time you care about is
-   under the playhead line. Newest time is at the top. The arrow, Page and
-   Home/End keys work too, and the narrow day strip at the rail's edge jumps
-   across the whole day.
-5. Switch between **Main** and **Sub** recordings when both exist.
+1. Open **Timeline** and pick a camera at the top, or **All cameras**.
+2. Choose the day with the date at the top of the rail beside the video. The arrows beside it go one day back or forward, and **Today** returns to today. (In the **Cameras** view the date is under the video.)
+3. Scroll or drag the rail beside the video until the time you want is under the line. The newest time is at the top.
+4. Let go. Playback starts from that moment.
 
-While you scrub, the player shows the frame under the line. When you let go,
-playback resumes from that moment. The **15m / 1h / 6h / 24h** buttons zoom the
-rail.
+While you drag, the player shows the picture at that time, so you can see where you are.
+
+## The controls under the video
+
+From left to right:
+
+- Back 10 seconds, **Play** / **Pause**, forward 10 seconds.
+- **Previous frame** and **Next frame** (see below), sound on or off, and **AI**, which draws detection boxes over the playing recording (administrators only).
+- **Follow**, which zooms in on moving objects and keeps them in view (see below). **AI** and **Follow** are filled blue while they are on.
+- The playback speed (**0.5x** to **4x**).
+- **Find similar**, to search for something you see in the picture (see below).
+- **Previous** and **Next** jump to the event before or after. **Nearby** opens the incidents close to this time. **Export** saves a clip (see [Exports](exports.md)).
+- **Main** / **Sub** chooses the full-quality or the lighter recording.
+
+On a narrow screen the buttons wrap onto a second row. For fisheye and panorama cameras, **Fit** / **Pan** and **Flat** / **Round** sit just above the controls and work as in [Live](live.md#fisheye-and-panorama-cameras).
+
+## Find the moment on the rail
+
+- **15m**, **1h**, **6h** and **24h** zoom the rail.
+- **All**, **People**, **Vehicles** and **Motion** choose which events the rail shows. Click an event to play it.
+- The narrow day strip at the edge covers the whole day. Drag it to jump; slide left while dragging for fine steps.
+- On a keyboard, the arrow keys, Page Up/Down and Home/End move the line.
 
 ## Step frame by frame
 
-Scrubbing lands on the right second; frame stepping finds the exact frame in
-it, such as the one where a face turns to the camera or a licence plate is
-sharp.
+Use this to find the one frame where a face or licence plate is clearest.
 
 1. Pause the video.
-2. Use the **previous frame** and **next frame** buttons beside the ±10 s
-   buttons under the video, or press **,** (back) and **.** (forward) on a
-   keyboard. Hold a button or key to keep stepping.
-3. The time under the video shows the frame's time to the millisecond.
-4. Press **Play** to continue from that frame.
+2. Press **Previous frame** or **Next frame**, or the **,** and **.** keys. Hold to keep stepping.
+3. The time under the video shows the frame's time to the thousandth of a second.
+4. Press **Play** to carry on from that frame.
 
-Each step shows the exact recorded frame, decoded on the server, so it looks
-the same on an iPhone as on a desktop browser. The first step into a new
-second of video can take a moment while that second is decoded; steps within
-it are then immediate. When you hold a button and frames cannot keep up, the
-player jumps to the latest frame rather than replaying every one in between.
+Each step shows the exact recorded frame. The first step into a new second can take a moment. Where the recording stops, you see **No recording after this frame** or **No recording before this frame**. Frame stepping is not available in **All cameras**.
 
-Stepping continues across recording segments. Where the recording stops, the
-last frame stays up with **No recording after this frame** (or **before**).
-Scrubbing, jumping to another time, or changing camera, stream or day ends
-stepping. It is not available in the **All cameras** grid.
+## Zoom in and follow
 
-## Views
+To look closer at part of the picture:
 
-- **Timeline**: the rail of events and time described above.
-- **Catch up**: the day's events as a short story, with quiet stretches
-  collapsed. Pick an event to play it, or show it on the rail.
-- **Cameras**: one lane per camera, so you can follow activity across cameras.
+- Scroll or pinch on the video to zoom in, up to 6x. Drag to move the zoomed picture.
+- Double-click the video, or press **Whole picture**, to see all of it again.
 
-## Exact time links
+To have the picture follow what moves, press **Follow**:
 
-You can share or bookmark a Timeline moment. SurvNG carries the requested time in the link and reports the actual decoded time when the player knows it.
+- The view zooms in on the moving objects, up to 4x, and moves with them. Objects that stay still, such as a parked car, are left out while something else moves.
+- With several objects it keeps them all in view. Click one to follow it alone; click away from any object to follow them all again.
+- Zooming or dragging yourself turns **Follow** off and keeps the view you made.
 
-## Filters
+**Follow** uses the tracks SurvNG saved with each incident. For footage with no saved tracks it runs object detection on the recording as it plays; that takes a moment to lock on, uses the detector the cameras share, and is for administrators only. Hover over **Follow** to see which of the two it is using.
 
-**All**, **People**, **Vehicles** and **Motion** above the rail choose which events
-it shows. Event cards and markers help you jump between interesting points
-instead of watching hours of empty driveway, and **Previous** / **Next** under the
-video step from one event to the next.
+Zooming enlarges the recording you are watching, so **Main** shows more detail than **Sub**. Zoom and **Follow** are not available in **All cameras**, or on fisheye and panorama cameras, which have their own **Pan** view.
 
-## Find similar from a frame
+## Other views
 
-When Smart Search is enabled, pause near the subject you want to investigate
-and choose **Find similar**. SurvNG freezes the current frame so you can crop the
-person, vehicle, or object precisely, then searches indexed incident evidence.
-Results remain in an evidence rail while you inspect matches or move to nearby
-evidence. Use the previous/next controls to follow the trail, or **Exit** to
-return to ordinary Timeline playback.
+The buttons next to the camera picker change the view:
 
-This search uses the selected crop as visual evidence; it does not create or
-modify incidents. See [Search](search.md) for object-based and text searches.
+- **Timeline**: the player and rail described above.
+- **Catch up**: the day as a list of events, newest first, with quiet stretches folded away. Choose **2m**, **5m**, **15m** or **30m** to set how long a quiet stretch must be before it folds. Click an event to play it.
+- **Cameras**: one lane per camera on the same clock, so you can follow someone from camera to camera. **Only lanes with activity** hides quiet cameras.
 
-## Exports
+## All cameras
 
-**Exports** is the place to save a clip or timelapse for download.
+Pick **All cameras** to play every camera at the same moment in a grid. The grid has the same layout choices as Live: the camera count per page, **Automatic**, **Focus** and **Custom**. In **Custom**, tick the cameras you want to see. Click a tile to make it the large one in **Focus**.
 
-Typical flow:
+To export, step frames, zoom or follow, pick a single camera.
 
-1. Select a time range on Timeline.
-2. Start an export.
-3. Watch progress in the background-task status (you can leave the page while it runs).
-4. Open **Exports** to download, protect, or delete finished jobs.
+## Find similar
 
-Protected exports are kept even when ordinary retention cleanup runs.
+When Smart Search is on, you can search from what you see.
 
-### Example
+1. Pause near the person, vehicle or object.
+2. Choose **Find similar**. The frame freezes.
+3. Drag a box around the subject and choose **Find similar** again.
 
-You want a 45-second clip of a package drop:
+Matches appear under the player. Click one to jump to it; the arrows step through them. **Search further back** looks at older incidents, which takes longer. **Exit** returns to normal playback. Matches are pictures that look alike, not proof that it is the same person or vehicle. See [Search](search.md).
 
-1. Timeline → camera `Porch` → today → scrub to 14:02.
-2. Select from 14:02:00 to 14:02:45.
-3. Export as a normal recording clip.
-4. Download from **Exports** when the job finishes.
+## Share a moment
 
-## Related
+The address in your browser includes the camera and time. Copy it to bookmark or share the exact moment with someone who can sign in to SurvNG.
 
-- [Recordings & storage](storage.md)
-- [Incidents](incidents.md)
-- [Recording frame API](../recording-frame-api.md)
+More detail: [Live view and playback](../live-and-playback.md#timeline) and [Recording frame API](../recording-frame-api.md).

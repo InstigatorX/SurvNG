@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal
@@ -69,7 +72,9 @@ def _is_busy_error(error: sqlite3.OperationalError) -> bool:
     return "locked" in text or "busy" in text
 
 
-# Transactions slower than this are attributed to their call site (diagnostic).
+# The owner socket also attributes transactions from 250 ms up to this
+# existing slow threshold. The two tables have independent capacity.
+SUBSECOND_TRANSACTION_MS = 250.0
 SLOW_TRANSACTION_MS = 1000.0
 # A statement at least this slow inside a transaction has its call site kept.
 SLOW_STATEMENT_MS = 100.0
@@ -84,6 +89,9 @@ SLOW_TRANSACTIONS = SlowSiteTable(
     "database transaction",
     SLOW_TRANSACTION_MS,
     warn_when=held_write_lock_too_long,
+)
+SUBSECOND_TRANSACTIONS = SlowSiteTable(
+    "database transaction", SUBSECOND_TRANSACTION_MS, limit=16, log_interval_seconds=None,
 )
 
 # Startup recovery (repairing orphaned rows, backfills, re-queueing work a
@@ -106,6 +114,136 @@ def _database_identity(scope: str, path: Path) -> tuple[str, str, int, int] | No
     except OSError:
         return None
     return (scope, str(path.resolve()), stat.st_dev, stat.st_ino)
+
+
+_RECOVERY_PAGE_ROWS = 16_384
+_RECOVERY_MAX_PAGES = 40
+_RECOVERY_MAX_LINKS = 200_000
+
+
+def startup_recovery_guard(scope: str, path: Path) -> Callable[[], None]:
+    """Bind the interrupted-job reset, orphan check and recovery stamp to one file."""
+    identity = _database_identity(scope, path)
+
+    def check() -> None:
+        if identity is None or identity != _database_identity(scope, path):
+            raise RuntimeError("main database replaced during startup recovery")
+
+    return check
+
+
+def startup_event_links_intact(
+    connect: Callable[[], sqlite3.Connection], path: Path, scope: Literal["event_store", "appearance_backfill"],
+) -> bool:
+    """Only a stable, complete check can skip the ordinary EXCEPT query.
+
+    Never authorize a write from these pages. data_version is comparable
+    only on one connection. This idle observer holds no snapshot. Each
+    page uses its own timed reader and releases its read lock promptly.
+    """
+    check_file = startup_recovery_guard(scope, path)
+    with closing(connect()) as observer:
+        version = observer.execute("pragma main.data_version").fetchall()
+        clean = bool(version) and not observer.in_transaction and _check_link_pages(connect, scope)
+        stable = clean and version == observer.execute("pragma main.data_version").fetchall()
+    check_file()
+    return stable
+
+
+def _check_link_pages(connect: Callable[[], sqlite3.Connection], scope: str) -> bool:
+    links = (
+        [("motion_audits", "event_id", "event_id", "idx_motion_audits_event"),
+         ("motion_audits", "related_event_id", "related_event_id", "idx_motion_audits_related_event")]
+        if scope == "event_store" else
+        [("appearance_backfill_jobs", "event_id", "updated_at", "idx_appearance_backfill_updated")]
+    )
+    sources = [*links, ("events", "id", "created_at", "idx_events_created_at")]
+    with connect() as db:
+        db.execute("begin")
+        # Names alone do not prove that INDEXED BY is usable. Older or
+        # imported databases may have different partial-index predicates.
+        for table, key, sort, index in sources:
+            definition = db.execute(
+                "select i.partial, x.name, x.coll, s.sql from pragma_index_list(?) i "
+                "join pragma_index_xinfo(i.name) x on x.seqno=0 "
+                "join sqlite_schema s on s.name=i.name and s.type='index' where i.name=?", (table, index),
+            ).fetchone()
+            if not definition or definition[1] != sort or definition[2] != "BINARY":
+                return False
+            if definition[0]:
+                predicate = " ".join((definition[3] or "").lower().split()).partition(" where ")[2]
+                if key != sort or predicate != f"{key} is not null":
+                    return False
+        if db.execute("pragma encoding").fetchone()[0] != "UTF-8":
+            return False
+        if not db.execute(
+            "select 1 from events indexed by idx_events_created_at limit 1 offset ?", (_RECOVERY_PAGE_ROWS,)
+        ).fetchone():
+            return False
+        for table, key, sort, index in sources:
+            if key != sort and db.execute(
+                f"select 1 from {table} indexed by {index} where {sort} is null limit 1"
+            ).fetchone():
+                return False
+
+    pending: set[int] = set()
+    pages = 0
+    for table, key, sort, index in sources:
+        parents = table == "events"
+        if parents and not pending:
+            break
+        audit = key == sort
+        # Only integer IDs cross the JSON boundary. Never expose arbitrary
+        # timestamp text to sqlite3's implicit decoder on a legacy store.
+        edge_sql = (
+            "null" if audit else
+            "case when typeof(max(cursor_key))='text' and length(cast(max(cursor_key) as blob))<=128 "
+            "then cast(max(cursor_key) as blob) end"
+        )
+        boundary = None
+        while True:
+            if pages >= _RECOVERY_MAX_PAGES:
+                return False
+            pages += 1
+            # Re-read equal timestamps to avoid losing the end of a tie.
+            # Duplicate audit links require only one membership check.
+            where = f"where {sort} is not null" if audit else ""
+            if boundary is not None:
+                where = f"where {sort} {'>' if audit else '>='} ?"
+            args = () if boundary is None else (boundary,)
+            with connect() as db:
+                packed, edge = db.execute(
+                    f"select json_group_array(case when typeof(link)='integer' then link end), "
+                    f"{edge_sql} from (select {key} as link, {sort} as cursor_key "
+                    f"from {table} indexed by {index} {where} order by {sort} limit ?)",
+                    (*args, _RECOVERY_PAGE_ROWS),
+                ).fetchone()
+            ids = json.loads(packed)
+            if None in ids:
+                return False
+            if parents:
+                pending.difference_update(ids)
+                if not pending:
+                    break
+            else:
+                pending.update(ids)
+                if len(pending) > _RECOVERY_MAX_LINKS:
+                    return False
+            if len(ids) < _RECOVERY_PAGE_ROWS:
+                break
+            if audit:
+                edge = ids[-1]
+            elif edge is None:
+                return False
+            else:
+                try:
+                    edge = edge.decode("utf-8")
+                except UnicodeDecodeError:
+                    return False
+            if edge == boundary:
+                return False
+            boundary = edge
+    return not pending
 
 
 def startup_recovery_pending(
@@ -201,14 +339,17 @@ def database_metrics(name: str) -> DatabaseMetrics:
         return metrics
 
 
-def database_metrics_snapshot() -> dict[str, Any]:
+def database_metrics_snapshot(*, include_subsecond: bool = False) -> dict[str, Any]:
     with _METRICS_LOCK:
         domains = dict(_METRICS)
-    return {
+    snapshot = {
         "metric_failures": _METRIC_FAILURES,
         "domains": {name: metrics.snapshot() for name, metrics in sorted(domains.items())},
         "slow_transactions": SLOW_TRANSACTIONS.snapshot(),
     }
+    if include_subsecond:
+        snapshot["subsecond_transactions"] = SUBSECOND_TRANSACTIONS.snapshot()
+    return snapshot
 
 
 def _record_transaction_safely(
@@ -230,6 +371,16 @@ def _record_transaction_safely(
             SLOW_TRANSACTIONS.record(
                 f"{domain} {site}", duration_ms, slowest_site=slowest_site,
                 **(timings_ms or {"write_lock_ms": 0.0}),
+            )
+        elif site is not None and duration_ms >= SUBSECOND_TRANSACTION_MS:
+            # Keep the socket addition small. Only report phases measured
+            # by this connection, without the operation-specific profiles.
+            timings = timings_ms or {"write_lock_ms": 0.0}
+            SUBSECOND_TRANSACTIONS.record(
+                f"{domain} {site}", duration_ms, slowest_site=slowest_site,
+                **{name: timings[name] for name in (
+                    "write_lock_ms", "statements_ms", "slowest_statement_ms", "commit_ms",
+                ) if name in timings},
             )
     except Exception as metric_error:
         _METRIC_FAILURES += 1
@@ -311,6 +462,7 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
     """Serialize only write transactions while preserving concurrent WAL reads."""
 
     metrics_domain = "main"
+    recording_verdicts: dict[str, str]
     _write_lock: threading.RLock | None = None
     _writer_lock_held = False
     _write_lock_acquired_at = 0.0
@@ -321,6 +473,55 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
     _slowest_statement_ms = 0.0
     _slowest_statement_site = ""
 
+    _profile_label = ""
+    _profile_calls = 0
+    _profile_ms = 0.0
+    _statement_calls = 0
+
+    _phase_ms: dict[str, float] | None = None
+
+    def profile_phases(self, *fields: str) -> None:
+        """Attribute this transaction to the operation inside a shared write helper."""
+        self._transaction_site = caller_site(0)
+        self._phase_ms = dict.fromkeys(fields, 0.0)
+
+    @contextmanager
+    def time_phase(self, field: str, *, sql_field: str | None = None) -> Iterator[None]:
+        timings = self._phase_ms
+        if timings is None or field not in timings:
+            yield
+            return
+        statements_before = self._statements_ms
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            timings[field] += (time.perf_counter() - started) * 1000.0
+            if sql_field is not None:
+                timings[sql_field] += self._statements_ms - statements_before
+
+    def count_phase_items(self, field: str, count: int) -> None:
+        if self._phase_ms is not None and field in self._phase_ms:
+            self._phase_ms[field] += count
+
+    def profile_lookup(self, label: str, *, phases: tuple[str, ...] = ()) -> None:
+        """Count SQL calls from this point and measure the named lookup through fetch."""
+        if phases:
+            self._phase_ms = dict.fromkeys(phases, 0.0)
+        self._profile_label = label
+        self._profile_calls = self._statement_calls = 0
+        self._profile_ms = 0.0
+
+    def profiled_fetchall(self, label: str, sql: str, parameters: Any) -> list[Any]:
+        if self._profile_label != label:
+            return self.execute(sql, parameters).fetchall()
+        started = time.perf_counter()
+        try:
+            return self.execute(sql, parameters).fetchall()
+        finally:
+            self._profile_calls += 1
+            self._profile_ms += (time.perf_counter() - started) * 1000.0
+
     def _timed(self, call: Any, *arguments: Any) -> Any:
         started = time.perf_counter()
         try:
@@ -328,18 +529,27 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
         finally:
             elapsed = (time.perf_counter() - started) * 1000.0
             self._statements_ms += elapsed
+            if self._profile_label:
+                self._statement_calls += 1
             if elapsed > self._slowest_statement_ms:
                 self._slowest_statement_ms = elapsed
                 if elapsed >= SLOW_STATEMENT_MS:
                     self._slowest_statement_site = caller_site(0)
 
     def _transaction_timings(self) -> tuple[dict[str, float], str]:
-        return {
+        timings = {
             "write_lock_ms": self._write_lock_held_ms,
             "statements_ms": self._statements_ms,
             "slowest_statement_ms": self._slowest_statement_ms,
             "commit_ms": self._commit_ms,
-        }, self._slowest_statement_site
+        }
+        if self._profile_label:
+            timings["statement_calls"] = self._statement_calls
+            timings[f"{self._profile_label}_calls"] = self._profile_calls
+            timings[f"{self._profile_label}_ms"] = self._profile_ms
+        if self._phase_ms is not None:
+            timings.update(self._phase_ms)
+        return timings, self._slowest_statement_site
 
     def set_write_lock(self, write_lock: threading.RLock) -> None:
         self._write_lock = write_lock

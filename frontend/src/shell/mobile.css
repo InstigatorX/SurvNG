@@ -11,8 +11,7 @@
   }
 
   .mobile-camera-picker,
-  .timeline-camera-picker,
-  .search-camera-list {
+  .timeline-camera-picker {
     display: none !important;
   }
 
@@ -77,55 +76,195 @@
     display: none !important;
   }
 
-  .search-scope-panel {
-    display: block;
-    overflow: hidden;
-  }
-
-  .search-scope-heading {
-    display: none !important;
-  }
-
-  /* The camera heading goes with the camera list; the attribute heading
-     explains how ticks combine, so it stays, compactly. */
-  .search-attribute-panel>.search-attribute-heading {
-    display: grid !important;
-    min-height: 0;
-    padding: 8px 12px 4px;
-  }
-
-  .search-attribute-panel {
-    max-height: 40vh;
-    overflow-y: auto;
-  }
-
-  .search-scope-panel:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) {
-    display: none !important;
-  }
-
-  /* The camera row is gone. Keep recent searches, then the query field, with no empty track. */
+  /* Like Admin and Incidents: one slim bar above the query. Cameras, search
+     type, period, person attributes and recent searches slide in as a side
+     menu, so the results get the screen. */
   .search-page {
     align-content: start !important;
-  }
-
-  .search-page {
     grid-template-rows: auto minmax(0, 1fr) !important;
+    gap: 0 !important;
+    padding: 0 !important;
   }
 
-  .search-scope-panel {
-    grid-row: 1 !important;
+  /* In the menu, recent searches are a plain list with their heading. */
+  .search-scope-panel .search-history-panel {
+    display: grid !important;
+    grid-auto-flow: row !important;
+    overflow: visible !important;
+    border-top: 1px solid var(--line) !important;
+    padding: 0 !important;
+  }
+
+  .search-scope-panel .search-history-panel>div {
+    display: flex !important;
+  }
+
+  .search-mobile-toolbar {
+    grid-column: 1;
+    grid-row: 1;
+    display: flex;
+    min-height: 45px;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 1px solid var(--line);
+    background: var(--topbar);
+    padding: 0 8px;
+  }
+
+  .search-mobile-toolbar button {
+    display: inline-flex;
+    min-height: 36px;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+  }
+
+  .search-mobile-toolbar>span {
+    display: flex;
+    min-width: 0;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .search-mobile-toolbar strong {
+    font-size: var(--text-base);
+    font-weight: 650;
+  }
+
+  .search-mobile-toolbar small {
+    overflow: hidden;
+    color: var(--muted);
+    font-size: var(--text-xs);
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .semantic-search-workspace {
     grid-row: 2 !important;
   }
 
-  .search-page:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) {
-    grid-template-rows: minmax(0, 1fr) !important;
+  .search-scope-panel {
+    position: fixed !important;
+    z-index: 61;
+    top: var(--topbar-height, 50px);
+    bottom: var(--mobile-nav-height, 62px);
+    left: 0;
+    display: flex !important;
+    width: min(92vw, 400px);
+    flex-direction: column;
+    overflow-y: auto !important;
+    overscroll-behavior: contain;
+    border-right: 1px solid var(--line) !important;
+    border-bottom: 0 !important;
+    box-shadow: 18px 0 44px rgba(0, 0, 0, .32);
+    transform: translateX(-102%);
+    visibility: hidden;
+    transition: transform .18s ease, visibility .18s ease;
   }
 
-  .search-page:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) .semantic-search-workspace {
-    grid-row: 1 !important;
+  .search-scope-panel.open {
+    transform: translateX(0);
+    visibility: visible;
+  }
+
+  .search-scope-panel>* {
+    flex-shrink: 0;
+  }
+
+  .search-drawer-head {
+    position: sticky;
+    z-index: 1;
+    top: 0;
+    display: flex;
+    min-height: 52px;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel-solid);
+    padding: 6px 8px 6px 14px;
+  }
+
+  .search-drawer-head button {
+    display: grid;
+    width: 40px;
+    min-width: 40px;
+    padding: 0;
+    place-items: center;
+  }
+
+  .search-drawer-options {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    border-bottom: 1px solid var(--line);
+    padding: 10px 12px;
+  }
+
+  .search-drawer-options .search-mode-switch {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .search-drawer-options .search-mode-switch button {
+    justify-content: center;
+  }
+
+  .search-drawer-options:empty {
+    display: none;
+  }
+
+  .search-scope-panel .search-camera-list {
+    display: grid !important;
+  }
+
+  .search-scope-heading {
+    display: none !important;
+  }
+
+  /* The attribute heading explains how ticks combine, so it stays, compactly. */
+  .search-attribute-panel>.search-attribute-heading {
+    display: grid !important;
+    min-height: 0;
+    padding: 8px 12px 4px;
+  }
+
+  .search-scope-backdrop {
+    position: fixed;
+    z-index: 60;
+    inset: var(--topbar-height, 50px) 0 var(--mobile-nav-height, 62px);
+    display: block;
+    visibility: hidden;
+    border: 0;
+    border-radius: 0;
+    background: rgba(2, 8, 9, .52);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .18s ease, visibility .18s ease;
+  }
+
+  .search-scope-backdrop.open {
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  body:has(.search-scope-panel.open) .assistant-launcher-wrap {
+    display: none;
+  }
+
+  /* Period and Reset moved to the menu: the query and Search share one row. */
+  .semantic-search-workspace:not(.speech-search-workspace) .semantic-search-form {
+    grid-template-columns: 20px minmax(0, 1fr) auto !important;
+  }
+
+  .semantic-search-workspace:not(.speech-search-workspace) .semantic-search-actions {
+    grid-column: auto !important;
+    display: flex !important;
+  }
+
+  .semantic-search-workspace:not(.speech-search-workspace) .semantic-search-actions> :is(.semantic-search-period, .secondary) {
+    display: none !important;
   }
 
   .camera-tile,

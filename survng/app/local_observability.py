@@ -11,12 +11,14 @@ import re
 import socket
 import stat
 import struct
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .main_database import database_metrics_snapshot
+from .perf_samples import ACQUISITION_PROFILE_FIELDS
 from .runtime_metrics import EventLoopLagMonitor
 from .security import redact_secret_text
 from .runtime_directory import SERVICE_RUNTIME_DIRECTORY, prepare_private_directory
@@ -30,6 +32,9 @@ PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 4096
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 DEFAULT_IO_TIMEOUT_SECONDS = 5.0
+# Allow an interactive check alongside a sampler, including providers whose
+# clients have timed out while the underlying thread still holds a lease.
+MAX_STATUS_PROVIDERS = 2
 SOCKET_ENVIRONMENT_VARIABLE = "SURVNG_OBSERVABILITY_SOCKET"
 MAX_RECENT_LOG_ROWS = 100
 MAX_RECENT_LOG_BYTES = 32 * 1024
@@ -46,9 +51,11 @@ _LOG_URL_RE = re.compile(
 def default_socket_path() -> Path:
     """Return the deterministic per-service local socket path.
 
-    Native SurvNG runs as root by default and uses ``/run/survng``.  A
-    non-root development process gets a private directory in its runtime
-    directory, or a UID-specific private directory under ``/tmp``.
+    ``SURVNG_OBSERVABILITY_SOCKET`` wins; the installed systemd unit sets it
+    to ``/run/survng/observability.sock`` for its ``survng`` service user.
+    Without it, a root process uses ``/run/survng`` and any other process
+    gets a private directory in its runtime directory, or a UID-specific
+    private directory under ``/tmp``.
     """
     configured = os.environ.get(SOCKET_ENVIRONMENT_VARIABLE, "").strip()
     if configured:
@@ -241,8 +248,26 @@ _SLOW_SITE_FIELDS = (
     "count", "total_ms", "max_ms", "last_ms", "last_at_epoch_seconds",
     "max_write_lock_ms", "last_write_lock_ms",
     "max_statements_ms", "last_statements_ms",
+    "max_statement_calls", "last_statement_calls",
+    "max_episode_lookup_calls", "last_episode_lookup_calls",
+    "max_episode_lookup_ms", "last_episode_lookup_ms",
+    "max_association_lookup_calls", "last_association_lookup_calls",
+    "max_association_lookup_ms", "last_association_lookup_ms",
+    "max_scene_ingest_ms", "last_scene_ingest_ms",
+    "max_scene_ingest_sql_ms", "last_scene_ingest_sql_ms",
+    "max_scene_project_ms", "last_scene_project_ms",
+    "max_scene_project_sql_ms", "last_scene_project_sql_ms",
+    "max_sample_load_ms", "last_sample_load_ms",
+    "max_sample_load_sql_ms", "last_sample_load_sql_ms",
+    *(prefix + field for field in ACQUISITION_PROFILE_FIELDS for prefix in ("last_", "max_")),
+    "max_loaded_samples_count", "last_loaded_samples_count",
+    "max_projection_candidates_count", "last_projection_candidates_count",
     "max_slowest_statement_ms", "last_slowest_statement_ms",
     "max_commit_ms", "last_commit_ms",
+    "max_sample_recheck_ms", "last_sample_recheck_ms",
+    "max_delete_measurements_ms", "last_delete_measurements_ms",
+    "max_delete_sample_observations_ms", "last_delete_sample_observations_ms",
+    "max_delete_samples_ms", "last_delete_samples_ms",
 )
 
 
@@ -322,6 +347,7 @@ def _database_snapshot(
         },
         "main_write_lock": _write_lock_snapshot(write_lock),
         "slow_transactions": _slow_sites_snapshot(raw.get("slow_transactions")),
+        "subsecond_transactions": _slow_sites_snapshot(raw.get("subsecond_transactions")),
         "event_store_locks": _event_store_locks_snapshot(event_store),
     }
 
@@ -998,7 +1024,7 @@ def build_runtime_status(
 
     try:
         databases = _database_snapshot(
-            database_metrics_snapshot(),
+            database_metrics_snapshot(include_subsecond=True),
             getattr(manager, "database_write_lock", None),
             getattr(manager, "events", None),
         )
@@ -1078,6 +1104,30 @@ def build_runtime_status(
     }
 
 
+def _encode_response(response: dict[str, Any]) -> bytes:
+    def encode(value: dict[str, Any]) -> bytes:
+        return json.dumps(value, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+    encoded = encode(response) + b"\n"
+    if len(encoded) <= MAX_RESPONSE_BYTES:
+        return encoded
+    status = response.get("status")
+    if not isinstance(status, dict):
+        return encoded
+    databases = status.get("databases")
+    key = "subsecond_transactions"
+    if not isinstance(databases, dict) or key not in databases:
+        return encoded
+    # Only re-encode if the optional field alone pushed this response over
+    # the client limit. Count its compact JSON and any separating comma.
+    added = len(encode({key: databases[key]})) - len(b"{}") + int(len(databases) > 1)
+    if len(encoded) - added > MAX_RESPONSE_BYTES:
+        return encoded
+    reduced = databases.copy()
+    del reduced[key]
+    return encode({**response, "status": {**status, "databases": reduced}}) + b"\n"
+
+
 class LocalObservabilityServer:
     """One-command JSON protocol over an owner-only Unix-domain socket."""
 
@@ -1094,6 +1144,7 @@ class LocalObservabilityServer:
         self.socket_path = Path(socket_path) if socket_path is not None else default_socket_path()
         self._server: asyncio.AbstractServer | None = None
         self._clients: set[asyncio.Task[None]] = set()
+        self._status_tasks: set[asyncio.Task[dict[str, Any]]] = set()
         self._socket_identity: tuple[int, int] | None = None
 
     @staticmethod
@@ -1151,6 +1202,35 @@ class LocalObservabilityServer:
             return False
         return peer_uid in {0, os.geteuid()}
 
+    async def _read_status(self) -> dict[str, Any]:
+        if len(self._status_tasks) >= MAX_STATUS_PROVIDERS:
+            raise ValueError("runtime status is busy")
+        abandoned = threading.Event()
+
+        def read() -> dict[str, Any]:
+            # A queued executor call might otherwise first touch the manager
+            # after its client and the observability server have shut down.
+            if abandoned.is_set():
+                return {}
+            return self.status_provider()
+
+        task = asyncio.create_task(asyncio.to_thread(read))
+        self._status_tasks.add(task)
+        task.add_done_callback(self._status_tasks.discard)
+        try:
+            # Cancelling the await cannot stop a running thread. Keep the
+            # provider counted until it has actually returned its lease.
+            return await asyncio.wait_for(asyncio.shield(task), DEFAULT_IO_TIMEOUT_SECONDS)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            abandoned.set()
+            task.add_done_callback(self._observe_late_result)
+            raise
+
+    @staticmethod
+    def _observe_late_result(task: asyncio.Task[dict[str, Any]]) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            LOGGER.warning("late local status provider failed (%s)", type(error).__name__)
+
     async def _handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -1173,7 +1253,7 @@ class LocalObservabilityServer:
                 probe_started = loop.time()
                 await asyncio.sleep(0.01)
                 probe_lag_ms = max(0.0, (loop.time() - probe_started - 0.01) * 1000)
-                status_payload = await asyncio.to_thread(self.status_provider)
+                status_payload = await self._read_status()
                 status_payload = {
                     **status_payload,
                     "event_loop": {
@@ -1183,9 +1263,12 @@ class LocalObservabilityServer:
                     },
                 }
                 response = {"ok": True, "status": status_payload}
-        except (ValueError, json.JSONDecodeError, asyncio.TimeoutError) as error:
+        except asyncio.TimeoutError:
+            response = {"ok": False, "error": "runtime status timed out"}
+        except (ValueError, json.JSONDecodeError) as error:
             response = {"ok": False, "error": str(error)}
         except asyncio.CancelledError:
+            writer.close()
             raise
         except Exception as error:
             LOGGER.warning(
@@ -1193,10 +1276,7 @@ class LocalObservabilityServer:
             )
             response = {"ok": False, "error": "runtime status is unavailable"}
         try:
-            encoded = json.dumps(
-                response, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8") + b"\n"
-            writer.write(encoded)
+            writer.write(_encode_response(response))
             await writer.drain()
         except (ConnectionError, BrokenPipeError):
             pass

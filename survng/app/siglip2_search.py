@@ -269,7 +269,9 @@ class Siglip2Tokenizer:
         from tokenizers import Tokenizer
         from tokenizers import normalizers
 
-        tokenizer = Tokenizer.from_file(str(path))
+        vocabulary = path.read_bytes()
+        self.vocabulary_digest = hashlib.sha256(vocabulary).hexdigest()
+        tokenizer = Tokenizer.from_buffer(vocabulary)
         current = tokenizer.normalizer
         tokenizer.normalizer = normalizers.Sequence(
             [normalizers.Lowercase()] if current is None else [normalizers.Lowercase(), current]

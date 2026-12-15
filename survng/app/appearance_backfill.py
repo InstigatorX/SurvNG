@@ -23,9 +23,13 @@ from .main_database import (
     connect_main_database,
     mark_startup_recovered,
     stamp_startup_recovery,
+    startup_event_links_intact,
+    startup_recovery_guard,
     startup_recovery_pending,
 )
 from .media_storage import MediaStorageRegistry
+from .schema_bootstrap import schema_bootstrap
+from .schema_migrations import preflight_schema
 
 
 LOGGER = logging.getLogger(__name__)
@@ -81,7 +85,8 @@ class DeferredAppearanceBackfill:
         return connection
 
     def _init_db(self) -> None:
-        with self._connect() as connection:
+        with schema_bootstrap(self.database_path), self._connect() as connection:
+            preflight_schema(connection, "main", projection=True)
             connection.execute(
                 """
                 create table if not exists appearance_backfill_jobs (
@@ -101,6 +106,12 @@ class DeferredAppearanceBackfill:
             connection.execute(
                 "create index if not exists idx_appearance_backfill_ready on appearance_backfill_jobs(state, available_at)"
             )
+            # status() reads the newest job on every Health poll; without this
+            # index SQLite sorts the whole table (93k jobs: ~120 ms) each time.
+            connection.execute(
+                "create index if not exists idx_appearance_backfill_updated "
+                "on appearance_backfill_jobs(updated_at)"
+            )
             columns = {row[1] for row in connection.execute("pragma table_info(appearance_backfill_jobs)")}
             if "scene_backfill_version" not in columns:
                 connection.execute("alter table appearance_backfill_jobs add column scene_backfill_version integer not null default 1")
@@ -118,32 +129,57 @@ class DeferredAppearanceBackfill:
                 connection, "appearance_backfill", self.database_path,
             )
             if recover:
+                check_file = startup_recovery_guard("appearance_backfill", self.database_path)
                 connection.execute(
                     "update appearance_backfill_jobs set state = 'queued', "
                     "reason = 'resumed after restart' where state = 'running'"
                 )
-                bounds = connection.execute(
-                    "select min(event_id), max(event_id) from appearance_backfill_jobs"
-                ).fetchone()
         if not recover:
             return
-        # Orphans are legacy rows from before the cascading foreign key. The
-        # whole-table check runs in short event-id windows.
-        if bounds[0] is not None:
-            low = int(bounds[0])
-            while low <= int(bounds[1]):
-                high = low + ORPHAN_JOB_BATCH_EVENTS - 1
-                with self._connect() as connection:
-                    connection.execute(
-                        "delete from appearance_backfill_jobs where event_id between ? and ? "
-                        "and not exists (select 1 from events "
-                        "where events.id = appearance_backfill_jobs.event_id)",
-                        (low, high),
-                    )
-                low = high + 1
+        check_file()
+        self._repair_orphan_jobs()
         with self._connect() as connection:
+            check_file()
             stamp_startup_recovery(connection, "appearance_backfill")
         mark_startup_recovered("appearance_backfill", self.database_path)
+
+    def _repair_orphan_jobs(self) -> None:
+        """Check legacy links after the interrupted-job writer has committed."""
+        with self._connect() as connection:
+            if not connection.execute(
+                "select 1 from appearance_backfill_jobs where event_id is not null limit 1"
+            ).fetchone():
+                return
+        if startup_event_links_intact(self._connect, self.database_path, "appearance_backfill"):
+            return
+        with self._connect() as connection:
+            # Both keys are rowids in the normal schema. EXCEPT can walk their
+            # covering indexes once, without reading every event's objects_json.
+            # Projection-only databases may have a bare events(id) table.
+            if not connection.execute(
+                "select event_id from appearance_backfill_jobs where event_id is not null "
+                "except select id from events limit 1"
+            ).fetchone():
+                return
+            low, last = connection.execute(
+                "select (select event_id from appearance_backfill_jobs "
+                "where event_id is not null order by event_id limit 1), "
+                "(select event_id from appearance_backfill_jobs order by event_id desc limit 1)"
+            ).fetchone()
+        while low is not None and low <= last:
+            high = min(last, low + ORPHAN_JOB_BATCH_EVENTS - 1)
+            with self._connect() as connection:
+                connection.execute(
+                    "delete from appearance_backfill_jobs where event_id between ? and ? "
+                    "and not exists (select 1 from events "
+                    "where events.id = appearance_backfill_jobs.event_id)",
+                    (low, high),
+                )
+                following = connection.execute(
+                    "select event_id from appearance_backfill_jobs where event_id>? order by event_id limit 1",
+                    (high,),
+                ).fetchone()
+                low = following[0] if following is not None else None
 
     def _requeue_stalled_jobs(self) -> int:
         """Re-queue jobs left running by a worker that died or was replaced.

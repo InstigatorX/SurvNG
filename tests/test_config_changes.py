@@ -15,6 +15,7 @@ from survng.app.config_changes import (
     actor_from_scope,
     describe_changes,
 )
+from survng.app.config_secrets import SECRET_PLACEHOLDER
 from survng.app.config_routes import ConfigRouteDependencies, create_config_router
 from survng.app.security import required_api_scope
 
@@ -62,6 +63,22 @@ def test_changes_are_labelled_by_camera_name_and_redacted() -> None:
     flat = repr(changes)
     for secret in ("old-secret", "new-secret", "camera-secret"):
         assert secret not in flat
+    # The editor's round-trip placeholder is never shown as a value.
+    assert SECRET_PLACEHOLDER not in flat
+    assert url["before"] == "rtsp://admin:***@10.0.0.4/main"
+    assert url["after"] == "rtsp://admin:***@10.0.0.4/main?token=***"
+
+
+def test_long_url_never_shows_a_truncated_placeholder() -> None:
+    before = _config()
+    after = before.model_copy(deep=True)
+    after.cameras[0].stream_url = "rtsp://admin:camera-secret@10.0.0.4/" + "p" * 70 + "?password=a&token=b"
+
+    changes = describe_changes(before.model_dump(mode="json"), after.model_dump(mode="json"))
+
+    url = next(change for change in changes if change["label"] == "Driveway › Stream URL")
+    assert len(url["after"]) <= 120
+    assert "__SURVNG" not in repr(changes)
 
 
 def test_added_removed_and_reordered_cameras() -> None:

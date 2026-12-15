@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { CircleAlert, History, Pause, Play, RefreshCcw, ScanFace, X } from "lucide-react";
 import { fetch } from "../shared/api.js";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
+import { SettingsCard } from "./SettingsCard.jsx";
 
 const STATUS_REFRESH_MS = 5000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -162,10 +163,13 @@ export function FaceCaptureSettings({ config, updateConfig }) {
   }
 
   const number = (key, fallback) => detector[key] ?? fallback;
-  return <details className="detection-settings-card detection-feature-card wide-card face-capture-card" open>
-    <summary><span className="detection-settings-card-icon"><ScanFace size={18} /></span><span><strong>Face capture</strong><small>Keep each person's best faces from recorded person events, in the background.</small></span></summary>
-    <div className="detection-feature-body detection-field-grid">
-      <label className="compact-toggle"><input type="checkbox" checked={detector.face_capture_enabled ?? false} onChange={(event) => updateConfig(["detector", "face_capture_enabled"], event.target.checked)} /><span>Face capture enabled</span></label>
+  return <SettingsCard
+    icon={ScanFace}
+    title="Face capture"
+    className="face-capture-card"
+    aside={<label className="check-field"><input type="checkbox" checked={detector.face_capture_enabled ?? false} onChange={(event) => updateConfig(["detector", "face_capture_enabled"], event.target.checked)} aria-label="Face capture enabled" /> Enabled</label>}
+  >
+    <div className="detection-field-grid">
       <label>Minimum face quality<input type="number" min="0" max="40" step="0.5" value={number("face_capture_min_norm", 13)} onChange={(event) => updateConfig(["detector", "face_capture_min_norm"], Number(event.target.value))} /><small>AdaFace quality score; real faces measured 13–19 here, backs of heads and leaves 9–12. Default 13.</small></label>
       <label>Minimum face size (px)<input type="number" min="16" max="1024" step="1" value={number("face_capture_min_size", 48)} onChange={(event) => updateConfig(["detector", "face_capture_min_size"], Number(event.target.value))} /></label>
       <label>Faces kept per person<input type="number" min="1" max="16" step="1" value={number("face_capture_faces_per_track", 3)} onChange={(event) => updateConfig(["detector", "face_capture_faces_per_track"], Number(event.target.value))} /></label>
@@ -181,13 +185,13 @@ export function FaceCaptureSettings({ config, updateConfig }) {
         {status.last_error ? <><br /><CircleAlert size={13} /> {status.last_error}</> : null}
       </p> : !error ? <p className="settings-help">Loading face capture status…</p> : null}
     </div>
-    <section className="face-capture-seed">
-      <h4>Process previous incidents</h4>
+    <section className="face-capture-seed settings-group">
+      <h4 className="settings-group-title">Process previous incidents</h4>
       {actionError ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {actionError}</p> : null}
       {activeSeed
         ? <SeedProgress seed={activeSeed} cameras={status?.cameras} busy={busy} onAction={(id, action) => void post(`/api/face-capture/seeds/${id}/${action}`)} />
         : <SeedForm status={status} busy={busy} onStart={(body) => void post("/api/face-capture/seeds", body)} />}
       <SeedHistory seeds={status?.seeds} cameras={status?.cameras} />
     </section>
-  </details>;
+  </SettingsCard>;
 }

@@ -1,0 +1,48 @@
+.incident-priority-dialog {
+  width: min(34rem, calc(100% - 2rem));
+  max-height: 85dvh;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 1rem;
+  color: var(--text);
+  background: var(--panel-solid);
+}
+.incident-priority-dialog::backdrop { background: rgb(0 0 0 / .65); }
+.incident-priority-dialog header, .priority-rule-actions, .priority-rule-list li, .priority-filter > div:first-child {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+}
+.incident-priority-dialog header, .priority-rule-list li, .priority-filter > div:first-child { justify-content: space-between; }
+.incident-priority-dialog h2 { margin: 0; font-size: var(--text-lg); }
+.incident-priority-dialog fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+.priority-rule-fields { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; margin-block: 1rem; }
+.priority-rule-fields label, .priority-rule-list small { display: grid; gap: .25rem; }
+.priority-rule-fields :is(input, select) { min-width: 0; width: 100%; }
+.incident-priority-dialog .priority-targets { max-height: 32dvh; overflow-y: auto; margin-bottom: 1rem; }
+.priority-zone-search { display: grid; gap: .25rem; margin-bottom: .5rem; }
+.priority-targets label { display: flex; align-items: center; gap: .5rem; padding: .25rem; }
+.priority-targets input { width: 1.1rem; min-height: 0; height: 1.1rem; }
+.priority-rule-actions { flex-wrap: wrap; margin-top: .5rem; }
+.priority-rule-list { list-style: none; padding: 0; }
+.priority-rule-list li { padding: .5rem 0; border-bottom: 1px solid var(--line); }
+.priority-rule-list small { margin-top: .2rem; }
+.priority-filter > div:first-child { margin-bottom: .25rem; font-size: var(--text-sm); }
+.priority-filter > div:first-child button { min-height: 24px; padding: 0 6px; font-size: var(--text-xs); }
+.priority-filter .incident-filter-toggle.priority-levels.incident-filter-segments { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.priority-filter .priority-levels button { padding-inline: .25rem; }
+.priority-filter .priority-levels button.active { color: var(--active-ink); background: var(--active); }
+.incident-priority-badge {
+  pointer-events: auto;
+  min-height: 22px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid rgb(255 255 255 / .28);
+  background: #343c45;
+  color: #fff;
+  font-size: var(--text-2xs);
+  font-weight: 650;
+}
+.incident-priority-badge.priority-high { background: #893829; }
+.incident-priority-badge.priority-low { background: #304658; }
+.incident-priority-badge:focus-visible { outline: 2px solid currentColor; }

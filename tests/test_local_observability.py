@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import stat
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -400,6 +402,76 @@ def test_owner_only_socket_serves_status_and_is_removed(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
+def test_blocked_status_provider_does_not_fill_the_executor(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("survng.app.local_observability.DEFAULT_IO_TIMEOUT_SECONDS", 0.1)
+
+    async def exercise() -> None:
+        path = tmp_path / "runtime" / "status.sock"
+        release = threading.Event()
+        calls = []
+
+        def blocked():
+            calls.append(1)
+            assert release.wait(3)
+            return {"released": True}
+
+        async def sample():
+            reader, writer = await asyncio.open_unix_connection(str(path))
+            try:
+                writer.write(b'{"command":"status","version":1}\n')
+                await writer.drain()
+                return json.loads(await asyncio.wait_for(reader.readline(), 1))
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = LocalObservabilityServer(blocked, path)
+        await server.start()
+        try:
+            replies = await asyncio.gather(*(sample() for _ in range(16)))
+            assert all(not reply["ok"] and reply["error"] for reply in replies)
+            assert len(calls) == 2
+            # Client timeouts cannot release a thread still using its manager.
+            assert not (await sample())["ok"]
+            assert len(calls) == 2
+            release.set()
+            async with asyncio.timeout(1):
+                while server._status_tasks:
+                    await asyncio.sleep(0.01)
+            assert (await sample())["status"]["released"]
+            assert len(calls) == 3
+        finally:
+            release.set()
+            await server.stop()
+        assert not server._clients
+
+    asyncio.run(exercise())
+
+
+def test_cancelled_status_does_not_begin_after_waiting_in_executor(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release = threading.Event()
+        occupied = loop.run_in_executor(None, release.wait, 2)
+        provider = Mock(return_value={})
+        server = LocalObservabilityServer(provider, tmp_path / "status.sock")
+        try:
+            request = asyncio.create_task(server._read_status())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert len(server._status_tasks) == 1
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+        finally:
+            release.set()
+            await occupied
+        await asyncio.gather(*server._status_tasks)
+        provider.assert_not_called()
+
+    asyncio.run(exercise())
+
+
 def test_cli_status_prints_json(monkeypatch, capsys) -> None:
     monkeypatch.setattr(
         ctl,
@@ -412,6 +484,35 @@ def test_cli_status_prints_json(monkeypatch, capsys) -> None:
         "schema_version": 1,
         "process": {"stopping": False},
     }
+
+
+def test_cli_default_socket_prefers_env_then_existing_service_socket(tmp_path: Path, monkeypatch) -> None:
+    service_socket = tmp_path / "run-survng" / "observability.sock"
+    monkeypatch.setattr(ctl, "SERVICE_SOCKET_PATH", str(service_socket))
+    monkeypatch.setattr(ctl.os, "geteuid", lambda: 1000)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+    monkeypatch.setenv("SURVNG_OBSERVABILITY_SOCKET", str(tmp_path / "configured.sock"))
+    assert ctl.default_socket_path() == tmp_path / "configured.sock"
+
+    monkeypatch.delenv("SURVNG_OBSERVABILITY_SOCKET")
+    # Service socket absent: the caller's development location.
+    assert ctl.default_socket_path() == tmp_path / "xdg" / "survng" / "observability.sock"
+
+    # The service user (any non-root euid) finds the unit's socket when it exists.
+    service_socket.parent.mkdir()
+    service_socket.touch()
+    assert ctl.default_socket_path() == service_socket
+
+    # A path that cannot be examined falls back instead of raising.
+    blocker = tmp_path / "not-a-directory"
+    blocker.touch()
+    monkeypatch.setattr(ctl, "SERVICE_SOCKET_PATH", str(blocker / "observability.sock"))
+    monkeypatch.delenv("XDG_RUNTIME_DIR")
+    assert ctl.default_socket_path() == Path("/tmp/survng-1000/observability.sock")
+
+    # Root keeps the service path even before the server has created it.
+    monkeypatch.setattr(ctl.os, "geteuid", lambda: 0)
+    assert ctl.default_socket_path() == blocker / "observability.sock"
 
 
 def test_server_refuses_insecure_parent_directory(tmp_path: Path) -> None:

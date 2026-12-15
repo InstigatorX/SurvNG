@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,7 +39,7 @@ class RunnerCachePolicyTest(unittest.TestCase):
                     self.assertIn("image prune -f --filter until=168h", calls)
 
     def test_ci_and_scheduled_maintenance_use_cache_safe_modes(self):
-        for name in ("ci.yml", "docker-publish.yml"):
+        for name in ("ci.yml", "docker-publish-v3.yml"):
             text = (ROOT / ".github/workflows" / name).read_text()
             self.assertIn("cleanup.sh --publish", text)
             self.assertNotIn("cleanup.sh --standard", text)
@@ -45,8 +47,17 @@ class RunnerCachePolicyTest(unittest.TestCase):
         text = (ROOT / ".github/workflows/runner-maintenance.yml").read_text()
         self.assertIn("default: light", text)
         self.assertIn("inputs.mode || 'light'", text)
-        publish = (ROOT / ".github/workflows/docker-publish.yml").read_text()
-        self.assertNotIn('docker rmi "${primary}"', publish)
+        publish = (ROOT / ".github/workflows/docker-publish-v3.yml").read_text()
+        self.assertNotIn("docker rmi", publish)
+
+    def test_packages_are_published_only_from_the_v3_branch(self):
+        workflow = ROOT / ".github/workflows/docker-publish-v3.yml"
+        job = yaml.safe_load(workflow.read_text())["jobs"]["publish"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/v3.0'")
+        self.assertCountEqual(
+            [(item["target"], item["tag"]) for item in job["strategy"]["matrix"]["include"]],
+            [("runtime-intel", "v3.0-intel"), ("model-installer", "v3.0-model-installer")],
+        )
 
 
 if __name__ == "__main__":

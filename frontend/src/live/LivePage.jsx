@@ -30,7 +30,7 @@ import { focusedLiveCameraId, liveActivityQuickFilter, liveActivityQuickSelectio
 import { cameraCaptureConnectivity, cameraTileLiveState } from "../cameraConnectivity.mjs";
 import { liveFramingStyle } from "../liveFraming.mjs";
 import { FisheyeView } from "../shared/FisheyeView.jsx";
-import { focusLiveMosaicLayout, focusedLiveCameraId as validFocusCameraId } from "../liveFocusLayout.mjs";
+import { focusLiveFillLayout, focusedLiveCameraId as validFocusCameraId } from "../liveFocusLayout.mjs";
 import { detectionStatus, recordingStatus } from "../liveCameraStatus.mjs";
 import { createIncidentPageCache, encodeIncidentFilterValue, incidentDetailQuery, incidentThumbnailPageSize, incidentsNewestFirst, retainFocusedIncident } from "../incidentNavigation.mjs";
 import { appUrl, incidentRecordingContext, recordingsHref, fetch } from "../shared/api.js";
@@ -972,7 +972,7 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
     [liveCameraGridSize.height, liveCameraGridSize.width, visibleLiveCameras],
   );
   const liveFocusLayout = useMemo(
-    () => focusLiveMosaicLayout(visibleLiveCameras, liveCameraGridSize.width, liveCameraGridSize.height, focusCameraId, 4, liveCameraAspects[focusCameraId]),
+    () => focusLiveFillLayout(visibleLiveCameras, liveCameraGridSize.width, liveCameraGridSize.height, focusCameraId, 4, liveCameraAspects[focusCameraId]),
     [focusCameraId, liveCameraAspects, liveCameraGridSize.height, liveCameraGridSize.width, visibleLiveCameras],
   );
   const liveCameraLayoutById = useMemo(

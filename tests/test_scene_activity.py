@@ -173,9 +173,7 @@ def test_recorded_confirmation_acquires_whole_plan_despite_semantic_consensus():
     detector._read_recorded_frames=Mock(side_effect=lambda path,offsets,**kwargs:(
         {t:_DecodedRecordedFrame(frame(20+round((t-9)*10)),t,True) for t in offsets},1))
     detector._detect_objects=Mock(side_effect=lambda image,**kwargs:[detection(int(np.flatnonzero(image[25,:,0]>200)[0]))])
-    detector._enrich_selected_faces=lambda image,objects,**kwargs:objects
     detector._enrich_depth=lambda image,objects,*args,**kwargs:objects
-    detector._refine_face_evidence=Mock()
     offsets=(-1,-.5,0,.5,1)
     with patch("survng.app.motion_pipeline.object_detection._refinement_early_exit_ready",side_effect=AssertionError("semantic early exit forbidden")):
         result=detector._detect_with_budget(datetime.fromtimestamp(1000,timezone.utc),stages=(offsets,),

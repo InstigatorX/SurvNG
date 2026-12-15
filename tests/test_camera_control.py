@@ -4,12 +4,17 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
 
 from survng.app.camera_control import CameraControlService
+from survng.app.camera_api_routes import (
+    CameraApiDependencies, CameraFeatureState, create_camera_api_router,
+)
 from survng.app.camera_lifecycle import DetectionShutdownIncomplete
 from survng.app.config import AppConfig, CameraConfig
+from survng.app.manager_access import ManagerAccessCoordinator
 
 
 def control_service(
@@ -184,6 +189,65 @@ class CameraControlServiceTest(unittest.TestCase):
             recording.set_camera_enabled.assert_called_with("gate", False)
             mqtt.publish_camera_state.assert_called_once_with("gate", False)
 
+    def test_worker_callback_reads_off_without_waiting_for_its_own_join(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, ThreadPoolExecutor(2) as pool:
+            controls, worker, *_ = control_service(Path(tmpdir) / "state.json")
+
+            def join_worker(_enabled):
+                callback = pool.submit(controls.detection_enabled, "gate")
+                self.assertFalse(callback.result(timeout=0.5))
+
+            worker.set_detection_enabled.side_effect = join_worker
+            self.assertTrue(controls.set_detection("gate", False))
+
+    def test_pending_enable_is_not_visible_to_callbacks_before_admission(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            controls, worker, *_ = control_service(Path(tmpdir) / "state.json")
+            controls.set_detection("gate", False)
+            worker.set_detection_enabled.side_effect = lambda _: self.assertFalse(
+                controls.detection_enabled("gate")
+            )
+            self.assertTrue(controls.set_detection("gate", True))
+            self.assertTrue(controls.detection_enabled("gate"))
+
+    def test_camera_routes_keep_status_available_and_manager_leased_through_stop(self) -> None:
+        for feature in ("detection", "recording"):
+            with self.subTest(feature=feature), tempfile.TemporaryDirectory() as tmpdir, ThreadPoolExecutor(2) as pool:
+                controls, worker, recorder, *_ = control_service(Path(tmpdir) / "state.json")
+                access = ManagerAccessCoordinator()
+                lock = threading.RLock()
+                routes = create_camera_api_router(CameraApiDependencies(lambda: controls, lock, access))
+                entered, release = threading.Event(), threading.Event()
+
+                def block(*args):
+                    entered.set()
+                    assert release.wait(2)
+
+                worker.set_detection_enabled.side_effect = block
+                recorder.set_camera_enabled.side_effect = block
+                route = routes.handlers[f"set_camera_{feature}"]
+                command = pool.submit(route, "gate", CameraFeatureState(enabled=False))
+
+                def read_status():
+                    with access.lease(lock, lambda: controls) as active:
+                        return (
+                            active.camera_enabled("gate"),
+                            active.recording_enabled("gate"),
+                            active.detection_enabled("gate"),
+                        )
+
+                try:
+                    self.assertTrue(entered.wait(1))
+                    self.assertEqual(pool.submit(read_status).result(timeout=0.5), (
+                        True, feature != "recording", feature != "detection",
+                    ))
+                    self.assertEqual(access.active_leases(controls), 1)
+                    self.assertFalse(access.wait_idle(controls, 0))
+                finally:
+                    release.set()
+                self.assertTrue(command.result(timeout=1)["ok"])
+                self.assertTrue(access.wait_idle(controls, 0))
+
     def test_quiesce_waits_for_inflight_transaction_and_rejects_late_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             controls, worker, _recording, _fleet, _mqtt = control_service(
@@ -204,8 +268,9 @@ class CameraControlServiceTest(unittest.TestCase):
             command.start()
             self.assertTrue(entered.wait(1.0))
             quiesced = threading.Event()
+            transfers = []
             shutdown = threading.Thread(
-                target=lambda: (controls.quiesce(), quiesced.set()),
+                target=lambda: (transfers.append(controls.quiesce()), quiesced.set()),
             )
             shutdown.start()
             time.sleep(0.02)
@@ -217,6 +282,10 @@ class CameraControlServiceTest(unittest.TestCase):
             self.assertTrue(quiesced.is_set())
             self.assertFalse(controls.set_detection("gate", True))
             self.assertEqual(worker.set_detection_enabled.call_count, 1)
+            self.assertEqual(transfers, [controls.snapshot()])
+            self.assertEqual(transfers[0]["detection_enabled"], {"gate": False})
+            transfers[0]["detection_enabled"]["gate"] = True
+            self.assertFalse(controls.snapshot()["detection_enabled"]["gate"])
 
     def test_recorder_reconfiguration_serializes_recording_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

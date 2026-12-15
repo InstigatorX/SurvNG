@@ -2,6 +2,8 @@
 // and System review state into the "Needs attention" queue and the camera
 // table. Pure functions so ordering and wording are unit tested.
 
+import { SECRET_PLACEHOLDER } from "./shared/constants.js";
+
 const SEVERITY_ORDER = { critical: 0, warning: 1, info: 2 };
 
 function finite(value) {
@@ -211,13 +213,28 @@ export function formatRelativeTime(value, now = Date.now()) {
   return new Date(at).toLocaleDateString();
 }
 
+// Older change-log entries stored the editor's secret placeholder in masked
+// URLs, sometimes cut by the 120-character limit ("__SURVNG_SECRET_S…").
+// Show both as *** like current entries.
+function hideSecretPlaceholder(value) {
+  if (typeof value !== "string") return value;
+  const text = value.replaceAll(SECRET_PLACEHOLDER, "***");
+  if (!text.endsWith("…")) return text;
+  const body = text.slice(0, -1);
+  for (let length = SECRET_PLACEHOLDER.length - 1; length >= 3; length -= 1) {
+    if (body.endsWith(SECRET_PLACEHOLDER.slice(0, length))) return `${body.slice(0, -length)}***…`;
+  }
+  return text;
+}
+
 /** One row per saved change set for the Overview's "Recently changed" panel. */
 export function recentChangeRows(entries = [], now = Date.now(), limit = 5) {
   return (Array.isArray(entries) ? entries : [])
     .filter((entry) => Array.isArray(entry?.changes) && entry.changes.length)
     .slice(0, limit)
     .map((entry) => {
-      const [first] = entry.changes;
+      const [raw] = entry.changes;
+      const first = { ...raw, before: hideSecretPlaceholder(raw.before), after: hideSecretPlaceholder(raw.after) };
       const extra = entry.changes.length - 1 + Number(entry.more || 0);
       const values = first.kind === "added" && first.before === "not set"
         ? first.after === "added" ? "added" : first.after

@@ -13,12 +13,13 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, HTTPException, Body, Request
+from fastapi import APIRouter, HTTPException, Body, Query, Request
 from .event_store.scenes import SceneConflict, filter_values
 from .image_cache import image_version, revalidated_image_response
 from .incident_utils import snapshot_media_type
+from .incident_priority_routes import IncidentPriority, register_priority_rule_routes
 
-from .audit_ai import motion_audit_interpretation
+from .audit_ai import ai_provider_configured, motion_audit_interpretation
 from .cross_camera_trace import build_cross_camera_trace
 from .incident_presenter import (
     _event_row,
@@ -29,9 +30,15 @@ from .incident_utils import (
     event_snapshot_path,
 )
 from .identity_projection import apply_incident_identities
+from .incident_title_images import IncidentEvidenceLoader, cross_camera_frames, title_frame_path
 from .incident_titles import IncidentTitleGenerator
+from .incident_ai_review import IncidentAIReviews
 from .manager import AppManager
 from .manager_access import ManagerAccessCoordinator, manager_generation_lease
+
+# Object class filter values per search: each is a sizeable SQL clause, and
+# past a few hundred SQLite refuses the query (a classifier has at most 64 classes).
+MAX_OBJECT_CLASS_VALUES = 128
 
 
 LOGGER = logging.getLogger(__name__)
@@ -162,6 +169,12 @@ def _person_ids(value: int | str) -> set[int]:
     return ids
 
 
+# Activity covers two 30-day periods at most; the row cap bounds the payload
+# (about 60 bytes an incident) on very busy sites.
+ACTIVITY_MAX_DAYS = 62
+ACTIVITY_MAX_INCIDENTS = 60000
+
+
 def _local_day_start(day: str, time_zone: str) -> tuple[datetime, str]:
     try:
         selected_zone = ZoneInfo(time_zone)
@@ -178,6 +191,42 @@ def _local_day_start(day: str, time_zone: str) -> tuple[datetime, str]:
         selected_date = datetime.now(selected_zone).date()
         day = selected_date.isoformat()
     return datetime.combine(selected_date, datetime.min.time(), selected_zone), day
+
+
+MAX_INCIDENT_RANGE_DAYS = 31
+# Incidents scanned for the people who appear in them. Past this the list of
+# people is not narrowed: every named person stays offered.
+PEOPLE_FACET_SCAN_LIMIT = 2000
+
+
+def _local_window(day: str, start_day: str, end_day: str, time_zone: str) -> tuple[datetime, datetime, str, str]:
+    """The local days asked for: one day, or start_day through end_day inclusive.
+
+    Returns the window's start and end (exclusive) and its first and last day.
+    """
+    if not start_day and not end_day:
+        day_start, day = _local_day_start(day, time_zone)
+        return day_start, day_start + timedelta(days=1), day, day
+    first, first_day = _local_day_start(start_day or end_day, time_zone)
+    last, last_day = _local_day_start(end_day or start_day, time_zone)
+    if last < first:
+        raise HTTPException(status_code=422, detail="start_day must not be after end_day")
+    if (last.date() - first.date()).days + 1 > MAX_INCIDENT_RANGE_DAYS:
+        raise HTTPException(status_code=422, detail=f"a range covers at most {MAX_INCIDENT_RANGE_DAYS} days")
+    # The day after, at its own midnight: a daylight-saving change keeps its hours.
+    after = datetime.combine(last.date() + timedelta(days=1), datetime.min.time(), last.tzinfo)
+    return first, after, first_day, last_day
+
+
+def _day_counts(epochs: list[float], window_start: datetime) -> dict[str, int]:
+    """Incidents per local day, by the day each starts (or the window's first day)."""
+    zone = window_start.tzinfo
+    first = window_start.timestamp()
+    counts: dict[str, int] = {}
+    for epoch in epochs:
+        key = datetime.fromtimestamp(max(epoch, first), zone).date().isoformat()
+        counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items(), reverse=True))
 
 
 class IncidentQueryService:
@@ -209,11 +258,12 @@ class IncidentQueryService:
         gap_seconds: int,
         event_type: str,
         camera_id: str = "",
+        priority: str = "",
         object_label: str = "",
         zone: str = "",
     ) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
         page = manager.events.list_scene_incident_cards(limit=limit+1, offset=offset,
-            event_type=event_type, camera_id=camera_id, object_label=object_label, zone=zone)
+            event_type=event_type, camera_id=camera_id, object_label=object_label, zone=zone, priority=priority)
         # Facets are scalar metadata; unmatched frame histories are never hydrated.
         facets = manager.events.scene_incident_facets()
         return page[:limit], len(page)>limit, [facets]
@@ -348,6 +398,7 @@ class IncidentQueryService:
         *,
         event_type: str = "object",
         camera_id: str = "",
+        priority: str = "",
         object_label: str = "",
         zone: str = "",
         limit: int = 18,
@@ -366,6 +417,7 @@ class IncidentQueryService:
             camera_id=camera_id,
             object_label=object_label,
             zone=zone,
+            priority=priority,
         )
         facets = {
             "camera_ids": sorted(
@@ -443,6 +495,7 @@ class IncidentQueryService:
         day: str = "",
         time_zone: str = "America/New_York",
         camera_id: str = "",
+        priority: str = "",
         event_type: str = "motion",
         object_label: str = "",
         zone: str = "",
@@ -453,18 +506,31 @@ class IncidentQueryService:
         min_confidence: float = 0.0,
         compact: bool = False,
         review: str = "",
+        object_class: str = "",
+        start_day: str = "",
+        end_day: str = "",
     ) -> dict[str, Any]:
         if review not in {"", "all", "reviewed", "unreviewed"}:
             raise HTTPException(status_code=422, detail="review must be reviewed, unreviewed or all")
-        day_start, day = _local_day_start(day, time_zone)
-        day_end = day_start + timedelta(days=1)
+        day_start, day_end, first_day, day = _local_window(day, start_day, end_day, time_zone)
+        # A range of one day still answers as a range, with its count.
+        ranged = bool(start_day or end_day)
         bounds = {"start_epoch":day_start.timestamp(), "end_epoch":day_end.timestamp()}
-        facets = manager.events.scene_incident_facets(**bounds)
         filters = {**bounds, "event_type":event_type, "camera_id":camera_id, "object_label":object_label, "zone":zone}
+        if priority:
+            filters["priority"] = priority
         if math.isfinite(min_confidence) and min_confidence > 0:
             filters["min_confidence"] = min(float(min_confidence), 1.0)
         if review in {"reviewed", "unreviewed"}:
             filters["review"] = review
+        if object_class:
+            # classifier:class, several separated by commas (any matches). Each
+            # value is a sizeable SQL clause: past a few hundred SQLite refuses
+            # the query, so the list is bounded (a classifier has at most 64 classes).
+            if len(filter_values(object_class)) > MAX_OBJECT_CLASS_VALUES:
+                raise HTTPException(status_code=422, detail=f"at most {MAX_OBJECT_CLASS_VALUES} object_class values")
+            filters["object_class"] = object_class
+        facets = manager.events.scene_incident_facets(**bounds, camera_id=camera_id, object_label=object_label, object_class=filters.get("object_class", ""))
         # One id, or several separated by commas; an incident with any of them matches.
         selected_person_id = _person_ids(person_id)
         bounded_limit = max(1, min(limit, 100))
@@ -473,6 +539,7 @@ class IncidentQueryService:
             # Face evidence may be supplied by a separate store. Scan bounded
             # ID-only pages and hydrate only the selected matching incidents.
             selected = []
+            starts: list[float] = []
             total = cursor = 0
             while True:
                 batch = manager.events.list_scene_incidents(**filters,limit=100,offset=cursor,summary_only=True)
@@ -481,6 +548,8 @@ class IncidentQueryService:
                     if bounded_offset<=total<bounded_offset+bounded_limit:
                         selected.append(match["id"])
                     total += 1
+                    if ranged:
+                        starts.append(float(match.get("start_epoch") or day_start.timestamp()))
                 if len(batch)<100:
                     break
                 cursor += len(batch)
@@ -492,6 +561,8 @@ class IncidentQueryService:
         else:
             total = manager.events.count_scene_incidents(**filters)
             page_summaries = manager.events.list_scene_incident_cards(**filters,limit=bounded_limit,offset=bounded_offset)
+            # Per-day counts head each day of a range; the first page carries them.
+            starts = manager.events.scene_incident_start_epochs(**filters) if ranged and bounded_offset == 0 else []
         items = _with_image_versions(manager, _with_speech(manager, [_incident_list_payload(item) for item in page_summaries]))
         if compact:
             # A picture gallery shows the cover, labels and time. The per-event
@@ -499,17 +570,69 @@ class IncidentQueryService:
             # event_ids still says which events belong.
             for item in items:
                 item.pop("events", None)
-        return {
+        result = {
             "items": items,
             "total": total,
             "limit": bounded_limit,
             "offset": bounded_offset,
             "day": day,
+            "start_day": first_day,
+            "end_day": day,
             "time_zone": time_zone,
             "start_at": day_start.astimezone(timezone.utc).isoformat(),
             "end_at": day_end.astimezone(timezone.utc).isoformat(),
             "facets": facets,
         }
+        if ranged and (bounded_offset == 0 or selected_person_id):
+            result["day_counts"] = _day_counts(starts, day_start)
+        return result
+
+    @staticmethod
+    def people_facet(
+        manager: AppManager,
+        *,
+        day: str = "",
+        start_day: str = "",
+        end_day: str = "",
+        time_zone: str = "America/New_York",
+        camera_id: str = "",
+        priority: str = "",
+        object_label: str = "",
+        object_class: str = "",
+    ) -> dict[str, Any]:
+        """Named people seen in the window's incidents with these cameras, labels and classes.
+
+        Uses the same face evidence as the person filter, so every person
+        offered matches at least one incident. complete is false when the window
+        holds more incidents than are scanned; then person_ids is partial.
+        """
+        day_start, day_end, first_day, last_day = _local_window(day, start_day, end_day, time_zone)
+        if len(filter_values(object_class)) > MAX_OBJECT_CLASS_VALUES:
+            raise HTTPException(status_code=422, detail=f"at most {MAX_OBJECT_CLASS_VALUES} object_class values")
+        filters = {"start_epoch": day_start.timestamp(), "end_epoch": day_end.timestamp(),
+                   "camera_id": camera_id, "object_label": object_label, "object_class": object_class}
+        if priority:
+            filters["priority"] = priority
+        people: set[int] = set()
+        cursor = 0
+        complete = True
+        while True:
+            batch = manager.events.list_scene_incidents(**filters, limit=100, offset=cursor, summary_only=True)
+            event_ids = [int(event["id"]) for incident in batch for event in incident.get("events", [])
+                         if str(event.get("id", "")).isdigit()]
+            if event_ids:
+                people.update(int(observation.get("person_id") or 0)
+                              for observation in manager.face_identity_observations(event_ids))
+            cursor += len(batch)
+            if len(batch) < 100:
+                break
+            if cursor >= PEOPLE_FACET_SCAN_LIMIT:
+                # Incomplete only if there is more to see.
+                complete = not manager.events.list_scene_incidents(**filters, limit=1, offset=cursor, summary_only=True)
+                break
+        people.discard(0)
+        return {"person_ids": sorted(people), "complete": complete,
+                "start_day": first_day, "end_day": last_day, "time_zone": time_zone}
 
     @staticmethod
     def review_queue(
@@ -518,6 +641,7 @@ class IncidentQueryService:
         day: str = "",
         time_zone: str = "America/New_York",
         camera_id: str = "",
+        priority: str = "",
         event_type: str = "object",
         object_label: str = "",
         zone: str = "",
@@ -529,8 +653,38 @@ class IncidentQueryService:
         day_end = day_start + timedelta(days=1)
         queue = manager.events.incident_review_queue(
             start_epoch=day_start.timestamp(), end_epoch=day_end.timestamp(), camera_id=camera_id,
-            event_type=event_type, object_label=object_label, zone=zone)
+            event_type=event_type, object_label=object_label, zone=zone, priority=priority)
         return {**queue, "day": day, "time_zone": time_zone}
+
+    @staticmethod
+    def activity(manager: AppManager, *, days: int = 14, now: float | None = None) -> dict[str, Any]:
+        """Compact incident rows for the Activity dashboard's current and previous period.
+
+        The browser buckets them in the server's time zone, so ``days`` covers
+        both periods plus a day of slack for time-zone edges.
+        """
+        span = max(1, min(int(days), ACTIVITY_MAX_DAYS))
+        end = float(now if now is not None else datetime.now(timezone.utc).timestamp())
+        start = end - (span + 1) * 86400
+        digest = manager.events.scene_activity_digest(
+            start_epoch=start, end_epoch=end + 1, limit=ACTIVITY_MAX_INCIDENTS)
+        names: dict[str, dict[str, int]] = {"cameras": {}, "labels": {}, "zones": {}}
+
+        def indexes(kind: str, values: list[str]) -> list[int]:
+            table = names[kind]
+            return [table.setdefault(value, len(table)) for value in values]
+
+        # One row per incident: [start_epoch, reviewed, cameras, labels, zones],
+        # the last three as indexes into the name lists.
+        rows = [
+            [round(item["start_epoch"], 3), int(item["reviewed"]), indexes("cameras", item["cameras"]),
+             indexes("labels", item["labels"]), indexes("zones", item["zones"])]
+            for item in digest["incidents"]
+        ]
+        return {
+            "generated_at": end, "start_epoch": start, "end_epoch": end, "days": span,
+            "truncated": digest["truncated"], **{kind: list(table) for kind, table in names.items()}, "rows": rows,
+        }
 
     def resolve_event(
         self, manager: AppManager, event_id: int
@@ -702,6 +856,8 @@ def create_incident_query_router(
         ) as active_manager:
             return operation(active_manager)
 
+    register_priority_rule_routes(router, with_manager)
+
     @router.get("/api/events")
     def events(limit: int = 100) -> list[dict[str, Any]]:
         return with_manager(lambda active: service.events(active, limit))
@@ -734,12 +890,14 @@ def create_incident_query_router(
         limit: int = 18,
         offset: int = 0,
         gap_seconds: int = DEFAULT_INCIDENT_GAP_SECONDS,
+        priority: IncidentPriority | None = None,
     ) -> dict[str, Any]:
         return with_manager(
             lambda active: service.feed(
                 active,
                 event_type=event_type,
                 camera_id=camera_id,
+                priority=priority or "",
                 object_label=object_label,
                 zone=zone,
                 limit=limit,
@@ -775,13 +933,20 @@ def create_incident_query_router(
         min_confidence: float = 0.0,
         compact: bool = False,
         review: str = "",
+        object_class: str = "",
+        start_day: str = "",
+        end_day: str = "",
+        priority: IncidentPriority | None = None,
     ) -> dict[str, Any]:
         return with_manager(
             lambda active: service.search(
                 active,
                 day=day,
+                start_day=start_day,
+                end_day=end_day,
                 time_zone=time_zone,
                 camera_id=camera_id,
+                priority=priority or "",
                 event_type=event_type,
                 object_label=object_label,
                 zone=zone,
@@ -792,8 +957,24 @@ def create_incident_query_router(
                 min_confidence=min_confidence,
                 compact=compact,
                 review=review,
+                object_class=object_class,
             )
         )
+
+    @router.get("/api/incidents/people")
+    def incident_people(
+        day: str = "",
+        start_day: str = "",
+        end_day: str = "",
+        time_zone: str = "America/New_York",
+        camera_id: str = "",
+        object_label: str = "",
+        object_class: str = "",
+        priority: IncidentPriority | None = None,
+    ) -> dict[str, Any]:
+        return with_manager(lambda active: service.people_facet(
+            active, day=day, start_day=start_day, end_day=end_day, time_zone=time_zone,
+            camera_id=camera_id, priority=priority or "", object_label=object_label, object_class=object_class))
 
     @router.get("/api/incidents/review-queue")
     def incident_review_queue(
@@ -803,10 +984,15 @@ def create_incident_query_router(
         event_type: str = "object",
         object_label: str = "",
         zone: str = "",
+        priority: IncidentPriority | None = None,
     ) -> dict[str, Any]:
         return with_manager(lambda active: service.review_queue(
-            active, day=day, time_zone=time_zone, camera_id=camera_id,
+            active, day=day, time_zone=time_zone, camera_id=camera_id, priority=priority or "",
             event_type=event_type, object_label=object_label, zone=zone))
+
+    @router.get("/api/incidents/activity")
+    def incident_activity(days: int = 14) -> dict[str, Any]:
+        return with_manager(lambda active: service.activity(active, days=days))
 
     @router.get("/api/incidents/notification/{incident_id}")
     def notification_incident(incident_id: str) -> dict[str, Any]:
@@ -979,27 +1165,185 @@ def create_incident_query_router(
             return service.with_faces(active, [result])[0]
         return with_manager(correct)
 
-    titles = IncidentTitleGenerator()
+    def _object_class_tag(incident_id: str, object_id: str, classifier: str, class_key: str | None,
+                          revision: Any, clear: bool) -> dict[str, Any]:
+        from .object_classes.routes import tag_object_class
 
-    @router.get("/api/incidents/{incident_id}/title")
-    def incident_title(incident_id: str) -> dict[str, Any]:
-        # Opt-in provider wording. The incident page keeps its built-in title
-        # unless this returns status "ready"; it never waits on this route.
-        def snapshot(active):
-            ai = active.config.audit_ai
-            if not (ai.enabled and ai.incident_titles_enabled):
-                # Off by default: answer without building the incident payload.
-                return None, ai, {}
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+            raise HTTPException(status_code=422, detail="expected_revision is required")
+        if not isinstance(classifier, str) or not classifier:
+            raise HTTPException(status_code=422, detail="classifier is required")
+        if class_key is not None and not isinstance(class_key, str):
+            raise HTTPException(status_code=422, detail="class must be a class key or null")
+        def tag(active):
+            new_revision = tag_object_class(active, incident_id, object_id, classifier, class_key or None,
+                                            revision, clear=clear)
             incident = active.events.scene_incident(incident_id)
             if incident is None:
                 raise HTTPException(status_code=404, detail="incident was not found")
+            active.state_events.publish("incident", {
+                "incident_id": incident["id"], "revision": new_revision,
+                "updated": True, "reason": "operator_correction",
+            })
+            return service.with_faces(active, [incident])[0]
+        return with_manager(tag)
+
+    @router.post("/api/incidents/{incident_id}/objects/{object_id}/class")
+    def tag_object_class_route(incident_id: str, object_id: str, body: dict[str, Any] = Body(...)):
+        # {"classifier", "class": key | null ("Not any of these"), "expected_revision"}
+        if "class" not in body:
+            # A missing or misnamed field must not train "Not any of these".
+            raise HTTPException(status_code=422, detail="class is required: a class key, or null for Not any of these")
+        return _object_class_tag(incident_id, object_id, body.get("classifier"), body.get("class"),
+                                 body.get("expected_revision"), False)
+
+    @router.delete("/api/incidents/{incident_id}/objects/{object_id}/class")
+    def clear_object_class_route(incident_id: str, object_id: str, classifier: str = Query(...),
+                                 expected_revision: int = Query(..., ge=0)):
+        return _object_class_tag(incident_id, object_id, classifier, None, expected_revision, True)
+
+    def make_incident_image_loader(active, incident, names):
+        def locate(frame):
+            return with_manager(lambda current: title_frame_path(current, frame) if current is active else None)
+
+        def related(current):
+            if current is not active:
+                return None
+            anchor = incident.get("representative_event_id") or next(
+                (event["id"] for event in incident.get("events") or [] if event.get("id")), None)
+            if not anchor:
+                return None
+            try:
+                trace = service.cross_camera_trace(current, int(anchor), time_zone="UTC", limit=12)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+                return None  # The anchor can expire after the incident snapshot.
+            return cross_camera_frames(incident, trace, current.events.get)
+
+        return IncidentEvidenceLoader(incident, names, locate, lambda: with_manager(related))
+
+    # Generation throttles and in-flight results belong to the same database as
+    # the incident. A manager reload can replace the site's entire event store.
+    ai_store = None
+    titles = None
+    ai_reviews = None
+    ai_lock = threading.Lock()
+
+    def generators(store):
+        nonlocal ai_store, titles, ai_reviews
+        with ai_lock:
+            if store is not ai_store:
+                ai_store = store
+                titles = IncidentTitleGenerator()
+                ai_reviews = IncidentAIReviews()
+            return titles, ai_reviews
+
+    def stored_artifact(store, incident_id, kind):
+        version = store.scene_incident_version(incident_id)
+        if not version:
+            raise HTTPException(status_code=404, detail="incident was not found")
+        return version, store.incident_ai_artifact(version["id"], version["revision"], kind, True)
+
+    def artifact_writer(store, kind):
+        def save(result):
+            def commit(active):
+                if active.events is store:
+                    return store.save_incident_ai_artifact(result["incident_id"], result["revision"], kind, result)
+                return None
+            saved = with_manager(commit)
+            if saved is None:
+                raise HTTPException(status_code=409, detail="Incident changed while generating the AI result")
+            return saved
+        return save
+
+    def durable_result(store, kind, generated):
+        # Another request can finish between the initial DB lookup and admission
+        # to the generator. Its memory cache only coordinates work; the store
+        # decides which completed result can still be returned.
+        if generated["status"] != "ready" or generated.get("current") is False:
+            return generated
+        def read(active):
+            if active.events is store:
+                return store.incident_ai_artifact(generated["incident_id"], generated["revision"], kind)
+            return None
+        saved = with_manager(read)
+        if saved is None or saved["incident_id"] != generated["incident_id"]:
+            raise HTTPException(status_code=409, detail="Incident changed while generating the AI result")
+        return saved
+
+    def incident_ai_artifact(incident_id: str, kind: str, *, generate: bool):
+        def snapshot(active):
+            store = active.events
+            version, saved = stored_artifact(store, incident_id, kind)
+            canonical_id, revision = version["id"], version["revision"]
+            if saved and (saved["revision"] == revision or (kind == "title" and not generate)):
+                return saved
+            previous = {"previous_review": saved} if saved and kind == "review" else {}
+            state = {"incident_id": canonical_id, "revision": revision, "status": "available"}
+            ai = active.config.audit_ai
+            if kind == "title":
+                if not generate:
+                    return {**state, "title": None}
+                if not (ai.enabled and ai.incident_titles_enabled):
+                    return {"incident_id": canonical_id, "status": "disabled", "title": None}
+            else:
+                if not ai.enabled:
+                    return {**state, **previous, "status": "disabled"}
+                if not ai_provider_configured(ai):
+                    return {**state, **previous, "status": "failed", "message": "Set up the AI provider to review this incident."}
+
+            titles, reviews = generators(store)
+            if kind == "review":
+                status = reviews.status(canonical_id, revision)
+                if status["status"] == "ready":
+                    # A concurrent writer may have committed since our first lookup.
+                    saved = store.incident_ai_artifact(canonical_id, revision, kind)
+                    if saved and saved["incident_id"] == canonical_id:
+                        return saved
+                else:
+                    state = status
+                if not generate or state["status"] != "available":
+                    return {**state, **previous, "auto_generate": ai.incident_reviews_enabled}
+
+            incident = store.scene_incident(canonical_id)
+            if not incident:
+                raise HTTPException(status_code=404, detail="incident was not found")
+            detector = getattr(active, "detector", None)
+            incident["detector_labels"] = tuple(getattr(detector, "labels", ()))
+            config = ai.model_copy()
             names = {camera.id: camera.name or camera.id for camera in active.config.cameras}
-            return incident, active.config.audit_ai.model_copy(), names
-        incident, ai_config, names = with_manager(snapshot)
-        if incident is None:
-            return {"incident_id": incident_id, "status": "disabled", "title": None}
-        # The provider call runs outside the manager lease.
-        return titles.title(incident, ai_config, names)
+            images = make_incident_image_loader(active, incident, names)
+            save = artifact_writer(store, kind)
+
+            def generate_outside_lease():
+                if kind == "title":
+                    result = titles.title(incident, config, names, load_images=images, save_ready=save)
+                else:
+                    result = reviews.generate(incident, config, names, images, save_ready=save)
+                if result["status"] != "ready":
+                    return {**result, **previous}
+                return durable_result(store, kind, result)
+            return generate_outside_lease
+
+        result = with_manager(snapshot)
+        return result() if callable(result) else result
+
+    @router.get("/api/incidents/{incident_id}/title/saved")
+    def saved_incident_title(incident_id: str):
+        return incident_ai_artifact(incident_id, "title", generate=False)
+
+    @router.get("/api/incidents/{incident_id}/title")
+    def incident_title(incident_id: str):
+        return incident_ai_artifact(incident_id, "title", generate=True)
+
+    @router.get("/api/incidents/{incident_id}/ai-review")
+    def get_incident_ai_review(incident_id: str):
+        return incident_ai_artifact(incident_id, "review", generate=False)
+
+    @router.post("/api/incidents/{incident_id}/ai-review")
+    def generate_incident_ai_review(incident_id: str):
+        return incident_ai_artifact(incident_id, "review", generate=True)
 
     @router.put("/api/incidents/reviews")
     def review_incidents(review: dict[str, Any] = Body(...)):
@@ -1058,6 +1402,7 @@ def create_incident_query_router(
             "incident_feed": incident_feed,
             "incident_detail": incident_detail,
             "incident_search": incident_search,
+            "incident_people": incident_people,
             "incident_for_event": incident_for_event,
             "cross_camera_trace": cross_camera_trace,
             "incident_analysis": incident_analysis,

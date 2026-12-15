@@ -37,11 +37,11 @@ import threading
 import time
 from datetime import datetime, time as clock_time, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Literal, Sequence
 
 from .config import DatabaseRetentionConfig
 from .incident_utils import event_snapshot_path
-from .volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
+from .main_database import MainDatabaseConnection
 
 LOGGER = logging.getLogger(__name__)
 
@@ -53,7 +53,16 @@ MAX_WAIT_SECONDS = 900.0
 # it) is skipped, so the job does not run twice in a row.
 MIN_RUN_GAP_SECONDS = 3600.0
 BATCH_ROWS = 500
+# Each sample also rechecks its links and deletes dependent rows under
+# the shared writer. Bound that work separately from the other stages.
+SAMPLE_BATCH_ROWS = 250
 SCAN_ROWS = 5000
+# Acquisition eligibility may probe several separate indexes per row.
+# Release the read snapshot sooner on sparse, cold or heavily linked pages.
+ACQUISITION_SCAN_ROWS = 1000
+# The time index lacks both event links. Limit table visits even when an
+# entire run of old audits is linked and none qualify for deletion.
+MOTION_AUDIT_SCAN_ROWS = 500
 BATCH_PAUSE_SECONDS = 0.05
 STEPS = (
     "candidate_jobs",
@@ -71,7 +80,6 @@ IMAGE_OWNERS = (
     ("incidents", "snapshot_path"),
     ("incident_observations", "snapshot_path"),
     ("event_source_observations", "snapshot_path"),
-    ("face_observations", "snapshot_path"),
     ("scene_observations", "snapshot_path"),
     ("scene_evidence_images", "snapshot_path"),
     ("acquired_samples", "snapshot_path"),
@@ -454,12 +462,13 @@ class DatabaseRetention:
                     self._write(step, lambda conn, batch=batch: delete(conn, batch))
 
     def _referenced_decisions(self) -> set[str]:
-        """Decisions an event or candidate names (tables without that index)."""
+        """Preselect decisions already named by an event or candidate."""
+        # The set already deduplicates. Avoid also building a SQLite temp tree.
         with self._events._connect() as conn:
             return {str(row[0]) for row in conn.execute(
                 "select decision_id from scene_event_establishment "
-                "union select decision_id from scene_candidate_admissions "
-                "union select decision_id from scene_candidate_jobs where decision_id is not null"
+                "union all select decision_id from scene_candidate_admissions "
+                "union all select decision_id from scene_candidate_jobs where decision_id is not null"
             )}
 
     def _activity_decisions(
@@ -467,13 +476,15 @@ class DatabaseRetention:
     ) -> None:
         recheck = (
             "verdict in ('pending','unsupported','incomplete') and not exists("
-            "select 1 from scene_activity_admissions a where a.decision_id=scene_activity_decisions.id)"
+            "select 1 from scene_activity_admissions a where a.decision_id=scene_activity_decisions.id) "
+            "and not exists(select 1 from scene_candidate_jobs j where j.decision_id=scene_activity_decisions.id)"
         )
         newest = max(cutoffs["empty"], cutoffs["activity"])
         last_rowid = 0
         # Decisions are appended in time order: page by rowid and stop at the
         # newest cutoff. Establishment and candidate admissions also hold
-        # foreign keys, so a reference gained since the scan aborts the batch.
+        # foreign keys. Candidate jobs have no such constraint, so recheck
+        # their current decision inside the deleting transaction.
         while True:
             self._check_stop()
             with self._events._connect() as conn:
@@ -501,53 +512,83 @@ class DatabaseRetention:
             if float(rows[-1][3]) >= newest:
                 return
 
+    def _acquisition_cameras(
+        self, table: Literal["acquired_samples", "acquired_observations"],
+    ) -> list[str]:
+        # Seek to each new camera prefix in the time index. DISTINCT walks
+        # every retained row without statistics. Include retired cameras in one snapshot.
+        cameras = []
+        with self._events._connect() as conn:
+            conn.execute("begin")
+            key = conn.execute(f"select min(camera_id) from {table}").fetchone()[0]
+            while key is not None:
+                self._check_stop()
+                cameras.append(str(key))
+                key = conn.execute(
+                    f"select min(camera_id) from {table} where camera_id > ?", (key,),
+                ).fetchone()[0]
+        return cameras
+
     def _acquired_samples(
         self, step: dict[str, int], cutoffs: dict[str, float], dry: bool,
     ) -> None:
         unlinked = (
-            "not exists(select 1 from acquired_sample_events e where e.sample_id=s.id) "
+            "not exists(select 1 from scene_decision_samples d where d.sample_id=s.id) "
+            "and not exists(select 1 from acquired_sample_events e where e.sample_id=s.id) "
             "and not exists(select 1 from acquired_sample_episodes p where p.sample_id=s.id) "
-            "and not exists(select 1 from scene_candidate_seeds c where c.sample_id=s.id) "
-            "and not exists(select 1 from scene_decision_samples d where d.sample_id=s.id)"
+            "and not exists(select 1 from scene_candidate_seeds c where c.sample_id=s.id)"
         )
         empty = "not exists(select 1 from acquired_sample_observations o where o.sample_id=s.id)"
         # Empty live-discovery frames expire on the short schedule, everything
         # else on the activity schedule.
         due = (
-            f"((s.captured_epoch < ? and s.source='live_discovery' and s.status='complete' "
-            f"and {empty}) or s.captured_epoch < ?)"
+            f"(s.captured_epoch < ? or (s.captured_epoch < ? and s.source='live_discovery' "
+            f"and s.status='complete' and {empty}))"
         )
-        due_args = (cutoffs["empty"], cutoffs["activity"])
+        due_args = (cutoffs["activity"], cutoffs["empty"])
         newest = max(cutoffs["empty"], cutoffs["activity"])
 
-        def delete(conn: sqlite3.Connection, batch: Sequence[str]) -> int:
-            final = [str(row[0]) for row in conn.execute(
-                f"select s.id from acquired_samples s where s.id in ({_marks(batch)}) "
-                f"and {due} and {unlinked}",
-                (*batch, *due_args),
-            )]
+        def delete_sample_batch(conn: MainDatabaseConnection, batch: Sequence[str]) -> int:
+            conn.profile_phases(
+                "sample_recheck_ms", "delete_measurements_ms",
+                "delete_sample_observations_ms", "delete_samples_ms",
+            )
+            with conn.time_phase("sample_recheck_ms"):
+                final = [str(row[0]) for row in conn.execute(
+                    f"select s.id from acquired_samples s where s.id in ({_marks(batch)}) "
+                    f"and {due} and {unlinked}",
+                    (*batch, *due_args),
+                )]
             if not final:
                 return 0
             marks = _marks(final)
-            conn.execute(f"delete from scene_activity_measurements where sample_id in ({marks})", final)
-            conn.execute(f"delete from acquired_sample_observations where sample_id in ({marks})", final)
-            return conn.execute(f"delete from acquired_samples where id in ({marks})", final).rowcount
+            with conn.time_phase("delete_measurements_ms"):
+                conn.execute(f"delete from scene_activity_measurements where sample_id in ({marks})", final)
+            with conn.time_phase("delete_sample_observations_ms"):
+                conn.execute(f"delete from acquired_sample_observations where sample_id in ({marks})", final)
+            with conn.time_phase("delete_samples_ms"):
+                return conn.execute(f"delete from acquired_samples where id in ({marks})", final).rowcount
 
-        with self._events._connect() as conn:
-            cameras = [str(row[0]) for row in conn.execute(
-                "select distinct camera_id from acquired_samples"
-            )]
+        # Use row-value cursors matching the time/id indexes here and below.
+        # An equivalent OR predicate with bound parameters can rescan every
+        # preceding page when a dry run or retained links keep the rows.
+        page_size = min(SCAN_ROWS, ACQUISITION_SCAN_ROWS)
+        cameras = self._acquisition_cameras("acquired_samples")
         for camera_id in cameras:
             last_epoch, last_id = -1.0, ""
             while True:
                 self._check_stop()
                 with self._events._connect() as conn:
                     rows = conn.execute(
-                        f"select s.id, s.captured_epoch, ({due} and {unlinked}) as prunable "
+                        # SQLite evaluates both sides of a projected AND. A
+                        # CASE guard stops at the first retained link without
+                        # dropping the row needed to advance the page cursor.
+                        f"select s.id, s.captured_epoch, case when {unlinked} and {due} "
+                        "then 1 else 0 end as prunable "
                         "from acquired_samples s where s.camera_id=? and s.captured_epoch < ? "
-                        "and (s.captured_epoch > ? or (s.captured_epoch = ? and s.id > ?)) "
+                        "and (s.captured_epoch, s.id) > (?, ?) "
                         "order by s.captured_epoch, s.id limit ?",
-                        (*due_args, camera_id, newest, last_epoch, last_epoch, last_id, SCAN_ROWS),
+                        (*due_args, camera_id, newest, last_epoch, last_id, page_size),
                     ).fetchall()
                 if not rows:
                     break
@@ -555,8 +596,8 @@ class DatabaseRetention:
                 ids = [str(row[0]) for row in rows if row[2]]
                 step["eligible"] += len(ids)
                 if not dry:
-                    for batch in _chunks(ids, BATCH_ROWS):
-                        self._write(step, lambda conn, batch=batch: delete(conn, batch))
+                    for batch in _chunks(ids, min(SAMPLE_BATCH_ROWS, BATCH_ROWS)):
+                        self._write(step, lambda conn, batch=batch: delete_sample_batch(conn, batch))
 
     def _acquired_observations(
         self, step: dict[str, int], cutoffs: dict[str, float], dry: bool,
@@ -566,10 +607,8 @@ class DatabaseRetention:
             "and not exists(select 1 from scene_observations s where s.source_observation_id=o.id)"
         )
         cutoff = cutoffs["activity"]
-        with self._events._connect() as conn:
-            cameras = [str(row[0]) for row in conn.execute(
-                "select distinct camera_id from acquired_observations"
-            )]
+        page_size = min(SCAN_ROWS, ACQUISITION_SCAN_ROWS)
+        cameras = self._acquisition_cameras("acquired_observations")
         # In a dry run, samples are not removed, so observations they still
         # link are not counted here; a real run frees those in the same pass.
         for camera_id in cameras:
@@ -578,11 +617,11 @@ class DatabaseRetention:
                 self._check_stop()
                 with self._events._connect() as conn:
                     rows = conn.execute(
-                        f"select o.id, o.captured_epoch, ({unlinked}) as prunable "
+                        f"select o.id, o.captured_epoch, case when {unlinked} then 1 else 0 end as prunable "
                         "from acquired_observations o where o.camera_id=? and o.captured_epoch < ? "
-                        "and (o.captured_epoch > ? or (o.captured_epoch = ? and o.id > ?)) "
+                        "and (o.captured_epoch, o.id) > (?, ?) "
                         "order by o.captured_epoch, o.id limit ?",
-                        (camera_id, cutoff, last_epoch, last_epoch, last_id, SCAN_ROWS),
+                        (camera_id, cutoff, last_epoch, last_id, page_size),
                     ).fetchall()
                 if not rows:
                     break
@@ -601,23 +640,47 @@ class DatabaseRetention:
         step = result["steps"]["motion_audits"]
         cutoff = _iso(cutoffs["audit"])
         unlinked = "coalesce(event_id,0)=0 and coalesce(related_event_id,0)=0"
+        select = (
+            f"select id, created_at, case when {unlinked} then 1 else 0 end as prunable "
+            "from motion_audits indexed by idx_motion_audits_created_at "
+        )
+        page_size = min(SCAN_ROWS, MOTION_AUDIT_SCAN_ROWS)
+        pending: list[int] = []
         last_created, last_id = "", 0
         while True:
             self._check_stop()
             with self._events._connect() as conn:
+                # SQLite may seek only by timestamp for a tuple comparison
+                # with an INTEGER PRIMARY KEY, rescanning a large tie on every
+                # page. Finish the tie by ID, then fill from strictly later
+                # timestamps in the same read snapshot. Pin the composite index
+                # for the tie so ANALYZE cannot turn it into a rowid-only scan.
+                conn.execute("begin")
                 rows = conn.execute(
-                    f"select id, created_at from motion_audits where created_at < ? and {unlinked} "
-                    "and (created_at > ? or (created_at = ? and id > ?)) "
+                    f"{select}where created_at = ? and id > ? and created_at < ? "
                     "order by created_at, id limit ?",
-                    (cutoff, last_created, last_created, last_id, SCAN_ROWS),
+                    (last_created, last_id, cutoff, page_size),
                 ).fetchall()
-            if not rows:
+                if len(rows) < page_size:
+                    rows.extend(conn.execute(
+                        f"{select}where created_at > ? and created_at < ? "
+                        "order by created_at, id limit ?",
+                        (last_created, cutoff, page_size - len(rows)),
+                    ).fetchall())
+            if rows:
+                last_created, last_id = str(rows[-1][1]), int(rows[-1][0])
+                eligible = [int(row[0]) for row in rows if row[2]]
+                step["eligible"] += len(eligible)
+                if dry:
+                    continue
+                # Keep the original deletion groups. Flushing every sparse
+                # page would repeatedly drain the queue for just a few files.
+                pending.extend(eligible)
+                if len(pending) < SCAN_ROWS:
+                    continue
+            elif not pending:
                 return
-            last_created, last_id = str(rows[-1][1]), int(rows[-1][0])
-            ids = [int(row[0]) for row in rows]
-            step["eligible"] += len(ids)
-            if dry:
-                continue
+            ids, pending = pending[:SCAN_ROWS], pending[SCAN_ROWS:]
             for batch in _chunks(ids, BATCH_ROWS):
                 paths: list[str] = []
 
@@ -653,6 +716,8 @@ class DatabaseRetention:
 
                 self._write(step, delete)
                 self._drain_motion_deletions(result)
+            if not rows:
+                return
 
     # -------------------------------------------------------------- helpers
     def _ensure_deletion_work(self) -> None:
@@ -663,12 +728,7 @@ class DatabaseRetention:
             )
 
     def _motion_verdict(self, path: Path) -> str:
-        events = self._events
-        media_storage = getattr(events, "media_storage", None)
-        roots = list(media_storage._roots.values()) if media_storage is not None else []
-        store = VolumeIdentityStore(identity_db_path(Path(events.db_path), roots))
-        fallback = None if media_storage is not None else Path(events.storage_dir)
-        return VolumeGate(store, media_storage=media_storage, fallback_root=fallback).verdict(path)
+        return self._events._snapshot_gate().verdict(path)
 
     def _release_motion_work(self, raw: str) -> None:
         with self._events._lock, self._events._connect() as conn:
@@ -779,7 +839,7 @@ class DatabaseRetention:
                             )
                             continue
                     if verdict == "present":
-                        path.unlink()
+                        self._events._snapshot_gate().unlink(path)
                 except FileNotFoundError:
                     verdict = "vanished"
                 except (OSError, RuntimeError, ValueError) as error:
@@ -833,20 +893,33 @@ class DatabaseRetention:
         named: set[str] = set()
         ordered = sorted(values)
         with self._events._connect() as conn:
+            # A reference may move between owners in a single commit. Each
+            # pass needs a consistent view, independent of the volume checks.
+            conn.execute("begin")
             for table, column in IMAGE_OWNERS:
                 columns = {str(row[1]) for row in conn.execute(f"pragma table_info('{table}')")}
                 if column not in columns:
                     continue
+                ranges = ("",)
+                if table == "semantic_embeddings" and "observation_id" in columns:
+                    keys = [row[2] for row in conn.execute("pragma index_info('idx_semantic_observation')")]
+                    if keys[:2] == ["observation_id", "image_path"]:
+                        # Event covers have no observation. Seek their paths
+                        # directly instead of scanning that entire prefix.
+                        # Include all other keys, also on nullable older stores.
+                        ranges = (" = ''", " > ''", " < ''", " is null")
                 # ``!= ''`` lets partial snapshot indexes serve the lookup.
                 for chunk in _chunks(ordered, BATCH_ROWS):
-                    named.update(str(row[0]) for row in conn.execute(
+                    query = (
                         f"select {column} from {table} where {column} != '' "
-                        f"and {column} in ({_marks(chunk)})",
-                        tuple(chunk),
-                    ))
+                        f"and {column} in ({_marks(chunk)})"
+                    )
+                    for bound in ranges:
+                        clause = f" and observation_id{bound}" if bound else ""
+                        named.update(str(row[0]) for row in conn.execute(query + clause, tuple(chunk)))
         return named
 
-    def _write(self, step: dict[str, int], operation: Callable[[sqlite3.Connection], int]) -> None:
+    def _write(self, step: dict[str, int], operation: Callable[[MainDatabaseConnection], int]) -> None:
         self._check_stop()
         try:
             with self._events._lock, self._events._connect() as conn:

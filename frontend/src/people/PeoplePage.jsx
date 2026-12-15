@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CircleAlert, EyeOff, RotateCcw, ScanFace, UserCheck, UserMinus, Users, X } from "lucide-react";
+import { CircleAlert, EyeOff, LoaderCircle, RotateCcw, ScanFace, UserCheck, UserMinus, Users, X } from "lucide-react";
 import { appUrl, fetch, recordingsHref } from "../shared/api.js";
-import { formatDateTime } from "../shared/format.js";
+import { formatDateTime, formatHudDateTime } from "../shared/format.js";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
+import { capturePill, captureStatusLine } from "./peopleStatus.mjs";
 
 const PAGE_SIZE = 48;
 const MAX_REQUEST = 200; // the API's largest page
 const REFRESH_MS = 30000;
+const STATUS_MS = 30000;
+const SEEDING_STATUS_MS = 5000; // while previous incidents are processed, so the bar moves
 const TABS = [
   ["unnamed", "To name", ScanFace],
   ["named", "People", Users],
@@ -65,15 +68,17 @@ function NameForm({ names, busy, onName, label = "Name" }) {
   </form>;
 }
 
-function GroupCard({ group, cameras, names, busy, onName, onIgnore, onOpen, timeZone }) {
-  return <article className="people-group-card">
-    <button type="button" className="people-group-open" onClick={onOpen} aria-label="Open this group">
+function GroupCard({ group, cameras, names, busy, selected, onName, onIgnore, onOpen, timeZone }) {
+  return <article className={`people-group-card${selected ? " selected" : ""}`}>
+    <header>
+      <strong>{group.person_name || (group.ignored ? "Ignored" : "Unnamed")}</strong>
+      <span className="people-when" title={`Last seen ${formatDateTime(group.last_epoch, timeZone)}`}>Last seen {formatHudDateTime(group.last_epoch, timeZone)}</span>
+    </header>
+    <button type="button" className="people-group-open people-media" onClick={onOpen} aria-label="Open this group">
       <Faces ids={group.samples} />
     </button>
     <div className="people-group-body">
-      <strong>{group.person_name || (group.ignored ? "Ignored" : "Unnamed")}</strong>
       <small>{group.faces} {group.faces === 1 ? "face" : "faces"} · {group.events} {group.events === 1 ? "visit" : "visits"} · {cameraNames(group.cameras, cameras)}</small>
-      <small>Last seen {formatDateTime(group.last_epoch, timeZone)}</small>
       {group.suggestion ? <button type="button" className="people-suggestion" disabled={busy} onClick={() => onName(group.suggestion.name)}>
         <UserCheck size={14} />This is {group.suggestion.name}?
       </button> : null}
@@ -158,7 +163,7 @@ function GroupDetail({ groupId, cameras, names, timeZone, onClose, onChanged }) 
         {(group.faces_list || []).map((face) => <figure key={face.id}>
           <img src={faceUrl(face.id)} alt="" loading="lazy" />
           <figcaption>
-            <small>{formatDateTime(face.captured_epoch, timeZone)}{face.assignment === "named" ? " · named automatically" : ""}</small>
+            <small title={formatDateTime(face.captured_epoch, timeZone)}>{formatHudDateTime(face.captured_epoch, timeZone)}{face.assignment === "named" ? " · named automatically" : ""}</small>
             <button type="button" className="link-button" disabled={busy || group.faces <= 1} onClick={() => act(`/api/face-captures/${face.id}/remove`)}>Not this person</button>
           </figcaption>
         </figure>)}
@@ -238,6 +243,40 @@ function PersonDetail({ personId, cameras, timeZone, onClose, onChanged, onOpenG
   </aside>;
 }
 
+/** Face capture's state for the status line, checked more often while previous incidents are processed. */
+function useCaptureStatus(enabled) {
+  const [state, setState] = useState({ status: null, error: "" });
+  useEffect(() => {
+    if (!enabled) return undefined;
+    let timer = 0;
+    let stopped = false;
+    async function check() {
+      let next = null;
+      if (document.visibilityState === "visible") {
+        try {
+          next = await call("/api/face-capture/status");
+          if (!stopped) setState({ status: next, error: "" });
+        } catch (reason) {
+          if (!stopped) setState((current) => ({ status: current.status, error: reason.message }));
+        }
+      }
+      if (stopped) return;
+      const seeding = (next?.seeds || []).some((seed) => seed.state === "running");
+      timer = window.setTimeout(check, seeding ? SEEDING_STATUS_MS : STATUS_MS);
+    }
+    void check();
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [enabled]);
+  return state;
+}
+
+function captureStatusView({ status, error }) {
+  const line = captureStatusLine(status, { error });
+  return { kind: line.kind, fraction: line.fraction, controls: <span className={`classifier-status people-status ${line.kind}`} role="status" aria-live="polite">
+    <span className="classifier-status-text">{line.text}</span>
+  </span> };
+}
+
 export function PeoplePage({ timeZone }) {
   const [tab, setTab] = useState("unnamed");
   const [listing, setListing] = useState({ groups: [], total: 0, summary: null, cameras: [] });
@@ -245,6 +284,7 @@ export function PeoplePage({ timeZone }) {
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [error, setError] = useState("");
   const [forbidden, setForbidden] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [busyId, setBusyId] = useState(null);
   const [openGroup, setOpenGroup] = useState(null);
   const [openPerson, setOpenPerson] = useState(null);
@@ -264,8 +304,11 @@ export function PeoplePage({ timeZone }) {
     } catch (reason) {
       setForbidden(Boolean(reason.forbidden));
       setError(reason.message);
+    } finally {
+      setLoaded(true);
     }
   }, [tab, limit]);
+  const capture = useCaptureStatus(!forbidden);
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
@@ -301,34 +344,50 @@ export function PeoplePage({ timeZone }) {
 
   const summary = listing.summary;
   const counts = { unnamed: summary?.unnamed_groups, named: summary?.people, ignored: summary?.ignored_groups };
+  const status = captureStatusView(capture);
+  const pill = capturePill(capture.status);
+  const faces = Number(capture.status?.faces);
   if (forbidden) return <main className="people-page"><p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p></main>;
   return <main className="people-page">
     <datalist id="people-names">{names.map((name) => <option key={name} value={name} />)}</datalist>
-    <header className="people-header">
-      <h1>People</h1>
+    <header className="classifier-head people-header">
+      <div className="classifier-title">
+        <h1>People</h1>
+        {pill ? <span className={`classifier-state-pill people-state-pill ${pill.state}`}>{pill.label}</span> : null}
+        {Number.isFinite(counts.named) || Number.isFinite(faces) ? <span className="classifier-crumb">{[
+          Number.isFinite(counts.named) ? <><strong>{counts.named.toLocaleString()}</strong> named</> : null,
+          Number.isFinite(faces) ? <>{faces.toLocaleString()} faces captured</> : null,
+        ].filter(Boolean).map((part, index) => <React.Fragment key={index}>{index ? " · " : null}{part}</React.Fragment>)}</span> : null}
+      </div>
       <p className="settings-help">Faces captured from recorded person events, grouped by who they look like. Name a group once; later faces of that person are named for you. Typing a name that already exists joins the group to that person.</p>
-      <nav className="people-mode-tabs" aria-label="People views">
-        {TABS.map(([value, label, Icon]) => <button type="button" key={value} className={tab === value ? "active" : ""} aria-pressed={tab === value} onClick={() => { setTab(value); setOpenGroup(null); setOpenPerson(null); }}>
-          <Icon size={15} />{label}{Number.isFinite(counts[value]) ? <span className="people-count">{counts[value]}</span> : null}
-        </button>)}
-      </nav>
+      <div className="classifier-toolbar">
+        <nav className="people-mode-tabs" aria-label="People views">
+          {TABS.map(([value, label, Icon]) => <button type="button" key={value} className={tab === value ? "active" : ""} aria-pressed={tab === value} onClick={() => { setTab(value); setOpenGroup(null); setOpenPerson(null); }}>
+            <Icon size={15} />{Number.isFinite(counts[value]) ? `${label} · ${counts[value].toLocaleString()}` : label}
+          </button>)}
+        </nav>
+        {status.controls}
+      </div>
+      <div className={`classifier-bar ${status.kind}`} aria-hidden="true"><span style={{ width: `${Math.round(status.fraction * 1000) / 10}%` }} /></div>
     </header>
     {error ? <p className="settings-help" role="alert"><CircleAlert size={14} /> {error}</p> : null}
     <div className={`people-layout${openGroup || openPerson ? " with-detail" : ""}`}>
       <section className="people-list">
-        {tab === "named"
-          ? (people.length ? <div className="people-grid">
-            {people.map((person) => <article key={person.id} className="people-person-card">
-              <button type="button" className="people-group-open" onClick={() => { setOpenPerson(person.id); setOpenGroup(null); }}>
+        {!loaded ? <p className="settings-help" role="status"><LoaderCircle size={14} className="spinning" /> Loading faces…</p>
+          : tab === "named"
+          ? (people.length ? <div className="people-grid people-roster">
+            {people.map((person) => <article key={person.id} className={`people-person-card${openPerson === person.id ? " selected" : ""}`}>
+              <button type="button" className={`people-group-open people-media people-cover${person.cover ? "" : " empty"}`} onClick={() => { setOpenPerson(person.id); setOpenGroup(null); }} aria-label={`Open ${person.name}`}>
                 {person.cover ? <img src={faceUrl(person.cover)} alt="" loading="lazy" /> : <Users size={32} />}
               </button>
               <strong>{person.name}</strong>
-              <small>{person.faces} faces{person.auto_named ? ` (${person.auto_named} named automatically)` : ""}{person.last_epoch ? ` · last seen ${formatDateTime(person.last_epoch, timeZone)}` : ""}</small>
+              <small>{person.faces} faces{person.auto_named ? ` (${person.auto_named} named automatically)` : ""}</small>
+              {person.last_epoch ? <small title={`Last seen ${formatDateTime(person.last_epoch, timeZone)}`}>Last seen {formatHudDateTime(person.last_epoch, timeZone)}</small> : null}
             </article>)}
           </div> : <p className="settings-help">No one is named yet. Name a group in “To name”.</p>)
           : (listing.groups.length ? <div className="people-grid">
             {listing.groups.map((group) => <GroupCard key={group.id} group={group} cameras={listing.cameras} names={names} timeZone={timeZone}
-              busy={busyId === group.id}
+              busy={busyId === group.id} selected={openGroup === group.id}
               onName={(name) => act(group.id, `/api/face-groups/${group.id}/name`, { name })}
               onIgnore={(ignored) => act(group.id, `/api/face-groups/${group.id}/ignore`, { ignored })}
               onOpen={() => { setOpenGroup(group.id); setOpenPerson(null); }} />)}

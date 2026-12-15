@@ -151,7 +151,6 @@ class ManagerGenerationLifecycle:
             previous_stop_attempted = False
             previous_stopped = False
             try:
-                preferences = previous_manager.runtime_preferences()
                 self._hooks.stop_prewarmer()
                 if not self._hooks.wait_for_manager_idle(previous_manager):
                     LOGGER.warning(
@@ -159,12 +158,16 @@ class ManagerGenerationLifecycle:
                         "finish in time; the active manager was not stopped"
                     )
                     raise ManagerReloadBusy()
+                # Fail a read error before shutdown becomes irreversible. MQTT
+                # can still change preferences until command admission closes.
+                previous_manager.runtime_preferences()
                 previous_stop_attempted = True
-                previous_manager.stop_all_with_runtime_preferences()
+                preferences = previous_manager.stop_all_with_runtime_preferences()
                 previous_stopped = True
-                candidate.apply_runtime_preferences(preferences)
-                candidate.start_all()
+                # Transfer once before startup. Reapplying after MQTT starts can
+                # overwrite commands accepted by the replacement generation.
                 candidate.apply_runtime_preferences(preferences, persist=True)
+                candidate.start_all()
                 if persist:
                     self._hooks.save_config(effective_config, assign_ids=False)
             except BaseException as reload_error:

@@ -5,13 +5,17 @@ import threading
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 from unittest.mock import Mock, patch
 
-from survng.app.config import AppConfig, CameraConfig, DetectionZone, MediaStorageConfig, MediaStorageLocationConfig
+from survng.app.config import (
+    AppConfig, CameraConfig, DetectionZone, MediaStorageConfig,
+    MediaStorageLocationConfig, primary_media_storage,
+)
 from survng.app.camera_fleet import CameraFleetLifecycle
 from survng.app.camera_control import CameraControlService
 from survng.app.camera_startup import CameraStartupCoordinator
@@ -65,11 +69,8 @@ def manager_with_mocks() -> AppManager:
         poll_interval_seconds=0.01,
     )
     manager.detector = Mock()
-    manager.faces = Mock()
     manager.inference = Mock()
     manager.inference.detector = manager.detector
-    manager.inference.faces = manager.faces
-    manager.inference.face_recognizer = Mock()
     manager.inference.person_reidentifier = Mock()
     manager.inference.semantic_search = Mock()
     manager.inference.appearance_backfill = Mock()
@@ -92,7 +93,6 @@ def manager_with_mocks() -> AppManager:
     )
     manager.mqtt = Mock()
     manager.incidents = Mock()
-    manager.faces.for_event_ids.return_value = []
     manager.state_events = Mock()
     manager.detection_watch = Mock()
     manager.detection_watch.observe_incident.return_value = ()
@@ -126,6 +126,83 @@ def manager_with_mocks() -> AppManager:
 
 
 class ManagerLifecycleTest(unittest.TestCase):
+    def test_first_recording_plan_depends_on_admission_not_retention_state(self) -> None:
+        manager = manager_with_mocks()
+        manager.wait_for_camera_startup = Mock(return_value=False)
+        self.assertFalse(manager._startup_cameras_ready())
+        manager._startup_services_ready = True
+        self.assertFalse(manager._startup_cameras_ready())
+        manager.wait_for_camera_startup.assert_called_once_with(0)
+        manager.wait_for_camera_startup.return_value = True
+        self.assertTrue(manager._startup_cameras_ready())
+        manager.recorder.retention_status.assert_not_called()
+        manager._stopping = True
+        self.assertFalse(manager._startup_cameras_ready())
+
+    def test_startup_reads_follow_admission_and_first_cleanup_with_bounded_waits(self) -> None:
+        manager = manager_with_mocks()
+        manager.speech = Mock(initial_retention_pending=True)
+        manager.semantic_index = Mock(initial_warm_pending=True)
+        manager._startup_services_ready = True
+        manager._startup_read_deadline = 120.0
+        manager.wait_for_camera_startup = Mock(return_value=False)
+        manager.recorder.retention_status.return_value = {"state": "idle"}
+        with patch("survng.app.manager.time.monotonic", return_value=10.0) as clock:
+            self.assertFalse(manager._startup_retention_ready())
+            manager.wait_for_camera_startup.assert_called_once_with(0)
+            manager.wait_for_camera_startup.return_value = True
+            for state in ("queued", "planning", "cleaning", "waiting"):
+                manager.recorder.retention_status.return_value = {"state": state}
+                self.assertFalse(manager._startup_retention_ready())
+            manager.recorder.retention_status.return_value = {"state": "idle"}
+            self.assertTrue(manager._startup_retention_ready())
+            self.assertFalse(manager._startup_cache_ready())
+            manager.speech.initial_retention_pending = False
+            self.assertTrue(manager._startup_cache_ready())
+            self.assertFalse(manager._startup_prune_ready())
+            manager.semantic_index.initial_warm_pending = False
+            self.assertTrue(manager._startup_prune_ready())
+            # A busy recorder, absent listener or failed warm cannot starve the next job.
+            manager.wait_for_camera_startup.return_value = False
+            manager.speech.initial_retention_pending = True
+            manager.semantic_index.initial_warm_pending = True
+            clock.return_value = 120.0
+            self.assertTrue(manager._startup_retention_ready())
+            self.assertFalse(manager._startup_cache_ready())
+            clock.return_value = 150.0
+            self.assertTrue(manager._startup_cache_ready())
+            self.assertFalse(manager._startup_prune_ready())
+            clock.return_value = 210.0
+            self.assertTrue(manager._startup_prune_ready())
+
+    def test_startup_retention_keeps_reconciling_until_first_scheduled_read(self) -> None:
+        for state in ("running", "disabled"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                manager = manager_with_mocks()
+                manager.database_dir = Path(directory)
+                manager._startup_retention_ready = Mock(side_effect=[False, False, True])
+                speech = manager._build_speech(manager.config)
+                speech._state = state
+                speech._reconcile = Mock()
+                speech.store = Mock()
+                reads = []
+                ticks = iter(range(5))
+
+                def wait(seconds):
+                    self.assertEqual(seconds, 5)
+                    return next(ticks) == 4
+
+                def candidates(*args, **kwargs):
+                    reads.append(speech._stop.wait.call_count)
+                    return []
+
+                speech.store.retention_candidates.side_effect = candidates
+                with patch.object(speech._stop, "wait", side_effect=wait):
+                    speech._run()
+                self.assertEqual(reads, [3])
+                self.assertEqual(speech._reconcile.call_count, 4 if state == "running" else 0)
+                self.assertEqual(manager._startup_retention_ready.call_count, 3)
+
     def test_restart_reconstructs_unexpired_route_watch_from_incident_store(self) -> None:
         now = datetime.now(timezone.utc)
         manager = object.__new__(AppManager)
@@ -745,10 +822,62 @@ class ManagerLifecycleTest(unittest.TestCase):
         worker.start.assert_not_called()
         manager.recorder.stop_all.assert_not_called()
 
+    def test_inference_cutover_waits_for_detection_stop_without_blocking_status(self) -> None:
+        manager = manager_with_mocks()
+        joining, release, replacing, replaced = (threading.Event() for _ in range(4))
+
+        def stop(_enabled):
+            joining.set()
+            assert release.wait(2)
+
+        def reconfigure():
+            replacing.set()
+            manager.reconfigure_inference(manager.config.detector, {"face"})
+
+        manager.workers["gate"].set_detection_enabled.side_effect = stop
+        manager.inference.reconfigure_roles.side_effect = lambda *a, **k: replaced.set()
+        with ThreadPoolExecutor(2) as pool:
+            off = pool.submit(manager.set_detection, "gate", False)
+            try:
+                self.assertTrue(joining.wait(1))
+                change = pool.submit(reconfigure)
+                self.assertTrue(replacing.wait(1))
+                self.assertFalse(replaced.wait(0.05))
+                self.assertFalse(manager.detection_enabled("gate"))
+            finally:
+                release.set()
+            self.assertTrue(off.result(timeout=1))
+            change.result(timeout=1)
+            self.assertTrue(replaced.is_set())
+
+    def test_automatic_drain_waits_for_reconfiguration_without_blocking_monitor(self) -> None:
+        manager = manager_with_mocks()
+        reap = manager.workers["gate"].lifecycle.reap_detection_stop
+        entered, release = threading.Event(), threading.Event()
+
+        def replace(*args, **kwargs):
+            entered.set()
+            assert release.wait(2)
+
+        manager.inference.reconfigure_roles.side_effect = replace
+        with ThreadPoolExecutor(2) as pool:
+            change = pool.submit(manager.reconfigure_inference, manager.config.detector, {"face"})
+            try:
+                self.assertTrue(entered.wait(1))
+                pool.submit(manager._reap_detection_stops).result(timeout=0.5)
+                reap.assert_not_called()
+            finally:
+                release.set()
+            change.result(timeout=1)
+        manager._reap_detection_stops()
+        reap.assert_called_once_with()
+        manager._stopping = True
+        manager._reap_detection_stops()
+        reap.assert_called_once_with()
+
     def test_inference_reconfiguration_keeps_camera_capture_running(self) -> None:
         manager = manager_with_mocks()
         manager.detector.config = manager.config.detector
-        manager.face_recognizer = Mock()
         manager.person_reidentifier = Mock()
         manager._mqtt_connected = Mock()
         next_detector = manager.config.detector.model_copy(deep=True)
@@ -761,7 +890,6 @@ class ManagerLifecycleTest(unittest.TestCase):
             {"object"},
             refresh_tracking=False,
         )
-        manager.faces.close.assert_not_called()
         manager.workers["gate"].stop.assert_not_called()
         manager.workers["gate"].start.assert_not_called()
         manager.recorder.stop_all.assert_not_called()
@@ -770,7 +898,6 @@ class ManagerLifecycleTest(unittest.TestCase):
     def test_output_changing_inference_update_refreshes_tracking_sessions(self) -> None:
         manager = manager_with_mocks()
         manager.detector.config = manager.config.detector
-        manager.face_recognizer = Mock()
         manager.person_reidentifier = Mock()
         manager._mqtt_connected = Mock()
         next_detector = manager.config.detector.model_copy(deep=True)
@@ -810,13 +937,13 @@ class ManagerLifecycleTest(unittest.TestCase):
             refresh_tracking=True,
         )
 
-    def test_face_queue_is_restored_when_stopping_it_fails(self) -> None:
+    def test_failed_face_role_change_leaves_cameras_running(self) -> None:
         manager = manager_with_mocks()
-        manager.inference.reconfigure_roles.side_effect = RuntimeError("face queue busy")
+        manager.inference.reconfigure_roles.side_effect = RuntimeError("face worker busy")
         next_detector = manager.config.detector.model_copy(deep=True)
-        next_detector.face_recognition_enabled = True
+        next_detector.face_capture_enabled = True
 
-        with self.assertRaisesRegex(RuntimeError, "face queue busy"):
+        with self.assertRaisesRegex(RuntimeError, "face worker busy"):
             manager.reconfigure_inference(next_detector, {"face"})
 
         manager.inference.reconfigure_roles.assert_called_once_with(
@@ -915,6 +1042,7 @@ class ManagerLifecycleTest(unittest.TestCase):
             media.mkdir()
             manager = AppManager(AppConfig(
                 storage_dir=str(media),
+                media_storage=primary_media_storage(str(media)),
                 database_dir=str(root / "database"),
                 cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main", enabled=False)],
             ))
@@ -922,6 +1050,7 @@ class ManagerLifecycleTest(unittest.TestCase):
                 manager.start_all()
                 self.assertTrue(manager._started)
                 self.assertIn("gate", manager.workers)
+                self.assertEqual(manager.media_storage.status("primary").path, media.resolve())
                 self.assertEqual(manager.media_storage.status("primary").state, "low_space")
                 self.assertFalse((media / "snapshots").exists())
             finally:
@@ -962,8 +1091,6 @@ class ManagerLifecycleTest(unittest.TestCase):
     def test_constructor_failure_closes_services_created_before_workers(self) -> None:
         inference = Mock()
         inference.detector = Mock()
-        inference.faces = Mock()
-        inference.face_recognizer = Mock()
         inference.person_reidentifier = Mock()
         inference.tracking_factory = Mock()
         recorder = Mock()
@@ -1020,7 +1147,6 @@ class ManagerLifecycleTest(unittest.TestCase):
             ))
 
             self.assertEqual(manager.events.db_path, Path(database) / "survng.sqlite3")
-            self.assertEqual(manager.faces.db_path, Path(database) / "survng.sqlite3")
             self.assertEqual(manager.database_dir, Path(database))
             self.assertEqual(manager.workers["gate"].onvif._cache_dir, Path(database) / "onvif")
             self.assertEqual(manager._capture_open_limiter.capacity, 2)
@@ -1044,6 +1170,18 @@ class ManagerLifecycleTest(unittest.TestCase):
 
         self.assertFalse(accepted)
         manager.recorder.start.assert_not_called()
+
+    def test_shutdown_transfers_command_accepted_while_homekit_is_closing(self) -> None:
+        manager = manager_with_mocks()
+        manager.homekit = Mock()
+        # The old generation still accepts MQTT commands before controls quiesce.
+        manager.homekit.close.side_effect = lambda: self.assertTrue(manager.set_detection("gate", False))
+
+        preferences = manager.stop_all_with_runtime_preferences()
+
+        self.assertEqual(preferences["detection_enabled"], {"gate": False})
+        self.assertFalse(manager.set_detection("gate", True))
+        self.assertEqual(manager.stop_all_with_runtime_preferences(), preferences)
 
     def test_camera_startup_failure_is_isolated_and_reported(self) -> None:
         manager = manager_with_mocks()

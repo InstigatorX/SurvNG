@@ -3,6 +3,10 @@
 An incident is a durable episode of observed activity, potentially spanning
 multiple cameras. Scene membership, evidence certainty, and notification policy
 are independent. An object outside an alert zone remains part of the scene.
+This page covers how evidence is acquired, stored and served. The rules an
+administrator tunes (zones, stationary objects, the parked-car double-check,
+review verdicts, thumbnails) are summarised in [Incident rules](incident-rules.md);
+the guide page is [Incidents](guide/incidents.md).
 
 ## Acquisition and evidence
 
@@ -53,7 +57,7 @@ established. The establishment policy is separate from alert eligibility:
 `alert_eligible` is not the gate. The snapshot records zone name, enabled state,
 behavior, polygon, object classes, and depth band, plus `require_incident_zone`.
 Replay uses that snapshot. Later zone edits do not rewrite a decision already
-recorded for an episode, and historical import does not apply today's zones.
+recorded for an episode.
 
 An enabled Ignore zone wins where it overlaps an incident zone, including by
 object class and by a depth band on an Ignore zone. A depth band on an incident
@@ -78,7 +82,6 @@ when the snapshotted policy ignores stationary presence and enforcement is on
 without that policy, or with presence set to activity, shadow, or off, keeps
 its recorded meaning. Cross-camera association uses the
 same rule: the camera being admitted needs its own zone-eligible activity.
-Decisions recorded before this policy remain as recorded.
 
 A supported decision whose every supporting box is an undecided (or unstamped)
 non-person box at the place of a parked subject the scene memory has known long
@@ -213,9 +216,9 @@ camera episode (`camera_id`, `episode_id`, `start_at`, `end_at`, `state`,
 longer than 60 s starts a new interval, because sampling never establishes
 presence between sightings. `state` is `moving` or `stationary` from the
 activity attribution (`activity_role`), with box overlap only as a fallback for
-evidence without one, and `observed` for a single sighting. Intervals are
-computed before notification payloads trim observations, so the incident
-storyline draws lanes without reconstructing them in the client.
+evidence without one, and `observed` for a single sighting. The server computes intervals
+before notification payloads trim observations. The incident page uses those
+intervals to show a sighting’s path and select recording segments for playback.
 
 Playback advances chronologically through camera episodes in 15-minute chunks.
 The existing event MP4/HLS routes accept `episode_id`, `start_epoch`, and
@@ -232,6 +235,23 @@ Incident detail includes an establishment explanation, separate from its alert
 explanation. Observed objects and activity start collapsed. Larger retained
 analyzed images can become the representative image; their own detections supply
 the overlays. An additional main-stream image never inherits another frame's boxes.
+
+The representative event is ranked by what its own picture shows: detections
+on that frame at or above the display threshold. Detections an event keeps
+from other frames (`snapshot_visible` false) and below-threshold candidates do
+not rank its picture while it shows a detection. An event whose picture shows
+an incident subject (not excluded by zone or confidence policy, nor attributed
+as stationary scene context) ranks first and an event with no picture last.
+Between them come an event that detected a subject on another frame, then one
+whose picture shows only other detections, then one whose picture shows none,
+ranked by all its detections. When the representative
+event's picture shows no detection, a retained observation image that does
+becomes the cover: one of an incident subject first (not excluded by zone or
+confidence policy, not stationary scene context), then the largest. Recorded
+refinement does not replace a picture that shows a detection with a frame
+that shows none; the event keeps its picture, the frame is discarded, and the
+refinement's detections are stored as not visible on the kept picture. The incident
+list and incident detail apply the same rule.
 Source dimensions and capture time remain visible in evidence details.
 
 The Observations workspace uses `GET /api/observations` with a bounded day/window,
@@ -246,7 +266,8 @@ one of `label`, `associate`, `separate`, `merge`, or `split`. Merge also require
 expected revisions for its source incidents. Conflicts return 409. The existing
 API security boundary requires admin scope for these mutations.
 
-Review verdicts are operator feedback, not evidence. `PUT
+Review verdicts are operator feedback, not evidence (their meaning is in
+[Incident rules](incident-rules.md#review-marks)). `PUT
 /api/incidents/{incident_id}/review` with `{"verdict": "reviewed" | "keep" |
 "nothing_here" | null}` records or clears one verdict per incident in
 `scene_incident_reviews`, with the incident revision it was given at; `GET` on the
@@ -259,14 +280,22 @@ and `remaining` counts. The PUT requires admin scope like corrections.
 
 `GET /api/incidents/{incident_id}/title` returns an optional provider-worded
 title when `audit_ai.enabled` and `audit_ai.incident_titles_enabled` are on
-(the latter is off by default): `status` is `disabled`, `skipped` (no observed
-objects), `ready` (with `title`, `revision`, and `current` false while an older
+(the latter is off by default): `status` is `disabled`, `skipped` (no usable
+visual or detector evidence), `ready` (with `title`, `revision`, and `current` false while an older
 wording is kept for up to a minute) or `failed` (with a `reason`). The provider
-receives only identifier-free scene facts (`incident_titles.incident_title_facts`)
-through the assistant's text-only structured call. Results are cached per
-incident and revision; failures are logged with rate limiting and retried after
-a minute. The page never waits on this route and keeps its built-in title
-unless the status is `ready`.
+receives detector facts, resolved object classifications, zone transitions and
+up to eight chronological evidence images. Up to two images can come from
+possible cross-camera matches. Each frame carries a camera and relative time.
+The prompt includes names already associated with this incident and records
+whether SurvNG confirmed or automatically matched each name. Names describe
+incident-level presence. Object classifications carry their own confirmation
+status and stay attached to the corresponding object.
+
+SQLite stores successful titles and reviews with their incident revision.
+Canonical incident detail and list responses carry the latest saved AI title
+so the first render can use it. After a correction or other revision change,
+the previous review remains available while an updated review is generated.
+The built-in title supplies the heading until the incident has a saved AI title.
 
 Search, assistant investigation, recording views and notifications resolve the
 same canonical scene. Semantic and appearance indexes can reference retained
@@ -290,9 +319,6 @@ size and position are not retained after the fact:
   after ten minutes and records only in the `camera_rescue` and `adaptive`
   trigger modes.
 
-Retaining that data would mean a new motion-history writer, which was out of
-scope.
-
 Tracking owns the cover first. The pass waits while recorded tracking is
 queued or running, and skips an episode whose cover tracking promoted.
 Tracking replaces a cover the pass promoted only with a materially better
@@ -306,33 +332,13 @@ decisions. It contains representative evidence per object; full frame history is
 available from canonical detail. The outbox holds one pending marker per
 changed incident; the incident lifecycle builds the newest snapshot at
 publication time, so superseded revisions are coalesced rather than replayed,
-and acknowledges only after successful delivery. MQTT is a
-transport; it no longer constructs incidents. Consumers deduplicate by incident
+and acknowledges only after successful delivery. MQTT is only a
+transport; it does not construct incidents. Consumers deduplicate by incident
 ID and revision. A crash after delivery but before acknowledgment may replay a
 revision. Historical identity enrichment does not emit a new alert.
 
-## Migration, retention and rollout
+## Scope of "all objects"
 
-Startup imports retained event evidence in bounded transactions, including
-previously excluded objects and retained legacy track histories. Track-level
-confidence is explicitly identified as a summary when original per-frame scores
-were not retained. A versioned, silent upgrade also repairs earlier partial imports.
-Migration is resumable and emits no historical
-notifications. Legacy coverage is marked historical because discarded frames
-cannot be reconstructed. Historical semantic/appearance work follows the
-existing worker budgets; migration does not bulk-reanalyze video.
-
-Existing discovery-created incidents without retained establishment evidence are
-marked unconfirmed and removed from the ordinary incident feed. Their IDs, links,
-inventory and correction history remain available. Reclassification records an
-auditable correction and creates a completed historical review record in
-Observations; it schedules no video work and does not reconstruct object membership.
-
-The schema additions preserve event records and old links. Deploy with a database
-backup and validate migrations on a copy before service cutover. The previous
-application can still read its event tables for rollback; preserve the new scene
-tables so a later cutover does not lose operator corrections.
-
-“All objects” means all retained detector observations in analyzed evidence.
-Sampling, unavailable recordings and detector uncertainty remain visible; SurvNG
-does not claim to recognize every physical object.
+"All objects" means all retained detector observations in analyzed evidence.
+Sampling, unavailable recordings and detector uncertainty remain visible;
+SurvNG does not claim to recognize every physical object.

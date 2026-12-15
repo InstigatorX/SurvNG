@@ -1,116 +1,80 @@
 # Getting started
 
-This walkthrough assumes SurvNG is already installed and reachable in a browser.
-If you still need to install it, use the repository files `README.install`
-([Docker](https://github.com/InstigatorX/SurvNG/blob/v1.2/README.install.docker.md)
-or
-[systemd](https://github.com/InstigatorX/SurvNG/blob/v1.2/README.install.systemd.md)),
-or the [Docker installation notes](../docker.md), then return here.
+This walkthrough takes you from a fresh install to a camera that shows live video, records, and creates incidents. It assumes SurvNG is already installed; if not, follow the [installation guide](https://github.com/InstigatorX/SurvNG/blob/HEAD/README.install) first.
 
 ## 1. Open SurvNG
 
-In a browser, open the address your installer printed. A common local address is:
+In a browser, open the address of the computer SurvNG runs on, for example:
 
 ```text
-http://127.0.0.1:8088/survng/
+http://192.168.1.50:8088/survng/
 ```
 
-On another device on the same network, use the server’s LAN address instead of `127.0.0.1`.
+On that computer itself you can use `127.0.0.1` instead of the address.
 
-You should land on **Live**. The left side lists the main workspaces: Live, Property, Incidents, Timeline, Exports, Search, People, and Admin.
+## 2. Sign in
 
-If the host already requires sign-in, use the account an administrator created for you.
+If SurvNG shows **Create the administrator**, choose a username and password; this is the account that can change settings. If it also asks for a **Setup token**, ask whoever installed SurvNG: the token is in a file called `bootstrap.token` on the server; [Access](access.md#the-first-administrator) shows where to find it.
 
-To lock a new install, open **Admin → Access**, enable sign-in, Save settings, and create the administrator if prompted. Details: [Access](access.md).
+If SurvNG opens without asking you to sign in, turn sign-in on now:
 
-If this host will be reachable from the internet, turn sign-in on **before** opening a public port, and put nginx (or another proxy) in front. Step-by-step: [Reverse proxy](reverse-proxy.md).
+1. Open **Admin**, then **Users & Access**.
+2. Tick **Require sign-in for the browser console**.
+3. Select **Save changes**, then create the administrator when asked.
 
-![Live camera grid](images/live-command-center.png)
+Do this before anyone outside your home or office can reach SurvNG. More about accounts: [Access](access.md). Reaching SurvNG from the internet: [Reverse proxy](reverse-proxy.md).
 
-## 2. Check that the server looks healthy
+## 3. Add a camera
 
-Glance at the top status strip. Healthy usually means SurvNG is running and can see its storage. If cameras are not configured yet, that is normal.
-
-Open **Admin → Health** if you want a fuller picture later.
-
-## 3. Add your first camera
-
-1. Open **Admin → Cameras**.
-2. Add a camera and give it a clear name such as `Front Door`.
-3. Paste the camera’s **main** video URL into the main stream field.
-4. If the camera has a lighter **sub** stream, paste that into the live stream field.
-5. If the camera supports ONVIF motion notices, fill in the ONVIF host, port, username, and password.
-6. Save.
+1. Open **Admin**, then **Cameras**, and select **Add camera**.
+2. Give it a clear **Name**, such as Front Door.
+3. Paste the camera's main video address into **Main Stream URL** and leave **Record** ticked.
+4. If the camera has a smaller second stream, paste it into **Live/Sub Stream URL**. Live view uses it, which saves bandwidth.
+5. If the camera supports ONVIF motion alerts, tick **Enabled** under **ONVIF** and fill in **Host**, **Port**, **Username** and **Password**.
+6. Select **Save changes**.
 
 ![Camera settings in Admin](images/admin-cameras.png)
 
-**Example Reolink-style RTSP links:**
+The camera's manual or app lists its video addresses. For many Reolink cameras they look like this, and ONVIF uses port 8000:
 
 ```text
-rtsp://USER:PASSWORD@CAMERA_IP:554/h264Preview_01_main
-rtsp://USER:PASSWORD@CAMERA_IP:554/h264Preview_01_sub
+rtsp://USER:PASSWORD@CAMERA-IP:554/h264Preview_01_main
+rtsp://USER:PASSWORD@CAMERA-IP:554/h264Preview_01_sub
 ```
 
-Many Reolink cameras use ONVIF on port `8000`, but check the camera’s own network settings.
+If someone else set SurvNG up for you, they may have given you a different address for each camera, often starting with `rtsp://127.0.0.1:8554/`. Use that address instead. More detail: [Cameras](cameras.md).
 
-More detail: [Cameras](cameras.md).
+## 4. Check live video
 
-## 4. Confirm live video
+Open **Live**. The new camera should appear within a few seconds. If its tile stays dark, check that the address plays in another player such as VLC, and look at the camera's **Info** tab under **Admin → Cameras**. See [Live view](live.md) and [Troubleshooting](troubleshooting.md).
 
-Return to **Live**. You should see a tile for the new camera. If the picture is dark or frozen:
+![Live camera grid](images/live-command-center.png)
 
-- Confirm the stream URL works in another player (for example VLC).
-- Confirm the camera and SurvNG are on a reachable network path.
-- Check **Admin → Cameras → Info** for connection notes.
+## 5. Check recording
 
-## 5. Confirm recording
+Wait a few minutes, then open **Timeline** and look at the camera near the current time. You should see recorded video. If not, check that **Record** is ticked next to **Main Stream URL**. See [Timeline](timeline.md).
 
-Leave the camera enabled for a few minutes, then open **Timeline**, select the camera, and scrub near “now.” You should see continuous video segments filling in.
+## 6. Choose what starts detection
 
-![Timeline workspace](images/timeline-workspace.png)
+Open the camera's **Motion/Object** tab. Under **Motion behavior**, **What starts object detection?** decides what makes SurvNG look for people, vehicles and animals. A new camera shows **Use global setting**, which is **Camera + EMA backup** unless someone changed it:
 
-If Timeline is empty, confirm recording is enabled for that camera under **Admin → Cameras**.
+- **Camera + EMA backup**: the camera's own motion alert, with SurvNG's video check (EMA) as a backup when the camera misses something.
+- **EMA only**: for cameras whose motion alerts are missing or unreliable.
 
-## 6. Choose a motion behavior
+Leave the default unless you have a reason to change it. See [Motion & detection](motion-detection.md).
 
-Under **Admin → Cameras → Motion/Object**, pick a motion behavior. The recommended default is **Camera + EMA backup**:
+## 7. Turn on object detection
 
-- The camera’s own motion notice is primary.
-- SurvNG’s visual backup can still catch activity if a notice is missed.
+If detection models were installed with SurvNG, detection is already on. To check, open **Admin → Detection** and make sure **Detector enabled** is ticked. Then walk past the camera and open **Incidents**: a new incident should appear with a label such as person. Without models, SurvNG still records and notes motion, but cannot tell a person from a car.
 
-If your camera never sends reliable motion notices, choose **EMA only**.
+## 8. Draw a zone (optional)
 
-Overview: [Motion & detection](motion-detection.md).
+A zone limits incidents to the part of the picture you care about, such as a path or a driveway. On the camera's **Zones** tab, select **Add Zone**, click around the area on the picture, then select **Save changes**. See [Zones](zones.md).
 
-## 7. Optional: turn on object detection
+## Next
 
-Object detection is optional but useful. Under **Admin → Detection**:
-
-1. Enable the detector.
-2. Point SurvNG at an OpenVINO-readable model and label file.
-3. Start with the default confidence settings.
-4. Watch **Incidents** after walking through a watched area.
-
-Without a model, SurvNG still records and can store motion-related notes; it just will not label people or vehicles.
-
-## 8. Draw a zone
-
-Open the camera’s **Zones** tab and draw a polygon over the area you care about — a doorway, driveway apron, or gate — rather than an entire busy street if that creates noise.
-
-See [Zones](zones.md).
-
-## 9. Explore the rest of the product
-
-| Goal | Where to go |
-| --- | --- |
-| Watch right now | [Live](live.md) |
-| Review kept activity | [Incidents](incidents.md) |
-| Scrub recorded video | [Timeline](timeline.md) |
-| Save a clip | [Timeline & exports](timeline.md) |
-| Find “person in a red jacket” | [Search](search.md) |
-| Label face-detector crops | [People](people.md) |
-| Ask about an incident | [AI assistant](assistant.md) |
-
-## Security reminder
-
-On a private LAN you can leave sign-in off only if SurvNG binds to loopback (`--host 127.0.0.1`) or you intentionally set `SURVNG_ALLOW_OPEN_BIND=1`. Otherwise enable sign-in (or an API token) before binding `0.0.0.0`. If this host will be on the internet, turn sign-in on first, put HTTPS on nginx (or another reverse proxy), and do not publish port `8088`. Full steps: [Reverse proxy](reverse-proxy.md).
+- [Incidents](incidents.md): review what happened.
+- [Exports](exports.md): save a clip.
+- [Search](search.md): find something by describing it.
+- [Integrations](integrations.md): connect Home Assistant or MQTT.
+- [Admin](admin.md): a map of all the settings.

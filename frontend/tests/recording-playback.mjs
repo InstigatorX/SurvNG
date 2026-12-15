@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import * as playback from "../src/recordingPlayback.mjs";
 import {
   recordingSegmentAt,
   recordingSegmentLocalTime,
@@ -117,6 +118,29 @@ const mobileRows = [{ start_epoch: 150, end_epoch: 180 }, { start_epoch: 200, en
 const mobileSegment = recordingSegmentAt(mobileRows, 155);
 assert.deepEqual(mobileSegment, { start_epoch: 150, end_epoch: 180 });
 assert.equal(recordingSegmentLocalTime(mobileSegment, 155, { duration: 30 }), 5);
+// A raw MP4 may begin and end with audio. Only its original file clock
+// includes that lead, even after changing transport on the same selection.
+for (const lead of [0, .2, .8]) {
+  const rows = playback.recordingPlaybackTimeline([
+    { start_epoch: 100, end_epoch: 103, video_lead_seconds: lead },
+    { start_epoch: 103, end_epoch: 106 },
+  ]);
+  const raw = recordingSegmentAt(rows, 101);
+  assert.equal(raw.video_lead_seconds, lead);
+  assert.equal(recordingSegmentLocalTime(raw, 101, { duration: 5 }), lead + 1);
+  assert.equal(playback.recordingSegmentEpoch(raw, lead + 1), 101);
+  assert.equal(playback.recordingSegmentEpoch(raw, 0), 100);
+  assert.equal(playback.recordingSegmentEpoch(raw, 4.5), 103);
+  assert.equal(playback.recordingSegmentVideoEnd(raw), lead + 3);
+  assert.ok(recordingSegmentLocalTime(raw, 104, { duration: 5 }) < lead + 3);
+  assert.equal(playback.playbackMediaTimeForEpoch(rows, 101), 1);
+  assert.equal(playback.playbackMediaTimeForEpoch(rows, 104), 4);
+  const converted = playback.recordingSegmentForTransport(raw, "transcode");
+  assert.equal(recordingSegmentLocalTime(converted, 101), 1);
+  assert.equal(playback.recordingSegmentEpoch(converted, 1), 101);
+  assert.equal(playback.recordingSegmentVideoEnd(converted), null);
+  assert.equal(playback.recordingSegmentForTransport(raw, "original").video_lead_seconds, lead);
+}
 assert.equal(recordingSegmentAt(mobileRows, 190), null);
 assert.equal(recordingEpochAfterSegment(mobileSegment, mobileRows), 200);
 assert.equal(recordingEpochAfterSegment(mobileRows[1], mobileRows), null);

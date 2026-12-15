@@ -7,6 +7,7 @@ import {
   hybridMatchLabel,
   isValidObjectIndex,
   mergeHybridFindSimilarResults,
+  mergeVisualSearchPeriods,
   normalizeVisualFrameCrop,
   resolveObjectTrackId,
   semanticResultThumbnailUrl,
@@ -247,5 +248,17 @@ const previewImage = { naturalWidth: 1920, naturalHeight: 1080 };
 drawContainedCropPreview(previewCanvas, previewImage, { x: 0.25, y: 0.25, width: 0.5, height: 0.5 });
 assert.equal(previewState.cleared, true);
 assert.deepEqual(previewState.drawArgs?.slice(0, 5), [previewImage, 480, 270, 960, 540]);
+
+{
+  const hit = (id, score, incident = null) => ({ event: { id }, score, incident_id: incident });
+  const recent = [hit(1, 0.9), hit(2, 0.7, "A"), hit(3, 0.5)];
+  const older = [hit(4, 0.8), hit(5, 0.75, "A"), hit(1, 0.6), hit(6, 0.4)];
+  // Best first; an event in both periods once, at its better score; one result per scene incident.
+  assert.deepEqual(mergeVisualSearchPeriods(recent, older, 10).map((r) => [r.event.id, r.score]),
+    [[1, 0.9], [4, 0.8], [5, 0.75], [3, 0.5], [6, 0.4]]);
+  assert.deepEqual(mergeVisualSearchPeriods(recent, older, 2).map((r) => r.event.id), [1, 4]);
+  assert.deepEqual(mergeVisualSearchPeriods(recent, null, 10).map((r) => r.event.id), [1, 2, 3]);
+  assert.deepEqual(mergeVisualSearchPeriods([{ event: {} }, hit(7, "x")], [], 10).map((r) => r.event.id), [7]);
+}
 
 console.log("visual search helper tests passed");

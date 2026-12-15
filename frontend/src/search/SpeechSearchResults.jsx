@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { SearchProgress } from "../shared/SearchProgress.jsx";
 import { CircleAlert, Mic, Play, Search } from "lucide-react";
 import { appUrl, fetch, recordingsHref } from "../shared/api.js";
 import { canonicalIncidentHref } from "../incidentScene.mjs";
@@ -30,7 +31,8 @@ export function SpeechSearchWorkspace({ cameras, cameraId, timeZone, initialQuer
   const [submittedQuery, setSubmittedQuery] = useState(initialQuery);
   const [segments, setSegments] = useState([]);
   const [nextBeforeId, setNextBeforeId] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const [loadMode, setLoadMode] = useState("");
+  const loading = Boolean(loadMode);
   const [error, setError] = useState("");
   const requestRef = useRef(null);
 
@@ -38,7 +40,7 @@ export function SpeechSearchWorkspace({ cameras, cameraId, timeZone, initialQuer
     requestRef.current?.abort();
     const controller = new AbortController();
     requestRef.current = controller;
-    setLoading(true);
+    setLoadMode(append ? "more" : "search");
     setError("");
     try {
       const params = speechSegmentsQuery({
@@ -65,7 +67,7 @@ export function SpeechSearchWorkspace({ cameras, cameraId, timeZone, initialQuer
     } finally {
       if (requestRef.current === controller) {
         requestRef.current = null;
-        setLoading(false);
+        setLoadMode("");
       }
     }
   }
@@ -85,15 +87,13 @@ export function SpeechSearchWorkspace({ cameras, cameraId, timeZone, initialQuer
   }
 
   const cameraName = (id) => cameras.find((camera) => camera.id === id)?.name || id;
-  const heading = loading && !segments.length
-    ? "Searching…"
-    : submittedQuery
-      ? `${segments.length}${nextBeforeId ? "+" : ""} ${segments.length === 1 && !nextBeforeId ? "transcript" : "transcripts"} matching “${submittedQuery}”`
-      : "Recent speech";
+  const heading = submittedQuery
+    ? `${segments.length}${nextBeforeId ? "+" : ""} ${segments.length === 1 && !nextBeforeId ? "transcript" : "transcripts"} matching “${submittedQuery}”`
+    : "Recent speech";
 
   return <section className="semantic-search-workspace speech-search-workspace">
-    <form onSubmit={submit} className="semantic-search-form"><Search size={20} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder='Words that were said, e.g. “package” or “front door”' aria-label="Search transcripts" autoFocus /><div className="semantic-search-actions"><button type="button" className="secondary" onClick={reset} disabled={loading || (!query && !submittedQuery)}>Reset</button><button type="submit" disabled={loading}>{loading ? "Searching…" : "Search"}</button></div></form>
-    <div className="search-results-heading" aria-live="polite"><strong>{heading}</strong>{cameraId ? <small>{cameraName(cameraId)}</small> : <small>All cameras</small>}</div>
+    <form onSubmit={submit} className="semantic-search-form"><Search size={20} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder='Words that were said, e.g. “package” or “front door”' aria-label="Search transcripts" autoFocus /><div className="semantic-search-actions"><button type="button" className="secondary" onClick={reset} disabled={loading || (!query && !submittedQuery)}>Reset</button><button type="submit" disabled={loading}>Search</button></div></form>
+    <div className="search-results-heading" aria-live="polite">{loadMode === "search" ? <SearchProgress>Searching transcripts…</SearchProgress> : <strong>{heading}</strong>}{cameraId ? <small>{cameraName(cameraId)}</small> : <small>All cameras</small>}</div>
     {disabledReason ? <div className="semantic-search-error"><CircleAlert size={17} />{disabledReason}</div> : null}
     {error ? <div className="semantic-search-error"><CircleAlert size={17} />{error}</div> : null}
     <div className="speech-search-results">
@@ -115,7 +115,7 @@ export function SpeechSearchWorkspace({ cameras, cameraId, timeZone, initialQuer
         </article>;
       })}
       {!loading && !error && !segments.length ? <div className="semantic-search-empty"><Mic size={28} /><strong>{submittedQuery ? "No transcripts match" : "No speech recorded yet"}</strong><span>{submittedQuery ? "Try fewer or different words, or choose All cameras." : "Speech appears here when a listening camera hears someone talk."}</span></div> : null}
-      {nextBeforeId && !error ? <button type="button" className="secondary speech-load-more" onClick={() => void load({ append: true })} disabled={loading}>{loading ? "Loading…" : "Load more"}</button> : null}
+      {nextBeforeId && !error ? <button type="button" className="secondary speech-load-more" onClick={() => void load({ append: true })} disabled={loading}>{loadMode === "more" ? "Loading…" : "Load more"}</button> : null}
     </div>
   </section>;
 }

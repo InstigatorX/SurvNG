@@ -1,0 +1,516 @@
+"""Per-file, forward-only SQLite migrations starting with the v2.1 schema.
+
+Only use this during store initialization. Database recovery and potentially
+large data backfills keep their own lifecycle and progress markers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+
+class SchemaMigrationError(sqlite3.DatabaseError):
+    """The database cannot safely be opened by this build."""
+
+
+@dataclass(frozen=True)
+class Migration:
+    name: str
+    # Identifiers and declarations are trusted constants from this module.
+    required: tuple[tuple[str, str], ...] = ()
+    additions: tuple[tuple[str, str, str], ...] = ()
+    sql: tuple[str, ...] = ()
+
+    def checksum(self, database: str, version: int) -> str:
+        payload = (database, version, self.name, self.required, self.additions, self.sql)
+        return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+
+    def apply(self, conn: sqlite3.Connection, database: str) -> None:
+        for table, fields in self.required:
+            missing = set(fields.split()) - _columns(conn, table)
+            if missing:
+                raise SchemaMigrationError(
+                    f"{database}: {self.name} missing {table} columns {sorted(missing)}"
+                )
+        for table, column, declaration in self.additions:
+            if column not in _columns(conn, table):
+                conn.execute(f"alter table {table} add column {column} {declaration}")
+        for statement in self.sql:
+            # One statement at a time. executescript implicitly commits pending work.
+            conn.execute(statement)
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"pragma main.table_info({table})")}
+
+
+def _baseline(*tables: tuple[str, str]) -> Migration:
+    return Migration("v2.1 baseline", required=tables)
+
+
+# Versions are 1-based positions. Only append to these sequences. Required
+# columns identify the owning store after its v2.1 bootstrap, not optional
+# projections such as semantic embeddings that may be created later.
+_CLASSIFIER_HINTS = Migration(
+    "complete classifier hints",
+    additions=(
+        ("object_crop_classes", "hint_class", "text not null default ''"),
+        ("object_crop_classes", "hint_score", "real not null default 0"),
+    ),
+    sql=(
+        "create index if not exists object_crop_classes_hint on object_crop_classes(classifier_id) "
+        "where hint_class != ''",
+    ),
+)
+# This projection was optional before main v4. Bootstrap its original shape
+# for stores where semantic search has never been enabled.
+MEDIA_FAILURE_TABLE = """
+create table if not exists semantic_media_failures (
+    event_id integer not null references events(id) on delete cascade,
+    model_fingerprint text not null,
+    preprocessing_fingerprint text not null,
+    failure_count integer not null default 0,
+    last_error text not null default '',
+    last_attempt_at real not null,
+    next_attempt_at real not null,
+    primary key(event_id,model_fingerprint,preprocessing_fingerprint)
+)
+"""
+MEDIA_FAILURE_REVISION = Migration(
+    "scope media retries to the failed evidence revision",
+    required=(("semantic_media_failures", "event_id model_fingerprint preprocessing_fingerprint "
+               "failure_count last_error last_attempt_at next_attempt_at"),),
+    additions=(("semantic_media_failures", "evidence_key", "text not null default ''"),),
+)
+_RECORDING_ISSUES = Migration(
+    "retain unresolved recording attachments with their evidence",
+    required=(("events", "id"), ("acquired_observations", "id"), ("scene_observations", "id")),
+    sql=("""
+        CREATE TABLE IF NOT EXISTS recording_attachment_issues (
+            event_id INTEGER UNIQUE REFERENCES events(id) ON DELETE CASCADE,
+            acquired_id TEXT UNIQUE REFERENCES acquired_observations(id) ON DELETE CASCADE,
+            scene_id TEXT UNIQUE REFERENCES scene_observations(id) ON DELETE CASCADE,
+            attempted_path TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            CHECK ((event_id IS NOT NULL) + (acquired_id IS NOT NULL) +
+                   (scene_id IS NOT NULL) = 1)
+        )
+    """,),
+)
+
+
+# Invalidate whole UTC days. A row moved by UPDATE or implicitly displaced
+# by REPLACE can affect a different day. SQLite can skip the implicit delete
+# trigger when recursive_triggers is off, so capture conflicts beforehand.
+_STAMP_DAY = """
+    insert into recording_total_days(day,revision)
+    values (cast({row}.end_epoch / 86400 as integer), randomblob(16))
+    on conflict(day) do update set revision=excluded.revision;
+"""
+_DISPLACED_DAYS = """
+    insert into recording_total_days(day,revision)
+    select cast(end_epoch / 86400 as integer), randomblob(16)
+    from recordings where (path=new.path or rowid=new.rowid)
+      and cast(end_epoch / 86400 as integer) != cast(new.end_epoch / 86400 as integer)
+    on conflict(day) do update set revision=excluded.revision;
+"""
+RECORDING_DAY_TRIGGERS = (
+    "create trigger if not exists retention_days_conflict before insert on recordings begin "
+    f"{_DISPLACED_DAYS} end",
+    "create trigger if not exists retention_days_insert after insert on recordings begin "
+    f"{_STAMP_DAY.format(row='new')} end",
+    "create trigger if not exists retention_days_move before update on recordings "
+    "when old.path is not new.path or old.rowid!=new.rowid or "
+    "cast(old.end_epoch / 86400 as integer)!=cast(new.end_epoch / 86400 as integer) begin "
+    f"{_DISPLACED_DAYS} {_STAMP_DAY.format(row='old')} end",
+    "create trigger if not exists retention_days_update after update on recordings "
+    "when old.path is not new.path or old.rowid!=new.rowid or old.size_bytes!=new.size_bytes "
+    "or old.camera_id!=new.camera_id or old.source!=new.source "
+    "or cast(old.end_epoch / 86400 as integer)!=cast(new.end_epoch / 86400 as integer) begin "
+    f"{_STAMP_DAY.format(row='new')} end",
+    f"create trigger if not exists retention_days_delete before delete on recordings begin "
+    f"{_STAMP_DAY.format(row='old')} end",
+)
+
+MIGRATIONS: dict[str, tuple[Migration, ...]] = {
+    "main": (
+        _baseline(
+            ("events", "id camera_id kind topic message snapshot_path snapshot_size_bytes recording_path "
+             "objects_json created_at detection_intent_id evidence_revision scene_media_revision"),
+            ("scene_incidents", "id revision start_epoch end_epoch state historical"),
+            ("scene_episodes", "id incident_id camera_id start_epoch end_epoch last_activity_epoch "
+             "coverage_json boundary_locked"),
+            ("scene_event_membership", "event_id episode_id"),
+            ("scene_observations", "id event_id episode_id object_id camera_id captured_epoch track_key "
+             "object_index payload_json snapshot_path recording_path source_observation_id"),
+            ("motion_audits", "id event_id related_event_id decision_id camera_id snapshot_path created_at mode "
+             "sensitivity score threshold reason object_detected trigger_count features_json category"),
+            ("object_crop_classes", "observation_id classifier_id class_key embedding_created_at "
+             "model_fingerprint preprocessing_fingerprint classifier_revision scored_at"),
+        ),
+        _CLASSIFIER_HINTS,
+        Migration(
+            "seek recent system review evidence",
+            required=(
+                ("scene_activity_decisions", "created_at reason"),
+                ("scene_analysis_jobs", "attempts end_epoch"),
+            ),
+            sql=(
+                "create index if not exists scene_review_decisions "
+                "on scene_activity_decisions(created_at,reason)",
+                "create index if not exists scene_review_reclaims "
+                "on scene_analysis_jobs(end_epoch) where attempts > 1",
+            ),
+        ),
+        MEDIA_FAILURE_REVISION,
+        _RECORDING_ISSUES,
+        Migration("track semantic cache block revisions", sql=(
+            "create table if not exists semantic_cache_blocks(block integer primary key, revision blob not null)",
+        )),
+    ),
+    "jobs": (_baseline(
+        ("detection_jobs", "id camera_id dedupe_key payload_json state attempts available_at "
+         "lease_expires_at lease_owner event_id last_error created_at updated_at"),
+        ("motion_trigger_jobs", "id camera_id payload_json state attempts available_at lease_expires_at "
+         "lease_owner last_error created_at updated_at"),
+        ("route_watch_consumptions", "target_camera_id source_event_id consumed_at"),
+    ),),
+    "recordings": (_baseline(
+        ("recordings", "path camera_id source name size_bytes modified_at start_epoch duration_seconds "
+         "end_epoch playable health_error validated stream_fingerprint fingerprint_checked "
+         "playback_duration_seconds location_id"),
+        ("recording_index_metadata", "key value"),
+    ), Migration("track recording total revisions by day", sql=(
+        "create table if not exists recording_total_days(day integer primary key, revision blob not null)",
+        *RECORDING_DAY_TRIGGERS,
+    ))),
+    "exports": (_baseline(
+        ("media_exports", "id kind camera_id source start_epoch end_epoch options_json status phase progress "
+         "output_path output_name size_bytes error created_at started_at finished_at expires_at "
+         "cancel_requested protected label origin"),
+    ),),
+    "ema": (_baseline(("ema_route_candidates", "camera_id captured_at payload_json created_at")),),
+    "volume_identity": (
+        _baseline(("volume_identity", "root token external")),
+        Migration("track historical media verification", additions=(
+            ("volume_identity", "history_verified", "integer not null default 0"),
+        )),
+    ),
+    "face": (_baseline(
+        ("face_captures", "id event_id camera_id track offset_seconds captured_epoch box_json landmarks_json "
+         "detector confidence norm embedding embedding_model crop_path capture_version created_at "
+         "group_id assignment frame_width frame_height"),
+        ("face_capture_events", "event_id camera_id event_epoch capture_version state attempts faces "
+         "candidates moment_source sub_frames main_frames seconds error updated_at"),
+    ),),
+    "speech": (_baseline(
+        ("speech_segments", "id camera_id started_at ended_at peak_probability status text language "
+         "score model device reason created_at updated_at content_expired voiced_dbfs noise_dbfs "
+         "conversation_id chunk_index conversation_final conversation_interrupted transcript_in_conversation"),
+    ),),
+    "telemetry": (_baseline(
+        ("camera_metric_buckets", "camera_id sampled_at resolution_minutes expected available live_fps "
+         "main_fps capture_interruptions ema_frames_sampled ema_frames_superseded ema_credible_episodes "
+         "object_checks_admitted object_checks_completed object_check_failures tracking_requested "
+         "tracking_delayed tracking_skipped"),
+        ("system_metric_buckets", "sampled_at resolution_minutes cpu_load_percent memory_used_percent "
+         "application_rss_bytes worker_rss_bytes inference_ms detection_fps detector_requests detector_failures"),
+    ),),
+}
+
+
+# Only these columns may be absent *before* v2.1's bootstrap. The baseline
+# receipt requires every column in the catalog after bootstrap succeeds.
+_BOOTSTRAP_ADDITIONS = {
+    "events": "detection_intent_id evidence_revision scene_media_revision",
+    "scene_observations": "source_observation_id",
+    "face_captures": "group_id assignment frame_width frame_height",
+    "speech_segments": "content_expired voiced_dbfs noise_dbfs conversation_id chunk_index "
+                       "conversation_final conversation_interrupted transcript_in_conversation",
+    "camera_metric_buckets": "expected",
+    "system_metric_buckets": "detection_fps",
+}
+
+
+def _validate_existing_tables(
+    conn: sqlite3.Connection, database: str, tables: set[str], legacy: int,
+) -> None:
+    # CREATE TABLE IF NOT EXISTS cannot fix a name collision. Check existing
+    # tables before index creation, legacy cleanup or interrupted-job recovery.
+    # Absent tables are safe for the store's normal first-use bootstrap.
+    for table, fields in MIGRATIONS[database][0].required:
+        if table not in tables:
+            continue
+        required = set(fields.split())
+        if database == "telemetry" and legacy < 3:
+            # The pre-v3 path rebuilds typed buckets from the available metrics.
+            required &= {"sampled_at", "camera_id", "resolution_minutes"}
+        elif database != "telemetry" or (table == "system_metric_buckets" and legacy < 4):
+            required.difference_update(_BOOTSTRAP_ADDITIONS.get(table, "").split())
+        missing = required - _columns(conn, table)
+        if missing:
+            raise SchemaMigrationError(f"{database}: v2.1 missing {table} columns {sorted(missing)}")
+
+
+# Supplemental physical requirements for tables created by SQL rather than
+# declared via Migration.required/additions. Never rewrite a released checksum.
+_ADOPTED_REQUIREMENTS = {
+    ("main", 1): (
+        ("media_deletion_claims", "path role claimed_at"),
+        ("survng_metadata", "key value"),
+    ),
+    ("main", 5): (("recording_attachment_issues", "event_id acquired_id scene_id attempted_path reason"),),
+    ("main", 6): (("semantic_cache_blocks", "block revision"),),
+    ("recordings", 2): (("recording_total_days", "day revision"),),
+    ("speech", 1): (("speech_metadata", "key value"),),
+    ("telemetry", 1): (("telemetry_metadata", "key value"),),
+}
+
+# Two supported independent restores can lose optional, additive fields.
+# Validate all other physical requirements before allowing either repair.
+_OWNER_REPAIRS = {
+    "main": _CLASSIFIER_HINTS,
+    "face": Migration("complete face frame dimensions", additions=(
+        ("face_captures", "frame_width", "integer"),
+        ("face_captures", "frame_height", "integer"),
+    )),
+}
+
+
+class _IncompleteRestore(SchemaMigrationError):
+    """Only a store owner can complete an explicitly supported restore."""
+
+
+def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: int) -> None:
+    required: dict[str, set[str]] = {}
+    for number, step in enumerate(MIGRATIONS[database][:version], 1):
+        extra = _ADOPTED_REQUIREMENTS.get((database, number), ())
+        for table, fields in step.required + extra:
+            required.setdefault(table, set()).update(fields.split())
+        for table, column, _ in step.additions:
+            required.setdefault(table, set()).add(column)
+    missing = set()
+    for table, columns in required.items():
+        if not _has_table(conn, table):
+            raise SchemaMigrationError(f"{database}: missing table {table}")
+        missing.update((table, field) for field in columns - _columns(conn, table))
+    if missing:
+        repair = _OWNER_REPAIRS.get(database)
+        message = f"{database}: missing required columns {sorted(missing)}"
+        if repair and missing <= {(table, field) for table, field, _ in repair.additions}:
+            raise _IncompleteRestore(message)
+        raise SchemaMigrationError(message)
+    if database == "main" and version >= 6:
+        _validate_revision_table(conn, "semantic_cache_blocks", "block")
+    if database == "recordings" and version >= 2:
+        _validate_revision_table(conn, "recording_total_days", "day")
+        triggers = dict(conn.execute(
+            "select name,sql from main.sqlite_schema where type='trigger' and tbl_name='recordings'"
+        ))
+        for ddl in RECORDING_DAY_TRIGGERS:
+            expected = ddl.replace("create trigger if not exists", "CREATE TRIGGER")
+            if expected not in triggers.values():
+                raise SchemaMigrationError("recordings: invalid retention revision triggers")
+
+
+def _validate_revision_table(conn: sqlite3.Connection, table: str, key: str) -> None:
+    # A text key misses integer lookups. A non-unique key breaks upserts.
+    # Require our own layout, including INTEGER PRIMARY KEY rowid semantics.
+    row = conn.execute(
+        "select sql from main.sqlite_schema where type='table' and name=?", (table,),
+    ).fetchone()
+    expected = f"create table {table}({key} integer primary key, revision blob not null)"
+    if not row or str(row[0]).lower() != expected or conn.execute(
+        f"pragma main.index_list({table})"
+    ).fetchone():
+        raise SchemaMigrationError(f"incompatible revision table: {table}")
+
+
+def preflight_owner_schema(conn: sqlite3.Connection, database: str) -> None:
+    """Complete a supported partial restore before normal setup and recovery."""
+    try:
+        preflight_schema(conn, database)
+    except _IncompleteRestore:
+        conn.execute("begin immediate")
+        try:
+            try:
+                preflight_schema(conn, database)
+            except _IncompleteRestore:
+                _OWNER_REPAIRS[database].apply(conn, database)
+                preflight_schema(conn, database)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+
+def repair_classifier_hints(conn: sqlite3.Connection) -> None:
+    """Restore a missing secondary index on an otherwise complete classifier table."""
+    if not conn.execute(
+        "select 1 from sqlite_master where type='index' and name='object_crop_classes_hint'"
+    ).fetchone():
+        conn.execute(_CLASSIFIER_HINTS.sql[0])
+
+
+def _has_table(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "select 1 from sqlite_master where type='table' and name=?", (table,)
+    ).fetchone() is not None
+
+
+def _validate_recording_issues(conn: sqlite3.Connection) -> None:
+    # IF NOT EXISTS must not adopt an unrelated table or view. SQLite exposes
+    # no CHECK catalog. Compare this fixed definition, including its one-owner
+    # constraint, ignoring whitespace, case and the omitted IF NOT EXISTS.
+    row = conn.execute(
+        "select type, sql from main.sqlite_master where name='recording_attachment_issues' "
+        "collate nocase and type in ('table', 'view', 'index')"
+    ).fetchone()
+    if row is None:
+        return  # First install. A stamped v5 also checks _ADOPTED_REQUIREMENTS.
+    expected = _RECORDING_ISSUES.sql[0].replace(" IF NOT EXISTS", "")
+    if row[0] != "table" or re.findall(r"\w+|\S", row[1].lower()) != re.findall(r"\w+|\S", expected.lower()):
+        raise SchemaMigrationError("main: incompatible recording_attachment_issues definition")
+    for table, _ in _RECORDING_ISSUES.required:
+        columns = conn.execute(f"pragma main.table_info({table})").fetchall()
+        if columns and [col[1] for col in columns if col[5]] != ["id"]:
+            raise SchemaMigrationError(f"main: invalid recording_attachment_issues parent key {table}.id")
+
+
+def preflight_schema(
+    conn: sqlite3.Connection, database: str, *, projection: bool = False,
+) -> int:
+    """Read-only compatibility check before any bootstrap or restart writes."""
+    # A concurrent opener may commit the receipt and header together. Read
+    # both in a single snapshot even when called before a store's first DDL.
+    if conn.in_transaction:
+        return _read_history(conn, database, projection)
+    conn.execute("begin")
+    try:
+        return _read_history(conn, database, projection)
+    finally:
+        conn.rollback()
+
+
+def _read_history(conn: sqlite3.Connection, database: str, projection: bool) -> int:
+    steps = MIGRATIONS[database]
+    legacy = 0
+    header = conn.execute("pragma user_version").fetchone()[0]
+    if header > len(steps):
+        raise SchemaMigrationError(f"{database}: newer schema version {header}, upgrade SurvNG")
+    if database == "main":
+        _validate_recording_issues(conn)
+    if database in ("speech", "telemetry"):
+        # These are v2.1's original, independent metadata versions.
+        metadata = f"{database}_metadata"
+        if _has_table(conn, metadata):
+            missing = {"key", "value"} - _columns(conn, metadata)
+            if missing:
+                raise SchemaMigrationError(f"{database}: missing {metadata} columns {sorted(missing)}")
+            row = conn.execute(
+                f"select value from {metadata} where key='schema_version'"
+            ).fetchone()
+            if row is not None:
+                try:
+                    legacy = int(row[0])
+                except (ValueError, TypeError) as exc:
+                    raise SchemaMigrationError(f"{database}: invalid legacy schema version") from exc
+                if legacy > 4:
+                    raise SchemaMigrationError(f"{database}: newer legacy schema version {legacy}")
+    if not _has_table(conn, "schema_migrations"):
+        if header:
+            raise SchemaMigrationError(f"{database}: missing migration history")
+        # Do not run a store's CREATE/UPDATE statements against an unrelated
+        # SQLite file. A projection or metadata table may be the first table
+        # created during a v2.1 bootstrap interrupted before adoption.
+        tables = {row[0] for row in conn.execute(
+            "select name from sqlite_master where type='table' and name not glob 'sqlite_*'"
+        )}
+        anchors = {table for table, _ in steps[0].required}
+        if database == "main":
+            anchors.update(("appearance_embeddings", "appearance_backfill_jobs", "semantic_embeddings"))
+        if database in ("speech", "telemetry"):
+            anchors.add(f"{database}_metadata")
+        if tables and anchors and tables.isdisjoint(anchors):
+            raise SchemaMigrationError(f"{database}: unrecognized v2.1 database")
+        # Offline projection tools may open a minimal events table. They
+        # cannot adopt the main store or issue migration receipts.
+        if not (projection and database == "main"):
+            _validate_existing_tables(conn, database, tables, legacy)
+        return 0
+    receipt = {"version", "database_name", "name", "checksum", "applied_at", "duration_ms"}
+    missing = receipt - _columns(conn, "schema_migrations")
+    if missing:
+        raise SchemaMigrationError(f"{database}: missing schema_migrations columns {sorted(missing)}")
+    count = 0
+    for row in conn.execute(
+        "select version, database_name, name, checksum from schema_migrations order by version"
+    ):
+        version, owner, name, checksum = row
+        if owner != database:
+            raise SchemaMigrationError(f"{database}: migration history belongs to {owner}")
+        if version != count + 1:
+            raise SchemaMigrationError(f"{database}: non-contiguous migration history at {version}")
+        if version > len(steps):
+            raise SchemaMigrationError(f"{database}: newer schema version {version}, upgrade SurvNG")
+        step = steps[count]
+        if name != step.name or checksum != step.checksum(database, version):
+            raise SchemaMigrationError(f"{database}: migration {version} checksum or name mismatch")
+        count = version
+    if not count or count != header:
+        raise SchemaMigrationError(f"{database}: migration history does not match user_version")
+    _validate_applied_schema(conn, database, count)
+    if database in ("speech", "telemetry") and legacy != 4:
+        raise SchemaMigrationError(f"{database}: missing or incompatible legacy schema version")
+    return count
+
+
+def migrate_schema(conn: sqlite3.Connection, database: str) -> None:
+    """Validate and adopt v2.1, then commit each new step together with its receipt."""
+    if conn.in_transaction:
+        raise SchemaMigrationError(f"{database}: migration requires an idle connection")
+    steps = MIGRATIONS[database]
+    version = preflight_schema(conn, database)
+    while version < len(steps):
+        conn.execute("begin immediate")
+        try:
+            # A different opener may have finished while this one waited.
+            version = preflight_schema(conn, database)
+            if version == len(steps):
+                conn.commit()
+                return
+            if not version:
+                conn.execute(
+                    "create table schema_migrations (version integer primary key, "
+                    "database_name text not null, name text not null, checksum text not null, "
+                    "applied_at text not null, duration_ms real not null)"
+                )
+            step = steps[version]
+            started = time.monotonic()
+            step.apply(conn, database)
+            version += 1
+            conn.execute(
+                "insert into schema_migrations "
+                "(version, database_name, name, checksum, applied_at, duration_ms) "
+                "values (?, ?, ?, ?, ?, ?)",
+                (version, database, step.name, step.checksum(database, version),
+                 datetime.now(timezone.utc).isoformat(), (time.monotonic() - started) * 1000),
+            )
+            conn.execute(f"pragma user_version = {version}")
+            # A step must satisfy the same contract on adoption as on restart.
+            preflight_schema(conn, database)
+            if step is _RECORDING_ISSUES:
+                # An interrupted bootstrap may already have this table and
+                # data. Check only its links, once, before committing the receipt.
+                if conn.execute("pragma main.foreign_key_check(recording_attachment_issues)").fetchone():
+                    raise SchemaMigrationError("main: orphaned recording_attachment_issues")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise

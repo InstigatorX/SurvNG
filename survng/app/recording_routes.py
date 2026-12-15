@@ -46,7 +46,7 @@ from .growing_playlists import (
     day_playlist_entry_lines,
     merge_rows,
 )
-from .media_exports import MediaExportManager
+from .media_exports import ExportDeletionConflict, MediaExportManager
 from .manager_access import (
     ManagerAccessCoordinator,
     guard_manager_generation,
@@ -55,8 +55,10 @@ from .manager_access import (
 from .recording_frame_steps import FRAME_STEP_CONTIGUOUS_SECONDS
 from .recording_media import (
     RECORDING_FMP4_VERSION,
+    first_cut_epoch,
     hls_map_transition,
     playback_segment_duration,
+    recording_video_lead,
     resolve_stream_fingerprints,
 )
 
@@ -221,7 +223,13 @@ def _identity_hydrated_recording_incidents(
 
 def _public_recording_row(row: dict) -> dict:
     payload = dict(row)
-    payload.pop("path", None)
+    path = str(payload.pop("path", None) or "")
+    if path.endswith("-000000000.mp4") and first_cut_epoch(Path(path)) is not None:
+        lead = recording_video_lead(row)
+        # Zero still marks a measured cut, whose audio may outlast video.
+        if lead or (row.get("playback_duration_seconds") is not None
+                    and row["playback_duration_seconds"] == row.get("duration_seconds")):
+            payload["video_lead_seconds"] = lead
     return payload
 
 
@@ -392,6 +400,10 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             )
             selected = replace(
                 selected,
+                # The original start also determines how much leading
+                # audio the already published fragment skipped.
+                wall_start_epoch=served.start_epoch,
+                wall_end_epoch=served.start_epoch + served.duration_seconds,
                 media_duration_seconds=served.duration_seconds,
             )
         # The manifest owns the compact media timeline. Index changes between
@@ -882,6 +894,8 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             return _public_media_export(
                 deps.get_media_exports().set_protected(job_id, request.protected)
             )
+        except ExportDeletionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
         except KeyError:
             raise HTTPException(status_code=404, detail="export not found") from None
 
@@ -1107,15 +1121,16 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
         start = float(row["start_epoch"])
         end = float(row["end_epoch"])
         frames = deps.recording_segment_frames(active_manager, row)
+        lead = recording_video_lead(row)
         # Only times this segment answers for: frame.jpg finds a frame by
         # the segment that holds its time.
         times = [
-            round(start + offset, 6) for offset in frames.times
-            if start <= start + offset < end
+            round(start + (offset - lead), 6) for offset in frames.times
+            if 0 <= offset - lead < end - start
         ]
         if not times:
             # The video lies outside the indexed span: show its first frame.
-            times = [round(start + max(0.0, min(frames.times[0], end - start - 0.001)), 6)]
+            times = [round(start + max(0.0, min(frames.times[0] - lead, end - start - 0.001)), 6)]
         previous = None
         following = None
         for nearby in active_manager.recorder.recording_rows_between(

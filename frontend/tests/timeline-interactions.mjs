@@ -48,6 +48,11 @@ try {
   mkdirSync(media);
   execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=12:d=30", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "120", "-sc_threshold", "0", "-f", "hls", "-hls_time", "10", "-hls_playlist_type", "vod", "-hls_segment_filename", join(media, "%d.ts"), join(media, "index.m3u8")]);
   execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-i", join(media, "0.ts"), "-c", "copy", "-movflags", "+faststart", join(media, "segment.mp4")]);
+  execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=10:d=2",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+    "-vf", "setpts=PTS+0.2/TB", "-fps_mode", "passthrough", "-c:v", "libx264",
+    "-threads", "1", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", join(media, "tail.mp4")]);
   execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-i", join(media, "0.ts"), "-frames:v", "1", join(media, "preview.jpg")]);
   server = await createServer({ root, configFile: false, logLevel: "error", cacheDir: join(temporary, "vite"), server: { host: "127.0.0.1", port: Number(process.env.TIMELINE_INTERACTIONS_PORT) || 0 }, plugins: [{ name: "full-timeline-fixture", configureServer(vite) {
     vite.middlewares.use((req, res, next) => {
@@ -80,7 +85,7 @@ try {
         if (kind === "segment.mp4") { serveFile(req, res, join(media, "segment.mp4")); return; }
         if (kind === "preview.jpg") { serveFile(req, res, join(media, "preview.jpg")); return; }
       }
-      if (/^\/timeline-interactions-media\/[012]\.ts$/.test(path)) { serveFile(req, res, join(media, path.split("/").at(-1))); return; }
+      if (/^\/timeline-interactions-media\/([012]\.ts|tail\.mp4)$/.test(path)) { serveFile(req, res, join(media, path.split("/").at(-1))); return; }
       if (path.startsWith("/api/")) { res.writeHead(404); res.end(`Unmocked fixture API: ${path}`); return; }
       next();
     });
@@ -94,12 +99,23 @@ try {
     const engine = process.env.TIMELINE_INTERACTIONS_BROWSER || "chromium";
     const macChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
     browser = engine === "webkit" ? await webkit.launch() : await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || (existsSync(macChrome) ? macChrome : undefined), headless: true });
+    await runArchiveReplayCheck(browser, url);
     await runAvailabilityPlaybackCheck(browser, url);
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.goto(url);
     await page.waitForFunction(() => window.timelineFixture?.snapshot().readyState >= 2);
+    // The speed list's height, and that of a button in its HUD row.
+    const speedListHeights = (target) => target.evaluate(() => {
+      const hud = document.querySelector(".recording-hero-controls");
+      const height = (node) => Math.round(node.getBoundingClientRect().height * 10) / 10;
+      return [height(hud.querySelector(".timeline-hud-rate select")), height(hud.querySelector(".timeline-hud-follow"))];
+    });
+    assert.equal(...(await speedListHeights(page)), "on a phone the speed list is as tall as the buttons beside it");
+    // The page keeps a phone's own overscroll (pull to refresh).
+    const pageOverscroll = (target) => target.evaluate(() => getComputedStyle(document.documentElement).overscrollBehaviorY);
+    assert.equal(await pageOverscroll(page), "auto");
     if (process.env.TIMELINE_INTERACTIONS_SCREENSHOT) await page.screenshot({ path: process.env.TIMELINE_INTERACTIONS_SCREENSHOT });
     await runInteractions(page, url, engine);
     assert.deepEqual(errors, [], "full mobile page must not raise JavaScript errors");
@@ -109,10 +125,55 @@ try {
     // Wider screens also switch camera from the companion strip beside the hero.
     await desktop.getByRole("button", { name: "Show Yard recording at the current time", exact: true }).click();
     await desktop.waitForFunction(() => window.timelineFixture.snapshot().context?.camera_id === "yard");
-    // The player HUD carries the day picker; the Event Rail carries the zoom.
-    await desktop.locator(".timeline-hud-day .recordings-v2-date-toggle").click();
-    await desktop.getByRole("dialog", { name: "Choose recording day" }).getByRole("button", { name: "8", exact: true }).click();
+    // The playback speed list is a real target in the HUD (the HUD passes
+    // clicks through to the picture everywhere but on its controls), and the
+    // speed chosen there reaches the video.
+    const speed = desktop.locator(".recording-hero-controls .timeline-hud-rate select");
+    assert.equal(await speed.evaluate((select) => {
+      const box = select.getBoundingClientRect();
+      return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === select;
+    }), true, "a click on the speed list lands on it, not on the video behind");
+    assert.equal(...(await speedListHeights(desktop)), "the speed list is as tall as the buttons beside it");
+    // With a mouse, a wheel where nothing scrolls does not drag the page
+    // (an app-wide rule): the workspace fills the window and the page does
+    // not overscroll.
+    assert.deepEqual(await desktop.evaluate(() => [document.scrollingElement.scrollHeight - document.scrollingElement.clientHeight, getComputedStyle(document.documentElement).overscrollBehaviorY]), [0, "none"]);
+    await speed.selectOption("2");
+    await desktop.waitForFunction(() => window.timelineFixture.video().playbackRate === 2 && new URL(location.href).searchParams.get("speed") === "2");
+    await speed.selectOption("1");
+    await desktop.waitForFunction(() => window.timelineFixture.video().playbackRate === 1);
+    // The Event Rail carries day navigation, above its event filter, and the
+    // zoom; the player HUD no longer repeats the day.
+    const dayNav = desktop.locator(".event-rail-controls .event-rail-day");
+    assert.equal(await desktop.locator(".recording-hero-controls .timeline-hud-day").count(), 0);
+    assert.equal(await dayNav.evaluate((nav) => {
+      const filters = nav.parentElement.querySelector(".event-rail-filters");
+      return nav.getBoundingClientRect().bottom <= filters.getBoundingClientRect().top;
+    }), true, "day navigation is above the event filter");
+    await dayNav.locator(".recordings-v2-date-toggle").click();
+    const calendar = desktop.getByRole("dialog", { name: "Choose recording day" });
+    // (The calendar is placed a frame or two after it appears.)
+    await calendar.waitFor();
+    await desktop.waitForFunction(() => {
+      const toggle = document.querySelector(".event-rail-day .recordings-v2-date-toggle").getBoundingClientRect();
+      const box = document.querySelector(".recordings-v2-date-calendar").getBoundingClientRect();
+      return box.top >= toggle.bottom && box.bottom <= window.innerHeight && box.left >= 0 && box.right <= window.innerWidth;
+    }, null, { timeout: 5000 }).catch(() => { throw new Error("the calendar opens below the date, on screen, not over it"); });
+    await calendar.getByRole("button", { name: "8", exact: true }).click();
     await desktop.waitForFunction(() => new URL(location.href).searchParams.get("date") === "2026-09-08");
+    await dayNav.getByRole("button", { name: "Next day", exact: true }).click();
+    await desktop.waitForFunction(() => new URL(location.href).searchParams.get("date") === "2026-09-09");
+    await dayNav.getByRole("button", { name: "Previous day", exact: true }).click();
+    await desktop.waitForFunction(() => new URL(location.href).searchParams.get("date") === "2026-09-08");
+    // Catch up keeps it above its filter too; Cameras has no filter, so its
+    // player HUD carries the day instead.
+    await desktop.getByRole("group", { name: "Timeline view" }).getByRole("button", { name: "Catch up", exact: true }).click();
+    await desktop.locator(".catchup-story .event-rail-day").waitFor();
+    await desktop.getByRole("group", { name: "Timeline view" }).getByRole("button", { name: "Cameras", exact: true }).click();
+    await desktop.locator(".recording-hero-controls .timeline-hud-day").waitFor();
+    assert.equal(await desktop.locator(".event-rail-day").count(), 0);
+    await desktop.getByRole("group", { name: "Timeline view" }).getByRole("button", { name: "Timeline", exact: true }).click();
+    await dayNav.waitFor();
     await desktop.getByRole("group", { name: "Rail zoom" }).getByRole("button", { name: "6h", exact: true }).click();
     await desktop.waitForFunction(() => window.timelineFixture.snapshot().railSpan === "6h" && new URL(location.href).searchParams.get("rail") === "360");
     console.log("Full Timeline interaction checks passed");
@@ -122,6 +183,47 @@ try {
   for (const response of streams) response.end();
   await server?.close();
   rmSync(temporary, { recursive: true, force: true });
+}
+
+async function runArchiveReplayCheck(browser, url) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  await page.clock.setFixedTime(new Date((dayStart + 36 * 3600) * 1000));
+  const start = Number(new URL(url).searchParams.get("at"));
+  const range = { start_epoch: start, end_epoch: start + 2 };
+  await page.route("**/recordings/day?**", route => route.fulfill({ json: {
+    available_sources: ["main"], availability: [range], incidents: [],
+  } }));
+  await page.route("**/recordings/window?**", route => {
+    const query = new URL(route.request().url()).searchParams;
+    return route.fulfill({ json: {
+      start_epoch: Number(query.get("start_epoch")), end_epoch: Number(query.get("end_epoch")),
+      recordings: [{ ...range, duration_seconds: 2, video_lead_seconds: .2 }],
+    } });
+  });
+  await page.route("**/recordings/segment.mp4?**", route => route.continue({
+    url: new URL("/timeline-interactions-media/tail.mp4", route.request().url()).href,
+  }));
+  await page.goto(url + "&transport=original");
+  const video = page.locator(".recording-hero-media video.active");
+  await video.waitFor();
+  const play = page.locator(".recording-hero-controls").getByRole("button", { name: "Play", exact: true });
+  await play.click();
+  await page.waitForFunction(() => {
+    const video = document.querySelector(".recording-hero-media video.active");
+    return video?.paused && video.currentTime >= 2.2;
+  });
+  assert.ok(await video.evaluate(v => !v.ended && v.duration >= 4.9 && v.currentTime < 3),
+    "stop on the last video frame before the audio tail");
+  await play.waitFor({ state: "visible", timeout: 2000 });
+  await video.evaluate(v => v.addEventListener("seeking", () => { window.replayTime = v.currentTime; }, { once: true }));
+  await play.click();
+  await page.waitForFunction(() => {
+    const video = document.querySelector(".recording-hero-media video.active");
+    return !video.paused && !video.seeking && video.currentTime > .3 && video.currentTime < 2;
+  });
+  assert.ok(Math.abs(await page.evaluate(() => window.replayTime) - .2) < .05,
+    "replay starts at the first video sample, after audio preroll");
+  await page.close();
 }
 
 async function runAvailabilityPlaybackCheck(browser, url) {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { sightingRuleSeed } from "../src/incidentPriority.mjs";
 import { INCIDENT_GALLERY_CHUNK, incidentGalleryColumns, incidentFilterValues, keepIncidentIdentity, mergeIncidentHead, toggleIncidentFilterValue } from "../src/incidentNavigation.mjs";
 
 // Preferences read from browser storage and range inputs arrive as strings.
@@ -52,5 +53,18 @@ assert.deepEqual(mergeIncidentHead(shown, shown.map((item) => ({ ...item }))), s
 // When the fresh read is the whole list, older incidents it no longer has are dropped.
 assert.deepEqual(mergeIncidentHead(shown, [card(5), card(3)], 2).map((item) => item.id), ["incident-5", "incident-3"]);
 assert.deepEqual(mergeIncidentHead(shown, [card(5), card(3)], 9).map((item) => item.id), ["incident-5", "incident-3", "incident-2", "incident-1"]);
+
+// A parked car shares both the camera and label with the moving car; only its
+// own confirmed evidence can prefill a priority rule.
+const priorityIncident = { priority_candidates: [
+  { object_id: "moving", camera_id: "back-left", label: "car", zone: "Road" },
+  { object_id: "moving", camera_id: "gate", label: "car", zone: "Driveway" },
+] };
+assert.equal(sightingRuleSeed(priorityIncident, { id: "parked", label: "car" }, "gate"), null);
+assert.deepEqual(sightingRuleSeed(priorityIncident, { id: "moving" }, "unrelated").targets, []);
+assert.equal(sightingRuleSeed({}, { id: "moving" }, "gate"), null);
+assert.deepEqual(sightingRuleSeed(priorityIncident, { id: "moving" }, "gate"), {
+  label: "car", priority: "normal", targets: [{ camera_id: "gate", zone: "Driveway" }],
+});
 
 console.log("incident gallery tests passed");

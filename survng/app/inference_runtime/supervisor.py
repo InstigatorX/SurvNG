@@ -656,28 +656,9 @@ class InferenceSupervisor:
 
     def _base_face_status(self) -> dict[str, Any]:
         return {
-            "enabled": bool(self.config.face_recognition_enabled),
+            "enabled": bool(self.config.face_capture_enabled),
             "ready": False,
             "error": "Face inference worker has not started.",
-            "device": self.config.face_recognition_device,
-            "model_path": self.config.face_embedding_model_path,
-            "landmark_model_path": self.config.face_landmark_model_path,
-            "embedding_profile": self.config.face_embedding_profile,
-            "detector": {
-                "enabled": bool(self.config.face_detection_model_path),
-                "ready": False,
-                "error": "Face inference worker has not started.",
-                "model_path": self.config.face_detection_model_path,
-                "threshold": self.config.face_detection_threshold,
-            },
-            "alignment_enabled": False,
-            "landmark_input_shape": [],
-            "model_fingerprint": "",
-            "input_shape": [],
-            "input_color_order": "",
-            "embedding_size": 0,
-            "model_load_ms": None,
-            "match_threshold": self.config.face_match_threshold,
         }
 
     def _base_reid_status(self) -> dict[str, Any]:
@@ -948,18 +929,6 @@ class InferenceSupervisor:
         finally:
             self._leave_device_workload(workload)
 
-    def embed(self, face: np.ndarray) -> np.ndarray:
-        if not self.config.face_recognition_enabled:
-            raise InferenceUnavailable("Face recognition is disabled.")
-        workload = InferenceWorkload.ENRICHMENT
-        if not self._enter_device_workload(workload, source="face_embedding"):
-            raise InferenceUnavailable("face embedding shed for incident inference")
-        try:
-            result = self._face.request("embed", frame=face, workload=workload)
-            return np.asarray(result, dtype=np.float32)
-        finally:
-            self._leave_device_workload(workload)
-
     def face_capture_unavailable(self) -> str:
         """Why face capture cannot run, from the face worker's last status; "" when it may.
 
@@ -987,33 +956,6 @@ class InferenceSupervisor:
             raise InferenceShed("face capture shed for incident inference")
         try:
             return list(self._face.request("capture_faces", frame=crop, embed=embed, workload=workload) or [])
-        finally:
-            self._leave_device_workload(workload)
-
-    def detect_faces(self, frame: np.ndarray) -> list[dict[str, Any]]:
-        if (
-            not self.config.face_recognition_enabled
-            or not self.config.face_detection_model_path
-        ):
-            return []
-        workload = InferenceWorkload.ENRICHMENT
-        if not self._enter_device_workload(workload, source="face_detection"):
-            return []
-        try:
-            return list(
-                self._face.request(
-                    "detect_faces",
-                    frame=frame,
-                    confidence_threshold=self.config.face_detection_threshold,
-                    workload=workload,
-                )
-                or []
-            )
-        except EvidenceWorkPreempted:
-            raise
-        except Exception as exc:
-            LOGGER.warning("Dedicated face detection unavailable: %s", exc)
-            return []
         finally:
             self._leave_device_workload(workload)
 
@@ -1263,15 +1205,6 @@ class InferenceSupervisor:
         runtime["pending_frames"] = runtime["queue_depth"]
         runtime["workloads"] = self.workload_status()
         status["runtime"] = runtime
-        return status
-
-    def face_status(self) -> dict[str, Any]:
-        status = self._face.status()
-        status["enabled"] = bool(self.config.face_recognition_enabled)
-        status["match_threshold"] = self.config.face_match_threshold
-        detector = dict(status.get("detector") or {})
-        detector["threshold"] = self.config.face_detection_threshold
-        status["detector"] = detector
         return status
 
     def reid_status(self) -> dict[str, Any]:

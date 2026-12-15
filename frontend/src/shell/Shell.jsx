@@ -10,15 +10,18 @@ import {
   Search,
   LogOut,
   ChevronDown,
+  Monitor,
+  Moon,
   UserRound,
   Siren,
   Sun,
+  Tags,
   Users,
   Rows3,
   Video,
   X,
 } from "lucide-react";
-import { compactDesktopNavigation, DESKTOP_PRIMARY_WORKSPACES, MOBILE_PRIMARY_WORKSPACES, workspaceDefinition, workspaceHref } from "../workspaceNavigation.mjs";
+import { compactDesktopNavigation, desktopWorkspacesFor, MOBILE_PRIMARY_WORKSPACES, workspaceDefinition, workspaceHref } from "../workspaceNavigation.mjs";
 import { appUrl, recordingsHref } from "../shared/api.js";
 import { useModalFocus } from "../shared/hooks.js";
 import { RecordingHealthBar } from "./RecordingHealthBar.jsx";
@@ -31,6 +34,7 @@ export const WORKSPACE_ICONS = Object.freeze({
   exports: Download,
   search: Search,
   people: Users,
+  classifier: Tags,
   admin: Cog,
 });
 
@@ -44,7 +48,7 @@ export function MobileMoreSheet({ links, page, session = null, onClose }) {
         {links.map(([id, label, href, Icon]) => <a className={page === id ? "active" : ""} aria-current={page === id ? "page" : undefined} href={href} key={id}><Icon size={20} /><span>{label}</span></a>)}
         {session?.user?.role === "viewer" ? null : (
           <>
-            <a href={appUrl("/admin?section=telemetry")}><Gauge size={20} /><span>System status</span></a>
+            <a href={appUrl("/admin?section=telemetry&subsection=health")}><Gauge size={20} /><span>System status</span></a>
             <a href={appUrl("/admin?section=general")}><Sun size={20} /><span>Appearance</span></a>
           </>
         )}
@@ -62,6 +66,11 @@ export function accountInitialsFor(name = "") {
   const letters = words.length > 1 ? first[0] + Array.from(words[1])[0] : first.slice(0, 2).join("");
   return letters.toUpperCase();
 }
+
+const MENU_ITEMS = "[role=menuitem], [role=menuitemradio]";
+
+// Light, dark, or follow the device; the same choice as Admin › General › Theme.
+const THEME_CHOICES = [["light", "Light", Sun], ["dark", "Dark", Moon], ["auto", "Auto", Monitor]];
 
 /** Small disclosure menu for the top bar (More workspaces, account). Closes on outside click, Escape and selection. */
 function TopbarMenu({ className, label, buttonLabel = undefined, menuLabel, children }) {
@@ -88,11 +97,11 @@ function TopbarMenu({ className, label, buttonLabel = undefined, menuLabel, chil
     };
   }, [open]);
   useEffect(() => {
-    if (open) rootRef.current?.querySelector("[role=menuitem]")?.focus();
+    if (open) rootRef.current?.querySelector(MENU_ITEMS)?.focus();
   }, [open]);
   function moveFocus(event) {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    const items = [...(rootRef.current?.querySelectorAll("[role=menuitem]") || [])];
+    const items = [...(rootRef.current?.querySelectorAll(MENU_ITEMS) || [])];
     if (!items.length) return;
     event.preventDefault();
     const current = items.indexOf(document.activeElement);
@@ -112,7 +121,7 @@ function TopbarMenu({ className, label, buttonLabel = undefined, menuLabel, chil
   );
 }
 
-export function Shell({ page, theme, textSize = "default", interfaceFont = "inter", recordingContext, session = null, onSignOut = null, children }) {
+export function Shell({ page, theme, setTheme = null, textSize = "default", interfaceFont = "inter", recordingContext, session = null, onSignOut = null, children }) {
   const shellRef = useRef(null);
   const topbarRef = useRef(null);
   const workspaceHeadingRef = useRef(null);
@@ -129,7 +138,7 @@ export function Shell({ page, theme, textSize = "default", interfaceFont = "inte
       WORKSPACE_ICONS[id],
     ];
   };
-  const workspaceLinks = [...DESKTOP_PRIMARY_WORKSPACES, ...(session?.user?.role === "viewer" ? [] : ["admin"])].map(workspaceLink);
+  const workspaceLinks = desktopWorkspacesFor(session?.user?.role).map(workspaceLink);
   const mobileLinks = MOBILE_PRIMARY_WORKSPACES.filter((id) => id !== "more").map(workspaceLink);
   const mobilePrimaryIds = new Set(MOBILE_PRIMARY_WORKSPACES.filter((id) => id !== "more"));
   const moreLinks = workspaceLinks.filter(([id]) => !mobilePrimaryIds.has(id));
@@ -242,6 +251,10 @@ export function Shell({ page, theme, textSize = "default", interfaceFont = "inte
         <div className="workspace-system-bar" aria-label="System status"><RecordingHealthBar /></div>
         <TopbarMenu className="topbar-account" label={accountInitials} buttonLabel={session?.user ? `Account: ${accountName}` : "Account and help"} menuLabel="Account">
           {session?.user ? <div className="topbar-account-identity" role="none"><strong>{accountName}</strong><small>{session.user.role}</small></div> : null}
+          {setTheme ? <div className="topbar-theme" role="group" aria-label="Theme">
+            {/* Choosing keeps the menu open, so the change can be seen and undone. */}
+            {THEME_CHOICES.map(([value, label, Icon]) => <button type="button" role="menuitemradio" aria-checked={theme === value} className={theme === value ? "active" : ""} onClick={() => setTheme(value)} key={value}><Icon size={15} aria-hidden="true" /><span>{label}</span></button>)}
+          </div> : null}
           <a role="menuitem" href={appUrl("/help")}><CircleHelp size={16} aria-hidden="true" /><span>Help</span></a>
           {session?.user && onSignOut ? <button type="button" role="menuitem" onClick={onSignOut}><LogOut size={16} aria-hidden="true" /><span>Sign out</span></button> : null}
         </TopbarMenu>

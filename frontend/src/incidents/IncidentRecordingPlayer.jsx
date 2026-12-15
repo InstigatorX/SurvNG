@@ -7,7 +7,10 @@ import {
   recordingPlayableEpoch,
   recordingTransportOverride,
   recordingSegmentAt,
+  recordingSegmentEpoch,
+  recordingSegmentForTransport,
   recordingSegmentLocalTime,
+  recordingSegmentVideoEnd,
   recordingEpochAfterSegment,
   seekVideoToTime,
   supportsNativeRecordingHls,
@@ -88,7 +91,7 @@ function epochForMediaTime(rows, mediaTime) {
 }
 
 function overlayClock(rows, mediaTime, segment) {
-  if (segment) return { windowStartEpoch: segment.start_epoch, mediaStartTime: 0 };
+  if (segment) return { windowStartEpoch: segment.start_epoch, mediaStartTime: segment.video_lead_seconds || 0 };
   const clip = rows.find((item) => item.media_start <= mediaTime && mediaTime < item.media_end) || rows[0];
   if (!clip) return { windowStartEpoch: null, mediaStartTime: null };
   return { windowStartEpoch: clip.start_epoch - clip.media_start, mediaStartTime: 0 };
@@ -112,6 +115,7 @@ export function IncidentRecordingPlayer({
   // its start, and report the playhead so a caller can follow it.
   initialEpoch = null,
   onPlayhead = null,
+  onVideoFrame = null,
   // Optional: told once when this window has no recording, so a caller can move on.
   onUnavailable = null,
   // Optional: the camera's settings. A fisheye or panorama camera's video is
@@ -248,7 +252,7 @@ export function IncidentRecordingPlayer({
   // HLS owns a whole window; native playback owns the segment at the latest
   // requested epoch, including seeks and automatic segment handoffs.
   const segment = transport === "hls" || Number(loaded?.start) !== windowStart
-    ? null : recordingSegmentAt(rows, recordingPlayableEpoch(rows, targetEpoch));
+    ? null : recordingSegmentForTransport(recordingSegmentAt(rows, recordingPlayableEpoch(rows, targetEpoch)), transport);
   const mediaTime = transport === "hls" ? playbackMediaTimeForEpoch(rows, playable) : null;
   const manifestUrl = transport === "hls" && loaded && Number.isFinite(mediaTime)
     ? `${recordingDayHlsUrl(loaded.cameraId, loaded.start, loaded.end, loaded.source, mediaTime)}&reload=${loaded.revision}`
@@ -258,9 +262,45 @@ export function IncidentRecordingPlayer({
     : "";
   const playbackUrl = manifestUrl || segmentUrl;
 
+  const frameListener = useRef(onVideoFrame);
+  frameListener.current = onVideoFrame;
+  const presented = useRef(null);
+  useEffect(() => {
+    // A paused video may not deliver another frame when the incident data refreshes.
+    if (onVideoFrame && presented.current) onVideoFrame(...presented.current);
+  }, [onVideoFrame]);
+
+  const hasFrameListener = Boolean(onVideoFrame);
+  const segmentStart = segment?.start_epoch;
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!hasFrameListener || !video || !playbackUrl || loading || error) return;
+    let handle;
+    function report(time) {
+      const epoch = segment ? recordingSegmentEpoch(segment, time) : epochForMediaTime(loaded.rows, time);
+      presented.current = [cameraId, loaded.source, epoch];
+      frameListener.current?.(cameraId, loaded.source, epoch);
+    }
+    function nextFrame(_, metadata) {
+      report(metadata.mediaTime);
+      handle = video.requestVideoFrameCallback(nextFrame);
+    }
+    function timeUpdate() {
+      report(video.currentTime);
+    }
+    if (video.requestVideoFrameCallback) handle = video.requestVideoFrameCallback(nextFrame);
+    else video.addEventListener("timeupdate", timeUpdate);
+    return () => {
+      if (handle != null) video.cancelVideoFrameCallback(handle);
+      video.removeEventListener("timeupdate", timeUpdate);
+      presented.current = null;
+      frameListener.current?.(cameraId, loaded.source, null);
+    };
+  }, [cameraId, loaded, segmentStart, playbackUrl, loading, error, hasFrameListener]);
+
   function mediaEpoch(video) {
     if (!video || !rows.length) return null;
-    if (transport !== "hls" && segment) return segment.start_epoch + Number(video.currentTime || 0);
+    if (transport !== "hls" && segment) return recordingSegmentEpoch(segment, video.currentTime);
     return epochForMediaTime(rows, video.currentTime);
   }
 
@@ -278,8 +318,11 @@ export function IncidentRecordingPlayer({
       ? playbackMediaTimeForEpoch(rows, next)
       : recordingSegmentLocalTime(segment, next, video);
     if (!Number.isFinite(local)) return;
-    if (Math.abs(Number(video.currentTime || 0) - local) > 0.35) seekVideoToTime(video, local);
-    setClock(overlayClock(rows, transport === "hls" ? local : (segment ? segment.media_start + local : local), transport === "hls" ? null : segment));
+    const measured = Number.isFinite(segment?.video_lead_seconds);
+    if (Math.abs(Number(video.currentTime || 0) - local) > (measured ? 0 : 0.35)) {
+      seekVideoToTime(video, local, { allowFastSeek: !measured });
+    }
+    setClock(overlayClock(rows, local, segment));
   }
 
   useEffect(() => {
@@ -304,7 +347,7 @@ export function IncidentRecordingPlayer({
     const epoch = mediaEpoch(video);
     if (!Number.isFinite(epoch) || epoch < startEpoch - 0.5) return;
     setPlayhead(epoch);
-    setClock(overlayClock(rows, transport === "hls" ? video.currentTime : (segment ? (segment.media_start || 0) + video.currentTime : video.currentTime), transport === "hls" ? null : segment));
+    setClock(overlayClock(rows, video.currentTime, segment));
     if (epoch >= safeEnd - 0.05) {
       video.pause?.();
       finishEpisode();
@@ -315,7 +358,7 @@ export function IncidentRecordingPlayer({
 
   function handleEnded(event) {
     const video = event?.currentTarget;
-    if (!video?.ended) {
+    if (!video?.ended && !event?.videoEnded) {
       finishEpisode();
       return;
     }
@@ -443,6 +486,7 @@ export function IncidentRecordingPlayer({
         <NativeRecordingVideo
           ref={videoRef}
           src={segmentUrl}
+          videoEndTime={recordingSegmentVideoEnd(segment)}
           autoPlay={playing}
           muted={muted}
           onLoadedMetadata={(event) => { readySourceRef.current = playbackUrl; ignorePauseRef.current = performance.now() + 1500; seekVideo(event.currentTarget, targetEpoch); }}

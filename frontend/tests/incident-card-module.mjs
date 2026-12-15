@@ -38,7 +38,10 @@ assert.match(relatedIncidents, /export function RelatedAppearanceIncidents\(/);
 assert.match(replayAnalysis, /export function ReplayAnalysisControls\(/);
 assert.doesNotMatch(incidentCard, /export function RelatedAppearanceIncidents\(|<h3>Replay analysis<\/h3>\s*<div className="incident-analysis-modes"/);
 assert.match(incidentCard, /import \{ RelatedAppearanceIncidents \} from "\.\/RelatedIncidents\.jsx"/);
-assert.match(incidentPage, /<RelatedAppearanceIncidents[\s\S]*<ReplayAnalysisControls|<ReplayAnalysisControls[\s\S]*<RelatedAppearanceIncidents/);
+const relatedViews = readFileSync(join(directory, "../src/incidents/IncidentSections.jsx"), "utf8");
+assert.match(incidentPage, /<ReplayAnalysisControls /);
+assert.match(incidentPage, /<IncidentSections /);
+assert.match(relatedViews, /<RelatedAppearanceIncidents /);
 // The cross-camera trace, technical details, snapshot download and Ask
 // assistant moved to the incident page; the unmounted inspector no longer has them.
 const crossCameraTrace = readFileSync(join(directory, "../src/incidents/CrossCameraTrace.jsx"), "utf8");
@@ -46,11 +49,10 @@ const technicalDetails = readFileSync(join(directory, "../src/incidents/Incident
 assert.match(crossCameraTrace, /export function CrossCameraTracePanel\(/);
 assert.match(technicalDetails, /export function IncidentTechnicalDetails\(/);
 assert.doesNotMatch(incidentCard, /CrossCameraTracePanel|incident-technical-details|eventSnapshotDownloadUrl|onAskAssistant|incident-ask-assistant/);
-assert.match(incidentPage, /import \{ CrossCameraTracePanel \} from "\.\/CrossCameraTrace\.jsx"/);
-assert.match(incidentPage, /<CrossCameraTracePanel[\s\S]*headingHidden/);
+assert.match(relatedViews, /<CrossCameraTracePanel /);
 assert.match(incidentPage, /<IncidentTechnicalDetails /);
 assert.match(incidentPage, /eventSnapshotDownloadUrl\(snapshotEvent\)/);
-assert.match(incidentPage, /onAskAssistant\("Analyze this incident"\)/);
+assert.doesNotMatch(incidentPage, /onAskAssistant/);
 // A box on the picture reaches the sighting's own Find similar, not a second search.
 assert.match(incidentPage, /similarRequest=\{similarRequest\}/);
 assert.equal((incidentPage.match(/<VisualSimilarIncidents/g) || []).length, 0);

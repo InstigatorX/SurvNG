@@ -165,6 +165,7 @@ def test_filter_uses_operator_corrected_labels_case_insensitively(index, bank, c
                          (0, 0, 10, 40), observation_id="obs-b"),
     ], np.stack([crop("hat", "trousers")]), IDENTITY)
     # A dog corrected to "Person" becomes searchable; a person corrected to "Dog" does not.
+    # cached=False covers the scan's own person clause, which must let corrected rows through.
     add_scene_tables(index, {"obs-a": " Person", "obs-b": "Dog", "obs-c": "person\t"})
     index.upsert([
         SemanticEvidence(3, "gate", "2026-01-01T00:00:03+00:00", "object_crop", "scene:c", "3c.jpg", "person",

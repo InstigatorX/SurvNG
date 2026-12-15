@@ -1,12 +1,15 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { appUrl, fetch } from "../shared/api.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { formatTimeOnly } from "../shared/format.js";
 import { recordingPreviewUrl } from "../shared/mediaUrls.js";
-import { sceneEstablishmentText } from "../incidentScene.mjs";
+import { IncidentObjectIcon } from "../shared/evidence.jsx";
+import { sceneEstablishmentText, sceneObjectDetection } from "../incidentScene.mjs";
 import {
-  analysisChips, canFindSimilar, cardOrder, coverageChips, cropBackgroundStyle, epochOf, establishmentReasonText, objectBestObservation, objectName, objectPath,
+  analysisChips, canFindSimilar, coverageChips, cropBackgroundStyle, epochOf, objectBestObservation, objectName, objectPath,
   objectSummary, observationSnapshotUrl,
 } from "../incidentStory.mjs";
+import { SlidingPanel } from "./IncidentSections.jsx";
 import { VisualSimilarIncidents } from "./IncidentCard.jsx";
 import { IncidentAnalysisStatus } from "./IncidentAnalysisStatus.jsx";
 
@@ -35,43 +38,44 @@ function ObjectThumb({ object }) {
   </span>;
 }
 
-export function ObjectCards({ objects, selectedId, cameraName, timeZone, identities, objectNames = null, onSelect }) {
+function ObjectClassTags({ object }) {
+  const classes = Array.isArray(object.classifications) ? object.classifications : [];
+  return classes.map((item) => {
+    const automatic = item.status !== "confirmed";
+    return <React.Fragment key={item.value}> <span className="story-class-tag"
+      title={`${item.classifier_name}: ${item.label}${automatic ? " (automatic, not confirmed)" : " (confirmed)"}`}>
+      {item.label}{automatic ? " · automatic" : ""}</span></React.Fragment>;
+  });
+}
+
+export function ObjectCards({ objects, selectedId, cameraName, timeZone, identities, objectNames = null, onSelect, renderDetails }) {
+  const listId = useId();
   return <div className="story-cards">
-    {cardOrder(objects).map((object) => {
+    {objects.map((object) => {
       const selected = String(object.id) === String(selectedId);
       const dimmed = selectedId != null && !selected;
+      const detailId = `${listId}-${object.id}`;
       // Prefer a name bound to this track, then any unambiguous incident name.
       const bound = objectNames?.[object.id];
       const cardIdentities = bound?.length ? bound.map((name) => ({ name })) : bound ? (identities || []) : identities;
-      return <button key={object.id} type="button" className={`story-card ${object.kind}${selected ? " selected" : ""}${dimmed ? " dimmed" : ""}`}
-        aria-pressed={selected} onClick={() => onSelect(selected ? null : object.id)}>
-        <ObjectThumb object={object} />
-        <span className="story-card-body">
-          <span className="story-card-title">{objectName(object)}{object.kind === "uncertain" ? <> <span className="story-uncertain-tag">uncertain</span></> : null}</span>
-          <span className="story-card-summary">{objectSummary(object, { cameraName, timeZone, identities: cardIdentities })}</span>
-        </span>
-      </button>;
+      return <div className="story-sighting" key={object.id}>
+        <button type="button" className={`story-card ${object.kind}${selected ? " selected" : ""}${dimmed ? " dimmed" : ""}`}
+          aria-pressed={selected} aria-expanded={selected} aria-controls={detailId} onClick={() => onSelect(selected ? null : object.id)}>
+          <ObjectThumb object={object} />
+          <span className="story-card-body">
+            <span className="story-card-title">{objectName(object)}{object.kind === "uncertain" ? <> <span className="story-uncertain-tag">uncertain</span></> : null}<ObjectClassTags object={object} /></span>
+            <span className="story-card-summary">{objectSummary(object, { cameraName, timeZone, identities: cardIdentities })}</span>
+          </span>
+        </button>
+        <SlidingPanel id={detailId} open={selected} className="story-sighting-panel">{renderDetails(object)}</SlidingPanel>
+      </div>;
     })}
   </div>;
 }
 
-function alertChip(decisions) {
-  if (!Array.isArray(decisions) || !decisions.length) return null;
-  const eligible = decisions.flatMap((decision) => (decision.objects || []).filter((object) => object.eligible));
-  if (!eligible.length && !decisions.some((decision) => decision.eligible)) return { tone: "neutral", text: "Alert criteria not met" };
-  const first = eligible[0];
-  const label = first ? `${objectName(first)}${first.zones?.length ? ` in ${first.zones[0]}` : ""}` : "";
-  // Policy decisions do not confirm delivery, so say what was decided.
-  return { tone: "info", text: `Met alert criteria${label ? ` · ${label}` : ""}` };
-}
-
-export function WhyPanel({ incident, cameraName, hasSightings, hidden = false, onAnalysisDetail = null }) {
+export function ObservedObjectsPanel({ children, incident, detections, cameraName, hidden = false, onAnalysisDetail = null }) {
   const establishment = sceneEstablishmentText(incident?.establishment);
-  const reason = establishmentReasonText(incident, cameraName) || establishment?.explanation;
-  const status = establishment?.status;
-  const motionOnly = !hasSightings && (incident.has_objects === false || !incident.labels?.length);
-  const heading = status && status !== "established" ? establishment.title : motionOnly ? "Motion only" : "Why this is an incident";
-  const alert = alertChip(incident?.alert_decisions);
+  const reviewable = establishment && establishment.status !== "established";
   // The analysis status says what each view is doing; the stored coverage is
   // the fallback until it answers, or where it is not offered.
   const [analysis, setAnalysis] = useState(null);
@@ -116,11 +120,21 @@ export function WhyPanel({ incident, cameraName, hasSightings, hidden = false, o
     (row.querySelector("button.story-chip.action:not(:disabled)") || row).focus({ preventScroll: true });
   }, [starting, startable]);
   const hasGaps = incident?.coverage?.gaps?.length || incident?.episodes?.some((episode) => episode.coverage?.gaps?.length);
-  return <section className="story-context" aria-label={heading} hidden={hidden}>
-    <h2>{heading}</h2>
-    {reason ? <p>{reason}</p> : null}
-    {alert || hasGaps || coverage.length ? <div className="story-chips" ref={chipsRef} tabIndex={-1} role="group" aria-label="Alert and analysis status">
-      {alert ? <span className={`story-chip ${alert.tone}`}>{alert.text}</span> : null}
+  return <div className="story-context" hidden={hidden}>
+    <section className="story-context-section" aria-label="Observed objects">
+      <h2 className="story-context-heading">Observed objects</h2>
+      {detections.length ? <table className="story-object-scores">
+        <thead><tr><th scope="col">Object</th><th scope="col" title="Detector confidence in this frame">Confidence</th></tr></thead>
+        <tbody>{detections.map((object, index) => {
+          const { confidence } = sceneObjectDetection(object);
+          return <tr key={object.id ?? index}><th scope="row"><span className="story-frame-object-label"><IncidentObjectIcon label={object.label} size={16} />{objectName(object)}</span></th>
+            <td>{confidence === null ? "Unavailable" : `${Math.round(confidence * 100)}%`}</td></tr>;
+        })}</tbody>
+      </table> : <p>No object detections for this frame.</p>}
+    </section>
+    {children}
+    {reviewable ? <h3>{establishment.title}</h3> : null}
+    {hasGaps || coverage.length ? <div className="story-chips" ref={chipsRef} tabIndex={-1} role="group" aria-label="Recording analysis">
       {coverage.map((chip) => chip.start
         ? <button key={chip.text} type="button" className={`story-chip action ${chip.tone}`} disabled={starting} onClick={() => void startAnalysis()}
           title={startable > 1 ? "Analyze every view of this incident that has not been analyzed" : "Analyze this view's recording"}
@@ -129,15 +143,15 @@ export function WhyPanel({ incident, cameraName, hasSightings, hidden = false, o
       {hasGaps && !coverage.length ? <span className="story-chip warn">Recording analysis has gaps</span> : null}
     </div> : null}
     {showStartNote ? <p role="status" className="story-muted small">{startNote}</p> : null}
-    {status && status !== "established" ? <a className="story-link" href={appUrl("/observations")}>Review observations</a> : null}
+    {reviewable ? <a className="story-link" href={appUrl("/observations")}>Review observations</a> : null}
     {/* Opening an incident starts nothing: the chip above is the way to ask for analysis. */}
     <IncidentAnalysisStatus hideComplete errorsOnly autoStart={false} startButton={false} key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} onState={setAnalysis} controlRef={analysisControl} onDetail={onAnalysisDetail} />
-  </section>;
+  </div>;
 }
 
 // ``similarRequest`` ({ objectId, key }) opens Find similar for that object:
 // a click on its box in the picture asks for it.
-export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCorrect, onCorrect, onOpenEvent, similarRequest = null }) {
+export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCorrect, onCorrect, onOpenEvent, onSetPriority = null, similarRequest = null }) {
   const [similar, setSimilar] = useState(false);
   useEffect(() => setSimilar(false), [object.id]);
   const searchable = canFindSimilar(object);
@@ -152,7 +166,8 @@ export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCor
     <h2>{title}</h2>
     {searchable || canCorrect ? <div className="story-actions">
       {searchable ? <button type="button" aria-pressed={similar} onClick={() => setSimilar((current) => !current)}>Find similar</button> : null}
-      {canCorrect ? <button type="button" onClick={onCorrect}>Correct this object</button> : null}
+      {onSetPriority && <button type="button" onClick={onSetPriority}>Set priority for similar activity</button>}
+      {canCorrect ? <button type="button" data-correct onClick={onCorrect}>Correct this object</button> : null}
     </div> : null}
     {steps.length === 1 ? <p className="story-single-step">{steps[0].camera} · {stepTime(steps[0])}</p> : null}
     {steps.length > 1 ? <ol className="story-path">
@@ -163,9 +178,27 @@ export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCor
       </li>)}
     </ol> : null}
     {similar ? <VisualSimilarIncidents active anchorEventId={Number(object.source_event_id)} objectIndex={object.object_index} objectLabel={object.label}
-      trackId={objectBestObservation(object)?.track_id ?? null} cameraNameById={{ get: cameraName }} timeZone={timeZone}
+      trackId={objectBestObservation(object)?.track_id ?? null} anchorAt={object.first_seen_at || objectBestObservation(object)?.captured_at || null}
+      cameraNameById={{ get: cameraName }} timeZone={timeZone}
       onSelect={(row) => onOpenEvent?.(row?.id ?? row?.event_id)} onClear={() => setSimilar(false)} /> : null}
   </section>;
+}
+
+// Enabled classifiers, fetched once per page for the tagging rows.
+let classifierRequest = null;
+function useObjectClassifiers(enabled) {
+  const [classifiers, setClassifiers] = useState([]);
+  useEffect(() => {
+    if (!enabled) return undefined;
+    let live = true;
+    if (!classifierRequest) {
+      classifierRequest = fetch("/api/object-classifiers").then((response) => (response.ok ? response.json() : { classifiers: [] }))
+        .catch(() => ({ classifiers: [] })).finally(() => { setTimeout(() => { classifierRequest = null; }, 60_000); });
+    }
+    classifierRequest.then((body) => { if (live) setClassifiers(Array.isArray(body?.classifiers) ? body.classifiers : []); });
+    return () => { live = false; };
+  }, [enabled]);
+  return classifiers;
 }
 
 export function CorrectPanel({ incident, object, objects, cameraName, timeZone, canCorrect, onCorrected, onDone }) {
@@ -178,16 +211,24 @@ export function CorrectPanel({ incident, object, objects, cameraName, timeZone, 
   // Reset only when another object is chosen; a saved correction changes
   // this object's label and must keep its confirmation visible.
   useEffect(() => { setMode(""); setLabel(object.label || ""); setOther(""); setError(""); setNotice(""); }, [object.id]);
+  const classifiers = useObjectClassifiers(canCorrect);
   const cameras = [...new Set(object.intervals.map((interval) => cameraName(interval.camera_id)))];
   const count = object.observation_count || object.observations?.length || 0;
   const others = objects.filter((item) => item.id !== object.id);
-  async function submit(body, done, keepId = null) {
+  async function submit(body, done, keepId = null, request = null) {
     setBusy(true); setError(""); setNotice("");
     try {
-      const response = await fetch(`/api/incidents/${encodeURIComponent(incident.incident_id)}/corrections`, {
+      const response = await (request ? request() : fetch(`/api/incidents/${encodeURIComponent(incident.incident_id)}/corrections`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected_revision: incident.revision, ...body }),
-      });
+      }));
       if (response.status === 409) throw new Error("This incident changed. Its latest evidence is loading; review it and try again.");
+      if (!response.ok && request) {
+        // A tag is refused for many reasons (no Smart Search pictures yet, Smart
+        // Search not loaded, a classifier for another label or one since removed):
+        // say the server's, as the Classifier page does.
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(`This object cannot be tagged: ${apiErrorDetail(payload, "the server refused the tag")}.`);
+      }
       if (!response.ok) throw new Error("Could not save the correction. The evidence has not been changed.");
       const detail = await response.json();
       setMode(""); setNotice(done);
@@ -196,7 +237,16 @@ export function CorrectPanel({ incident, object, objects, cameraName, timeZone, 
     finally { setBusy(false); }
   }
   const correctable = canCorrect && incident?.incident_id && Number.isFinite(Number(incident?.revision)) && !String(object.id).startsWith("historical-");
-  return <section className={`story-context${object.kind === "uncertain" ? " uncertain" : ""}`} aria-label="Correct this object">
+  const classPath = `/api/incidents/${encodeURIComponent(incident?.incident_id)}/objects/${encodeURIComponent(object.id)}/class`;
+  const tagClass = (classifier, classKey, done) => submit(null, done, null, () => fetch(classPath, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ classifier: classifier.key, class: classKey, expected_revision: incident.revision }),
+  }));
+  const clearClass = (classifier) => submit(null, `${classifier.name} tag removed.`, null, () => fetch(
+    `${classPath}?${new URLSearchParams({ classifier: classifier.key, expected_revision: String(incident.revision) })}`, { method: "DELETE" }));
+  const objectLabel = String(object.label || "").toLowerCase();
+  const applicable = classifiers.filter((classifier) => classifier.enabled && classifier.labels.includes(objectLabel));
+  return <section className={`story-context story-correction${object.kind === "uncertain" ? " uncertain" : ""}`} aria-label="Correct this object">
     <h2>Correct this object</h2>
     <p>{count === 1 ? "One supporting image" : `${count} supporting images`} from {cameras.join(", ") || "this incident"}.{object.kind === "uncertain" ? " Detector confidence is low, so the label is shown as uncertain." : ""}</p>
     {correctable ? <>
@@ -205,6 +255,19 @@ export function CorrectPanel({ incident, object, objects, cameraName, timeZone, 
         <button type="button" aria-expanded={mode === "label"} onClick={() => setMode(mode === "label" ? "" : "label")}>Change label</button>
         {others.length ? <button type="button" aria-expanded={mode === "associate"} onClick={() => setMode(mode === "associate" ? "" : "associate")}>Same as another object</button> : null}
       </div>
+      {applicable.map((classifier) => {
+        const current = (object.classifications || []).find((item) => item.classifier === classifier.key);
+        return <div key={classifier.key} className="story-class-row" role="group" aria-label={classifier.name}>
+          <span className="story-muted small">{classifier.name}{current ? `: ${current.label}${current.status === "confirmed" ? "" : " (automatic)"}` : ""}</span>
+          <div className="story-actions">
+            {classifier.classes.filter((item) => !item.archived).map((item) => <button key={item.key} type="button" disabled={busy}
+              aria-pressed={current?.class === item.key && current?.status === "confirmed"}
+              onClick={() => void tagClass(classifier, item.key, `Tagged ${item.label}.`)}>{item.label}</button>)}
+            <button type="button" disabled={busy} onClick={() => void tagClass(classifier, null, `Tagged as not any of these.`)}>Not any of these</button>
+            <button type="button" className="story-link-button" disabled={busy} onClick={() => void clearClass(classifier)}>Clear tag</button>
+          </div>
+        </div>;
+      })}
       {mode === "label" ? <form className="story-correct-form" onSubmit={(event) => { event.preventDefault(); if (label.trim()) void submit({ operation: "label", object_id: object.id, label: label.trim() }, "Label corrected."); }}>
         <label>New label<input value={label} maxLength={100} onChange={(event) => setLabel(event.target.value)} required /></label>
         <button type="submit" disabled={busy}>{busy ? "Saving…" : "Save label"}</button>
@@ -220,6 +283,6 @@ export function CorrectPanel({ incident, object, objects, cameraName, timeZone, 
     {error ? <p role="alert" className="story-error">{error}</p> : null}
     {notice ? <p role="status" className="story-muted">{notice}</p> : null}
     <span className="story-muted small">Corrections keep the original observations and old incident links.</span>
-    {object.kind !== "uncertain" && onDone ? <button type="button" className="story-link-button" onClick={onDone}>Back to path</button> : null}
+    {onDone ? <button type="button" className="story-link-button" onClick={onDone}>Back to path</button> : null}
   </section>;
 }

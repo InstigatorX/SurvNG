@@ -257,3 +257,26 @@ class DeferredAppearanceBackfillTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AppearanceBackfillStatusIndexTest(unittest.TestCase):
+    def test_newest_job_lookup_uses_an_index_instead_of_sorting_every_job(self) -> None:
+        # Health reads status() on every poll; a live queue held 93k jobs.
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / "events.db"
+            with sqlite3.connect(database) as connection:
+                connection.execute("create table events (id integer primary key)")
+            DeferredAppearanceBackfill(
+                database, Path(tmp), ObjectTrackingConfig(), Mock(),
+                AppearanceIndex(database), Mock(),
+            )
+            with sqlite3.connect(database) as connection:
+                plan = " ".join(
+                    str(row[-1]) for row in connection.execute(
+                        "explain query plan select * from appearance_backfill_jobs "
+                        "order by updated_at desc limit 1"
+                    )
+                )
+
+        self.assertIn("idx_appearance_backfill_updated", plan)
+        self.assertNotIn("TEMP B-TREE", plan)

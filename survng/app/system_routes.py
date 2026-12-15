@@ -9,6 +9,7 @@ import queue
 import shutil
 import time
 from collections.abc import Callable
+from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from . import process_exit
 from .detector_labels import openvino_package_classes
 from .motion_pipeline import MotionStageRegistry, motion_pipeline_catalog
 from .security import authenticate_api_token, authenticate_session
@@ -79,13 +81,39 @@ class SystemRouteBundle:
     handlers: dict[str, Callable[..., Any]]
 
 
+def _sse_data(event_type: str, payload: object) -> str:
+    encode = json.JSONEncoder(separators=(",", ":"), default=str).encode
+    if event_type != "incident_notifications_state" or not isinstance(payload, dict):
+        return encode(payload)
+
+    # The native JSON encoder can hold the GIL through an entire recovery
+    # snapshot, even on a worker thread. Give the loop a turn between
+    # incidents while keeping one atomic SSE message for the subscriber.
+    fields = []
+    for key, value in payload.items():
+        if key == "incidents" and isinstance(value, list):
+            encoded = "[" + ",".join(map(encode, value)) + "]"
+        else:
+            encoded = encode(value)
+        fields.append(f"{encode(key)}:{encoded}")
+    return "{" + ",".join(fields) + "}"
+
+
 def _sse_message(event_type: str, payload: object, event_id: str | None = None) -> str:
     lines = []
     if event_id is not None:
         lines.append(f"id: {event_id}")
     lines.append(f"event: {event_type}")
-    lines.append(f"data: {json.dumps(payload, separators=(',', ':'), default=str)}")
+    lines.append(f"data: {_sse_data(event_type, payload)}")
     return "\n".join(lines) + "\n\n"
+
+
+class _EventStreamResponse(StreamingResponse):
+    """Unsubscribe even if sending a yielded event raises or is cancelled."""
+
+    async def stream_response(self, send) -> None:
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
 
 
 # Camera fields integrations display. camera_state also fires on ONVIF poll
@@ -226,12 +254,17 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
                     connection_cursor = subscription_cursor if incidents_only else active_manager.state_events.cursor
                     snapshot_sequence = active_manager.state_events.sequence(connection_cursor)
                     if incidents_only:
-                        yield _sse_message("incident_notifications_state", {
-                            "schema_version": 3,
-                            "incidents": [active_manager.incident_notification_payload(item)
-                                          for item in await asyncio.to_thread(active_manager.incidents.snapshot)
-                                          if active_manager.incident_notification_allowed(item)],
-                        })
+                        # Projection and encoding can touch the entire roster
+                        # for hundreds of incidents on an initial connection.
+                        def initial_incidents() -> str:
+                            return _sse_message("incident_notifications_state", {
+                                "schema_version": 3,
+                                "incidents": [active_manager.incident_notification_payload(item)
+                                              for item in active_manager.incidents.snapshot()
+                                              if active_manager.incident_notification_allowed(item)],
+                            })
+
+                        yield await asyncio.to_thread(initial_incidents)
                     else:
                         if wanted("cameras_state"):
                             yield _sse_message("cameras_state", await asyncio.to_thread(active_manager.statuses))
@@ -274,7 +307,8 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
                 last_sequence = active_manager.state_events.sequence(connection_cursor)
                 next_heartbeat = time.monotonic() + SSE_HEARTBEAT_SECONDS
                 next_system_state = time.monotonic() + SYSTEM_STATE_STREAM_SECONDS
-                while True:
+                # Idle streams may have no chunks to check until the next heartbeat.
+                while not process_exit.server_draining():
                     if not authorized() or await request.is_disconnected():
                         return
                     if include_state and time.monotonic() >= next_system_state:
@@ -332,16 +366,18 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
         async def authorized_chunks():
             source = generate()
             try:
-                async for chunk in source:
+                # Advancing the source can start a fresh snapshot or replay.
+                while not process_exit.server_draining():
+                    chunk = await anext(source, None)
                     # Recheck after awaited snapshot work and before every replay,
                     # live event, and heartbeat leaves the server.
-                    if not authorized():
+                    if chunk is None or process_exit.server_draining() or not authorized():
                         return
                     yield chunk
             finally:
                 await source.aclose()
 
-        return StreamingResponse(
+        return _EventStreamResponse(
             authorized_chunks(),
             media_type="text/event-stream",
             headers={

@@ -16,6 +16,8 @@ def canonical_incident_payload(incident: dict[str, Any]) -> dict[str, Any]:
     payload["objects"] = deepcopy(payload.get("scene_objects") or [])
     payload["classes"] = sorted({str(item["label"]) for item in payload["objects"] if item.get("label")})
     payload["has_objects"] = bool(payload["objects"])
+    payload.setdefault("priority", "normal")
+    payload.setdefault("priority_reason", "This notification has no recorded priority.")
     payload.setdefault("alert_decisions", [])
     payload.setdefault("started_at", payload.get("start_at"))
     payload.setdefault("ended_at", payload.get("end_at"))

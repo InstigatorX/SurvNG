@@ -19,7 +19,6 @@ from survng.app.inference import (
     InferenceWorkload,
     InferenceSupervisor,
     InferenceUnavailable,
-    IsolatedFaceRecognizer,
     IsolatedPersonReidentifier,
     PERSON_REID_REQUEST_TIMEOUT_SECONDS,
     _InferenceWorker,
@@ -652,14 +651,14 @@ class InferenceSupervisorTest(unittest.TestCase):
             enabled=False,
             confidence_threshold=0.67,
             event_confirmation_frames=3,
-            face_match_threshold=0.52,
+            face_capture_min_norm=14.0,
         )
 
         self.supervisor.update_runtime_config(updated)
 
         self.assertEqual(self.supervisor.config.confidence_threshold, 0.67)
         self.assertEqual(self.supervisor.config.event_confirmation_frames, 3)
-        self.assertEqual(self.supervisor.config.face_match_threshold, 0.52)
+        self.assertEqual(self.supervisor.config.face_capture_min_norm, 14.0)
         self.assertIs(self.supervisor._object.config, self.supervisor.config)
         self.assertIs(self.supervisor._face.config, self.supervisor.config)
         self.assertIs(self.supervisor._reid.config, self.supervisor.config)
@@ -887,15 +886,6 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertNotEqual(recovered_status["worker_pid"], first_pid)
         self.assertEqual(recovered_status["restart_count"], 1)
 
-    def test_face_proxy_reports_worker_status(self) -> None:
-        self.assertTrue(self.supervisor.start())
-        proxy = IsolatedFaceRecognizer(self.supervisor)
-
-        self.assertFalse(proxy.ready)
-        self.assertFalse(proxy.enabled)
-        self.assertEqual(proxy.status()["device"], "AUTO")
-        self.assertFalse(proxy.status()["isolation"]["enabled"])
-
     def test_reid_proxy_only_supports_labels_with_a_ready_model(self) -> None:
         config = DetectorConfig.model_validate({
             "tracking": {
@@ -1093,7 +1083,7 @@ class InferenceSupervisorTest(unittest.TestCase):
 
     def test_face_worker_crash_does_not_restart_object_worker(self) -> None:
         supervisor = InferenceSupervisor(
-            DetectorConfig(enabled=False, face_recognition_enabled=True)
+            DetectorConfig(enabled=False, face_capture_enabled=True)
         )
         self.addCleanup(supervisor.stop)
         self.assertTrue(supervisor.start())
@@ -1112,13 +1102,13 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertIsNotNone(face_process)
         face_process.join(timeout=3.0)
 
-        failed_face = supervisor.face_status()["isolation"]
+        failed_face = supervisor._face.status()["isolation"]
         self.assertFalse(failed_face["worker_alive"])
         self.assertEqual(failed_face["last_exit_code"], -signal.SIGKILL)
         self.assertEqual(supervisor.worker_status()["object"]["worker_pid"], object_pid)
 
         time.sleep(1.1)
-        recovered_face = supervisor.face_status()["isolation"]
+        recovered_face = supervisor._face.status()["isolation"]
         self.assertTrue(recovered_face["worker_alive"])
         self.assertNotEqual(recovered_face["worker_pid"], face_pid)
         self.assertEqual(recovered_face["restart_count"], 1)
@@ -1126,7 +1116,7 @@ class InferenceSupervisorTest(unittest.TestCase):
 
     def test_stop_reaps_both_workers(self) -> None:
         supervisor = InferenceSupervisor(
-            DetectorConfig(enabled=False, face_recognition_enabled=True)
+            DetectorConfig(enabled=False, face_capture_enabled=True)
         )
         self.assertTrue(supervisor.start())
         object_process = supervisor._object._process
@@ -1187,6 +1177,99 @@ class InferenceSupervisorTest(unittest.TestCase):
 
         self.assertFalse(stopped)
         stop_tracker.assert_not_called()
+
+    def test_cancelled_refinement_respects_dispatch_and_reply_ownership(self) -> None:
+        from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
+
+        worker = self.supervisor._object
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        for stage in ("prepare", "sent"):
+            with self.subTest(stage=stage):
+                stopped = threading.Event()
+                connection = Mock()
+
+                def prepare(_frame):
+                    if stage == "prepare":
+                        stopped.set()
+                    return {}
+
+                def poll(_timeout):
+                    if stage == "sent":
+                        stopped.set()
+                    return True
+
+                connection.poll.side_effect = poll
+                connection.recv.side_effect = lambda: {
+                    "id": connection.send.call_args.args[0]["id"],
+                    "ok": True, "result": [{"label": "person"}],
+                }
+                with (
+                    patch.object(worker, "_connection", connection),
+                    patch.object(worker, "_ensure_worker_locked", return_value=True),
+                    patch.object(worker, "_write_frame_locked", side_effect=prepare),
+                ):
+                    with self.assertRaises(EvidenceWorkPreempted):
+                        with cancellable_evidence_work(stopped.is_set, optional=False):
+                            self.supervisor.detect_refinement(frame)
+                            self.fail("cancelled inference returned a result")
+                    self.assertEqual(connection.send.call_count, int(stage == "sent"))
+                    self.assertEqual(connection.recv.call_count, connection.send.call_count)
+                    self.assertEqual(worker.pending_requests(), 0)
+                    self.assertFalse(worker._admission_active)
+                    self.assertEqual(worker._admission_waiters, [])
+                    self.assertEqual(self.supervisor.workload_status()["refinement_active"], 0)
+                    self.assertEqual(self.supervisor.detect_initial(frame), [{"label": "person"}])
+
+    def test_cancel_queued_refinement_keeps_active_request_and_releases_waiter(self) -> None:
+        from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
+
+        worker = self.supervisor._object
+        entered, release, cancelled, left = (threading.Event() for _ in range(4))
+        connection = Mock()
+        connection.recv.return_value = {"id": 1, "ok": True, "result": []}
+        results = []
+
+        def poll(_timeout):
+            entered.set()
+            return release.wait(2)
+
+        def queued():
+            try:
+                with cancellable_evidence_work(cancelled.is_set, optional=False):
+                    worker.request("detect", workload=InferenceWorkload.INCIDENT_REFINEMENT)
+            except EvidenceWorkPreempted:
+                left.set()
+
+        connection.poll.side_effect = poll
+        with (
+            patch.object(worker, "_connection", connection),
+            patch.object(worker, "_ensure_worker_locked", return_value=True),
+        ):
+            active = threading.Thread(target=lambda: results.append(worker.request("detect")))
+            waiting = threading.Thread(target=queued)
+            active.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                waiting.start()
+                deadline = time.monotonic() + 1
+                while not worker._admission_waiters and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertEqual(len(worker._admission_waiters), 1)
+                cancelled.set()
+                self.assertTrue(left.wait(1))
+                self.assertEqual(worker.pending_requests(), 1)
+                self.assertTrue(worker._admission_active)
+                self.assertEqual(worker._admission_waiters, [])
+            finally:
+                release.set()
+                active.join(2)
+                if waiting.ident is not None:
+                    waiting.join(2)
+            self.assertEqual(results, [[]])
+            self.assertFalse(worker._admission_active)
+            self.assertEqual(worker.pending_requests(), 0)
+            connection.send.assert_called_once()
+            connection.recv.assert_called_once()
 
     def test_request_timeout_includes_time_waiting_for_worker_lock(self) -> None:
         worker = _InferenceWorker(

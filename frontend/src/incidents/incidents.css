@@ -788,6 +788,8 @@
 }
 
 .incident-hud-where {
+  pointer-events: auto;
+  text-decoration: none;
   top: 6px;
   flex-direction: column;
   gap: 1px;
@@ -799,6 +801,17 @@
   color: #fff;
   line-height: 1.25;
   text-shadow: 0 1px 2px rgba(0, 0, 0, .85);
+}
+
+.incident-hud-where:hover,
+.incident-hud-where:focus-visible {
+  background: rgba(3, 4, 5, .8);
+  color: #fff;
+}
+
+.incident-hud-where:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 1px;
 }
 
 .incident-hud-where b,
@@ -1030,7 +1043,7 @@
 
 .mobile-incidents .incident-filter-toggle.incident-filter-segments {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
 }
 
@@ -1138,4 +1151,127 @@
 #incident-results.updating {
   opacity: .55;
   transition: opacity 120ms ease;
+}
+
+/* Date: one day by default, or a range of days. */
+.incident-day-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.incident-day-head > span {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 560;
+}
+
+.incident-day-mode {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--control-muted);
+}
+
+.incident-day-mode button {
+  min-height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.incident-day-mode button.active,
+.incident-range-presets button.active {
+  background: var(--active);
+  color: var(--active-ink);
+}
+
+.incident-day-field.ranged {
+  gap: 6px;
+}
+
+.incident-range-input {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.incident-range-input > span {
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.incident-range-input input[type="date"] {
+  width: 100%;
+  min-width: 0;
+}
+
+.incident-range-presets {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  min-width: 0;
+}
+
+.incident-range-presets button {
+  min-height: 32px;
+  padding: 0;
+  font-size: var(--text-xs);
+}
+
+/* A range's gallery: each day under a heading that stays in view while its
+   pictures scroll, with a way into that day alone. */
+.incident-day-heading {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 2px 4px;
+  background: var(--panel-solid);
+}
+
+.incident-day-heading h3 {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.incident-day-heading > span {
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.incident-day-heading button {
+  min-height: 28px;
+  margin-left: auto;
+  padding: 2px 10px;
+  font-size: var(--text-xs);
+}
+
+.mobile-incidents .incident-day-heading {
+  position: static;
+}
+
+.mobile-incidents .incident-day-heading button,
+.mobile-incidents .incident-range-presets button,
+.mobile-incidents .incident-day-mode button {
+  min-height: 44px;
+}
+
+.mobile-incidents .incident-filter-selects .incident-day-field.ranged {
+  grid-column: 1 / -1;
 }

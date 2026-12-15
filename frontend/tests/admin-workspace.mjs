@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ADMIN_RESPONSIBILITY_GROUPS, adminDestination, ADMIN_NAV_GROUPS, adminWorkspaceId, adminWorkspaceSearch, baselineCamerasAfterSave, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, preferredStoredValue, readAdminSubsection, readAdminWorkspace, resolveAdminWorkspace, saveFailureMessage, telemetryLocationOptions } from "../src/adminWorkspace.mjs";
+import { ADMIN_RESPONSIBILITY_GROUPS, adminDestination, ADMIN_NAV_GROUPS, adminWorkspaceId, adminWorkspaceSearch, baselineCamerasAfterSave, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, preferredStoredValue, readAdminSubsection, readAdminWorkspace, resolveAdminWorkspace, saveFailureMessage, telemetryDestinationGroup, telemetryLocationOptions } from "../src/adminWorkspace.mjs";
 
 assert.deepEqual(ADMIN_RESPONSIBILITY_GROUPS.map((group) => group.label), ["Configure", "Observe", "Act"]);
 assert.deepEqual(ADMIN_RESPONSIBILITY_GROUPS[0].items.slice(0, 5).map((item) => item.label), ["Cameras", "Detection", "Storage", "Integrations", "Access"]);
@@ -9,18 +9,23 @@ assert.equal(adminDestination("general", { generalSection: "storage" }).id, "sto
 assert.deepEqual(ADMIN_NAV_GROUPS.map((group) => group.label), ["", "Setup", "Observe", "Maintain"]);
 assert.deepEqual(ADMIN_NAV_GROUPS.flatMap((group) => group.items.map((item) => item.id)), [
   "home", "cameras", "detection", "storage", "integrations", "homekit", "access", "server",
-  "health", "audit", "logs", "tuneup", "diagnostics", "maintenance",
+  "activity", "health", "audit", "logs", "tuneup", "diagnostics", "maintenance",
 ]);
 assert.equal(adminDestination("home").label, "Overview");
 assert.equal(adminDestination("home").id, "home");
 assert.equal(adminDestination("telemetry", { telemetrySection: "diagnostics" }).id, "diagnostics");
 assert.equal(adminDestination("telemetry", { telemetrySection: "health" }).id, "health");
 assert.equal(adminDestination("telemetry", { telemetrySection: "occupancy" }).id, "health");
+assert.equal(adminDestination("telemetry", { telemetrySection: "activity" }).id, "activity");
+assert.equal(normalizeTelemetrySection("activity"), "activity");
+assert.deepEqual(["activity", "health", "occupancy", "diagnostics", ""].map(telemetryDestinationGroup), ["activity", "health", "health", "diagnostics", "health"]);
+assert.deepEqual(telemetryLocationOptions("activity", "porch"), { subsection: "activity", camera: "porch" });
 assert.equal(normalizeTelemetrySection("overview"), "health");
 assert.equal(normalizeTelemetrySection("cameras"), "health");
 assert.equal(normalizeTelemetrySection("occupancy"), "occupancy");
 assert.equal(normalizeTelemetrySection("diagnostics"), "diagnostics");
-assert.deepEqual(telemetryLocationOptions("health", "porch"), { camera: "porch" });
+assert.deepEqual(telemetryLocationOptions("health", "porch"), { subsection: "health", camera: "porch" });
+assert.equal(adminWorkspaceSearch("telemetry", "", telemetryLocationOptions("health", "porch")), "?section=telemetry&subsection=health&camera=porch");
 assert.deepEqual(telemetryLocationOptions("occupancy", "porch"), { subsection: "occupancy", camera: "porch" });
 assert.deepEqual(telemetryLocationOptions("diagnostics"), { subsection: "diagnostics" });
 assert.equal(adminDestination("logs").id, "logs");
@@ -73,12 +78,8 @@ assert.match(configPageSource, /detectionSection === "faces" \? <FaceCaptureSett
 const faceCaptureSource = readFileSync(new URL("../src/admin/FaceCaptureSettings.jsx", import.meta.url), "utf8");
 assert.match(faceCaptureSource, /Face capture enabled/);
 assert.match(faceCaptureSource, /Process previous incidents/);
-const facesBlock = configPageSource.match(/detectionSection === "faces" \? <details[\s\S]*?: null\}/);
-assert.ok(facesBlock, "previous face detection settings block is present");
-assert.match(facesBlock[0], /Face detection enabled/);
-assert.match(facesBlock[0], /Face Detector Model/);
-assert.match(facesBlock[0], /Face Detection Confidence/);
-assert.doesNotMatch(facesBlock[0], /Embedding Model|Landmark Model|Suggestion Threshold|References Per Person|Automatically identify|visit_auto_link|Model input profile|Recognition enabled/);
+// The previous face pipeline and its settings card are gone.
+assert.doesNotMatch(configPageSource, /face_recognition_enabled|face_detection_model_path|Legacy face detection/);
 assert.doesNotMatch(configPageSource, /<h3>Face recognition<\/h3>/);
 assert.match(configPageSource, /\["faces", "Faces"/);
 
@@ -88,7 +89,7 @@ assert.equal(cameraSpeechDirty([{ id: "gate", speech: { enabled: false }, name: 
 assert.equal(cameraSpeechDirty([], []), false);
 assert.match(configPageSource, /\["speech", "Speech", Mic\]/);
 // The best-cover switch sits with the tracking analysis setting, off by default.
-const trackingBlock = configPageSource.match(/detectionSection === "tracking" \? <section[\s\S]*?<\/section> : null\}/);
+const trackingBlock = configPageSource.match(/detectionSection === "tracking" \? <SettingsCard[\s\S]*?<\/SettingsCard> : null\}/);
 assert.ok(trackingBlock, "tracking settings block exists");
 assert.match(trackingBlock[0], /analysis_mode[\s\S]*best_cover_pass_enabled/);
 assert.match(trackingBlock[0], /checked=\{config\.detector\?\.best_cover_pass_enabled \?\? false\}/);

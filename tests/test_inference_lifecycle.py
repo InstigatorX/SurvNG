@@ -25,9 +25,7 @@ def _lifecycle() -> InferenceLifecycle:
     service.database_dir = Path("/database")
     service.detector = Mock()
     service.detector.config = config
-    service.face_recognizer = Mock()
     service.person_reidentifier = Mock()
-    service.faces = Mock()
     service.semantic_search = Mock()
     service.tracking_limiter = Mock()
     service.tracking_factory = Mock()
@@ -40,15 +38,6 @@ def _lifecycle() -> InferenceLifecycle:
     service._closed = False
     service._retired_cleanup = []
     return service
-
-
-class _ReadOnlyFaceRecognizer:
-    def __init__(self, service: InferenceLifecycle) -> None:
-        self._service = service
-
-    @property
-    def config(self):
-        return self._service.detector.config
 
 
 def test_enabling_reid_updates_existing_proxy_tracking_and_backfill() -> None:
@@ -83,16 +72,13 @@ def test_enabling_reid_updates_existing_proxy_tracking_and_backfill() -> None:
 
 def test_constructor_failure_closes_every_completed_dependency() -> None:
     detector = Mock()
-    faces = Mock()
     semantic = Mock()
     with (
         patch(
             "survng.app.inference_lifecycle.InferenceSupervisor",
             return_value=detector,
         ),
-        patch("survng.app.inference_lifecycle.IsolatedFaceRecognizer"),
         patch("survng.app.inference_lifecycle.IsolatedPersonReidentifier"),
-        patch("survng.app.inference_lifecycle.FaceStore", return_value=faces),
         patch(
             "survng.app.inference_lifecycle.build_semantic_search",
             return_value=semantic,
@@ -117,19 +103,17 @@ def test_constructor_failure_closes_every_completed_dependency() -> None:
         )
 
     semantic.close.assert_called_once_with()
-    faces.close.assert_called_once_with()
     detector.stop.assert_called_once_with()
 
 
-def test_core_start_rolls_back_detector_when_face_queue_fails() -> None:
+def test_core_start_stops_detector_when_starting_it_fails() -> None:
     service = _lifecycle()
-    service.faces.start.side_effect = RuntimeError("face queue failed")
+    service.detector.start.side_effect = RuntimeError("worker spawn failed")
 
-    with pytest.raises(RuntimeError, match="face queue failed"):
+    with pytest.raises(RuntimeError, match="worker spawn failed"):
         service.start_core()
 
     service.detector.start.assert_called_once_with()
-    service.faces.close.assert_called_once_with()
     service.detector.stop.assert_called_once_with()
     assert not service.status()["core_started"]
 
@@ -140,8 +124,6 @@ def test_core_start_enters_degraded_mode_for_an_unready_inference_pool() -> None
 
     service.start_core()
 
-    service.faces.start.assert_not_called()
-    service.faces.close.assert_not_called()
     service.detector.stop.assert_not_called()
     assert service.status()["core_started"]
     assert not service.status()["core_ready"]
@@ -155,7 +137,6 @@ def test_degraded_inference_start_retries_during_maintenance() -> None:
     service.maintain()
 
     assert service.detector.start.call_count == 2
-    service.faces.start.assert_called_once_with()
     assert service.status()["core_ready"]
 
 
@@ -239,9 +220,9 @@ def test_close_attempts_every_owned_and_retired_generation() -> None:
     service = _lifecycle()
     retired = Mock(side_effect=RuntimeError("retired close failed"))
     service._retired_cleanup = [("retired search", retired)]
-    service.faces.close.side_effect = RuntimeError("face close failed")
+    service.semantic_search.close.side_effect = RuntimeError("search close failed")
 
-    with pytest.raises(RuntimeError, match="face recognition, retired search"):
+    with pytest.raises(RuntimeError, match="semantic search, retired search"):
         service.close()
 
     service.semantic_search.close.assert_called_once_with()
@@ -250,10 +231,10 @@ def test_close_attempts_every_owned_and_retired_generation() -> None:
     retired.assert_called_once_with()
     assert service.status()["closed"]
     assert service.status()["retired_cleanup_pending"] == 2
-    service.faces.close.side_effect = None
+    service.semantic_search.close.side_effect = None
     retired.side_effect = None
     service.close()
-    assert service.faces.close.call_count == 2
+    assert service.semantic_search.close.call_count == 2
     assert retired.call_count == 2
     service.detector.stop.assert_called_once_with()
     assert service.status()["retired_cleanup_pending"] == 0
@@ -261,7 +242,7 @@ def test_close_attempts_every_owned_and_retired_generation() -> None:
 
 def test_close_does_not_chain_secret_bearing_dependency_error() -> None:
     service = _lifecycle()
-    service.faces.close.side_effect = RuntimeError(
+    service.semantic_search.close.side_effect = RuntimeError(
         "https://admin:supersecret@example.invalid/model"
     )
 
@@ -274,7 +255,6 @@ def test_close_does_not_chain_secret_bearing_dependency_error() -> None:
 
 def test_tracking_reconfiguration_commits_one_coherent_generation() -> None:
     service = _lifecycle()
-    service.face_recognizer = _ReadOnlyFaceRecognizer(service)
     worker = Mock()
     worker.camera.id = "gate"
     previous_session = Mock()
@@ -303,68 +283,14 @@ def test_tracking_reconfiguration_commits_one_coherent_generation() -> None:
     assert service.appearance_backfill is next_backfill
 
 
-def test_policy_reconfiguration_supports_read_only_face_config_proxy() -> None:
-    service = _lifecycle()
-
-    class ReadOnlyFaceRecognizer:
-        @property
-        def config(self):
-            return service.detector.config
-
-    service.face_recognizer = ReadOnlyFaceRecognizer()
-    next_config = AppConfig().detector.model_copy(deep=True)
-    next_config.face_max_observations = 37
-
-    service.reconfigure_policy(next_config)
-
-    service.detector.update_runtime_config.assert_called_once_with(next_config)
-    service.faces.reconfigure_max_observations.assert_called_once_with(37)
-
-
-def test_policy_reconfiguration_rolls_back_detector_if_face_store_rejects_it() -> None:
-    service = _lifecycle()
-    previous = service.detector.config.model_copy(deep=True)
-    next_config = previous.model_copy(deep=True)
-    next_config.face_max_observations = 37
-    service.faces.reconfigure_max_observations.side_effect = RuntimeError("database busy")
-
-    with pytest.raises(RuntimeError, match="database busy"):
-        service.reconfigure_policy(next_config)
-
-    assert service.detector.update_runtime_config.call_args_list == [
-        call(next_config),
-        call(previous),
-    ]
-
-
-def test_face_matching_policy_change_refreshes_saved_suggestions() -> None:
-    service = _lifecycle()
-    next_config = service.detector.config.model_copy(deep=True)
-    next_config.face_match_threshold = 0.47
-
-    service.reconfigure_policy(next_config)
-
-    service.faces.request_match_refresh.assert_called_once_with()
-
-
-def test_unknown_cluster_threshold_change_refreshes_saved_suggestions() -> None:
-    service = _lifecycle()
-    next_config = service.detector.config.model_copy(deep=True)
-    next_config.face_unknown_cluster_threshold = 0.71
-
-    service.reconfigure_policy(next_config)
-
-    service.faces.request_match_refresh.assert_called_once_with()
-
-
-def test_unrelated_policy_change_does_not_refresh_saved_face_suggestions() -> None:
+def test_policy_reconfiguration_updates_the_detector_config() -> None:
     service = _lifecycle()
     next_config = service.detector.config.model_copy(deep=True)
     next_config.confidence_threshold = 0.61
 
     service.reconfigure_policy(next_config)
 
-    service.faces.request_match_refresh.assert_not_called()
+    service.detector.update_runtime_config.assert_called_once_with(next_config)
 
 
 def test_tracking_swap_failure_restores_previous_and_closes_unbound_sessions() -> None:
@@ -418,7 +344,6 @@ def test_failed_previous_backfill_retirement_does_not_rollback_committed_state()
 
 def test_role_refresh_rolls_back_inference_and_resumes_tracking() -> None:
     service = _lifecycle()
-    service.face_recognizer = _ReadOnlyFaceRecognizer(service)
     worker = Mock()
     worker.camera.id = "gate"
     service._workers = {"gate": worker}

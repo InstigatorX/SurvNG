@@ -1,85 +1,67 @@
 # Motion & detection
 
-SurvNG separates two jobs:
+SurvNG does two jobs one after the other. First it notices that something moved. Then an object detector looks at the picture to decide what it was: a person, a car, an animal. Only what the detector finds, in the places you care about, becomes an incident.
 
-1. **Notice that something changed** (motion)
-2. **Decide what it was** (object detection)
+## Choose what starts detection
 
-You can run recording without detection. Detection without sensible motion settings usually wastes effort on empty scenes.
+Each camera's **Motion/Object** tab has **What starts object detection?**. The same setting for all cameras is under **Admin → Detection → Motion Validation**; a camera set to **Use global setting** follows it.
 
-## Motion behaviors (guided choices)
+| Choice | When to use it |
+| --- | --- |
+| **Camera + EMA backup** | The default, and the right choice for most cameras. The camera's own motion alerts start detection straight away, and SurvNG also watches the video so a missed alert is still caught. Uses more CPU. |
+| **Camera only** | The lowest CPU. Choose it when the camera's alerts are reliable and you have many cameras. |
+| **Camera + EMA validation** | Choose it when a camera sends many false alerts, for example from trees or rain. SurvNG checks the picture before running detection, but it cannot catch an alert the camera never sent. |
+| **EMA only** | Choose it when the camera has no ONVIF alerts, or they do not work. |
 
-Under **Admin → Cameras → Motion/Object** you pick one complete behavior:
+**EMA** (Enhanced Motion Analysis) is SurvNG watching the camera's sub stream itself. It learns what the quiet scene looks like and reacts only to lasting change, not to every flicker of light.
 
-| Choice | Meaning | Cost | Good when |
-| --- | --- | --- | --- |
-| **Camera only** | Trust every ordinary camera motion notice | Lowest CPU | Camera notices are excellent |
-| **Camera + EMA validation** | Camera notices still start work; SurvNG double-checks the picture | Continuous EMA plus a short wait | Notices are frequent but sometimes noisy |
-| **Camera + EMA backup** (default) | Camera notices are primary; SurvNG can still rescue a miss | Continuous EMA for recall, not for fewer false positives | Typical home/business cameras |
-| **EMA only** | SurvNG watches the video itself for motion | Continuous EMA is the only automatic trigger | ONVIF notices are unavailable or unreliable |
+Camera alerts that already say "person", "vehicle", "animal" or "face" skip the extra picture check, because the camera has done that work. SurvNG's own detector still decides what is in the picture.
 
-**EMA** means SurvNG’s enhanced motion analysis on the live picture. It learns a quiet baseline for the scene and looks for lasting, credible change — not every leaf flicker.
+## Turn on object detection
 
-Full technical flow: [Motion triggers and validation](../adaptive-motion.md).
+1. Open **Admin → Detection → Object Detection**.
+2. Tick **Detector enabled** and choose a **Model**.
+3. Leave **Incident confidence** and **Object confirmation** at their defaults to start with.
+4. Choose **Save changes**, then walk past a camera and check **Incidents**.
 
-## Object detection
+**Incident confidence** is how sure the detector must be. **Object confirmation** is how many video frames must agree, which removes one-frame mistakes. **Per-object confirmation and confidence** lets you be stricter for one kind of object, for example a lawn robot, without changing the others.
 
-When motion qualifies, SurvNG can run an object detector on recent frames.
+**Incident eligibility** decides where detections count. With **Zones** (the default), once a camera has an Incident zone only objects inside it count; a camera with no zones still uses the whole picture. With **Zones + Full Frame**, objects anywhere count. See [Zones](zones.md).
 
-### What you configure
+## Things that don't move
 
-- Enable/disable detection
-- Model files and labels
-- How confident a label must be
-- How many frames must agree before an incident is kept
-- Optional per-label overrides (for example, require a lawn robot to be clearer than a person)
+These settings, on **Object Detection** and on each camera's **Motion/Object** tab, stop a parked car or a garden statue from raising an incident every time something else moves.
 
-### Example
-
-You care about people at a side gate but not distant sidewalk traffic:
-
-1. Enable detection with a model that includes `person`.
-2. Draw an **Incident** zone on the gate area.
-3. Keep global confidence near the default.
-4. Review **Incidents** after walking the gate path.
-5. If windy bushes create junk, tighten zones or raise sensitivity carefully — do not jump straight to extreme thresholds.
-
-## Camera reports and model detections
-
-Some cameras report only motion. Others report a person, vehicle, animal or face in an ONVIF topic or a supported object-type field. SurvNG normalizes these reports across camera brands and keeps them separate from its own object detections.
-
-| Camera report | Meaning | Possible configured model classes |
+| Setting | What it does | Usual choice |
 | --- | --- | --- |
-| People detection | Camera reported a person | `person` |
-| Vehicle detection | Camera reported a vehicle | `car`, `truck`, and other recognized vehicle labels present in the model |
-| Dog/cat detection | Camera reported a dog or cat without distinguishing them | `dog`, `cat` |
-| Explicit dog object type | Camera reported a dog | `dog` |
+| **Parked and fixed objects** | Lets SurvNG learn objects that keep sitting in the same place | **Enforce** |
+| **When a learned object is just sitting there** | Whether a learned object can raise incidents just by being in view | **Ignore it until it moves** |
+| **People standing or sitting still** | Whether a person who stays in one place still counts | **Always count them** outdoors; **Ignore them like a parked car** for rooms where people sit for long periods |
+| **Double-check a parked car before alerting** | When the only change is a known parked car looking slightly different (snow, a light switching off), waits this long for a clearer look before alerting | **5 seconds** |
 
-The candidate list contains compatible model labels, not detected objects. An empty list means no compatible model label was resolved; it does not invalidate the camera's report. Unrecognized custom labels are not guessed.
+Anything that moves, arrives or leaves always counts. A newly parked car keeps raising incidents for a few minutes before it is learned.
 
-SurvNG still checks every enabled model class and applies its usual confidence, confirmation and incident eligibility rules. For example, a camera animal report can lead to a SurvNG detection of both a dog and a person. Camera reports never populate object badges, object filters, training labels or model-confirmed MQTT classes by themselves.
+## More detection features
 
-Incident details show camera reports separately from model detections. The reports travel with stored event qualification, durable detection work and incident API/MQTT data. Existing events without this metadata remain readable and show no inferred camera report.
+| Feature | Where | Read more |
+| --- | --- | --- |
+| Following objects through an incident | **Detection → Tracking & ReID** | [Object tracking](../tracking.md) |
+| Estimated distance to objects | **Detection → Depth Estimation** | [Detection settings](../detection-settings.md#depth-estimation) |
+| Searching incidents by description | **Detection → Smart Search** | [Search](search.md) |
+| Faces of people | **Detection → Faces** | [People](people.md) |
+| Listening for speech | **Detection → Speech** | [Speech detection](../speech-detection.md) |
 
-For API and MQTT consumers, `camera_semantics.reports` contains the original `topic`, normalized `category`, optional `reported_class`, and advisory `candidate_model_classes`. Grouped incident reports also identify their `source_event_id` and `source_created_at`. Continue to use the existing object/class fields for SurvNG detections. No database migration or camera-specific setting is required.
+## Check and tune
 
-This is support for recognized message formats, not automatic understanding of every vendor's analytics. Unsupported payload fields and unknown topics do not gain semantic priority. Line-crossing and intrusion describe behavior and are not automatically treated as object classes.
+- **Admin → Motion Audit** shows motion that SurvNG looked at and did not turn into an incident. Use it to see whether a zone or setting is too strict or too loose.
+- **Admin → Health → Detection at a glance** summarises the last seven days and points to the setting to change.
+- **Admin → System review** suggests small adjustments for you to apply.
 
-## Object tracking
+Change one thing at a time, then watch for a day before changing another. See [Admin](admin.md).
 
-When tracking is enabled, SurvNG can follow an object across frames **after** recorded confirmation. That improves cover selection and review overlays. It does not decide whether the incident is kept, and it spends extra detector time, so it starts only once refinement has finished (or could not run). Tracking settings live with detection configuration.
+## Tips
 
-## Motion Audit
+- Draw zones before raising confidence. Most false incidents come from parts of the picture you do not care about.
+- **Send incident notifications** on a camera's **Motion/Object** tab stops that camera's incidents from reaching Home Assistant and MQTT. Recording and detection continue.
 
-**Admin → Audit** shows samples where SurvNG looked and decided not to create an incident. Use it to learn whether you are too strict, too loose, or missing a zone.
-
-## System review
-
-**Admin → System review** reads stored evidence every day and, once a week, samples every detection-enabled camera. The briefing lists a few site-level suggestions. Nothing is written until you apply it, unless you have allowed that suggestion class to run automatically. A worse monitored outcome rolls the change back and turns that class off.
-
-## Related
-
-- [Zones](zones.md)
-- [Incidents](incidents.md)
-- [Admin](admin.md)
-- [AI assistant](assistant.md)
+**More detail:** [Motion triggers and validation](../adaptive-motion.md) · [Detection settings](../detection-settings.md) · [Cameras and ONVIF reference](../cameras-and-onvif.md#camera-reports)

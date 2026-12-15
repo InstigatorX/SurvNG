@@ -14,10 +14,12 @@ import "./timeline/investigation.css";
 import "./incidents/incidents.css";
 import "./search/search.css";
 import "./people/people.css";
+import "./classifier/classifier.css";
 import "./property/property.css";
 import "./admin/admin.css";
 import "./shell/responsive.css";
 import "./admin/workspace.css";
+import "./admin/settings-system.css";
 import "./shell/mobile.css";
 
 import "./auth/login.css";
@@ -50,6 +52,7 @@ const pageImporters = {
   timelinePages: () => import("./timeline/TimelinePages.jsx"),
   admin: () => import("./admin/ConfigPage.jsx"),
   people: () => import("./people/PeoplePage.jsx"),
+  classifier: () => import("./classifier/ClassifierPage.jsx"),
   property: () => import("./property/PropertyPage.jsx"),
 };
 const LivePage = lazyExport(pageImporters.live, "LivePage");
@@ -61,6 +64,7 @@ const RecordingsPage = lazyExport(pageImporters.timelinePages, "RecordingsPage")
 const SemanticSearchPage = lazyExport(pageImporters.timelinePages, "SemanticSearchPage");
 const ConfigPage = lazyExport(pageImporters.admin, "ConfigPage");
 const PeoplePage = lazyExport(pageImporters.people, "PeoplePage");
+const ClassifierPage = lazyExport(pageImporters.classifier, "ClassifierPage");
 const PropertyPage = lazyExport(pageImporters.property, "PropertyPage");
 
 // The page's code used to be requested only after the session check came
@@ -92,10 +96,7 @@ function App() {
   const page = workspace?.id || "not-found";
   const canonicalPath = canonicalWorkspaceUrl(pathname, window.location.search, window.location.hash);
   const [assistantContext, setAssistantContext] = useState({ page });
-  // The incident page has no assistant until someone asks from it; then the
-  // panel opens with that incident as its context.
-  const [incidentAssistant, setIncidentAssistant] = useState(false);
-  const [incidentAssistantContext, setIncidentAssistantContext] = useState(null);
+  const [incidentAssistantContext, setIncidentAssistantContext] = useState({ page: "incidents" });
   const viewer = session?.user?.role === "viewer";
   function askAssistant(prompt) {
     setAssistantAsk({ id: Date.now(), prompt: String(prompt || "").trim() || "Analyze this incident" });
@@ -171,18 +172,15 @@ function App() {
   }
   const detailMatch = pathname.match(/^\/incidents\/(incident-[^/]+)\/?$/);
   if (detailMatch) {
-    // The incident detail lives inside the workspace shell (top navigation,
-    // Incidents active). The assistant panel appears only once "Ask assistant"
-    // is used there, and never for viewers, as on the other pages.
-    return <RuntimeStateProvider><Shell page="incidents" theme={theme} textSize={textSize} interfaceFont={interfaceFont} recordingContext={recordingContext} session={session} onSignOut={() => void signOut()}>
+    return <RuntimeStateProvider><Shell page="incidents" theme={theme} setTheme={setTheme} textSize={textSize} interfaceFont={interfaceFont} recordingContext={recordingContext} session={session} onSignOut={() => void signOut()}>
       <Suspense fallback={<WorkspaceFallback />}><IncidentDetailPage incidentId={(() => { try { return decodeURIComponent(detailMatch[1]); } catch { return detailMatch[1]; } })()} timeZone={timeZone} canCorrectIncident={!viewer}
-        onAskAssistant={viewer ? null : (prompt) => { setIncidentAssistant(true); askAssistant(prompt); }} onAssistantContextChange={setIncidentAssistantContext} /></Suspense>
-      {!viewer && incidentAssistant ? <AssistantPanel pageContext={incidentAssistantContext || { page: "incidents" }} timeZone={timeZone} askRequest={assistantAsk} onAskRequestHandled={() => setAssistantAsk(null)} /> : null}
+        onAssistantContextChange={setIncidentAssistantContext} /></Suspense>
+      {!viewer ? <AssistantPanel pageContext={incidentAssistantContext} timeZone={timeZone} showLauncherTip={false} /> : null}
     </Shell></RuntimeStateProvider>;
   }
   const workspacePage = viewer && page === "admin" ? "live" : page;
   return (
-    <RuntimeStateProvider><Shell page={workspacePage} theme={theme} textSize={textSize} interfaceFont={interfaceFont} recordingContext={recordingContext} session={session} onSignOut={() => void signOut()}>
+    <RuntimeStateProvider><Shell page={workspacePage} theme={theme} setTheme={setTheme} textSize={textSize} interfaceFont={interfaceFont} recordingContext={recordingContext} session={session} onSignOut={() => void signOut()}>
       <Suspense fallback={<WorkspaceFallback />}>
         {workspacePage === "admin"
           ? <ConfigPage timeZone={timeZone} setTimeZone={setTimeZone} theme={theme} setTheme={setTheme} textSize={textSize} setTextSize={setTextSize} interfaceFont={interfaceFont} setInterfaceFont={setInterfaceFont} onAssistantContextChange={setAssistantContext} />
@@ -198,6 +196,8 @@ function App() {
                   ? <IncidentsPage timeZone={timeZone} canCorrectIncident={!viewer} onRecordingContextChange={setRecordingContext} onAssistantContextChange={setAssistantContext} onAskAssistant={askAssistant} />
                   : workspacePage === "people"
                     ? <PeoplePage timeZone={timeZone} />
+                    : workspacePage === "classifier"
+                    ? <ClassifierPage timeZone={timeZone} canEdit={!viewer} />
                     : workspacePage === "property"
                       ? <PropertyPage canEdit={!viewer} />
                       : workspacePage === "live"

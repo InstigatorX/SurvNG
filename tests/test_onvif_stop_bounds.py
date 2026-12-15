@@ -353,8 +353,10 @@ def test_settings_saves_are_refused_while_a_saved_change_waits_for_a_restart(mon
         assert raised.value.status_code == 503
         save.assert_not_called()
 
-        # Without a supervisor the restart is manual, and the Restart button
-        # is exactly how to do it.
+        # A change waits for a restart only when no managed server is
+        # attached, so SurvNG cannot restart itself: the Restart button
+        # explains how to restart it and leaves the process frozen, because
+        # the saved change has still not run.
         main.RESTART_REQUIRED.set()
         with pytest.raises(HTTPException) as raised:
             main.save_settings_change(main.config, assign_ids=False)
@@ -363,13 +365,12 @@ def test_settings_saves_are_refused_while_a_saved_change_waits_for_a_restart(mon
         monkeypatch.setattr(main, "_active_storage_tasks", lambda _manager: [])
         started = []
         monkeypatch.setattr(main.threading, "Thread", lambda target, **_kw: SimpleNamespace(start=lambda: started.append(target)))
-        assert main._request_server_restart()["status"] == "restart_scheduled"
-        # If the restart itself fails, the process stays frozen: the saved
-        # change has still not run.
-        monkeypatch.setattr(main.time, "sleep", lambda _seconds: None)
-        monkeypatch.setattr(main.subprocess, "run", Mock(side_effect=OSError("no systemd")))
-        started[0]()
+        monkeypatch.setattr(main.process_exit, "managed_server_attached", lambda: False)
+        with pytest.raises(RuntimeError, match="service manager"):
+            main._request_server_restart()
+        assert started == []
         assert main.APPLICATION_STOPPING.is_set()
+        assert main.RESTART_REQUIRED.is_set()
         assert main.SERVER_RESTART_SCHEDULED is False
     finally:
         main.APPLICATION_STOPPING.clear()
@@ -415,7 +416,14 @@ def test_the_restart_button_gets_through_while_a_manual_restart_is_required(monk
         refused = client.post("/api/system/restart")
         assert refused.status_code == 503
         main.RESTART_REQUIRED.set()
-        assert client.post("/api/system/restart").status_code == 202
+        # The route, not the stopping middleware, answers: no managed server
+        # is attached in this state, so it explains how to restart SurvNG.
+        monkeypatch.setattr(main.process_exit, "managed_server_attached", lambda: False)
+        guided = client.post("/api/system/restart")
+        assert guided.status_code == 409
+        assert "service manager" in guided.json()["detail"]
+        assert main.SERVER_RESTART_SCHEDULED is False
+        assert main.APPLICATION_STOPPING.is_set()
         frozen = client.put("/api/config/cameras/gate/zones", json=[])
         assert frozen.status_code == 503
         assert "needs a restart" in frozen.json()["detail"]

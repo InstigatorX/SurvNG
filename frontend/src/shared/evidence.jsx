@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { PriorityBadge } from "../incidents/PriorityBadge.jsx";
 import { IncidentSpeechBadge, IncidentSpeechPanel } from "../incidents/IncidentSpeech.jsx";
 import { IncidentScenePanel } from "../incidents/IncidentScenePanel.jsx";
 import { IncidentAnalysisStatus } from "../incidents/IncidentAnalysisStatus.jsx";
@@ -648,6 +649,7 @@ export function StoredTrackVideoOverlay({ videoRef, tracks, coordinateSize, wind
 
 
 function liveActivityLabel(incident) {
+  if (incident.ai_title) return incident.ai_title;
   const labels = incidentLabels(incident).filter((label) => label !== "face");
   if (!labels.length) return incident.speech ? "Speech" : incident.has_objects ? "Activity" : "Motion only";
   const names = labels.slice(0, 2).map((label) => {
@@ -659,7 +661,7 @@ function liveActivityLabel(incident) {
   return text.charAt(0).toUpperCase() + text.slice(1) + (labels.length > names.length ? ` +${labels.length - names.length}` : "");
 }
 
-export function IncidentListItem({ incident, cameraName, timeZone, selected, thumbnailAnnotations, thumbnailObjectFocus = "off", thumbnailObjectFocusZoom = 1, onSelect, onOpenOverlay, livePreview = false, hud = false, thumbnailWidth = null, reviewed = null, reviewDisabled = false, onReviewChange = null, hudBadges = null, hudBadgesLabel = "" }) {
+export function IncidentListItem({ incident, cameraName, timeZone, selected, thumbnailAnnotations, thumbnailObjectFocus = "off", thumbnailObjectFocusZoom = 1, onSelect, onOpenOverlay, livePreview = false, hud = false, thumbnailWidth = null, reviewed = null, reviewDisabled = false, onReviewChange = null, onExplainPriority = null, hudBadges = null, hudBadgesLabel = "" }) {
   const labels = incidentLabels(incident);
   const trigger = incidentTriggerLabel(incident);
   const eventId = liveActivityEventId(incident);
@@ -671,10 +673,6 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
       <button type="button" className="live-activity-select" onClick={() => onSelect(incident)} aria-label={livePreview
         ? `Preview ${liveActivityLabel(incident)} in ${cameraName} at ${fullTime}` : `Open ${cameraName} activity at ${fullTime}${hudBadgesLabel ? `, ${hudBadgesLabel}` : ""}`}>
         <span className="live-activity-thumb"><SnapshotImage event={incident} alt="" className="live-activity-snapshot" thumbnail thumbnailWidth={thumbnailWidth} objectFocusMode={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} objectFocusControls={false} showAnnotations={thumbnailAnnotations} showTracking={false} />
-          {hud ? <>
-            <span className="incident-hud incident-hud-where"><b>{cameraName}</b><time dateTime={time} title={fullTime}>{formatHudDateTime(time, timeZone)}</time></span>
-            <span className="incident-hud incident-hud-objects"><IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}</span>
-          </> : null}
         </span>
         {hud ? <span className="sr-only">{activityLabel}</span> : <span className="live-activity-copy">
           {livePreview ? <strong className="live-preview-row-label">{liveActivityLabel(incident)}</strong>
@@ -683,6 +681,14 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
           <time dateTime={time} title={livePreview ? fullTime : undefined}>{livePreview ? formatTimeOnly(time, timeZone) : fullTime}</time>
         </span>}
       </button>
+      {hud && <span className="incident-hud incident-hud-objects">
+        {onExplainPriority && <PriorityBadge incident={incident} onExplain={onExplainPriority} />}
+        <IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}
+      </span>}
+      {hud && <a className="incident-hud incident-hud-where" href={appUrl(`/incidents/${encodeURIComponent(incident.incident_id || incident.id)}`)}
+        aria-label={`Open incident at ${cameraName}, ${fullTime}`} title="Open incident">
+        <b>{cameraName}</b><time dateTime={time}>{formatHudDateTime(time, timeZone)}</time>
+      </a>}
       {hud && reviewed != null ? <label className="incident-hud-review" title={reviewed ? "Reviewed" : "Mark as reviewed"}>
         <input type="checkbox" checked={reviewed} disabled={reviewDisabled} onChange={(changeEvent) => onReviewChange?.(incident, changeEvent.target.checked)} aria-label={`Reviewed: ${cameraName} at ${fullTime}`} />
       </label> : null}
@@ -716,7 +722,12 @@ export function DebugDetectionOverlay({
   depth = false,
   depthLayer = "both",
   onStats,
+  // (tracks, frame): the tracks after each detector answer, in pixels of
+  // `frame`, for a caller that acts on what is in the picture.
+  onTracks,
 }) {
+  const onTracksRef = useRef(onTracks);
+  onTracksRef.current = onTracks;
   const canvasRef = useRef(null);
   const captureRef = useRef(document.createElement("canvas"));
   const tracksRef = useRef([]);
@@ -828,12 +839,12 @@ export function DebugDetectionOverlay({
         const labelWidth = context.measureText(label).width + 10;
         const strokeColor = depth && track.depthMeters
           ? depthOverlayColor(track.depthMeters, minM, maxM)
-          : "#2dd4bf";
+          : "#6ba6e8";
         context.strokeStyle = strokeColor;
         context.globalAlpha = track.opacity ?? 1;
         context.fillStyle = depth && track.depthMeters
           ? "rgba(15, 23, 42, 0.84)"
-          : "rgba(13, 148, 136, 0.88)";
+          : "rgba(31, 95, 191, 0.88)";
         context.strokeRect(x, y, boxWidth, boxHeight);
         context.fillRect(x, Math.max(0, y - 20), labelWidth, 20);
         context.fillStyle = "#ffffff";
@@ -915,6 +926,7 @@ export function DebugDetectionOverlay({
         const frameWidth = payload.width || width;
         const frameHeight = payload.height || height;
         frameRef.current = { width: frameWidth, height: frameHeight, heatmapRange: payload.heatmap_range_m };
+        onTracksRef.current?.(tracks, frameRef.current);
         if (depth && payload.heatmap_png_b64 && ["both", "heatmap"].includes(depthLayer)) {
           queueHeatmap(payload.heatmap_png_b64, tracks, frameWidth, frameHeight, payload.heatmap_range_m);
         } else {
@@ -1373,7 +1385,7 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
         setTrackingVisible((visible) => !visible);
       }}
       disabled={!storedTracks.length}
-      title={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}` : "No stored tracks for this event; run Compare to generate an offline replay"}
+      title={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}` : "No stored tracks for this event"}
       aria-label={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracks` : "Stored object tracks unavailable"}
       aria-pressed={trackingVisible}
     >

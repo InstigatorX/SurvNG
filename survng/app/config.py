@@ -248,6 +248,7 @@ class AuditAiConfig(BaseModel):
     # Opt-in: word incident titles with the provider. The built-in title from
     # objects, cameras and zones stays the default and the fallback.
     incident_titles_enabled: bool = False
+    incident_reviews_enabled: bool = False  # Automatically review evidence when an incident is opened.
 
 
 class SemanticSearchConfig(BaseModel):
@@ -269,12 +270,21 @@ class SemanticSearchConfig(BaseModel):
     # Zero-shot person attribute filters over indexed person crops. Offered
     # only for attributes with a calibration for the active model generation.
     person_attributes: bool = True
+    # User-trained object classifiers over indexed crops (Delivery vehicle
+    # and any the operator creates). Off: nothing new is scored; stored
+    # results and tags still show (docs/engineering/vehicle-classification-design.md).
+    object_classifiers: bool = True
     # Calibration from scripts/calibrate-semantic-attributes.py report. Empty
     # reads semantic-attributes.json beside the database; a relative path is
     # read from the SurvNG folder.
     attribute_calibration_path: str = Field(default="", max_length=4096)
     max_object_crops_per_event: int = Field(default=24, ge=1, le=100)
     max_results: int = Field(default=100, ge=10, le=500)
+    # Days of recent vectors Smart Search scores from memory (float16, about
+    # 1.7 MB per 1,000 vectors at 768 dimensions). Searches reaching further
+    # back also read the older vectors from the database, which takes longer.
+    # 0 keeps every vector in memory, within the cache's fixed memory limit.
+    search_cache_days: int = Field(default=30, ge=0, le=3650)
     backfill_batch_size: int = Field(default=25, ge=1, le=250)
     backfill_pause_seconds: float = Field(default=0.25, ge=0.01, le=5.0)
     worker_queue_size: int = Field(default=256, ge=16, le=4096)
@@ -1069,28 +1079,9 @@ class DetectorConfig(BaseModel):
     cache_enabled: bool = True
     cache_dir: str = ".cache/openvino"
     warmup_enabled: bool = True
-    face_max_observations: int = Field(default=1000, ge=100, le=100000)
-    face_recognition_enabled: bool = False
-    face_embedding_profile: Literal["openvino_raw", "adaface", "arcface"] = "openvino_raw"
-    face_evidence_enabled: bool = True
-    face_evidence_max_extra_frames: int = Field(default=4, ge=0, le=8)
-    face_evidence_timeout_seconds: float = Field(default=4.0, ge=0.5, le=10.0)
-    face_embedding_model_path: str = Field(default="", max_length=4096)
-    face_landmark_model_path: str = Field(default="", max_length=4096)
-    face_detection_model_path: str = Field(default="", max_length=4096)
-    face_recognition_device: str = Field(default="AUTO", min_length=1, max_length=64)
-    face_detection_threshold: float = Field(default=0.60, ge=0.01, le=0.99)
-    face_enrich_max_people: int = Field(default=4, ge=1, le=16)
-    face_match_threshold: float = Field(default=0.30, ge=0.0, le=1.0)
-    face_unknown_cluster_threshold: float = Field(default=0.55, ge=0.20, le=0.90)
-    face_auto_identify_enabled: bool = False
-    face_auto_identify_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
-    face_auto_identify_margin: float = Field(default=0.12, ge=0.0, le=1.0)
-    face_min_size: int = Field(default=48, ge=16, le=1024)
-    face_max_references: int = Field(default=20, ge=1, le=200)
     # Face capture: a deferred job per recorded person event that finds each
     # person's closest moments on the sub-stream and keeps the best faces
-    # from the main stream around them (docs/face-capture-design.md).
+    # from the main stream around them (docs/engineering/face-capture-design.md).
     face_capture_enabled: bool = False
     face_capture_detector_model_path: str = Field(
         default="models/face_detector/yunet/face_detection_yunet_2023mar.onnx", max_length=4096,
@@ -1106,7 +1097,7 @@ class DetectorConfig(BaseModel):
     face_capture_margin_seconds: float = Field(default=3.0, ge=0.0, le=15.0)
     face_capture_moment_radius_seconds: float = Field(default=0.5, ge=0.05, le=2.0)
     # Cosine similarity a person's faces in one event need to the mean face of
-    # a group to join it (docs/face-capture-design.md, grouping).
+    # a group to join it (docs/engineering/face-capture-design.md, grouping).
     face_group_threshold: float = Field(default=0.40, ge=0.20, le=0.90)
     # The whole look-back window: it must reach past the recording settle time
     # (minutes), or no event is ever old enough and young enough to capture.
@@ -1332,8 +1323,8 @@ class DetectorConfig(BaseModel):
         return self
 
     def face_worker_enabled(self) -> bool:
-        """The isolated face worker runs for recognition or for face capture."""
-        return bool(self.face_recognition_enabled or self.face_capture_enabled)
+        """The isolated face worker runs only for face capture."""
+        return bool(self.face_capture_enabled)
 
     def effective_object_worker_count(self) -> int:
         """Worker processes actually spawned for object inference."""
