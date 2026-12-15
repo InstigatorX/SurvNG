@@ -288,6 +288,7 @@ def test_failed_publication_retains_original_outcome_and_retries_cleanup(exports
     rendered.write_bytes(b"output")
     recorder = Mock()
     recorder.recording_rows_between.return_value = [{"path": str(rendered)}]
+    recorder.lease_recordings_for_playback.return_value = recorder.recording_rows_between.return_value
     exports._recorder = lambda: recorder
     exports._queue.put_nowait(job_id)
     exports._queue.put_nowait(None)
@@ -724,6 +725,7 @@ def test_protected_publication_failure_keeps_job_artifacts_for_unprotect(exports
     rendered.write_bytes(b"seven!!")
     recorder = Mock()
     recorder.recording_rows_between.return_value = [{"path": str(rendered)}]
+    recorder.lease_recordings_for_playback.return_value = recorder.recording_rows_between.return_value
     exports._recorder = lambda: recorder
     exports._queue.put_nowait(key)
     exports._queue.put_nowait(None)

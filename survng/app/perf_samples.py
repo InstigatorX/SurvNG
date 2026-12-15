@@ -94,6 +94,10 @@ def caller_site(skip: int = 1) -> str:
         return "unknown"
     while frame is not None and (
         frame.f_code.co_filename.endswith(_PLUMBING_FILES)
+        # This context manager reserves media and opens the connection on
+        # behalf of the operation that owns the transaction and lock time.
+        or (frame.f_code.co_name == "_recording_write" and
+            frame.f_code.co_filename.endswith(("event_store/store.py", "event_store/scene_acquisition.py")))
         or "sqlite3" in frame.f_code.co_filename
     ):
         frame = frame.f_back
