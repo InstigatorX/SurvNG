@@ -784,6 +784,51 @@ def test_first_cut_validation_preserves_measurement_during_retry(cut_probe):
     assert not row["validated"] and not row["playable"]
     assert row["duration_seconds"] == 3 and row["end_epoch"] == q.origin + 3
     assert q.recorder.recording_at("gate", q.origin + 2.5) is None
+    # A buffered pre-close discovery must lose even with validated=0.
+    early = dict(q.raw[0], size_bytes=q.path.stat().st_size - 1)
+    q.recorder._store_recording_rows("gate", "main", [early])
+    frozen = q.saved()
+    assert frozen["size_bytes"] == q.path.stat().st_size
+    assert not frozen["playable"] and frozen["health_error"] == "retry"
+    assert frozen["end_epoch"] == q.origin + 3 and frozen["playback_duration_seconds"] == 3
+    q.recorder._validate_index_batch()
+    q.recorder._store_recording_rows("gate", "main", q.raw)
+    retried = q.saved()
+    assert retried["validated"] and retried["playable"] and retried["end_epoch"] == q.origin + 3
+
+
+@pytest.mark.parametrize("lead", [0.0, .8])
+@pytest.mark.parametrize("failure", ["header", "packet"])
+@pytest.mark.parametrize("owner", ["unacknowledged", "late_marker"])
+def test_first_cut_failed_replay_keeps_measured_end(cut_probe, lead, failure, owner):
+    q = cut_probe
+    q.probe.return_value = q.result(lead=lead)
+    if owner == "unacknowledged":
+        q.publisher.drain_timings()
+        # Interrupt after the measured row commits but before removing the job.
+        assert q.recorder._index_closed_recording("gate", "main", q.path)
+    else:
+        q.recorder.queue_recording_validation(q.raw)
+        q.recorder._validate_index_batch()
+        q.publisher.drain_timings()
+    assert q.pending()
+    measured = q.saved()
+    assert measured["end_epoch"] == q.origin + lead + 3
+    if failure == "header":
+        q.metadata.return_value = ("", None)
+        q.recorder._resume_final_index()
+        assert q.pending()
+    else:
+        q.probe.return_value = q.result(flags="KD", lead=lead)
+    q.recorder._resume_final_index()
+    assert not q.pending()
+    replayed = q.saved()
+    assert not replayed["playable"] and replayed["validated"] and replayed["health_error"]
+    for field in ("start_epoch", "duration_seconds", "end_epoch", "playback_duration_seconds"):
+        assert replayed[field] == measured[field]
+    q.publisher.cleanup()
+    result = _timing_budget_pass(q.recorder, q.origin + lead + 2.5 + 7 * 86400, "age")
+    assert result["deleted_files"] == 0 and q.path.is_file()
 
 
 def test_first_cut_validation_does_not_lose_metadata_to_concurrent_resolver(cut_probe):
@@ -823,6 +868,45 @@ def test_first_cut_validation_refreshes_cached_open_segment(cut_probe):
         assert q.recorder.open_recording("gate", q.origin + .4) is None
         _, closed = q.recorder._find_open_segment("gate", "main", q.origin + 4)
         assert closed[1] == q.origin + .8
+        q.recorder.schedule_revalidation(q.path, "retry")
+        assert q.recorder.open_recording("gate", q.origin + 3.4) is None
+        q.recorder._validate_index_batch()
+        assert q.recorder.open_recording("gate", q.origin + 3.4)["path"] == str(q.path)
+
+
+def test_first_cut_suspension_between_commit_and_final_ack_keeps_validation(cut_probe):
+    q = cut_probe
+    q.publisher.drain_timings()
+    assert q.recorder._index_closed_recording("gate", "main", q.path)
+    q.recorder.schedule_revalidation(q.path, "retry")
+    q.recorder._validate_index_batch()
+    assert q.pending() and not q.saved()["playable"]
+    # The original final worker now acknowledges its earlier successful write.
+    with q.recorder._index_connection() as db:
+        db.execute("DELETE FROM recording_index_metadata WHERE key=?", ("final-index:" + str(q.path),))
+    q.recorder._validate_index_batch()
+    row = q.saved()
+    assert row["validated"] and row["playable"] and row["end_epoch"] == q.origin + 3.8
+
+
+@pytest.mark.parametrize("measured", [True, False])
+def test_delayed_csv_retains_only_measured_suspended_duration(cut_probe, measured):
+    q = cut_probe
+    second = q.publisher.published_paths[1]
+    rows = q.recorder._recording_rows_for_files("gate", "main", [second], writer_closed=True)
+    opened = rows[0]["start_epoch"]
+    rows[0].update(duration_seconds=3, end_epoch=opened + 3, validated=measured)
+    q.recorder._store_recording_rows("gate", "main", rows)
+    if measured:
+        with q.recorder._index_connection() as db:
+            db.execute("UPDATE recordings SET playback_duration_seconds=3 WHERE path=?", (str(second),))
+    q.recorder.schedule_revalidation(second, "retry")
+    q.recorder._store_segment_timing("gate", "main", second, opened + 1, 2)
+    with q.recorder._index_connection() as db:
+        saved = db.execute("SELECT * FROM recordings WHERE path=?", (str(second),)).fetchone()
+    assert not saved["playable"] and not saved["validated"]
+    assert saved["start_epoch"] == opened + 1 and saved["duration_seconds"] == (3 if measured else 2)
+    assert saved["end_epoch"] == opened + (4 if measured else 3)
 
 
 def test_first_cut_validation_unreadable_header_retries_then_settles(cut_probe):

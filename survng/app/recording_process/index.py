@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -137,6 +138,7 @@ class RecordingIndexMixin:
         # request. Both maps are protected by the recorder lock.
         self._first_cut_results: dict[RecorderKey, tuple[Path, float, float]] = {}
         self._missing_first_headers: dict[Path, tuple[int, int, int, int]] = {}
+        self._first_cut_writes = threading.Lock()
         with schema_bootstrap(self.index_path), self._index_connection() as connection:
             preflight_schema(connection, "recordings")
             fresh = connection.execute(
@@ -1044,41 +1046,53 @@ class RecordingIndexMixin:
                     first_video = True
                 duration = video_seconds
             row.update(duration_seconds=duration, end_epoch=row["start_epoch"] + duration)
-        if validation_rowid is None:
-            self._store_recording_rows(camera_id, source, rows, closed_timing=first_video)
-        else:
-            # Unlike the final-index job, ordinary validation never owns an
-            # insert. A concurrent delete, replacement or final probe wins.
-            with self._index_connection() as connection:
-                updated = connection.execute(
-                    """UPDATE recordings SET
-                           start_epoch=coalesce(?,start_epoch),
-                           duration_seconds=coalesce(?,duration_seconds),
-                           end_epoch=coalesce(?,end_epoch),
-                           playback_duration_seconds=coalesce(?,playback_duration_seconds),
-                           playable=?, validated=1, health_error=?, stream_fingerprint=?, fingerprint_checked=1
-                       WHERE rowid=? AND path=? AND camera_id=? AND source=?
-                         AND size_bytes=? AND modified_at=? AND validated=0
-                         AND NOT EXISTS (SELECT 1 FROM recording_index_metadata WHERE key='final-index:' || recordings.path)
-                    """, (
-                        row["start_epoch"] if first_video else None, row.get("playback_duration_seconds"),
-                        row["end_epoch"] if first_video else None, row.get("playback_duration_seconds"),
-                        row["playable"], error, fingerprint, validation_rowid, str(path), camera_id, source,
-                        after.st_size, after.st_mtime,
-                    ),
-                ).rowcount
-            if not updated:
-                return True
-        if origin is not None:
-            with self._lock:
-                key = camera_id, source
-                item = self.processes.get(key)
-                published = getattr(item[2], "published_paths", None) if item else None
-                if isinstance(published, deque) and path in list(published)[-2:]:
-                    self._first_cut_results[key] = (
-                        path, row["start_epoch"], row["duration_seconds"] if first_video else 0.0,
-                    )
+        if origin is None:
+            self._store_recording_rows(camera_id, source, rows)
+            return True
+        # Serialize commit and publication with playback suspension. No
+        # media probes or recorder lock while waiting for a database writer.
+        with self._first_cut_writes:
+            if validation_rowid is None:
+                self._store_recording_rows(camera_id, source, rows, closed_timing=first_video)
+            elif not self._update_first_cut_validation(camera_id, source, row, validation_rowid):
+                return False
+            self._cache_first_cut(path, row["start_epoch"], row["duration_seconds"] if first_video else 0.0)
         return True
+
+    def _update_first_cut_validation(
+        self, camera_id: str, source: str, row: dict, validation_rowid: int,
+    ) -> bool:
+        # Unlike the final-index job, ordinary validation never owns an
+        # insert. A concurrent delete, replacement or final probe wins.
+        duration = row.get("playback_duration_seconds")
+        with self._index_connection() as connection:
+            return bool(connection.execute(
+                """UPDATE recordings SET
+                       start_epoch=coalesce(?,start_epoch),
+                       duration_seconds=coalesce(?,duration_seconds),
+                       end_epoch=coalesce(?,end_epoch),
+                       playback_duration_seconds=coalesce(?,playback_duration_seconds),
+                       playable=?, validated=1, health_error=?,
+                       stream_fingerprint=coalesce(nullif(?,''),stream_fingerprint), fingerprint_checked=1
+                   WHERE rowid=? AND path=? AND camera_id=? AND source=?
+                     AND size_bytes=? AND modified_at=? AND validated=0
+                     AND NOT EXISTS (SELECT 1 FROM recording_index_metadata WHERE key='final-index:' || recordings.path)
+                """, (
+                    row["start_epoch"] if duration else None, duration, row["end_epoch"] if duration else None,
+                    duration, row["playable"], row["health_error"], row["stream_fingerprint"],
+                    validation_rowid, row["path"], camera_id, source, row["size_bytes"], row["modified_at"],
+                ),
+            ).rowcount)
+
+    def _cache_first_cut(self, path: Path, start: float, duration: float) -> None:
+        # Zero duration suppresses both provisional playback and the legacy
+        # gap bridge until this same active generation passes revalidation.
+        with self._lock:
+            for key, item in self.processes.items():
+                published = getattr(item[2], "published_paths", None)
+                if isinstance(published, deque) and path in list(published)[-2:]:
+                    self._first_cut_results[key] = (path, start, duration)
+                    break
 
     def refresh_recording_edge(
         self,
@@ -1250,7 +1264,8 @@ class RecordingIndexMixin:
             saved = connection.execute(
                 """SELECT 1 FROM recordings WHERE path = ? AND camera_id = ? AND source = ?
                    AND size_bytes = ? AND modified_at = ? AND start_epoch = ?
-                   AND (validated = 1 OR duration_seconds = ?)
+                   AND (duration_seconds = ? OR (validated = 1 AND playable = 1)
+                        OR (playable = 0 AND playback_duration_seconds = duration_seconds))
                    AND end_epoch = start_epoch + duration_seconds""",
                 (str(path), camera_id, source, rows[0]["size_bytes"], rows[0]["modified_at"], start, duration),
             ).fetchone()
@@ -1320,7 +1335,16 @@ class RecordingIndexMixin:
             )
             for row in rows
         ]
-        upsert = """
+        # A failed replay can change playability but cannot replace a
+        # confirmed span with discovery's estimate. While validation is
+        # suspended, a measured video duration still outranks CSV rounding.
+        same_file = "recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at"
+        measured = f"""({same_file}) AND (
+            (recordings.validated = 1 AND recordings.playable = 1)
+            OR (recordings.playable = 0 AND recordings.playback_duration_seconds = recordings.duration_seconds)
+        )"""
+        failed_replay = f"excluded.validated = 1 AND excluded.playable = 0 AND {same_file}"
+        upsert = f"""
                 INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, start_epoch,
                                        duration_seconds, end_epoch, playable, health_error, validated,
                                        stream_fingerprint, fingerprint_checked, location_id, playback_duration_seconds)
@@ -1332,24 +1356,18 @@ class RecordingIndexMixin:
                     -- even while playback is suspended for revalidation.
                     start_epoch=CASE WHEN ? THEN excluded.start_epoch ELSE recordings.start_epoch END,
                     duration_seconds=CASE
+                        WHEN {failed_replay} THEN recordings.duration_seconds
                         WHEN excluded.validated = 1 THEN excluded.duration_seconds
-                        WHEN recordings.validated = 1
-                            AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
-                        THEN recordings.duration_seconds
-                        WHEN ? THEN excluded.duration_seconds
-                        WHEN recordings.playable = 0 AND recordings.size_bytes = excluded.size_bytes
-                            AND recordings.modified_at = excluded.modified_at THEN recordings.duration_seconds
-                        WHEN recordings.start_epoch = excluded.start_epoch THEN excluded.duration_seconds
+                        WHEN {measured} THEN recordings.duration_seconds
+                        WHEN ? OR recordings.start_epoch = excluded.start_epoch THEN excluded.duration_seconds
                         ELSE recordings.duration_seconds END,
                     end_epoch=CASE
+                        WHEN {failed_replay} THEN recordings.end_epoch
                         WHEN ? THEN excluded.start_epoch + CASE
-                            WHEN excluded.validated = 0 AND recordings.validated = 1
-                                AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
+                            WHEN excluded.validated = 0 AND {measured}
                             THEN recordings.duration_seconds ELSE excluded.duration_seconds END
                         WHEN excluded.validated = 1 THEN recordings.start_epoch + excluded.duration_seconds
-                        WHEN recordings.start_epoch != excluded.start_epoch
-                            OR ((recordings.validated = 1 OR recordings.playable = 0)
-                                AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at)
+                        WHEN recordings.start_epoch != excluded.start_epoch OR ({measured})
                         THEN recordings.end_epoch ELSE excluded.end_epoch END,
                     playback_duration_seconds=CASE
                         WHEN excluded.playback_duration_seconds IS NOT NULL THEN excluded.playback_duration_seconds
@@ -1365,6 +1383,7 @@ class RecordingIndexMixin:
                         WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN recordings.health_error ELSE '' END,
                     stream_fingerprint=CASE
+                        WHEN {failed_replay} AND excluded.stream_fingerprint = '' THEN recordings.stream_fingerprint
                         WHEN excluded.validated = 1 THEN excluded.stream_fingerprint
                         WHEN recordings.size_bytes != excluded.size_bytes OR recordings.modified_at != excluded.modified_at THEN ''
                         WHEN excluded.fingerprint_checked = 1 THEN excluded.stream_fingerprint
@@ -1374,7 +1393,7 @@ class RecordingIndexMixin:
                         WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN MAX(recordings.fingerprint_checked, excluded.fingerprint_checked) ELSE 0 END,
                     location_id=excluded.location_id
-                WHERE recordings.validated = 0 OR excluded.validated = 1
+                WHERE (recordings.validated = 0 AND recordings.playable = 1) OR excluded.validated = 1
                     OR (recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at)
                     OR (recordings.size_bytes = ? AND recordings.modified_at = ?)
                 """
@@ -1382,7 +1401,7 @@ class RecordingIndexMixin:
             changed = connection.executemany(upsert, values).rowcount
         if changed < len(values):
             # Ordinary discovery can race writer close. Only revisit a
-            # conflicting validated identity if the discovery still describes
+            # conflicting validated or suspended identity if discovery describes
             # the file on disk. Never stat media inside a write transaction.
             retry = []
             by_path = {row["path"]: (row, value) for row, value in zip(rows, values, strict=True)}
@@ -1393,7 +1412,7 @@ class RecordingIndexMixin:
                     placeholders = ",".join("?" for _ in batch)
                     conflicts = connection.execute(
                         f"SELECT path, size_bytes, modified_at FROM recordings "
-                        f"WHERE validated = 1 AND path IN ({placeholders})", batch,
+                        f"WHERE (validated = 1 OR playable = 0) AND path IN ({placeholders})", batch,
                     ).fetchall()
                     for path_value, size, modified in conflicts:
                         row, value = by_path[path_value]
@@ -2080,14 +2099,19 @@ class RecordingIndexMixin:
                 # exactly the same video PTS, header and identity checks.
                 with self._index_connection() as connection:
                     pending = connection.execute(
-                        """SELECT rowid, camera_id, source FROM recordings WHERE path=? AND validated=0
-                           AND NOT EXISTS (SELECT 1 FROM recording_index_metadata WHERE key='final-index:' || recordings.path)
+                        """SELECT rowid, camera_id, source,
+                                  EXISTS (SELECT 1 FROM recording_index_metadata WHERE key='final-index:' || recordings.path)
+                           FROM recordings WHERE path=? AND validated=0
                         """, (path_value,),
                     ).fetchone()
                 if pending is not None:
-                    if self._index_closed_recording(pending[1], pending[2], path, validation_rowid=pending[0]):
+                    if not pending[3] and self._index_closed_recording(
+                        pending[1], pending[2], path, validation_rowid=pending[0],
+                    ):
                         validated += 1
                     else:
+                        # Suspension may follow the final worker's commit
+                        # while its key still awaits acknowledgement.
                         self.queue_recording_validation([{"path": path_value}])
                 continue
             duration, error = self._probe_recording(path)
@@ -2180,11 +2204,15 @@ class RecordingIndexMixin:
 
     def schedule_revalidation(self, path: Path, error: str) -> None:
         path_value = str(path)
-        with self._index_connection() as connection:
-            connection.execute(
-                "UPDATE recordings SET playable = 0, health_error = ?, validated = 0 WHERE path = ?",
-                (str(error)[-500:], path_value),
-            )
+        origin = first_cut_epoch(path)
+        with self._first_cut_writes if origin is not None else nullcontext():
+            with self._index_connection() as connection:
+                connection.execute(
+                    "UPDATE recordings SET playable = 0, health_error = ?, validated = 0 WHERE path = ?",
+                    (str(error)[-500:], path_value),
+                )
+            if origin is not None:
+                self._cache_first_cut(path, origin, 0.0)
         with self._validation_lock:
             if path_value not in self._validation_pending_set:
                 self._validation_pending.append(path_value)
