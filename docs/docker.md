@@ -83,16 +83,14 @@ over HTTP, then HTTPS. What it does and does not check is in
 
 ## Image tags
 
-Images are published to `ghcr.io/instigatorx/survng` from the
-`.github/workflows/docker-publish.yml` workflow. It runs daily on the
-default branch and can be started by hand for any branch or tag.
+The [Docker publishing workflow](https://github.com/InstigatorX/SurvNG/blob/v3.0/.github/workflows/docker-publish-v3.yml)
+runs daily and accepts manual runs on the `v3.0` branch. Only that branch
+can publish the two images below to `ghcr.io/instigatorx/survng`.
 
 | Tag | Contents |
 | --- | --- |
-| `<branch>-intel`, for example `v2.1-intel` | Latest build of that release line, with Intel GPU support |
-| `sha-<7 characters>-intel` | One exact build; use it to pin a version |
-| `<branch>-model-installer` and `sha-<7 characters>-model-installer` | Model installer for that line or build |
-| `<tag>-intel`, `<tag>-model-installer` | Builds started from a Git tag |
+| `v3.0-intel` | SurvNG runtime with Intel GPU support |
+| `v3.0-model-installer` | Tool for downloading and preparing models |
 
 The Intel image also runs without a GPU. The CPU-only `runtime` target is not
 published; build it from a checkout (`docker compose build`) if you want it.
@@ -101,7 +99,10 @@ Pulling needs read access to the package when it is private
 
 ## Upgrades
 
-With the published image:
+Before upgrading to v3.0, stop all writers and verify a consistent backup
+including the matching media. Startup migrates the main database and
+recording index. Set the image to `ghcr.io/instigatorx/survng:v3.0-intel`
+and use the same Compose files as the original installation.
 
 ```bash
 cd /opt/survng
@@ -109,11 +110,11 @@ docker compose pull
 docker compose up -d --remove-orphans
 ```
 
-Add the same `-f` files you started with. Configuration, databases, models
-and recordings stay on the host, so an upgrade replaces only the image. To
-pin a build, set `image:` to a `sha-…-intel` tag. To roll back, set `image:`
-to the previous tag and run `up -d` again; restore the state backup too if
-the newer version changed the configuration or databases.
+Configuration, databases, models and recordings stay on the host.
+Pin a build by setting `image:` to `ghcr.io/instigatorx/survng@sha256:<digest>`
+using the digest from the registry. To downgrade across schema versions,
+preserve new recordings, then restore the pre-upgrade state and matching
+media while stopped before starting the old image.
 
 With a Git checkout, `scripts/update-from-git.sh` pulls and rebuilds the
 running deployment with its Compose files. **Admin → Server → Update** works
@@ -128,12 +129,14 @@ Stop SurvNG, or use a SQLite-aware backup, before copying `/config` and
 ```bash
 docker compose down
 sudo tar -C /var/lib/survng -czf /root/survng-state-backup.tgz config data
+# Back up the matching media volumes and verify the set before restarting.
 docker compose up -d
 ```
 
 `docker compose down` keeps bind-mounted data; never add `-v` unless you mean
-to delete volumes. Recordings in `/media` follow your retention settings and
-need no separate Docker backup.
+to delete volumes. The archive covers `/config` and `/data`. For an upgrade,
+back up every media volume including snapshots and volume identities while
+the service is stopped.
 
 ## Stopping
 

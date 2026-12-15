@@ -24,7 +24,7 @@ SURVNG_UID=1500
 SURVNG_GID=1500
 SURVNG_TZ=America/New_York
 SURVNG_MEDIA_DIR=/srv/survng/media
-SURVNG_RELEASE=v2.1
+SURVNG_RELEASE=v3.0
 SURVNG_IMAGE=ghcr.io/instigatorx/survng:${SURVNG_RELEASE}-intel
 
 getent passwd "$SURVNG_UID" || true
@@ -279,9 +279,13 @@ location is online and writable.
 
 ## 10. Upgrade
 
-The `v2.1-intel` tag follows the latest build of the v2.1 release line. To
-stay on one build, set `image:` in `compose.yaml` to a
-`ghcr.io/instigatorx/survng:sha-<7 characters>-intel` tag instead.
+Before switching to v3.0, stop all SurvNG writers and verify a consistent
+backup including the matching media (step 11). Startup migrates the main
+database and recording index. Rolling back requires the pre-upgrade state.
+
+Set the runtime image to `ghcr.io/instigatorx/survng:v3.0-intel`. This tag
+follows the v3.0 branch. To keep one build, use its registry digest in
+`compose.yaml`, for example `ghcr.io/instigatorx/survng@sha256:<digest>`.
 
 ```bash
 cd /opt/survng
@@ -290,9 +294,8 @@ docker compose "${COMPOSE[@]}" up -d --remove-orphans
 curl -fsS http://127.0.0.1:8088/api/health
 ```
 
-Configuration, databases, models and recordings stay on the host. Back up
-first (step 11) when the release notes mention configuration or database
-changes. Re-run step 4 to update models.
+Configuration, databases, models and recordings stay on the host.
+Re-run step 4 to update models.
 
 ## 11. Back up
 
@@ -300,13 +303,15 @@ changes. Re-run step 4 to update models.
 cd /opt/survng
 docker compose "${COMPOSE[@]}" down
 sudo tar -C /var/lib/survng -czf /root/survng-state-backup.tgz config data
+# Back up the matching media volumes and verify the set before restarting.
 docker compose "${COMPOSE[@]}" up -d
 ```
 
 Never add `-v` to `docker compose down`. Store the archive somewhere
 encrypted: it contains `secrets.key`. Models can be downloaded again.
-Recordings follow your retention settings; copy kept incident media on its own
-schedule.
+The archive covers configuration and state. Back up each media volume
+separately while the service is stopped to preserve matching recordings,
+snapshots and volume identities.
 
 ## Help
 

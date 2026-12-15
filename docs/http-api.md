@@ -71,7 +71,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET | `/api/logs` | Recent logs (admin) |
 | GET | `/api/support-bundle` | Redacted troubleshooting bundle (admin) |
 | POST | `/api/system/restart` | Restart the process: it exits with status 75 for its supervisor to start again; 409, with what to do instead, when SurvNG cannot restart itself (admin). See [Restarting from the web interface](operations.md#restarting-from-the-web-interface) |
-| GET, POST | `/api/system/update` | Product update status (`refresh_remote`, `branch`); start an update (`{"branch": "v2.1"}`); 409 when no update can start. `can_update` is false when the update would need a restart SurvNG cannot perform; job status `restart_required` means the update is installed and SurvNG must be restarted (admin) |
+| GET, POST | `/api/system/update` | Product update status (`refresh_remote`, `branch`); start an update (`{"branch": "v3.0"}`); 409 when no update can start. `can_update` is false when the update would need a restart SurvNG cannot perform; job status `restart_required` means the update is installed and SurvNG must be restarted (admin) |
 | GET | `/api/integrations/home-assistant` | Metadata for the Home Assistant integration |
 | POST | `/api/mcp` | MCP endpoint for bots; see [Integrations reference](integrations-reference.md#grok-bot-mcp) |
 | GET | `/api/weather/conditions`, `/api/weather/radar` | Weather overlay data |
