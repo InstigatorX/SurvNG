@@ -1134,6 +1134,135 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(indexed, 1)
 
 
+    def test_sparse_recording_windows_match_full_availability(self) -> None:
+        from survng.app.speech.retention import _covered, _fully_covered
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            with recorder._index_connection() as connection:
+                connection.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, "
+                    "start_epoch, duration_seconds, end_epoch, playback_duration_seconds, playable) "
+                    "VALUES (?, 'gate', ?, 'clip', ?, 0, ?, 10, ?, ?, ?)",
+                    [
+                        ("long", "main", 2048, -90_000, 20, None, 1),
+                        ("left", "main", 2048, 40, 50, None, 1),
+                        ("right", "main", 2048, 55, 60, None, 1),
+                        ("wide-left", "main", 2048, 80, 90, None, 1),
+                        ("wide-right", "main", 2048, 95.001, 100, None, 1),
+                        ("main", "main", 2048, 120, 130, None, 1),
+                        ("sub", "live", 2048, 134, 138, None, 1),
+                        ("clamped", "main", 2048, 150, 180, 3, 1),
+                        ("tie", "main", 2048, 150, 155, 1, 1),
+                        ("small", "main", 1024, 190, 197, None, 1),
+                        ("invalid", "live", 2048, 220, 228, None, 0),
+                        ("part-one", "main", 2048, 270, 280, None, 1),
+                        ("part-two", "live", 2048, 280, 290, None, 1),
+                        ("elsewhere", "main", 2048, 340, 360, None, 1),
+                        ("after", "live", 2048, 995, 1010, None, 1),
+                    ],
+                )
+            full = [
+                (r["start_epoch"], r["end_epoch"])
+                for source in ("main", "live")
+                for r in recorder.recording_availability_between(
+                    "gate", 10, 1000, source, discover_missing=False,
+                )["ranges"]
+            ]
+            windows = [
+                (995, 998), (20, 21), (51, 54), (91, 94), (131, 132), (152, 154), (157, 159),
+                (191, 194), (221, 224), (275, 285), (51, 54), (50, 52), (12, 19),
+            ]
+            sparse = recorder.recording_ranges_for_windows("gate", 10, 1000, windows)
+            self.assertIn((10, 20), sparse)
+            self.assertIn((995, 1000), sparse)
+            self.assertNotIn((340, 360), sparse)
+            for start, end in windows:
+                for decision in (_covered, _fully_covered):
+                    with self.subTest(window=(start, end), decision=decision.__name__):
+                        self.assertEqual(decision(start, end, sparse), decision(start, end, full))
+            # Legacy zero-length chunks can be covered by an earlier range.
+            zero = recorder.recording_ranges_for_windows("gate", 10, 1000, [(500, 500)])
+            self.assertEqual(_fully_covered(500, 500, zero), _fully_covered(500, 500, full))
+
+    def test_sparse_recording_windows_reject_unreadable_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            with recorder._index_connection() as writer:
+                writer.execute(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, "
+                    "start_epoch, duration_seconds, end_epoch) "
+                    "VALUES ('broken', 'gate', 'main', 'clip', 2048, 0, 100, 10, 'unknown')",
+                )
+            # Speech retention keeps the text on a read error. An unreadable
+            # interval must not be mistaken for a known gap.
+            with self.assertRaises(ValueError):
+                recorder.recording_availability_between("gate", 95, 115, discover_missing=False)
+            with self.assertRaises(ValueError):
+                recorder.recording_ranges_for_windows("gate", 95, 115, [(101, 103)])
+
+    def test_sparse_recording_windows_require_representable_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            with recorder._index_connection() as writer:
+                writer.execute(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, "
+                    "start_epoch, duration_seconds, end_epoch) "
+                    "VALUES ('clip', 'gate', 'main', 'clip', 2048, 0, -1e12, 10, 99)",
+                )
+            errors = (ValueError, OverflowError, OSError)
+            with self.assertRaises(errors):
+                recorder.recording_availability_between("gate", 96, 108, discover_missing=False)
+            with self.assertRaises(errors):
+                recorder.recording_ranges_for_windows("gate", 96, 108, [(101, 103)])
+
+            # Only starts are converted to UTC. Far-future ends still clip
+            # to the requested bounds in the existing availability reader.
+            with recorder._index_connection() as writer:
+                writer.execute("UPDATE recordings SET start_epoch=100, end_epoch=1e12")
+            full = recorder.recording_availability_between("gate", 96, 108, discover_missing=False)
+            sparse = recorder.recording_ranges_for_windows("gate", 96, 108, [(101, 103)])
+            self.assertEqual(sparse, [(r["start_epoch"], r["end_epoch"]) for r in full["ranges"]])
+
+    def test_sparse_recording_windows_use_one_snapshot_and_fetch_only_nearby_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            connect = recorder._index_connection
+            with connect() as writer:
+                writer.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, "
+                    "start_epoch, duration_seconds, end_epoch) VALUES (?, 'gate', ?, 'clip', 2048, 0, ?, 10, ?)",
+                    ((str(t), "main" if t < 100_000 else "live", t, t + 10) for t in range(0, 200_000, 10)),
+                )
+                writer.commit()
+                fetched = []
+
+                def measured():
+                    connection = connect()
+                    factory = connection.row_factory
+
+                    def count(cursor, values):
+                        names = {c[0] for c in cursor.description}
+                        if "start_epoch" in names:
+                            fetched.append(names)
+                            if len(fetched) == 1:
+                                writer.execute("UPDATE recordings SET playable=0 WHERE source='live'")
+                                writer.commit()
+                        return factory(cursor, values)
+
+                    connection.row_factory = count
+                    return connection
+
+                windows = [(12, 13), (199_975, 199_977)]
+                with patch.object(recorder, "_index_connection", side_effect=measured) as factory:
+                    ranges = recorder.recording_ranges_for_windows("gate", 0, 200_000, windows)
+                self.assertEqual(factory.call_count, 1)
+                self.assertTrue(0 < len(fetched) <= 10)
+                self.assertTrue(all("path" not in names and "stream_fingerprint" not in names for names in fetched))
+                self.assertTrue(all(any(a <= low and high <= b for a, b in ranges) for low, high in windows))
+                again = recorder.recording_ranges_for_windows("gate", 0, 200_000, windows)
+                self.assertFalse(any(a <= 199_975 <= b for a, b in again))
+
     def test_recording_range_seek_cost_and_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)

@@ -952,7 +952,7 @@ class AppManager:
             audio_available=self._speech_audio_available,
             publish=self.mqtt.publish,
             episode_windows=lambda camera_id, start, end: self.events.scene_episode_windows_overlapping(camera_id, start, end),
-            recording_ranges=self._speech_recording_ranges,
+            recording_windows=self._speech_recording_ranges,
             request_incident_check=self._speech_incident_check,
         )
 
@@ -1011,7 +1011,11 @@ class AppManager:
             return False
         return bool(handle(datetime.fromtimestamp(started_at, timezone.utc)))
 
-    def _speech_recording_ranges(self, camera_id: str, start: float, end: float) -> list[tuple[float, float]]:
+    def _speech_recording_ranges(
+        self, camera_id: str, start: float, end: float, windows: list[tuple[float, float]] | None = None,
+    ) -> list[tuple[float, float]]:
+        if windows is not None:
+            return self.recorder.recording_ranges_for_windows(camera_id, start, end, windows)
         ranges: list[tuple[float, float]] = []
         for source in ("main", "live"):
             availability = self.recorder.recording_availability_between(

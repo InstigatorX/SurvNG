@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Iterable
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -795,6 +796,70 @@ class RecordingIndexMixin:
             "segment_count": len(rows),
         }
 
+    def recording_ranges_for_windows(
+        self, camera_id: str, start_epoch: float, end_epoch: float, windows: list[tuple[float, float]],
+    ) -> list[tuple[float, float]]:
+        """Return coverage for sparse windows, merging gaps separately per stream.
+
+        A gap across a requested moment can be bridged by recordings on
+        either side. Include those neighbors, but clip and merge against the
+        original batch bounds, just as recording_availability_between does.
+        """
+        if not windows:
+            return []
+        gap = min(5.0, max(0.25, self.segment_seconds / 2))
+        expanded: list[tuple[float, float]] = []
+        for start, end in sorted(windows):
+            if not start < end:
+                # A zero-length legacy chunk can count as fully covered by
+                # any earlier interval. Keep the full batch in that case.
+                expanded = [(start_epoch, end_epoch)]
+                break
+            low, high = max(start_epoch, start - gap), min(end_epoch, end + gap)
+            if expanded and low <= expanded[-1][1]:
+                expanded[-1] = expanded[-1][0], max(expanded[-1][1], high)
+            else:
+                expanded.append((low, high))
+
+        # For disjoint windows only the last one starting by a recording's
+        # end can prove an overlap. Find matching rowids on a covering index
+        # before reading playback bounds, even for very long recordings.
+        query = """
+            SELECT start_epoch, end_epoch, playback_duration_seconds, size_bytes
+            FROM recordings NOT INDEXED
+            WHERE playable = 1 AND rowid IN (
+                SELECT r.rowid FROM recordings AS r
+                WHERE r.camera_id = ? AND r.source = ?
+                  AND r.end_epoch >= ? AND r.start_epoch <= ?
+                  AND (SELECT high FROM requested_windows WHERE low <= r.end_epoch
+                       ORDER BY low DESC LIMIT 1) >= r.start_epoch
+            )
+            ORDER BY start_epoch, end_epoch, rowid
+        """
+
+        def available(rows: sqlite3.Cursor) -> Iterable[dict]:
+            for raw in rows:
+                row = self._bound_recording_availability(dict(raw))
+                # Match recording_rows_between's overlap and UTC checks
+                # before filtering by size. Bad timing must fail the read.
+                if float(row["end_epoch"]) > start_epoch and float(row["start_epoch"]) < end_epoch:
+                    datetime.fromtimestamp(float(row["start_epoch"]), timezone.utc)
+                    if int(row["size_bytes"] or 0) > 1024:
+                        yield row
+
+        ranges = []
+        with self._index_connection() as connection:
+            connection.execute("BEGIN")
+            connection.execute(
+                "CREATE TEMP TABLE requested_windows (low REAL PRIMARY KEY, high REAL NOT NULL) WITHOUT ROWID"
+            )
+            connection.executemany("INSERT INTO requested_windows VALUES (?, ?)", expanded)
+            for source in ("main", "live"):
+                rows = connection.execute(query, (camera_id, source, expanded[0][0], expanded[-1][1]))
+                for item in self._merge_availability_rows(available(rows), start_epoch, end_epoch, gap):
+                    ranges.append((item["start_epoch"], item["end_epoch"]))
+        return ranges
+
     def recording_grid_availability_between(
         self,
         camera_ids: list[str],
@@ -1198,7 +1263,7 @@ class RecordingIndexMixin:
 
     @staticmethod
     def _merge_availability_rows(
-        rows: list[dict],
+        rows: Iterable[dict],
         start_epoch: float,
         end_epoch: float,
         gap_tolerance: float = 0.25,

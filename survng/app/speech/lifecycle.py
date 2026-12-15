@@ -17,7 +17,7 @@ from typing import Any
 from ..config import AppConfig, CameraConfig
 from .attach import incident_speech
 from .conversation import ConversationChunk
-from .retention import apply_speech_retention
+from .retention import RecordingWindows, apply_speech_retention
 from .triggers import TriggerDispatcher, TriggerThrottle
 from .listener import ListenerEvent, SpeechListener
 from .segmenter import SpeechConfirmed, SpeechEnded, SpeechStarted
@@ -49,6 +49,7 @@ class SpeechLifecycle:
         transcriber_factory: Callable[..., TranscriptionService] = TranscriptionService,
         episode_windows: Callable[[str, float, float], list[tuple[float, float]]] | None = None,
         recording_ranges: Callable[[str, float, float], list[tuple[float, float]]] | None = None,
+        recording_windows: RecordingWindows | None = None,
         request_incident_check: Callable[[str, float], Any] | None = None,
     ) -> None:
         self.request_incident_check = request_incident_check
@@ -56,6 +57,7 @@ class SpeechLifecycle:
         self._dispatcher: TriggerDispatcher | None = None
         self.episode_windows = episode_windows
         self.recording_ranges = recording_ranges
+        self.recording_windows = recording_windows
         self.config = config
         self.speech = config.speech
         self.database_dir = database_dir
@@ -242,6 +244,7 @@ class SpeechLifecycle:
             cutoff=now - self.speech.retention_days * 86400.0,
             episode_windows=self.episode_windows,
             recording_ranges=self.recording_ranges,
+            recording_windows=self.recording_windows,
         )
         if result.deleted or result.expired:
             LOGGER.info(
