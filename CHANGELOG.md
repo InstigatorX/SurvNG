@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Refining an incident's detections or cover no longer drops the recording
+  link from its acquired evidence. A link dropped this way is restored when
+  that incident is next updated. Incidents that are never updated again keep
+  the gap.
+
 ## SurvNG v3.0
 
 Released as `v3.0.0`.

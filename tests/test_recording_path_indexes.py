@@ -600,30 +600,110 @@ def test_unreserved_projection_does_not_inherit_another_recording(tmp_path: Path
         ).fetchone()) == ("recordings/other.mp4", "unverified")
 
 
-def test_next_projection_restores_a_link_refused_as_unverified(tmp_path: Path) -> None:
+def _refuse(conn, observation: str, path: str, reason: str) -> None:
+    # The state left by a projection that refused this link.
+    conn.execute("update acquired_observations set recording_path='' where id=?", (observation,))
+    conn.execute(
+        "insert into recording_attachment_issues(acquired_id, attempted_path, reason) values(?,?,?)",
+        (observation, path, reason),
+    )
+
+
+def _acquired(store) -> dict[str, str]:
+    with store._connect() as conn:
+        return dict(conn.execute("select id, recording_path from acquired_observations order by id"))
+
+
+def test_next_projection_restores_only_its_own_link_refused_as_unverified(tmp_path: Path) -> None:
+    import json
+
+    store, event, _ = _linked_event(tmp_path)
+    detections = [{**_DETECTION, "box": {"x1": offset, "y1": 1, "x2": offset + 20, "y2": 25}} for offset in (1, 40, 80)]
+    store.replace_detected_objects(event["id"], json.dumps(detections), expected_snapshot_path=event["snapshot_path"])
+    own, other, busy = sorted(_acquired(store))
+    with store._connect() as conn:
+        _refuse(conn, own, "recordings/gate.mp4", "unverified")
+        # Neither another recording nor another kind of refusal is inherited.
+        _refuse(conn, other, "recordings/elsewhere.mp4", "unverified")
+        _refuse(conn, busy, "recordings/gate.mp4", "busy")
+    assert store.update_objects(event["id"], store.get(event["id"])["objects_json"]) is not None
+    assert _acquired(store) == {own: "recordings/gate.mp4", other: "", busy: ""}
+    with store._connect() as conn:
+        assert {tuple(row) for row in conn.execute(
+            "select acquired_id, attempted_path, reason from recording_attachment_issues"
+        )} == {(other, "recordings/elsewhere.mp4", "unverified"), (busy, "recordings/gate.mp4", "busy")}
+
+
+def test_next_projection_does_not_restore_a_link_the_incident_may_not_hold(tmp_path: Path) -> None:
     store, event, detections = _linked_event(tmp_path)
     store.replace_detected_objects(event["id"], detections, expected_snapshot_path=event["snapshot_path"])
+    observation, = _acquired(store)
     with store._connect() as conn:
-        # The state left behind before acquisitions inherited the link.
-        observation = conn.execute("select id from acquired_observations").fetchone()[0]
-        conn.execute("update acquired_observations set recording_path=''")
-        conn.execute(
-            "insert into recording_attachment_issues(acquired_id, attempted_path, reason) "
-            "values(?, 'recordings/gate.mp4', 'unverified')", (observation,),
-        )
-        conn.execute(
-            "insert into acquired_observations values('foreign', 'gate', 1, '{}', '', '')"
-        )
-        conn.execute(
-            "insert into recording_attachment_issues(acquired_id, attempted_path, reason) "
-            "values('foreign', 'recordings/elsewhere.mp4', 'unverified')"
-        )
-    current = store.get(event["id"])
-    assert store.update_objects(event["id"], current["objects_json"]) is not None
+        # An imported row can name a path outside the store. Matching the
+        # parent event is not enough to make that a playable link.
+        conn.execute("update events set recording_path='../outside.mp4' where id=?", (event["id"],))
+        _refuse(conn, observation, "../outside.mp4", "unverified")
+    assert store.update_objects(event["id"], store.get(event["id"])["objects_json"]) is not None
+    assert _acquired(store) == {observation: ""}
     with store._connect() as conn:
-        assert conn.execute(
-            "select recording_path from acquired_observations where id=?", (observation,),
-        ).fetchone()[0] == "recordings/gate.mp4"
-        assert [tuple(row) for row in conn.execute(
-            "select acquired_id, attempted_path from recording_attachment_issues"
-        )] == [("foreign", "recordings/elsewhere.mp4")]
+        assert conn.execute("select count(*) from recording_attachment_issues").fetchone()[0] == 1
+
+
+def test_verified_offer_in_a_new_sample_restores_an_unverified_refusal(tmp_path: Path) -> None:
+    import json
+
+    store, event, detections = _linked_event(tmp_path)
+    store.replace_detected_objects(event["id"], detections, expected_snapshot_path=event["snapshot_path"])
+    observation, = _acquired(store)
+    with store._connect() as conn:
+        _refuse(conn, observation, "recordings/gate.mp4", "unverified")
+        captured, payload = conn.execute(
+            "select captured_epoch, payload_json from acquired_observations where id=?", (observation,),
+        ).fetchone()
+    item = {**json.loads(payload), "captured_at_epoch": captured}
+
+    def offer(sample: str, path: str) -> None:
+        store.acquire_scene_sample(
+            sample_id=sample, camera_id="gate", captured_epoch=captured, source="recorded_main",
+            status="complete", observations=[{**item, "recording_path": path}],
+        )
+
+    (tmp_path / "recordings" / "elsewhere.mp4").write_bytes(b"video")
+    offer("different", "recordings/elsewhere.mp4")
+    assert _acquired(store) == {observation: ""}
+    with store._connect() as conn:
+        conn.execute("update recording_attachment_issues set reason='busy'")
+    # A temporary refusal keeps its own rule: a legacy name is not reattached.
+    offer("legacy", "recordings/gate.mp4")
+    assert _acquired(store) == {observation: ""}
+    with store._connect() as conn:
+        conn.execute("update recording_attachment_issues set reason='unverified'")
+    offer("same", "recordings/gate.mp4")
+    assert _acquired(store) == {observation: "recordings/gate.mp4"}
+    with store._connect() as conn:
+        assert not conn.execute("select 1 from recording_attachment_issues").fetchone()
+
+
+def test_additional_analysis_of_a_retained_sample_keeps_the_incident_link(tmp_path: Path) -> None:
+    import json
+
+    store, event, _ = _linked_event(tmp_path)
+    captured = 1767225600.0
+    earlier = {**_DETECTION, "frame_source": "recorded_main"}
+    store.acquire_scene_sample(
+        sample_id="retained", camera_id="gate", captured_epoch=captured, source="recorded_main",
+        status="complete", observations=[earlier],
+    )
+    # The incident refers to that sample and adds a detection it lacks,
+    # which is acquired as a separate analysis of the same capture.
+    later = {**earlier, "captured_at_epoch": captured, "box": {"x1": 60, "y1": 1, "x2": 80, "y2": 25}}
+    batch = {"status": "scene_observations", "samples": [
+        {"id": "retained", "captured_epoch": captured, "source": "recorded_main", "status": "complete"},
+    ]}
+    assert store.update_objects(event["id"], json.dumps([later, batch])) is not None
+    with store._connect() as conn:
+        assert [row[0] for row in conn.execute(
+            "select o.recording_path from acquired_observations o join acquired_sample_observations a "
+            "on a.observation_id=o.id where a.sample_id like 'sample-analysis-%'"
+        )] == ["recordings/gate.mp4"]
+        assert not conn.execute("select 1 from recording_attachment_issues").fetchone()

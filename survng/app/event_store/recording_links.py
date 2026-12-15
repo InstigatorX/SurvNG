@@ -164,6 +164,23 @@ class RecordingLinks:
             return True
         return False
 
+    @staticmethod
+    def restorable(conn: sqlite3.Connection, owner: str, row_ids: list[str], path: str) -> list[str]:
+        """Owners whose only recorded refusal is this path as unverified.
+
+        One indexed probe per owner, so a projection of unlinked rows that
+        were never refused does no further work.
+        """
+        found: list[str] = []
+        for offset in range(0, len(row_ids) if path else 0, 500):
+            page = row_ids[offset:offset + 500]
+            marks = ",".join("?" for _ in page)
+            found.extend(row[0] for row in conn.execute(
+                f"SELECT {owner} FROM recording_attachment_issues WHERE {owner} IN ({marks}) "
+                "AND attempted_path=? AND reason='unverified'", (*page, path),
+            ))
+        return found
+
     def restore(self, conn: sqlite3.Connection, owner: str, row_id: str | int, path: str) -> bool:
         """Reattach the exact link an earlier projection refused as unverified.
 

@@ -317,8 +317,9 @@ class EventStoreSceneAcquisitionMixin:
                 # its own verified link. The loaded rows already show which.
                 unlinked = [item["id"] for item in existing["observations"] if not item["recording_path"]]
                 inherited = self._observation_recording(recording_path) if unlinked else ""
-                if inherited and not self._recordings.reason(conn, inherited, event_id=recording_event_id):
-                    for key in unlinked:
+                refused = self._recordings.restorable(conn, "acquired_id", unlinked, inherited)
+                if refused and not self._recordings.reason(conn, inherited, event_id=recording_event_id):
+                    for key in refused:
                         if self._recordings.restore(conn, "acquired_id", key, inherited):
                             refresh = True
             if request_confirmation:
