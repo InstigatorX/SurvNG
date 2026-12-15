@@ -663,8 +663,177 @@ def test_first_cut_probe_is_durable_and_ignores_a_later_container_measurement(tm
             ).fetchone()
         assert start - origin == pytest.approx(lead, abs=.001)
         assert duration == pytest.approx(3, abs=.001) and finish == start + duration
+        row, = reopened.recording_rows("gate", source="live")
+        assert row["stream_fingerprint"] and row["playback_duration_seconds"] == pytest.approx(3, abs=.001)
     finally:
         publisher.close()
+
+
+@pytest.fixture
+def cut_probe(tmp_path):
+    import json
+
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=2)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True)
+    publisher = SegmentPublisher.start(root)
+    publisher.correct = lambda *args: recorder._store_segment_timing("gate", "main", *args)
+    try:
+        _stage_cut(publisher, 0)
+        _stage_cut(publisher, 1)
+        publisher.journal.write_text("000000000.mp4,0,3.8\n")
+        with patch("time.time", return_value=1_735_689_600.0):
+            publisher.publish()
+        path = publisher.published_paths[0]
+        raw = recorder._recording_rows_for_files("gate", "main", [path], writer_closed=True)
+        recorder._store_recording_rows("gate", "main", raw)
+
+        def result(flags="K", lead=.8):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "format": {"duration": "4.5", "start_time": "0"},
+                "packets": [{"pts_time": lead, "flags": flags}],
+            }))
+
+        def saved():
+            with recorder._index_connection() as db:
+                return db.execute("SELECT * FROM recordings WHERE path=?", (str(path),)).fetchone()
+
+        def pending():
+            with recorder._index_connection() as db:
+                return db.execute(
+                    "SELECT 1 FROM recording_index_metadata WHERE key=?", ("final-index:" + str(path),),
+                ).fetchone() is not None
+
+        with (
+            patch.object(recorder, "_recording_file_is_stable", return_value=True) as stable,
+            patch("survng.app.recording_process.index.subprocess.run", return_value=result()) as probe,
+            patch("survng.app.recording_process.index.mp4_playback_metadata", return_value=("verified", 3.0)) as metadata,
+        ):
+            yield SimpleNamespace(
+                recorder=recorder, publisher=publisher, path=path, origin=publisher.anchor, raw=raw,
+                stable=stable, probe=probe, result=result, metadata=metadata, saved=saved, pending=pending,
+            )
+    finally:
+        publisher.close()
+
+
+@pytest.mark.parametrize("flags,lead", [("KD", .8), ("K", 5.0), ("K", None)])
+def test_first_cut_validation_keeps_rejected_video_unplayable(cut_probe, flags, lead):
+    q = cut_probe
+    q.recorder.queue_recording_validation(q.raw)
+    q.publisher.drain_timings()
+    q.probe.return_value = q.result(flags, lead)
+    for _ in range(3):
+        q.recorder._resume_final_index()
+    assert not q.pending()
+    assert not q.saved()["playable"]
+    # A validation queued before the final probe cannot undo its verdict.
+    q.recorder._validate_index_batch()
+    assert not q.saved()["playable"]
+    q.recorder.schedule_revalidation(q.path, "retry")
+    q.recorder._validate_index_batch()
+    assert not q.saved()["playable"]
+
+
+def test_first_cut_validation_measures_rediscovered_file_without_final_key(cut_probe):
+    q = cut_probe
+    assert not q.pending()
+    q.recorder.queue_recording_validation(q.raw)
+    q.recorder._validate_index_batch()
+    stored = q.saved()
+    assert stored["start_epoch"] == q.origin + .8
+    assert stored["end_epoch"] == q.origin + 3.8
+    assert stored["playback_duration_seconds"] == 3 and stored["stream_fingerprint"] == "verified"
+    q.metadata.assert_called_once_with(q.path, fresh=True)
+
+
+@pytest.mark.parametrize("race", ["changed", "deleted", "final_pending"])
+def test_first_cut_validation_does_not_republish_stale_identity(cut_probe, race):
+    q = cut_probe
+    q.recorder.queue_recording_validation(q.raw)
+
+    def change(*args, **kwargs):
+        if race == "final_pending":
+            q.publisher.drain_timings()
+        else:
+            with q.recorder._index_connection() as db:
+                if race == "deleted":
+                    db.execute("DELETE FROM recordings")
+                else:
+                    db.execute("UPDATE recordings SET size_bytes=size_bytes+1")
+        return "verified", 3.0
+
+    q.metadata.side_effect = change
+    q.recorder._validate_index_batch()
+    q.metadata.assert_called()
+    if race == "deleted":
+        assert q.saved() is None
+    else:
+        assert not q.saved()["validated"]
+        assert q.pending() == (race == "final_pending")
+
+
+def test_first_cut_validation_preserves_measurement_during_retry(cut_probe):
+    q = cut_probe
+    q.probe.return_value = q.result(lead=0.0)
+    q.publisher.drain_timings()
+    q.recorder._resume_final_index()
+    q.recorder.schedule_revalidation(q.path, "retry")
+    q.recorder._store_recording_rows("gate", "main", q.raw)
+    row = q.saved()
+    assert not row["validated"] and not row["playable"]
+    assert row["duration_seconds"] == 3 and row["end_epoch"] == q.origin + 3
+    assert q.recorder.recording_at("gate", q.origin + 2.5) is None
+
+
+def test_first_cut_validation_does_not_lose_metadata_to_concurrent_resolver(cut_probe):
+    q = cut_probe
+    q.probe.return_value = q.result(lead=0)
+    q.publisher.drain_timings()
+    before = dict(q.saved())
+    q.metadata.side_effect = lambda path, *, fresh=False: ("verified", 3) if fresh else ("", None)
+
+    def complete(_):
+        q.recorder._resume_final_index()
+        return True
+
+    q.stable.side_effect = complete
+    q.recorder.resolve_recording_playback_metadata([before])
+    assert not q.pending()
+    stored = q.saved()
+    assert stored["stream_fingerprint"] == "verified" and stored["playback_duration_seconds"] == 3
+
+
+def test_first_cut_validation_refreshes_cached_open_segment(cut_probe):
+    q = cut_probe
+    process = Mock()
+    process.poll.return_value = None
+    q.recorder.processes["gate", "main"] = (process, threading.Event(), q.publisher)
+    q.recorder._fragmented_keys.add(("gate", "main"))
+    with (
+        patch("time.time", return_value=q.origin + 4.0),
+        patch("survng.app.recording_process.index.fragmented_readable_seconds", return_value=3),
+    ):
+        q.recorder.open_recording("gate", q.origin + 1)
+        q.publisher.drain_timings()
+        q.recorder._resume_final_index()
+        row = q.recorder.open_recording("gate", q.origin + 3.4)
+        assert row["path"] == str(q.path) and not row["open"]
+        assert row["start_epoch"] == q.origin + .8 and row["end_epoch"] == q.origin + 3.8
+        assert q.recorder.open_recording("gate", q.origin + .4) is None
+        _, closed = q.recorder._find_open_segment("gate", "main", q.origin + 4)
+        assert closed[1] == q.origin + .8
+
+
+def test_first_cut_validation_unreadable_header_retries_then_settles(cut_probe):
+    q = cut_probe
+    q.publisher.drain_timings()
+    q.metadata.return_value = ("", None)
+    q.recorder._resume_final_index()
+    assert q.pending()
+    for _ in range(2):
+        q.recorder._resume_final_index()
+    assert not q.pending() and not q.saved()["playable"]
 
 
 def test_first_cut_remux_and_concat_keep_all_frames(tmp_path, first_cut_video):

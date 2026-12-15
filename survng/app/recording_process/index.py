@@ -133,6 +133,10 @@ class RecordingIndexMixin:
         return connection
 
     def _init_recording_index(self) -> None:
+        # Only the active writer's first cut can answer an open-segment
+        # request. Both maps are protected by the recorder lock.
+        self._first_cut_results: dict[RecorderKey, tuple[Path, float, float]] = {}
+        self._missing_first_headers: dict[Path, tuple[int, int, int, int]] = {}
         with schema_bootstrap(self.index_path), self._index_connection() as connection:
             preflight_schema(connection, "recordings")
             fresh = connection.execute(
@@ -977,7 +981,9 @@ class RecordingIndexMixin:
                         "INSERT OR REPLACE INTO recording_index_metadata(key, value) VALUES (?, ?)", (key, value),
                     )
 
-    def _index_closed_recording(self, camera_id: str, source: str, path: Path) -> bool:
+    def _index_closed_recording(
+        self, camera_id: str, source: str, path: Path, *, validation_rowid: int | None = None,
+    ) -> bool:
         verdict = self._file_verdict(path)
         if verdict != "present":
             return verdict == "confirmed_absent"
@@ -1001,8 +1007,24 @@ class RecordingIndexMixin:
             self._file_verdict(path) != "present"
             or not os.path.samestat(before, after)
             or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
+            or (rows[0]["size_bytes"], rows[0]["modified_at"]) != (after.st_size, after.st_mtime)
         ):
             return False
+        if origin is not None:
+            # Header reads can fail without raising. Give an unchanged file
+            # another fresh probe before retiring it as unplayable. Actual
+            # storage outages and subprocess timeouts are retried above.
+            missing = not error and (video_seconds is None or not 0 < video_seconds <= max(60.0, 3 * self.segment_seconds))
+            identity = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            with self._lock:
+                last = self._missing_first_headers.pop(path, None)
+                if missing and last != identity:
+                    if len(self._missing_first_headers) >= 4096:
+                        self._missing_first_headers.pop(next(iter(self._missing_first_headers)))
+                    self._missing_first_headers[path] = identity
+                    return False
+            if missing:
+                error = "first video duration unavailable"
         # Keep an unplayable row for an empty/header-only MP4. Otherwise
         # ordinary on-demand discovery would recreate it as playable.
         row = rows[0]
@@ -1021,12 +1043,41 @@ class RecordingIndexMixin:
                     row["playback_duration_seconds"] = video_seconds
                     first_video = True
                 duration = video_seconds
-            elif origin is not None:
-                # A transient header read must not acknowledge a container
-                # duration as confirmed video coverage.
-                return False
             row.update(duration_seconds=duration, end_epoch=row["start_epoch"] + duration)
-        self._store_recording_rows(camera_id, source, rows, closed_timing=first_video)
+        if validation_rowid is None:
+            self._store_recording_rows(camera_id, source, rows, closed_timing=first_video)
+        else:
+            # Unlike the final-index job, ordinary validation never owns an
+            # insert. A concurrent delete, replacement or final probe wins.
+            with self._index_connection() as connection:
+                updated = connection.execute(
+                    """UPDATE recordings SET
+                           start_epoch=coalesce(?,start_epoch),
+                           duration_seconds=coalesce(?,duration_seconds),
+                           end_epoch=coalesce(?,end_epoch),
+                           playback_duration_seconds=coalesce(?,playback_duration_seconds),
+                           playable=?, validated=1, health_error=?, stream_fingerprint=?, fingerprint_checked=1
+                       WHERE rowid=? AND path=? AND camera_id=? AND source=?
+                         AND size_bytes=? AND modified_at=? AND validated=0
+                         AND NOT EXISTS (SELECT 1 FROM recording_index_metadata WHERE key='final-index:' || recordings.path)
+                    """, (
+                        row["start_epoch"] if first_video else None, row.get("playback_duration_seconds"),
+                        row["end_epoch"] if first_video else None, row.get("playback_duration_seconds"),
+                        row["playable"], error, fingerprint, validation_rowid, str(path), camera_id, source,
+                        after.st_size, after.st_mtime,
+                    ),
+                ).rowcount
+            if not updated:
+                return True
+        if origin is not None:
+            with self._lock:
+                key = camera_id, source
+                item = self.processes.get(key)
+                published = getattr(item[2], "published_paths", None) if item else None
+                if isinstance(published, deque) and path in list(published)[-2:]:
+                    self._first_cut_results[key] = (
+                        path, row["start_epoch"], row["duration_seconds"] if first_video else 0.0,
+                    )
         return True
 
     def refresh_recording_edge(
@@ -1277,15 +1328,18 @@ class RecordingIndexMixin:
                 ON CONFLICT(path) DO UPDATE SET
                     size_bytes=excluded.size_bytes,
                     modified_at=excluded.modified_at,
-                    -- Only the muxer can correct a published filename time.
-                    -- Rediscovery must retain that correction. A later probe
-                    -- still supplies its measured duration at the corrected start.
+                    -- A closed cut's measured interval survives rediscovery,
+                    -- even while playback is suspended for revalidation.
                     start_epoch=CASE WHEN ? THEN excluded.start_epoch ELSE recordings.start_epoch END,
                     duration_seconds=CASE
                         WHEN excluded.validated = 1 THEN excluded.duration_seconds
-                        WHEN recordings.validated = 1 AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
+                        WHEN recordings.validated = 1
+                            AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN recordings.duration_seconds
-                        WHEN ? OR recordings.start_epoch = excluded.start_epoch THEN excluded.duration_seconds
+                        WHEN ? THEN excluded.duration_seconds
+                        WHEN recordings.playable = 0 AND recordings.size_bytes = excluded.size_bytes
+                            AND recordings.modified_at = excluded.modified_at THEN recordings.duration_seconds
+                        WHEN recordings.start_epoch = excluded.start_epoch THEN excluded.duration_seconds
                         ELSE recordings.duration_seconds END,
                     end_epoch=CASE
                         WHEN ? THEN excluded.start_epoch + CASE
@@ -1294,7 +1348,8 @@ class RecordingIndexMixin:
                             THEN recordings.duration_seconds ELSE excluded.duration_seconds END
                         WHEN excluded.validated = 1 THEN recordings.start_epoch + excluded.duration_seconds
                         WHEN recordings.start_epoch != excluded.start_epoch
-                            OR (recordings.validated = 1 AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at)
+                            OR ((recordings.validated = 1 OR recordings.playable = 0)
+                                AND recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at)
                         THEN recordings.end_epoch ELSE excluded.end_epoch END,
                     playback_duration_seconds=CASE
                         WHEN excluded.playback_duration_seconds IS NOT NULL THEN excluded.playback_duration_seconds
@@ -1806,7 +1861,13 @@ class RecordingIndexMixin:
                 valid_duration = duration is not None and math.isfinite(duration) and duration > 0
                 if matches_index and self._recording_file_is_stable(path):
                     saved_duration = duration if valid_duration else None
-                    updates.append((fingerprint, saved_duration, str(path), *indexed_identity))
+                    # A closed-cut probe can commit between the header read
+                    # and this write without changing file size or mtime.
+                    updates.append((
+                        fingerprint, saved_duration, str(path), *indexed_identity, row["start_epoch"],
+                        int(row.get("fingerprint_checked") or 0), str(row.get("stream_fingerprint") or ""),
+                        row.get("playback_duration_seconds"),
+                    ))
                     row["playback_duration_seconds"] = saved_duration
                     row["fingerprint_checked"] = 1
             row["stream_fingerprint"] = fingerprint
@@ -1818,7 +1879,8 @@ class RecordingIndexMixin:
                 connection.executemany(
                     """UPDATE recordings SET stream_fingerprint = ?, fingerprint_checked = 1,
                            playback_duration_seconds = ?
-                       WHERE path = ? AND size_bytes = ? AND modified_at = ?""",
+                       WHERE path = ? AND size_bytes = ? AND modified_at = ? AND start_epoch = ?
+                         AND fingerprint_checked = ? AND stream_fingerprint = ? AND playback_duration_seconds IS ?""",
                     updates,
                 )
 
@@ -2012,13 +2074,23 @@ class RecordingIndexMixin:
                         self._validation_pending.append(path_value)
                         self._validation_pending_set.add(path_value)
                 continue
-            duration, error = self._probe_recording(path)
-            if error.startswith("probe failed: temporary") and first_cut_epoch(path) is not None:
-                with self._validation_lock:
-                    if path_value not in self._validation_pending_set:
-                        self._validation_pending.append(path_value)
-                        self._validation_pending_set.add(path_value)
+            if first_cut_epoch(path) is not None:
+                # A validation queued before finalization may now be stale.
+                # Leave pending jobs to their durable owner. Otherwise use
+                # exactly the same video PTS, header and identity checks.
+                with self._index_connection() as connection:
+                    pending = connection.execute(
+                        """SELECT rowid, camera_id, source FROM recordings WHERE path=? AND validated=0
+                           AND NOT EXISTS (SELECT 1 FROM recording_index_metadata WHERE key='final-index:' || recordings.path)
+                        """, (path_value,),
+                    ).fetchone()
+                if pending is not None:
+                    if self._index_closed_recording(pending[1], pending[2], path, validation_rowid=pending[0]):
+                        validated += 1
+                    else:
+                        self.queue_recording_validation([{"path": path_value}])
                 continue
+            duration, error = self._probe_recording(path)
             with self._index_connection() as connection:
                 if duration is not None:
                     connection.execute(
@@ -2096,22 +2168,14 @@ class RecordingIndexMixin:
             return None, "recording duration is invalid"
         if "K" not in flags:
             return duration, "recording does not start on a video keyframe"
-        if first_cut_epoch(path) is not None:
-            if first_video is not None:
-                try:
-                    lead = float(payload["packets"][0]["pts_time"]) - float(payload["format"]["start_time"])
-                except (KeyError, IndexError, ValueError, TypeError):
-                    return None, "probe failed: temporary first video timing unavailable"
-                if "D" in flags or not -0.000001 <= lead < duration:
-                    return None, "invalid first video presentation time"
-                first_video["lead"] = max(0.0, lead)
-            else:
-                # Independent revalidation must not replace the measured
-                # video span with a longer audio/container duration.
-                _, video_seconds = mp4_playback_metadata(path, fresh=True)
-                if video_seconds is None or not 0 < video_seconds <= max(60.0, 3 * self.segment_seconds):
-                    return None, "probe failed: temporary first video duration unavailable"
-                duration = video_seconds
+        if first_video is not None:
+            try:
+                lead = float(payload["packets"][0]["pts_time"]) - float(payload["format"]["start_time"])
+            except (KeyError, IndexError, ValueError, TypeError):
+                return None, "invalid first video presentation time"
+            if "D" in flags or not -0.000001 <= lead < duration:
+                return None, "invalid first video presentation time"
+            first_video["lead"] = max(0.0, lead)
         return duration, ""
 
     def schedule_revalidation(self, path: Path, error: str) -> None:
@@ -2262,6 +2326,20 @@ class RecordingIndexMixin:
             return self._open_segment_row(key, path, start_epoch)
         if previous is None or now >= previous[2] or epoch < previous[1]:
             return None
+        with self._lock:
+            measured = self._first_cut_results.get(key)
+        if measured is not None and measured[0] == previous[0]:
+            # A list cached before the first probe has the file's time zero,
+            # possibly in leading audio. A confirmed interval owns neither
+            # that lead nor a gap to the next cut.
+            first, start, duration = measured
+            if not start <= epoch < start + duration:
+                return None
+            return {
+                "path": str(first), "name": first.name, "source": key[1],
+                "start_epoch": start, "end_epoch": start + duration,
+                "duration_seconds": duration, "open": False,
+            }
         closed_row = self._closed_segment_row(key, previous[0], previous[1], previous[3])
         if (
             path is not None
@@ -2376,6 +2454,11 @@ class RecordingIndexMixin:
                 path, corrected = corrections[-1]
                 if path == recent[0]:
                     previous = corrected
+            if previous is not None:
+                with self._lock:
+                    measured = self._first_cut_results.get((camera_id, source))
+                if measured is not None and measured[0] == recent[0]:
+                    previous = measured[1]
             closed = (recent[0], previous, True) if previous is not None else None
             return (recent[-1], latest), closed
 
