@@ -572,6 +572,143 @@ def test_snapshot_rollup_cost_and_winners(tmp_path: Path, monkeypatch) -> None:
     assert store.snapshot_retention_plan(0) == expected
 
 
+def test_snapshot_merge_releases_reader_and_preserves_winners_across_pages(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from survng.app.event_store import store as module
+
+    store = EventStore(tmp_path)
+    real = store._connect
+    # Include a duplicate group larger than a page, a high UTF-8 key,
+    # embedded JSON punctuation and negative legacy rowids in the asset table.
+    names = [f"image-π-{i:05}" for i in range(5000)]
+    names[2800] = 'image-π-\x00"[]'
+    with real() as db:
+        db.executemany(
+            "insert into events(camera_id,kind,snapshot_path,snapshot_size_bytes,created_at) "
+            "values (?,'test',?,?,?)",
+            [("old", "first", 33, "1968")] * 5000
+            + [("winner", "first", 7, "1969")]
+            + [("b", name, 4, "1969") for name in names],
+        )
+        db.executemany(
+            "insert into scene_snapshot_assets(rowid,snapshot_path,camera_id,snapshot_size_bytes,created_at) "
+            "values (?,?,'a',8,?)",
+            [(i - 3000, name, "1971" if i % 2 else "1969") for i, name in enumerate(names)],
+        )
+
+    active = 0
+    reads = 0
+    original = module._SnapshotCounts
+    held = []
+
+    @contextmanager
+    def observe():
+        nonlocal active, reads
+        with real() as db:
+            active += 1
+            reads += 1
+            try:
+                yield db
+            finally:
+                active -= 1
+
+    def counts():
+        held.append(active)
+        return original()
+
+    monkeypatch.setattr(store, "_connect", observe)
+    monkeypatch.setattr(module, "_SnapshotCounts", counts)
+    assert store.snapshot_retention_plan(0) == {
+        "file_count": 5001, "bytes": 30007, "unindexed_files": 0,
+        "expired_files": 2501, "expired_bytes": 10007,
+        "per_camera": [
+            {"camera_id": "a", "file_count": 2500, "bytes": 20000},
+            {"camera_id": "b", "file_count": 2500, "bytes": 10000},
+            {"camera_id": "winner", "file_count": 1, "bytes": 7},
+        ],
+    }
+    assert reads == 1
+    assert held == [0, 0, 0]
+
+
+@pytest.mark.parametrize("unusual", ["wide", "blob", "real", "null", "wide-check", "invalid-check", "invalid-event"])
+def test_snapshot_fallback_discards_partial_capture(tmp_path, monkeypatch, unusual):
+    from contextlib import contextmanager
+
+    store = EventStore(tmp_path)
+    real = store._connect
+    with real() as writer:
+        writer.execute("insert into events(camera_id,kind,snapshot_path,snapshot_size_bytes,created_at) "
+                       "values ('before','test','first',9,'1969')")
+        writer.execute("insert into scene_snapshot_assets values ('prior','before','1970',17)")
+        if unusual == "invalid-event":
+            writer.execute("update events set snapshot_path=cast(x'80' as text)")
+        elif unusual == "invalid-check":
+            writer.execute("insert into snapshot_size_migration values (cast(x'80' as text),'1969')")
+        elif unusual == "wide-check":
+            writer.execute("insert into snapshot_size_migration values (?, '1969')", ("m" * 50_000,))
+        else:
+            path = {"wide": "\x01" * 50_000, "blob": b"blob", "real": "asset", "null": None}[unusual]
+            writer.execute("insert into scene_snapshot_assets values (?, 'before','1969',?)",
+                           (path, 4.5 if unusual == "real" else 3))
+
+    opens = 0
+
+    @contextmanager
+    def replaced():
+        nonlocal opens
+        opens += 1
+        if opens == 2:
+            with real() as writer:
+                writer.execute("delete from events")
+                writer.execute("delete from scene_snapshot_assets")
+                writer.execute("delete from snapshot_size_migration")
+                writer.execute("insert into scene_snapshot_assets values ('current','after','1971',13)")
+        with real() as reader:
+            limit = reader.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+            yield reader
+            assert reader.getlimit(sqlite3.SQLITE_LIMIT_LENGTH) == limit
+
+    monkeypatch.setattr(store, "_connect", replaced)
+    plan = store.snapshot_retention_plan(0)
+    assert opens == 2
+    assert plan["per_camera"] == [{"camera_id": "after", "file_count": 1, "bytes": 13}]
+    assert plan["expired_files"] == plan["expired_bytes"] == 0
+
+
+@pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be", "UTF-8"])
+def test_snapshot_projection_falls_back_for_other_text_encodings(tmp_path, encoding):
+    with sqlite3.connect(tmp_path / "survng.sqlite3") as setup:
+        setup.execute(f"pragma encoding='{encoding}'")
+        setup.execute("create table origin(id integer)")
+        setup.execute("drop table origin")
+    store = EventStore(tmp_path)
+    with store._connect() as db:
+        assert db.execute("pragma encoding").fetchone()[0] == encoding
+        db.execute("insert into events(camera_id,kind,snapshot_path,snapshot_size_bytes,created_at) "
+                   "values ('event','test','first',5,'1969')")
+        if encoding == "UTF-8":
+            # Legacy paths can contain bytes SQLite can group but JSON cannot decode.
+            db.execute("insert into scene_snapshot_assets values (cast(x'80' as text),'asset','1971',7)")
+        else:
+            db.execute("insert into scene_snapshot_assets values ('other','asset','1971',7)")
+    plan = store.snapshot_retention_plan(0)
+    assert plan["per_camera"] == [
+        {"camera_id": "asset", "file_count": 1, "bytes": 7},
+        {"camera_id": "event", "file_count": 1, "bytes": 5},
+    ]
+    assert plan["expired_files"] == 1 and plan["expired_bytes"] == 5
+
+
+def test_snapshot_capture_propagates_database_error(tmp_path):
+    store = EventStore(tmp_path)
+    with store._connect() as db:
+        db.execute("drop table scene_snapshot_assets")
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        store.snapshot_retention_plan(0)
+
+
 def test_snapshot_rollup_delegates_null_assets_and_overflow_to_sql(tmp_path: Path) -> None:
     store = EventStore(tmp_path)
     with store._connect() as conn:

@@ -68,42 +68,134 @@ class _SnapshotCounts:
     expired_size: int = 0
 
 
-def _snapshot_rollup(conn: sqlite3.Connection, cutoff: str) -> list[dict[str, Any]] | None:
-    """Merge two sequential reads on the caller's WAL snapshot.
+_SNAPSHOT_PAGE_ROWS = 1024
+_SNAPSHOT_PAGE_BYTES = 1024 * 1024
 
-    The partial index already orders the newest event for each path first.
-    Assets have a path primary key, so each match consumes one event winner.
-    A second window sort across both histories is unnecessary.
+
+def _snapshot_rollup(
+    connect: Callable[[], MainDatabaseConnection], cutoff: str,
+) -> list[dict[str, Any]] | None:
+    """Capture compact projections on one WAL snapshot, then merge off the reader.
+
+    The event index already orders each path's winner first. An unfinished
+    run of duplicates at a page boundary can be skipped. Assets have a
+    unique path and are read sequentially by rowid. No partial merge is
+    returned when either projection exceeds the in-memory budget.
     """
-    def positional(sql: str) -> sqlite3.Cursor:
-        # These large projections only use tuple unpacking. Leave the
-        # connection's named rows intact for the fallback and other callers.
-        cursor = conn.execute(sql)
-        cursor.row_factory = None
-        return cursor
-
-    budget = _SNAPSHOT_PLAN_BYTES
+    # Retained pages and winners share one budget. Allow additional
+    # headroom for decoding a page with wide Unicode strings.
+    budget = _SNAPSHOT_PLAN_BYTES - 10 * _SNAPSHOT_PAGE_BYTES
     checked: set[str] = set()
-    for (path,) in positional("select snapshot_path from snapshot_size_migration"):
-        if path is None:
-            continue
-        budget -= sys.getsizeof(path) + 96
-        if budget < 0 or len(checked) >= _SNAPSHOT_PLAN_KEYS:
+    event_pages: list[bytes] = []
+    asset_pages: list[bytes] = []
+
+    def capture(pages: list[bytes], *, events: bool) -> bool:
+        nonlocal budget
+        # Limit each input before concatenation, even on SQLite versions
+        # that allocate the full aggregate before checking the output size.
+        # A JSON string escapes literal line feeds. They can separate rows
+        # safely while we check for truncation before decoding any page.
+        row_limit = _SNAPSHOT_PAGE_BYTES // _SNAPSHOT_PAGE_ROWS - 1
+        edge = None
+        while True:
+            if events:
+                sql = f"""
+                    select cast(max(snapshot_path) as blob), count(*),
+                           cast(group_concat(substr(cast(json_array(snapshot_path,created_at,id,camera_id,snapshot_size_bytes)
+                               as blob),1,{row_limit}),char(10)) as blob)
+                    from (select snapshot_path,created_at,id,camera_id,snapshot_size_bytes
+                          from events where snapshot_path != '' {"and snapshot_path > ?" if edge is not None else ""}
+                          order by snapshot_path,created_at desc,id desc limit ?)
+                """
+            else:
+                sql = f"""
+                    select max(rid), count(*),
+                           cast(group_concat(substr(cast(json_array(snapshot_path,created_at,camera_id,snapshot_size_bytes)
+                               as blob),1,{row_limit}),char(10)) as blob)
+                    from (select rowid as rid,snapshot_path,created_at,camera_id,snapshot_size_bytes
+                          from scene_snapshot_assets {"where rowid > ?" if edge is not None else ""}
+                          order by rowid limit ?)
+                """
+            args = (_SNAPSHOT_PAGE_ROWS,) if edge is None else (edge, _SNAPSHOT_PAGE_ROWS)
+            cursor = conn.execute(sql, args)
+            cursor.row_factory = None
+            last, count, data = cursor.fetchone()
+            if not count:
+                return True
+            rows = data.split(b"\n")
+            if len(rows) != count or any(len(row) >= row_limit for row in rows):
+                return False
+            data = b"[" + b",".join(rows) + b"]"
+            budget -= sys.getsizeof(data) + 16
+            if budget < 0:
+                return False
+            pages.append(data)
+            if count < _SNAPSHOT_PAGE_ROWS:
+                return True
+            if events and last is not None:
+                last = last.decode("utf-8")
+            if last is None or (edge is not None and last <= edge):
+                return False
+            edge = last
+
+    with connect() as conn:
+        if not conn.in_transaction:
+            conn.execute("begin")
+        # BLOBs use the database text encoding. Our page delimiters and
+        # strict decoder are for UTF-8 only.
+        if conn.execute("pragma encoding").fetchone()[0] != "UTF-8":
             return None
-        checked.add(path)
+        category = sqlite3.SQLITE_LIMIT_LENGTH
+        limit = conn.getlimit(category)
+        conn.setlimit(category, min(limit, _SNAPSHOT_PAGE_BYTES))
+        try:
+            cursor = conn.execute("select typeof(snapshot_path), cast(snapshot_path as blob) from snapshot_size_migration")
+            cursor.row_factory = None
+            for kind, key in cursor:
+                if key is None:
+                    continue
+                if kind != "text" or len(key) >= _SNAPSHOT_PAGE_BYTES // _SNAPSHOT_PAGE_ROWS:
+                    return None
+                path = key.decode("utf-8")
+                budget -= sys.getsizeof(path) + 96
+                if budget < 0 or len(checked) >= _SNAPSHOT_PLAN_KEYS:
+                    return None
+                checked.add(path)
+            if not capture(event_pages, events=True) or not capture(asset_pages, events=False):
+                return None
+        except UnicodeDecodeError:
+            return None
+        except sqlite3.DataError as error:
+            if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_TOOBIG:
+                raise
+            return None
+        except sqlite3.OperationalError as error:
+            if str(error) != "JSON cannot hold BLOB values":
+                raise
+            return None
+        finally:
+            conn.setlimit(category, limit)
+
+    def unpack(pages: list[bytes]) -> Iterator[list[Any]]:
+        nonlocal budget
+        pages.reverse()
+        while pages:
+            page = pages.pop()
+            budget += sys.getsizeof(page) + 16
+            yield from json.loads(page.decode("utf-8"))
 
     events: dict[str, tuple[str, int, str, int]] = {}
-    for path, created, event_id, camera, size in positional(
-        "select snapshot_path, created_at, id, camera_id, snapshot_size_bytes "
-        "from events where snapshot_path != '' order by snapshot_path, created_at desc, id desc"
-    ):
+    for path, created, event_id, camera, size in unpack(event_pages):
         if not isinstance(path, str):
             return None
-        if path in events:
-            continue
         if (not isinstance(created, str) or not isinstance(camera, str)
                 or not isinstance(size, int) or size < 0):
             return None
+        previous = events.get(path)
+        if previous is not None:
+            if previous[:2] >= (created, event_id):
+                continue
+            budget += 240 + sys.getsizeof(path) + sys.getsizeof(previous[0]) + sys.getsizeof(previous[2])
         # Tuple, two integers and space for the dictionary slot in addition
         # to the actual (possibly non-ASCII) strings.
         budget -= 240 + sys.getsizeof(path) + sys.getsizeof(created) + sys.getsizeof(camera)
@@ -133,9 +225,7 @@ def _snapshot_rollup(conn: sqlite3.Connection, cutoff: str) -> list[dict[str, An
             row.expired_size += length
         return True
 
-    for path, created, camera, size in positional(
-        "select snapshot_path, created_at, camera_id, snapshot_size_bytes from scene_snapshot_assets"
-    ):
+    for path, created, camera, size in unpack(asset_pages):
         # The legacy text primary key still permits multiple NULLs. Let
         # SQLite group those and handle nonstandard imported values.
         if (not isinstance(path, str) or not isinstance(created, str)
@@ -2087,16 +2177,20 @@ class EventStore(
         incident writers, so it must not acquire the EventStore writer mutex.
         """
         cutoff = datetime.fromtimestamp(float(cutoff_epoch), timezone.utc).isoformat()
-        with self._connect() as conn:
-            cameras = None
-            if _SNAPSHOT_PLAN_SLOT.acquire(blocking=False):
-                try:
-                    if not conn.in_transaction:
-                        conn.execute("begin")
-                    cameras = _snapshot_rollup(conn, cutoff)
-                finally:
-                    _SNAPSHOT_PLAN_SLOT.release()
-            if cameras is None:
+        cameras = None
+        if _SNAPSHOT_PLAN_SLOT.acquire(blocking=False):
+            try:
+                cameras = _snapshot_rollup(self._connect, cutoff)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # Some imported paths group correctly in SQLite despite
+                # containing non-UTF-8 text or a non-JSON numeric value.
+                cameras = None
+            finally:
+                _SNAPSHOT_PLAN_SLOT.release()
+        if cameras is None:
+            # A large or nonstandard archive gets a complete new SQL read.
+            # No value from a discarded projection crosses into this snapshot.
+            with self._connect() as conn:
                 cameras = conn.execute(
                     self._latest_snapshot_refs_cte()
                     + """
