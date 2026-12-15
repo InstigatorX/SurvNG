@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import heapq
 import logging
 import os
 import re
 import shutil
 import sqlite3
+import struct
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
@@ -95,6 +97,56 @@ PROTECTED_EXPIRED_SQL = """
     WHERE r.end_epoch < policy.cutoff
     GROUP BY r.camera_id, r.source
 """
+
+
+class _SelectionChanged(Exception):
+    """An ordered recording prefix changed between protection checks."""
+
+
+class _OrderedPrefix:
+    """Constant-space witness of the index keys read for a single stream."""
+
+    def __init__(self, query: str, params: tuple[Any, ...]) -> None:
+        self.query = query
+        self.params = params
+        self.digest = hashlib.sha256()
+        self.count = 0
+        self.exhausted = False
+
+    @staticmethod
+    def _key(row: sqlite3.Row) -> bytes:
+        return struct.pack("!ddq", row["start_epoch"], row["end_epoch"], row["rowid"])
+
+    def record(self, page: list[sqlite3.Row], limit: int) -> None:
+        for row in page:
+            self.digest.update(self._key(row))
+        self.count += len(page)
+        self.exhausted = len(page) < limit
+
+    def matches(self, connection: sqlite3.Connection, stopped: Callable[[], bool]) -> bool:
+        current = hashlib.sha256()
+        # The range and location indexes cover the order keys. Avoid
+        # visiting table pages or probing incident references a second time.
+        rows = connection.execute(
+            f"SELECT start_epoch, end_epoch, rowid {self.query} "
+            "ORDER BY start_epoch, end_epoch, rowid LIMIT ?",
+            (*self.params, self.count + int(self.exhausted)),
+        )
+        for i, row in enumerate(rows):
+            if i % _PROTECTION_PAGE_SIZE == 0 and stopped():
+                return False
+            current.update(self._key(row))
+        return current.digest() == self.digest.digest()
+
+
+class _SelectionReads:
+    """Share one recording snapshot per raw merge page across all streams."""
+
+    def __init__(self) -> None:
+        self.prefixes: list[_OrderedPrefix] = []
+        self.connection: sqlite3.Connection | None = None
+        self.pages = 0
+
 
 class RecordingRetentionService:
     """Index-driven continuous-recording retention with bounded NFS work."""
@@ -1405,6 +1457,7 @@ class RecordingRetentionService:
 
     def _eligible_rows(
         self,
+        reads: _SelectionReads,
         streams: Sequence[Iterator[sqlite3.Row]],
         limit_per_group: int,
         excluded: Callable[[set[str]], set[str]],
@@ -1422,8 +1475,18 @@ class RecordingRetentionService:
         heads = [tagged(group, rows) for group, rows in enumerate(streams)]
         page_size = _PROTECTION_PAGE_SIZE
         with closing(heapq.merge(*heads, key=lambda item: float(item[1]["start_epoch"] or 0))) as merged:
-            while not self._stop.is_set():
-                page = list(islice(merged, page_size))
+            exhausted = False
+            while not exhausted and not self._stop.is_set():
+                with self.connection_factory() as connection:
+                    if not connection.in_transaction:
+                        connection.execute("BEGIN")
+                    reads.pages += 1
+                    reads.connection = connection
+                    try:
+                        page = list(islice(merged, page_size))
+                    finally:
+                        reads.connection = None
+                exhausted = len(page) < page_size
                 if not page or self._stop.is_set():
                     return
                 if self._deferred_timings:
@@ -1461,6 +1524,7 @@ class RecordingRetentionService:
     def _oldest_member_rows(
         self,
         bounds: tuple[int, int],
+        reads: _SelectionReads,
         camera: str,
         source: str,
         cutoff: float,
@@ -1472,6 +1536,12 @@ class RecordingRetentionService:
         params = (camera, source, cutoff, cutoff, *bounds)
         if location is not None:
             params += (location,)
+        prefix = _OrderedPrefix(
+            f"FROM recordings INDEXED BY {index} "
+            "WHERE camera_id = ? AND source = ? AND start_epoch < ? AND end_epoch < ? "
+            f"AND rowid BETWEEN ? AND ? {clause} ", params,
+        )
+        reads.prefixes.append(prefix)
         # A moved row may reappear later. Bound even an all-protected scan
         # by the original rowid span without counting the entire archive.
         available = bounds[1] - bounds[0] + 1
@@ -1481,17 +1551,16 @@ class RecordingRetentionService:
             # Start small for younger streams, then grow during long prefixes.
             size = min(max(8, fetched), _PROTECTION_PAGE_SIZE, available - fetched)
             seek = "AND (start_epoch, end_epoch, rowid) > (?, ?, ?)" if after else ""
-            with self.connection_factory() as connection:
-                page = connection.execute(
-                    f"""
-                    SELECT {", ".join(_IDENTITY_COLUMNS)}
-                    FROM recordings INDEXED BY {index}
-                    WHERE camera_id = ? AND source = ? AND start_epoch < ? AND end_epoch < ?
-                      AND rowid BETWEEN ? AND ? {clause} {seek}
-                    ORDER BY start_epoch, end_epoch, rowid LIMIT ?
-                    """,
-                    (*params, *(after or ()), size),
-                ).fetchall()
+            assert reads.connection is not None
+            page = reads.connection.execute(
+                f"""
+                SELECT {", ".join(_IDENTITY_COLUMNS)}
+                {prefix.query} {seek}
+                ORDER BY start_epoch, end_epoch, rowid LIMIT ?
+                """,
+                (*params, *(after or ()), size),
+            ).fetchall()
+            prefix.record(page, size)
             yield from page
             if len(page) < size:
                 return
@@ -1515,6 +1584,7 @@ class RecordingRetentionService:
         """Merge oldest-first streams, seeking only the requested pressure locations."""
         # An IN over several volumes can sort the whole backlog. Use one
         # ordered seek per member, merging before the shared per-stream limit.
+        reads = _SelectionReads()
         with ExitStack() as stack:
             streams: list[Iterator[sqlite3.Row]] = []
             for group in groups:
@@ -1529,15 +1599,29 @@ class RecordingRetentionService:
                 members = []
                 for location in location_ids or (None,):
                     rows = self._oldest_member_rows(
-                        bounds, group["camera_id"], group["source"], cutoff, location,
+                        bounds, reads, group["camera_id"], group["source"], cutoff, location,
                     )
                     members.append(stack.enter_context(closing(rows)))
                 ordered = heapq.merge(
                     *members, key=lambda row: (row["start_epoch"], row["end_epoch"], row["rowid"]),
                 )
                 streams.append(stack.enter_context(closing(ordered)))
-            with closing(self._eligible_rows(streams, limit_per_group, excluded)) as rows:
+            with closing(self._eligible_rows(reads, streams, limit_per_group, excluded)) as rows:
                 yield rows
+        if self._stop.is_set() or reads.pages <= 1:
+            return
+        # A correction can move an unseen older clip behind a page cursor,
+        # or move a seen clip forward and consume the tail of the batch.
+        with self.connection_factory() as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            for prefix in reads.prefixes:
+                if self._stop.is_set():
+                    return
+                if not prefix.matches(connection, self._stop.is_set):
+                    if self._stop.is_set():
+                        return
+                    raise _SelectionChanged
 
     @staticmethod
     def _per_camera_storage(
@@ -1604,10 +1688,6 @@ class RecordingRetentionService:
     ) -> list[sqlite3.Row]:
         if self._stop.is_set():
             return []
-        limit = max(
-            1,
-            int(plan.get("policy", {}).get("cleanup_batch_files") or 100),
-        )
         groups = plan.get("per_camera", [])
         # Only probe for an idle age-only pass. A stale daily plan can suggest
         # work but cannot rule it out, and pressure can select unexpired files.
@@ -1618,16 +1698,41 @@ class RecordingRetentionService:
             and not self._has_expired_recordings(groups, now_epoch)
         ):
             return []
-        protected_cutoff = now_epoch - RECENT_RECORDING_PROTECTION_SECONDS
-        excluded = self._selection_protection()
-        candidates: dict[str, sqlite3.Row] = {}
         with self.connection_factory() as connection:
             # Two independent seeks. Leave backfilled rows for the next pass.
             first, last = connection.execute(
                 "SELECT (SELECT min(rowid) FROM recordings), (SELECT max(rowid) FROM recordings)"
             ).fetchone()
-        if first is not None:
-            bounds = first, last
+        if first is None:
+            return []
+        for _ in range(2):
+            try:
+                return self._select_candidates(
+                    plan, bounds=(first, last), now_epoch=now_epoch, quota_reclaim_bytes=quota_reclaim_bytes,
+                    free_reclaim_by_location=free_reclaim_by_location,
+                )
+            except _SelectionChanged:
+                # Rebuild from scratch once. During sustained retiming,
+                # defer cleanup rather than dropping a possibly newer clip.
+                continue
+        LOGGER.debug("Recording order changed during both retention selection attempts")
+        return []
+
+    def _select_candidates(
+        self,
+        plan: Mapping[str, Any],
+        *,
+        bounds: tuple[int, int],
+        now_epoch: float,
+        quota_reclaim_bytes: int,
+        free_reclaim_by_location: Mapping[str, int],
+    ) -> list[sqlite3.Row]:
+        groups = plan.get("per_camera", [])
+        limit = max(1, int(plan.get("policy", {}).get("cleanup_batch_files") or 100))
+        protected_cutoff = now_epoch - RECENT_RECORDING_PROTECTION_SECONDS
+        excluded = self._selection_protection()
+        candidates: dict[str, sqlite3.Row] = {}
+        if not self._stop.is_set():
             expiring_groups = list(groups)
             if expiring_groups:
                 with self._oldest_group_rows(

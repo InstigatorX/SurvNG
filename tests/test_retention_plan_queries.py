@@ -465,6 +465,7 @@ def test_small_expiry_does_not_stage_all_protected_paths(tmp_path: Path) -> None
     assert [row["path"] for row in batch] == [segment]
     # One short read captures the rowid bounds, then one page supplies the
     # candidate. Neither an idle expiry probe nor a second page is needed.
+    statements = [s for s in statements if s.lstrip().lower().startswith("select")]
     assert len(connections) == len(statements) == 2
     assert "max(rowid)" in statements[0].lower()
     assert "order by start_epoch" in statements[1].lower()
@@ -605,6 +606,61 @@ def test_selection_releases_index_before_each_protection_lookup(tmp_path: Path, 
     assert [row["path"] for row in rows] == [row[0] for row in clips[750:]]
 
 
+@pytest.mark.parametrize("earlier", [True, False])
+def test_retiming_across_an_oldest_page_retries_in_order(tmp_path: Path, earlier: bool) -> None:
+    index = _recording_index(tmp_path)
+    _insert_clips(index, [(f"/gate/{i}", "gate", i, i + 1, "a") for i in range(1024)])
+    first = 128 if earlier else 1023
+    protected = {f"/gate/{i}" for i in range(first)}
+    moved = False
+
+    def subset(paths):
+        nonlocal moved
+        if not moved:
+            moved = True
+            with sqlite3.connect(index) as writer:
+                start, path = (126.5, "/gate/128") if earlier else (900.5, "/gate/0")
+                writer.execute("update recordings set start_epoch=?,end_epoch=? where path=?",
+                               (start, start + 1, path))
+        return paths & protected
+
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(index), RecordingRetentionConfig(),
+        protected_paths_provider=set, protected_subset_provider=subset,
+    )
+    rows = service._candidates(
+        {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}],
+         "policy": {"cleanup_batch_files": 1}},
+        now_epoch=2_000_000, quota_reclaim_bytes=0, free_reclaim_by_location={},
+    )
+    assert [row["path"] for row in rows] == [f"/gate/{first}"]
+
+
+def test_continuous_retiming_defers_selection_after_one_retry(tmp_path: Path) -> None:
+    index = _recording_index(tmp_path)
+    _insert_clips(index, [(f"/gate/{i}", "gate", i, i + 1, "a") for i in range(256)])
+    protected = {f"/gate/{i}" for i in range(128)}
+    attempts = 0
+
+    def subset(paths):
+        nonlocal attempts
+        if "/gate/0" in paths:
+            attempts += 1
+            with sqlite3.connect(index) as writer:
+                writer.execute("update recordings set start_epoch=start_epoch-1 where path='/gate/0'")
+        return paths & protected
+
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(index), RecordingRetentionConfig(),
+        protected_paths_provider=set, protected_subset_provider=subset,
+    )
+    assert service._candidates(
+        {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
+        now_epoch=2_000_000, quota_reclaim_bytes=0, free_reclaim_by_location={},
+    ) == []
+    assert attempts == 2
+
+
 def test_selection_does_not_chase_new_or_retimed_clips(tmp_path: Path) -> None:
     index = _recording_index(tmp_path)
     clips = [(f"/gate/{i}", "gate", i, i + 1, "a") for i in range(1024)]
@@ -612,17 +668,16 @@ def test_selection_does_not_chase_new_or_retimed_clips(tmp_path: Path) -> None:
     with sqlite3.connect(index) as writer:
         # Rowids are signed. A negative maximum is still a nonempty archive.
         writer.execute("update recordings set rowid=rowid-2048")
-    seen = set()
+    visits: list[str] = []
 
     def subset(paths):
-        assert not paths & seen
-        if not seen:
+        if not visits:
             # A backfill lands in the unread suffix and the first page moves
             # past the end. The next cleanup pass can inspect those changes.
             _insert_clips(index, [("/new", "gate", 900, 901, "a")])
             with sqlite3.connect(index) as writer:
                 writer.execute("update recordings set start_epoch=2000,end_epoch=2001 where path='/gate/0'")
-        seen.update(paths)
+        visits.extend(paths)
         return paths
 
     service = RecordingRetentionService(
@@ -633,7 +688,9 @@ def test_selection_does_not_chase_new_or_retimed_clips(tmp_path: Path) -> None:
         {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
         now_epoch=2_000_000, quota_reclaim_bytes=0, free_reclaim_by_location={},
     ) == []
-    assert seen == {row[0] for row in clips}
+    # One re-read of the original range after the timing correction.
+    # Neither attempt can chase the new backfill.
+    assert sorted(visits) == sorted([row[0] for row in clips] * 2)
 
 
 def test_long_protected_prefix_uses_fewer_bounded_lookups(tmp_path: Path) -> None:
