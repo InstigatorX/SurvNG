@@ -3056,24 +3056,35 @@ def test_retention_keeps_a_cut_moved_over_its_cutoff_by_a_deferred_timing(tmp_pa
             planned_reclaim_bytes=1, free_reclaim_by_location={},
         )
 
+    def finish_timings():
+        # The first-cut probe and cut 1 correction may take separate
+        # maintenance passes when the 250 ms timing budget expires.
+        for _ in range(2):
+            if correction == "active":
+                recorder._drain_segment_timings()
+                if not publisher.timing_ready.is_set():
+                    return
+            else:
+                recorder._recover_recording_segments("gate", "main")
+                if not publisher.directory.exists():
+                    return
+        pytest.fail("Both timing markers should settle within two passes")
+
     select = recorder.retention._candidates
 
     def selected(*args, **kwargs):
         rows = select(*args, **kwargs)
         assert [row["path"] for row in rows] == [str(path)]
         if correction == "after_selection":
-            recorder._recover_recording_segments("gate", "main")
-            assert not publisher.directory.exists()
+            finish_timings()
         return rows
 
     try:
         with patch.object(recorder.retention, "_candidates", side_effect=selected):
             result = apply(now)
         assert result["deleted_files"] == 0 and path.exists()
-        if correction == "active":
-            recorder._drain_segment_timings()
-        else:
-            recorder._recover_recording_segments("gate", "main")
+        if correction != "after_selection":
+            finish_timings()
         (saved,) = recorder.recording_rows("gate")
         assert saved["end_epoch"] == cutoff + 1
         assert apply(now)["deleted_files"] == 0
