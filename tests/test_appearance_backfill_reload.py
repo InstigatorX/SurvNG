@@ -13,6 +13,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
+
 from survng.app.appearance_backfill import STALLED_JOB_SECONDS, DeferredAppearanceBackfill
 from survng.app.appearance_index import AppearanceIndex
 from survng.app.config import ObjectTrackingConfig
@@ -72,3 +74,55 @@ def test_starting_a_worker_requeues_only_stalled_jobs(tmp_path: Path) -> None:
     assert service._requeue_stalled_jobs() == 1
     assert _state(database, 7) == "queued"
     assert _state(database, 8) == "running"
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_clean_restart_requeues_running_jobs_without_historical_deletes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, indexed: bool,
+) -> None:
+    database = _database(tmp_path)
+    _service(database, tmp_path)
+    _running_job(database, 1, "time")
+    _running_job(database, 25000, "time")
+    if indexed:
+        with sqlite3.connect(database) as conn:
+            conn.execute("alter table events add column created_at text")
+            conn.execute("alter table events add column objects_json text")
+            conn.execute("create index idx_events_created_at on events(created_at desc)")
+    statements = []
+    original = DeferredAppearanceBackfill._connect
+
+    def traced(owner):
+        conn = original(owner)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(DeferredAppearanceBackfill, "_connect", traced)
+    forget_startup_recovery()
+    _service(database, tmp_path)
+    assert _state(database, 1) == _state(database, 25000) == "queued"
+    queries = [" ".join(sql.lower().split()) for sql in statements]
+    assert not any(sql.startswith("delete from appearance_backfill_jobs") for sql in queries)
+    assert not any("min(event_id), max(event_id)" in sql for sql in queries)
+    if indexed:
+        check = next(sql for sql in queries if "except" in sql and "appearance_backfill_jobs" in sql)
+        with sqlite3.connect(database) as conn:
+            plan = [row[3] for row in conn.execute("explain query plan " + check)]
+        assert any("COVERING INDEX idx_appearance_backfill_" in step for step in plan), plan
+        assert any("COVERING INDEX idx_events_created_at" in step for step in plan), plan
+
+
+def test_sparse_legacy_jobs_keep_valid_rows_and_delete_orphans(tmp_path: Path) -> None:
+    database = _database(tmp_path)
+    _service(database, tmp_path)
+    for event_id in (1, 20001, 20002, 40008):
+        _running_job(database, event_id, "time")
+    with sqlite3.connect(database) as conn:
+        conn.execute("pragma foreign_keys=off")
+        conn.execute("delete from events where id in (1, 20002)")
+    forget_startup_recovery()
+    _service(database, tmp_path)
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("select event_id,state from appearance_backfill_jobs order by event_id").fetchall() == [
+            (20001, "queued"), (40008, "queued"),
+        ]

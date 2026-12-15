@@ -105,3 +105,66 @@ def test_orphan_repair_runs_in_rowid_windows(
     restarted = EventStore(tmp_path)
 
     assert _orphaned(restarted) == 0
+
+
+def test_clean_restart_checks_both_audit_links_without_historical_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "object")
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into motion_audits(event_id,related_event_id,camera_id,created_at,mode,"
+            "sensitivity,score,threshold,reason) values (?,?,'gate','time','audit','balanced',0,0,'test')",
+            [(event["id"], None), (None, event["id"]), (None, None)],
+        )
+    statements = []
+    original = EventStore._connect
+
+    def traced(owner):
+        conn = original(owner)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(EventStore, "_connect", traced)
+    forget_startup_recovery()
+    EventStore(tmp_path)
+    queries = [" ".join(sql.lower().split()) for sql in statements]
+    assert not any(sql.startswith("update motion_audits set") for sql in queries)
+    assert not any("min(rowid), max(rowid)" in sql for sql in queries)
+    check = next(sql for sql in queries if "except" in sql and "motion_audits" in sql)
+    with original(store) as conn:
+        plan = [row[3] for row in conn.execute("explain query plan " + check)]
+    for index in ("idx_motion_audits_event", "idx_motion_audits_related_event", "idx_events_created_at"):
+        assert any(f"COVERING INDEX {index}" in step for step in plan), plan
+
+
+@pytest.mark.parametrize("missing_indexes", [False, True])
+def test_sparse_audit_repair_preserves_valid_links_and_negative_samples(
+    tmp_path: Path, missing_indexes: bool,
+) -> None:
+    store = EventStore(tmp_path)
+    valid = store.add_event("gate", "object")["id"]
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("pragma foreign_keys=off")
+        conn.executemany(
+            "insert into motion_audits(id,event_id,related_event_id,camera_id,created_at,mode,"
+            "sensitivity,score,threshold,reason) values (?,?,?,'gate','time','audit','balanced',0,0,'test')",
+            [(1, valid, 101), (20001, 102, valid), (20002, 103, 101), (30005, None, None)],
+        )
+        if missing_indexes:
+            for index in ("idx_motion_audits_event", "idx_motion_audits_related_event", "idx_events_created_at"):
+                conn.execute(f"drop index {index}")
+    if missing_indexes:
+        # Normal bootstrap creates these indexes. A repair on a partial
+        # schema must still be correct when SQLite cannot use them.
+        assert store._repair_orphan_event_references_in_batches() == {
+            "motion_audits_event_nulled": 2, "motion_audits_related_nulled": 2,
+        }
+    else:
+        forget_startup_recovery()
+        EventStore(tmp_path)
+    with sqlite3.connect(store.db_path) as conn:
+        assert conn.execute("select event_id,related_event_id from motion_audits order by id").fetchall() == [
+            (valid, None), (None, valid), (None, None), (None, None),
+        ]
