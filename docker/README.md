@@ -81,7 +81,7 @@ runs the model installer image, so the host needs no PyTorch.
 SURVNG_MODELS_DIR=/var/lib/survng/models \
 SURVNG_CONFIG_DIR=/var/lib/survng/config \
 scripts/install-docker-models.sh --device GPU \
-  --installer-image ghcr.io/instigatorx/survng:v2.1-model-installer
+  --installer-image ghcr.io/instigatorx/survng:v3.0-model-installer
 ```
 
 | Option | Effect |
@@ -183,8 +183,8 @@ untouched, so you can switch back.
    Compose uses it:
 
    ```bash
-   docker pull ghcr.io/instigatorx/survng:v2.1-intel
-   docker tag ghcr.io/instigatorx/survng:v2.1-intel survng:local
+   docker pull ghcr.io/instigatorx/survng:v3.0-intel
+   docker tag ghcr.io/instigatorx/survng:v3.0-intel survng:local
    ```
 
 3. Stop the native service, then copy its configuration (all three files) and

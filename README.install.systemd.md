@@ -15,10 +15,10 @@ On a fresh Debian 13 or Ubuntu 24.04 LXC or VM, `scripts/install-ubuntu-lxc.sh`
 does steps 2 to 8 as root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/InstigatorX/SurvNG/v2.1/scripts/install-ubuntu-lxc.sh | bash
+curl -fsSL https://raw.githubusercontent.com/InstigatorX/SurvNG/v3.0/scripts/install-ubuntu-lxc.sh | bash
 ```
 
-It checks out the `v2.1` branch. Add `--gpu` when `/dev/dri` is available,
+It checks out the `v3.0` branch. Add `--gpu` when `/dev/dri` is available,
 `--skip-models` to start with detection off, and `--media-dir PATH` for the
 recording folder (default `/srv/survng/media`). `--help` lists the rest.
 
@@ -47,7 +47,7 @@ SURVNG_TZ=America/New_York
 SURVNG_ROOT=/opt/survng
 SURVNG_MEDIA_DIR=/srv/survng/media
 SURVNG_GIT_URL=https://github.com/InstigatorX/SurvNG.git
-SURVNG_GIT_BRANCH=v2.1
+SURVNG_GIT_BRANCH=v3.0
 
 getent passwd "$SURVNG_UID" || true
 getent group "$SURVNG_GID" || true
@@ -384,6 +384,13 @@ and that every media location is online and writable.
 
 ## 12. Upgrade
 
+Before moving to v3.0, stop all SurvNG writers and verify a consistent
+backup (step 13). Startup migrates the main database to schema 6 and the
+recording index to schema 2. Older writers cannot use the upgraded files.
+
+Select `v3.0` as the update branch. For a shell upgrade, first set
+`SURVNG_GIT_BRANCH=v3.0` and confirm the checkout is clean.
+
 **Admin → Server → Check for Updates** shows whether the selected **Update
 branch** has new commits; **Update** fast-forwards the checkout, reinstalls
 Python packages, rebuilds the web interface and restarts SurvNG. The checkout
@@ -399,8 +406,16 @@ root):
 ```bash
 cd "$SURVNG_ROOT"
 sudo -u survng git status --short
-sudo -u survng git fetch --prune origin
-sudo -u survng git pull --ff-only origin "$SURVNG_GIT_BRANCH"
+# Confirm the checkout is clean before continuing.
+if ! sudo -u survng git config --get-all remote.origin.fetch | grep -Fxq \
+    -e '+refs/heads/*:refs/remotes/origin/*' \
+    -e "+refs/heads/${SURVNG_GIT_BRANCH}:refs/remotes/origin/${SURVNG_GIT_BRANCH}"; then
+  sudo -u survng git remote set-branches --add origin "$SURVNG_GIT_BRANCH"
+fi
+sudo -u survng git fetch origin
+sudo systemctl stop survng.service
+sudo -u survng git switch "$SURVNG_GIT_BRANCH"
+sudo -u survng git merge --ff-only "origin/$SURVNG_GIT_BRANCH"
 sudo -u survng "$SURVNG_ROOT/.venv/bin/pip" install -r requirements.txt
 sudo -u survng bash -lc "cd '$SURVNG_ROOT/frontend' && npm ci --no-audit --no-fund && npm run build"
 sudo -u survng "$SURVNG_ROOT/.venv/bin/python" -m survng.app.homekit_build --if-present
@@ -416,29 +431,34 @@ curl -fsS http://127.0.0.1:8088/api/health
 sudo systemctl stop survng.service
 sudo tar -C "$SURVNG_ROOT" -czf /root/survng-native-config.tgz config.json secrets.json secrets.key
 sudo tar -C /var/lib/survng -czf /root/survng-native-state.tgz database recording-index go2rtc.yaml
+# Back up the matching media volumes and verify the set before restarting.
 sudo systemctl start survng.service
 ```
 
 Store the archives somewhere encrypted: they contain `secrets.key` and the
 camera passwords in `go2rtc.yaml`. Models can be downloaded again.
-Recordings follow your retention settings; copy kept incident media from
-`$SURVNG_MEDIA_DIR` on its own schedule.
+While stopped, preserve every media volume including recordings, snapshots
+and volume identities. The two archives above cover configuration and
+local state for the paths in this guide.
 
 ## 14. Roll back to an earlier commit
+
+For a downgrade across schema versions, restore the matching configuration,
+databases, sidecars, volume identities and media from before the upgrade
+while stopped. Preserve any new recordings first.
 
 ```bash
 sudo systemctl stop survng.service
 cd "$SURVNG_ROOT"
 sudo -u survng git log --oneline -5
+# Restore the pre-upgrade set here if the schema changed.
 sudo -u survng git checkout '<previous-sha>'
 sudo -u survng "$SURVNG_ROOT/.venv/bin/pip" install -r requirements.txt
 sudo -u survng bash -lc "cd '$SURVNG_ROOT/frontend' && npm ci --no-audit --no-fund && npm run build"
 sudo systemctl start survng.service
 ```
 
-An older checkout is not guaranteed to read configuration or databases written
-by a newer one; restore the backup from before the upgrade if it does not
-start.
+Verify camera connectivity, storage and playback after restarting.
 
 ## Help
 

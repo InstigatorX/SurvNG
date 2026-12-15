@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## SurvNG v3.0
+
+Released as `v3.0.0`.
+
+**Before upgrading**, stop all SurvNG writers and verify a consistent backup
+of the configuration, databases, sidecars, volume identities and matching
+media. Startup migrates the main database to schema 6 and the recording
+index to schema 2. Returning to an earlier version requires the matching
+pre-upgrade state. See [SQLite schema changes](docs/engineering/development.md#sqlite-schema-changes).
+
+- Cleanup checks incident links, playback leases, volume identity and
+  segment timing before removing a recording. It also checks for a new
+  recording at a reused path.
+- Retention planning reuses verified daily counts. Semantic search refreshes
+  changed blocks of embeddings, reducing repeated reads on large libraries.
+- The Docker images and native installer now follow the `v3.0` branch.
 
 - Keeping a promoted incident picture after an empty refinement no longer
   creates another sighting. Incident cards and detail pages prioritize the

@@ -196,7 +196,8 @@ class DockerPackagingTest(unittest.TestCase):
         self.assertIn("No SurvNG Git checkout is required", text)
         self.assertIn("raw.githubusercontent.com/InstigatorX/SurvNG", text)
         self.assertIn("--native", text)
-        self.assertIn("survng:v2.1-model-installer", text)
+        self.assertIn('SURVNG_INSTALLER_REF:-v3.0}', text)
+        self.assertIn('SURVNG_MODEL_INSTALLER_IMAGE:-ghcr.io/instigatorx/survng:v3.0-model-installer}', text)
         self.assertIn("--lxc", text)
         self.assertIn("apparmor=unconfined", text)
         self.assertIn("download.pytorch.org/whl/cpu", text)
@@ -474,10 +475,10 @@ class DockerPackagingTest(unittest.TestCase):
 
     def test_lxc_installer_defaults_to_current_release(self) -> None:
         text = self._lxc_installer_text()
-        self.assertIn('SURVNG_GIT_BRANCH="${SURVNG_GIT_BRANCH:-v2.1}"', text)
-        self.assertIn("raw.githubusercontent.com/InstigatorX/SurvNG/v2.1/scripts/install-ubuntu-lxc.sh", text)
-        self.assertIn("(default: v2.1)", text)
-        self.assertNotRegex(text, r"\bv1\.\d")
+        self.assertIn('SURVNG_GIT_BRANCH="${SURVNG_GIT_BRANCH:-v3.0}"', text)
+        self.assertIn("raw.githubusercontent.com/InstigatorX/SurvNG/v3.0/scripts/install-ubuntu-lxc.sh", text)
+        self.assertIn("(default: v3.0)", text)
+        self.assertNotRegex(text, r"\bv[12]\.\d")
         self.assertIn('remote set-branches --add origin "$SURVNG_GIT_BRANCH"', text)
 
     def test_lxc_installer_refuses_sign_in_off_before_changing_the_install(self) -> None:
