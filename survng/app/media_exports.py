@@ -987,7 +987,7 @@ class MediaExportManager:
                 max(float(job["start_epoch"]), float(group[0]["start_epoch"])),
                 min(float(job["end_epoch"]), float(group[-1]["end_epoch"])),
             )
-            concat = self._write_concat(group, work / f"part-{index}.ffconcat")
+            concat = self._write_concat(group, work / f"part-{index}.ffconcat", cancel=cancel)
             output = work / f"part-{index:02d}.mp4"
             filters = (
                 f"scale={target_width}:{target_height}:force_original_aspect_ratio=decrease,"
@@ -1040,7 +1040,7 @@ class MediaExportManager:
             return parts[0], gaps
         self.store.update(str(job["id"]), phase="Joining compatible clips", progress=84)
         concat = self._write_concat(
-            [{"path": str(part)} for part in parts], work / "recording-final.ffconcat"
+            [{"path": str(part)} for part in parts], work / "recording-final.ffconcat", cancel=cancel,
         )
         output = work / "recording.mp4"
         command = [
@@ -1111,10 +1111,13 @@ class MediaExportManager:
         ]))
         return commands
 
-    def _probe_source(self, path: Path) -> dict[str, object]:
+    def _ffprobe_path(self) -> str:
         ffmpeg = Path(self._ffmpeg_path())
         sibling = ffmpeg.with_name("ffprobe")
-        ffprobe = str(sibling) if ffmpeg.name == "ffmpeg" and sibling.is_file() else "ffprobe"
+        return str(sibling) if ffmpeg.name == "ffmpeg" and sibling.is_file() else "ffprobe"
+
+    def _probe_source(self, path: Path) -> dict[str, object]:
+        ffprobe = self._ffprobe_path()
         try:
             probe = subprocess.run(
                 [
@@ -1206,7 +1209,7 @@ class MediaExportManager:
         estimated_frames = max(1, math.ceil(available_duration / interval))
         if estimated_frames > 20000:
             raise RuntimeError("timelapse would exceed 20,000 frames; increase the sample interval")
-        concat = self._write_concat(rows, work / "timelapse.ffconcat")
+        concat = self._write_concat(rows, work / "timelapse.ffconcat", cancel=cancel)
         output = work / "timelapse.mp4"
         filters = (
             f"trim=start={local_start:.6f}:duration={available_duration:.6f},"
@@ -1308,9 +1311,7 @@ class MediaExportManager:
         try:
             if not path.is_file() or path.stat().st_size < 1024:
                 return False
-            ffmpeg = Path(self._ffmpeg_path())
-            sibling = ffmpeg.with_name("ffprobe")
-            ffprobe = str(sibling) if ffmpeg.name == "ffmpeg" and sibling.is_file() else "ffprobe"
+            ffprobe = self._ffprobe_path()
             probe = subprocess.run(
                 [
                     ffprobe, "-v", "error", "-select_streams", "v:0",
@@ -1403,10 +1404,14 @@ class MediaExportManager:
             except ProcessLookupError:
                 pass
 
-    @staticmethod
-    def _write_concat(rows: list[dict], path: Path) -> Path:
+    def _write_concat(
+        self, rows: list[dict], path: Path, *, cancel: threading.Event | None = None,
+    ) -> Path:
+        ffprobe = self._ffprobe_path()
         with path.open("w", encoding="utf-8") as handle:
             for row in rows:
+                if self._stop.is_set() or (cancel is not None and cancel.is_set()):
+                    raise InterruptedError
                 value = str(Path(str(row["path"])).resolve())
                 if "\n" in value or "\r" in value:
                     raise RuntimeError("recording path is invalid")
@@ -1414,7 +1419,9 @@ class MediaExportManager:
                 handle.write(f"file '{escaped}'\n")
                 # Clip offsets are measured on the indexed video timeline.
                 # An initial audio lead must not displace the next cut.
-                handle.write(recording_concat_timing(row))
+                handle.write(recording_concat_timing(row, Path(value), ffprobe))
+        if self._stop.is_set() or (cancel is not None and cancel.is_set()):
+            raise InterruptedError
         return path
 
     @staticmethod

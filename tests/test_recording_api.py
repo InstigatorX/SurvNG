@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import tempfile
 import struct
+import threading
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +27,163 @@ from survng.app.recording_routes import (
 
 
 class RecordingApiTest(unittest.TestCase):
+    _first_cut = "19700101-000140.000000+0000-" + "a" * 32 + "-000000000.mp4"
+
+    def test_corrected_wall_clock_invalidates_exact_preview_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / self._first_cut.replace("-000000000.mp4", "-000000001.mp4")
+            source.write_bytes(b"fixture")
+            manager = SimpleNamespace(database_dir=root, recorder=SimpleNamespace(recordings_dir=root))
+            runtime = main._recording_media_runtime
+
+            def create_preview(command, **kwargs):
+                Path(command[-1]).write_bytes(b"jpeg")
+                return SimpleNamespace(returncode=0, stderr=b"[showinfo@preview] pts_time:0.000\n")
+
+            with (
+                patch("survng.app.recording_media_runtime.subprocess.run", side_effect=create_preview),
+                patch.object(runtime, "_maintain_recording_preview_cache"),
+            ):
+                for start in [100.0, 102.0]:
+                    row = dict(path=str(source), start_epoch=start, end_epoch=start + 10)
+                    preview = runtime._recording_preview_path(row, start + 1, exact=True, active_manager=manager)
+                    metadata = json.loads(preview.with_suffix(".json").read_text())
+                    self.assertEqual(metadata["actual_epoch"], start + 1)
+
+    def test_first_cut_concat_stops_between_probes(self):
+        from survng.app.media_exports import MediaExportManager
+
+        exports = object.__new__(MediaExportManager)
+        exports._ffmpeg_path = lambda: "ffmpeg"
+        exports._stop = threading.Event()
+
+        for action in ["shutdown", "cancel"]:
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                cancel = threading.Event()
+                exports._stop.clear()
+                row = dict(path=str(root / self._first_cut), start_epoch=100.8, duration_seconds=3)
+
+                def stop(*args, **kwargs):
+                    (exports._stop if action == "shutdown" else cancel).set()
+                    return SimpleNamespace(stdout=b"0.0")
+
+                with patch("survng.app.recording_media.subprocess.run", side_effect=stop) as probe:
+                    with self.assertRaises(InterruptedError):
+                        exports._write_concat([row, row], root / "clip.ffconcat", cancel=cancel)
+                    probe.assert_called_once()
+
+    def test_first_cut_preview_has_one_precise_seek_and_cache_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / self._first_cut
+            source.write_bytes(b"fixture")
+            manager = SimpleNamespace(database_dir=root, recorder=SimpleNamespace(recordings_dir=root))
+            row = dict(path=str(source), start_epoch=100.800333, end_epoch=103.800333)
+            runtime = main._recording_media_runtime
+            seeks = []
+
+            def create_preview(command, **kwargs):
+                seeks.append(command[command.index("-ss") + 1])
+                Path(command[-1]).write_bytes(b"jpeg")
+                return SimpleNamespace(returncode=0, stderr=b"[showinfo@preview] pts_time:0.009\n")
+
+            with (
+                patch("survng.app.recording_media_runtime.subprocess.run", side_effect=create_preview),
+                patch.object(runtime, "_maintain_recording_preview_cache"),
+            ):
+                a, b, again = [
+                    runtime._recording_preview_path(row, epoch, exact=True, active_manager=manager)
+                    for epoch in (100.800333, 100.8007334, 100.8007334)
+                ]
+            self.assertNotEqual(a, b)
+            self.assertEqual(b, again)
+            self.assertEqual(seeks, ["0.800333", "0.800733"])
+            self.assertAlmostEqual(json.loads(b.with_suffix(".json").read_text())["actual_epoch"],
+                                   100.809733, places=8)
+
+    def test_first_cut_clip_revision_includes_measurement_without_start_change(self):
+        runtime = main._recording_media_runtime
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / self._first_cut
+            source.write_bytes(b"fixture")
+            manager = SimpleNamespace(storage_dir=root, recorder=SimpleNamespace(recordings_dir=root))
+            row = dict(path=str(source), start_epoch=100.0, end_epoch=103.0, duration_seconds=3)
+            event = {"id": 1, "camera_id": "gate", "created_at": "1970-01-01T00:01:40+00:00",
+                     "_recording_rows": [row]}
+
+            def clip():
+                return runtime._ensure_event_clip(
+                    event, before=0, after=3, active_manager=manager, defer_build=True,
+                )
+
+            with patch.object(runtime, "_hardware_acceleration_mode", return_value="off"):
+                old = clip().path
+                old.write_bytes(b"previous clip")
+                row["playback_duration_seconds"] = 3
+                fresh = clip()
+                self.assertNotEqual(fresh, old)
+                self.assertNotEqual(fresh.path, old)
+
+    def test_first_cut_concat_uses_absolute_container_timestamps(self):
+        from survng.app.media_exports import MediaExportManager
+        from survng.app.recording_media import recording_concat_input_args
+
+        ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            self.skipTest("FFmpeg unavailable")
+        runtime = main._recording_media_runtime
+        exports = object.__new__(MediaExportManager)
+        exports._ffmpeg_path = lambda: ffmpeg
+        exports._stop = threading.Event()
+
+        def frames(*args):
+            listing = subprocess.check_output([
+                ffmpeg, "-v", "error", *args, "-map", "0:v:0", "-fps_mode", "passthrough",
+                "-f", "framemd5", "-",
+            ], timeout=15)
+            return [line.split(b",")[-1].strip() for line in listing.splitlines() if not line.startswith(b"#")]
+
+        for delay, bframes in [(0, 0), (.8, 2)]:
+            with self.subTest(delay=delay), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                manager = SimpleNamespace(recorder=SimpleNamespace(recordings_dir=root))
+                source = root / self._first_cut
+                subprocess.run([
+                    ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x96:r=20:d=3",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=4.5",
+                    "-vf", f"setpts=PTS+{delay}/TB", "-fps_mode", "passthrough", "-c:v", "libx264",
+                    "-bf", str(bframes), "-g", "60", "-threads", "1", "-c:a", "aac",
+                    "-output_ts_offset", "2", str(source),
+                ], check=True, timeout=15)
+                info = json.loads(subprocess.check_output([
+                    ffprobe, "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+                    "-show_entries", "format=start_time:packet=pts_time", "-of", "json", str(source),
+                ], timeout=10))
+                origin = float(info["format"]["start_time"])
+                self.assertGreater(origin, 1.9)
+                lead = float(info["packets"][0]["pts_time"]) - origin
+                row = dict(path=str(source), start_epoch=100 + lead, duration_seconds=3,
+                           playback_duration_seconds=3, end_epoch=103 + lead)
+                rows = [row, row]
+                concat = runtime._write_concat_file(rows, active_manager=manager)
+                self.addCleanup(concat.unlink, missing_ok=True)
+                manifest = exports._write_concat(rows, root / "export.ffconcat")
+                self.assertEqual(concat.read_bytes(), manifest.read_bytes())
+                args = [*recording_concat_input_args(rows), "-f", "concat", "-safe", "0", "-i", str(concat)]
+                expected = frames("-i", str(source))
+                self.assertEqual(len(expected), 60)
+                self.assertEqual(frames(*args, "-t", "6"), expected * 2)
+                audio = subprocess.check_output([
+                    ffprobe, "-v", "error", "-select_streams", "a:0", "-f", "concat", "-safe", "0",
+                    "-i", str(concat), "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+                ], timeout=10)
+                pts = [float(value.split(b",")[0]) for value in audio.splitlines() if value]
+                self.assertAlmostEqual(max(pts), 6, delta=.04)
+                self.assertLess(max(b - a for a, b in zip(pts, pts[1:])), .05)
+
     @staticmethod
     def _box(box_type: bytes, payload: bytes) -> bytes:
         return struct.pack(">I4s", len(payload) + 8, box_type) + payload

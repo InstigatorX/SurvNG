@@ -4,6 +4,7 @@ import hashlib
 import math
 import re
 import struct
+import subprocess
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -45,16 +46,37 @@ def recording_video_lead(row: dict[str, Any]) -> float:
     return lead if 0 < lead <= 900 else 0.0
 
 
-def recording_concat_timing(row: dict[str, Any]) -> str:
-    """Keep a first cut's audio lead/tail out of the concatenated video clock."""
+def recording_concat_window(row: dict[str, Any]) -> tuple[float, float] | None:
+    """The measured video window relative to the beginning of the file."""
     path = str(row.get("path") or "")
     if not path.endswith("-000000000.mp4") or first_cut_epoch(Path(path)) is None:
-        return ""
+        return None
     lead = recording_video_lead(row)
     duration = float(row.get("duration_seconds") or 0)
     if not (0 < duration <= 900) or not (lead or row.get("playback_duration_seconds") == duration):
+        return None
+    return lead, duration
+
+
+def recording_concat_timing(row: dict[str, Any], path: Path, ffprobe: str) -> str:
+    """ffconcat's explicit in/out points use absolute input timestamps."""
+    window = recording_concat_window(row)
+    if window is None:
         return ""
-    return f"inpoint {lead:.6f}\noutpoint {lead + duration:.6f}\nduration {duration:.6f}\n"
+    lead, duration = window
+    try:
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=start_time",
+             "-of", "default=nw=1:nk=1", str(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8, check=True,
+        )
+        origin = float(result.stdout)
+        if not math.isfinite(origin):
+            raise ValueError("non-finite container start")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Could not determine first recording timestamp") from exc
+    start = origin + lead
+    return f"inpoint {start:.6f}\noutpoint {start + duration:.6f}\nduration {duration:.6f}\n"
 
 
 def recording_concat_input_args(rows: list[dict[str, Any]]) -> list[str]:

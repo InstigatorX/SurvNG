@@ -45,6 +45,7 @@ from .recording_media import (
     playback_segment_duration,
     recording_concat_input_args,
     recording_concat_timing,
+    recording_concat_window,
     recording_video_lead,
 )
 from .recording_mp4 import offset_fmp4_timestamps
@@ -845,12 +846,21 @@ class RecordingMediaRuntime:
             stat = source_path.stat()
         except OSError as exc:
             raise HTTPException(status_code=404, detail='recording file not found') from exc
+        # Round once, after converting to the source clock. The decoder,
+        # cache identity and recovered source timestamp must agree.
+        source_seek = round(preview_offset + video_lead, 6)
+        seek = f'{source_seek:.3f}' if source_seek == round(source_seek, 3) else f'{source_seek:.6f}'
+        version = 'v4' if exact or video_lead else 'v3'
         fingerprint = (
-            f'v3:{source_path}:{stat.st_mtime_ns}:{stat.st_size}:'
-            f'{preview_offset:.3f}:{requested_width}:{int(exact)}'
+            f'{version}:{source_path}:{stat.st_mtime_ns}:{stat.st_size}:'
+            f'{seek}:{requested_width}:{int(exact)}'
         )
         if video_lead:
             fingerprint += f':lead={video_lead:.6f}'
+        if exact:
+            # The sidecar carries an absolute timestamp. A late index
+            # correction can move it without changing the file or seek.
+            fingerprint += f':start={start_epoch!r}'
         cache_key = hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()[:32]
         cache_dir = selected_manager.database_dir / 'recording-preview-cache'
         preview_path = cache_dir / f'{cache_key}.jpg'
@@ -901,7 +911,7 @@ class RecordingMediaRuntime:
                     selected_config.ffmpeg_path, '-hide_banner',
                     '-loglevel', 'info' if exact else 'error',
                     *RECORDED_FRAME_INPUT_THREAD_ARGS,
-                    '-ss', f'{preview_offset + video_lead:.3f}', '-i', str(source_path),
+                    '-ss', seek, '-i', str(source_path),
                     '-map', '0:v:0', '-frames:v', '1',
                     *RECORDED_FRAME_OUTPUT_THREAD_ARGS,
                     *(['-vf', ','.join(filters)] if filters else []),
@@ -930,7 +940,7 @@ class RecordingMediaRuntime:
                     actual_epoch = None
                     timestamp_source = 'requested_offset'
                     if timestamp_match is not None:
-                        actual_epoch = start_epoch + preview_offset + float(
+                        actual_epoch = start_epoch + (source_seek - video_lead) + float(
                             timestamp_match.group(1)
                         )
                         timestamp_source = 'source_pts'
@@ -1804,10 +1814,16 @@ class RecordingMediaRuntime:
             available.append({**row, "path": str(path)})
         rows = available
         event = {**event, "_recording_rows": rows}
-        revision = hashlib.sha256(json.dumps([
-            [row.get(key) for key in ("path", "size_bytes", "modified_at", "start_epoch", "end_epoch", "duration_seconds")]
-            for row in rows
-        ], separators=(",", ":")).encode()).hexdigest()[:24]
+        inputs = []
+        for row in rows:
+            identity = [row.get(key) for key in (
+                "path", "size_bytes", "modified_at", "start_epoch", "end_epoch", "duration_seconds",
+            )]
+            window = recording_concat_window(row)
+            if window is not None:
+                identity.append(("absolute-video-v1", window))
+            inputs.append(identity)
+        revision = hashlib.sha256(json.dumps(inputs, separators=(",", ":")).encode()).hexdigest()[:24]
         base_path = self._event_clip_path(event, before=before, after=after, source=clip_source, active_manager=selected_manager)
         clip_path = base_path.with_name(f"{base_path.stem}-r{revision}{base_path.suffix}")
         if clip_path.exists() and clip_path.stat().st_size > 0:
@@ -1938,10 +1954,16 @@ class RecordingMediaRuntime:
         paths = [str(self._recording_storage_path(row.get('path'), active_manager=selected_manager)) for row in rows]
         if any(('\n' in path or '\r' in path for path in paths)):
             raise HTTPException(status_code=400, detail='recording path is invalid')
+        try:
+            ffprobe = self.deps.ffprobe_path()
+            timings = [recording_concat_timing(row, Path(path), ffprobe)
+                       for path, row in zip(paths, rows, strict=True)]
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail='recording timing is unavailable') from exc
         handle = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.ffconcat', prefix='survng-recordings-', delete=False)
         with handle:
-            for path_value, row in zip(paths, rows, strict=True):
+            for path_value, timing in zip(paths, timings, strict=True):
                 escaped = path_value.replace('\\', '\\\\').replace("'", "'\\''")
                 handle.write(f"file '{escaped}'\n")
-                handle.write(recording_concat_timing(row))
+                handle.write(timing)
         return Path(handle.name)
