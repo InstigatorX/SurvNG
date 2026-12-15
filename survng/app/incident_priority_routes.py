@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Path, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 IncidentPriority = Literal["low", "normal", "high"]
+IncidentPriorityFilter = Annotated[str, Field(pattern=r"^(low|normal|high)(,(low|normal|high)){0,2}$")]
 RuleId = Annotated[int, Path(ge=1, le=2**63 - 1)]
 
 

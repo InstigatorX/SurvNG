@@ -32,8 +32,10 @@ The pane on the left narrows the gallery:
 
 ## Incident priority
 
-Use the **Priority** filter to see High, Normal or Low incidents. Select a
-priority badge to see why an incident received that level.
+Use **Priority** to select one or more levels. Incidents starts with all levels
+selected. In Live View, **Advanced filters** starts with Normal and High selected.
+Turning off the last selected level selects the other two. Select a priority
+badge to see why an incident received that level.
 
 Administrators can select a sighting and choose **Set priority for similar activity**.
 For example, select a car on the road, choose Low and select the

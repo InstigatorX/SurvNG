@@ -911,6 +911,8 @@ def test_semantic_priority_filters_before_limit(tmp_path, window_days):
     assert search() == [events["low"]] * 60
     assert search(priority="high") == [events["high"]]
     assert search(priority="normal") == []
+    assert search(priority="normal,high") == [events["high"]]
+    assert search(priority="low,high") == [events["low"]] * 60
 
     # An event inherits the peak across the merged incident, even with a warm index.
     road = store.scene_incident(event_id=events["low"])

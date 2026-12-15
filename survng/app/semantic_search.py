@@ -1735,9 +1735,9 @@ class SemanticIndex:
                     "where m.event_id=semantic_embeddings.event_id and "
                     "coalesce((select max(q.priority_rank) from scene_episodes p "
                     "join scene_episode_priorities q on q.episode_id=p.id "
-                    "where p.incident_id=owner.incident_id),1)=?)"
+                    "where p.incident_id=owner.incident_id),1) in (select value from json_each(?)))"
                 )
-                parameters.append(PRIORITY_LEVELS.index(priority))
+                parameters.append(json.dumps([PRIORITY_LEVELS.index(level) for level in priority.split(",")]))
             if filter_bank is not None:
                 # Operator corrections are free text; compare like tagging does.
                 # Appended last so its parameter stays last.

@@ -102,6 +102,8 @@ class IncidentQueryRouterTest(unittest.TestCase):
                 self.assertEqual(client.get(root).json()["rules"], [])
                 self.assertEqual(client.put(item, json=body).status_code, 404)
                 self.assertEqual(client.delete(item).status_code, 404)
+                self.assertEqual(client.get("/api/incidents/feed?priority=normal,high").status_code, 200)
+                self.assertEqual(client.get("/api/incidents/search?priority=low,typo").status_code, 422)
                 self.assertEqual(client.get("/api/incidents/search?priority=typo").status_code, 422)
 
     def test_recent_feed_pages_canonical_membership(self):

@@ -110,8 +110,9 @@ class SemanticVisualFrameRouteTests(TestCase):
         self.temporary.cleanup()
 
     def test_text_search_passes_priority_to_ranking(self) -> None:
-        self.text_handler(SemanticSearchRequest(query="car", priority="high"))
-        self.assertEqual(self.search_text.call_args.kwargs["priority"], "high")
+        for priority in ("high", "low,high"):
+            self.text_handler(SemanticSearchRequest(query="car", priority=priority))
+            self.assertEqual(self.search_text.call_args.kwargs["priority"], priority)
         with self.assertRaises(ValidationError):
             SemanticSearchRequest(query="car", priority="urgent")
 
