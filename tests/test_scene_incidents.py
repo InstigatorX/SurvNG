@@ -127,6 +127,28 @@ class SceneIncidentTest(unittest.TestCase):
     def test_notification_snapshot_coalesces_merge_between_batches(self):
         self._verify_notification_merge(retain_newest=True)
 
+    def test_notification_reconnect_releases_each_cold_roster_and_batches_cache_hits(self):
+        for number in range(8):
+            self.add(camera=f"entry-{number}", objects=[person(), person(60)])
+        build = self.store._scene_payload
+        readers = []
+
+        def remember(reader, *args, **kwargs):
+            readers.append(reader)
+            return build(reader, *args, **kwargs)
+
+        with patch.object(self.store, "_scene_payload", side_effect=remember):
+            first = self.store.list_scene_incident_notifications()
+            with patch.object(self.store, "_connect", wraps=self.store._connect) as connect:
+                second = self.store.list_scene_incident_notifications()
+        self.assertEqual(len(first), 8)
+        self.assertEqual(second, first)
+        self.assertEqual(len(readers), len(first))
+        self.assertEqual(len(set(readers)), len(first))
+        self.assertLess(connect.call_count, len(first))
+        second[0]["scene_objects"][0]["observations"].clear()
+        self.assertEqual(self.store.list_scene_incident_notifications(), first)
+
     def test_notification_snapshot_coalesces_already_emitted_merge_source(self):
         self._verify_notification_merge(retain_newest=False)
 

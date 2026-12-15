@@ -1151,10 +1151,13 @@ class EventStoreSceneMixin:
         if conn.in_transaction:
             return self._build_scene_notification_payload(conn, incident_id)
         with self._scene_notification_cache_lock:
-            return self._cached_scene_notification(conn, incident_id)
+            payload, key = self._read_scene_notification(conn, incident_id)
+            if key is not None:
+                self._cache_scene_notification(key, payload)
+            return payload
 
-    def _cached_scene_notification(self, conn, incident_id):
-        """Caller holds the cache lock and owns a committed read."""
+    def _read_scene_notification(self, conn, incident_id):
+        """Return the payload and a cache key only for a fresh, verified build."""
         incident_id = self._scene_resolve(conn, incident_id)
         # Gallery media can advance an event without changing scene membership.
         # Include every member's monotonic evidence/media counters in the key.
@@ -1167,29 +1170,36 @@ class EventStoreSceneMixin:
         )
         row = conn.execute(signature_sql, (incident_id,)).fetchone()
         if row is None:
-            return None
+            return None, None
         signature = tuple(row)
         cached = self._scene_notification_cache.get(incident_id)
         if cached is not None and cached[0] == signature:
             self._scene_notification_cache.move_to_end(incident_id)
-            return deepcopy(cached[1])
+            return json.loads(cached[1]), None
         payload = self._build_scene_notification_payload(conn, incident_id)
         # The list reader owns a fresh read transaction. Its signature
         # and every part of the payload see the same committed revision.
         current = row if conn.in_transaction else conn.execute(signature_sql, (incident_id,)).fetchone()
         if payload is not None and current is not None and signature == tuple(current) and signature[0] == payload["revision"]:
-            size = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-            previous = self._scene_notification_cache.pop(incident_id, None)
-            if previous is not None:
-                self._scene_notification_cache_bytes -= previous[2]
-            if size <= SCENE_NOTIFICATION_CACHE_MAX_BYTES:
-                self._scene_notification_cache[incident_id] = (signature, deepcopy(payload), size)
-                self._scene_notification_cache_bytes += size
-            while (len(self._scene_notification_cache) > 256
-                   or self._scene_notification_cache_bytes > SCENE_NOTIFICATION_CACHE_MAX_BYTES):
-                _, evicted = self._scene_notification_cache.popitem(last=False)
-                self._scene_notification_cache_bytes -= evicted[2]
-        return payload
+            return payload, (incident_id, signature)
+        return payload, None
+
+    def _cache_scene_notification(self, key, payload):
+        # Keep the bytes we already need for the size bound. Each caller
+        # receives its own mutable payload without copying the object graph.
+        incident_id, signature = key
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        previous = self._scene_notification_cache.pop(incident_id, None)
+        if previous is not None:
+            self._scene_notification_cache_bytes -= len(previous[1])
+        if len(encoded) <= SCENE_NOTIFICATION_CACHE_MAX_BYTES:
+            self._scene_notification_cache[incident_id] = (signature, encoded)
+            self._scene_notification_cache_bytes += len(encoded)
+        while (len(self._scene_notification_cache) > 256
+               or self._scene_notification_cache_bytes > SCENE_NOTIFICATION_CACHE_MAX_BYTES):
+            _, evicted = self._scene_notification_cache.popitem(last=False)
+            self._scene_notification_cache_bytes -= len(evicted[1])
+
     def _build_scene_notification_payload(self, conn, incident_id):
         payload = self._scene_payload(conn, incident_id, include_gallery=False)
         if payload is None:
@@ -1823,13 +1833,17 @@ class EventStoreSceneMixin:
         # after enumeration. Never split a single incident across snapshots.
         by_id = {}
         event_owners = {}
-        for offset in range(0, len(ids), _NOTIFICATION_READ_BATCH):
+        offset = 0
+        while offset < len(ids):
             # Do not pin a WAL snapshot while queued behind another list reader.
-            with self._scene_notification_cache_lock, self._connect() as conn:
-                conn.execute("begin")
-                for row in ids[offset:offset + _NOTIFICATION_READ_BATCH]:
-                    payload = self._cached_scene_notification(conn, row[0])
-                    if payload is not None:
+            with self._scene_notification_cache_lock:
+                with self._connect() as conn:
+                    conn.execute("begin")
+                    for row in ids[offset:offset + _NOTIFICATION_READ_BATCH]:
+                        offset += 1
+                        payload, key = self._read_scene_notification(conn, row[0])
+                        if payload is None:
+                            continue
                         # A merge between pages can resolve two IDs to the
                         # same incident. Refresh it in its original position.
                         canonical = payload["id"]
@@ -1844,6 +1858,12 @@ class EventStoreSceneMixin:
                         by_id[canonical] = payload
                         for event_id in payload["event_ids"]:
                             event_owners[event_id] = canonical
+                        # Batch hits, but release the reader after building a
+                        # complete roster. Encode it outside the transaction.
+                        if key is not None:
+                            break
+                if key is not None:
+                    self._cache_scene_notification(key, payload)
         return list(by_id.values())
 
     def _card_cover_choice(self, members, present, choose):
