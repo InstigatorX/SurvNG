@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal
@@ -113,6 +114,136 @@ def _database_identity(scope: str, path: Path) -> tuple[str, str, int, int] | No
     except OSError:
         return None
     return (scope, str(path.resolve()), stat.st_dev, stat.st_ino)
+
+
+_RECOVERY_PAGE_ROWS = 16_384
+_RECOVERY_MAX_PAGES = 40
+_RECOVERY_MAX_LINKS = 200_000
+
+
+def startup_recovery_guard(scope: str, path: Path) -> Callable[[], None]:
+    """Bind the interrupted-job reset, orphan check and recovery stamp to one file."""
+    identity = _database_identity(scope, path)
+
+    def check() -> None:
+        if identity is None or identity != _database_identity(scope, path):
+            raise RuntimeError("main database replaced during startup recovery")
+
+    return check
+
+
+def startup_event_links_intact(
+    connect: Callable[[], sqlite3.Connection], path: Path, scope: Literal["event_store", "appearance_backfill"],
+) -> bool:
+    """Only a stable, complete check can skip the ordinary EXCEPT query.
+
+    Never authorize a write from these pages. data_version is comparable
+    only on one connection. This idle observer holds no snapshot. Each
+    page uses its own timed reader and releases its read lock promptly.
+    """
+    check_file = startup_recovery_guard(scope, path)
+    with closing(connect()) as observer:
+        version = observer.execute("pragma main.data_version").fetchall()
+        clean = bool(version) and not observer.in_transaction and _check_link_pages(connect, scope)
+        stable = clean and version == observer.execute("pragma main.data_version").fetchall()
+    check_file()
+    return stable
+
+
+def _check_link_pages(connect: Callable[[], sqlite3.Connection], scope: str) -> bool:
+    links = (
+        [("motion_audits", "event_id", "event_id", "idx_motion_audits_event"),
+         ("motion_audits", "related_event_id", "related_event_id", "idx_motion_audits_related_event")]
+        if scope == "event_store" else
+        [("appearance_backfill_jobs", "event_id", "updated_at", "idx_appearance_backfill_updated")]
+    )
+    sources = [*links, ("events", "id", "created_at", "idx_events_created_at")]
+    with connect() as db:
+        db.execute("begin")
+        # Names alone do not prove that INDEXED BY is usable. Older or
+        # imported databases may have different partial-index predicates.
+        for table, key, sort, index in sources:
+            definition = db.execute(
+                "select i.partial, x.name, x.coll, s.sql from pragma_index_list(?) i "
+                "join pragma_index_xinfo(i.name) x on x.seqno=0 "
+                "join sqlite_schema s on s.name=i.name and s.type='index' where i.name=?", (table, index),
+            ).fetchone()
+            if not definition or definition[1] != sort or definition[2] != "BINARY":
+                return False
+            if definition[0]:
+                predicate = " ".join((definition[3] or "").lower().split()).partition(" where ")[2]
+                if key != sort or predicate != f"{key} is not null":
+                    return False
+        if db.execute("pragma encoding").fetchone()[0] != "UTF-8":
+            return False
+        if not db.execute(
+            "select 1 from events indexed by idx_events_created_at limit 1 offset ?", (_RECOVERY_PAGE_ROWS,)
+        ).fetchone():
+            return False
+        for table, key, sort, index in sources:
+            if key != sort and db.execute(
+                f"select 1 from {table} indexed by {index} where {sort} is null limit 1"
+            ).fetchone():
+                return False
+
+    pending: set[int] = set()
+    pages = 0
+    for table, key, sort, index in sources:
+        parents = table == "events"
+        if parents and not pending:
+            break
+        audit = key == sort
+        # Only integer IDs cross the JSON boundary. Never expose arbitrary
+        # timestamp text to sqlite3's implicit decoder on a legacy store.
+        edge_sql = (
+            "null" if audit else
+            "case when typeof(max(cursor_key))='text' and length(cast(max(cursor_key) as blob))<=128 "
+            "then cast(max(cursor_key) as blob) end"
+        )
+        boundary = None
+        while True:
+            if pages >= _RECOVERY_MAX_PAGES:
+                return False
+            pages += 1
+            # Re-read equal timestamps to avoid losing the end of a tie.
+            # Duplicate audit links require only one membership check.
+            where = f"where {sort} is not null" if audit else ""
+            if boundary is not None:
+                where = f"where {sort} {'>' if audit else '>='} ?"
+            args = () if boundary is None else (boundary,)
+            with connect() as db:
+                packed, edge = db.execute(
+                    f"select json_group_array(case when typeof(link)='integer' then link end), "
+                    f"{edge_sql} from (select {key} as link, {sort} as cursor_key "
+                    f"from {table} indexed by {index} {where} order by {sort} limit ?)",
+                    (*args, _RECOVERY_PAGE_ROWS),
+                ).fetchone()
+            ids = json.loads(packed)
+            if None in ids:
+                return False
+            if parents:
+                pending.difference_update(ids)
+                if not pending:
+                    break
+            else:
+                pending.update(ids)
+                if len(pending) > _RECOVERY_MAX_LINKS:
+                    return False
+            if len(ids) < _RECOVERY_PAGE_ROWS:
+                break
+            if audit:
+                edge = ids[-1]
+            elif edge is None:
+                return False
+            else:
+                try:
+                    edge = edge.decode("utf-8")
+                except UnicodeDecodeError:
+                    return False
+            if edge == boundary:
+                return False
+            boundary = edge
+    return not pending
 
 
 def startup_recovery_pending(

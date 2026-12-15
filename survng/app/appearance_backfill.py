@@ -23,6 +23,8 @@ from .main_database import (
     connect_main_database,
     mark_startup_recovered,
     stamp_startup_recovery,
+    startup_event_links_intact,
+    startup_recovery_guard,
     startup_recovery_pending,
 )
 from .media_storage import MediaStorageRegistry
@@ -127,14 +129,17 @@ class DeferredAppearanceBackfill:
                 connection, "appearance_backfill", self.database_path,
             )
             if recover:
+                check_file = startup_recovery_guard("appearance_backfill", self.database_path)
                 connection.execute(
                     "update appearance_backfill_jobs set state = 'queued', "
                     "reason = 'resumed after restart' where state = 'running'"
                 )
         if not recover:
             return
+        check_file()
         self._repair_orphan_jobs()
         with self._connect() as connection:
+            check_file()
             stamp_startup_recovery(connection, "appearance_backfill")
         mark_startup_recovered("appearance_backfill", self.database_path)
 
@@ -145,6 +150,9 @@ class DeferredAppearanceBackfill:
                 "select 1 from appearance_backfill_jobs where event_id is not null limit 1"
             ).fetchone():
                 return
+        if startup_event_links_intact(self._connect, self.database_path, "appearance_backfill"):
+            return
+        with self._connect() as connection:
             # Both keys are rowids in the normal schema. EXCEPT can walk their
             # covering indexes once, without reading every event's objects_json.
             # Projection-only databases may have a bare events(id) table.

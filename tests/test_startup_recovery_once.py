@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from survng.app import main_database
 from survng.app.event_store import EventStore
 from survng.app.event_store import jobs as event_jobs
 from survng.app.main_database import forget_startup_recovery
@@ -105,6 +106,102 @@ def test_orphan_repair_runs_in_rowid_windows(
     restarted = EventStore(tmp_path)
 
     assert _orphaned(restarted) == 0
+
+
+def test_changed_identity_during_early_exit_rejects_recovery(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    _orphan_audits(store)
+    original = main_database._database_identity
+    changed = False
+
+    def lookup(scope, path):
+        nonlocal changed
+        identity = original(scope, path)
+        if changed:
+            return (*identity[:-1], identity[-1] + 1)
+        changed = True
+        return identity
+
+    monkeypatch.setattr(main_database, "_database_identity", lookup)
+    with pytest.raises(RuntimeError, match="replaced"):
+        store._repair_orphan_event_references_in_batches()
+    assert _orphaned(store) == 1
+
+
+def test_no_references_skip_parent_scan(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    original = store._connect
+    statements = []
+
+    def traced():
+        db = original()
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(store, "_connect", traced)
+    store._repair_orphan_event_references_in_batches()
+    assert not any("from events " in sql.lower() for sql in statements)
+
+
+@pytest.mark.parametrize("mode", [
+    "stable", "writer", "ties", "budget", "missing", "partial_parent", "wrong_table", "partial_child",
+])
+def test_large_audit_check_bounds_the_read_and_rechecks_changes(tmp_path, monkeypatch, mode):
+    store = EventStore(tmp_path)
+    monkeypatch.setattr(main_database, "_RECOVERY_PAGE_ROWS", 4, raising=False)
+    if mode == "budget":
+        monkeypatch.setattr(main_database, "_RECOVERY_MAX_PAGES", 1, raising=False)
+    ids = [-5, 0, 2, 4, 7, 8, 9, 12, 15, 2**35]
+    with store._connect() as db:
+        db.executemany(
+            "insert into events(id,camera_id,kind,created_at) values (?,'gate','object',?)",
+            [(key, "tie" if mode == "ties" else str(i // 2)) for i, key in enumerate(ids)],
+        )
+        db.executemany(
+            "insert into motion_audits(event_id,related_event_id,camera_id,created_at,mode,"
+            "sensitivity,score,threshold,reason) values (?,?,'gate','now','audit','balanced',0,0,'test')",
+            [(key, ids[-1]) for key in ids[:-1]] + [(None, 0), (None, -5)],
+        )
+        if mode == "missing":
+            db.execute("drop index idx_motion_audits_event")
+        if mode == "partial_parent":
+            db.execute("drop index idx_events_created_at")
+            db.execute("create index idx_events_created_at on events(created_at desc) where id > 0")
+        if mode == "wrong_table":
+            db.execute("drop index idx_events_created_at")
+            db.execute("create index idx_events_created_at on motion_audits(created_at desc)")
+        if mode == "partial_child":
+            db.execute("drop index idx_motion_audits_event")
+            db.execute("create index idx_motion_audits_event on motion_audits(event_id) where event_id > 0")
+    reads = []
+    changed = False
+    original = store._connect
+
+    def trace(sql):
+        nonlocal changed
+        sql = " ".join(sql.lower().split())
+        reads.append(sql)
+        if mode == "writer" and not changed and "from events " in sql and "order by created_at" in sql:
+            # Move an already-checked child behind the audit cursor.
+            changed = True
+            with sqlite3.connect(store.db_path) as writer:
+                writer.execute("update motion_audits set related_event_id=-77 where event_id=4")
+
+    def monitored():
+        db = original()
+        db.set_trace_callback(trace)
+        return db
+
+    monkeypatch.setattr(store, "_connect", monitored)
+    counts = store._repair_orphan_event_references_in_batches()
+    assert changed == (mode == "writer")
+    assert counts == {"motion_audits_event_nulled": 0, "motion_audits_related_nulled": int(changed)}
+    assert any("except select id from events" in sql for sql in reads) == (mode != "stable")
+    if mode == "stable":
+        pages = [sql for sql in reads if "from events " in sql and "order by created_at" in sql]
+        assert len(pages) >= 2
+        assert all("limit 4" in sql for sql in pages)
+        assert not any(sql.startswith("update ") for sql in reads)
 
 
 def test_clean_restart_checks_both_audit_links_without_historical_writes(

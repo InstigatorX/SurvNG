@@ -14,6 +14,8 @@ from ..main_database import (
     create_index_logged,
     mark_startup_recovered,
     stamp_startup_recovery,
+    startup_event_links_intact,
+    startup_recovery_guard,
     startup_recovery_pending,
 )
 from ..schema_migrations import migrate_schema, preflight_owner_schema, preflight_schema
@@ -570,6 +572,7 @@ class EventStoreJobsMixin:
             # and repeating them there held the write lock for seconds.
             recover = startup_recovery_pending(conn, "event_store", self.db_path)
             if recover:
+                check_file = startup_recovery_guard("event_store", self.db_path)
                 try:
                     backfill_after_id = int(
                         self._metadata_value(conn, "motion_audit_backfill_event_id") or 0
@@ -588,6 +591,7 @@ class EventStoreJobsMixin:
                     )
         if not recover:
             return
+        check_file()
         repaired = self._repair_orphan_event_references_in_batches()
         if any(repaired.values()):
             LOGGER.info(
@@ -595,6 +599,7 @@ class EventStoreJobsMixin:
                 ", ".join(f"{key}={value}" for key, value in repaired.items() if value),
             )
         with self._lock, self._connect() as conn:
+            check_file()
             stamp_startup_recovery(conn, "event_store")
         mark_startup_recovered("event_store", self.db_path)
 
@@ -619,6 +624,9 @@ class EventStoreJobsMixin:
                 "select 1 from motion_audits where related_event_id is not null limit 1"
             ).fetchone():
                 return counts
+        if startup_event_links_intact(self._connect, self.db_path, "event_store"):
+            return counts
+        with self._connect() as conn:
             # A healthy restart needs only the two partial audit indexes and
             # a narrow events index (the integer primary key is its rowid).
             # EXCEPT avoids a seek into each wide parent row. This read can
