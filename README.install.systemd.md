@@ -441,6 +441,12 @@ While stopped, preserve every media volume including recordings, snapshots
 and volume identities. The two archives above cover configuration and
 local state for the paths in this guide.
 
+`volume-identity.sqlite3` in `/var/lib/survng/database` (in the state archive) ties each media location to its disk.
+Restore it together with the media it describes. If existing media comes
+back without it, SurvNG defers new recordings and cleanup on that location
+until the volume is verified. See
+[Verifying mounted media](docs/storage.md#verifying-mounted-media).
+
 ## 14. Roll back to an earlier commit
 
 For a downgrade across schema versions, restore the matching configuration,

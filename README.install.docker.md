@@ -313,6 +313,12 @@ The archive covers configuration and state. Back up each media volume
 separately while the service is stopped to preserve matching recordings,
 snapshots and volume identities.
 
+`volume-identity.sqlite3` in `/var/lib/survng/data/database` (in the archive) ties each media location to its disk.
+Restore it together with the media it describes. If existing media comes
+back without it, SurvNG defers new recordings and cleanup on that location
+until the volume is verified. See
+[Verifying mounted media](docs/storage.md#verifying-mounted-media).
+
 ## Help
 
 - In the app: **Help** in the navigation, or `http://SERVER-IP:8088/survng/help`.
