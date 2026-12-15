@@ -8,11 +8,11 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 from ..incident_utils import event_snapshot_path, portable_media_path, snapshot_deletion_claimed
 from ..main_database import (
@@ -24,6 +24,8 @@ from ..main_database import (
     startup_recovery_pending,
 )
 from ..media_storage import MediaStorageRegistry, path_presence
+from ..recording_ownership import recording_locks
+from .recording_links import RecordingLinks
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..object_motion import tracking_motion_promotions
 from ..schema_bootstrap import schema_bootstrap
@@ -271,6 +273,9 @@ class EventStore(
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         if media_storage is not None:
             media_storage.volume_gate(self.db_path.parent)
+        self._recordings = RecordingLinks(
+            storage_dir, media_storage, recording_locks(storage_dir, self.db_path.parent, media_storage)
+        )
         # Long holds are attributed to the acquiring call site (diagnostic):
         # every camera's event writes queue behind this lock.
         self._lock = TimedLock(
@@ -338,6 +343,25 @@ class EventStore(
         conn.execute("pragma busy_timeout = 10000")
         conn.execute("pragma foreign_keys = on")
         return conn
+
+    def _portable_recording(self, path: str) -> str:
+        try:
+            return portable_media_path(self.storage_dir, path)
+        except (OSError, RuntimeError, ValueError):
+            # Let reservation classify an unresolvable link. The incident
+            # itself must survive a broken mount or symlink loop.
+            return self._recordings.portable(path)
+
+    @contextmanager
+    def _recording_write(
+        self, path: str, objects: Any,
+    ) -> Iterator[MainDatabaseConnection]:
+        # Reserve before the probe, and keep ownership through SQLite commit
+        # or rollback. Never take the event mutex while waiting for storage.
+        with self._recordings.reserve(self._snapshot_gate(), path, objects) as verdicts:
+            with self._lock, self._connect() as conn:
+                conn.recording_verdicts = verdicts
+                yield conn
 
     def protected_recording_paths(self) -> set[str]:
         """Return continuous segments still referenced by incident history."""
@@ -550,7 +574,7 @@ class EventStore(
             created_at = datetime.now(timezone.utc).isoformat()
         snapshot_path = portable_media_path(self.storage_dir, snapshot_path)
         snapshot_size_bytes = self._snapshot_file_size(snapshot_path)
-        recording_path = portable_media_path(self.storage_dir, recording_path)
+        recording_path = self._portable_recording(recording_path)
         route_origin_camera = str(route_origin_camera_id or "").strip()
         route_origin_event = int(route_origin_event_id or 0)
         route_admission = bool(route_origin_camera and route_origin_event > 0)
@@ -558,7 +582,11 @@ class EventStore(
         duplicate_route_admission: dict[str, Any] | None = None
         created = False
         canonical_detection_intent_id = str(detection_intent_id or "")
-        with self._lock, self._connect() as conn:
+        with self._recording_write(recording_path, objects_json) as conn:
+            offered_recording = recording_path
+            reason = self._recordings.reason(conn, offered_recording)
+            if reason:
+                recording_path = ""
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             if snapshot_path:
                 conn.execute("begin immediate")
@@ -629,8 +657,7 @@ class EventStore(
                     event_id = cursor.lastrowid
                 elif detection_intent_id:
                     row = conn.execute(
-                        "select id, camera_id, kind, topic, message, created_at "
-                        "from events where detection_intent_id = ?",
+                        "select * from events where detection_intent_id = ?",
                         (detection_intent_id,),
                     ).fetchone()
                     if row is None:
@@ -646,6 +673,9 @@ class EventStore(
                             "detection intent identity collision with different occurrence"
                         )
                     event_id = int(row["id"])
+                    if (recording_path and not route_admission and not row["recording_path"]
+                            and self._recordings.retry(conn, "event_id", event_id, offered=recording_path)):
+                        self._finish_evidence_commit(conn, event_id, row, reason="recording_attached")
                 else:
                     raise RuntimeError("event insert failed")
                 route_admission_created = False
@@ -688,10 +718,16 @@ class EventStore(
                             canonical["detection_intent_id"] or ""
                         ) if canonical is not None else ""
             if created and duplicate_route_admission is None:
+                if reason:
+                    self._recordings.record_issue(conn, "event_id", int(event_id), offered_recording, reason)
                 self._admit_event_evidence(conn, int(event_id))
-            revision_row = conn.execute("select evidence_revision from events where id=?", (event_id,)).fetchone()
+            revision_row = conn.execute(
+                "select evidence_revision, recording_path from events where id=?", (event_id,),
+            ).fetchone()
             evidence_revision = int(revision_row["evidence_revision"]) if revision_row else 0
+            recording_path = str(revision_row["recording_path"] or "") if revision_row else ""
             if duplicate_route_admission is not None:
+                duplicate_route_admission["recording_path"] = recording_path
                 duplicate_route_admission["evidence_revision"] = evidence_revision
         if duplicate_route_admission is not None:
             self._delete_snapshot_if_unreferenced(snapshot_path)
@@ -1120,7 +1156,7 @@ class EventStore(
         return self._event_views([row])[0] if row is not None else None
 
     def update_objects(self, event_id: int, objects_json: str, *, expected_revision: int | None = None) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._recording_write("", objects_json) as conn:
             conn.execute("begin immediate")
             before = conn.execute("select * from events where id=?", (event_id,)).fetchone()
             if before is None:
@@ -1272,10 +1308,10 @@ class EventStore(
         replacement = [item for item in replacement if isinstance(item, dict)]
         portable_snapshot = portable_media_path(self.storage_dir, snapshot_path)
         snapshot_size_bytes = self._snapshot_file_size(portable_snapshot)
-        portable_recording = portable_media_path(self.storage_dir, recording_path)
+        portable_recording = self._portable_recording(recording_path)
         replaced_snapshot = ""
         kept_cover = False
-        with self._lock, self._connect() as conn:
+        with self._recording_write(portable_recording, replacement) as conn:
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
             if portable_snapshot:
@@ -1323,6 +1359,10 @@ class EventStore(
                 )
             ] if isinstance(existing, list) else []
             merged_json = json.dumps([*replacement, *preserved], separators=(",", ":"))
+            reason = self._recordings.reason(conn, portable_recording)
+            self._recordings.record_issue(conn, "event_id", event_id, portable_recording, reason)
+            if reason:
+                portable_recording = ""
             conn.execute(
                 """
                 update events
@@ -1508,7 +1548,7 @@ class EventStore(
         portable_snapshot = portable_media_path(self.storage_dir, snapshot_path)
         if not portable_snapshot:
             return decline("snapshot_unavailable")
-        portable_recording = portable_media_path(self.storage_dir, recording_path)
+        portable_recording = self._portable_recording(recording_path)
 
         def valid_box(item: dict[str, Any]) -> tuple[float, float, float, float] | None:
             box = item.get("box")
@@ -1543,7 +1583,7 @@ class EventStore(
 
         replaced_snapshot = ""
         snapshot_size_bytes = self._snapshot_file_size(portable_snapshot)
-        with self._lock, self._connect() as conn:
+        with self._recording_write(portable_recording, cover_objects) as conn:
             conn.execute("begin immediate")
             if snapshot_deletion_claimed(conn, self.storage_dir, portable_snapshot):
                 return decline("snapshot_deletion_claimed")
@@ -1710,6 +1750,10 @@ class EventStore(
                 },
             })
             replaced_snapshot = str(row["snapshot_path"] or "")
+            reason = self._recordings.reason(conn, portable_recording)
+            self._recordings.record_issue(conn, "event_id", event_id, portable_recording, reason)
+            if reason:
+                portable_recording = ""
             conn.execute(
                 """
                 update events
@@ -2223,7 +2267,7 @@ class EventStore(
         tracked_objects: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically replace tracking metadata without losing concurrent event data."""
-        with self._lock, self._connect() as conn:
+        with self._recording_write("", [tracking, tracked_objects]) as conn:
             conn.execute("begin immediate")
             row = conn.execute(
                 "select * from events where id = ?",

@@ -40,6 +40,17 @@ Incident snapshots are deleted only by age, never for space.
 - Event clips, People-page face pictures, motion-audit images and databases.
 - Files outside the configured recording and snapshot directories.
 
+Before removing a segment, cleanup reserves it and checks the latest incident
+references and recording index entry again. A reader or writer that already
+holds the segment makes cleanup skip it. Playlists omit busy segments. Retry
+an export if it cannot reserve every source segment.
+
+If cleanup wins first, the incident is still saved. An unavailable recording
+is recorded as a failed attachment and any earlier verified link stays in
+place. A repeat offer of the same uniquely named segment can resolve a
+temporary refusal. SurvNG cannot verify an external replacement that reuses
+the same filename.
+
 Exports are expired by the export subsystem. Motion-audit images are removed with their audit rows by database cleanup.
 
 ## Planning and cleanup

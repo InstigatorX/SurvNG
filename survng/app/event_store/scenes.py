@@ -707,10 +707,16 @@ class EventStoreSceneMixin:
                 else:
                     conn.execute("delete from scene_track_aliases where episode_id=? and track_key=?",(key["episode_id"],key["track_key"]))
 
-    def _scene_same_source_frame(self, row, item, *, event_id, captured):
+    def _scene_same_source_frame(self, conn, row, item, *, event_id, captured):
         original=json.loads(row["payload_json"])
-        recording=portable_media_path(self.storage_dir,str(item.get("recording_path") or ""))
-        return bool(recording and recording==row["recording_path"]
+        recording=self._recordings.portable(item.get("recording_path"))
+        # A lost attachment does not change which frame was analyzed.
+        source = row["recording_path"]
+        if recording and not source:
+            issue = conn.execute("select attempted_path from recording_attachment_issues where scene_id=?",
+                                 (row["id"],)).fetchone()
+            source = issue[0] if issue else ""
+        return bool(recording and recording==source
                     and original.get("frame_timestamp_exact") and item.get("frame_timestamp_exact"))
 
     def _scene_merge_shared_objects(self, conn, incident_id):
@@ -958,6 +964,8 @@ class EventStoreSceneMixin:
             existing=conn.execute("select o.snapshot_path,o.object_id,s.association_locked,s.label_override "
                                   "from scene_observations o join scene_objects s on s.id=o.object_id where o.id=?", (observation_id,)).fetchone()
             if existing:
+                if getattr(conn, "recording_verdicts", None) and self._recordings.retry(conn, "scene_id", observation_id):
+                    changed = True
                 self._record_observation_zones(conn, observation_id, episode_id, item)
                 changed = self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
                                                       retrospective=retrospective) or changed
@@ -983,7 +991,7 @@ class EventStoreSceneMixin:
                                 "where o.episode_id=? and o.captured_epoch between ? and ? "
                                 "and abs(o.captured_epoch-?)<=0.01 and s.association_locked=0 and s.label_override is null",
                                 (episode_id,captured-0.02,captured+0.02,captured)).fetchall()
-            shared=[o for o in shared if self._scene_same_source_frame(o,item,event_id=event_id,captured=captured)
+            shared=[o for o in shared if self._scene_same_source_frame(conn,o,item,event_id=event_id,captured=captured)
                     and json.loads(o["payload_json"]).get("label")==item["label"] and _overlap(item,json.loads(o["payload_json"]))>=0.95]
             shared_ids={o["object_id"] for o in shared}
             if previous is not None:
@@ -1024,7 +1032,7 @@ class EventStoreSceneMixin:
                 conn.execute("insert into scene_snapshot_assets values(?,?,?,?) on conflict(snapshot_path) do update "
                              "set created_at=max(created_at,excluded.created_at),snapshot_size_bytes=max(snapshot_size_bytes,excluded.snapshot_size_bytes)",
                              (snapshot,camera_id,_iso(captured),int(row.get("snapshot_size_bytes") or 0)))
-            recording = portable_media_path(self.storage_dir,str(item.get("recording_path") or row.get("recording_path") or ""))
+            recording = self._recordings.portable(item.get("recording_path") or row.get("recording_path"))
             # Only a matched presentation box knows the final live role.
             # Shadow mode records no suppression decision. Keep this hint
             # on the scene copy, leaving acquisition and alert policy alone.
@@ -1033,8 +1041,11 @@ class EventStoreSceneMixin:
                 item["cover_scene_context"] = True
             item.pop("snapshot_path",None)
             item.pop("recording_path",None)
+            reason = self._recordings.reason(conn, recording, event_id=event_id, source_id=source_observation_id)
             conn.execute("insert into scene_observations(id,event_id,episode_id,object_id,camera_id,captured_epoch,track_key,object_index,payload_json,snapshot_path,recording_path,source_observation_id) values(?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (observation_id,event_id,episode_id,object_id,camera_id,captured,track_key,index,_json(item),snapshot,recording,source_observation_id))
+                         (observation_id,event_id,episode_id,object_id,camera_id,captured,track_key,index,_json(item),snapshot,"" if reason else recording,source_observation_id))
+            if reason:
+                self._recordings.record_issue(conn, "scene_id", observation_id, recording, reason)
             self._note_scene_zones(conn, item)
             self._record_observation_zones(conn, observation_id, episode_id, item)
             self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
@@ -2019,7 +2030,8 @@ class EventStoreSceneMixin:
         return cards
 
     def record_scene_observations(self,event_id,observations,*,activity=True):
-        with self._lock,self._connect() as conn:
+        observations = list(observations)
+        with self._recording_write("", observations) as conn:
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
             row=conn.execute("select * from events where id=?",(event_id,)).fetchone()

@@ -313,6 +313,7 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
     """Serialize only write transactions while preserving concurrent WAL reads."""
 
     metrics_domain = "main"
+    recording_verdicts: dict[str, str]
     _write_lock: threading.RLock | None = None
     _writer_lock_held = False
     _write_lock_acquired_at = 0.0

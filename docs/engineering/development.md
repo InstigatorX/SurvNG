@@ -33,6 +33,20 @@ store initializes. Existing data stays in place. The store checks the file
 before writing, runs its existing v2.1 schema setup, then validates the
 required columns and records version 1. A fresh file follows the same path.
 The main store also completes both classifier hint columns at version 2.
+Version 5 adds `recording_attachment_issues` to the main store. Each incident or
+observation retains at most one refused recording link. Deleting the owner
+removes that entry. The migration leaves existing evidence unchanged.
+
+Stop all older writers before upgrading. All local managers must use the same
+persistent `.recording-ownership.lock` alongside volume identity metadata
+(or the storage root for standalone stores). Keep that file in place. Linux
+uses nonblocking open-file-description locks on supported 64-bit hosts.
+Other POSIX builds use a coarser file lock. Never mix the two implementations
+or share media with a writer outside this protocol.
+
+Older binaries reject version 5. Before rollout, drain recording journals and
+verify a recoverable, consistent backup of the databases, sidecars, identities
+and matching media. A downgrade requires restoring that set while stopped.
 The legacy speech and telemetry metadata counters stay at 4.
 
 Concurrent local openers serialize schema setup using an advisory lock

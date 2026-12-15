@@ -6,7 +6,7 @@ import json
 import math
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 from ..database_polling import polling_connection
 from ..incident_utils import portable_media_path, snapshot_deletion_claimed
@@ -49,6 +49,20 @@ def _acquisition_phase(conn, phase):
 
 
 class EventStoreSceneAcquisitionMixin:
+    # The standalone acquisition ledger has no event store, recording
+    # ownership or attachment projection. EventStore overrides this method.
+    _recordings = None
+
+    def _observation_recording(self, path):
+        if self._recordings is not None:
+            return self._recordings.portable(path)
+        return portable_media_path(self.storage_dir, path)
+
+    @contextmanager
+    def _recording_write(self, path, objects):
+        with self._lock, self._connect() as conn:
+            yield conn
+
     def _init_scene_acquisition_db(self):
         with self._lock, self._connect() as conn:
             conn.executescript("""
@@ -291,6 +305,10 @@ class EventStoreSceneAcquisitionMixin:
                     conn.execute(REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL, (snapshot, sample_id))
                     self._register_acquired_snapshot(conn, snapshot, camera_id, captured_epoch,
                                                      (metadata or {}).get("snapshot_size_bytes", 0))
+            if self._recordings and getattr(conn, "recording_verdicts", None):
+                for key in existing["observation_ids"]:
+                    if self._recordings.retry(conn, "acquired_id", key):
+                        refresh = True
             if request_confirmation:
                 self._enqueue_scene_candidate(conn, camera_id, seed_sample_id=sample_id, **request_confirmation)
             if refresh:
@@ -301,7 +319,7 @@ class EventStoreSceneAcquisitionMixin:
             raise ValueError("failed acquisition cannot contain detections")
         with _acquisition_phase(conn, "media"):
             snapshot = self._acquired_media_path(conn, snapshot_path)
-            recording = portable_media_path(self.storage_dir, str(recording_path or ""))
+            recording = self._observation_recording(recording_path)
         conn.execute("insert into acquired_samples values(?,?,?,?,?,?,?,?,?)",
                      (sample_id,camera_id,captured_epoch,source,status,_json(metadata or {}),snapshot,recording,time.time()))
         with _acquisition_phase(conn, "measurements"):
@@ -321,10 +339,15 @@ class EventStoreSceneAcquisitionMixin:
             observation_id = observation_identity(camera_id, at, item)
             with _acquisition_phase(conn, "media"):
                 image = self._acquired_media_path(conn, item.pop("snapshot_path", ""))
-                movie = portable_media_path(self.storage_dir, str(item.pop("recording_path", "") or recording))
+                movie = self._observation_recording(item.pop("recording_path", "") or recording)
             with _acquisition_phase(conn, "observations"):
-                conn.execute("insert or ignore into acquired_observations values(?,?,?,?,?,?)",
-                             (observation_id,camera_id,at,_json(item),image,movie))
+                reason = self._recordings.reason(conn, movie) if self._recordings else ""
+                created = conn.execute("insert or ignore into acquired_observations values(?,?,?,?,?,?)",
+                                       (observation_id,camera_id,at,_json(item),image,"" if reason else movie))
+                if created.rowcount and reason:
+                    self._recordings.record_issue(conn, "acquired_id", observation_id, movie, reason)
+                elif not created.rowcount and self._recordings and movie and not reason:
+                    self._recordings.retry(conn, "acquired_id", observation_id)
             # Later media can fill the snapshot on the first retained detection.
             if image:
                 with _acquisition_phase(conn, "media"):
@@ -341,7 +364,8 @@ class EventStoreSceneAcquisitionMixin:
         return {**sample, "created": True}
 
     def acquire_scene_sample(self, **kwargs):
-        with self._lock, self._connect() as conn:
+        kwargs["observations"] = list(kwargs["observations"])
+        with self._recording_write(kwargs.get("recording_path") or "", kwargs["observations"]) as conn:
             if isinstance(conn, MainDatabaseConnection):
                 conn.profile_phases(*ACQUISITION_PROFILE_FIELDS)
             conn.execute("begin immediate")
