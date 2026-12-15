@@ -1468,6 +1468,49 @@ class EligibleObjectRequirementTest(unittest.TestCase):
                 self.assertIs(qualification["object_requirement_evidence_present"], False)
                 self.assertIs(qualification["alert_eligible"], False)
 
+    def test_recorded_retry_with_weak_observation_in_class_ignore_zone(self) -> None:
+        camera = CameraConfig(
+            id="garage", name="Garage", stream_url="rtsp://example.invalid/main",
+            zones=[DetectionZone(
+                name="NoPets", behavior="ignore", object_classes=["cat", "dog"],
+                points=[{"x": 0.0, "y": 0.5}, {"x": 1.0, "y": 0.5},
+                        {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 1.0}],
+            )],
+        )
+
+        def cat(confidence: float, bottom: int) -> dict:
+            detected = {
+                "label": "cat", "confidence": confidence,
+                "box": {"x1": 40, "y1": bottom - 20, "x2": 60, "y2": bottom},
+            }
+            apply_detection_zones(camera, [detected], 100, 100, 0.7)
+            return detected
+
+        for case, weak, expected in (
+            ("inside", cat(0.59, 80), None),
+            ("outside", cat(0.59, 40), 42),
+            ("untrusted", {**cat(0.59, 80), "frame_geometry_trusted": False}, 42),
+        ):
+            with self.subTest(case=case):
+                strong = cat(0.94, 80)
+                objects = [strong, {
+                    "status": "scene_observations",
+                    "observations": [weak, dict(strong)],
+                }]
+                events = RecordingEventStore()
+                qualification = self._qualification({})
+                outcome = self._handler(objects, events).refine(
+                    "adaptive/visual_backup", "backup",
+                    datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+                    qualification, existing_event_id=None,
+                    require_eligible_object=True, require_motion_correlation=True,
+                )
+                self.assertEqual(outcome.event_id, expected)
+                self.assertIs(qualification["object_requirement_evidence_present"], expected is not None)
+                if expected is None:
+                    self.assertEqual(outcome.rejection_reason, "no_eligible_object")
+                    self.assertIsNone(events.payload)
+
     def test_requiring_trigger_with_only_depth_ignored_person_creates_no_event(self) -> None:
         camera = CameraConfig(
             id="yard", name="Yard", stream_url="rtsp://example.invalid/main",
