@@ -121,7 +121,8 @@ class SlowSiteTable:
     Each site logs at most one message per ``SLOW_SITE_LOG_INTERVAL_SECONDS``.
     It is a WARNING unless ``warn_when`` returns False for that record (for
     example a slow read that held no lock), in which case it is DEBUG; every
-    record is still kept for status either way.
+    record is still kept for status either way. Set ``log_interval_seconds``
+    to None for status only, suppressing even the first message at each site.
     """
 
     def __init__(
@@ -130,14 +131,14 @@ class SlowSiteTable:
         threshold_ms: float,
         *,
         limit: int = SLOW_SITE_LIMIT,
-        log_interval_seconds: float = SLOW_SITE_LOG_INTERVAL_SECONDS,
+        log_interval_seconds: float | None = SLOW_SITE_LOG_INTERVAL_SECONDS,
         warn_when: Callable[[float, dict[str, float]], bool] | None = None,
     ) -> None:
         self.name = name
         self._warn_when = warn_when
         self.threshold_ms = float(threshold_ms)
         self._limit = max(1, int(limit))
-        self._log_interval = float(log_interval_seconds)
+        self._log_interval = None if log_interval_seconds is None else float(log_interval_seconds)
         self._lock = threading.Lock()
         self._sites: dict[str, dict[str, float]] = {}
         self._dropped = 0
@@ -178,7 +179,7 @@ class SlowSiteTable:
                 entry["last_slowest_site"] = slowest_site  # type: ignore[assignment]
             else:
                 entry.pop("last_slowest_site", None)
-            if now - entry["last_logged_at"] >= self._log_interval:
+            if self._log_interval is not None and now - entry["last_logged_at"] >= self._log_interval:
                 entry["last_logged_at"] = now
                 log_entry = dict(entry)
         if log_entry is not None:

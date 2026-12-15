@@ -347,6 +347,7 @@ def _database_snapshot(
         },
         "main_write_lock": _write_lock_snapshot(write_lock),
         "slow_transactions": _slow_sites_snapshot(raw.get("slow_transactions")),
+        "subsecond_transactions": _slow_sites_snapshot(raw.get("subsecond_transactions")),
         "event_store_locks": _event_store_locks_snapshot(event_store),
     }
 
@@ -1023,7 +1024,7 @@ def build_runtime_status(
 
     try:
         databases = _database_snapshot(
-            database_metrics_snapshot(),
+            database_metrics_snapshot(include_subsecond=True),
             getattr(manager, "database_write_lock", None),
             getattr(manager, "events", None),
         )
@@ -1101,6 +1102,30 @@ def build_runtime_status(
         "cameras": cameras,
         "recent_logs": _recent_log_snapshot(log_rows),
     }
+
+
+def _encode_response(response: dict[str, Any]) -> bytes:
+    def encode(value: dict[str, Any]) -> bytes:
+        return json.dumps(value, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+    encoded = encode(response) + b"\n"
+    if len(encoded) <= MAX_RESPONSE_BYTES:
+        return encoded
+    status = response.get("status")
+    if not isinstance(status, dict):
+        return encoded
+    databases = status.get("databases")
+    key = "subsecond_transactions"
+    if not isinstance(databases, dict) or key not in databases:
+        return encoded
+    # Only re-encode if the optional field alone pushed this response over
+    # the client limit. Count its compact JSON and any separating comma.
+    added = len(encode({key: databases[key]})) - len(b"{}") + int(len(databases) > 1)
+    if len(encoded) - added > MAX_RESPONSE_BYTES:
+        return encoded
+    reduced = databases.copy()
+    del reduced[key]
+    return encode({**response, "status": {**status, "databases": reduced}}) + b"\n"
 
 
 class LocalObservabilityServer:
@@ -1251,10 +1276,7 @@ class LocalObservabilityServer:
             )
             response = {"ok": False, "error": "runtime status is unavailable"}
         try:
-            encoded = json.dumps(
-                response, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8") + b"\n"
-            writer.write(encoded)
+            writer.write(_encode_response(response))
             await writer.drain()
         except (ConnectionError, BrokenPipeError):
             pass

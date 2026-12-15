@@ -71,7 +71,9 @@ def _is_busy_error(error: sqlite3.OperationalError) -> bool:
     return "locked" in text or "busy" in text
 
 
-# Transactions slower than this are attributed to their call site (diagnostic).
+# The owner socket also attributes transactions from 250 ms up to this
+# existing slow threshold. The two tables have independent capacity.
+SUBSECOND_TRANSACTION_MS = 250.0
 SLOW_TRANSACTION_MS = 1000.0
 # A statement at least this slow inside a transaction has its call site kept.
 SLOW_STATEMENT_MS = 100.0
@@ -86,6 +88,9 @@ SLOW_TRANSACTIONS = SlowSiteTable(
     "database transaction",
     SLOW_TRANSACTION_MS,
     warn_when=held_write_lock_too_long,
+)
+SUBSECOND_TRANSACTIONS = SlowSiteTable(
+    "database transaction", SUBSECOND_TRANSACTION_MS, limit=16, log_interval_seconds=None,
 )
 
 # Startup recovery (repairing orphaned rows, backfills, re-queueing work a
@@ -203,14 +208,17 @@ def database_metrics(name: str) -> DatabaseMetrics:
         return metrics
 
 
-def database_metrics_snapshot() -> dict[str, Any]:
+def database_metrics_snapshot(*, include_subsecond: bool = False) -> dict[str, Any]:
     with _METRICS_LOCK:
         domains = dict(_METRICS)
-    return {
+    snapshot = {
         "metric_failures": _METRIC_FAILURES,
         "domains": {name: metrics.snapshot() for name, metrics in sorted(domains.items())},
         "slow_transactions": SLOW_TRANSACTIONS.snapshot(),
     }
+    if include_subsecond:
+        snapshot["subsecond_transactions"] = SUBSECOND_TRANSACTIONS.snapshot()
+    return snapshot
 
 
 def _record_transaction_safely(
@@ -232,6 +240,16 @@ def _record_transaction_safely(
             SLOW_TRANSACTIONS.record(
                 f"{domain} {site}", duration_ms, slowest_site=slowest_site,
                 **(timings_ms or {"write_lock_ms": 0.0}),
+            )
+        elif site is not None and duration_ms >= SUBSECOND_TRANSACTION_MS:
+            # Keep the socket addition small. Only report phases measured
+            # by this connection, without the operation-specific profiles.
+            timings = timings_ms or {"write_lock_ms": 0.0}
+            SUBSECOND_TRANSACTIONS.record(
+                f"{domain} {site}", duration_ms, slowest_site=slowest_site,
+                **{name: timings[name] for name in (
+                    "write_lock_ms", "statements_ms", "slowest_statement_ms", "commit_ms",
+                ) if name in timings},
             )
     except Exception as metric_error:
         _METRIC_FAILURES += 1
