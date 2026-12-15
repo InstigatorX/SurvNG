@@ -754,6 +754,508 @@ def test_first_cut_validation_measures_rediscovered_file_without_final_key(cut_p
     q.metadata.assert_called_once_with(q.path, fresh=True)
 
 
+@pytest.fixture
+def long_cut(tmp_path, request):
+    """A late keyframe at cut 321, with the preceding cut ending on time."""
+    import json
+
+    nominal = getattr(request, "param", 10)
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=nominal)
+    root = recorder._camera_dir("gate", "live")
+    root.mkdir(parents=True)
+    publisher = SegmentPublisher.start(root)
+    publisher.segment_seconds = recorder.segment_seconds
+    publisher.correct = lambda *args: recorder._store_segment_timing("gate", "live", *args)
+    try:
+        publisher.sequence = 321
+        publisher.journal.write_text("000000320.mp4,3200,3210\n")
+        _stage_cut(publisher, 321).write_bytes(b"video" * 500)
+        with patch("time.time", return_value=1_735_689_600.0):
+            publisher.publish()
+        path = publisher.published_paths[-1]
+        start = recorder.recording_start_epoch(path)
+        os.utime(path, (start + 12, start + 12))
+        raw = recorder._recording_rows_for_files("gate", "live", [path])
+        recorder._store_recording_rows("gate", "live", raw)
+
+        def saved():
+            with recorder._index_connection() as db:
+                return dict(db.execute("SELECT * FROM recordings WHERE path=?", (str(path),)).fetchone())
+
+        def pending():
+            with recorder._index_connection() as db:
+                return db.execute(
+                    "SELECT 1 FROM recording_index_metadata WHERE key=?", ("final-index:" + str(path),),
+                ).fetchone() is not None
+
+        def close(duration=11.992, shift=0):
+            with publisher.journal.open("a") as stream:
+                stream.write(f"000000321.mp4,{3210 + shift},{3210 + shift + duration}\n")
+            _stage_cut(publisher, 322).write_bytes(b"next" * 500)
+            publisher.publish()
+            rows = recorder._recording_rows_for_files("gate", "live", list(publisher.published_paths))
+            recorder._store_recording_rows("gate", "live", rows)
+            publisher.drain_timings()
+
+        def result(fault=None):
+            # Synthetic delivery order matching the observed 240-packet,
+            # 11.992 s video. The longer audio must never extend the picture.
+            packets = [dict(pts=i * 4497, dts=i * 4497, duration=4497,
+                            pts_time=str(i * 4497 / 90000), flags="K" if not i else "_")
+                       for i in range(240)]
+            if fault == "truncated":
+                packets.pop()
+            elif fault == "corrupt":
+                packets[127]["flags"] = "C"
+            elif fault == "jump":
+                packets[127]["pts"] += 90000
+            elif fault == "lead":
+                for packet in packets:
+                    packet["pts"] += 9000
+                packets[0]["pts_time"] = "0.1"
+            elif fault == "variable":
+                packets[0]["duration"] += 100
+                packets[1].update(pts=4597, dts=4597, pts_time=str(4597 / 90000), duration=4397)
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "format": {"duration": "14", "start_time": "0"},
+                "streams": [{"time_base": "1/90000"}], "packets": packets,
+            }))
+
+        with (
+            patch("survng.app.recording_process.index.subprocess.run", return_value=result()) as probe,
+            patch("survng.app.recording_process.index.mp4_playback_metadata", return_value=("video", 11.992)) as metadata,
+        ):
+            recorder.resolve_recording_playback_metadata([saved()])
+            yield SimpleNamespace(recorder=recorder, publisher=publisher, path=path, start=start,
+                                  raw=raw, saved=saved, pending=pending, close=close, result=result,
+                                  probe=probe, metadata=metadata)
+    finally:
+        publisher.close()
+
+
+@pytest.mark.parametrize("long_cut", [10, 8], indirect=True)
+def test_long_cut_measured_tail_survives_rediscovery_and_restart(long_cut, tmp_path):
+    q = long_cut
+    assert q.saved()["playback_duration_seconds"] == 11.992
+    # Even a stale mtime and readable fragments do not prove writer close.
+    assert not q.pending() and not q.saved()["validated"]
+    assert q.saved()["duration_seconds"] == q.recorder.segment_seconds
+    q.probe.assert_not_called()
+    q.close()
+    restarted = Recorder("ffmpeg", tmp_path, segment_seconds=q.recorder.segment_seconds)
+    restarted._resume_final_index(recover=False)
+    restarted._store_recording_rows("gate", "live", q.raw)
+    row = q.saved()
+    assert row["end_epoch"] == q.start + 11.992
+    assert row["duration_seconds"] == row["playback_duration_seconds"] == 11.992
+    assert row["validated"] and row["playable"] and not q.pending()
+    command = q.probe.call_args.args[0]
+    assert command[command.index("-read_intervals") + 1] == "%+#4097"
+    assert restarted.recording_at("gate", q.start + 11, source="live")["path"] == str(q.path)
+    rows = restarted.recording_rows_between("gate", q.start + 11, q.start + 13, "live", discover_missing=False)
+    assert len(rows) == 2 and rows[0]["end_epoch"] == rows[1]["start_epoch"]
+    _, gaps = MediaExportManager._continuous_groups(rows, q.start + 11, q.start + 13)
+    assert not gaps
+
+
+@pytest.mark.parametrize("fault", ["truncated", "corrupt", "jump", "lead"])
+def test_long_cut_incomplete_packet_evidence_cannot_extend_availability(long_cut, fault):
+    q = long_cut
+    q.close()
+    q.probe.return_value = q.result(fault)
+    q.recorder._resume_final_index(recover=False)
+    assert q.saved()["end_epoch"] == q.start + 10
+    assert q.recorder.recording_at("gate", q.start + 11, source="live") is None
+
+
+def test_long_cut_keeps_real_gap_after_measured_tail(long_cut):
+    q = long_cut
+    q.close(duration=14)
+    q.recorder._resume_final_index(recover=False)
+    assert q.saved()["end_epoch"] == q.start + 11.992
+    assert q.recorder.recording_at("gate", q.start + 13, source="live") is None
+
+
+@pytest.mark.parametrize("change", ["suspend", "replace", "index"])
+def test_long_cut_rejects_stale_probe_and_keeps_retry(long_cut, change):
+    q = long_cut
+    q.close()
+
+    def race(*args, **kwargs):
+        if change == "suspend":
+            q.recorder.schedule_revalidation(q.path, "retry")
+        elif change == "index":
+            with q.recorder._index_connection() as db:
+                db.execute("UPDATE recordings SET size_bytes=size_bytes+1 WHERE path=?", (str(q.path),))
+        else:
+            replacement = q.path.with_suffix(".new")
+            replacement.write_bytes(q.path.read_bytes())
+            os.utime(replacement, ns=(q.path.stat().st_atime_ns, q.path.stat().st_mtime_ns))
+            replacement.replace(q.path)
+        return q.result()
+
+    q.probe.side_effect = race
+    q.recorder._resume_final_index(recover=False)
+    assert q.pending() and q.saved()["duration_seconds"] == 10
+    if change == "suspend":
+        assert not q.saved()["playable"] and q.saved()["health_error"] == "retry"
+    q.probe.side_effect = None
+    q.recorder._resume_final_index(recover=False)
+    assert q.saved()["playable"] and q.saved()["end_epoch"] == q.start + 11.992
+    assert not q.pending()
+
+
+def test_long_cut_keeps_corrected_start_with_variable_packet_durations(long_cut):
+    q = long_cut
+    q.close(shift=1.4323)
+    q.probe.return_value = q.result("variable")
+    q.recorder._resume_final_index(recover=False)
+    shifted = q.start + 1.4323
+    assert q.saved()["start_epoch"] == shifted
+    assert q.saved()["end_epoch"] == shifted + 11.992
+    assert q.recorder.recording_at("gate", q.start + 1, source="live") is None
+    q.recorder.schedule_revalidation(q.path, "retry")
+    q.recorder._validate_index_batch()
+    assert q.saved()["playable"] and q.saved()["end_epoch"] == shifted + 11.992
+
+
+def test_long_cut_stalled_writer_and_ordinary_cut_do_not_start_packet_jobs(long_cut):
+    q = long_cut
+    process = Mock()
+    process.poll.return_value = None
+    q.recorder.processes["gate", "live"] = (process, threading.Event(), q.publisher)
+    q.recorder.queue_recording_validation(q.raw)
+    assert q.recorder._validate_index_batch() == 0
+    q.close(10.035)
+    assert not q.pending()
+    q.probe.assert_not_called()
+
+
+def test_long_cut_missing_header_retries_and_keeps_an_unindexed_tail(long_cut):
+    q = long_cut
+    q.close()
+    with q.recorder._index_connection() as db:
+        db.execute("DELETE FROM recordings WHERE path=?", (str(q.path),))
+    q.metadata.return_value = ("", None)
+    q.recorder._resume_final_index(recover=False)
+    assert q.pending()
+    q.recorder._resume_final_index(recover=False)
+    assert not q.pending() and not q.saved()["validated"]
+    assert q.saved()["end_epoch"] == q.start + 10
+
+
+@pytest.mark.parametrize("owner", ["final", "validation"])
+@pytest.mark.parametrize("fault", ["lead", "truncated", "missing_header"])
+def test_long_cut_suspended_probe_requires_a_recorded_verdict(long_cut, owner, fault):
+    q = long_cut
+    q.close()
+    if owner == "validation":
+        q.recorder._resume_final_index(recover=False)
+    before = q.saved()
+    q.recorder.schedule_revalidation(q.path, "retry")
+    if fault == "missing_header":
+        q.metadata.return_value = ("", None)
+    else:
+        q.probe.return_value = q.result(fault)
+    for _ in range(3):
+        q.recorder._resume_final_index(recover=False)
+        q.recorder._validate_index_batch()
+    row = q.saved()
+    assert row["validated"] and not row["playable"]
+    assert row["health_error"] and row["health_error"] != "retry"
+    assert not q.pending() and str(q.path) not in q.recorder._validation_pending_set
+    for field in ("start_epoch", "duration_seconds", "end_epoch", "playback_duration_seconds"):
+        assert row[field] == before[field]
+    q.metadata.return_value = ("video", 11.992)
+    q.probe.return_value = q.result()
+    q.recorder.schedule_revalidation(q.path, "retry with recovered media")
+    assert q.recorder._validate_index_batch() == 1
+    assert q.saved()["playable"] and q.saved()["end_epoch"] == q.start + 11.992
+
+
+@pytest.mark.parametrize("phase", ["cached", "during_read", "both", "bridge"])
+def test_long_cut_suspended_fragment_lookup_cannot_serve_video(long_cut, phase):
+    q = long_cut
+    q.close()
+    key = ("gate", "live")
+    process = Mock()
+    process.poll.return_value = None
+    q.recorder.processes[key] = (process, threading.Event(), q.publisher)
+    q.recorder._fragmented_keys.add(key)
+    following = q.publisher.published_paths[-1]
+
+    def measure(path):
+        if phase == "during_read":
+            q.recorder.schedule_revalidation(path, "retry")
+        return 11.2 if phase == "bridge" else 11.992
+
+    def read(offset):
+        return q.recorder.open_recording("gate", q.start + offset, "live")
+
+    with (
+        patch("time.time", return_value=q.start + 13),
+        patch("survng.app.recording_process.index.fragmented_readable_seconds", side_effect=measure),
+        patch("survng.app.recording_process.index.fragmented_readable_progress", return_value=(2, None)),
+    ):
+        if phase == "bridge":
+            q.recorder.schedule_revalidation(following, "retry")
+            assert read(11.5) is None
+            return
+        if phase != "during_read":
+            assert read(11)["path"] == str(q.path)
+            q.recorder.schedule_revalidation(q.path, "retry")
+        if phase == "both":
+            q.recorder.schedule_revalidation(following, "retry")
+        assert read(11) is None
+        q.recorder._resume_final_index(recover=False)
+        assert read(11)["path"] == str(q.path)
+        if phase == "both":
+            assert read(12.5) is None
+
+
+@pytest.mark.parametrize("race", ["changed", "deleted"])
+def test_first_cut_final_probe_cannot_overwrite_intervening_index_change(cut_probe, race):
+    q = cut_probe
+    q.publisher.drain_timings()
+    before = q.saved()
+
+    def change(*args, **kwargs):
+        with q.recorder._index_connection() as db:
+            if race == "deleted":
+                db.execute("DELETE FROM recordings WHERE path=?", (str(q.path),))
+            else:
+                db.execute("UPDATE recordings SET size_bytes=size_bytes+1 WHERE path=?", (str(q.path),))
+        return q.result()
+
+    q.probe.side_effect = change
+    q.recorder._resume_final_index(recover=False)
+    q.probe.assert_called_once()
+    if race == "deleted":
+        assert q.saved() is None
+    else:
+        assert q.saved()["size_bytes"] == before["size_bytes"] + 1 and not q.saved()["validated"]
+    assert q.pending()
+
+
+@pytest.mark.parametrize("shift", [0, 1.4323])
+def test_long_cut_measured_live_tail_cannot_bridge_real_gap(long_cut, shift):
+    q = long_cut
+    q.close(duration=13, shift=shift)
+    key = ("gate", "live")
+    process = Mock()
+    process.poll.return_value = None
+    q.recorder.processes[key] = (process, threading.Event(), q.publisher)
+    q.recorder._fragmented_keys.add(key)
+    start = q.start + shift
+
+    def read(offset):
+        return q.recorder.open_recording("gate", start + offset, "live")
+
+    with (
+        patch("time.time", return_value=start + 13.1),
+        patch("survng.app.recording_process.index.fragmented_readable_seconds", return_value=11.992),
+        patch("survng.app.recording_process.index.fragmented_readable_progress", return_value=(2, None)),
+    ):
+        assert read(5)["path"] == str(q.path)
+        q.recorder._resume_final_index(recover=False)
+        assert q.saved()["end_epoch"] == start + 11.992
+        assert read(11)["start_epoch"] == start and read(11)["end_epoch"] == start + 11.992
+        assert read(12.4) is None
+        assert read(13.05)["path"] == str(q.publisher.published_paths[-1])
+        q.recorder.schedule_revalidation(q.path, "retry")
+        assert read(5) is None
+        assert read(13.05)["path"] == str(q.publisher.published_paths[-1])
+
+
+@pytest.mark.parametrize("owner", ["final", "historical"])
+@pytest.mark.parametrize("fault", ["lead", "truncated", "missing_header"])
+def test_long_cut_unsupported_clock_finishes_conservative_repair(long_cut, owner, fault):
+    q = long_cut
+    q.close(duration=11.992 if owner == "final" else 10.03)
+    older = q.path.with_name("20230101-000005.mp4")
+    older.write_bytes(b"fixture")
+    rows = q.recorder._recording_rows_for_files("gate", "live", [older], writer_closed=True)
+    q.recorder._store_recording_rows("gate", "live", rows)
+    with q.recorder._index_connection() as db:
+        db.execute("UPDATE recordings SET validated=1 WHERE path=?", (str(q.publisher.published_paths[-1]),))
+        # A short provisional span must not grow to the nominal duration.
+        db.execute("UPDATE recordings SET duration_seconds=8.5,end_epoch=start_epoch+8.5 WHERE path=?", (str(q.path),))
+    if fault == "missing_header":
+        q.metadata.return_value = ("", None)
+    else:
+        q.probe.return_value = q.result(fault)
+    if owner == "final":
+        q.recorder._resume_final_index(recover=False)
+        q.recorder._resume_final_index(recover=False)
+        assert not q.pending() and q.saved()["validated"]
+    with patch.object(q.recorder, "_recording_file_is_stable", return_value=True):
+        counts = [q.recorder._validate_index_batch(limit=1, discover_unqueued=True) for _ in range(4)]
+    assert sum(counts) == (1 if owner == "final" else 2)
+    assert q.saved()["validated"] and q.saved()["playable"]
+    assert q.saved()["end_epoch"] == q.start + 8.5 and q.saved()["duration_seconds"] == 8.5
+    with q.recorder._index_connection() as db:
+        assert db.execute("SELECT validated FROM recordings WHERE path=?", (str(older),)).fetchone()[0]
+
+
+@pytest.mark.parametrize("race", ["changed", "deleted"])
+def test_long_cut_unsupported_clock_rejects_stale_job(long_cut, race):
+    q = long_cut
+    q.close()
+
+    def change(*args, **kwargs):
+        with q.recorder._index_connection() as db:
+            if race == "deleted":
+                db.execute("DELETE FROM recordings WHERE path=?", (str(q.path),))
+            else:
+                db.execute("UPDATE recordings SET size_bytes=size_bytes+1 WHERE path=?", (str(q.path),))
+        return q.result("lead")
+
+    q.probe.side_effect = change
+    q.recorder._resume_final_index(recover=False)
+    assert q.pending()
+    with q.recorder._index_connection() as db:
+        row = db.execute("SELECT size_bytes,validated FROM recordings WHERE path=?", (str(q.path),)).fetchone()
+    if race == "deleted":
+        assert row is None
+    else:
+        assert tuple(row) == (q.path.stat().st_size + 1, 0)
+
+
+@pytest.mark.parametrize("phase", ["listing", "scan"])
+def test_long_cut_rolled_out_during_fragment_lookup_is_not_served(long_cut, phase):
+    q = long_cut
+    q.close()
+    key = ("gate", "live")
+    process = Mock()
+    process.poll.return_value = None
+    q.recorder.processes[key] = (process, threading.Event(), q.publisher)
+    q.recorder._fragmented_keys.add(key)
+    find = q.recorder._find_open_segment
+    if phase == "listing":
+        q.recorder._resume_final_index(recover=False)
+
+    def rollover():
+        with q.publisher.journal.open("a") as journal:
+            journal.write("000000322.mp4,3221.992,3231.992\n")
+        _stage_cut(q.publisher, 323)
+        q.publisher.publish()
+        assert q.path not in list(q.publisher.published_paths)[-2:]
+        q.recorder.schedule_revalidation(q.path, "retry")
+
+    def listing(*args):
+        selected = find(*args)
+        if phase == "listing":
+            rollover()
+        return selected
+
+    def scan(path):
+        assert path == q.path
+        if phase == "scan":
+            rollover()
+        return 11.992
+
+    with (
+        patch("time.time", return_value=q.start + 13),
+        patch.object(q.recorder, "_find_open_segment", side_effect=listing),
+        patch("survng.app.recording_process.index.fragmented_readable_seconds", side_effect=scan),
+    ):
+        row = q.recorder.open_recording("gate", q.start + 5, "live")
+    assert not q.saved()["playable"] and row is None
+
+
+def test_long_cut_header_retry_saturation_does_not_displace_oldest_job(long_cut):
+    q = long_cut
+    q.close()
+    q.metadata.return_value = ("", None)
+    q.recorder._resume_final_index(recover=False)
+    assert q.pending()
+    retries = q.recorder._missing_closed_headers
+    # Model a full queue without creating or probing 4095 other files.
+    retries.update({q.path.with_name(f"unavailable-{i}.mp4"): (1, i, 1, 1) for i in range(4095)})
+    other = q.path.with_name(q.path.name.replace("-000000321.mp4", "-000000320.mp4"))
+    other.write_bytes(b"video" * 500)
+    q.recorder._index_closed_recording("gate", "live", other)
+    assert len(retries) <= 4096
+    q.recorder._resume_final_index(recover=False)
+    assert not q.pending() and q.saved()["validated"]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_long_cut_unsupported_replay_preserves_only_the_same_file(long_cut, changed):
+    q = long_cut
+    q.close()
+    q.recorder._resume_final_index(recover=False)
+    assert q.saved()["duration_seconds"] == 11.992
+    if changed:
+        q.path.write_bytes(b"other" * 800)
+    q.probe.return_value = q.result("lead")
+    q.recorder._checkpoint_closed_recordings([("gate", "live", [q.path])])
+    q.recorder._resume_final_index(recover=False)
+    assert not q.pending() and q.saved()["validated"]
+    assert q.saved()["duration_seconds"] == (10 if changed else 11.992)
+    assert q.saved()["playback_duration_seconds"] == (None if changed else 11.992)
+
+
+def test_long_cut_saturated_retry_accepts_recovered_header_under_packet_guard(long_cut):
+    q = long_cut
+    q.close()
+    retries = q.recorder._missing_closed_headers
+    retries.update({q.path.with_name(f"unavailable-{i}.mp4"): (1, i, 1, 1) for i in range(4096)})
+    q.metadata.side_effect = [("", None), ("video", 11.992)]
+    q.recorder._resume_final_index(recover=False)
+    assert not q.pending() and q.saved()["end_epoch"] == q.start + 11.992
+    q.probe.assert_called_once()
+    assert "%+#4097" in q.probe.call_args.args[0]
+    assert len(retries) == 4096
+
+
+@pytest.mark.parametrize("owner", ["final", "historical"])
+@pytest.mark.parametrize("order", ["csv_first", "probe_first", "during_commit"])
+@pytest.mark.parametrize("evidence", ["missing_header", "unsupported", "measured"])
+def test_long_cut_delayed_csv_does_not_add_leading_gap_to_video(long_cut, owner, order, evidence):
+    q = long_cut
+    with patch.object(q.publisher, "drain_timings"):
+        q.close(duration=8.5, shift=1.4323)
+    assert q.saved()["duration_seconds"] == pytest.approx(9.9323, abs=.000001)
+    if evidence == "missing_header":
+        q.metadata.return_value = ("", None)
+    elif evidence == "unsupported":
+        q.probe.return_value = q.result("lead")
+    else:
+        # The real video ends ahead of the CSV boundary. It must win.
+        q.metadata.return_value = ("video", 8.25)
+    if order == "csv_first":
+        q.publisher.drain_timings()
+    if owner == "final":
+        q.recorder._checkpoint_closed_recordings([("gate", "live", [q.path])])
+        method = "_store_recording_rows"
+    else:
+        q.recorder.queue_recording_validation(q.raw)
+        method = "_update_generated_validation"
+    commit = getattr(q.recorder, method)
+
+    def finish(*args, **kwargs):
+        if order == "during_commit" and (owner == "historical" or kwargs.get("final_job") is not None):
+            q.publisher.drain_timings()
+        return commit(*args, **kwargs)
+
+    with patch.object(q.recorder, method, side_effect=finish):
+        for _ in range(3):
+            if owner == "final":
+                q.recorder._resume_final_index(recover=False)
+            else:
+                q.recorder._validate_index_batch()
+    assert not q.pending() and q.saved()["validated"]
+    if order == "probe_first":
+        q.publisher.drain_timings()
+    q.recorder._store_recording_rows("gate", "live", q.raw)
+    row = q.saved()
+    assert row["start_epoch"] == q.start + 1.4323
+    assert row["duration_seconds"] == (8.25 if evidence == "measured" else 8.5)
+    assert row["end_epoch"] == row["start_epoch"] + row["duration_seconds"]
+    assert row["end_epoch"] <= q.recorder.recording_start_epoch(q.publisher.published_paths[-1]) + .000001
+
+
 def _mixed_video_clock():
     # Reconstruct the observed clock bounds and composition-offset histogram.
     # The intervening DTS deltas are synthetic, not a saved camera stream.

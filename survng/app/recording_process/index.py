@@ -56,16 +56,19 @@ OPEN_SEGMENT_OVERRUN_SECONDS = 5.0
 # for a late segment open. A real outage this short cannot be told apart.
 RECORDING_INDEX_HOLE_SECONDS = 1.5
 _GENERATED_STEM = re.compile(r"[0-9]{8}-[0-9]{6}\.[0-9]{6}[+-][0-9]{4}-[0-9a-f]{32}-[0-9]{9,10}")
-# A bounded first-cut packet read, plus one sentinel to detect truncation.
-_FIRST_CUT_PACKET_LIMIT = 4096
+# A bounded closed-cut packet read, plus one sentinel to detect truncation.
+_CLOSED_CUT_PACKET_LIMIT = 4096
+_CLOSED_HEADER_RETRIES = 4096
 RECORDING_PATH_REBASE_BATCH_SIZE = 1000
 # Limit the end-time seek and its small sort to the recent edge. Historical
 # windows may have more data after them than before them.
 GRID_RECENT_SECONDS = 3600.0
 
 
-def _first_cut_packet_spans(payload: dict, lead: float, duration: float) -> tuple[float, float] | None:
-    """Return decode and presentation lengths only for a complete, reordered video.
+def _packet_spans(
+    payload: dict, lead: float, duration: float, *, ordered: bool,
+) -> tuple[float, float] | None:
+    """Check a complete packet clock before extending indexed coverage.
 
     stts and fragmented trun durations advance the decode clock. A composition
     offset can put the last displayed sample beyond that sum, and that sample
@@ -73,7 +76,7 @@ def _first_cut_packet_spans(payload: dict, lead: float, duration: float) -> tupl
     when the packet clock is unavailable or cannot be verified.
     """
     packets = payload["packets"]
-    if len(packets) > _FIRST_CUT_PACKET_LIMIT:
+    if len(packets) > _CLOSED_CUT_PACKET_LIMIT:
         return None
     try:
         numerator, scale = map(int, payload["streams"][0]["time_base"].split("/"))
@@ -86,6 +89,7 @@ def _first_cut_packet_spans(payload: dict, lead: float, duration: float) -> tupl
             pts, dts, ticks = packet["pts"], packet["dts"], packet["duration"]
             if (type(pts) is not int or type(dts) is not int or type(ticks) is not int
                     or ticks <= 0 or dts != next_dts or pts < first_pts
+                    or (ordered and pts - first_pts != dts - first_dts)
                     or "D" in packet["flags"] or "C" in packet["flags"]):
                 return None
             next_dts += ticks
@@ -102,9 +106,9 @@ def _first_cut_packet_spans(payload: dict, lead: float, duration: float) -> tupl
         presentation = (last_end - first_pts) / scale
     except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError):
         return None
-    # Only recover a missing presentation tail. Never shorten the measured
-    # video or infer a tail from the container, which can include audio.
-    if presentation <= decode or lead + presentation > duration + .001:
+    # For cut zero only recover a missing presentation tail. For an ordered
+    # overrun the two spans must coincide. Never count an audio tail.
+    if (not ordered and presentation <= decode) or lead + presentation > duration + .001:
         return None
     return decode, presentation
 
@@ -182,14 +186,15 @@ class RecordingIndexMixin:
         return connection
 
     def _init_recording_index(self) -> None:
-        # Only the active writer's first cut can answer an open-segment
-        # request. Both maps are protected by the recorder lock.
+        # Only the active writer's two newest paths can answer fragment
+        # requests. Keep independent verdicts when both are suspended.
         self._first_cut_results: dict[RecorderKey, tuple[Path, float, float]] = {}
-        self._missing_first_headers: dict[Path, tuple[int, int, int, int]] = {}
-        self._first_cut_writes = threading.Lock()
+        self._later_cut_results: dict[RecorderKey, dict[Path, tuple[Path, float, float]]] = {}
+        self._missing_closed_headers: dict[Path, tuple[int, int, int, int]] = {}
+        self._closed_cut_writes = threading.Lock()
         # At most one ordinary probe per path. Suspension revokes its right
         # to publish even when the same validation error repeats.
-        self._first_cut_validations: dict[Path, bool] = {}
+        self._closed_cut_validations: dict[Path, bool] = {}
         with schema_bootstrap(self.index_path), self._index_connection() as connection:
             preflight_schema(connection, "recordings")
             fresh = connection.execute(
@@ -1102,8 +1107,8 @@ class RecordingIndexMixin:
                            WHERE key=? AND rowid=?""", (key, job),
                     )
 
-    def _validate_first_cut(self, camera_id: str, source: str, path: Path, rowid: int) -> bool:
-        # A stalled first cut can pass the age and stable-mtime tests.
+    def _validate_generated_cut(self, camera_id: str, source: str, path: Path, rowid: int) -> bool:
+        # A stalled cut can pass the age and stable-mtime tests.
         # Ordinary validation lacks the final job's proof of closure.
         with self._lock:
             item = self.processes.get((camera_id, source))
@@ -1112,37 +1117,68 @@ class RecordingIndexMixin:
                 closed = getattr(item[2], "closed_starts", None)
                 if not isinstance(closed, deque) or not any(name == path for name, _ in list(closed)):
                     return False
-        with self._first_cut_writes:
-            if path in self._first_cut_validations:
+        with self._closed_cut_writes:
+            if path in self._closed_cut_validations:
                 return False
-            self._first_cut_validations[path] = True
+            self._closed_cut_validations[path] = True
         try:
             return self._index_closed_recording(camera_id, source, path, validation_rowid=rowid)
         finally:
-            with self._first_cut_writes:
-                del self._first_cut_validations[path]
+            with self._closed_cut_writes:
+                del self._closed_cut_validations[path]
 
     def _index_closed_recording(
         self, camera_id: str, source: str, path: Path, final_job: int | None = None, *, validation_rowid: int | None = None,
     ) -> bool:
         verdict = self._file_verdict(path)
         if verdict != "present":
+            if verdict == "confirmed_absent":
+                with self._lock:
+                    self._missing_closed_headers.pop(path, None)
             return verdict == "confirmed_absent"
         before = path.stat()
         rows = self._recording_rows_for_files(camera_id, source, [path], writer_closed=True)
         if not rows:
             return False
         origin = first_cut_epoch(path)
+        later = origin is None and _GENERATED_STEM.fullmatch(path.stem) is not None
+        previous = None
+        if (origin is not None or later) and final_job is not None:
+            # Discovery can make a provisional row before trailer completion.
+            # Allow that identity to be superseded, but never an intervening
+            # replacement or delete while reading packet data.
+            with self._index_connection() as connection:
+                previous = tuple(connection.execute(
+                    "SELECT rowid, size_bytes, modified_at FROM recordings WHERE path=?", (str(path),),
+                ).fetchone() or ())
         timing: dict[str, float] = {}
-        if origin is None:
-            duration, error = self._probe_recording(path)
+        limit = max(60.0, 3 * self.segment_seconds)
+        retried_header = False
+        if origin is not None or later:
+            fingerprint, video_seconds = mp4_playback_metadata(path, fresh=True)
+            if video_seconds is None or not 0 < video_seconds <= limit:
+                # A rotating backlog larger than the retry cache must not
+                # evict every first attempt before its second turn. If all
+                # slots are occupied, retry the header in this same probe,
+                # inside the same file identity and job fences.
+                with self._lock:
+                    retried_header = (
+                        len(self._missing_closed_headers) >= _CLOSED_HEADER_RETRIES
+                        and path not in self._missing_closed_headers
+                    )
+                if retried_header:
+                    fingerprint, video_seconds = mp4_playback_metadata(path, fresh=True)
         else:
+            fingerprint, video_seconds = mp4_playback_metadata(path)
+        overrun = later and video_seconds is not None and video_seconds > self.segment_seconds + 0.1
+        if origin is not None:
             duration, error = self._probe_recording(path, first_video=timing)
+        elif overrun:
+            duration, error = self._probe_recording(path, first_video=timing, ordered=True)
+        else:
+            duration, error = self._probe_recording(path)
         if error.startswith("probe failed: temporary"):
             return False
-        fingerprint, video_seconds = (
-            mp4_playback_metadata(path, fresh=True) if origin is not None else mp4_playback_metadata(path)
-        )
         after = path.stat()
         if (
             self._file_verdict(path) != "present"
@@ -1151,31 +1187,71 @@ class RecordingIndexMixin:
             or (rows[0]["size_bytes"], rows[0]["modified_at"]) != (after.st_size, after.st_mtime)
         ):
             return False
-        if origin is not None:
+        missing = (
+            not error and (origin is not None or (duration or 0) > self.segment_seconds + 0.1)
+            and (video_seconds is None or not 0 < video_seconds <= limit)
+        )
+        if origin is not None or later:
             # Header reads can fail without raising. Give an unchanged file
             # another fresh probe before retiring it as unplayable. Actual
             # storage outages and subprocess timeouts are retried above.
-            missing = not error and (video_seconds is None or not 0 < video_seconds <= max(60.0, 3 * self.segment_seconds))
             identity = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
             with self._lock:
-                last = self._missing_first_headers.pop(path, None)
-                if missing and last != identity:
-                    if len(self._missing_first_headers) >= 4096:
-                        self._missing_first_headers.pop(next(iter(self._missing_first_headers)))
-                    self._missing_first_headers[path] = identity
+                last = self._missing_closed_headers.pop(path, None)
+                if missing and last != identity and not retried_header:
+                    # If the last slot filled during I/O, rotate this job
+                    # once. Its next attempt can retry inline if needed.
+                    if len(self._missing_closed_headers) < _CLOSED_HEADER_RETRIES:
+                        self._missing_closed_headers[path] = identity
                     return False
-            if missing:
+            if missing and origin is not None:
                 error = "first video duration unavailable"
         # Keep an unplayable row for an empty/header-only MP4. Otherwise
         # ordinary on-demand discovery would recreate it as playable.
         row = rows[0]
+        if later and not error and duration is not None:
+            # The journal proves closure, not coverage. Extend only when
+            # the video header agrees with every consecutive packet. Neither
+            # the next filename nor a long audio track can supply the tail.
+            verified = video_seconds == timing.get("decode") and timing.get("lead") == 0
+            duration = min(duration, self.segment_seconds)
+            if missing or (overrun and not verified):
+                # A usable keyframe can validate an existing conservative
+                # span but cannot prove an extension. Commit the verdict
+                # through the normal guarded write, including for historical
+                # repair, so a provisional row does not monopolize the queue.
+                with self._index_connection() as connection:
+                    current = connection.execute(
+                        """SELECT playable, validated, duration_seconds, stream_fingerprint, size_bytes, modified_at
+                           FROM recordings WHERE path=?""", (str(path),),
+                    ).fetchone()
+                if current is None:
+                    if previous or validation_rowid is not None:
+                        return False
+                    # A tail checkpoint may still owe an ordinary discovery.
+                    return bool(self._store_recording_rows(
+                        camera_id, source, rows, final_job=final_job, previous=previous,
+                    ))
+                video_seconds = None
+                overrun = False
+                if not current["playable"]:
+                    error = "closed video coverage unavailable"
+                elif (current["validated"] and current["size_bytes"] == row["size_bytes"]
+                      and current["modified_at"] == row["modified_at"]):
+                    # A failed replay must not erase a prior measurement
+                    # or transfer that measurement to a replacement file.
+                    duration = current["duration_seconds"]
+                    fingerprint = current["stream_fingerprint"]
+                    overrun = duration > self.segment_seconds + 0.1
+                else:
+                    duration = min(duration, current["duration_seconds"])
         row.update(
             playable=not error and duration is not None, validated=True, health_error=error,
             stream_fingerprint=fingerprint, fingerprint_checked=True,
         )
         first_video = False
         if not error and duration is not None:
-            if video_seconds is not None and 0 < video_seconds <= max(60.0, 3 * self.segment_seconds):
+            if video_seconds is not None and 0 < video_seconds <= limit:
                 if origin is not None and "lead" in timing:
                     # The generated name marks the file origin. The first
                     # keyframe can follow audio, and the container duration
@@ -1183,43 +1259,53 @@ class RecordingIndexMixin:
                     row["start_epoch"] = origin + timing["lead"]
                     # Both spans are integer ticks divided by the track scale.
                     # Even a sub-microsecond difference can be a missing tick.
-                    if (video_seconds == timing.get("decode")
-                            and timing["presentation"] <= max(60.0, 3 * self.segment_seconds)):
+                    if video_seconds == timing.get("decode") and timing["presentation"] <= limit:
                         video_seconds = timing["presentation"]
-                    row["playback_duration_seconds"] = video_seconds
                     first_video = True
+                if later or first_video:
+                    row["playback_duration_seconds"] = video_seconds
                 duration = video_seconds
             row.update(duration_seconds=duration, end_epoch=row["start_epoch"] + duration)
-        if origin is None:
+        if origin is None and not later:
             self._store_recording_rows(camera_id, source, rows)
             return True
         # Serialize commit and publication with playback suspension. No
         # media probes or recorder lock while waiting for a database writer.
-        with self._first_cut_writes:
+        with self._closed_cut_writes:
             if validation_rowid is None:
                 if not self._store_recording_rows(
-                    camera_id, source, rows, closed_timing=first_video, final_job=final_job,
+                    camera_id, source, rows, closed_timing=first_video, final_job=final_job, previous=previous,
                 ):
                     return False
-            elif not self._first_cut_validations.get(path) or not self._update_first_cut_validation(
+            elif not self._closed_cut_validations.get(path) or not self._update_generated_validation(
                 camera_id, source, row, validation_rowid,
             ):
                 return False
-            self._cache_first_cut(path, row["start_epoch"], row["duration_seconds"] if first_video else 0.0)
+            if origin is not None:
+                self._cache_closed_cut(path, row["start_epoch"], row["duration_seconds"] if first_video else 0.0)
+            else:
+                # Ordinary playable cuts retain the legacy fragment lookup.
+                span = row["duration_seconds"] if overrun else None
+                self._cache_closed_cut(path, row["start_epoch"], span if row["playable"] else 0.0)
         return True
 
-    def _update_first_cut_validation(
+    def _update_generated_validation(
         self, camera_id: str, source: str, row: dict, validation_rowid: int,
     ) -> bool:
         # Unlike the final-index job, ordinary validation never owns an
         # insert. A concurrent delete, replacement or final probe wins.
-        duration = row.get("playback_duration_seconds")
+        duration = row["duration_seconds"] if row["playable"] else None
+        # A later filename is provisional. Preserve any CSV start that
+        # committed while the video was being probed. Without a video clock
+        # never grow a shorter CSV duration committed during the probe.
+        start = row["start_epoch"] if duration and first_cut_epoch(Path(row["path"])) is not None else None
+        span = "min(?,duration_seconds)" if duration and row.get("playback_duration_seconds") is None else "?"
         with self._index_connection() as connection:
             return bool(connection.execute(
-                """UPDATE recordings SET
+                f"""UPDATE recordings SET
                        start_epoch=coalesce(?,start_epoch),
-                       duration_seconds=coalesce(?,duration_seconds),
-                       end_epoch=coalesce(?,end_epoch),
+                       duration_seconds=coalesce({span},duration_seconds),
+                       end_epoch=coalesce(coalesce(?,start_epoch) + {span},end_epoch),
                        playback_duration_seconds=coalesce(?,playback_duration_seconds),
                        playable=?, validated=1, health_error=?,
                        stream_fingerprint=coalesce(nullif(?,''),stream_fingerprint), fingerprint_checked=1
@@ -1227,21 +1313,55 @@ class RecordingIndexMixin:
                      AND size_bytes=? AND modified_at=? AND validated=0
                      AND NOT EXISTS (SELECT 1 FROM recording_index_metadata WHERE key='final-index:' || recordings.path)
                 """, (
-                    row["start_epoch"] if duration else None, duration, row["end_epoch"] if duration else None,
-                    duration, row["playable"], row["health_error"], row["stream_fingerprint"],
+                    start, duration, start, duration,
+                    row.get("playback_duration_seconds"), row["playable"], row["health_error"], row["stream_fingerprint"],
                     validation_rowid, row["path"], camera_id, source, row["size_bytes"], row["modified_at"],
                 ),
             ).rowcount)
 
-    def _cache_first_cut(self, path: Path, start: float, duration: float) -> None:
-        # Zero duration suppresses both provisional playback and the legacy
-        # gap bridge until this same active generation passes revalidation.
+    def _cache_closed_cut(self, path: Path, start: float, duration: float | None) -> None:
+        # Zero suppresses playback and the gap bridge. None releases a
+        # suspension when the ordinary fragment clock is again appropriate.
         with self._lock:
             for key, item in self.processes.items():
                 published = getattr(item[2], "published_paths", None)
-                if isinstance(published, deque) and path in list(published)[-2:]:
-                    self._first_cut_results[key] = (path, start, duration)
-                    break
+                recent = list(published)[-2:] if isinstance(published, deque) else []
+                if path not in recent:
+                    continue
+                if path.name.endswith("-000000000.mp4"):
+                    self._first_cut_results[key] = (path, start, duration or 0.0)
+                    return
+                results = self._later_cut_results.setdefault(key, {})
+                for stale in results.keys() - set(recent):
+                    del results[stale]
+                if duration is None:
+                    results.pop(path, None)
+                else:
+                    # The published name predates the CSV start correction.
+                    # Match by path even if a successor has also closed.
+                    closed = getattr(item[2], "closed_starts", None)
+                    if duration and isinstance(closed, deque):
+                        for name, corrected in list(closed):
+                            if path == name and abs(corrected - start) > 0.100001:
+                                start = corrected
+                    results[path] = (path, start, duration)
+                return
+
+    def _closed_cut_result_locked(self, key: RecorderKey, path: Path) -> tuple[Path, float, float] | None:
+        first = self._first_cut_results.get(key)
+        if first and first[0] == path:
+            return first
+        return self._later_cut_results.get(key, {}).get(path)
+
+    def _current_fragment_locked(self, key: RecorderKey, path: Path, generation: int) -> bool:
+        if key not in self._fragmented_keys or self._recorder_generation.get(key, 0) != generation:
+            return False
+        item = self.processes.get(key)
+        if item is None:
+            return False
+        # Rollover within one generation also retires old cached verdicts.
+        published = getattr(item[2], "published_paths", None)
+        return not isinstance(published, deque) or path in list(published)[-2:]
 
     def refresh_recording_edge(
         self,
@@ -1393,6 +1513,15 @@ class RecordingIndexMixin:
             # the timing marker. Its pending key also fences retention.
             self._checkpoint_closed_recordings([(camera_id, source, [path])])
             return
+        overrun = duration > self.segment_seconds + 0.1 and _GENERATED_STEM.fullmatch(path.stem) is not None
+        if overrun:
+            opened = self.recording_start_epoch(path)
+            if opened is not None and abs(start - opened) <= 0.100001:
+                self._checkpoint_closed_recordings([(camera_id, source, [path])])
+                return
+            # Correct the start independently. The packet probe owns any
+            # extension beyond the configured cut length.
+            duration = self.segment_seconds
         verdict = self._file_verdict(path)
         if verdict == "confirmed_absent":
             # Retention may already have removed both the file and index row.
@@ -1413,13 +1542,15 @@ class RecordingIndexMixin:
             saved = connection.execute(
                 """SELECT 1 FROM recordings WHERE path = ? AND camera_id = ? AND source = ?
                    AND size_bytes = ? AND modified_at = ? AND start_epoch = ?
-                   AND (duration_seconds = ? OR (validated = 1 AND playable = 1)
-                        OR (playable = 0 AND playback_duration_seconds = duration_seconds))
+                   AND (duration_seconds = ? OR ((validated = 1 OR playable = 0)
+                        AND playback_duration_seconds = duration_seconds))
                    AND end_epoch = start_epoch + duration_seconds""",
                 (str(path), camera_id, source, rows[0]["size_bytes"], rows[0]["modified_at"], start, duration),
             ).fetchone()
         if not saved:
             raise OSError("recording timing update unconfirmed")
+        if overrun:
+            self._checkpoint_closed_recordings([(camera_id, source, [path])])
 
     def _drain_segment_timings(self) -> None:
         # Never hold the recorder lock across storage or database access.
@@ -1437,7 +1568,7 @@ class RecordingIndexMixin:
 
     def _store_recording_rows(
         self, camera_id: str, source: str, rows: list[dict], validate_new: bool = False, *, closed_timing: bool = False,
-        final_job: int | None = None,
+        final_job: int | None = None, previous: tuple | None = None,
     ) -> int:
         if not rows:
             return 0
@@ -1479,6 +1610,14 @@ class RecordingIndexMixin:
             assert len(rows) == 1
             inputs = f"SELECT {fields} FROM recording_index_metadata WHERE rowid=? AND key=?"
             job = (final_job, "final-index:" + rows[0]["path"])
+            if previous is not None:
+                if previous:
+                    inputs += (" AND EXISTS (SELECT 1 FROM recordings WHERE path=? AND camera_id=? AND source=?"
+                               " AND rowid=? AND size_bytes=? AND modified_at=?)")
+                    job += (rows[0]["path"], camera_id, source, *previous)
+                else:
+                    inputs += " AND NOT EXISTS (SELECT 1 FROM recordings WHERE path=?)"
+                    job += (rows[0]["path"],)
         values = [
             (
                 row["path"], camera_id, source, row["name"], row["size_bytes"], row["modified_at"],
@@ -1488,7 +1627,7 @@ class RecordingIndexMixin:
                 str(row.get("stream_fingerprint") or ""),
                 1 if row.get("fingerprint_checked", False) else 0,
                 str(row.get("location_id") or "default"),
-                row.get("playback_duration_seconds") if closed_timing else None,
+                row.get("playback_duration_seconds") if closed_timing or final_job is not None else None,
                 *job,
                 closed_timing, closed_timing, closed_timing,
                 None, None,  # compare-and-swap only after a verified identity change
@@ -1503,6 +1642,16 @@ class RecordingIndexMixin:
             (recordings.validated = 1 AND recordings.playable = 1)
             OR (recordings.playable = 0 AND recordings.playback_duration_seconds = recordings.duration_seconds)
         )"""
+        if closed_timing:
+            # Keyframe validation alone can preserve a provisional span
+            # through discovery. Only measured video outranks a later CSV
+            # correction, including while that measurement is suspended.
+            measured += " AND recordings.playback_duration_seconds = recordings.duration_seconds"
+        span = "excluded.duration_seconds"
+        if final_job is not None and rows[0].get("playback_duration_seconds") is None:
+            # The correction can also win the race to this write. Clamp
+            # both duration and end against its span in the same statement.
+            span = "min(recordings.duration_seconds,excluded.duration_seconds)"
         failed_replay = f"excluded.validated = 1 AND excluded.playable = 0 AND {same_file}"
         upsert = f"""
                 INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, start_epoch,
@@ -1517,7 +1666,7 @@ class RecordingIndexMixin:
                     start_epoch=CASE WHEN ? THEN excluded.start_epoch ELSE recordings.start_epoch END,
                     duration_seconds=CASE
                         WHEN {failed_replay} THEN recordings.duration_seconds
-                        WHEN excluded.validated = 1 THEN excluded.duration_seconds
+                        WHEN excluded.validated = 1 THEN {span}
                         WHEN {measured} THEN recordings.duration_seconds
                         WHEN ? OR recordings.start_epoch = excluded.start_epoch THEN excluded.duration_seconds
                         ELSE recordings.duration_seconds END,
@@ -1526,7 +1675,7 @@ class RecordingIndexMixin:
                         WHEN ? THEN excluded.start_epoch + CASE
                             WHEN excluded.validated = 0 AND {measured}
                             THEN recordings.duration_seconds ELSE excluded.duration_seconds END
-                        WHEN excluded.validated = 1 THEN recordings.start_epoch + excluded.duration_seconds
+                        WHEN excluded.validated = 1 THEN recordings.start_epoch + {span}
                         WHEN recordings.start_epoch != excluded.start_epoch OR ({measured})
                         THEN recordings.end_epoch ELSE excluded.end_epoch END,
                     playback_duration_seconds=CASE
@@ -2254,7 +2403,7 @@ class RecordingIndexMixin:
                         self._validation_pending.append(path_value)
                         self._validation_pending_set.add(path_value)
                 continue
-            if first_cut_epoch(path) is not None:
+            if _GENERATED_STEM.fullmatch(path.stem):
                 # A validation queued before finalization may now be stale.
                 # Leave pending jobs to their durable owner. Otherwise use
                 # exactly the same video PTS, header and identity checks.
@@ -2266,7 +2415,7 @@ class RecordingIndexMixin:
                         """, (path_value,),
                     ).fetchone()
                 if pending is not None:
-                    if not pending[3] and self._validate_first_cut(pending[1], pending[2], path, pending[0]):
+                    if not pending[3] and self._validate_generated_cut(pending[1], pending[2], path, pending[0]):
                         validated += 1
                     else:
                         # Suspension may follow the final worker's commit
@@ -2323,10 +2472,10 @@ class RecordingIndexMixin:
         }
 
     def _probe_recording(
-        self, path: Path, *, first_video: dict[str, float] | None = None,
+        self, path: Path, *, first_video: dict[str, float] | None = None, ordered: bool = False,
     ) -> tuple[float | None, str]:
         ffprobe = str(Path(self.ffmpeg_path).with_name("ffprobe")) if Path(self.ffmpeg_path).name == "ffmpeg" else "ffprobe"
-        count = 1 if first_video is None else _FIRST_CUT_PACKET_LIMIT + 1
+        count = 1 if first_video is None else _CLOSED_CUT_PACKET_LIMIT + 1
         entries = "format=duration,start_time:packet=flags,pts_time"
         if first_video is not None:
             entries += ",pts,dts,duration:stream=time_base"
@@ -2363,7 +2512,7 @@ class RecordingIndexMixin:
             if "D" in flags or not -0.000001 <= lead < duration:
                 return None, "invalid first video presentation time"
             first_video["lead"] = max(0.0, lead)
-            spans = _first_cut_packet_spans(payload, first_video["lead"], duration)
+            spans = _packet_spans(payload, first_video["lead"], duration, ordered=ordered)
             if spans is not None:
                 first_video["decode"], first_video["presentation"] = spans
         return duration, ""
@@ -2371,13 +2520,14 @@ class RecordingIndexMixin:
     def schedule_revalidation(self, path: Path, error: str) -> None:
         path_value = str(path)
         origin = first_cut_epoch(path)
-        with self._first_cut_writes if origin is not None else nullcontext():
+        generated = _GENERATED_STEM.fullmatch(path.stem)
+        with self._closed_cut_writes if generated else nullcontext():
             with self._index_connection() as connection:
                 connection.execute(
                     "UPDATE recordings SET playable = 0, health_error = ?, validated = 0 WHERE path = ?",
                     (str(error)[-500:], path_value),
                 )
-                if origin is not None:
+                if generated:
                     # Move an in-flight final probe to the back of the queue
                     # atomically with suspension. Allocate its new rowid while
                     # the old one still exists, even for a single pending job.
@@ -2386,10 +2536,10 @@ class RecordingIndexMixin:
                            SET rowid=(SELECT max(rowid)+1 FROM recording_index_metadata)
                            WHERE key=?""", ("final-index:" + path_value,),
                     )
-            if origin is not None:
-                if path in self._first_cut_validations:
-                    self._first_cut_validations[path] = False
-                self._cache_first_cut(path, origin, 0.0)
+            if path in self._closed_cut_validations:
+                self._closed_cut_validations[path] = False
+            if generated:
+                self._cache_closed_cut(path, origin or self.recording_start_epoch(path) or 0.0, 0.0)
         with self._validation_lock:
             if path_value not in self._validation_pending_set:
                 self._validation_pending.append(path_value)
@@ -2533,34 +2683,34 @@ class RecordingIndexMixin:
             selected = previous[0]
         else:
             return None
-        # The successor's link can lag behind the first closed-file probe.
-        # Check both the newest and the previous file, including a probe
-        # completed while scanning fragments or bridging to the next cut.
-        first = selected.name.endswith("-000000000.mp4")
-        if first:
-            with self._lock:
-                measured = self._first_cut_results.get(key)
-            if measured is not None and measured[0] == selected:
-                return self._measured_first_row(key, epoch, measured)
+        # The successor's link can lag behind a closed-file probe. Recheck
+        # the selected file and any bridge destination after fragment I/O.
+        with self._lock:
+            if not self._current_fragment_locked(key, selected, generation):
+                return None
+            measured = self._closed_cut_result_locked(key, selected)
+        if measured is not None:
+            return self._measured_cut_row(key, epoch, measured)
         row = self._read_open_recording(key, epoch, path, start_epoch, previous)
-        if first:
-            with self._lock:
-                if key not in self._fragmented_keys or self._recorder_generation.get(key, 0) != generation:
-                    return None
-                measured = self._first_cut_results.get(key)
-            if measured is not None and measured[0] == selected:
-                return self._measured_first_row(key, epoch, measured)
+        with self._lock:
+            if not self._current_fragment_locked(key, selected, generation):
+                return None
+            measured = self._closed_cut_result_locked(key, selected)
+            if measured is None and row and "covers_from" in row and path is not None:
+                measured = self._closed_cut_result_locked(key, path)
+        if measured is not None:
+            return self._measured_cut_row(key, epoch, measured)
         return row
 
     @staticmethod
-    def _measured_first_row(key: RecorderKey, epoch: float, measured: tuple[Path, float, float]) -> dict | None:
+    def _measured_cut_row(key: RecorderKey, epoch: float, measured: tuple[Path, float, float]) -> dict | None:
         # A confirmed interval owns neither the audio lead nor a gap to
         # the next cut. A suspended interval has zero duration.
-        first, start, duration = measured
+        path, start, duration = measured
         if not start <= epoch < start + duration:
             return None
         return {
-            "path": str(first), "name": first.name, "source": key[1],
+            "path": str(path), "name": path.name, "source": key[1],
             "start_epoch": start, "end_epoch": start + duration,
             "duration_seconds": duration, "open": False,
         }

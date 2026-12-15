@@ -201,6 +201,7 @@ class Recorder(RecordingIndexMixin):
                     queue=lambda paths: self._queue_closed_recordings(camera_id, source, paths),
                     active=active,
                     drain=drain,
+                    segment_seconds=self.segment_seconds,
                     correct=lambda *args: self._store_segment_timing(camera_id, source, *args),
                 )
                 if retry:
@@ -322,6 +323,8 @@ class Recorder(RecordingIndexMixin):
                     self._open_segments.pop(key, None)
                     self._previous_segments.pop(key, None)
                     self._closed_segment_lengths.pop(key, None)
+                    self._first_cut_results.pop(key, None)
+                    self._later_cut_results.pop(key, None)
                     self._open_segment_scans.pop(key, None)
                     self._recorder_started_at[key] = spawned_at
                     self._recorder_generation[key] = self._recorder_generation.get(key, 0) + 1

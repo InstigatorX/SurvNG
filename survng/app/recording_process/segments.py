@@ -87,6 +87,7 @@ class SegmentPublisher:
         self.header = f"SurvNG segments v1 {self.generation}\n".encode()
         self.published_paths: deque[Path] = deque(maxlen=64)
         self.correct: Callable[[Path, float, float], None] | None = None
+        self.segment_seconds: float | None = None
         self.closed_starts: deque[tuple[Path, float]] = deque(maxlen=2)
         self.timing_ready = threading.Event()
         self.timing_lock = threading.Lock()
@@ -158,6 +159,7 @@ class SegmentPublisher:
         queue: Callable[[list[Path]], None],
         active: Path | None = None,
         correct: Callable[[Path, float, float], None] | None = None,
+        segment_seconds: float | None = None,
         drain: bool = True,
     ) -> bool:
         retry = False
@@ -171,6 +173,7 @@ class SegmentPublisher:
                     continue
                 old = cls(directory, create=False)
                 old.correct = correct
+                old.segment_seconds = segment_seconds
             except BlockingIOError:
                 retry = True
                 continue
@@ -273,7 +276,10 @@ class SegmentPublisher:
             return
         # The muxer's first CSV start can be zero even when audio precedes
         # the first video keyframe. Queue one closed-file probe per generation.
-        if sequence and abs(start - provisional) <= 0.1:
+        # A late keyframe can lengthen a cut even if it started on time.
+        # Retain proof of closure for the bounded video probe in that case.
+        if (sequence and abs(start - provisional) <= 0.1
+                and (self.segment_seconds is None or end - start <= self.segment_seconds + 0.1)):
             return
         path = self._destination(sequence, provisional)
         epoch = self._epoch(sequence, start)
@@ -567,6 +573,7 @@ class SegmentPublisher:
         self, process: subprocess.Popen, stop: threading.Event, seconds: float,
         queue: Callable[[list[Path]], None], defer: Callable[[], None],
     ) -> None:
+        self.segment_seconds = seconds
         last_error = -math.inf
         try:
             while True:
