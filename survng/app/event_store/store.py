@@ -26,7 +26,7 @@ from ..main_database import (
 )
 from ..media_storage import MediaStorageRegistry, path_presence
 from ..recording_ownership import recording_locks
-from .recording_links import RETRYABLE_REASONS, RecordingLinks
+from .recording_links import RecordingLinks
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..object_motion import tracking_motion_promotions
 from ..schema_bootstrap import schema_bootstrap
@@ -578,55 +578,14 @@ class EventStore(
 
     @contextmanager
     def _recording_write(
-        self, path: str, objects: Any, extra: Iterable[str] = (),
+        self, path: str, objects: Any,
     ) -> Iterator[MainDatabaseConnection]:
         # Reserve before the probe, and keep ownership through SQLite commit
         # or rollback. Never take the event mutex while waiting for storage.
-        with self._recordings.reserve(self._snapshot_gate(), path, objects, extra) as verdicts:
+        with self._recordings.reserve(self._snapshot_gate(), path, objects) as verdicts:
             with self._lock, self._connect() as conn:
                 conn.recording_verdicts = verdicts
                 yield conn
-
-    def retry_recording_links(self, *, after: int = 0, limit: int = 16) -> tuple[int, int | None]:
-        """Offer one page of temporarily refused recording links again.
-
-        A link refused while its storage was busy, unavailable or unknown is
-        otherwise retried only if a writer happens to offer the same path
-        again. Each attempt takes a fresh reservation and follows the same
-        rules as that offer. Returns the number of links attached and the
-        cursor for the next page, or None after the last page.
-        """
-        marks = ",".join("?" for _ in RETRYABLE_REASONS)
-        with self._connect() as conn:
-            page = conn.execute(
-                "select rowid, event_id, acquired_id, scene_id, attempted_path "
-                f"from recording_attachment_issues where rowid>? and reason in ({marks}) "
-                "order by rowid limit ?", (int(after), *RETRYABLE_REASONS, int(limit)),
-            ).fetchall()
-        if not page:
-            return 0, None
-        attached = 0
-        with self._recording_write("", None, [row["attempted_path"] for row in page]) as conn:
-            conn.execute("begin immediate")
-            for issue in page:
-                owner = next(key for key in ("event_id", "acquired_id", "scene_id") if issue[key] is not None)
-                if self._recordings.retry(conn, owner, issue[owner]):
-                    attached += 1
-                    if owner == "event_id":
-                        # The projection is unchanged. Clients only need
-                        # to learn that the incident has its clip again.
-                        row = conn.execute("select * from events where id=?", (issue[owner],)).fetchone()
-                        self._evidence_outbox(
-                            conn, row, "incident_metadata_updated", reason="recording_attached", notify=False,
-                        )
-                elif self._recordings.reason(conn, issue["attempted_path"]) == "confirmed_absent":
-                    # The recording is gone for good. Stop offering it.
-                    conn.execute(
-                        f"update recording_attachment_issues set reason='confirmed_absent' "
-                        f"where {owner}=? and attempted_path=? and reason in ({marks})",
-                        (issue[owner], issue["attempted_path"], *RETRYABLE_REASONS),
-                    )
-        return attached, (int(page[-1]["rowid"]) if len(page) == int(limit) else None)
 
     def protected_recording_paths(self) -> set[str]:
         """Return continuous segments still referenced by incident history."""

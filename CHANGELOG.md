@@ -1,13 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Refining an incident's detections or cover no longer drops the recording
-  link from its acquired evidence. Links dropped this way are restored the
-  next time the incident is updated.
-- A recording link refused while storage was busy or unavailable is offered
-  again by the daily database maintenance run.
-
 ## SurvNG v3.0
 
 Released as `v3.0.0`.

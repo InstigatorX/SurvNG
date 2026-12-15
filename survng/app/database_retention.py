@@ -64,8 +64,6 @@ ACQUISITION_SCAN_ROWS = 1000
 # entire run of old audits is linked and none qualify for deletion.
 MOTION_AUDIT_SCAN_ROWS = 500
 BATCH_PAUSE_SECONDS = 0.05
-# Each page reserves its recordings and holds the shared writer once.
-RECORDING_LINK_BATCH_ROWS = 16
 STEPS = (
     "candidate_jobs",
     "activity_decisions",
@@ -389,8 +387,6 @@ class DatabaseRetention:
             self._acquired_samples(steps["acquired_samples"], cutoffs, dry)
             self._acquired_observations(steps["acquired_observations"], cutoffs, dry)
             self._motion_audits(result, cutoffs, dry)
-            if not dry:
-                result["recording_links_reattached"] = self._retry_recording_links()
         except _Stopped:
             result["interrupted"] = True
         finally:
@@ -415,29 +411,6 @@ class DatabaseRetention:
             "database retention %s: %s", "dry run" if dry else "run", result["steps"],
         )
         return result
-
-    def _retry_recording_links(self) -> int:
-        """Offer recording links refused during a storage fault once more.
-
-        Nothing is deleted here. The daily run is simply the one periodic
-        pass over the main store, and a refused link has no other retry.
-        """
-        retry = getattr(self._events, "retry_recording_links", None)
-        if retry is None:
-            return 0
-        attached = 0
-        after: int | None = 0
-        try:
-            while after is not None:
-                self._check_stop()
-                count, after = retry(after=after, limit=RECORDING_LINK_BATCH_ROWS)
-                attached += count
-                if self._pause_seconds:
-                    self._stop.wait(self._pause_seconds)
-        except (sqlite3.Error, OSError) as error:
-            # The pruning above has finished. The next run offers them again.
-            LOGGER.warning("database retention could not retry recording links (%s)", type(error).__name__)
-        return attached
 
     # ---------------------------------------------------------------- rules
     @staticmethod
