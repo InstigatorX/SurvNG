@@ -13954,6 +13954,29 @@ video.recording-startup-pending {
   cursor: inherit;
 }
 
+/* Zoom on an incident recording from an ordinary camera (MediaZoom). The
+   surface takes the gestures; the player's videos share one transform set on
+   their parent. */
+.media-zoom-surface {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  touch-action: none;
+}
+
+.media-zoom-surface.zoomed {
+  cursor: grab;
+}
+
+.media-zoom-surface.zoomed:active {
+  cursor: grabbing;
+}
+
+:has(> .media-zoom-surface) > video {
+  transform: var(--media-zoom, none);
+  transform-origin: 50% 50%;
+}
+
 /* Timeline: above the player's control bar (its height is measured). */
 .recording-hero-media .fisheye-view-controls {
   bottom: calc(var(--timeline-controls-cover, 0px) + 8px);

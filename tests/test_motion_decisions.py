@@ -819,6 +819,31 @@ def test_a_region_rejection_below_the_threshold_still_skips_the_detector() -> No
     assert published["suppression_verification_candidate"] is False
 
 
+@pytest.mark.parametrize(("topic", "reason", "verify"), [
+    ("onvif/motion", "persistent_scene_motion", True),
+    ("onvif/motion", "stationary_region", False),
+    ("adaptive/motion", "persistent_scene_motion", False),
+])
+def test_pending_verification_on_retry_is_specific_to_generic_persistent_motion(
+    topic, reason, verify,
+) -> None:
+    result = _region_rejection(0.2) if reason == "stationary_region" else MotionQualificationResult(
+        False, 0.5, 0.48, reason, 4,
+        {"motion_progress": 0.2, "direction_consistency": 0.3, "containment_radius": 0.02},
+    )
+    orchestrator, trigger, incidents, _ = _camera_batch_orchestrator(
+        result, decision_id="retry", mode="adaptive", rate=0.0,
+    )
+    trigger.topic = topic
+    trigger.retry_count = 1
+    trigger.retry_qualification_result = result
+    trigger.retry_diagnostics = {"continuous_initially_pending": True}
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    assert incidents.process.called is verify
+
+
 def test_an_adaptive_only_region_rejection_keeps_the_sampled_check() -> None:
     result = _region_rejection(0.71)
     orchestrator, _trigger, incidents, state = _camera_batch_orchestrator(

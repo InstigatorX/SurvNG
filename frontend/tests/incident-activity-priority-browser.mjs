@@ -68,6 +68,19 @@ try {
     return route.fulfill({ json: {} });
   });
 
+  const priorities = page.getByRole("group", { name: "Priority filter" });
+  const level = (name) => priorities.getByRole("button", { name, exact: true });
+  const selected = () => priorities.getByRole("button", { pressed: true }).allTextContents();
+  const feed = (priority) => page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return url.pathname === "/api/incidents/feed" && url.searchParams.get("priority") === priority;
+  });
+  await Promise.all([feed("normal,high"), page.goto("https://survng.test/live")]);
+  await page.locator(".live-activity-filters summary").click();
+  assert.deepEqual(await selected(), ["Normal", "High"]);
+  await Promise.all([feed(null), level("Low").click()]);
+  await Promise.all([feed("low,high"), level("Normal").click()]);
+  assert.deepEqual(await selected(), ["Low", "High"]);
   await page.goto(`https://survng.test/incidents/${incident.id}`);
   await page.getByRole("button", { name: "Explain high priority" }).click();
   let dialog = page.getByRole("dialog");
@@ -96,7 +109,11 @@ try {
       const url = new URL(response.url());
       return url.pathname === path && url.searchParams.get("priority") === "high";
     })));
-  await page.getByRole("group", { name: "Priority filter" }).getByRole("button", { name: "High" }).click();
+  await priorities.waitFor();
+  assert.deepEqual(await selected(), ["Low", "Normal", "High"]);
+  await level("Low").click();
+  assert.deepEqual(await selected(), ["Normal", "High"]);
+  await level("Normal").click();
   await filtered;
   const query = page.getByLabel("Describe incidents to find");
   await query.fill("car pulling into the driveway");
@@ -107,6 +124,8 @@ try {
   assert.equal(membershipQuery.get("review"), "unreviewed");
   assert.equal(await page.locator("#incident-results").getByRole("button", { name: "Explain high priority" }).count(), 1);
   await page.getByRole("button", { name: "Reset semantic incident search" }).click();
+  await level("High").click();
+  assert.deepEqual(await selected(), ["Low", "Normal"]);
   await page.getByRole("button", { name: "Priority rules", exact: true }).click();
   await dialog.getByRole("button", { name: "Edit", exact: true }).click();
   await dialog.getByLabel("Priority", { exact: true }).selectOption("low");

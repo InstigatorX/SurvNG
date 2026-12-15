@@ -1,3 +1,4 @@
+import { PriorityFilter } from "../incidents/PriorityFilter.jsx";
 import { WeatherTile } from "./WeatherTile.jsx";
 import { CameraDensityControl, CameraLayoutModeControl } from "../shared/CameraLayoutControls.jsx";
 import { liveItemsWithWeather } from "../weather.mjs";
@@ -863,6 +864,7 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
   const [eventFilter, setEventFilter] = useState("object");
   const [incidentCameraFilter, setIncidentCameraFilter] = useState("all");
   const [incidentObjectFilter, setIncidentObjectFilter] = useState("all");
+  const [priorityFilter, setPriorityFilter] = useState("normal,high");
   const [incidentZoneFilter, setIncidentZoneFilter] = useState("all");
   const [cameraOrder] = useStoredState("survng.liveCameraOrder.v1", "[]");
   const [liveLayoutMode, setLiveLayoutMode] = useStoredState("survng.liveLayoutMode.v1", "auto");
@@ -1104,7 +1106,7 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
   const clampedIncidentPage = incidentPage;
   const pagedIncidents = galleryIncidents;
   const activityQuickFilter = liveActivityQuickFilter(eventFilter, incidentObjectFilter);
-  const advancedActivityFilterCount = [incidentCameraFilter, incidentZoneFilter].filter((value) => value !== "all").length
+  const advancedActivityFilterCount = [incidentCameraFilter, incidentZoneFilter, priorityFilter].filter((value) => value !== "all").length
     + (activityQuickFilter === "custom" && incidentObjectFilter !== "all" ? 1 : 0);
 
   useEffect(() => {
@@ -1118,9 +1120,10 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
         camera: incidentCameraFilter,
         object: incidentObjectFilter,
         zone: incidentZoneFilter,
+        priority: priorityFilter,
       },
     });
-  }, [eventFilter, expandedCamera?.id, focusedIncident?.camera_id, focusedIncident?.id, focusedIncident?.representative_event_id, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, onAssistantContextChange, selectedEvent?.camera_id, selectedEvent?.id, selectedEvent?.representative_event_id]);
+  }, [eventFilter, expandedCamera?.id, focusedIncident?.camera_id, focusedIncident?.id, focusedIncident?.representative_event_id, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, priorityFilter, onAssistantContextChange, selectedEvent?.camera_id, selectedEvent?.id, selectedEvent?.representative_event_id]);
 
   useEffect(() => {
     clearLegacyIncidentFilterStorage();
@@ -1422,7 +1425,7 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
     setIncidentPage(0);
     setExpandedIncidentId(null);
     setRetainedFocusedIncident(null);
-  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter]);
+  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, priorityFilter]);
 
   useEffect(() => {
     incidentFeedCacheRef.current.clear();
@@ -1484,6 +1487,7 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
       if (incidentCameraFilter !== "all") query.set("camera_id", incidentCameraFilter);
       if (incidentObjectFilter !== "all") query.set("object_label", incidentObjectFilter);
       if (incidentZoneFilter !== "all") query.set("zone", encodeIncidentFilterValue(incidentZoneFilter));
+      if (priorityFilter !== "all") query.set("priority", priorityFilter);
       return query.toString();
     }
     async function loadIncidentFeed() {
@@ -1518,7 +1522,7 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
     return () => {
       cancelled = true;
     };
-  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, incidentPage, incidentsPerPage, incidentRefreshToken, mobileLiveView]);
+  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, priorityFilter, incidentPage, incidentsPerPage, incidentRefreshToken, mobileLiveView]);
 
   useEffect(() => {
     if (!focusedSummary || !focusedDetailQuery || incidentDetails[focusedDetailQuery]) return;
@@ -1663,6 +1667,7 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
           <summary><SlidersHorizontal size={14} /> Advanced filters{advancedActivityFilterCount ? ` (${advancedActivityFilterCount})` : ""}</summary>
           <div className="event-filter incident-filter-panel" aria-label="Incident filters">
             <div className="incident-filter-selects">
+              <PriorityFilter value={priorityFilter} onChange={setPriorityFilter} />
               <label>
                 <span>Camera</span>
                 <select value={incidentCameraFilter} onChange={(event) => setIncidentCameraFilter(event.target.value)}>

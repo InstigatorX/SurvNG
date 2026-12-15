@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from multiprocessing import resource_tracker
 from pathlib import Path
@@ -285,6 +286,28 @@ class InferenceSupervisorTest(unittest.TestCase):
         first_request.assert_called_once()
         second_request.assert_called_once()
 
+    def test_one_loaded_peer_keeps_enabled_pool_usable_for_each_backend(self) -> None:
+        supervisor = InferenceSupervisor(DetectorConfig(
+            enabled=True, model_path="model.xml", object_worker_count=2,
+        ))
+        self.addCleanup(supervisor.stop)
+        unloaded, healthy = supervisor._object_workers
+        alive = Mock()
+        alive.is_alive.return_value = True
+        with patch.object(unloaded, "_process", alive), patch.object(healthy, "_process", alive):
+            for key in ("openvino_loaded", "opencv_loaded", "coreml_loaded"):
+                with self.subTest(backend=key), patch.dict(healthy._status, {key: True}):
+                    self.assertTrue(supervisor.start())
+                    self.assertTrue(supervisor.workload_status()["accepting"])
+
+    def test_transport_failure_still_closes_all_device_admission(self) -> None:
+        with patch.object(self.supervisor._object, "start", return_value=False):
+            self.assertFalse(self.supervisor.start())
+        self.assertFalse(self.supervisor.workload_status()["accepting"])
+        with patch.object(self.supervisor._object, "request") as request:
+            self.assertTrue(self.supervisor.probe_devices()["error"])
+            request.assert_not_called()
+
     def test_empty_detection_is_success_without_failover(self) -> None:
         supervisor = InferenceSupervisor(DetectorConfig(enabled=False, object_worker_count=2))
         self.addCleanup(supervisor.stop)
@@ -316,6 +339,251 @@ class InferenceSupervisorTest(unittest.TestCase):
             background.request.call_args.kwargs["workload"],
             InferenceWorkload.TRACKING,
         )
+
+    def _wait_for_optional_queue(self, supervisor, pending, depth: int) -> None:
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            if pending.done():
+                self.fail(f"unexpected early completion: {pending.result()}")
+            if supervisor.workload_status().get("optional_object_queue", {}).get("waiting") == depth:
+                return
+            time.sleep(0.001)
+        self.fail("optional request did not join the queue")
+
+    def test_optional_object_bursts_drain_in_order_after_incident_priority(self) -> None:
+        supervisor = InferenceSupervisor(DetectorConfig(object_worker_count=2))
+        self.addCleanup(supervisor.stop)
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        sent = []
+        running = threading.Event()
+        release = threading.Event()
+
+        def detect(_operation, *, frame, **kwargs):
+            sent.append(int(frame[0, 0, 0]))
+            if len(sent) == 1:
+                running.set()
+                self.assertTrue(release.wait(3))
+            return []
+
+        for worker in supervisor._object_workers:
+            worker.request = Mock(side_effect=detect)
+        for incident in (False, True):
+            with self.subTest(incident=incident), ThreadPoolExecutor(max_workers=4) as pool:
+                sent.clear()
+                running.clear()
+                release.clear()
+                first = pool.submit(supervisor.detect_tracking, frame)
+                try:
+                    self.assertTrue(running.wait(1))
+                    second = pool.submit(supervisor.detect_enrichment, frame + 1)
+                    self._wait_for_optional_queue(supervisor, second, 1)
+                    third = pool.submit(supervisor.detect_tracking, frame + 2)
+                    self._wait_for_optional_queue(supervisor, third, 2)
+                    if incident:
+                        initial = pool.submit(supervisor.detect_initial, frame + 3)
+                        deadline = time.monotonic() + 1
+                        while not supervisor.workload_status()["initial_waiting"]:
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.001)
+                        self.assertEqual(supervisor.detect_tracking(frame)[0]["status"], "inference_deferred")
+                        self.assertEqual(supervisor.workload_status()["optional_object_queue"]["priority_deferred"], 1)
+                    self.assertEqual(supervisor.workload_status()["optional_active"], 1)
+                    self.assertEqual(sent, [0])
+                finally:
+                    release.set()
+                if incident:
+                    self.assertEqual(initial.result(timeout=1), [])
+                for call in (first, second, third):
+                    self.assertEqual(call.result(timeout=1), [])
+                self.assertEqual(sent, [0, 3, 1, 2] if incident else [0, 1, 2])
+                self.assertEqual(supervisor.workload_status()["optional_object_queue"]["waiting"], 0)
+
+    def test_pending_object_cancellation_and_shutdown_release_waiters(self) -> None:
+        from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
+
+        supervisor = self.supervisor
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        cancelled = threading.Event()
+        running = threading.Event()
+        release = threading.Event()
+
+        def hold(*args, **kwargs):
+            running.set()
+            self.assertTrue(release.wait(3))
+            return []
+
+        def check_cancelled():
+            # An application callback must not run under the device gate.
+            self.assertTrue(supervisor._device_condition.acquire(timeout=0.2))
+            supervisor._device_condition.release()
+            return cancelled.is_set()
+
+        def cancellable():
+            with cancellable_evidence_work(check_cancelled, optional=False):
+                return supervisor.detect_enrichment(frame)
+
+        for worker in supervisor._object_workers:
+            worker.request = Mock(side_effect=hold)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            first = pool.submit(supervisor.detect_tracking, frame)
+            try:
+                self.assertTrue(running.wait(1))
+                second = pool.submit(cancellable)
+                self._wait_for_optional_queue(supervisor, second, 1)
+                third = pool.submit(supervisor.detect_tracking, frame)
+                self._wait_for_optional_queue(supervisor, third, 2)
+                with patch("survng.app.inference_runtime.supervisor.MAX_OPTIONAL_OBJECT_WAITERS", 2):
+                    self.assertEqual(supervisor.detect_tracking(frame)[0]["status"], "inference_deferred")
+                cancelled.set()
+                with self.assertRaises(EvidenceWorkPreempted):
+                    second.result(timeout=1)
+                supervisor.stop()
+                self.assertEqual(third.result(timeout=1)[0]["status"], "inference_deferred")
+                queue = supervisor.workload_status()["optional_object_queue"]
+                self.assertEqual(queue["waiting"], 0)
+                self.assertEqual(queue["cancelled"], 1)
+                self.assertEqual(queue["overflow"], 1)
+                self.assertEqual(queue["fenced"], 1)
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=1), [])
+        self.assertEqual(supervisor.workload_status()["optional_active"], 0)
+        self.assertEqual(sum(w.request.call_count for w in supervisor._object_workers), 1)
+
+    def test_busy_background_lane_defers_backlog_before_incident(self) -> None:
+        supervisor = InferenceSupervisor(DetectorConfig(object_worker_count=2))
+        self.addCleanup(supervisor.stop)
+        reserved, background = supervisor._object_workers
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        sent: list[InferenceWorkload] = []
+        running = threading.Event()
+        release = threading.Event()
+
+        def detect(_operation, *, workload, **kwargs):
+            sent.append(workload)
+            if workload is InferenceWorkload.TRACKING:
+                running.set()
+                if not release.wait(3):
+                    raise TimeoutError("test did not release tracking")
+            return []
+
+        reserved.request = Mock(side_effect=detect)
+        background.request = Mock(side_effect=detect)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(supervisor.detect_tracking, frame)
+            try:
+                self.assertTrue(running.wait(1))
+                second = pool.submit(supervisor.detect_tracking, frame)
+                self.assertEqual(second.result(timeout=1)[0]["status"], "inference_deferred")
+                self.assertEqual(supervisor.workload_status()["optional_object_queue"]["expired"], 1)
+                initial = pool.submit(supervisor.detect_initial, frame)
+                with supervisor._device_condition:
+                    self.assertTrue(supervisor._device_condition.wait_for(
+                        lambda: supervisor._initial_waiting == 1, timeout=1,
+                    ))
+                self.assertEqual(sent, [InferenceWorkload.TRACKING])
+                self.assertEqual(supervisor.workload_status()["optional_active"], 1)
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=1), [])
+            self.assertEqual(initial.result(timeout=1), [])
+        self.assertEqual(sent, [InferenceWorkload.TRACKING, InferenceWorkload.INCIDENT_INITIAL])
+        self.assertEqual(supervisor.workload_status()["classes"]["tracking"]["shed"], 1)
+        self.assertEqual(supervisor.detect_tracking(frame), [])
+
+    def test_fenced_tracking_defers_without_waiting_for_pool_reconfiguration(self) -> None:
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        supervisor = self.supervisor
+        with supervisor._device_condition:
+            supervisor._device_accepting = False
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with supervisor._config_lock:
+                    request = pool.submit(supervisor.detect_tracking, frame)
+                    self.assertEqual(request.result(timeout=1)[0]["status"], "inference_deferred")
+        finally:
+            with supervisor._device_condition:
+                supervisor._device_accepting = True
+        self.assertEqual(supervisor.workload_status()["optional_active"], 0)
+
+    def test_tracking_failover_rechecks_a_previously_busy_peer(self) -> None:
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        for free_on_failure in (True, False):
+            with self.subTest(free_on_failure=free_on_failure):
+                supervisor = InferenceSupervisor(DetectorConfig(object_worker_count=3))
+                self.addCleanup(supervisor.stop)
+                reserved, healthy, unloaded = supervisor._object_workers
+                reserved.request = Mock()
+                healthy.request = Mock(return_value=[{"label": "person"}])
+                occupied = supervisor._optional_object_workers
+                occupied.add(healthy)
+
+                def unavailable(*args, **kwargs):
+                    if free_on_failure:
+                        occupied.remove(healthy)
+                    return [{"status": "detector_unavailable"}]
+
+                unloaded.request = Mock(side_effect=unavailable)
+                result = supervisor.detect_tracking(frame)
+                if free_on_failure:
+                    self.assertEqual(result, [{"label": "person"}])
+                else:
+                    self.assertEqual(result[0]["status"], "inference_deferred")
+                self.assertEqual(healthy.request.call_count, int(free_on_failure))
+                reserved.request.assert_not_called()
+                self.assertEqual(occupied, set() if free_on_failure else {healthy})
+                self.assertEqual(supervisor.workload_status()["optional_active"], 0)
+
+    def test_optional_capacity_matches_eligible_workers(self) -> None:
+        from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        for config, slots in ((_single_object_detector(), 1), (DetectorConfig(object_worker_count=3), 2)):
+            with self.subTest(slots=slots):
+                supervisor = InferenceSupervisor(config)
+                self.addCleanup(supervisor.stop)
+                barrier = threading.Barrier(slots + 1)
+                release = threading.Event()
+
+                def hold(*args, **kwargs):
+                    barrier.wait(timeout=2)
+                    release.wait(timeout=3)
+                    return []
+
+                for worker in supervisor._object_workers:
+                    worker.request = Mock(side_effect=hold)
+                with ThreadPoolExecutor(max_workers=slots) as pool:
+                    calls = [pool.submit(supervisor.detect_tracking, frame) for _ in range(slots)]
+                    try:
+                        barrier.wait(timeout=2)
+                        self.assertEqual(
+                            supervisor.detect_enrichment(frame)[0]["status"], "inference_deferred"
+                        )
+                        with cancellable_evidence_work(lambda: False, source="cover_retry"):
+                            with self.assertRaises(EvidenceWorkPreempted):
+                                supervisor.detect_refinement(frame)
+                        status = supervisor.workload_status()
+                        self.assertEqual(status["optional_active"], slots)
+                        self.assertEqual(status["enrichment_sources"]["cover_retry"]["rejected"], 1)
+                    finally:
+                        release.set()
+                    self.assertEqual([call.result(timeout=1) for call in calls], [[]] * slots)
+                if slots > 1:
+                    supervisor._object_workers[0].request.assert_not_called()
+                for worker in supervisor._object_workers[-slots:]:
+                    worker.request.assert_called_once()
+
+    def test_object_capacity_released_on_cancellation_and_worker_error(self) -> None:
+        from survng.app.evidence_work import EvidenceWorkPreempted
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        self.supervisor._object.request = Mock(side_effect=[
+            EvidenceWorkPreempted(), RuntimeError("failed"), InferenceUnavailable("failed"), [],
+        ])
+        with self.assertRaises(EvidenceWorkPreempted):
+            self.supervisor.detect_enrichment(frame)
+        for _ in range(2):
+            self.assertEqual(self.supervisor.detect_tracking(frame)[0]["status"], "detector_unavailable")
+        self.assertEqual(self.supervisor.detect_tracking(frame), [])
+        self.assertEqual(self.supervisor.workload_status()["optional_active"], 0)
 
     def test_security_workload_quiesces_and_sheds_optional_gpu_work(self) -> None:
         self.assertTrue(
@@ -426,7 +694,7 @@ class InferenceSupervisorTest(unittest.TestCase):
             with cancellable_evidence_work(lambda: False, optional=False):
                 self.supervisor.detect_refinement(np.zeros((12, 12, 3), dtype=np.uint8))
         enter.assert_called_once_with(
-            InferenceWorkload.INCIDENT_REFINEMENT, shed_optional=False, source=""
+            InferenceWorkload.INCIDENT_REFINEMENT, shed_optional=False, source="", route=None
         )
 
     def test_enrichment_admissions_are_attributed_to_their_job(self) -> None:
@@ -756,7 +1024,7 @@ class InferenceSupervisorTest(unittest.TestCase):
     def test_stop_during_reconfiguration_keeps_admission_closed(self) -> None:
         with patch.object(
             self.supervisor, "_reconfigure_roles_unfenced",
-            side_effect=lambda *_args: self.supervisor.stop(),
+            side_effect=lambda *_args, **_kwargs: self.supervisor.stop(),
         ):
             self.supervisor.reconfigure_roles(self.supervisor.config, {"object"})
         self.assertFalse(self.supervisor.workload_status()["accepting"])
@@ -817,6 +1085,38 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertEqual(isolation["alive_workers"], 2)
         self.assertFalse(previous_process.is_alive())
         self.assertEqual(self.supervisor.config.object_worker_count, 2)
+
+    def test_unloaded_object_reload_restores_working_model_and_pool_size(self) -> None:
+        from tests.test_detector_model_settings import export_test_model
+
+        with tempfile.TemporaryDirectory() as directory:
+            model = export_test_model(Path(directory))
+            config = _single_object_detector(
+                enabled=True, model_path=str(model), cache_enabled=False,
+            )
+            supervisor = InferenceSupervisor(config)
+            self.addCleanup(supervisor.stop)
+            self.assertTrue(supervisor.start())
+            frame = np.full((32, 32, 3), 255, dtype=np.uint8)
+            for count in (1, 2):
+                with self.subTest(object_worker_count=count):
+                    updated = config.model_copy(update={
+                        "model_path": str(model.with_name("missing.xml")),
+                        "object_worker_count": count,
+                    })
+                    with self.assertRaises(InferenceUnavailable):
+                        supervisor.reconfigure_roles(updated, {"object"})
+                    self.assertEqual(supervisor.config, config)
+                    self.assertEqual(len(supervisor._object_workers), 1)
+                    self.assertTrue(supervisor.workload_status()["accepting"])
+                    self.assertEqual(supervisor.detect_initial(frame)[0]["label"], "person")
+
+            # The old generation still runs from memory, but a rollback
+            # cannot restore it if its file has also disappeared.
+            model.unlink()
+            with self.assertRaises(InferenceRollbackIncomplete):
+                supervisor.reconfigure_roles(updated, {"object"})
+            self.assertFalse(supervisor.workload_status()["accepting"])
 
     def test_multi_role_reconfiguration_rolls_back_completed_roles(self) -> None:
         previous = self.supervisor.config.model_copy(deep=True)
@@ -1483,7 +1783,10 @@ class InferenceSupervisorTest(unittest.TestCase):
 
         ipc_frame, scale = worker._prepare_object_frame(frame)
         result = worker._restore_object_boxes(
-            [{"box": {"x1": 100, "y1": 50, "x2": 500, "y2": 300}}],
+            [{
+                "box": {"x1": 100, "y1": 50, "x2": 500, "y2": 300},
+                "mask_polygon": [[100, 50], [500, 50], [500, 300]],
+            }],
             scale,
         )
 
@@ -1493,12 +1796,35 @@ class InferenceSupervisorTest(unittest.TestCase):
             result[0]["box"],
             {"x1": 300.0, "y1": 150.0, "x2": 1500.0, "y2": 900.0},
         )
+        self.assertEqual(result[0]["mask_polygon"], [[300, 150], [1500, 150], [1500, 900]])
 
         list_result = worker._restore_object_boxes(
             [{"box": [100, 50, 500, 300]}],
             scale,
         )
         self.assertEqual(list_result[0]["box"], [300.0, 150.0, 1500.0, 900.0])
+
+    def test_object_worker_restores_polygon_using_actual_per_axis_ipc_scale(self) -> None:
+        worker = _InferenceWorker(
+            DetectorConfig(enabled=False), "object", {"input_shape": [640, 640]},
+            start_enabled=False,
+        )
+        for height, width in ((1081, 1920), (640, 640)):
+            with self.subTest(size=(height, width)):
+                frame, scale = worker._prepare_object_frame(np.zeros((height, width, 3), np.uint8))
+                h, w = frame.shape[:2]
+                result = worker._restore_object_boxes([{
+                    "box": [0, 0, w, h],
+                    "mask_polygon": [[0, 0], [w, h], [1, 1]],
+                }], scale)
+                self.assertEqual(result[0]["box"], [0, 0, width, height])
+                self.assertEqual(result[0]["mask_polygon"], [[0, 0], [width, height], [width / w, height / h]])
+
+    def test_malformed_polygon_does_not_discard_restored_box(self) -> None:
+        result = _InferenceWorker._restore_object_boxes(
+            [{"box": [2, 3, 5, 7], "mask_polygon": [[2, 3], [5], [5, 7]]}], (2.0, 3.0),
+        )
+        self.assertEqual(result, [{"box": [4, 9, 10, 21]}])
 
     def test_object_frame_resize_runs_before_waiting_for_busy_worker(self) -> None:
         worker = _InferenceWorker(

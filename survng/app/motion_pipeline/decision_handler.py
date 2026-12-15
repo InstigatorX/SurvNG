@@ -178,20 +178,22 @@ _CATEGORICAL_ZONE_EXCLUSIONS = frozenset({"ignored_zone", "depth_ignore_zone"})
 
 
 def _categorically_excluded(detected: dict[str, Any]) -> bool:
-    """Whether a labelled box can never satisfy an eligible-object requirement.
+    """Only trusted ignore matches are final for the object requirement."""
+    if (
+        detected.get("incident_eligible") is not False
+        or detected.get("fast_geometry_untrusted") is True
+        or detected.get("frame_geometry_trusted") is False
+    ):
+        return False
+    if detected.get("zone_admission_reason") in _CATEGORICAL_ZONE_EXCLUSIONS:
+        return True
 
-    Every other ineligible state (confidence, temporal confirmation, incident
-    zone, motion correlation, stationary context, rescue, auxiliary, unknown)
-    stays provisional: recorded refinement, semantic rescue or tracking
-    promotion may still admit it. Tracking, and the recorded refinement of a
-    live probe, run only for an event this gate creates. A zone result computed
-    on untrusted substream geometry is provisional too.
-    """
-    return bool(
-        detected.get("incident_eligible") is False
-        and detected.get("zone_admission_reason") in _CATEGORICAL_ZONE_EXCLUSIONS
-        and detected.get("fast_geometry_untrusted") is not True
-        and detected.get("frame_geometry_trusted") is not False
+    # A weak observation can report below_confidence even inside an ignore
+    # zone. Use the same class-filtered spatial matches as scene establishment.
+    # Missing a required incident zone alone must remain provisional.
+    return detected.get("spatial_zone_eligible") is False and any(
+        isinstance(zone, dict) and zone.get("behavior") == "ignore"
+        for zone in detected.get("spatial_zone_matches") or []
     )
 
 

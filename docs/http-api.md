@@ -142,8 +142,9 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 
 ### Search parameters
 
-An optional `priority=low`, `priority=normal` or `priority=high` narrows the
-incident search, feed, people facet and review queue. Each incident carries
+The incident search, feed, people facet and review queue accept one or more
+comma-separated priority levels (`low`, `normal`, `high`). For example,
+`priority=normal,high` matches either level. Omit the filter to include all levels. Each incident carries
 `priority` and a displayable `priority_reason`.
 
 The rule creation, replacement and preview endpoints accept the same body,
@@ -198,7 +199,7 @@ curl -s -X POST http://127.0.0.1:8088/api/exports -H 'Content-Type: application/
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/semantic-search/status` | Index and model status |
-| POST | `/api/semantic-search` | Search by description (`query`, `limit`). Optional incident `priority` (`low`, `normal`, `high`) applies before the result limit (read) |
+| POST | `/api/semantic-search` | Search by description (`query`, `limit`). Optional comma-separated incident `priority` (e.g. `normal,high`) applies before the result limit (read) |
 | POST | `/api/semantic-search/visual` | Search by an event's object crop (`event_id`, `object_index`) (read) |
 | POST | `/api/semantic-search/visual-frame` | Search by a normalized crop of a recorded frame (`camera_id`, `epoch`, `source`, `x`, `y`, `width`, `height`) (read) |
 | GET | `/api/appearance-index/status` | Appearance index status |

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Zoom into incident recordings from any camera.** While an incident
+  plays, in the incident preview or on the incident page, scroll or pinch
+  over the video to zoom, drag to move around and double-click or use
+  *Reset zoom* to see the whole picture again, as the Timeline and fisheye
+  and panorama cameras already allowed. Panning stops at the picture's edges.
+  The zoom is off while AI, track or depth overlays are shown so their boxes
+  line up.
 - Refining an incident's detections or cover no longer drops the recording
   link from its acquired evidence. A link dropped this way is restored when
   that incident is next updated. Incidents that are never updated again keep

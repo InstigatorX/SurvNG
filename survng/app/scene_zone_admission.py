@@ -25,7 +25,7 @@ from .stationary_policy import (
     stationary_object_policy,
     stationary_suppression_exempt,
 )
-from .zones import _point_in_polygon, apply_depth_zone_filters, apply_detection_zones, class_confidence_threshold
+from .zones import _point_in_polygon, apply_depth_zone_filters, apply_detection_zones, class_confidence_threshold, zone_geometry_required
 
 ESTABLISHMENT_ZONE_POLICY_VERSION = "establishment_zones_v1"
 ESTABLISHMENT_ZONE_POLICY_VERSION_V2 = "establishment_zones_v2"
@@ -248,6 +248,11 @@ def discovery_requires_confirmation(observations, policy: dict[str, Any] | None,
         if not isinstance(observation, dict):
             continue
         saw_box = True
+        # An unaligned substream cannot prove that a subject is excluded.
+        # Request main-stream evidence even for an apparent ignore-zone hit.
+        payload = observation.get("payload", observation)
+        if isinstance(payload, dict) and payload.get("frame_geometry_trusted") is False:
+            return True
         if interpret_establishment_observation(
             observation, policy, frame_width=frame_width, frame_height=frame_height,
         )["establishment_eligible"]:
@@ -302,6 +307,11 @@ def interpret_establishment_observation(observation: dict[str, Any], policy: dic
         camera = _camera_from_policy(policy)
     except (TypeError, ValueError):
         return base
+    if payload.get("frame_geometry_trusted") is False:
+        if zone_geometry_required(camera, label):
+            return base
+        # Preserve full-frame admission without assigning speculative zones.
+        camera = camera.model_copy(update={"zones": []})
     item = {"label": label, "confidence": 0.99, "box": box}
     if isinstance(payload.get("depth_stats"), dict):
         item["depth_stats"] = payload["depth_stats"]

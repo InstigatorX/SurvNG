@@ -13,8 +13,9 @@ from typing import Any, Callable, Protocol
 import cv2
 import numpy as np
 
-from .motion import MotionQualificationResult, preprocess_motion_frame
+from .motion import ContinuousMotionFailure, MotionQualificationResult, preprocess_motion_frame
 from .config import MotionQualificationConfig
+from .detection_watch import DetectionWatch, RouteWatchProvider
 from .domain_events import MotionObserved
 from .ema_v2 import (
     DetectionIntent,
@@ -247,6 +248,7 @@ class MotionAnalysisService:
         self._pending_analysis_at = 0.0
         self._analysis_request_deferred = False
         self.last_continuous_result: MotionQualificationResult | None = None
+        self._continuous_failure: tuple[float, str] | None = None
         self.last_scene_change_at = float("-inf")
         self._visual_lock = threading.Lock()
         self._visual_nonpromotion_episode: _VisualBackupNonpromotionEpisode | None = None
@@ -254,13 +256,14 @@ class MotionAnalysisService:
             Callable[[bool, float], None] | None
         ) = None
         self._onvif_effectiveness_provider: Callable[[], dict[str, Any]] | None = None
-        self._route_watch_provider: Callable[[str, float], Any | None] | None = None
+        self._route_watch_provider: RouteWatchProvider | None = None
         self._ema_candidate_sink: (
             Callable[[str, float, dict[str, Any]], object] | None
         ) = None
         self._ema_candidate_source: (
             Callable[[str, float, float], list[tuple[float, dict[str, Any]]]] | None
         ) = None
+        self._is_route_target: Callable[[str], bool] | None = None
         self._last_submitted_ema_candidate_at = 0.0
         self._last_ema_candidate_failure_log_monotonic = -math.inf
         self._stop_event: threading.Event | None = None
@@ -356,19 +359,21 @@ class MotionAnalysisService:
         self,
         *,
         onvif_effectiveness: Callable[[], dict[str, Any]] | None = None,
-        route_watch: Callable[[str, float], Any | None] | None = None,
+        route_watch: RouteWatchProvider | None = None,
         record_ema_candidate: (
             Callable[[str, float, dict[str, Any]], object] | None
         ) = None,
         load_ema_candidates: (
             Callable[[str, float, float], list[tuple[float, dict[str, Any]]]] | None
         ) = None,
+        is_route_target: Callable[[str], bool] | None = None,
     ) -> None:
         """Attach advisory signals that may accelerate persistent EMA checks."""
         self._onvif_effectiveness_provider = onvif_effectiveness
         self._route_watch_provider = route_watch
         self._ema_candidate_sink = record_ema_candidate
         self._ema_candidate_source = load_ema_candidates
+        self._is_route_target = is_route_target
 
     def request_stop(self) -> None:
         with self._admission_lock:
@@ -409,6 +414,7 @@ class MotionAnalysisService:
             self.evidence_frames.clear()
             self.processed_frames.clear()
             self.qualification_results.clear()
+            self._continuous_failure = None
             self.recent_accepted_results.clear()
             self._last_submitted_ema_candidate_at = 0.0
             self.last_sample_clock = 0.0
@@ -659,6 +665,7 @@ class MotionAnalysisService:
             self.evidence_frames.clear()
             self.processed_frames.clear()
             self.qualification_results.clear()
+            self._continuous_failure = None
             self.recent_accepted_results.clear()
             self._last_submitted_ema_candidate_at = 0.0
             self.last_continuous_result = None
@@ -797,13 +804,17 @@ class MotionAnalysisService:
         self,
         captured_at: float,
     ) -> list[tuple[float, MotionQualificationResult]]:
-        """Return already-computed EMA results without replaying frame state."""
+        """Distinguish a pending window from one whose only analysis failed."""
         with self.frame_lock:
-            return [
+            results = [
                 (timestamp, result)
                 for timestamp, result in self.qualification_results
                 if timestamp >= captured_at
             ]
+            failure = self._continuous_failure
+            if not results and failure is not None and failure[0] >= captured_at:
+                raise ContinuousMotionFailure(failure[1])
+            return results
 
     def status(self) -> dict[str, Any]:
         with self.frame_lock:
@@ -1235,14 +1246,19 @@ class MotionAnalysisService:
                     history_frame_count=history_frame_count,
                 )
         except Exception as error:
+            # Only the notice-validation thread may fail open. Never put a
+            # synthetic accepted result into the EMA or route histories.
+            with self.frame_lock:
+                self._continuous_failure = (captured_at, type(error).__name__)
             LOGGER.warning(
                 "continuous motion analysis failed for %s: %s",
                 self.camera_id,
                 error,
             )
             return
-        persist_candidate: dict[str, Any] | None = None
+        candidate = result.accepted and result.reason not in VISUAL_BACKUP_EXCLUDED_REASONS
         with self.frame_lock:
+            self._continuous_failure = None
             self.last_continuous_result = result
             self._pipeline_anchor_at = samples[-1][0]
             self._pipeline_anchor_generation = pipeline_generation
@@ -1256,24 +1272,8 @@ class MotionAnalysisService:
                 self.qualification_results[-1] = (captured_at, result)
             else:
                 self.qualification_results.append((captured_at, result))
-            if (
-                result.accepted
-                and result.reason not in VISUAL_BACKUP_EXCLUDED_REASONS
-            ):
+            if candidate:
                 self.recent_accepted_results.append((captured_at, result))
-                if (
-                    self._ema_candidate_sink is not None
-                    and captured_at - self._last_submitted_ema_candidate_at >= 0.5
-                ):
-                    persist_candidate = {
-                        "accepted": bool(result.accepted),
-                        "score": float(result.score),
-                        "threshold": float(result.threshold),
-                        "reason": str(result.reason),
-                        "frame_count": int(result.frame_count),
-                        "features": dict(result.features),
-                        "telemetry": dict(result.telemetry),
-                    }
         self._record_continuous_stats(result)
         if self._stopping():
             return
@@ -1285,21 +1285,35 @@ class MotionAnalysisService:
                 captured_at,
                 trigger_mode=trigger_mode,
             )
-            self._persist_ema_route_candidate(captured_at, persist_candidate)
-            return
+            if candidate:
+                self._persist_ema_route_candidate(captured_at, result)
 
     def _persist_ema_route_candidate(
         self,
         captured_at: float,
-        payload: dict[str, Any] | None,
+        result: MotionQualificationResult,
     ) -> None:
-        if payload is None or self._ema_candidate_sink is None:
+        if (
+            self._ema_candidate_sink is None
+            or captured_at - self._last_submitted_ema_candidate_at < 0.5
+        ):
             return
         # Admission has already run. This optional restart cache must never
         # stand in front of immediate detector work or wait materially on the
         # security ledger's writer.
-        self._last_submitted_ema_candidate_at = captured_at
         try:
+            if self._is_route_target is not None and not self._is_route_target(self.camera_id):
+                return
+            self._last_submitted_ema_candidate_at = captured_at
+            payload = {
+                "accepted": bool(result.accepted),
+                "score": float(result.score),
+                "threshold": float(result.threshold),
+                "reason": str(result.reason),
+                "frame_count": int(result.frame_count),
+                "features": dict(result.features),
+                "telemetry": dict(result.telemetry),
+            }
             outcome = self._ema_candidate_sink(self.camera_id, captured_at, payload)
             if outcome in {
                 EmaCandidateSubmitResult.STOPPED,
@@ -1328,9 +1342,11 @@ class MotionAnalysisService:
         captured_at: float,
         *,
         trigger_mode: str = "camera_rescue",
-    ) -> None:
+        replay_watch: DetectionWatch | None = None,
+    ) -> bool:
+        """Return whether a trigger was admitted, including a durable duplicate."""
         if self._stopping():
-            return
+            return False
         settings = self.qualification.visual_backup_settings()
         illumination_probe_allowed = bool(
             self.state.detection_enabled()
@@ -1356,16 +1372,15 @@ class MotionAnalysisService:
             )
         observed_monotonic = time.monotonic()
         if trigger_mode == "adaptive":
-            adaptive_decision = self._adaptive_signal_decision(
+            decision = self._adaptive_signal_decision(
                 result, captured_at, observed_monotonic,
             )
-            if adaptive_decision is None:
-                return
-            decision = adaptive_decision
         else:
             decision = self._rescue_signal_decision(
-                result, captured_at, observed_monotonic,
+                result, captured_at, observed_monotonic, replay_watch,
             )
+        if decision is None:
+            return False
         result = decision.result
         if decision.action in {EmaSignalAction.DISABLED, EmaSignalAction.REJECTED}:
             if decision.count_nonpromotion:
@@ -1379,7 +1394,7 @@ class MotionAnalysisService:
                 )
             else:
                 self._flush_visual_backup_nonpromotion(settings)
-            return
+            return False
         # A stronger candidate, a matching camera notification, or startup
         # learning means the preceding low-score observations were not a
         # completed missed-rescue episode.
@@ -1388,13 +1403,13 @@ class MotionAnalysisService:
             self.state.increment_stat("visual_backup_not_ready", 1)
             if decision.readiness_audit_needed:
                 self.record_visual_backup_readiness_audit(result, captured_at)
-            return
+            return False
         if decision.action in {EmaSignalAction.ACCUMULATING, EmaSignalAction.QUALIFIED}:
             self.state.increment_stat("visual_backup_candidates", 1)
         if decision.action == EmaSignalAction.ACCUMULATING:
-            return
+            return False
         if decision.action != EmaSignalAction.QUALIFIED or decision.qualified is None:
-            return
+            return False
         generation = self.state.lifecycle_generation()
         qualified, evidence_frame = self._attach_evidence_provenance(
             decision.qualified,
@@ -1408,6 +1423,8 @@ class MotionAnalysisService:
             and route_details.get("source_camera_id")
             and route_details.get("source_event_id")
         )
+        if replay_watch is not None and not standalone_route:
+            return False
         episode = None
         if standalone_route:
             # A route observation represents a distinct physical occurrence.
@@ -1458,7 +1475,7 @@ class MotionAnalysisService:
                 self.state.increment_stat("visual_backup_onvif_matches", 1)
             elif trigger_mode == "adaptive":
                 self.state.increment_stat("adaptive_triggers_deferred", 1)
-            return
+            return False
         followup = bool(
             episode is not None
             and episode.reason is EpisodeDecisionReason.FOLLOWUP_RESERVED
@@ -1474,23 +1491,23 @@ class MotionAnalysisService:
                 EpisodeDecisionReason.FOLLOWUP_LIMIT_REACHED: "active_followup_episode_limited",
             }[episode.reason]
             self.state.increment_stat(stat, 1)
-            return
+            return False
         if episode is not None and episode.reason is EpisodeDecisionReason.EMA_RATE_LIMITED:
             self.state.increment_stat("visual_backup_rate_limited", 1)
-            return
+            return False
         if episode is not None and episode.reason not in {
             EpisodeDecisionReason.REQUEST_RESERVED,
             EpisodeDecisionReason.FOLLOWUP_RESERVED,
         }:
             self.state.increment_stat("visual_backup_not_promoted", 1)
-            return
+            return False
         if intent is None:
-            return
+            return False
 
         trigger_enqueued = False
         try:
             if self._stopping():
-                return
+                return False
             fused, trigger = self._qualified_ema_trigger(
                 result=result,
                 decision=decision,
@@ -1505,10 +1522,10 @@ class MotionAnalysisService:
             self.last_continuous_result = fused
             event_at = trigger.event_at
             trigger_enqueued = self._enqueue_trigger(trigger)
-            if not trigger_enqueued and not standalone_route:
+            if not trigger_enqueued:
                 if followup:
                     self.state.increment_stat("active_followup_queue_rejected", 1)
-                return
+                return False
             self.state.increment_stat(
                 "active_followup_triggers" if followup else "visual_backup_triggers",
                 1,
@@ -1529,6 +1546,7 @@ class MotionAnalysisService:
                 if trigger_mode == "camera_rescue"
                 else "adaptive",
             )
+            return True
         finally:
             if not standalone_route:
                 try:
@@ -1668,9 +1686,15 @@ class MotionAnalysisService:
         result: MotionQualificationResult,
         captured_at: float,
         observed_monotonic: float,
-    ) -> EmaSignalDecision:
+        replay_watch: DetectionWatch | None = None,
+    ) -> EmaSignalDecision | None:
         """Condition EMA backup motion through the rescue and verification lanes."""
         with self._visual_lock:
+            watch, effectiveness = self._security_verification_inputs(captured_at, replay_watch)
+            if replay_watch is not None and watch is not replay_watch:
+                # The requested occurrence may have been consumed while loading
+                # cached evidence. Never substitute another watch or ordinary EMA.
+                return None
             policy = self.qualification.visual_backup_policy()
             decision = self.ema_v2.evaluate(
                 result,
@@ -1679,7 +1703,6 @@ class MotionAnalysisService:
                 policy,
                 detection_enabled=self.state.detection_enabled(),
             )
-            watch, effectiveness = self._security_verification_inputs(captured_at)
             onvif_degraded = bool(effectiveness.get("signal_degraded"))
             onvif_unavailable = bool(
                 effectiveness.get("signal_effectiveness_status")
@@ -1791,14 +1814,17 @@ class MotionAnalysisService:
     def _security_verification_inputs(
         self,
         captured_at: float,
-    ) -> tuple[Any | None, dict[str, Any]]:
+        replay_watch: DetectionWatch | None,
+    ) -> tuple[DetectionWatch | None, dict[str, Any]]:
         """Return the active route watch and ONVIF effectiveness, failing soft."""
         try:
-            watch = (
-                self._route_watch_provider(self.camera_id, captured_at)
-                if self._route_watch_provider is not None
-                else None
-            )
+            provider = self._route_watch_provider
+            if provider is None:
+                watch = None
+            elif replay_watch is None:
+                watch = provider(self.camera_id, captured_at)
+            else:
+                watch = provider(self.camera_id, captured_at, replay_watch)
         except Exception:
             watch = None
             LOGGER.exception(
@@ -1886,13 +1912,13 @@ class MotionAnalysisService:
             candidates,
             key=lambda item: (float(item[1].score), item[0]),
         )
-        self.consider_visual_backup(
+        return self.consider_visual_backup(
             result,
             color_samples,
             captured_at,
             trigger_mode="camera_rescue",
+            replay_watch=watch,
         )
-        return True
 
     def capture_debug(self, captured_at: float) -> None:
         samples = self.samples()

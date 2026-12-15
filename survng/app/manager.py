@@ -564,14 +564,10 @@ class AppManager:
             # manager has published its stable detector handle.
             return False
         try:
-            runtime = detector.cached_object_status().get("runtime") or {}
+            if not detector.object_inference_idle():
+                return False
             _total, _used, memory_percent = system_memory_usage()
-            return (
-                int(runtime.get("queue_depth") or 0) == 0
-                and int(runtime.get("pending_frames") or 0) == 0
-                and int(runtime.get("active_inferences") or 0) <= 1
-                and (memory_percent <= 0.0 or memory_percent < 85.0)
-            )
+            return memory_percent <= 0.0 or memory_percent < 85.0
         except Exception:
             LOGGER.exception("could not evaluate adaptive tracking burst capacity")
             return False
@@ -692,7 +688,7 @@ class AppManager:
         retry: list[Any] = []
         now = time.time()
         for watch in restored:
-            if float(getattr(watch, "expires_at", now + 1.0)) < now:
+            if not self.detection_watch.is_active(watch, now):
                 continue
             target = self.workers.get(watch.target_camera_id)
             if target is None:
@@ -710,6 +706,9 @@ class AppManager:
             else:
                 if not replayed:
                     retry.append(watch)
+        # Live admission or a route reload can consume this exact instance
+        # while the target is reading its durable pre-roll.
+        retry = [watch for watch in retry if self.detection_watch.is_active(watch, time.time())]
         if retry:
             with retry_lock:
                 known = {
@@ -805,6 +804,7 @@ class AppManager:
                 route_target_admitted=self._route_target_admitted,
                 record_ema_route_candidate=self.ema_route_candidates.submit,
                 load_ema_route_candidates=self.ema_route_candidates.between,
+                is_route_target=self.detection_watch.is_inbound_target,
             )
         except BaseException:
             for pipeline in reversed(pipelines):
@@ -1719,12 +1719,16 @@ class AppManager:
                 config.tracking.camera_transition_routes
             )
 
+    def object_model_unavailable(self) -> bool:
+        return self.detector.object_model_unavailable()
+
     def reconfigure_inference(
         self,
         config: DetectorConfig,
         roles: set[str],
         *,
         refresh_tracking: bool = False,
+        restore_degraded: bool = False,
     ) -> None:
         """Restart selected inference roles without restarting camera workers."""
         with self._lifecycle_lock, self.camera_controls.serialize_reconfiguration():
@@ -1734,6 +1738,7 @@ class AppManager:
                 config,
                 roles,
                 refresh_tracking=refresh_tracking,
+                restore_degraded=restore_degraded,
             )
             if refresh_tracking:
                 self.detection_watch.reconfigure(

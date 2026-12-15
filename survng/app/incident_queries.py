@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Body, Query, Request
 from .event_store.scenes import SceneConflict, filter_values
 from .image_cache import image_version, revalidated_image_response
 from .incident_utils import snapshot_media_type
-from .incident_priority_routes import IncidentPriority, register_priority_rule_routes
+from .incident_priority_routes import IncidentPriorityFilter, register_priority_rule_routes
 
 from .audit_ai import ai_provider_configured, motion_audit_interpretation
 from .cross_camera_trace import build_cross_camera_trace
@@ -890,7 +890,7 @@ def create_incident_query_router(
         limit: int = 18,
         offset: int = 0,
         gap_seconds: int = DEFAULT_INCIDENT_GAP_SECONDS,
-        priority: IncidentPriority | None = None,
+        priority: IncidentPriorityFilter | None = None,
     ) -> dict[str, Any]:
         return with_manager(
             lambda active: service.feed(
@@ -936,7 +936,7 @@ def create_incident_query_router(
         object_class: str = "",
         start_day: str = "",
         end_day: str = "",
-        priority: IncidentPriority | None = None,
+        priority: IncidentPriorityFilter | None = None,
     ) -> dict[str, Any]:
         return with_manager(
             lambda active: service.search(
@@ -970,7 +970,7 @@ def create_incident_query_router(
         camera_id: str = "",
         object_label: str = "",
         object_class: str = "",
-        priority: IncidentPriority | None = None,
+        priority: IncidentPriorityFilter | None = None,
     ) -> dict[str, Any]:
         return with_manager(lambda active: service.people_facet(
             active, day=day, start_day=start_day, end_day=end_day, time_zone=time_zone,
@@ -984,7 +984,7 @@ def create_incident_query_router(
         event_type: str = "object",
         object_label: str = "",
         zone: str = "",
-        priority: IncidentPriority | None = None,
+        priority: IncidentPriorityFilter | None = None,
     ) -> dict[str, Any]:
         return with_manager(lambda active: service.review_queue(
             active, day=day, time_zone=time_zone, camera_id=camera_id, priority=priority or "",

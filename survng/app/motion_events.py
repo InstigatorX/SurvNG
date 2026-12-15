@@ -317,6 +317,7 @@ class MotionEventCoordinator:
             "retries_scheduled": 0,
             "retries_dropped": 0,
             "retry_high_water": 0,
+            # Compatibility counter. Durable overflow defers without eviction.
             "durable_wake_evictions": 0,
             "durable_deferred": 0,
         }
@@ -370,15 +371,12 @@ class MotionEventCoordinator:
             try:
                 self.queue.put_nowait(trigger)
                 queued = True
-                if self.durable_store is not None:
-                    self._record_enqueue(durable_wake_evictions=dropped)
-                else:
-                    self._record_enqueue(evicted=dropped)
+                self._record_enqueue(evicted=dropped)
             except queue.Full:
                 dropped += 1
                 queued = False
                 self._record_rejected(evicted=max(0, dropped - 1))
-            if on_drop is not None and self.durable_store is None:
+            if on_drop is not None:
                 for _ in range(dropped):
                     on_drop("dropped_triggers")
             return queued
@@ -493,6 +491,9 @@ class MotionEventCoordinator:
             except queue.Empty:
                 break
             if item is None:
+                # The stop sentinel exits before the decision worker owns an
+                # active batch. Return every claim made so far to the store.
+                self.release_deliveries(MotionTriggerBatch(tuple(triggers)))
                 return None
             if self.durable_store is not None:
                 claimed = self.durable_store.claim_motion_trigger(
@@ -666,7 +667,6 @@ class MotionEventCoordinator:
         self,
         *,
         evicted: int = 0,
-        durable_wake_evictions: int = 0,
     ) -> None:
         # qsize() is an observational value because Queue owns its own lock and
         # the consumer may drain immediately after admission. A successful
@@ -675,9 +675,6 @@ class MotionEventCoordinator:
         with self._lock:
             self._runtime_metrics["enqueued"] += 1
             self._runtime_metrics["evicted"] += max(0, evicted)
-            self._runtime_metrics["durable_wake_evictions"] += max(
-                0, durable_wake_evictions
-            )
             self._runtime_metrics["queue_high_water"] = max(
                 self._runtime_metrics["queue_high_water"],
                 observed_depth,

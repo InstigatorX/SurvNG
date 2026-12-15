@@ -3,7 +3,7 @@ from __future__ import annotations
 import threading
 from collections import deque
 from dataclasses import dataclass
-from typing import Iterable, Mapping
+from typing import Iterable, Mapping, Protocol
 
 from .config import CameraTransitionRoute
 
@@ -43,6 +43,12 @@ class DetectionWatch:
         }
 
 
+class RouteWatchProvider(Protocol):
+    def __call__(
+        self, camera_id: str, captured_at: float, requested: DetectionWatch | None = None, /
+    ) -> DetectionWatch | None: ...
+
+
 class RouteDetectionWatch:
     """Turns confirmed object incidents into short downstream verification windows.
 
@@ -60,7 +66,7 @@ class RouteDetectionWatch:
         maximum_route_hops: int = 16,
     ) -> None:
         self._lock = threading.Lock()
-        self._routes = tuple(route for route in routes if route.enabled)
+        self._set_routes(routes)
         self._maximum_watches = max(16, int(maximum_watches))
         self._maximum_route_hops = max(1, int(maximum_route_hops))
         self._watches: list[DetectionWatch] = []
@@ -76,9 +82,21 @@ class RouteDetectionWatch:
             "hop_limit_reached": 0,
         }
 
+    def _set_routes(self, routes: Iterable[CameraTransitionRoute]) -> None:
+        self._routes = tuple(route for route in routes if route.enabled)
+        self._inbound_targets = frozenset(
+            {route.to_camera for route in self._routes}
+            | {route.from_camera for route in self._routes if route.bidirectional}
+        )
+
+    def is_inbound_target(self, camera_id: str) -> bool:
+        """Keep pre-roll for configured targets even before a watch opens."""
+        with self._lock:
+            return camera_id in self._inbound_targets
+
     def reconfigure(self, routes: Iterable[CameraTransitionRoute]) -> None:
         with self._lock:
-            self._routes = tuple(route for route in routes if route.enabled)
+            self._set_routes(routes)
             self._watches.clear()
             self._observed_events.clear()
             self._observed_order.clear()
@@ -162,7 +180,18 @@ class RouteDetectionWatch:
             self._trim(float(event_at))
             return tuple(created)
 
-    def match(self, camera_id: str, captured_at: float) -> DetectionWatch | None:
+    def is_active(self, watch: DetectionWatch, now: float) -> bool:
+        """A future window is retryable, a consumed or replaced instance is not."""
+        with self._lock:
+            return watch.expires_at >= now and any(item is watch for item in self._watches)
+
+    def match(
+        self,
+        camera_id: str,
+        captured_at: float,
+        requested: DetectionWatch | None = None,
+    ) -> DetectionWatch | None:
+        """Match live motion or revalidate the exact watch that requested a replay."""
         when = float(captured_at)
         with self._lock:
             self._trim(when)
@@ -171,6 +200,7 @@ class RouteDetectionWatch:
                 for watch in self._watches
                 if watch.target_camera_id == camera_id
                 and watch.eligible_at <= when <= watch.expires_at
+                and (requested is None or watch is requested)
             ]
             if not matches:
                 return None

@@ -508,18 +508,27 @@ export function incidentProgressiveImageWidth(renderedWidth, devicePixelRatio = 
 // Wheel and drag zoom on an incident picture: 1x to 6x, never panned past its edges.
 export const PICTURE_ZOOM_RESET = Object.freeze({ scale: 1, x: 0, y: 0 });
 
-export function clampPictureZoom(zoom, width, height) {
+// The pan keeps the picture covering the view. A picture letterboxed inside
+// the view (pictureWidth/Height, by default the view's own size) may not be
+// moved beyond its own edges, nor at all along a side it does not yet fill.
+export function clampPictureZoom(zoom, width, height, pictureWidth = width, pictureHeight = height) {
   const scale = Math.max(1, Math.min(6, Number(zoom?.scale) || 1));
   if (scale === 1) return PICTURE_ZOOM_RESET;
-  const limitX = Math.max(0, Number(width) || 0) * (scale - 1) / 2;
-  const limitY = Math.max(0, Number(height) || 0) * (scale - 1) / 2;
+  const limit = (view, picture) => Math.max(0, (Math.max(0, Number(picture) || 0) * scale - Math.max(0, Number(view) || 0)) / 2);
+  const limitX = limit(width, pictureWidth);
+  const limitY = limit(height, pictureHeight);
   return { scale, x: Math.max(-limitX, Math.min(limitX, Number(zoom.x) || 0)), y: Math.max(-limitY, Math.min(limitY, Number(zoom.y) || 0)) };
 }
 
 // One wheel step, keeping the point under the pointer (relative to the picture's centre) where it is.
 export function zoomPictureAt(current, deltaY, anchorX, anchorY) {
   const delta = Math.max(-120, Math.min(120, Number(deltaY) || 0));
-  const scale = Math.max(1, Math.min(6, current.scale * Math.exp(-delta * 0.0017)));
+  return zoomPictureBy(current, Math.exp(-delta * 0.0017), anchorX, anchorY);
+}
+
+// Scale by a factor (a pinch), keeping the point at the anchor where it is.
+export function zoomPictureBy(current, factor, anchorX, anchorY) {
+  const scale = Math.max(1, Math.min(6, current.scale * (Number(factor) || 1)));
   if (scale === 1) return PICTURE_ZOOM_RESET;
   const ratio = scale / current.scale;
   return { scale, x: anchorX - (anchorX - current.x) * ratio, y: anchorY - (anchorY - current.y) * ratio };

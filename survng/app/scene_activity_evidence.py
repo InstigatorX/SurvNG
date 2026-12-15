@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -34,6 +35,25 @@ def frame_is_monochrome(frame) -> bool:
     return bool(float(np.mean(spread > COLOUR_PIXEL_SPREAD)) < COLOUR_PIXEL_FRACTION)
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class ActivityImage:
+    """Comparison pixels owned independently of the native capture buffer."""
+
+    width: int
+    height: int
+    monochrome: bool
+    gray: np.ndarray
+
+
+def prepare_activity_image(frame: np.ndarray) -> ActivityImage:
+    height, width = frame.shape[:2]
+    scaled_width = min(320, width)
+    small = cv2.resize(frame, (scaled_width, max(1, round(height * scaled_width / width))))
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+    gray = cv2.GaussianBlur(gray, (3, 3), 0).astype(np.float32)
+    return ActivityImage(width, height, frame_is_monochrome(small), gray)
+
+
 def scene_sample_records(samples, observations, event_epoch, camera_id, confirmation_offsets=None, *, source="recorded_main"):
     """Describe native acquisition and measure localized physical change.
 
@@ -50,7 +70,13 @@ def scene_sample_records(samples, observations, event_epoch, camera_id, confirma
     for sample in sorted(samples,key=lambda item:item.offset):
         captured=round(event_epoch+sample.offset,6)
         good=sample.frame is not None and not detection_failure(sample.objects)
-        height,width=sample.frame.shape[:2] if sample.frame is not None else (0,0)
+        # Tracking retains only the prepared baseline. Recorded acquisition
+        # still owns native frames for review and gallery selection.
+        prepared = sample.frame if isinstance(sample.frame, ActivityImage) else None
+        if prepared is not None:
+            height, width = prepared.height, prepared.width
+        else:
+            height, width = sample.frame.shape[:2] if sample.frame is not None else (0, 0)
         frame_observations=[o for o in observations if abs(o["captured_at_epoch"]-captured)<1e-6]
         # An analysis variant retains its own detections. The activity evaluator
         # still counts camera/capture time, never analysis IDs, as distinct frames.
@@ -63,12 +89,9 @@ def scene_sample_records(samples, observations, event_epoch, camera_id, confirma
                             "activity_witnesses":[],"confirmation_complete":confirmation_offsets is not None}}
         records.append(record)
         if good:
-            scaled_width=min(320,width)
-            small=cv2.resize(sample.frame,(scaled_width,max(1,round(height*scaled_width/width))))
-            record["metadata"]["frame_monochrome"]=frame_is_monochrome(small)
-            gray=cv2.cvtColor(small,cv2.COLOR_BGR2GRAY) if small.ndim==3 else small
-            gray=cv2.GaussianBlur(gray,(3,3),0).astype(np.float32)
-            available.append((record,gray))
+            image = prepared or prepare_activity_image(sample.frame)
+            record["metadata"]["frame_monochrome"] = image.monochrome
+            available.append((record, image.gray))
     for (previous,a),(current,b) in zip(available,available[1:]):
         elapsed=current["captured_epoch"]-previous["captured_epoch"]
         if not .05<=elapsed<=10 or a.shape!=b.shape:

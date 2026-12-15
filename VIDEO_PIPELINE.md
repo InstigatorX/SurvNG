@@ -360,11 +360,32 @@ first accepted result; otherwise it keeps the strongest. If no usable result
 exists the burst fails open (`insufficient_frames`); an all-zero score also
 fails open (`no_temporal_signal`).
 
+When the continuous motion worker has no result yet, qualification waits
+within its existing post-trigger deadline. It uses the worker's color-aware
+decision when available. On timeout with no decision it fails open with
+`insufficient_frames`. A provider exception follows the validation-failure
+policy. Offline sample sources and noncontinuous graphs retain replay.
+
+Only enabled inbound route targets persist EMA pre-roll. Bidirectional routes
+include both endpoints. The target set changes with route configuration, so a
+watch that opens late can still replay earlier motion from a configured target.
+
+If shutdown interrupts coalescing, the coordinator releases all durable
+trigger leases in the partial batch. A replacement worker can claim those
+triggers immediately.
+
 A rejected score within `borderline_margin` (default 0.03) of the threshold is
 still sent to the detector when borderline rescue is enabled, and accepted
 only if an eligible object is found. A sampled fraction of other rejections
 (`suppression_verification_rate`, default 0.05) is also verified by the
 detector.
+
+When a generic camera notice has no continuous result on the first poll
+and the strongest later result rejects it as `persistent_scene_motion`,
+the detector checks for an eligible object even outside the sample. Motion
+remains unvalidated, so the notice cannot use motion regions for zone
+placement. A persistent-motion verdict already available on the first poll
+keeps the usual verification policy.
 
 ### EMA backup (camera_rescue)
 
@@ -387,6 +408,11 @@ The episode controller then applies `visual_backup_cooldown_seconds` (20) and
 `visual_backup_max_triggers_5m` (3), except for a one-shot route watch. A
 backup invocation never creates an empty incident: the recorded refinement must
 find an incident-eligible object that moved or explains the EMA motion region.
+
+Live motion uses the newest matching route watch. A replay of cached EMA
+evidence must match the specific active watch that requested it. Overlapping
+upstream events retain separate delivery IDs, while retries of the same
+occurrence reuse its ID.
 
 In `adaptive` mode every accepted EMA sample is a qualified edge for the
 episode controller.
@@ -433,6 +459,14 @@ An accepted batch gets two object checks:
 ```text
 [-1.0, -0.5, 0.0, +0.5, +1.0]  [1.5 ... 3.0]  [3.5 ... 4.5]  [8.0, 8.5]  [12.0, 12.5]
 ```
+
+Live discovery and fallback to a live frame when the recording is unavailable
+use the same alignment check as the fast check. An unaligned box remains in
+the evidence ledger. It cannot prove inclusion in a required incident zone
+or exclusion by an applicable ignore zone, including during later scene
+review. In full-frame mode a detection that meets the class threshold can
+still qualify without zone attribution. An optional zone cannot supply a
+confidence boost when alignment is unknown.
 
 A confirmed route watch uses the denser `event_route_refinement_stages`. Within
 each stage, inference stops early once temporal confirmation is satisfied.
@@ -503,6 +537,23 @@ from the newest indexed segment), plus `event_refinement_settle_seconds`
 (0.75). It retries
 for up to `event_refinement_retry_seconds` (24) at
 `event_refinement_retry_interval_seconds` (1.0) intervals.
+A zero retry budget skips scheduling and settle waits. It checks available
+slots in the first applicable stage once, with the normal eight-second decode
+deadline or the caller's shorter budget. Future slots do not delay this pass.
+Scene confirmation has its own budget and retries missing slots even when
+the detected label is already confirmed.
+
+Adaptive refinement batches settled core frames in the same indexed file.
+Inference still runs in priority order and stops when the existing confirmation
+rules allow. A timestamp gap can map multiple slots to one observation.
+Within one job, image quality is reused for the same frame and crop bounds.
+Association is refreshed whenever the ordered source samples change.
+`refinement_early_exit_skipped` counts skipped inference slots, including
+any that were already decoded.
+
+The legacy `live_frame_provider` constructor argument is deprecated and
+ignored. Supply `timestamped_live_frame_provider` for live fallback.
+
 Segment starts come from file names, which carry whole seconds, and an index
 row that has not been validated is no longer than the configured segment. So a
 row can end before the video does, leaving an instant between two indexed
@@ -560,17 +611,48 @@ zones. When not required, objects meeting the normal detector threshold remain
 eligible anywhere, while matching incident zones may still admit objects at a
 zone-specific threshold. Ignore zones always take precedence in both modes.
 
-Object detection and face embedding execute in two independent spawned
-inference processes. The object worker owns the configured detector and uses
+Object detection and face embedding execute in independent spawned
+inference processes. Each object worker owns its detector and uses
 the latency-focused GPU device. The face worker owns the embedding and landmark
 models and uses the independently configured CPU or AUTO device. Face backlog
 therefore cannot queue ahead of a motion-triggered object request.
+
+When object detection is enabled, at least one object worker must load a
+usable model. If none do at startup, the service stays available and periodic
+maintenance retries the pool. It also checks for missing models after a
+worker respawns, without waiting for busy workers. A reload that leaves no usable model triggers
+rollback to the previous configuration.
+
+With multiple workers, tracking and enrichment leave the first worker
+available for incidents. When the remaining workers are busy, up to 16
+tracking and enrichment callers can wait in arrival order for up to 650 ms.
+Waiting callers hold no device reservation. Incident requests take priority
+over these callers, and new optional calls defer while an incident is waiting
+or active. An expired tracking budget blocks further dispatch but preserves a
+frame already sent to inference. A stopped session discards the result after
+the worker drains its reply. Interactive probes and preemptible evidence jobs skip the wait.
+Each admitted optional request reserves one worker. A failed peer can hand
+the request to another free worker while no incident is waiting.
+The local device gate snapshot reports queue depth, expiry, overflow,
+cancellation, lifecycle interruptions and priority deferrals under
+`optional_object_queue`.
+
+Tracking below the baseline limit skips the burst health check. For a burst,
+the limiter checks worker pressure and available memory outside its lock and
+then rechecks capacity. Each update shares one track summary snapshot and
+retains a small independent grayscale image for activity comparisons.
 
 Each worker has its own reusable 64 MB shared-memory frame buffer and duplex IPC
 connection. Uvicorn sends only request metadata and compact results, preserving
 source-coordinate boxes without serializing full NumPy frames through a process
 queue. Calls within each worker remain intentionally serialized to match the
 single-stream latency configuration.
+
+For resized inputs, both boxes and segmentation polygon vertices use the
+actual horizontal and vertical scale factors to return to source coordinates.
+The raw YOLO segmentation parser filters low-confidence and invalid anchors
+in bulk. It keeps the original row indices to pair each surviving box with
+its mask coefficients through non-maximum suppression.
 
 The workers have independent lifecycle supervision, crash counters, restart
 delays, and CPU fallback windows. A native face-model failure does not restart

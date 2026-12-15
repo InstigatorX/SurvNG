@@ -35,6 +35,7 @@ from .media_storage import MediaStorageRegistry
 from .media_sessions import MediaSessionManager
 from .onvif_events import OnvifEventListener, OnvifStopTicket
 from .motion_analysis import FairMotionAnalysisLimiter
+from .detection_watch import RouteWatchProvider
 from .motion_analysis_service import MotionAnalysisService
 from .motion_qualification_service import MotionQualificationService
 from .motion_events import MotionEventCoordinator
@@ -302,7 +303,7 @@ class CameraWorker:
         onvif_cache_dir: Path | None = None,
         capture_backend: CaptureBackend | None = None,
         media_storage: MediaStorageRegistry | None = None,
-        route_detection_watch: Callable[[str, float], Any | None] | None = None,
+        route_detection_watch: RouteWatchProvider | None = None,
         route_target_admitted: Callable[[str, str, int], object] | None = None,
         record_ema_route_candidate: (
             Callable[[str, float, dict[str, Any]], object] | None
@@ -310,6 +311,7 @@ class CameraWorker:
         load_ema_route_candidates: (
             Callable[[str, float, float], list[tuple[float, dict[str, Any]]]] | None
         ) = None,
+        is_route_target: Callable[[str], bool] | None = None,
     ) -> None:
         self.camera = camera
         self.storage_dir = storage_dir
@@ -352,7 +354,6 @@ class CameraWorker:
         )
         self.motion_object_detector = motion_object_detector_factory.create(
             camera=camera,
-            live_frame_provider=lambda: self._get_latest_frame(),
             timestamped_live_frame_provider=self._get_latest_detection_frame,
             timestamped_evidence_frame_provider=self._get_evidence_detection_frame,
             stop_requested=lambda: (
@@ -574,6 +575,7 @@ class CameraWorker:
             route_watch=route_detection_watch,
             record_ema_candidate=record_ema_route_candidate,
             load_ema_candidates=load_ema_route_candidates,
+            is_route_target=is_route_target,
         )
         self.lifecycle = CameraLifecycleService(
             camera_id=camera.id,

@@ -1,6 +1,6 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PriorityExplanation, PriorityRulesDialog } from "./IncidentPriority.jsx";
-import { priorityNames } from "../incidentPriority.mjs";
+import { PriorityFilter } from "./PriorityFilter.jsx";
 import { SearchProgress } from "../shared/SearchProgress.jsx";
 import {
   ChevronLeft,
@@ -646,7 +646,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       if (semanticIncidentRequestRef.current !== controller) return;
       // With no review, people or class filter the list only supplies marks, so a match it did not reach is kept.
       const unfiltered = reviewFilter === "all" && incidentPersonFilter === "all" && incidentClassFilter === "all";
-      const matchingPriority = priorityFilter === "all" ? hydrated : hydrated.filter((item) => item && (item.priority || "normal") === priorityFilter);
+      const matchingPriority = priorityFilter === "all" ? hydrated : hydrated.filter((item) => item && priorityFilter.split(",").includes(item.priority || "normal"));
       setSemanticIncidentResults(rankSemanticIncidentDetails(keepListedIncidents(matchingPriority, listed, { keepUnlisted: unfiltered }), incidentZoneFilter, {
         minConfidence: incidentMinConfidence / 100, labels: incidentFilterValues(incidentObjectFilter),
       }));
@@ -1237,17 +1237,9 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       </>}
     </div>
   );
-  const priorityControl = <section className="priority-filter" aria-label="Priority">
-    <div><strong>Priority</strong>
-      {canCorrectIncident && <button type="button" onClick={() => setManagingPriority(true)} aria-label="Priority rules">Rules</button>}
-    </div>
-    <div className="incident-filter-toggle compact incident-filter-segments priority-levels" role="group" aria-label="Priority filter">
-      {Object.entries(priorityNames).map(([value, name]) => <button key={value} type="button" aria-pressed={priorityFilter === value}
-        className={priorityFilter === value ? "active" : ""} onClick={() => setPriorityFilter(priorityFilter === value ? "all" : value)}>
-        {name}
-      </button>)}
-    </div>
-  </section>;
+  const priorityControl = <PriorityFilter value={priorityFilter} onChange={setPriorityFilter}>
+    {canCorrectIncident && <button type="button" onClick={() => setManagingPriority(true)} aria-label="Priority rules">Rules</button>}
+  </PriorityFilter>;
   const priorityDialog = explainedIncident
     ? <PriorityExplanation incident={explainedIncident} onClose={() => setExplainedIncident(null)} />
     : managingPriority && canCorrectIncident
