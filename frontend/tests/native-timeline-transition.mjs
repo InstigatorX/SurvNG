@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import * as playback from "../src/recordingPlayback.mjs";
 import { recordingSegmentAt, recordingSegmentLocalTime, recordingSeekToleranceSeconds, videoReachedSeekTarget, isRecordingCompatibilityError } from "../src/recordingPlayback.mjs";
 
 const source = readFileSync(new URL("../src/timeline/TimelinePages.jsx", import.meta.url), "utf8");
@@ -12,7 +13,7 @@ function functionSource(name, nextName) {
 // the exact segment URL warmed by the second video instead of waiting for HTTP.
 for (const autoplay of [true, false]) {
   const calls = [];
-  const warmWindow = { start: 110, end: 1010, rows: [{ start_epoch: 110, end_epoch: 120 }] };
+  const warmWindow = { start: 110, end: 1010, rows: [{ start_epoch: 110, end_epoch: 120, video_lead_seconds: .8 }] };
   const context = vm.createContext({
     frameStepSeekRef: { current: false }, frameStep: { leave() {} },
     Number, performance, recordingSegmentAt, snapToRecording: (value) => value,
@@ -34,6 +35,7 @@ for (const autoplay of [true, false]) {
   context.playAt(110.01, autoplay);
   assert.equal(calls.find(([name]) => name === "detail")[1].rows, warmWindow.rows);
   assert.equal(calls.find(([name]) => name === "segment")[1].start_epoch, 110);
+  assert.equal(calls.find(([name]) => name === "segment")[1].video_lead_seconds, .8);
   assert.equal(context.pendingSeekEpochRef.current, 110.01);
   assert.equal(context.autoplayRef.current, autoplay);
   if (!autoplay) assert.deepEqual(calls[0], ["playing", false]);
@@ -77,11 +79,12 @@ for (const recycle of [false, true]) {
 
 // A delayed seeked event on the active element must not settle a newer scrub.
 {
-  const video = { currentTime: 2, duration: 10, seeking: false, paused: true };
+  const video = { currentTime: 2, duration: 12, seeking: false, paused: true };
   const calls = [];
   const context = vm.createContext({
     Number, performance, recordingSegmentLocalTime, recordingSeekToleranceSeconds, videoReachedSeekTarget,
-    videoRef: { current: video }, nativeSegment: { start_epoch: 100, end_epoch: 110 },
+    videoRef: { current: video }, nativeSegment: { start_epoch: 100, end_epoch: 110, video_lead_seconds: .8 },
+    recordingSegmentEpoch: playback.recordingSegmentEpoch,
     pendingSeekEpochRef: { current: 108 }, pendingSeekModeRef: { current: "native-local" },
     desiredEpochRef: {}, ignorePauseUntilRef: {}, autoplayRef: { current: false },
     clearSeekWatchdog: () => calls.push("clear"), setPlayhead: (value) => calls.push(value),
@@ -91,7 +94,7 @@ for (const recycle of [false, true]) {
   context.completePendingNativeSeek(video);
   assert.equal(context.pendingSeekEpochRef.current, 108);
   assert.deepEqual(calls, []);
-  video.currentTime = 8;
+  video.currentTime = 8.8;
   video.seeking = true;
   context.completePendingNativeSeek(video);
   assert.equal(context.pendingSeekEpochRef.current, 108);
@@ -99,6 +102,14 @@ for (const recycle of [false, true]) {
   context.completePendingNativeSeek(video);
   assert.equal(context.pendingSeekEpochRef.current, null);
   assert.deepEqual(calls, ["clear", 108]);
+  vm.runInContext(functionSource("handleNativeSegmentTimeUpdate", "requestRecordingPlay"), context);
+  context.finishClipPreviewAtEnd = () => false;
+  video.currentTime = 9.8;
+  context.handleNativeSegmentTimeUpdate({ currentTarget: video });
+  assert.equal(context.desiredEpochRef.current, 109);
+  vm.runInContext(functionSource("currentPlaybackEpoch", "skipPlayback"), context);
+  Object.assign(context, { playhead: 108, isAllCameras: false, useSegmentPlayback: true });
+  assert.equal(context.currentPlaybackEpoch(), 109);
 }
 
 console.log("native Timeline handoff, pause intent, and stale seek tests passed");

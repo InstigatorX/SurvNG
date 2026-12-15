@@ -42,7 +42,7 @@ import { browserStorage } from "../storage.mjs";
 import { canSetClipBoundaryAtPlayhead, clipPreviewReachedEnd, clipRangeIsValid, setClipBoundaryAtPlayhead } from "../recordingClipSelection.mjs";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { ACTIVE_EXPORT_STATUSES, cacheExportJobs, exportIsActive, fetchExportJob, removeCachedExportJobs } from "../exportPolling.mjs";
-import { nativePlaylistStart, nativePlaylistStartStep, recordingCoverageUnion, recordingPlaybackTimeline, recordingPlaybackTransport, recordingTransportOverride, supportsNativeRecordingHls, recordingSegmentAt, recordingPlayableEpoch, recordingSegmentLocalTime, recordingEpochAfterSegment, recordingEdgeSeekEpoch, recordingLiveEdgeFollow, extendedPlaybackRows, describePlaybackError, ignorePauseAfterSeekMs, isRecordingCompatibilityError, mergeRecordingAvailability, playbackRowsCoverEpoch, prefersJpegScrubPreview, recordingSeekToleranceSeconds, seekVideoToTime, seekWatchdogDelayMs, shouldResumePlaybackAfterSeek, videoReachedSeekTarget } from "../recordingPlayback.mjs";
+import { nativePlaylistStart, nativePlaylistStartStep, recordingCoverageUnion, recordingPlaybackTimeline, recordingPlaybackTransport, recordingTransportOverride, supportsNativeRecordingHls, recordingSegmentAt, recordingSegmentForTransport, recordingSegmentEpoch, recordingSegmentVideoEnd, recordingPlayableEpoch, recordingSegmentLocalTime, recordingEpochAfterSegment, recordingEdgeSeekEpoch, recordingLiveEdgeFollow, extendedPlaybackRows, describePlaybackError, ignorePauseAfterSeekMs, isRecordingCompatibilityError, mergeRecordingAvailability, playbackRowsCoverEpoch, prefersJpegScrubPreview, recordingSeekToleranceSeconds, seekVideoToTime, seekWatchdogDelayMs, shouldResumePlaybackAfterSeek, videoReachedSeekTarget } from "../recordingPlayback.mjs";
 import { useScrubStrips } from "./useScrubStrips.js";
 import { ScrubFrameOverlay } from "./ScrubFrameOverlay.jsx";
 import { useFrameStepper } from "./useFrameStepper.js";
@@ -1086,7 +1086,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   const [playbackWindow, setPlaybackWindow] = useState(null);
   const [playbackWindowRevision, setPlaybackWindowRevision] = useState(0);
   const [manifestRetryToken, setManifestRetryToken] = useState(0);
-  const [nativeSegment, setNativeSegment] = useState(null);
+  const [selectedNativeSegment, setNativeSegment] = useState(null);
   const [nativeSegmentRetryToken, setNativeSegmentRetryToken] = useState(0);
   const [nativePrefetchDetail, setNativePrefetchDetail] = useState(null);
   const [recordingIndexRevision, setRecordingIndexRevision] = useState(0);
@@ -1242,6 +1242,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   const transport = playbackTransport?.scope === nativeScope ? playbackTransport.mode : requestedTransport;
   const useTranscodedPlayback = transport === "transcode";
   const useSegmentPlayback = transport !== "hls";
+  const nativeSegment = recordingSegmentForTransport(selectedNativeSegment, transport);
   playbackTransportRef.current = { scope: nativeScope, mode: transport };
   // Snapshot the start offset only when loading a playback resource. The day
   // overview changes as new recordings arrive; including it here changes src
@@ -1893,7 +1894,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     clearSeekWatchdog();
     const segment = nativeSegment;
     if (segment) {
-      const epoch = segment.start_epoch + Math.max(0, Number(video.currentTime) || 0);
+      const epoch = recordingSegmentEpoch(segment, video.currentTime);
       desiredEpochRef.current = epoch;
       setPlayhead(epoch);
     }
@@ -1956,7 +1957,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       ? Math.max(nativeSegment.start_epoch, Math.min(nativeSegment.end_epoch - 0.01, retained))
       : nativeSegment.start_epoch;
     const localTime = recordingSegmentLocalTime(nativeSegment, target, video);
-    const seekRequired = Number.isFinite(localTime) && Math.abs(video.currentTime - localTime) > 0.05;
+    const seekRequired = Number.isFinite(localTime) && (
+      video.currentTime < nativeSegment.video_lead_seconds || Math.abs(video.currentTime - localTime) > 0.05
+    );
     desiredEpochRef.current = target;
     setPlayhead(target);
     setPlaybackError("");
@@ -1985,7 +1988,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       }
       return;
     }
-    const epoch = nativeSegment.start_epoch + Math.max(0, Number(event.currentTarget.currentTime) || 0);
+    const epoch = recordingSegmentEpoch(nativeSegment, event.currentTarget.currentTime);
     desiredEpochRef.current = epoch;
     setPlayhead(epoch);
     finishClipPreviewAtEnd(event.currentTarget, epoch);
@@ -2057,12 +2060,11 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
         || recordingSegmentAt(warmWindow?.rows, target);
       if (recording) {
         if (!inCurrentWindow && warmWindow) setPlaybackDetail({ ...warmWindow, revision: ++playbackRequestRef.current });
-        const segment = { start_epoch: recording.start_epoch, end_epoch: recording.end_epoch };
         const sameSegment = nativeSegment
-          && nativeSegment.start_epoch === segment.start_epoch
-          && nativeSegment.end_epoch === segment.end_epoch;
+          && nativeSegment.start_epoch === recording.start_epoch
+          && nativeSegment.end_epoch === recording.end_epoch;
         if (sameSegment && video && video.readyState >= 1) {
-          const localTime = recordingSegmentLocalTime(segment, target, video);
+          const localTime = recordingSegmentLocalTime(nativeSegment, target, video);
           pendingSeekEpochRef.current = target;
           pendingSeekModeRef.current = "native-local";
           playbackRequestRef.current += 1;
@@ -2080,10 +2082,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
           pendingSeekModeRef.current = "native-ready";
           setPlaybackWindow(null);
           setPlaybackNotice("Loading recording...");
-          setNativeSegment({
-            start_epoch: segment.start_epoch,
-            end_epoch: segment.end_epoch,
-          });
+          setNativeSegment(recording);
         }
       } else {
         video?.pause();
@@ -2357,7 +2356,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
           const segment = recordingSegmentAt(rows, target);
           if (!segment) throw new Error("No recording segment exists at this time");
           pendingSeekModeRef.current = "native-ready";
-          setNativeSegment({ start_epoch: Number(segment.start_epoch), end_epoch: Number(segment.end_epoch) });
+          setNativeSegment(segment);
         }
       })
       .catch((error) => {
@@ -2676,7 +2675,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     const video = event?.currentTarget;
     if (video !== videoRef.current || Number.isFinite(pendingSeekEpochRef.current)) return;
     const epoch = useSegmentPlayback && nativeSegment
-      ? nativeSegment.start_epoch + Math.max(0, Number(video?.currentTime) || 0)
+      ? recordingSegmentEpoch(nativeSegment, video.currentTime)
       : mediaTimeToEpoch(Number(video?.currentTime));
     if (finishClipPreviewAtEnd(video, epoch)) return;
     continueRecordingPlayback();
@@ -2956,7 +2955,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     let currentEpoch = Number.isFinite(playhead) ? playhead : desiredEpochRef.current;
     if (!isAllCameras && pendingSeekModeRef.current !== "playlist-start" && video && Number.isFinite(video.currentTime)) {
       const mediaEpoch = useSegmentPlayback
-        ? (nativeSegment ? nativeSegment.start_epoch + Math.max(0, video.currentTime) : null)
+        ? recordingSegmentEpoch(nativeSegment, video.currentTime)
         : mediaTimeToEpoch(video.currentTime);
       if (Number.isFinite(mediaEpoch)) currentEpoch = mediaEpoch;
     }
@@ -3524,6 +3523,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
               ref={videoRef}
               src={nativeSegmentUrl}
               nextSrc={nativeNextUrl}
+              videoEndTime={recordingSegmentVideoEnd(nativeSegment)}
               muted={heroMuted}
               autoPlay={autoplayRef.current}
               playbackRate={normalizedTimelinePlaybackRate(playbackRate)}

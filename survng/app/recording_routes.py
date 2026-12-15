@@ -55,6 +55,7 @@ from .manager_access import (
 from .recording_frame_steps import FRAME_STEP_CONTIGUOUS_SECONDS
 from .recording_media import (
     RECORDING_FMP4_VERSION,
+    first_cut_epoch,
     hls_map_transition,
     playback_segment_duration,
     recording_video_lead,
@@ -222,7 +223,13 @@ def _identity_hydrated_recording_incidents(
 
 def _public_recording_row(row: dict) -> dict:
     payload = dict(row)
-    payload.pop("path", None)
+    path = str(payload.pop("path", None) or "")
+    if path.endswith("-000000000.mp4") and first_cut_epoch(Path(path)) is not None:
+        lead = recording_video_lead(row)
+        # Zero still marks a measured cut, whose audio may outlast video.
+        if lead or (row.get("playback_duration_seconds") is not None
+                    and row["playback_duration_seconds"] == row.get("duration_seconds")):
+            payload["video_lead_seconds"] = lead
     return payload
 
 
