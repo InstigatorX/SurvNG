@@ -256,7 +256,12 @@ class RecordingRetentionServiceTest(unittest.TestCase):
             paths = {str(row[0]) for row in connection.execute("SELECT path FROM recordings")}
         self.assertEqual(paths, {str(old)})
 
-    def test_missing_file_on_online_location_still_drops_index_row(self) -> None:
+    @patch(
+        "survng.app.media_storage.shutil.disk_usage",
+        return_value=DiskUsage(10 * 1024**4, 5 * 1024**4, 5 * 1024**4),
+    )
+    def test_missing_file_on_online_location_still_drops_index_row(self, _usage) -> None:
+        # Exercise an online volume independently of the host's free capacity.
         registry = MediaStorageRegistry(
             self.storage / "metadata",
             MediaStorageConfig(locations=[
