@@ -17,6 +17,7 @@ import pytest
 
 from survng.app.config import CameraConfig, RecordingRetentionConfig
 from survng.app.event_store import EventStore
+from survng.app.main_database import closing_connection_factory, database_metrics
 from survng.app.recording_process.index import RecordingIndexMixin
 from survng.app.recording_retention import (
     EXPIRED_TOTALS_SQL,
@@ -650,8 +651,15 @@ def test_continuous_retiming_defers_selection_after_one_retry(tmp_path: Path) ->
                 writer.execute("update recordings set start_epoch=start_epoch-1 where path='/gate/0'")
         return paths & protected
 
+    def measured():
+        connection = sqlite3.connect(index, factory=closing_connection_factory("recording_index"))
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    metrics = database_metrics("recording_index")
+    before = metrics.snapshot()["transactions_failed"]
     service = RecordingRetentionService(
-        tmp_path, tmp_path / "recordings", _connect(index), RecordingRetentionConfig(),
+        tmp_path, tmp_path / "recordings", measured, RecordingRetentionConfig(),
         protected_paths_provider=set, protected_subset_provider=subset,
     )
     assert service._candidates(
@@ -659,6 +667,7 @@ def test_continuous_retiming_defers_selection_after_one_retry(tmp_path: Path) ->
         now_epoch=2_000_000, quota_reclaim_bytes=0, free_reclaim_by_location={},
     ) == []
     assert attempts == 2
+    assert metrics.snapshot()["transactions_failed"] == before
 
 
 def test_selection_does_not_chase_new_or_retimed_clips(tmp_path: Path) -> None:

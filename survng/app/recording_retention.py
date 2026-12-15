@@ -1619,9 +1619,13 @@ class RecordingRetentionService:
                 if self._stop.is_set():
                     return
                 if not prefix.matches(connection, self._stop.is_set):
-                    if self._stop.is_set():
-                        return
-                    raise _SelectionChanged
+                    break
+            else:
+                return
+        # A successful read can report a changed order. Retry outside the
+        # transaction so a normal correction is not a database failure.
+        if not self._stop.is_set():
+            raise _SelectionChanged
 
     @staticmethod
     def _per_camera_storage(
