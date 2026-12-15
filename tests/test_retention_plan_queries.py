@@ -377,13 +377,125 @@ def test_protected_expiry_reads_interleaved_segments_by_rowid(tmp_path: Path) ->
     assert service.plan(now_epoch=now)["per_camera"] == groups
 
 
-def test_snapshot_planning_reads_covering_index(tmp_path: Path) -> None:
+def test_snapshot_planning_reads_covering_index(tmp_path: Path, monkeypatch) -> None:
     store = EventStore(tmp_path)
     ranked = EventStore._latest_snapshot_refs_cte()
-    connection = sqlite3.connect(store.db_path)
-    plan = _plan_steps(connection, ranked + " select count(*) from ranked where snapshot_rank = 1")
+    queries = []
+    real = store._connect
 
+    def measured():
+        conn = real()
+        conn.set_trace_callback(queries.append)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", measured)
+    store.snapshot_retention_plan(0)
+    projections = [sql for sql in queries if "from events " in sql.lower()]
+    assert len(projections) == 1
+    with real() as connection:
+        fast = _plan_steps(connection, projections[0])
+        plan = _plan_steps(connection, ranked + " select count(*) from ranked where snapshot_rank = 1")
+
+    assert any(step.startswith("SCAN events USING COVERING INDEX") for step in fast), fast
+    assert not any("TEMP B-TREE" in step for step in fast), fast
     assert any(step.startswith("SCAN events USING COVERING INDEX") for step in plan), plan
+
+
+def test_snapshot_rollup_cost_and_winners(tmp_path: Path, monkeypatch) -> None:
+    store = EventStore(tmp_path)
+    old = "1969-01-01T00:00:00+00:00"
+    boundary = "1970-01-01T00:00:00+00:00"
+    n = 1500
+    with store._connect() as db:
+        db.executemany(
+            "insert into events(camera_id,kind,snapshot_path,snapshot_size_bytes,created_at) "
+            "values (?,'test',?,?,?)",
+            [(cam, str(i), size, old) for i in range(n) for cam, size in (("old", 11), ("b", 7))]
+            + [("a", "", 999, old), ("a", None, 999, old), ("a", "unknown", 0, old)],
+        )
+        db.executemany(
+            "insert into scene_snapshot_assets values (?,?,?,?)",
+            [(str(i), "a", old if i % 2 else boundary, 2) for i in range(n)]
+            + [("checked", "a", old, 0), ("other", "c", boundary, 4)],
+        )
+        db.execute("insert into snapshot_size_migration values ('checked', ?)", (old,))
+    ticks = 0
+    real = store._connect
+
+    def progress():
+        nonlocal ticks
+        ticks += 1
+        return 0
+
+    def measured():
+        conn = real()
+        conn.set_progress_handler(progress, 100)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", measured)
+    expected = {
+        "file_count": n + 3, "bytes": 9 * n // 2 + 4, "unindexed_files": 1,
+        "expired_files": n // 2 + 2, "expired_bytes": 7 * n // 2,
+        "per_camera": [
+            {"camera_id": "a", "file_count": n // 2 + 2, "bytes": n},
+            {"camera_id": "b", "file_count": n // 2, "bytes": 7 * n // 2},
+            {"camera_id": "c", "file_count": 1, "bytes": 4},
+        ],
+    }
+    assert store.snapshot_retention_plan(0) == expected
+    # Two streaming projections. Ranking both sources with windows uses
+    # over 200 VM instructions per path even with the covering index.
+    assert ticks * 100 < n * 80
+    monkeypatch.setattr("survng.app.event_store.store._SNAPSHOT_PLAN_BYTES", 128)
+    assert store.snapshot_retention_plan(0) == expected
+
+
+def test_snapshot_rollup_delegates_null_assets_and_overflow_to_sql(tmp_path: Path) -> None:
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into scene_snapshot_assets values (null,?,?,?)",
+            [("b", "1968", 1), ("a", "1969", 2)],
+        )
+    assert store.snapshot_retention_plan(0)["per_camera"] == [
+        {"camera_id": "a", "file_count": 1, "bytes": 2},
+    ]
+    with store._connect() as conn:
+        conn.execute("delete from scene_snapshot_assets")
+        conn.executemany(
+            "insert into scene_snapshot_assets values (?,'a','1969',?)",
+            [("a", 2**63 - 1), ("b", 1)],
+        )
+    with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+        store.snapshot_retention_plan(0)
+
+
+def test_snapshot_rollup_reads_one_snapshot_during_path_move(tmp_path: Path, monkeypatch) -> None:
+    store = EventStore(tmp_path)
+    with store._connect() as db:
+        db.execute("insert into events(camera_id,kind,snapshot_path,snapshot_size_bytes,created_at) "
+                   "values ('a','test','before',7,'1969')")
+    real = store._connect
+    moved = False
+
+    def move_between_reads(sql: str) -> None:
+        nonlocal moved
+        if not moved and "from scene_snapshot_assets" in sql.lower():
+            with real() as writer:
+                writer.execute("update events set snapshot_path=''")
+                writer.execute("insert into scene_snapshot_assets values ('after','b','1971',3)")
+            moved = True
+
+    def intercepted():
+        conn = real()
+        conn.set_trace_callback(move_between_reads)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", intercepted)
+    first = store.snapshot_retention_plan(0)
+    assert moved
+    assert first["per_camera"] == [{"camera_id": "a", "file_count": 1, "bytes": 7}]
+    assert store.snapshot_retention_plan(0)["per_camera"] == [{"camera_id": "b", "file_count": 1, "bytes": 3}]
 
 
 def test_idle_plan_skips_protection_but_a_newly_expired_batch_checks_it(tmp_path: Path) -> None:

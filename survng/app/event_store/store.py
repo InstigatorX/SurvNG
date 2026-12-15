@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import sqlite3
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -49,6 +50,103 @@ from .scene_context import EventStoreSceneContextMixin
 from .incident_reviews import EventStoreIncidentReviewMixin
 
 LOGGER = logging.getLogger(__name__)
+
+
+# Limit the in-memory part of a retention report across concurrent callers.
+# The original SQL remains available for large or nonstandard archives.
+_SNAPSHOT_PLAN_SLOT = threading.Lock()
+_SNAPSHOT_PLAN_BYTES = 160 * 1024 * 1024
+_SNAPSHOT_PLAN_KEYS = 300_000
+
+
+@dataclass(slots=True)
+class _SnapshotCounts:
+    files: int = 0
+    size: int = 0
+    unindexed: int = 0
+    expired: int = 0
+    expired_size: int = 0
+
+
+def _snapshot_rollup(conn: sqlite3.Connection, cutoff: str) -> list[dict[str, Any]] | None:
+    """Merge two sequential reads on the caller's WAL snapshot.
+
+    The partial index already orders the newest event for each path first.
+    Assets have a path primary key, so each match consumes one event winner.
+    A second window sort across both histories is unnecessary.
+    """
+    budget = _SNAPSHOT_PLAN_BYTES
+    checked: set[str] = set()
+    for (path,) in conn.execute("select snapshot_path from snapshot_size_migration"):
+        if path is None:
+            continue
+        budget -= sys.getsizeof(path) + 96
+        if budget < 0 or len(checked) >= _SNAPSHOT_PLAN_KEYS:
+            return None
+        checked.add(path)
+
+    events: dict[str, tuple[str, int, str, int]] = {}
+    for path, created, event_id, camera, size in conn.execute(
+        "select snapshot_path, created_at, id, camera_id, snapshot_size_bytes "
+        "from events where snapshot_path != '' order by snapshot_path, created_at desc, id desc"
+    ):
+        if not isinstance(path, str):
+            return None
+        if path in events:
+            continue
+        if (not isinstance(created, str) or not isinstance(camera, str)
+                or not isinstance(size, int) or size < 0):
+            return None
+        # Tuple, two integers and space for the dictionary slot in addition
+        # to the actual (possibly non-ASCII) strings.
+        budget -= 240 + sys.getsizeof(path) + sys.getsizeof(created) + sys.getsizeof(camera)
+        if budget < 0 or len(events) + len(checked) >= _SNAPSHOT_PLAN_KEYS:
+            return None
+        events[path] = created, event_id, camera, size
+
+    groups: dict[str, _SnapshotCounts] = {}
+
+    def add(key: str, timestamp: str, owner: str, length: int) -> bool:
+        nonlocal budget
+        row = groups.get(owner)
+        if row is None:
+            # Include sorting and the output mapping for each camera.
+            budget -= 1024 + sys.getsizeof(owner)
+            if budget < 0 or len(groups) >= 4096:
+                return False
+            row = groups[owner] = _SnapshotCounts()
+        if length < 0 or row.size + length > 2**63 - 1:
+            return False  # Keep SQLite's integer sum semantics.
+        row.files += 1
+        row.size += length
+        if length == 0 and key not in checked:
+            row.unindexed += 1
+        if timestamp < cutoff:
+            row.expired += 1
+            row.expired_size += length
+        return True
+
+    for path, created, camera, size in conn.execute(
+        "select snapshot_path, created_at, camera_id, snapshot_size_bytes from scene_snapshot_assets"
+    ):
+        # The legacy text primary key still permits multiple NULLs. Let
+        # SQLite group those and handle nonstandard imported values.
+        if (not isinstance(path, str) or not isinstance(created, str)
+                or not isinstance(camera, str) or not isinstance(size, int)):
+            return None
+        event = events.pop(path, None)
+        if event is not None and (event[0], event[1]) >= (created, 0):
+            created, _, camera, size = event
+        if not add(path, created, camera, size):
+            return None
+    for path, (created, _, camera, size) in events.items():
+        if not add(path, created, camera, size):
+            return None
+    return [
+        dict(camera_id=camera, file_count=row.files, bytes=row.size,
+             unindexed_files=row.unindexed, expired_files=row.expired, expired_bytes=row.expired_size)
+        for camera, row in sorted(groups.items())
+    ]
 
 
 # Normal references can be probed by exact absolute or storage-relative path.
@@ -1953,11 +2051,19 @@ class EventStore(
         incident writers, so it must not acquire the EventStore writer mutex.
         """
         cutoff = datetime.fromtimestamp(float(cutoff_epoch), timezone.utc).isoformat()
-        ranked = self._latest_snapshot_refs_cte()
         with self._connect() as conn:
-            cameras = conn.execute(
-                ranked
-                + """
+            cameras = None
+            if _SNAPSHOT_PLAN_SLOT.acquire(blocking=False):
+                try:
+                    if not conn.in_transaction:
+                        conn.execute("begin")
+                    cameras = _snapshot_rollup(conn, cutoff)
+                finally:
+                    _SNAPSHOT_PLAN_SLOT.release()
+            if cameras is None:
+                cameras = conn.execute(
+                    self._latest_snapshot_refs_cte()
+                    + """
                 select camera_id,
                        count(*) as file_count,
                        coalesce(sum(snapshot_size_bytes), 0) as bytes,
@@ -1975,9 +2081,9 @@ class EventStore(
                   on sized.snapshot_path = ranked.snapshot_path
                 where snapshot_rank = 1
                 group by camera_id order by camera_id
-                """,
-                (cutoff, cutoff),
-            ).fetchall()
+                    """,
+                    (cutoff, cutoff),
+                ).fetchall()
         file_count = sum(int(row["file_count"] or 0) for row in cameras)
         total_bytes = sum(int(row["bytes"] or 0) for row in cameras)
         unindexed_files = sum(int(row["unindexed_files"] or 0) for row in cameras)
