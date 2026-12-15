@@ -40,10 +40,17 @@ function ZoomSurface() {
     const surface = surfaceRef.current;
     const parent = surface?.parentElement;
     if (!surface) return undefined;
-    const observer = new ResizeObserver(() => setZoom(zoomRef.current));
+    // The pan's limits follow the player's size and the picture's shape
+    // (another stream can have another shape).
+    const refit = () => setZoom(zoomRef.current);
+    const observer = new ResizeObserver(refit);
     observer.observe(surface);
+    parent?.addEventListener("loadedmetadata", refit, true);
+    parent?.addEventListener("resize", refit, true);
     return () => {
       observer.disconnect();
+      parent?.removeEventListener("loadedmetadata", refit, true);
+      parent?.removeEventListener("resize", refit, true);
       parent?.style.removeProperty(ZOOM_PROPERTY);
     };
   }, [setZoom]);
@@ -58,19 +65,13 @@ function ZoomSurface() {
   useEffect(() => {
     const surface = surfaceRef.current;
     if (!surface) return undefined;
+    // Every wheel stays here, as on a fisheye picture in the same players:
+    // one passed on would reach the still-picture zoom of the incident
+    // preview underneath, or the page behind a modal that cannot scroll.
     const wheel = (event) => {
-      // A sideways scroll is not a zoom.
-      if (!event.deltaY) return;
-      if (zoomRef.current.scale <= 1) {
-        // As on the Timeline: nothing to zoom out of leaves the wheel to the
-        // page, and a page scrolled down is being scrolled back up, not
-        // zoomed, unless the wheel is a pinch (which arrives with Ctrl held).
-        if (event.deltaY > 0) return;
-        if (!event.ctrlKey && (document.scrollingElement?.scrollTop || 0) > 0) return;
-      }
       event.preventDefault();
       event.stopPropagation();
-      setZoom(zoomPictureAt(zoomRef.current, event.deltaY, ...fromCenter(event.clientX, event.clientY)));
+      if (event.deltaY) setZoom(zoomPictureAt(zoomRef.current, event.deltaY, ...fromCenter(event.clientX, event.clientY)));
     };
     surface.addEventListener("wheel", wheel, { passive: false });
     return () => surface.removeEventListener("wheel", wheel);
@@ -162,9 +163,11 @@ function ZoomSurface() {
  * Render it inside the positioned element that holds the player's <video>
  * elements, next to FisheyeView. The zoom lasts until resetKey changes or the
  * player closes. Overlays drawn in camera-frame coordinates do not follow the
- * zoom, so pass disabled while one is on show.
+ * zoom, so pass disabled while one is on show. Nothing is drawn without
+ * camera (its settings), so a player that does not pass one is unchanged.
  */
 export function MediaZoom({ camera, resetKey = null, disabled = false }) {
-  if (disabled || cameraFisheyeLens(camera)) return null;
+  // Without the camera's settings its lens is unknown: no zoom until then.
+  if (disabled || !camera || cameraFisheyeLens(camera)) return null;
   return <ZoomSurface key={resetKey ?? ""} />;
 }

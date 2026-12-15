@@ -13961,11 +13961,10 @@ video.recording-startup-pending {
   position: absolute;
   z-index: 1;
   inset: 0;
-  touch-action: pan-x pan-y;
+  touch-action: none;
 }
 
 .media-zoom-surface.zoomed {
-  touch-action: none;
   cursor: grab;
 }
 
