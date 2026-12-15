@@ -4543,7 +4543,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                 <option value="tight">Tight (−0.5…+0.5s only)</option>
                 {refinementStagePreset === "custom" ? <option value="custom">Custom stages</option> : null}
               </select><small>Smaller windows free the detector sooner after each event. Full remains the default evidence profile.</small></label>
-              <label>Refinement retry budget<input type="number" min="0" max="120" step="1" value={config.detector?.event_refinement_retry_seconds ?? 24} onChange={(event) => updateConfig(["detector", "event_refinement_retry_seconds"], Number(event.target.value))} /><small>Seconds spent waiting for finalized recordings and delayed discovery stages.</small></label>
+              <label>Refinement retry budget<input type="number" min="0" max="120" step="1" value={config.detector?.event_refinement_retry_seconds ?? 24} onChange={(event) => updateConfig(["detector", "event_refinement_retry_seconds"], Number(event.target.value))} /><small>Seconds spent waiting for finalized recordings and delayed discovery stages. Zero checks the currently available first stage once without waiting for future frames.</small></label>
               <label>Incident eligibility<select value={String(config.detector?.require_incident_zone ?? true)} onChange={(event) => updateConfig(["detector", "require_incident_zone"], event.target.value === "true")}>
                 <option value="true">Zones</option>
                 <option value="false">Zones + Full Frame</option>

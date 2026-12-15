@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
+from functools import cached_property
 from statistics import median
 from typing import Any
 
@@ -91,6 +92,7 @@ class _TemporalDetectionEvidence:
 
 
 _ImageQuality = VisualQuality
+_QualityCache = dict[tuple[int, int, int, int, int], _ImageQuality]
 
 
 def _image_quality(frame: Frame) -> _ImageQuality:
@@ -101,6 +103,7 @@ def _track_image_qualities(
     sample: _RecordedDetectionSample,
     visible: list[_TemporalDetectionEvidence],
     sample_index: int,
+    cache: _QualityCache,
 ) -> dict[int, _ImageQuality]:
     """Crop quality of each visible track's box, keyed by ``id(track)``."""
     qualities: dict[int, _ImageQuality] = {}
@@ -118,18 +121,28 @@ def _track_image_qualities(
         right = max(left, min(width, int(math.ceil(x2))))
         bottom = max(top, min(height, int(math.ceil(y2))))
         if right - left >= 8 and bottom - top >= 8:
-            qualities[id(track)] = _image_quality(sample.frame[top:bottom, left:right])
+            key = (id(sample), left, top, right, bottom)
+            if key not in cache:
+                cache[key] = _image_quality(sample.frame[top:bottom, left:right])
+            qualities[id(track)] = cache[key]
     return qualities
 
 
 def _combined_image_quality(
     sample: _RecordedDetectionSample,
     track_qualities: dict[int, _ImageQuality],
+    cache: _QualityCache,
 ) -> _ImageQuality:
     """Prefer object-crop quality so timestamps and static scenery cannot win."""
     qualities = list(track_qualities.values())
     if not qualities:
-        return _image_quality(sample.frame)
+        if sample.frame is None:
+            raise ValueError("recorded consensus samples must retain frames")
+        height, width = sample.frame.shape[:2]
+        key = (id(sample), 0, 0, width, height)
+        if key not in cache:
+            cache[key] = _image_quality(sample.frame)
+        return cache[key]
     count = float(len(qualities))
     return _ImageQuality(
         score=sum(item.score for item in qualities) / count,
@@ -418,71 +431,93 @@ def _collect_temporal_evidence(
     return evidence
 
 
-def _refinement_stage_complete(
-    samples: list[_RecordedDetectionSample],
-    minimum_confirmations: int,
-    class_confirmations: dict[str, int] | None = None,
-) -> bool:
-    """Whether every associated track is closed and at least one is confirmed.
+class _RecordedEvidenceCache:
+    """One job, with immutable decoded samples retained by the sampler.
 
-    Uses full-sample track association, not the selected-frame annotation list,
-    so a newly appeared subject on a later offset remains visible to early-exit.
+    Source quality survives late inserts. Association, votes and presentation
+    depend on the ordered sample identities, so only reuse the latest analysis.
     """
-    evidence = _collect_temporal_evidence(samples)
-    if not evidence:
-        return False
-    default_required = max(1, min(5, int(minimum_confirmations)))
-    normalized_class_confirmations = {
-        str(label).strip().lower(): max(1, min(5, int(confirmations)))
-        for label, confirmations in (class_confirmations or {}).items()
-    }
-    required_by_track = {
-        id(track): normalized_class_confirmations.get(
-            track.winning_label.lower(),
-            default_required,
-        )
-        for track in evidence
-    }
-    normally_confirmed_ids = {
-        id(track)
-        for track in evidence
-        if len(track.winning_observations) >= required_by_track[id(track)]
-        and sum(
-            _is_confirming_detection(item)
-            for item in track.winning_observations
-        ) >= required_by_track[id(track)]
-        and any(_eligible_detection(item) for item in track.winning_observations)
-    }
-    if not normally_confirmed_ids:
-        return False
-    rescue_threshold_by_track = {
-        id(track): min(
-            0.99,
-            max(_semantic_rescue_threshold(item) for item in track.winning_observations),
-        )
-        for track in evidence
-        if track.winning_observations
-    }
-    rescue_candidate_ids = {
-        id(track)
-        for track in evidence
-        if id(track) not in normally_confirmed_ids
-        and len(track.winning_observations) >= max(3, required_by_track[id(track)])
-        and track.aggregate_confidence >= rescue_threshold_by_track[id(track)]
-        and any(
-            item.get("spatial_zone_eligible") is True
-            for item in track.winning_observations
-        )
-    }
-    confirmed_ids = normally_confirmed_ids | rescue_candidate_ids
-    if confirmed_ids:
-        confirmed_ids.update(
-            id(track)
-            for track in evidence
-            if track.winning_label.strip().lower() == "face"
-            and len(track.winning_observations) >= required_by_track[id(track)]
-        )
-    return all(id(track) in confirmed_ids for track in evidence)
+
+    def __init__(self, minimum: int, overrides: dict[str, int] | None) -> None:
+        self.minimum = max(1, min(5, int(minimum)))
+        self.overrides = {
+            str(label).strip().lower(): max(1, min(5, int(count)))
+            for label, count in (overrides or {}).items()
+        }
+        self.quality: _QualityCache = {}
+        self._current: _TemporalAnalysis | None = None
+
+    def analyze(self, samples: list[_RecordedDetectionSample]) -> _TemporalAnalysis:
+        previous = self._current
+        if previous is not None and len(previous.samples) == len(samples) and all(
+            old is new for old, new in zip(previous.samples, samples)
+        ):
+            return previous
+        self._current = _TemporalAnalysis(samples, self.minimum, self.overrides, self.quality)
+        return self._current
+
+
+class _TemporalAnalysis:
+    """Share one association and confirmation pass across all consumers."""
+
+    def __init__(
+        self, samples: list[_RecordedDetectionSample], minimum: int,
+        overrides: dict[str, int], quality: _QualityCache,
+    ) -> None:
+        self.samples = list(samples)
+        self.minimum = minimum
+        self.quality = quality
+        self.tracks = _collect_temporal_evidence(self.samples)
+        self.required: dict[int, int] = {}
+        self.rescue_thresholds: dict[int, float] = {}
+        self.normal: set[int] = set()
+        self.rescues: set[int] = set()
+        self._motions: dict[int, ObjectMotionEstimate] = {}
+        self._triggers: dict[int, dict[str, Any]] = {}
+        faces: set[int] = set()
+        for track in self.tracks:
+            label = track.winning_label.lower()
+            items = track.winning_observations
+            required = overrides.get(label, minimum)
+            self.required[id(track)] = required
+            threshold = min(0.99, max((_semantic_rescue_threshold(item) for item in items), default=0.0))
+            self.rescue_thresholds[id(track)] = threshold
+            if len(items) < required:
+                continue
+            if label == "face":
+                faces.add(id(track))
+            if (
+                sum(_is_confirming_detection(item) for item in items) >= required
+                and any(_eligible_detection(item) for item in items)
+            ):
+                self.normal.add(id(track))
+            elif (
+                len(items) >= 3 and track.aggregate_confidence >= threshold
+                and any(item.get("spatial_zone_eligible") is True for item in items)
+            ):
+                self.rescues.add(id(track))
+        self.confirmed = self.normal | self.rescues
+        if self.confirmed:
+            self.confirmed.update(faces)
+
+    @property
+    def stage_complete(self) -> bool:
+        # Rescue-only evidence may be presented but cannot stop sampling.
+        return bool(self.normal) and len(self.confirmed) == len(self.tracks)
+
+    def motion(self, track: _TemporalDetectionEvidence) -> ObjectMotionEstimate:
+        if id(track) not in self._motions:
+            self._motions[id(track)] = _temporal_motion_metrics(track, self.samples)
+        return self._motions[id(track)]
+
+    def trigger(self, track: _TemporalDetectionEvidence) -> dict[str, Any]:
+        if id(track) not in self._triggers:
+            self._triggers[id(track)] = _temporal_trigger_evidence(track, self.samples)
+        return self._triggers[id(track)]
+
+    @cached_property
+    def consensus(self) -> tuple[_RecordedDetectionSample, list[dict[str, Any]]]:
+        return _select_temporal_cover(self)
 
 
 def _refinement_early_exit_ready(
@@ -490,9 +525,7 @@ def _refinement_early_exit_ready(
     stage_index: int,
     stage_offsets: tuple[float, ...],
     samples_by_offset: dict[float, _RecordedDetectionSample],
-    samples: list[_RecordedDetectionSample],
-    minimum_confirmations: int,
-    class_confirmations: dict[str, int] | None = None,
+    analysis: _TemporalAnalysis,
 ) -> bool:
     """Allow skipping remaining stage offsets only after the core window is seen.
 
@@ -501,11 +534,7 @@ def _refinement_early_exit_ready(
     enters at event time. Delayed discovery stages may stop as soon as every
     observed track is confirmed.
     """
-    if not _refinement_stage_complete(
-        samples,
-        minimum_confirmations,
-        class_confirmations,
-    ):
+    if not analysis.stage_complete:
         return False
     if stage_index > 0:
         return True
@@ -599,81 +628,29 @@ def _temporal_consensus(
     class_confirmations: dict[str, int] | None = None,
 ) -> tuple[_RecordedDetectionSample, list[dict[str, Any]]]:
     """Select one recorded frame and retain only repeatable object evidence."""
-    evidence = _collect_temporal_evidence(samples)
-    assignments: dict[tuple[int, int], _TemporalDetectionEvidence] = {}
-    for sample_index, sample in enumerate(samples):
-        for detected in sample.objects:
-            if not _candidate_detection(detected):
-                continue
-            for track in evidence:
-                if (
-                    sample_index in track.observations
-                    and track.observations[sample_index] is detected
-                ):
-                    assignments[(sample_index, id(detected))] = track
-                    break
+    return _RecordedEvidenceCache(minimum_confirmations, class_confirmations).analyze(samples).consensus
 
-    default_required = max(1, min(5, int(minimum_confirmations)))
-    normalized_class_confirmations = {
-        str(label).strip().lower(): max(1, min(5, int(confirmations)))
-        for label, confirmations in (class_confirmations or {}).items()
-    }
-    required_by_track = {
-        id(track): normalized_class_confirmations.get(track.winning_label.lower(), default_required)
-        for track in evidence
-    }
-    normally_confirmed_ids = {
-        id(track)
-        for track in evidence
-        if len(track.winning_observations) >= required_by_track[id(track)]
-        and sum(
-            _is_confirming_detection(item)
-            for item in track.winning_observations
-        ) >= required_by_track[id(track)]
-        and any(_eligible_detection(item) for item in track.winning_observations)
-    }
-    rescue_threshold_by_track = {
-        id(track): min(
-            0.99,
-            max(_semantic_rescue_threshold(item) for item in track.winning_observations),
-        )
-        for track in evidence
-        if track.winning_observations
-    }
-    rescue_candidate_ids = {
-        id(track)
-        for track in evidence
-        if id(track) not in normally_confirmed_ids
-        and len(track.winning_observations) >= max(3, required_by_track[id(track)])
-        and track.aggregate_confidence >= rescue_threshold_by_track[id(track)]
-        and any(
-            item.get("spatial_zone_eligible") is True
-            for item in track.winning_observations
-        )
-    }
-    confirmed_ids = normally_confirmed_ids | rescue_candidate_ids
-    if confirmed_ids:
-        confirmed_ids.update(
-            id(track)
-            for track in evidence
-            if track.winning_label.strip().lower() == "face"
-            and len(track.winning_observations) >= required_by_track[id(track)]
-        )
 
-    motion_by_track = {
-        id(track): _temporal_motion_metrics(track, samples)
-        for track in evidence
-        if id(track) in confirmed_ids
-    }
+def _select_temporal_cover(
+    analysis: _TemporalAnalysis,
+) -> tuple[_RecordedDetectionSample, list[dict[str, Any]]]:
+    samples = analysis.samples
+    evidence = analysis.tracks
+    default_required = analysis.minimum
+    required_by_track = analysis.required
+    normally_confirmed_ids = analysis.normal
+    rescue_threshold_by_track = analysis.rescue_thresholds
+    rescue_candidate_ids = analysis.rescues
+    confirmed_ids = analysis.confirmed
     primary_ids = {
         id(track)
         for track in evidence
         if id(track) in confirmed_ids
         and (
             min(track.observations, default=0) > 0
-            or motion_by_track[id(track)].displacement_ratio
+            or analysis.motion(track).displacement_ratio
             >= REPRESENTATIVE_DYNAMIC_DISPLACEMENT_RATIO
-            or motion_by_track[id(track)].excursion_ratio >= REPRESENTATIVE_DYNAMIC_PATH_RATIO
+            or analysis.motion(track).excursion_ratio >= REPRESENTATIVE_DYNAMIC_PATH_RATIO
         )
     }
     if not primary_ids:
@@ -719,8 +696,8 @@ def _temporal_consensus(
             (clearance for clearance, _area in primary_metrics),
             default=0.0,
         )
-        track_qualities = _track_image_qualities(sample, visible, sample_index)
-        quality = _combined_image_quality(sample, track_qualities)
+        track_qualities = _track_image_qualities(sample, visible, sample_index, analysis.quality)
+        quality = _combined_image_quality(sample, track_qualities, analysis.quality)
         quality_by_sample[sample_index] = quality
         # A crop too small to measure borrows the sample's quality.
         best_primary_view = max(
@@ -884,10 +861,8 @@ def _temporal_consensus(
             "snapshot_edge_clearance_ratio": round(edge_clearance, 5),
             "snapshot_subject_area_ratio": round(subject_area, 5),
         }
-        enriched.update(_temporal_trigger_evidence(track, samples))
-        motion = motion_by_track.get(id(track))
-        if motion is None:
-            motion = _temporal_motion_metrics(track, samples)
+        enriched.update(analysis.trigger(track))
+        motion = analysis.motion(track)
         # Preserve original aggregate diagnostics for historical comparisons.
         # Admission consumers read the versioned estimate instead.
         enriched["temporal_center_displacement_ratio"] = round(motion.raw_displacement_ratio, 5)
@@ -899,13 +874,17 @@ def _temporal_consensus(
             enriched["snapshot_visible"] = False
         return enriched
 
+    assignments = {
+        id(track.observations[selected_index]): track
+        for track in evidence if selected_index in track.observations
+    }
     annotated: list[dict[str, Any]] = []
     represented_confirmed_ids: set[int] = set()
     for detected in selected.objects:
         if not _candidate_detection(detected):
             annotated.append(dict(detected))
             continue
-        track = assignments.get((selected_index, id(detected)))
+        track = assignments.get(id(detected))
         if track is None:
             continue
         annotated.append(
