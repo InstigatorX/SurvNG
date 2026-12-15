@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import struct
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
@@ -53,6 +54,9 @@ _SMALL_EXPIRY_LIMIT = 4096
 # Cap the temporary path set (including its SQLite rows and aliases).
 _MAX_EXPIRY_PROBES = 150_000
 _EXPIRY_PATH_STRIDE = 512
+# In addition to the sparse-row cap, bound retained strings for long paths.
+_EXPIRY_PATH_BYTES = 32 * 1024**2
+_ExpiryDays = dict[int, tuple[bytes | None, dict[int, str]]]
 # Match storage repair: a low-space, full, or read-only location can still prove
 # a file is gone. Offline, unmounted, or unavailable locations cannot. Low space
 # is the state that triggers pressure cleanup, so it must not block deletion.
@@ -176,6 +180,7 @@ class RecordingRetentionService:
         self.recordings_dir = recordings_dir.resolve()
         self.connection_factory = connection_factory
         self._totals = RecordingTotals()
+        self._expiry_paths: tuple[str | None, _ExpiryDays] = (None, {})
         self.config = config
         self.protected_paths_provider = protected_paths_provider if protected_paths_provider is not None else set
         self.protected_subset_provider = protected_subset_provider
@@ -455,7 +460,7 @@ class RecordingRetentionService:
             raise sqlite3.OperationalError("interrupted")
 
     def _expired_path_rows(
-        self, connection: sqlite3.Connection, hint: str,
+        self, connection: sqlite3.Connection, hint: str, index_identity: str | None,
     ) -> list[tuple[str, str, str, int]]:
         """Read the exact expired rows using the two narrow covering indexes.
 
@@ -464,7 +469,40 @@ class RecordingRetentionService:
         key index sequentially. A name never determines eligibility: only a
         rowid in the same read snapshot can supply a path.
         """
-        pending: dict[int, tuple[str, str, int]] = {}
+        # The daily triggers cover rowid, path and day changes, including
+        # conflicts displaced by REPLACE. They intentionally ignore a retime
+        # within a day, so always read current membership and sizes below.
+        old_identity, old_days = self._expiry_paths
+        if index_identity is None or index_identity != old_identity:
+            old_days = {}
+        days: _ExpiryDays = {}
+        reusable: dict[int, dict[int, str]] = {}
+        remaining = _EXPIRY_PATH_BYTES
+        output: list[tuple[str, str, str, int]] = []
+        pending: dict[int, tuple[str, str, int, int]] = {}
+
+        def add(rowid: int, path: str, camera: str, source: str, size: int, day: int) -> None:
+            nonlocal remaining
+            output.append((path, camera, source, size))
+            if index_identity is not None and remaining > 0 and isinstance(path, str):
+                remaining -= sys.getsizeof(path)
+                if remaining >= 0:
+                    days[day][1][rowid] = path
+
+        def previous(day: int) -> dict[int, str]:
+            if day not in reusable:
+                reusable[day] = {}
+                if index_identity is not None:
+                    row = connection.execute(
+                        "SELECT revision FROM recording_total_days WHERE day=?", (day,),
+                    ).fetchone()
+                    revision = row[0] if row else None
+                    days[day] = (revision, {})
+                    old = old_days.get(day)
+                    if old is not None and old[0] == revision:
+                        reusable[day] = old[1]
+            return reusable[day]
+
         streams: list[list[int]] = []
         for camera, source, cutoff in connection.execute(
             "SELECT camera_id, source, cutoff FROM retention_policy"
@@ -472,14 +510,21 @@ class RecordingRetentionService:
             self._check_plan_cancelled()
             anchors = []
             last = None
-            for index, (rowid, size) in enumerate(connection.execute(
-                f"SELECT rowid, size_bytes FROM recordings {hint} "
+            misses = 0
+            for rowid, size, day in connection.execute(
+                "SELECT rowid, size_bytes, cast(end_epoch / 86400 as integer) "
+                f"FROM recordings {hint} "
                 "WHERE camera_id=? AND source=? AND end_epoch<? ORDER BY end_epoch",
                 (camera, source, cutoff),
-            )):
-                if index % _EXPIRY_PATH_STRIDE == 0:
+            ):
+                path = previous(day).get(rowid)
+                if path is not None:
+                    add(rowid, path, camera, source, size, day)
+                    continue
+                if misses % _EXPIRY_PATH_STRIDE == 0:
                     anchors.append(rowid)
-                pending[rowid] = camera, source, size
+                misses += 1
+                pending[rowid] = camera, source, size, day
                 last = rowid
             if last is not None and len(anchors) >= 2:
                 if last != anchors[-1]:
@@ -496,10 +541,9 @@ class RecordingRetentionService:
                     f"SELECT rowid, path FROM recordings WHERE rowid IN ({args})", page,
                 )
 
-        output: list[tuple[str, str, str, int]] = []
         samples = dict(paths([rowid for anchors in streams for rowid in anchors]))
         for rowid, path in samples.items():
-            output.append((path, *pending.pop(rowid)))
+            add(rowid, path, *pending.pop(rowid))
         for anchors in streams:
             misses = 0
             for first, last_id in zip(anchors, anchors[1:]):
@@ -515,7 +559,7 @@ class RecordingRetentionService:
                     ):
                         item = pending.pop(rowid, None)
                         if item is not None:
-                            output.append((path, *item))
+                            add(rowid, path, *item)
                             found += 1
                 except sqlite3.OperationalError as error:
                     # A range can touch malformed TEXT on an unrelated row.
@@ -530,9 +574,12 @@ class RecordingRetentionService:
                 if misses >= 4:
                     break
         for rowid, path in paths(list(pending)):
-            output.append((path, *pending.pop(rowid)))
+            add(rowid, path, *pending.pop(rowid))
         if pending:
             raise RuntimeError("incomplete path lookup in recording retention snapshot")
+        # Publish a complete, private result. Concurrent planners can use
+        # either version only after checking stamps on their own snapshot.
+        self._expiry_paths = (index_identity, days)
         return output
 
     def _protected_expired(
@@ -643,7 +690,10 @@ class RecordingRetentionService:
                 if due > _SMALL_EXPIRY_LIMIT and [
                     col[1] for col in connection.execute("PRAGMA table_info(recordings)") if col[5]
                 ] == ["path"]:
-                    prefix = self._expired_path_rows(connection, hint)
+                    # finish validated the database identity and day triggers
+                    # on this transaction. A fallback must not reuse paths.
+                    identity = prepared[0] if prepared is not None and cached is not None else None
+                    prefix = self._expired_path_rows(connection, hint, identity)
                 else:
                     prefix = self._expired_by_rowid(connection, hint).fetchall()
             else:

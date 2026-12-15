@@ -403,6 +403,98 @@ def test_large_sparse_plan_reads_paths_in_ranges_without_inferring_age_from_name
         assert second["protected_expired_bytes"] == 5000
 
 
+def test_repeat_plan_reuses_stable_paths_but_rechecks_age_and_protection(tmp_path: Path) -> None:
+    path = _recording_index(tmp_path)
+    cutoff = int(3 * DAY + 6000)
+    now = cutoff + 7 * DAY
+    older = {str(tmp_path / f"{i:05d}.mp4") for i in range(5000)}
+    before, after = str(tmp_path / "before.mp4"), str(tmp_path / "after.mp4")
+    _insert_clips(path, [
+        *((name, "gate", i, i + 1, "") for i, name in enumerate(sorted(older))),
+        (before, "gate", cutoff - 2, cutoff - 1, ""),
+        (after, "gate", cutoff, cutoff + 1, ""),
+        *((f"keep{i}", "gate", now - 1, now, "") for i in range(16_000)),
+    ])
+    reads = []
+
+    def trace(sql: str) -> None:
+        query = " ".join(sql.lower().split())
+        if "from recordings where rowid in" in query or "from recordings where path >" in query:
+            reads.append(query)
+
+    def connect():
+        db = _connect(path)()
+        db.set_trace_callback(trace)
+        return db
+
+    requests = []
+    protected = {before}
+
+    def lookup(paths):
+        requests.append(set(paths))
+        return protected & paths
+
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", connect, RecordingRetentionConfig(main_days=7),
+        protected_paths_provider=Mock(side_effect=AssertionError("unexpected full scan")),
+        protected_subset_provider=lookup,
+    )
+
+    def check(expected: set[str]) -> None:
+        requests.clear()
+        reads.clear()
+        row, = service.plan(now_epoch=now)["per_camera"]
+        assert requests == [expected]
+        assert row["protected_expired_files"] == len(expected & protected)
+        assert row["expired_files"] == len(expected - protected)
+        assert row["expired_bytes"] == len(expected - protected)
+
+    check(older | {before})
+    assert reads
+    protected.clear()
+    check(older | {before})
+    assert not reads
+
+    # These same-day retimes leave the daily revision alone. A fresh cutoff
+    # scan must still exclude the first row and include the second.
+    with sqlite3.connect(path) as db:
+        db.execute("update recordings set end_epoch=? where path=?", (cutoff, before))
+        db.execute("update recordings set end_epoch=? where path=?", (cutoff - 1, after))
+    protected.add(after)
+    check(older | {after})
+    assert 0 < len(reads) < 3
+
+    original = min(older)
+    renamed = str(tmp_path / "renamed.mp4")
+    with sqlite3.connect(path) as db:
+        db.execute("update recordings set path=? where path=?", (renamed, original))
+    protected.add(renamed)
+    check((older - {original}) | {renamed, after})
+    assert reads
+
+    # With recursive triggers off, REPLACE can displace a row silently.
+    # A new path at the same rowid must still reach the protection lookup.
+    with sqlite3.connect(path) as db:
+        db.execute("pragma recursive_triggers=off")
+        db.execute(
+            "insert or replace into recordings(rowid, path, camera_id, source, name, "
+            "size_bytes, modified_at, start_epoch, duration_seconds, end_epoch) "
+            "select rowid, ?, camera_id, source, name, size_bytes, modified_at, "
+            "start_epoch, duration_seconds, end_epoch from recordings where path=?",
+            (original, renamed),
+        )
+    protected.add(original)
+    check(older | {after})
+    assert reads
+
+    # Without a required trigger, even repeated reads must avoid reuse.
+    with sqlite3.connect(path) as db:
+        db.execute("drop trigger retention_days_update")
+    for _ in range(2):
+        check(older | {after})
+        assert reads
+
+
 def test_plan_cancellation_between_short_pages_skips_reference_lookup(tmp_path: Path) -> None:
     path = _recording_index(tmp_path)
     _insert_clips(path, [(f"{5000 - i:05d}", "gate", i, i + 1, "") for i in range(5000)])
