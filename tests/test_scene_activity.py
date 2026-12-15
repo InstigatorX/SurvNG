@@ -176,8 +176,8 @@ def test_recorded_confirmation_acquires_whole_plan_despite_semantic_consensus():
     detector._enrich_depth=lambda image,objects,*args,**kwargs:objects
     offsets=(-1,-.5,0,.5,1)
     with patch("survng.app.motion_pipeline.object_detection._refinement_early_exit_ready",side_effect=AssertionError("semantic early exit forbidden")):
-        result=detector._detect_with_budget(datetime.fromtimestamp(1000,timezone.utc),stages=(offsets,),
-            retry_seconds=1,allow_representative_refinement=False,refinement_pending=False,
+        result=detector._detect_with_budget(stages=(offsets,),
+            allow_representative_refinement=False,refinement_pending=False,
             workflow_started=time.monotonic(),timing=defaultdict(float),event_epoch=1000,
             deadline=time.monotonic()+1,planned_offsets=offsets,prefetched_rows=[],scene_confirmation=True,settle_seconds=0)
     batch=next(item for item in result.objects if item.get("status")=="scene_observations")

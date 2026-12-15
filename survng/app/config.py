@@ -1062,6 +1062,23 @@ class ObjectTrackingConfig(BaseModel):
         )
 
 
+RECORDED_EVENT_FRAME_STAGES = (
+    (-1.0, -0.5, 0.0, 0.5, 1.0),
+    (1.5, 2.0, 2.5, 3.0),
+    (3.5, 4.0, 4.5),
+    (8.0, 8.5),
+    (12.0, 12.5),
+)
+RECORDED_ROUTE_DENSE_EVENT_FRAME_STAGES = (
+    (-1.0, -0.5, 0.0, 0.5, 1.0),
+    (1.5, 2.0, 2.5, 3.0),
+    (3.5, 4.0, 4.5, 5.0, 5.5, 6.0),
+    (6.5, 7.0, 7.5),
+    (8.0, 8.5),
+    (12.0, 12.5),
+)
+
+
 class DetectorConfig(BaseModel):
     enabled: bool = False
     backend: Literal["openvino", "coreml"] = "openvino"
@@ -1114,25 +1131,12 @@ class DetectorConfig(BaseModel):
     # Recorded refinement occupancy budgets. The bridge after the initial
     # window confirms subjects that enter or become clear a few seconds late.
     event_refinement_stages: list[list[float]] = Field(
-        default_factory=lambda: [
-            [-1.0, -0.5, 0.0, 0.5, 1.0],
-            [1.5, 2.0, 2.5, 3.0],
-            [3.5, 4.0, 4.5],
-            [8.0, 8.5],
-            [12.0, 12.5],
-        ]
+        default_factory=lambda: [list(stage) for stage in RECORDED_EVENT_FRAME_STAGES]
     )
     # Route-confirmed motion gets denser coverage during the likely transit
     # window, while retaining the ordinary refinement plan for all other work.
     event_route_refinement_stages: list[list[float]] = Field(
-        default_factory=lambda: [
-            [-1.0, -0.5, 0.0, 0.5, 1.0],
-            [1.5, 2.0, 2.5, 3.0],
-            [3.5, 4.0, 4.5, 5.0, 5.5, 6.0],
-            [6.5, 7.0, 7.5],
-            [8.0, 8.5],
-            [12.0, 12.5],
-        ]
+        default_factory=lambda: [list(stage) for stage in RECORDED_ROUTE_DENSE_EVENT_FRAME_STAGES]
     )
     event_refinement_retry_seconds: float = Field(default=24.0, ge=0.0, le=120.0)
     event_refinement_settle_seconds: float = Field(default=0.75, ge=0.0, le=5.0)
@@ -1172,7 +1176,7 @@ class DetectorConfig(BaseModel):
         value: object,
         *,
         field_name: str,
-        default: list[list[float]],
+        default: tuple[tuple[float, ...], ...],
     ) -> list[list[float]]:
         if value in (None, ""):
             return [list(stage) for stage in default]
@@ -1222,13 +1226,7 @@ class DetectorConfig(BaseModel):
         return cls._normalize_refinement_stages(
             value,
             field_name="event_refinement_stages",
-            default=[
-                [-1.0, -0.5, 0.0, 0.5, 1.0],
-                [1.5, 2.0, 2.5, 3.0],
-                [3.5, 4.0, 4.5],
-                [8.0, 8.5],
-                [12.0, 12.5],
-            ],
+            default=RECORDED_EVENT_FRAME_STAGES,
         )
 
     @field_validator("event_route_refinement_stages", mode="before")
@@ -1237,14 +1235,7 @@ class DetectorConfig(BaseModel):
         return cls._normalize_refinement_stages(
             value,
             field_name="event_route_refinement_stages",
-            default=[
-                [-1.0, -0.5, 0.0, 0.5, 1.0],
-                [1.5, 2.0, 2.5, 3.0],
-                [3.5, 4.0, 4.5, 5.0, 5.5, 6.0],
-                [6.5, 7.0, 7.5],
-                [8.0, 8.5],
-                [12.0, 12.5],
-            ],
+            default=RECORDED_ROUTE_DENSE_EVENT_FRAME_STAGES,
         )
 
     @field_validator("event_class_confirmation_frames", mode="before")
