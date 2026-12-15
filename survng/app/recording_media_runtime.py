@@ -37,7 +37,16 @@ from .media_sessions import (
     MediaSessionLease,
     MediaSessionRequest,
 )
-from .recording_media import RECORDING_FMP4_VERSION, concatenated_clip_timing, event_clip_window, mp4_video_dimensions, playback_segment_duration
+from .recording_media import (
+    RECORDING_FMP4_VERSION,
+    concatenated_clip_timing,
+    event_clip_window,
+    mp4_video_dimensions,
+    playback_segment_duration,
+    recording_concat_input_args,
+    recording_concat_timing,
+    recording_video_lead,
+)
 from .recording_mp4 import offset_fmp4_timestamps
 from .recorded_decoder import (
     FAILURE_TIMEOUT,
@@ -218,6 +227,9 @@ class RecordingMediaRuntime:
                     media_offset,
                     active_manager=selected_manager,
                 )
+            ),
+            remuxer_with_lead=lambda path, duration, media_offset, lead: self._recording_fmp4_files(
+                path, duration, media_offset, video_lead=lead, active_manager=selected_manager,
             ),
         )
 
@@ -648,12 +660,15 @@ class RecordingMediaRuntime:
         media_offset: float,
         origin: str = 'playback',
         *,
+        video_lead: float = 0.0,
         active_manager: AppManager | None = None,
     ) -> tuple[Path, Path]:
         selected_manager = active_manager or self.manager
         selected_config = getattr(selected_manager, 'config', self.config)
         stat = path.stat()
         fingerprint = f'v{RECORDING_FMP4_VERSION}:{path.resolve()}:{stat.st_mtime_ns}:{stat.st_size}:{duration:.3f}:{media_offset:.3f}'
+        if video_lead:
+            fingerprint += f':lead={video_lead:.6f}'
         cache_key = hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()[:24]
         cache_dir = selected_manager.storage_dir / 'playback-cache' / 'fmp4' / cache_key
         init_path = cache_dir / 'init.mp4'
@@ -678,7 +693,8 @@ class RecordingMediaRuntime:
             # own init (for example, after a codec change).
             # Preserve decoder preroll too: automatic negative-timestamp shifting
             # adds per-source A/V edit offsets that native HLS can turn into gaps.
-            command = [selected_config.ffmpeg_path, '-hide_banner', '-loglevel', 'warning', '-i', str(path), '-t', f'{duration:.3f}', '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-avoid_negative_ts', 'disabled']
+            seek = ['-ss', f'{video_lead:.6f}'] if video_lead else []
+            command = [selected_config.ffmpeg_path, '-hide_banner', '-loglevel', 'warning', *seek, '-i', str(path), '-t', f'{duration:.3f}', '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-avoid_negative_ts', 'disabled']
             if codec in {'hevc', 'h265'}:
                 command.extend(['-tag:v', 'hvc1'])
             # Let native HLS preroll audio and video together after a seek.
@@ -813,6 +829,7 @@ class RecordingMediaRuntime:
             raise HTTPException(status_code=404, detail='no recording exists at this time')
         duration = max(0.05, end_epoch - start_epoch)
         raw_offset = max(0.0, epoch - start_epoch)
+        video_lead = recording_video_lead(row)
         requested_width = 0 if native_resolution else max(320, min(1920, int(width)))
         preview_offset = min(
             max(
@@ -832,6 +849,8 @@ class RecordingMediaRuntime:
             f'v3:{source_path}:{stat.st_mtime_ns}:{stat.st_size}:'
             f'{preview_offset:.3f}:{requested_width}:{int(exact)}'
         )
+        if video_lead:
+            fingerprint += f':lead={video_lead:.6f}'
         cache_key = hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()[:32]
         cache_dir = selected_manager.database_dir / 'recording-preview-cache'
         preview_path = cache_dir / f'{cache_key}.jpg'
@@ -882,7 +901,7 @@ class RecordingMediaRuntime:
                     selected_config.ffmpeg_path, '-hide_banner',
                     '-loglevel', 'info' if exact else 'error',
                     *RECORDED_FRAME_INPUT_THREAD_ARGS,
-                    '-ss', f'{preview_offset:.3f}', '-i', str(source_path),
+                    '-ss', f'{preview_offset + video_lead:.3f}', '-i', str(source_path),
                     '-map', '0:v:0', '-frames:v', '1',
                     *RECORDED_FRAME_OUTPUT_THREAD_ARGS,
                     *(['-vf', ','.join(filters)] if filters else []),
@@ -948,6 +967,7 @@ class RecordingMediaRuntime:
         start_epoch = float(row.get('start_epoch') or 0)
         end_epoch = float(row.get('end_epoch') or start_epoch)
         duration = max(0.05, end_epoch - start_epoch)
+        video_lead = recording_video_lead(row)
         tile_width = max(160, min(640, int(width)))
         # One frame a second; a long segment is thinned to at most 60 tiles.
         step = max(1, math.ceil(duration / RECORDING_STRIP_MAX_TILES))
@@ -962,6 +982,8 @@ class RecordingMediaRuntime:
             f'strip-v1:{source_path}:{stat.st_mtime_ns}:{stat.st_size}:'
             f'{duration:.3f}:{tile_width}:{step}:{columns}x{rows}'
         )
+        if video_lead:
+            fingerprint += f':lead={video_lead:.6f}'
         cache_key = hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()[:32]
         cache_dir = selected_manager.database_dir / 'recording-preview-cache'
         strip_path = cache_dir / f'{cache_key}.jpg'
@@ -1030,6 +1052,7 @@ class RecordingMediaRuntime:
                     selected_config.ffmpeg_path, '-hide_banner', '-loglevel', 'info', '-nostdin',
                     *decode,
                     *(['-skip_frame', 'nokey'] if keyframes_only else []),
+                    *(['-ss', f'{video_lead:.6f}'] if video_lead else []),
                     '-i', str(source_path),
                     '-map', '0:v:0', '-an', '-frames:v', '1',
                     *RECORDED_FRAME_OUTPUT_THREAD_ARGS,
@@ -1207,7 +1230,8 @@ class RecordingMediaRuntime:
         selected_manager = active_manager or self.manager
         selected_config = getattr(selected_manager, 'config', self.config)
         source_path = self._recording_storage_path(row.get('path'), active_manager=selected_manager)
-        start_epoch = float(row.get('start_epoch') or 0)
+        # Packet times are file-relative, including any leading audio.
+        start_epoch = float(row.get('start_epoch') or 0) - recording_video_lead(row)
         frames = self._recording_segment_frames(row, active_manager=selected_manager)
         index = frame_index_at(frames.times, epoch - start_epoch)
         run_start, run_stop = frame_run(frames, index)
@@ -1616,7 +1640,10 @@ class RecordingMediaRuntime:
                                 continue
                             warmed.add(target_path)
                             media_offset = sum((float(item['duration_seconds']) for item in rows[:index]))
-                            self._recording_fmp4_files(Path(target_path), float(target['duration_seconds']), media_offset, origin='prewarm')
+                            self._recording_fmp4_files(
+                                Path(target_path), float(target['duration_seconds']), media_offset,
+                                origin='prewarm', video_lead=recording_video_lead(target),
+                            )
                     except RecordingPrewarmCancelled:
                         return
                     except Exception:
@@ -1645,6 +1672,7 @@ class RecordingMediaRuntime:
             path,
             segment_duration,
             media_offset,
+            video_lead=recording_video_lead(row),
             active_manager=selected_manager,
         )
 
@@ -1880,9 +1908,13 @@ class RecordingMediaRuntime:
         if self._event_clip_qsv_enabled(source_codec):
             commands.append(('qsv', self._event_clip_qsv_command(source_codec, concat_path, local_start, duration, tmp_path)))
         commands.append(('cpu', self._event_clip_cpu_command(concat_path, local_start, duration, tmp_path)))
+        concat_args = recording_concat_input_args(selected)
         try:
             last_error = 'event clip generation failed'
             for backend, command in commands:
+                if concat_args:
+                    index = command.index('-f')
+                    command[index:index] = concat_args
                 tmp_path.unlink(missing_ok=True)
                 clip_timeout = max(60.0, min(600.0, duration * 2.0))
                 result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=clip_timeout)
@@ -1908,7 +1940,8 @@ class RecordingMediaRuntime:
             raise HTTPException(status_code=400, detail='recording path is invalid')
         handle = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.ffconcat', prefix='survng-recordings-', delete=False)
         with handle:
-            for path_value in paths:
+            for path_value, row in zip(paths, rows, strict=True):
                 escaped = path_value.replace('\\', '\\\\').replace("'", "'\\''")
                 handle.write(f"file '{escaped}'\n")
+                handle.write(recording_concat_timing(row))
         return Path(handle.name)

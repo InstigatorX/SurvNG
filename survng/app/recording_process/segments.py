@@ -268,7 +268,9 @@ class SegmentPublisher:
                 LOGGER.warning("No usable closed video interval at cut %d", sequence)
                 self.next_timing_warning = now + 60
             return
-        if abs(start - provisional) <= 0.1:
+        # The muxer's first CSV start can be zero even when audio precedes
+        # the first video keyframe. Queue one closed-file probe per generation.
+        if sequence and abs(start - provisional) <= 0.1:
             return
         path = self._destination(sequence, provisional)
         epoch = self._epoch(sequence, start)
@@ -481,7 +483,12 @@ class SegmentPublisher:
                     offset = float(end)
                     if not math.isfinite(offset) or offset < 0:
                         raise ValueError("invalid segment timing")
-                    if self.last_offset is not None and self.sequence > 1:
+                    if self.sequence == 1:
+                        # With no successor the final-index checkpoint already
+                        # probes cut zero. With a successor retain the work
+                        # before the cut can fall off the bounded replay tail.
+                        self._correct_start(0, 0.0, 0.0, offset)
+                    elif self.last_offset is not None:
                         self._correct_start(self.sequence - 1, self.last_offset, float(start), offset)
                     self.cursor = journal.tell()
                     return offset

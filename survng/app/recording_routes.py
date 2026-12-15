@@ -57,6 +57,7 @@ from .recording_media import (
     RECORDING_FMP4_VERSION,
     hls_map_transition,
     playback_segment_duration,
+    recording_video_lead,
     resolve_stream_fingerprints,
 )
 
@@ -392,6 +393,10 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             )
             selected = replace(
                 selected,
+                # The original start also determines how much leading
+                # audio the already published fragment skipped.
+                wall_start_epoch=served.start_epoch,
+                wall_end_epoch=served.start_epoch + served.duration_seconds,
                 media_duration_seconds=served.duration_seconds,
             )
         # The manifest owns the compact media timeline. Index changes between
@@ -1109,15 +1114,16 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
         start = float(row["start_epoch"])
         end = float(row["end_epoch"])
         frames = deps.recording_segment_frames(active_manager, row)
+        lead = recording_video_lead(row)
         # Only times this segment answers for: frame.jpg finds a frame by
         # the segment that holds its time.
         times = [
-            round(start + offset, 6) for offset in frames.times
-            if start <= start + offset < end
+            round(start + (offset - lead), 6) for offset in frames.times
+            if 0 <= offset - lead < end - start
         ]
         if not times:
             # The video lies outside the indexed span: show its first frame.
-            times = [round(start + max(0.0, min(frames.times[0], end - start - 0.001)), 6)]
+            times = [round(start + max(0.0, min(frames.times[0] - lead, end - start - 0.001)), 6)]
         previous = None
         following = None
         for nearby in active_manager.recorder.recording_rows_between(

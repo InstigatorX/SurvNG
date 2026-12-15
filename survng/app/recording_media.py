@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import struct
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,57 @@ from .recording_mp4 import iter_mp4_boxes
 
 # Bump when fragment bytes change so disk and browser caches expire together.
 RECORDING_FMP4_VERSION = 8
+_FIRST_CUT = re.compile(
+    r"([0-9]{8}-[0-9]{6}\.[0-9]{6}[+-][0-9]{4})-[0-9a-f]{32}-000000000\.mp4"
+)
+
+
+def first_cut_epoch(path: Path) -> float | None:
+    """The file clock origin for a recorder generation's first MP4."""
+    match = _FIRST_CUT.fullmatch(path.name)
+    if match is not None:
+        try:
+            return datetime.strptime(match[1], "%Y%m%d-%H%M%S.%f%z").timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+def recording_video_lead(row: dict[str, Any]) -> float:
+    """Seconds to skip in the original MP4 to reach indexed video time zero.
+
+    Only cut zero's name is the file clock origin. A later cut's difference
+    from its published name can be a real muxer gap, never a seek offset.
+    """
+    path = str(row.get("path") or "")
+    if not path.endswith("-000000000.mp4"):
+        return 0.0
+    origin = first_cut_epoch(Path(path))
+    if origin is None or row.get("start_epoch") is None:
+        return 0.0
+    lead = round(float(row["start_epoch"]) - origin, 6)
+    return lead if 0 < lead <= 900 else 0.0
+
+
+def recording_concat_timing(row: dict[str, Any]) -> str:
+    """Keep a first cut's audio lead/tail out of the concatenated video clock."""
+    path = str(row.get("path") or "")
+    if not path.endswith("-000000000.mp4") or first_cut_epoch(Path(path)) is None:
+        return ""
+    lead = recording_video_lead(row)
+    duration = float(row.get("duration_seconds") or 0)
+    if not (0 < duration <= 900) or not (lead or row.get("playback_duration_seconds") == duration):
+        return ""
+    return f"inpoint {lead:.6f}\noutpoint {lead + duration:.6f}\nduration {duration:.6f}\n"
+
+
+def recording_concat_input_args(rows: list[dict[str, Any]]) -> list[str]:
+    """Retain video time zero when a concat inpoint yields AAC preroll.
+
+    A negative audio timestamp can otherwise move the entire concat forward
+    by a frame, losing the last video frame to the requested output duration.
+    """
+    return ["-copyts"] if any(recording_video_lead(row) for row in rows) else []
 
 
 def event_clip_window(
@@ -525,6 +578,10 @@ _MAX_FRAGMENTED_DURATION_SECONDS = 900.0
 @lru_cache(maxsize=4096)
 def _cached_playback_metadata(path_value: str, modified_ns: int, size: int) -> tuple[str, float | None]:
     del modified_ns, size
+    return _read_playback_metadata(path_value)
+
+
+def _read_playback_metadata(path_value: str) -> tuple[str, float | None]:
     moov = _read_mp4_box(Path(path_value), b"moov")
     if not moov:
         return "", None
@@ -559,8 +616,14 @@ def mp4_stream_fingerprint(path: Path) -> str:
     return mp4_playback_metadata(path)[0]
 
 
-def mp4_playback_metadata(path: Path) -> tuple[str, float | None]:
-    """Read cached stream identity and video duration from MP4 headers only."""
+def mp4_playback_metadata(path: Path, *, fresh: bool = False) -> tuple[str, float | None]:
+    """Read stream identity and video duration from MP4 headers only.
+
+    A final first-cut probe must recover from even a cached failed read:
+    another write to a closed file won't change the cache key.
+    """
+    if fresh:
+        return _read_playback_metadata(str(path))
     try:
         stat = path.stat()
     except OSError:
