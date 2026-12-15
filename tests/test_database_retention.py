@@ -768,6 +768,96 @@ def test_named_file_is_released_without_volume_checks(tmp_path: Path) -> None:
     assert _queued_motion_work(store) == (0, 0)
 
 
+def test_image_path_owner_lookup_seeks_within_untagged_embeddings(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    with store._connect() as db:
+        db.execute("create table semantic_embeddings(observation_id text, image_path text)")
+        db.execute(
+            "create index idx_semantic_observation on semantic_embeddings(observation_id, image_path)"
+        )
+        db.executemany(
+            "insert into semantic_embeddings values ('', ?)",
+            ((f"other-{i}",) for i in range(12_000)),
+        )
+        db.executemany(
+            "insert into semantic_embeddings values (?, ?)",
+            (("", "cover"), ("obs", "linked"), (None, "legacy"), ("obs", "linked")),
+        )
+
+    steps = 0
+    original = store._connect
+
+    def progress():
+        nonlocal steps
+        steps += 100
+
+    def counted():
+        db = original()
+        db.set_progress_handler(progress, 100)
+        return db
+
+    monkeypatch.setattr(store, "_connect", counted)
+    values = {"cover", "linked", "legacy", "orphan"}
+    assert _retention(store)._named_image_paths(values) == values - {"orphan"}
+    # Scanning the whole observation index takes over 100,000 VM steps.
+    assert 0 < steps < 15_000
+    with original() as db:
+        db.execute("drop index idx_semantic_observation")
+        db.execute("alter table semantic_embeddings drop column observation_id")
+    assert _retention(store)._named_image_paths(values) == values - {"orphan"}
+
+
+def test_image_reference_moving_between_owners_survives_the_final_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion")["id"]
+    raw = "motion_samples/gate/moving.jpg"
+    target = tmp_path / raw
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"jpg")
+    _queue_motion_work(store, raw)
+    with sqlite3.connect(store.db_path) as db:
+        assert db.execute("pragma journal_mode").fetchone()[0] == "wal"
+        db.execute("create table if not exists incident_observations (snapshot_path text)")
+    retention = _retention(store)
+    original_verdict = retention._motion_verdict
+    original_connect = store._connect
+    changes = []
+
+    def adopt(path):
+        if not changes:
+            with sqlite3.connect(store.db_path) as writer:
+                writer.execute("insert into incident_observations values (?)", (raw,))
+            changes.append("adopted")
+        return original_verdict(path)
+
+    def move(sql):
+        if changes != ["adopted"] or "from incident_observations " not in sql.lower():
+            return
+        # The reader has already visited events. Move the reference in one
+        # WAL commit so there is never a point at which the file is unowned.
+        with sqlite3.connect(store.db_path) as writer:
+            writer.execute("update events set snapshot_path=? where id=?", (raw, event))
+            writer.execute("delete from incident_observations where snapshot_path=?", (raw,))
+        changes.append("moved")
+
+    def traced():
+        db = original_connect()
+        db.set_trace_callback(move)
+        return db
+
+    monkeypatch.setattr(store, "_connect", traced)
+    monkeypatch.setattr(retention, "_motion_verdict", adopt)
+    result = retention.run_once()
+    assert changes == ["adopted", "moved"]
+    with original_connect() as reader:
+        assert reader.execute("select snapshot_path from events where id=?", (event,)).fetchone()[0] == raw
+    assert target.exists()
+    assert result["motion_sample_files_deleted"] == 0
+    assert _queued_motion_work(store) == (0, 0)
+
+
 def test_file_named_during_the_volume_checks_is_kept(tmp_path: Path) -> None:
     store = EventStore(tmp_path)
     samples = tmp_path / "motion_samples" / "gate"

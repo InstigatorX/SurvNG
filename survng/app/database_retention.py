@@ -893,17 +893,30 @@ class DatabaseRetention:
         named: set[str] = set()
         ordered = sorted(values)
         with self._events._connect() as conn:
+            # A reference may move between owners in a single commit. Each
+            # pass needs a consistent view, independent of the volume checks.
+            conn.execute("begin")
             for table, column in IMAGE_OWNERS:
                 columns = {str(row[1]) for row in conn.execute(f"pragma table_info('{table}')")}
                 if column not in columns:
                     continue
+                ranges = ("",)
+                if table == "semantic_embeddings" and "observation_id" in columns:
+                    keys = [row[2] for row in conn.execute("pragma index_info('idx_semantic_observation')")]
+                    if keys[:2] == ["observation_id", "image_path"]:
+                        # Event covers have no observation. Seek their paths
+                        # directly instead of scanning that entire prefix.
+                        # Include all other keys, also on nullable older stores.
+                        ranges = (" = ''", " > ''", " < ''", " is null")
                 # ``!= ''`` lets partial snapshot indexes serve the lookup.
                 for chunk in _chunks(ordered, BATCH_ROWS):
-                    named.update(str(row[0]) for row in conn.execute(
+                    query = (
                         f"select {column} from {table} where {column} != '' "
-                        f"and {column} in ({_marks(chunk)})",
-                        tuple(chunk),
-                    ))
+                        f"and {column} in ({_marks(chunk)})"
+                    )
+                    for bound in ranges:
+                        clause = f" and observation_id{bound}" if bound else ""
+                        named.update(str(row[0]) for row in conn.execute(query + clause, tuple(chunk)))
         return named
 
     def _write(self, step: dict[str, int], operation: Callable[[MainDatabaseConnection], int]) -> None:
