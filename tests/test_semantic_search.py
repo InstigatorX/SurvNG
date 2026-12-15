@@ -14,9 +14,11 @@ import cv2
 
 from survng.app import semantic_changes
 from survng.app.semantic_search import (
+    IsolatedOpenVinoManifestEncoder,
     OpenVinoManifestEncoder,
     SemanticEvidence,
     SemanticIndex,
+    SemanticInferenceError,
     SemanticModelIdentity,
     SemanticQueryPlan,
     SemanticSearchService,
@@ -51,6 +53,121 @@ class SemanticCompilationPolicyTest(unittest.TestCase):
                         [(str(root / "image_encoder.xml"), device, expected),
                          (str(root / "text_encoder.xml"), device, expected)],
                     )
+
+
+class SemanticTextWorkerTest(unittest.TestCase):
+    def test_replacement_worker_must_use_the_same_vocabulary(self) -> None:
+        identity = SemanticModelIdentity("test", "model", "prep", 2)
+        ctx = Mock()
+        links = [Mock() for _ in range(3)]
+        processes = [Mock() for _ in links]
+        # Even a rejected worker that ignores terminate must be reaped.
+        processes[2].kill.side_effect = lambda: setattr(processes[2].is_alive, "return_value", False)
+        ctx.Pipe.side_effect = [(link, Mock()) for link in links]
+        ctx.Process.side_effect = processes
+        for i, digest in enumerate(("a", "a", "b")):
+            links[i].recv.side_effect = [
+                {"type": "ready", "vocabulary_digest": digest * 64},
+                {"type": "result", "id": i, "value": [[1, 0]]},
+            ]
+        with patch("survng.app.semantic_search.multiprocessing.get_context", return_value=ctx):
+            proxy = IsolatedOpenVinoManifestEncoder(Path("unused"), {}, "CPU", identity)
+            try:
+                processes[0].is_alive.return_value = False
+                np.testing.assert_array_equal(proxy.encode_text(["first"]), [[1, 0]])
+                processes[1].is_alive.return_value = False
+                with self.assertRaisesRegex(SemanticInferenceError, "vocabulary changed"):
+                    proxy.encode_text(["second"])
+                links[2].send.assert_not_called()
+                links[2].close.assert_called_once()
+                processes[2].terminate.assert_called_once()
+                self.assertIsNone(proxy.worker_pid)
+                with self.assertRaisesRegex(SemanticInferenceError, "vocabulary changed"):
+                    proxy.encode_text(["third"])
+                self.assertEqual(ctx.Process.call_count, 3)
+                processes[2].kill.assert_called_once()
+                self.assertEqual(processes[2].join.call_count, 2)
+            finally:
+                for process in processes:
+                    process.is_alive.return_value = False
+                proxy.close()
+
+    def test_proxy_starts_and_retries_text_without_loading_the_vocabulary(self) -> None:
+        identity = SemanticModelIdentity("test", "model", "prep", 2)
+        messages = []
+        links = [Mock(), Mock()]
+        links[1].recv.return_value = {"type": "result", "id": 2, "value": [[3, 4], [0, 1]]}
+
+        def start(proxy):
+            process = proxy._process = Mock()
+            process.is_alive.return_value = True
+
+            def exit_worker():
+                process.is_alive.return_value = False
+
+            def disconnect(_request):
+                exit_worker()
+                raise BrokenPipeError
+
+            process.terminate.side_effect = exit_worker
+            proxy._connection = links.pop(0)
+            if not messages:
+                proxy._connection.send.side_effect = disconnect
+            messages.append(proxy._connection.send)
+
+        with (
+            patch("survng.app.semantic_search._semantic_tokenizer") as tokenizer,
+            patch.object(IsolatedOpenVinoManifestEncoder, "_start_locked", start),
+        ):
+            proxy = IsolatedOpenVinoManifestEncoder(Path("unused"), {}, "CPU", identity)
+            try:
+                texts = ("車", "Rain, at NIGHT")
+                result = proxy.encode_text(texts)
+                tokenizer.assert_not_called()
+                self.assertIs(proxy.identity, identity)
+                np.testing.assert_allclose(result, [[0.6, 0.8], [0, 1]])
+                self.assertEqual(len(messages), 2)
+                for number, send in enumerate(messages, 1):
+                    send.assert_called_once_with({"op": "text", "id": number, "texts": list(texts)})
+            finally:
+                proxy.close()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                proxy.encode_text(["late"])
+
+    def test_worker_tokenizes_in_order_and_recovers_without_echoing_the_query(self) -> None:
+        encoder = OpenVinoManifestEncoder.__new__(OpenVinoManifestEncoder)
+        encoder.vocabulary_digest = "c" * 64
+        tokens = {"input_ids": np.array([[1], [2]])}
+        encoder._tokenizer = Mock(side_effect=[ValueError("private prompt"), tokens])
+        encoder.encode_tokens = Mock(return_value=np.eye(2))
+        texts = ["車", "Rain, at NIGHT"]
+        requests = [
+            {"op": "text", "id": 1, "texts": ["private prompt"]},
+            {"op": "text", "id": 2, "texts": texts},
+            {"op": "shutdown", "id": 3},
+        ]
+        link = Mock()
+        link.recv.side_effect = requests
+        with (
+            patch("survng.app.semantic_search.OpenVinoManifestEncoder", return_value=encoder),
+            patch("survng.app.inference._set_worker_process_name"),
+            patch("survng.app.inference._disable_worker_core_dumps"),
+        ):
+            _semantic_encoder_worker_main(link, "unused", {}, "CPU")
+
+        ready, error, result, stopped = [call.args[0] for call in link.send.call_args_list]
+        self.assertEqual(ready["type"], "ready")
+        self.assertEqual(ready["vocabulary_digest"], "c" * 64)
+        self.assertEqual((error["type"], error["id"]), ("error", 1))
+        self.assertIn("ValueError", error["error"])
+        self.assertNotIn("private prompt", error["error"])
+        self.assertEqual((result["type"], result["id"]), ("result", 2))
+        np.testing.assert_array_equal(result["value"], np.eye(2))
+        encoder._tokenizer.assert_called_with(texts)
+        encoder.encode_tokens.assert_called_once_with(tokens)
+        self.assertTrue(all("texts" not in request for request in requests))
+        self.assertEqual(stopped, {"type": "stopped", "id": 3})
+        link.close.assert_called_once_with()
 
 
 class SemanticIndexTest(unittest.TestCase):
@@ -1987,6 +2104,8 @@ class SemanticIndexTest(unittest.TestCase):
                 return
 
         class FakeEncoder:
+            vocabulary_digest = "a" * 64
+
             def __init__(self, *_args, **_kwargs) -> None:
                 return
 

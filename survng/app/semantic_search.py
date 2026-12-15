@@ -353,6 +353,8 @@ class SemanticEncoder(Protocol):
 
 
 class SemanticTokenizer(Protocol):
+    vocabulary_digest: str
+
     def __call__(self, texts: Sequence[str]) -> dict[str, np.ndarray]: ...
 
 
@@ -361,6 +363,7 @@ class OpenClipTokenizerAdapter:
 
     def __init__(self, path: Path, max_length: int) -> None:
         self._tokenizer = OpenClipBpeTokenizer(path, context_length=max_length)
+        self.vocabulary_digest = self._tokenizer.vocabulary_digest
 
     def __call__(self, texts: Sequence[str]) -> dict[str, np.ndarray]:
         return {"input_ids": np.asarray(self._tokenizer(list(texts)), dtype=np.int64)}
@@ -3388,6 +3391,7 @@ class OpenVinoManifestEncoder:
         self._image_model = core.compile_model(str(image_model), device, compile_config)
         self._text_model = core.compile_model(str(text_model), device, compile_config)
         self._tokenizer = _semantic_tokenizer(self.model_dir, text_spec)
+        self.vocabulary_digest = self._tokenizer.vocabulary_digest
         self._image_spec = image_spec
         self._text_spec = text_spec
         self._identity = identity or _semantic_model_identity(self.model_dir, manifest)
@@ -3470,7 +3474,13 @@ class OpenVinoManifestEncoder:
         return normalized_matrix(self._output(self._image_model, result, str(spec.get("output") or "")))
 
     def encode_text(self, texts: Sequence[str]) -> np.ndarray:
-        return self.encode_tokens(self._tokenizer(list(texts)))
+        try:
+            tokens = self._tokenizer(list(texts))
+        except Exception as exc:
+            # A tokenizer exception can include the query. Only report the
+            # failure type across the worker boundary.
+            raise SemanticInferenceError(f"semantic tokenization failed ({type(exc).__name__})") from exc
+        return self.encode_tokens(tokens)
 
     def encode_tokens(self, tokens: Mapping[str, np.ndarray]) -> np.ndarray:
         inputs = _semantic_text_inputs(self._text_spec, tokens, self._text_model)
@@ -3498,7 +3508,10 @@ def _semantic_encoder_worker_main(
         encoder = OpenVinoManifestEncoder(
             Path(model_dir), manifest, device, identity=identity
         )
-        connection.send({"type": "ready", "pid": multiprocessing.current_process().pid})
+        connection.send({
+            "type": "ready", "pid": multiprocessing.current_process().pid,
+            "vocabulary_digest": encoder.vocabulary_digest,
+        })
         while True:
             request = connection.recv()
             request_id = int(request.get("id") or 0)
@@ -3518,10 +3531,8 @@ def _semantic_encoder_worker_main(
                         batch = np.asarray(raw_batch, dtype=np.float32)
                     result = encoder.encode_prepared_images(batch)
                 elif operation == "text":
-                    result = encoder.encode_tokens({
-                        str(name): np.asarray(value, dtype=np.int64)
-                        for name, value in dict(request["inputs"]).items()
-                    })
+                    # Drop the prompts before blocking on the next request.
+                    result = encoder.encode_text(request.pop("texts"))
                 else:
                     raise ValueError(f"unknown semantic inference operation: {operation}")
                 connection.send({"id": request_id, "type": "result", "value": result})
@@ -3554,8 +3565,10 @@ class IsolatedOpenVinoManifestEncoder:
         self.manifest = dict(manifest)
         self.device = str(device)
         self._image_spec = dict(manifest.get("image") or {})
-        self._text_spec = dict(manifest.get("text") or {})
-        self._tokenizer = _semantic_tokenizer(self.model_dir, self._text_spec)
+        # The worker owns the tokenizer. Loading a second vocabulary here
+        # holds the GIL long enough to stall the server during startup.
+        self._vocabulary_digest: str | None = None
+        self._vocabulary_error = ""
         self._identity = identity or _semantic_model_identity(self.model_dir, manifest)
         self._context = multiprocessing.get_context("spawn")
         self._connection: Any = None
@@ -3605,6 +3618,16 @@ class IsolatedOpenVinoManifestEncoder:
                 raise RuntimeError(
                     str(message.get("error") or "semantic inference worker failed to start")
                 )
+            # A retry must use the exact tokenizer bytes loaded by the
+            # original worker, even if the package was replaced in place.
+            digest = message.get("vocabulary_digest")
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                self._vocabulary_error = "semantic worker did not identify its vocabulary"
+            elif self._vocabulary_digest is not None and digest != self._vocabulary_digest:
+                self._vocabulary_error = "semantic worker vocabulary changed, reload Smart Search"
+            if self._vocabulary_error:
+                raise SemanticInferenceError(self._vocabulary_error)
+            self._vocabulary_digest = digest
         except BaseException:
             parent.close()
             try:
@@ -3615,6 +3638,13 @@ class IsolatedOpenVinoManifestEncoder:
                 if process.is_alive():
                     process.terminate()
                 process.join(timeout=3.0)
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=2.0)
+                if process.is_alive():
+                    self._closed = True
+                    self._process = process
+                    raise SemanticInferenceError("rejected semantic inference worker did not stop")
             raise
         self._connection = parent
         self._process = process
@@ -3656,6 +3686,9 @@ class IsolatedOpenVinoManifestEncoder:
         with self._lock:
             if self._closed:
                 raise RuntimeError("semantic inference worker is closed")
+            if self._vocabulary_error:
+                # Do not recompile both towers for every queued event.
+                raise SemanticInferenceError(self._vocabulary_error)
             for attempt in range(2):
                 try:
                     if self._closed:
@@ -3693,7 +3726,7 @@ class IsolatedOpenVinoManifestEncoder:
         return self._request("images", "batch", batch)
 
     def encode_text(self, texts: Sequence[str]) -> np.ndarray:
-        return self._request("text", "inputs", self._tokenizer(list(texts)))
+        return self._request("text", "texts", [str(text) for text in texts])
 
     def close(self) -> None:
         self.abort()

@@ -7,8 +7,10 @@ this implementation local avoids importing PyTorch in the SurvNG server.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import html
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from typing import Sequence
 
@@ -44,7 +46,10 @@ class OpenClipBpeTokenizer:
         if not 2 <= self.context_length <= 4096:
             raise ValueError("OpenCLIP tokenizer context length is invalid")
         try:
-            merge_lines = gzip.open(vocab_path, "rt", encoding="utf-8").read().splitlines()
+            compressed = vocab_path.read_bytes()
+            self.vocabulary_digest = hashlib.sha256(compressed).hexdigest()
+            with gzip.open(BytesIO(compressed), "rt", encoding="utf-8") as stream:
+                merge_lines = stream.read().splitlines()
         except (OSError, UnicodeError) as exc:
             raise RuntimeError(f"OpenCLIP BPE vocabulary is unreadable: {vocab_path}") from exc
         merges = [tuple(line.split()) for line in merge_lines[1:49152 - 256 - 2 + 1]]
