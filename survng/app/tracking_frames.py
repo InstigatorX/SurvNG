@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from .camera_capture import CameraCaptureService, CapturedFrame
-from .recording_media import mp4_video_dimensions
+from .recording_media import mp4_video_dimensions, recording_video_lead
 from .config import CameraConfig
 from .object_track.types import TrackingFrameBatch
 from .security import redact_secret_text
@@ -379,7 +379,7 @@ class CameraFrameTimeline:
                         duration_seconds=duration,
                         ffmpeg_path=self.recorder.ffmpeg_path,
                         maximum_width=frame_width,
-                        start_offset_seconds=max(0.0, sample_start - row_start),
+                        start_offset_seconds=recording_video_lead(row) + max(0.0, sample_start - row_start),
                         probe_path=path,
                     ):
                         captured_at, _frame = sample
@@ -494,7 +494,7 @@ class CameraFrameTimeline:
                         duration_seconds=sample_end - sample_start,
                         ffmpeg_path=self.recorder.ffmpeg_path,
                         maximum_width=frame_width,
-                        start_offset_seconds=max(0.0, sample_start - row_start),
+                        start_offset_seconds=recording_video_lead(row) + max(0.0, sample_start - row_start),
                         probe_path=path,
                     ):
                         captured_at, _frame = sample
@@ -584,7 +584,7 @@ class CameraFrameTimeline:
                     duration_seconds=0.1,
                     ffmpeg_path=self.recorder.ffmpeg_path,
                     maximum_width=(mp4_video_dimensions(path) or (frame_width, 0))[0],
-                    start_offset_seconds=max(0.0, captured_at - row_start),
+                    start_offset_seconds=recording_video_lead(row) + max(0.0, captured_at - row_start),
                     probe_path=path,
                 ))
                 try:

@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from collections import defaultdict
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -21,6 +22,7 @@ from survng.app.config import CameraConfig
 from survng.app.ffmpeg_hw import ffmpeg_hwaccels, render_device_available
 from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
 from survng.app.motion_pipeline.object_detection import (
+    _DecodedRecordedFrame,
     _EventRecordedSampler,
     _RecordedDetectionSample,
     RecordedMotionObjectDetector,
@@ -170,6 +172,41 @@ def sample(offset: float, objects: list[dict]) -> _RecordedDetectionSample:
 
 
 class RecordedObjectConsensusTest(unittest.TestCase):
+    def test_first_cut_refinement_uses_file_time_but_reports_wall_time(self) -> None:
+        row = {
+            "path": f"19700101-000140.000000+0000-{'a' * 32}-000000000.mp4",
+            "start_epoch": 101.5, "end_epoch": 105.5,
+        }
+        image = np.zeros((40, 60, 3), np.uint8)
+        for exact in (True, False):
+            with self.subTest(exact=exact):
+                backend = RecordedMotionObjectDetector(
+                    CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main"),
+                    SimpleNamespace(config=detector_config(event_confirmation_frames=1)),
+                    SimpleNamespace(recording_at=lambda *_: row), lambda: None,
+                )
+                # The first frame after the request has a later source PTS.
+                decoded = {2.0: _DecodedRecordedFrame(image, 2.125, True)} if exact else {}
+                with (
+                    patch.object(backend, "_read_recorded_frames", return_value=(decoded, 1)) as batch,
+                    patch.object(backend, "_read_recorded_frame", return_value=image) as fallback,
+                    patch.object(backend, "_detect_objects", return_value=[]),
+                ):
+                    result = backend._detect_with_budget(
+                        datetime.fromtimestamp(102, timezone.utc), stages=((0.0,),),
+                        retry_seconds=1, allow_representative_refinement=False, refinement_pending=False,
+                        workflow_started=time.monotonic(), timing=defaultdict(float), event_epoch=102,
+                        deadline=time.monotonic() + 1, planned_offsets=(0.0,), prefetched_rows=[row],
+                        scene_confirmation=True, settle_seconds=0,
+                    )
+                self.assertEqual(batch.call_args.args[1], [2.0])
+                if exact:
+                    fallback.assert_not_called()
+                else:
+                    self.assertEqual(fallback.call_args.args[1], 2.0)
+                self.assertEqual(result.frame_captured_at_epoch, 102.125 if exact else 102.0)
+                self.assertEqual(result.frame_timestamp_exact, exact)
+
     def test_recording_geometry_uses_largest_prefetched_segment(self) -> None:
         rows = [
             {"path": "/recordings/low.mp4"},

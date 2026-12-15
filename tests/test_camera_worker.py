@@ -632,6 +632,21 @@ class CameraWorkerTest(unittest.TestCase):
         self.assertEqual(trusted.get("reference_width"), 8)
         self.assertEqual(trusted.get("reference_height"), 8)
 
+    def test_first_cut_alignment_seeks_the_middle_of_video_after_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            worker = make_worker(CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"), root)
+            first = root / f"19700101-000140.000000+0000-{'a' * 32}-000000000.mp4"
+            next_cut = root / first.name.replace("000000000.mp4", "000000001.mp4")
+            first.touch()
+            next_cut.touch()
+            rows = [
+                {"path": str(path), "start_epoch": 101.5, "duration_seconds": 4.0}
+                for path in (first, next_cut)
+            ]
+            with patch.object(worker.motion_object_detector.recorder, "recording_rows", return_value=rows):
+                self.assertEqual(worker._stable_recording_candidates(), [(next_cut, 2.0), (first, 3.5)])
+
     def test_startup_spatial_alignment_uses_recording_still(self) -> None:
         camera = CameraConfig(
             id="gate",

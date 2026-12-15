@@ -42,6 +42,7 @@ from .motion_decisions import MotionDecisionOrchestrator
 from .motion_incidents import MotionIncidentService
 from .motion_ingress import MotionEventIngressService
 from .recorded_decoder import decode_recording_still
+from .recording_media import recording_video_lead
 from .security import redact_secret_text
 from .motion_runtime import CameraMotionState, MotionRuntimeService
 from .object_tracking import ObjectTrackingSession, ObjectTrackingSessionFactory
@@ -755,7 +756,7 @@ class CameraWorker:
             seek = 1.0
             if duration > 0:
                 seek = max(0.5, min(duration * 0.5, max(0.0, duration - 0.5)))
-            candidates.append((path, seek))
+            candidates.append((path, recording_video_lead(row) + seek))
         return candidates
 
     def latest_closed_main_recording(self) -> Path | None:

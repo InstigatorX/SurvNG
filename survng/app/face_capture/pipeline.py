@@ -380,6 +380,7 @@ class _StreamSource:
     def __call__(self, start: float, end: float) -> Iterator[tuple[float, np.ndarray]]:
         from ..recorded_decoder import FAILURE_UNREADABLE_INPUT
         from ..recording_frame_runs import FrameRunError, stream_frames
+        from ..recording_media import recording_video_lead
 
         epoch = self.event_epoch
         next_due = start
@@ -390,18 +391,20 @@ class _StreamSource:
             local_end = epoch + end - segment_start
             if local_end - local_start <= 0.02:
                 continue
+            # The decoder takes and returns times from the start of the file.
+            lead = recording_video_lead(row)
             try:
                 size = self._size(path)
                 if size is None:
                     raise FrameRunError(FAILURE_UNREADABLE_INPUT, f"{path.name} has no video size")
                 for pts, frame in stream_frames(
-                    self.ffmpeg_path, path, local_start, local_end, size=size,
+                    self.ffmpeg_path, path, lead + local_start, lead + local_end, size=size,
                     hardware_acceleration=self.hardware, consumer="face_capture",
                     on_hardware_failure=self._gpu_failed,
                 ):
                     if pts is None:
                         continue
-                    offset = segment_start + pts - epoch
+                    offset = segment_start + (pts - lead) - epoch
                     if self.interval:
                         if offset < next_due:
                             continue

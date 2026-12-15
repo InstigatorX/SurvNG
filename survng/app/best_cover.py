@@ -37,6 +37,7 @@ from .event_store.evidence import EventSnapshotChangedError
 from .evidence_work import EvidenceWorkPreempted
 from .motion_pipeline.recorded_evidence import _normalized_box_metrics, _subject_view_score
 from .recorded_video_frames import sampled_video_frames
+from .recording_media import recording_video_lead
 from .scene_zone_admission import interpret_establishment_observation
 from .security import redact_secret_text
 from .video_frames import DecodedVideoFrame, VideoFrameReference
@@ -164,7 +165,8 @@ class RecordedBestCoverFrames:
                     path, start_epoch=target, sample_fps=10.0,
                     duration_seconds=max(0.05, min(0.5, row_end - target)), ffmpeg_path=recorder.ffmpeg_path,
                     maximum_width=BEST_COVER_SEARCH_WIDTH,
-                    start_offset_seconds=max(0.0, target - row_start), probe_path=path,
+                    start_offset_seconds=recording_video_lead(row) + max(0.0, target - row_start),
+                    probe_path=path,
                 ))
                 sample = next(samples, None)
             except (OSError, RuntimeError, ValueError) as error:
