@@ -14,11 +14,14 @@ from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from threading import Thread
 
 from .config import CameraConfig, RecordingRetentionConfig
 from .media_storage import MediaStorageRegistry, path_presence
+
+if TYPE_CHECKING:
+    from .recording_ownership import RecordingLocks
 
 
 LOGGER = logging.getLogger(__name__)
@@ -35,6 +38,12 @@ RETENTION_BATCH_TIME_BUDGET_SECONDS = 10.0
 RETENTION_FAILURE_RETRY_MAX_SECONDS = 15 * 60
 RETENTION_PRESSURE_IDLE_RETRY_SECONDS = 60
 _PROTECTION_PAGE_SIZE = 128
+_DELETION_CHUNK_SIZE = 32
+_IDENTITY_COLUMNS = (
+    "path", "size_bytes", "start_epoch", "location_id", "end_epoch", "rowid",
+    "modified_at", "camera_id", "source", "duration_seconds",
+)
+_SAME_RECORDING = " AND ".join(f"{column} = ?" for column in _IDENTITY_COLUMNS)
 _MAX_PROTECTION_PAGE_SIZE = 1024
 _SMALL_EXPIRY_LIMIT = 4096
 # Match storage repair: a low-space, full, or read-only location can still prove
@@ -101,6 +110,7 @@ class RecordingRetentionService:
         volume_verdict: Callable[[Path], str] | None = None,
         protected_subset_provider: Callable[[set[str]], set[str] | None] | None = None,
         unsettled_timings_provider: Callable[[list[sqlite3.Row]], dict[str, str]] | None = None,
+        recording_locks: RecordingLocks | None = None,
     ) -> None:
         if protected_subset_provider is not None and protected_paths_provider is None:
             raise ValueError("subset lookup requires a full protection provider")
@@ -111,8 +121,9 @@ class RecordingRetentionService:
         self.protected_paths_provider = protected_paths_provider if protected_paths_provider is not None else set
         self.protected_subset_provider = protected_subset_provider
         self.unsettled_timings_provider = unsettled_timings_provider
-        # Full paths for individual probes or stale rows, UUIDs only when
-        # the entire generation is unsettled. Neither grants permission.
+        self.recording_locks = recording_locks
+        # Full paths for individual probes, stale rows or busy owners, UUIDs
+        # only for an unsettled generation. Neither grants permission.
         self._deferred_timings: set[str] = set()
         self.snapshot_plan_provider = snapshot_plan_provider
         self.snapshot_cleanup_provider = snapshot_cleanup_provider
@@ -647,6 +658,184 @@ class RecordingRetentionService:
         finally:
             self._run_lock.release()
 
+    def _deletion_done(self, deadline: float, result: dict[str, Any]) -> bool:
+        if self._stop.is_set():
+            result["cancelled"] = True
+        elif time.monotonic() >= deadline:
+            result["batch_saturated"] = True
+        return bool(result["cancelled"] or result["batch_saturated"])
+
+    def _defer_deletion(self, path: str, result: dict[str, Any]) -> None:
+        # A reader of the oldest file must not consume the pressure budget
+        # on every pass. This is just a skip, never authority to remove it.
+        result["protected_files"] += 1
+        result["selected_files"] -= 1
+        self._deferred_timings.add(path)
+
+    def _probe_deletions(
+        self, candidates: list[sqlite3.Row], deadline: float, result: dict[str, Any],
+    ) -> Iterator[tuple[sqlite3.Row, Path, str]]:
+        """Resolve names and sample volume health before taking ownership."""
+        for offset in range(0, len(candidates), _PROTECTION_PAGE_SIZE):
+            if self._deletion_done(deadline, result):
+                return
+            page = candidates[offset:offset + _PROTECTION_PAGE_SIZE]
+            unsettled = self.unsettled_timings_provider(page) if self.unsettled_timings_provider else {}
+            for row in page:
+                if self._deletion_done(deadline, result):
+                    return
+                raw_path = str(row["path"])
+                if raw_path in unsettled:
+                    self._defer_deletion(unsettled[raw_path], result)
+                    continue
+                try:
+                    path = self._safe_recording_path(raw_path)
+                except ValueError:
+                    result["failed_files"] += 1
+                    LOGGER.error("Retention rejected recording path outside storage: %s", raw_path)
+                    continue
+                if (self.unsettled_timings_provider is not None and str(path) != raw_path
+                        and _GENERATED_SUFFIX.search(path.name)):
+                    # The index page checked the published path, never a
+                    # symlink's target under another generation or volume.
+                    self._defer_deletion(raw_path, result)
+                    continue
+                verdict = self._deletion_verdict(path)
+                if verdict not in {"present", "confirmed_absent"}:
+                    result["failed_files"] += 1
+                    self._record_delete_failure(raw_path)
+                    LOGGER.warning(
+                        "Retention skipped %s because its storage location cannot confirm the file is present",
+                        path,
+                    )
+                    continue
+                yield row, path, verdict
+
+    def _delete_chunk(
+        self,
+        chunk: list[tuple[sqlite3.Row, Path, str]],
+        deadline: float,
+        result: dict[str, Any],
+        empty_directory_candidates: set[Path],
+    ) -> None:
+        """Keep exclusive ownership until conditional index cleanup commits."""
+        if self._deletion_done(deadline, result):
+            return
+        keys = {str(path) for _, path, _ in chunk}
+        with ExitStack() as owners:
+            if self.recording_locks is not None:
+                lease, held = self.recording_locks.exclusive_available(keys)
+                if lease is None:
+                    held = set()
+                else:
+                    owners.callback(lease.close)
+            else:
+                held = keys
+            requested: set[str] = set()
+            for row, path, _ in chunk:
+                if str(path) in held:
+                    requested.update((str(row["path"]), str(path)))
+                else:
+                    self._defer_deletion(str(row["path"]), result)
+            if self._deletion_done(deadline, result) or not requested:
+                return
+            # A producer may have committed while we were probing the volume.
+            # Never share the selection snapshot or its fallback across locks.
+            lookup = self.protected_subset_provider
+            protected = lookup(requested.copy()) if lookup is not None else None
+            fallback = protected is None
+            if protected is None:
+                if self._deletion_done(deadline, result):
+                    return
+                protected = self._normalized_protected_paths().intersection(requested)
+            if self._deletion_done(deadline, result):
+                return
+            removed: list[tuple[Any, ...]] = []
+            try:
+                with self.connection_factory() as connection:
+                    for row, path, verdict in chunk:
+                        raw_path = str(row["path"])
+                        if str(path) not in held:
+                            continue
+                        if self._deletion_done(deadline, result):
+                            break
+                        if raw_path in protected or str(path) in protected:
+                            self._defer_deletion(raw_path, result)
+                            continue
+                        identity = tuple(row[column] for column in _IDENTITY_COLUMNS)
+                        # Autocommit reads, one primary-key lookup just before
+                        # unlink. A different row now owns a reused path.
+                        if not connection.execute(
+                            "SELECT 1 FROM recordings WHERE " + _SAME_RECORDING, identity,
+                        ).fetchone():
+                            self._defer_deletion(raw_path, result)
+                            continue
+                        if self._deletion_done(deadline, result):
+                            break
+                        if self._delete_recording(row, path, verdict, result, empty_directory_candidates):
+                            removed.append(identity)
+            finally:
+                # Even when a later callback fails, commit completed removals
+                # before releasing the lease. The writer never does media I/O.
+                if removed:
+                    with self.connection_factory() as writer:
+                        writer.executemany("DELETE FROM recordings WHERE " + _SAME_RECORDING, removed)
+            # A legacy spelling can force a full history scan. Limit that
+            # cost to one guarded chunk per pass. Never reuse its snapshot.
+            if fallback and self.recording_locks is not None and len(chunk) == _DELETION_CHUNK_SIZE:
+                result["batch_saturated"] = True
+
+    def _delete_recording(
+        self,
+        row: sqlite3.Row,
+        path: Path,
+        verdict: str,
+        result: dict[str, Any],
+        empty_directory_candidates: set[Path],
+    ) -> bool:
+        """Return whether to conditionally remove this exact index row."""
+        raw_path = str(row["path"])
+        try:
+            if verdict == "confirmed_absent":
+                # The file could have reappeared between the first probe
+                # and acquiring the lock. Never unlink a newly present file.
+                if self._deletion_verdict(path) != "confirmed_absent":
+                    self._defer_deletion(raw_path, result)
+                    return False
+                result["missing_files"] += 1
+            else:
+                if self.delete_recording_provider is not None:
+                    if not self.delete_recording_provider(path):
+                        self._defer_deletion(raw_path, result)
+                        return False
+                else:
+                    path.unlink()
+                result["deleted_files"] += 1
+                result["deleted_bytes"] += int(row["size_bytes"] or 0)
+                location_id = str(row["location_id"] or "default")
+                deleted_by_location = result["recording_deleted_bytes_by_location"]
+                deleted_by_location[location_id] = (
+                    int(deleted_by_location.get(location_id) or 0)
+                    + int(row["size_bytes"] or 0)
+                )
+                empty_directory_candidates.add(path.parent)
+        except FileNotFoundError:
+            # An unmount between the earlier verdict and unlink must not
+            # drop the index row.
+            if self._deletion_verdict(path) != "confirmed_absent":
+                result["failed_files"] += 1
+                self._record_delete_failure(raw_path)
+                LOGGER.warning("Retention kept index row for %s because its storage location is offline", path)
+                return False
+            result["missing_files"] += 1
+        except OSError as error:
+            result["failed_files"] += 1
+            self._record_delete_failure(raw_path)
+            LOGGER.warning("Retention could not delete %s: %s", path, error)
+            return False
+        self._clear_delete_failure(raw_path)
+        return True
+
     def _apply_plan(
         self,
         plan: Mapping[str, Any],
@@ -698,110 +887,18 @@ class RecordingRetentionService:
             # is ready, or every pass can expire before removing its first file.
             batch_deadline = time.monotonic() + RETENTION_BATCH_TIME_BUDGET_SECONDS
             result["selected_files"] = len(candidates)
-            removed_paths: list[str] = []
             empty_directory_candidates: set[Path] = set()
-            unsettled: dict[str, str] = {}
-            for i, row in enumerate(candidates):
-                if self.unsettled_timings_provider is not None and i % 128 == 0:
-                    if self._stop.is_set():
-                        result["cancelled"] = True
-                        break
-                    if time.monotonic() >= batch_deadline:
-                        result["batch_saturated"] = True
-                        break
-                    unsettled = self.unsettled_timings_provider(candidates[i:i + 128])
-                if self._stop.is_set():
-                    result["cancelled"] = True
+            probes = self._probe_deletions(candidates, batch_deadline, result)
+            while chunk := list(islice(probes, _DELETION_CHUNK_SIZE)):
+                self._delete_chunk(chunk, batch_deadline, result, empty_directory_candidates)
+                if result["cancelled"] or result["batch_saturated"]:
                     break
-                if time.monotonic() >= batch_deadline:
-                    result["batch_saturated"] = True
-                    break
-                raw_path = str(row["path"])
-                if raw_path in unsettled:
-                    result["protected_files"] += 1
-                    result["selected_files"] -= 1
-                    self._deferred_timings.add(unsettled[raw_path])
-                    continue
-                try:
-                    path = self._safe_recording_path(raw_path)
-                except ValueError:
-                    result["failed_files"] += 1
-                    LOGGER.error("Retention rejected recording path outside storage: %s", raw_path)
-                    continue
-                if (self.unsettled_timings_provider is not None and str(path) != raw_path
-                        and _GENERATED_SUFFIX.search(path.name)):
-                    # The index page checked the published path, never a
-                    # symlink's target under another generation or volume.
-                    result["protected_files"] += 1
-                    result["selected_files"] -= 1
-                    self._deferred_timings.add(raw_path)
-                    continue
-                verdict = self._deletion_verdict(path)
-                if verdict not in {"present", "confirmed_absent"}:
-                    result["failed_files"] += 1
-                    self._record_delete_failure(raw_path)
-                    LOGGER.warning(
-                        "Retention skipped %s because its storage location cannot confirm the file is present",
-                        path,
-                    )
-                    continue
-                if verdict == "confirmed_absent":
-                    result["missing_files"] += 1
-                    removed_paths.append(raw_path)
-                    self._clear_delete_failure(raw_path)
-                    continue
-                try:
-                    if self.delete_recording_provider is not None:
-                        if not self.delete_recording_provider(path):
-                            result["protected_files"] += 1
-                            continue
-                    else:
-                        path.unlink()
-                    result["deleted_files"] += 1
-                    result["deleted_bytes"] += int(row["size_bytes"] or 0)
-                    location_id = str(row["location_id"] or "default")
-                    deleted_by_location = result["recording_deleted_bytes_by_location"]
-                    deleted_by_location[location_id] = (
-                        int(deleted_by_location.get(location_id) or 0)
-                        + int(row["size_bytes"] or 0)
-                    )
-                    empty_directory_candidates.add(path.parent)
-                    removed_paths.append(raw_path)
-                    self._clear_delete_failure(raw_path)
-                except FileNotFoundError:
-                    # Re-check the volume immediately. An unmount between the
-                    # earlier verdict and unlink must not drop the index row.
-                    if self._deletion_verdict(path) != "confirmed_absent":
-                        result["failed_files"] += 1
-                        self._record_delete_failure(raw_path)
-                        LOGGER.warning(
-                            "Retention kept index row for %s because its storage location is offline",
-                            path,
-                        )
-                    else:
-                        result["missing_files"] += 1
-                        removed_paths.append(raw_path)
-                        self._clear_delete_failure(raw_path)
-                except OSError as error:
-                    result["failed_files"] += 1
-                    self._record_delete_failure(raw_path)
-                    LOGGER.warning("Retention could not delete %s: %s", path, error)
             # A stuck journal must not consume the oldest slot or the entire
             # pressure budget every time. Accumulate skips until a clean pass,
             # bounded by one maximum-size batch of paths and generation IDs.
             if (self._deferred_timings and not result["cancelled"]
                     and len(previous) + len(self._deferred_timings) <= 10_000):
                 self._deferred_timings.update(previous)
-            if removed_paths:
-                for offset in range(0, len(removed_paths), 100):
-                    with self.connection_factory() as connection:
-                        connection.executemany(
-                            "DELETE FROM recordings WHERE path = ?",
-                            (
-                                (path,)
-                                for path in removed_paths[offset : offset + 100]
-                            ),
-                        )
             self._remove_empty_directories(empty_directory_candidates)
             result["recording_deleted_files"] = int(result["deleted_files"])
             result["recording_deleted_bytes"] = int(result["deleted_bytes"])
@@ -1345,7 +1442,7 @@ class RecordingRetentionService:
                     params = (group["camera_id"], group["source"], cutoff, cutoff)
                     cursor = connection.execute(
                         f"""
-                        SELECT path, size_bytes, start_epoch, location_id, end_epoch, rowid
+                        SELECT {", ".join(_IDENTITY_COLUMNS)}
                         FROM recordings INDEXED BY {index}
                         WHERE camera_id = ? AND source = ? AND start_epoch < ? AND end_epoch < ?
                           {clause}

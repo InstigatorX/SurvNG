@@ -30,8 +30,10 @@ class FakeRecorder:
         self.request = (camera_id, start_epoch, end_epoch, source, discover_missing)
         return list(self.rows)
 
-    def lease_recordings_for_playback(self, rows: list[dict], *, ttl_seconds: float) -> None:
+    def lease_recordings_for_playback(self, rows: list[dict], *, ttl_seconds: float, require_all: bool) -> list[dict]:
+        assert require_all
         self.leases.append((list(rows), ttl_seconds))
+        return rows
 
 
 class MediaExportTest(unittest.TestCase):
@@ -42,6 +44,28 @@ class MediaExportTest(unittest.TestCase):
         )
         capacity.start()
         self.addCleanup(capacity.stop)
+
+    def test_export_refuses_partially_reserved_source_group(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sources = [root / name for name in ("a.mp4", "b.mp4")]
+            for source in sources:
+                source.write_bytes(b"source")
+            recorder = FakeRecorder([{"path": str(source)} for source in sources])
+            manager = MediaExportManager(
+                root / "storage", root / "db", recorder=lambda: recorder,
+                ffmpeg_path=lambda: "ffmpeg", hardware_backend=lambda: "cpu",
+            )
+            job = {"id": "one", "kind": "recording", "camera_id": "gate", "source": "main",
+                   "start_epoch": 100.0, "end_epoch": 110.0}
+            with (
+                patch.object(recorder, "lease_recordings_for_playback", return_value=recorder.rows[:1]),
+                patch.object(manager, "_build_recording") as build,
+                patch.object(manager.store, "update"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Retry the export"):
+                    manager._execute(job, threading.Event())
+                build.assert_not_called()
 
     def test_exports_follow_role_specific_media_location(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

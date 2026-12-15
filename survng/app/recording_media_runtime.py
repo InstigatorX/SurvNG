@@ -540,7 +540,7 @@ class RecordingMediaRuntime:
             cache_seconds = self.recording_near_live_cache_seconds if near_live else self.recording_day_cache_seconds
             if cached is not None and now - cached[0] < cache_seconds:
                 rows = [dict(row) for row in cached[1]]
-                selected_manager.recorder.lease_recordings_for_playback(rows)
+                rows = selected_manager.recorder.lease_recordings_for_playback(rows)
                 selected_manager.recorder.resolve_recording_playback_metadata(rows)
                 return rows
         rows = [row for row in selected_manager.recorder.recording_rows_between(camera_id, start_epoch, end_epoch, selected_source, discover_missing=False) if int(row.get('size_bytes') or 0) > 1024]
@@ -550,13 +550,14 @@ class RecordingMediaRuntime:
             rows = selected_manager.recorder.discard_missing_recording_rows(rows, keep_unknown=True)
         elif fresh:
             rows = selected_manager.recorder.discard_missing_recording_rows(rows)
-        selected_manager.recorder.lease_recordings_for_playback(rows)
+        requested = len(rows)
+        rows = selected_manager.recorder.lease_recordings_for_playback(rows)
         # The index retains exact video sample durations separately from its
         # availability estimates. Unknown legacy files are resolved once here.
         selected_manager.recorder.resolve_recording_playback_metadata(rows)
         selected_manager.recorder.queue_stream_fingerprints(rows)
-        if keep_unknown:
-            # Marked rows must never reach the shared row cache.
+        if keep_unknown or len(rows) != requested:
+            # Never cache marked rows or a temporary gap from a busy segment.
             return rows
         with self.recording_day_cache_lock:
             self.recording_day_cache[cache_key] = (now, rows)

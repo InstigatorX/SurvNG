@@ -1121,6 +1121,7 @@ class RecordingApiTest(unittest.TestCase):
         stale = [{"path": "/recordings/stale.mp4", "size_bytes": 2048}]
         current = [{"path": "/recordings/current.mp4", "size_bytes": 4096}]
         recorder = Mock()
+        recorder.lease_recordings_for_playback.side_effect = lambda rows: rows
         recorder.recording_rows_between.return_value = current
         recorder.discard_missing_recording_rows.return_value = current
         manager = SimpleNamespace(recorder=recorder)
@@ -1154,10 +1155,27 @@ class RecordingApiTest(unittest.TestCase):
         recorder.discard_missing_recording_rows.assert_called_once_with(current)
         recorder.lease_recordings_for_playback.assert_called_once_with(current)
 
+    def test_day_rows_omit_busy_segments_without_caching_the_gap(self) -> None:
+        runtime = main._recording_media_runtime
+        current = [{"path": name, "size_bytes": 4096} for name in ("a.mp4", "b.mp4")]
+        recorder = Mock(segment_seconds=10.0)
+        recorder.recording_rows_between.return_value = current
+        recorder.lease_recordings_for_playback.side_effect = [current[:1], current, current[1:]]
+        manager = SimpleNamespace(recorder=recorder)
+        with patch.object(runtime, "recording_day_cache", {}):
+            def read():
+                return runtime._recording_day_rows("gate", 100, 200, "main", active_manager=manager)
+            self.assertEqual(read(), current[:1])
+            self.assertFalse(runtime.recording_day_cache)
+            self.assertEqual(read(), current)
+            self.assertEqual(read(), current[1:])
+            self.assertEqual(recorder.recording_rows_between.call_count, 2)
+
     def test_near_live_recording_rows_expire_cache_quickly(self) -> None:
         stale: list[dict] = []
         current = [{"path": "/recordings/current.mp4", "size_bytes": 4096}]
         recorder = Mock(segment_seconds=10.0)
+        recorder.lease_recordings_for_playback.side_effect = lambda rows: rows
         recorder.recording_rows_between.return_value = current
         manager = SimpleNamespace(recorder=recorder)
         cache_key = ("gate", "live", 100, 200)
@@ -1181,6 +1199,7 @@ class RecordingApiTest(unittest.TestCase):
     def test_recording_day_cache_evicts_oldest_entries_at_cap(self) -> None:
         runtime = main._recording_media_runtime
         recorder = Mock(segment_seconds=10.0)
+        recorder.lease_recordings_for_playback.side_effect = lambda rows: rows
         recorder.recording_rows_between.return_value = [
             {"path": "/recordings/current.mp4", "size_bytes": 4096}
         ]

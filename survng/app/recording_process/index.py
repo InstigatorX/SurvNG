@@ -32,6 +32,7 @@ from ..recording_media import (
 if TYPE_CHECKING:
     # Annotation-only: recorder.py imports this module, so a runtime import would cycle.
     from .recorder import ProcessItem, RecorderKey
+    from ..recording_ownership import RecordingLease
 
 
 LOGGER = logging.getLogger("survng.app.recorder")
@@ -56,6 +57,53 @@ RECORDING_PATH_REBASE_BATCH_SIZE = 1000
 # Limit the end-time seek and its small sort to the recent edge. Historical
 # windows may have more data after them than before them.
 GRID_RECENT_SECONDS = 3600.0
+
+
+class PlaybackLeases:
+    """Keep playback fences alive across recorder replacement until release or TTL.
+
+    One lazy worker owns just the lease table, never the retired recorder or
+    its manager. All mutations and expiry run under the same condition.
+    """
+
+    def __init__(self) -> None:
+        self.changed = threading.Condition()
+        self.manifests: dict[str, float] = {}
+        self.handles: dict[str, RecordingLease] = {}
+        self.active: dict[str, tuple[str, float, RecordingLease]] = {}
+        self.running = False
+
+    def schedule_locked(self) -> None:
+        if self.running:
+            self.changed.notify()
+            return
+        threading.Thread(target=self._expire, name="playback-lease-expiry", daemon=True).start()
+        self.running = True
+
+    def discard_expired_locked(self) -> None:
+        now = time.monotonic()
+        for path in [p for p, until in self.manifests.items() if until <= now]:
+            del self.manifests[path]
+            # All paths in a manifest share one handle. Only dropping its
+            # last reference releases the fence for that batch.
+            self.handles.pop(path, None)
+        for token in [t for t, (_, until, _) in self.active.items() if until <= now]:
+            self.active.pop(token)[2].close()
+        if self.running and not self.handles and not self.active:
+            self.changed.notify_all()
+
+    def _expire(self) -> None:
+        with self.changed:
+            while True:
+                self.discard_expired_locked()
+                if not self.handles and not self.active:
+                    self.running = False
+                    return
+                deadline = min(
+                    min(self.manifests.values(), default=math.inf),
+                    min((until for _, until, _ in self.active.values()), default=math.inf),
+                )
+                self.changed.wait(min(threading.TIMEOUT_MAX, deadline - time.monotonic()))
 
 
 class RecordingIndexMixin:
@@ -416,10 +464,10 @@ class RecordingIndexMixin:
         rows: list[dict],
         *,
         ttl_seconds: float = 90.0,
-    ) -> None:
-        """Keep manifest segments out of retention while clients fetch them."""
-        expires_at = time.monotonic() + max(10.0, float(ttl_seconds))
-        leased: list[str] = []
+        require_all: bool = False,
+    ) -> list[dict]:
+        """Return only rows protected from retention for the requested TTL."""
+        candidates: list[tuple[dict, str]] = []
         for row in rows:
             raw_path = str(row.get("path") or "")
             if not raw_path:
@@ -433,18 +481,29 @@ class RecordingIndexMixin:
                     resolved.relative_to(self.recordings_dir.resolve())
                 except ValueError:
                     continue
-            leased.append(str(resolved))
-        if not leased:
-            return
-        with self._playback_lease_lock:
-            self._discard_expired_playback_leases_locked()
-            for path in leased:
-                if path in self._retention_deletions:
-                    continue
-                self._playback_leases[path] = max(
-                    expires_at,
-                    self._playback_leases.get(path, 0.0),
-                )
+            candidates.append((row, str(resolved)))
+        if not candidates or (require_all and len(candidates) != len(rows)):
+            return []
+        with self._playback.changed:
+            self._playback.discard_expired_locked()
+            expires_at = time.monotonic() + max(10.0, float(ttl_seconds))
+            extending = {p for _, p in candidates if self._playback_leases.get(p, 0.0) < expires_at}
+            if extending:
+                if require_all:
+                    # Exports cannot use a partial range. Avoid leaving hours
+                    # of reservations behind when one segment is busy.
+                    handle = self._recording_locks.shared(extending)
+                    if handle is None:
+                        return []
+                    acquired = extending
+                else:
+                    handle, acquired = self._recording_locks.shared_available(extending)
+                if handle is not None:
+                    self._playback.schedule_locked()
+                    for path in acquired:
+                        self._playback_leases[path] = expires_at
+                        self._playback.handles[path] = handle
+            return [row for row, path in candidates if self._playback_leases.get(path, 0.0) >= expires_at]
 
     def acquire_recording_for_playback(
         self, row: dict, *, ttl_seconds: float = 6 * 60 * 60,
@@ -463,19 +522,24 @@ class RecordingIndexMixin:
             except ValueError:
                 return None
         resolved = str(resolved_path)
-        with self._playback_lease_lock:
-            self._discard_expired_playback_leases_locked()
-            if resolved in self._retention_deletions:
+        with self._playback.changed:
+            self._playback.discard_expired_locked()
+            handle = self._recording_locks.shared([resolved])
+            if handle is None:
                 return None
             token = uuid.uuid4().hex
-            self._playback_active_leases[token] = (
-                resolved, time.monotonic() + max(60.0, float(ttl_seconds)),
+            self._playback.schedule_locked()
+            self._playback.active[token] = (
+                resolved, time.monotonic() + max(60.0, float(ttl_seconds)), handle,
             )
         return token
 
     def release_recording_playback(self, token: str) -> None:
-        with self._playback_lease_lock:
-            self._playback_active_leases.pop(str(token), None)
+        with self._playback.changed:
+            entry = self._playback.active.pop(str(token), None)
+            if entry is not None:
+                entry[2].close()
+                self._playback.changed.notify()
 
     def discard_missing_recording_rows(
         self,
@@ -520,26 +584,11 @@ class RecordingIndexMixin:
     def _with_playback_leases(self, references: set[str]) -> set[str]:
         # Providers may reuse their result. A playback lease belongs only to this read.
         protected = set(references)
-        with self._playback_lease_lock:
-            self._discard_expired_playback_leases_locked()
+        with self._playback.changed:
+            self._playback.discard_expired_locked()
             protected.update(self._playback_leases)
-            protected.update(path for path, _expires_at in self._playback_active_leases.values())
+            protected.update(path for path, _, _ in self._playback.active.values())
         return protected
-
-    def _discard_expired_playback_leases_locked(self) -> None:
-        now = time.monotonic()
-        expired = [
-            path for path, expires_at in self._playback_leases.items()
-            if expires_at <= now
-        ]
-        for path in expired:
-            self._playback_leases.pop(path, None)
-        expired_active = [
-            token for token, (_path, expires_at) in self._playback_active_leases.items()
-            if expires_at <= now
-        ]
-        for token in expired_active:
-            self._playback_active_leases.pop(token, None)
 
     def _retired_generation_settled(self, stage: Path) -> bool:
         # A retired UUID is never reused. Its directory survives every
@@ -613,21 +662,27 @@ class RecordingIndexMixin:
         return blocked
 
     def _delete_recording_for_retention(self, path: Path) -> bool:
-        """Atomically recheck playback ownership immediately before unlink."""
-        resolved = str(path.resolve(strict=False))
-        with self._playback_lease_lock:
-            self._discard_expired_playback_leases_locked()
-            if (resolved in self._playback_leases
-                    or resolved in {path for path, _expires_at in self._playback_active_leases.values()}
-                    or resolved in self._retention_deletions):
+        """Fence direct deletions just as the retention service fences batches."""
+        resolved = path.resolve(strict=False)
+        with self._playback.changed:
+            self._playback.discard_expired_locked()
+        handle = self._recording_locks.exclusive([str(resolved)])
+        if handle is None:
+            return False
+        with handle:
+            return self._delete_fenced_recording(resolved)
+
+    def _delete_fenced_recording(self, path: Path) -> bool:
+        """The caller holds the exclusive recording lease through finalization."""
+        resolved = str(path)
+        with self._playback.changed:
+            self._playback.discard_expired_locked()
+            if resolved in self._playback_leases or any(
+                owner == resolved for owner, _, _ in self._playback.active.values()
+            ):
                 return False
-            self._retention_deletions.add(resolved)
-        try:
-            self._volume_gate().unlink(path)
-            return True
-        finally:
-            with self._playback_lease_lock:
-                self._retention_deletions.discard(resolved)
+        self._volume_gate().unlink(path)
+        return True
 
     def recording_availability_between(
         self,

@@ -1048,6 +1048,184 @@ class RecordingRetentionServiceTest(unittest.TestCase):
         self.assertEqual(outcome["result"]["protected_files"], 1)
         self.assertTrue(recording.exists())
 
+    def test_exclusive_cleanup_refreshes_references_after_probes_and_skips_busy_sibling(self) -> None:
+        adopted = self.insert_recording(age_days=30)
+        busy = self.insert_recording(age_days=29)
+        eligible = self.insert_recording(age_days=28)
+        service = self.service()
+        held, references = set(), set()
+        reads = []
+
+        def probe(path):
+            self.assertFalse(held)
+            if path == eligible:
+                references.add(str(adopted))
+            return "present"
+
+        def subset(paths):
+            if held:
+                reads.append(paths.copy())
+                paths.clear()  # Even a fallback must refresh under ownership.
+                return None
+            return paths & references
+
+        def release():
+            with self.connection() as db:
+                indexed = {row[0] for row in db.execute("SELECT path FROM recordings")}
+            self.assertEqual(indexed, {str(adopted), str(busy)})
+            held.clear()
+
+        def acquire(paths):
+            self.assertIn(str(adopted), references)
+            self.assertEqual(set(paths), {str(adopted), str(busy), str(eligible)})
+            held.update(set(paths) - {str(busy)})
+            return Mock(close=release), held.copy()
+
+        def remove(path):
+            self.assertIn(str(path), held)
+            self.assertEqual(path, eligible)
+            with self.connection() as db:
+                db.execute("PRAGMA busy_timeout=0")
+                db.execute("BEGIN IMMEDIATE")  # no SQLite writer across media I/O
+            path.unlink()
+            return True
+
+        service.volume_verdict = probe
+        service.protected_paths_provider = lambda: references.copy()
+        service.protected_subset_provider = subset
+        service.recording_locks = Mock(exclusive_available=acquire)
+        service.delete_recording_provider = remove
+        result = service.run_once(apply=True)["result"]
+        self.assertEqual(reads, [{str(adopted), str(eligible)}])
+        self.assertEqual((result["protected_files"], result["deleted_files"]), (2, 1))
+        self.assertFalse(held)
+        self.assertTrue(adopted.exists() and busy.exists())
+        self.assertFalse(eligible.exists())
+
+    def test_cleanup_refreshes_protection_once_per_bounded_exclusive_chunk(self) -> None:
+        for age in range(10, 75):
+            self.insert_recording(age_days=age)
+        service = self.service()
+        held = set()
+        checks = []
+
+        def acquire(paths):
+            self.assertFalse(held)
+            held.update(paths)
+            return Mock(close=held.clear), held.copy()
+
+        def subset(paths):
+            if held:
+                self.assertEqual(paths, held)
+                checks.append(len(paths))
+            return set()
+
+        service.recording_locks = Mock(exclusive_available=acquire)
+        service.protected_subset_provider = subset
+        result = service.run_once(apply=True)["result"]
+        self.assertEqual(checks, [32, 32, 1])
+        self.assertFalse(held)
+        self.assertEqual(result["deleted_files"], 65)
+
+    def test_cleanup_bounds_full_history_fallback_under_ownership(self) -> None:
+        for age in range(10, 75):
+            self.insert_recording(age_days=age)
+        service = self.service()
+        held = set()
+        checks = []
+
+        def acquire(paths):
+            held.update(paths)
+            return Mock(close=held.clear), held.copy()
+
+        def full():
+            if held:
+                checks.append(len(held))
+            return set()
+
+        service.recording_locks = Mock(exclusive_available=acquire)
+        service.protected_subset_provider = lambda paths: None
+        service.protected_paths_provider = full
+        result = service.run_once(apply=True)["result"]
+        self.assertEqual(checks, [32])
+        self.assertTrue(result["batch_saturated"])
+        self.assertFalse(held)
+        self.assertEqual(result["deleted_files"], 32)
+
+    def test_cleanup_rechecks_each_identity_and_keeps_replacement_during_unlink(self) -> None:
+        first = self.insert_recording(age_days=30)
+        second = self.insert_recording(age_days=29)
+        service = self.service()
+        lease = Mock()
+        service.recording_locks = Mock(exclusive_available=lambda paths: (lease, set(paths)))
+
+        def remove(path):
+            self.assertEqual(path, first)
+            path.unlink()
+            path.write_bytes(b"replacement")
+            with self.connection() as db:
+                db.execute("PRAGMA busy_timeout=0")
+                db.execute("UPDATE recordings SET modified_at=modified_at+1 WHERE path=?", (str(first),))
+                db.execute("UPDATE recordings SET end_epoch=end_epoch+1 WHERE path=?", (str(second),))
+            return True
+
+        service.delete_recording_provider = remove
+        result = service.run_once(apply=True)["result"]
+        lease.close.assert_called_once_with()
+        self.assertEqual(result["deleted_files"], 1)
+        self.assertEqual(result["protected_files"], 1)
+        self.assertEqual(first.read_bytes(), b"replacement")
+        self.assertTrue(second.exists())
+        with self.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM recordings").fetchone()[0], 2)
+
+    def test_busy_oldest_file_does_not_consume_next_pressure_pass(self) -> None:
+        first = self.insert_recording(age_days=3)
+        second = self.insert_recording(age_days=2)
+        service = self.service()
+
+        def acquire(paths):
+            if str(first) in paths:
+                return None, set()
+            return Mock(), set(paths)
+
+        service.recording_locks = Mock(exclusive_available=acquire)
+        plan = service.plan()
+        for expected in (0, 1):
+            result = service._apply_plan(
+                plan, apply=True, now_epoch=time.time(), quota_reclaim_bytes=1,
+                free_reclaim_by_location={}, planned_reclaim_bytes=1,
+            )
+            self.assertEqual(result["deleted_files"], expected)
+        self.assertTrue(first.exists())
+        self.assertFalse(second.exists())
+
+    def test_cancel_or_failure_during_final_recheck_releases_exclusive_lease(self) -> None:
+        recording = self.insert_recording(age_days=30)
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                service = self.service()
+                lease = Mock()
+                locks = Mock()
+                locks.exclusive_available.side_effect = lambda paths: (lease, set(paths))
+                service.recording_locks = locks
+
+                def subset(paths):
+                    if locks.exclusive_available.called:
+                        if not cancel:
+                            raise sqlite3.OperationalError("unavailable")
+                        service._stop.set()
+                    return set()
+
+                service.protected_subset_provider = subset
+                if cancel:
+                    self.assertTrue(service.run_once(apply=True)["result"]["cancelled"])
+                else:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        service.run_once(apply=True)
+                lease.close.assert_called_once_with()
+                self.assertTrue(recording.exists())
+
     @patch("survng.app.recording_retention.shutil.disk_usage")
     def test_completed_cleanup_refreshes_the_operator_plan(self, disk_usage) -> None:
         disk_usage.side_effect = [

@@ -1299,6 +1299,82 @@ class RecorderTest(unittest.TestCase):
             with patch("survng.app.recording_process.index.time.monotonic", return_value=161.0):
                 self.assertTrue(recorder._delete_recording_for_retention(clip))
 
+    def test_playback_blocks_retention_in_another_recorder_until_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            clip = root / "recordings" / "segment.mp4"
+            clip.parent.mkdir()
+            clip.write_bytes(b"video")
+            alias = root / "linked"
+            alias.symlink_to(clip.parent, target_is_directory=True)
+            owner, replacement = Recorder("ffmpeg", root), Recorder("ffmpeg", root)
+            token = owner.acquire_recording_for_playback({"path": str(alias / clip.name)})
+            self.assertIsNotNone(token)
+            try:
+                self.assertFalse(replacement._delete_recording_for_retention(clip))
+                self.assertTrue(clip.exists())
+            finally:
+                owner.release_recording_playback(token)
+            self.assertTrue(replacement._delete_recording_for_retention(clip))
+            self.assertFalse(clip.exists())
+
+    def test_manifest_leases_only_free_segments_and_preserves_overlapping_ttls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "recordings").mkdir()
+            a, b, c = [root / "recordings" / name for name in ("a.mp4", "b.mp4", "c.mp4")]
+            for clip in (a, b, c):
+                clip.write_bytes(b"video")
+            owner, cleaner = Recorder("ffmpeg", root), Recorder("ffmpeg", root)
+            now = 100.0
+            clock = SimpleNamespace(monotonic=lambda: now)
+            with patch("survng.app.recording_process.index.time", clock):
+                with cleaner._recording_locks.exclusive([str(c)]):
+                    self.assertIsNone(owner.acquire_recording_for_playback({"path": str(c)}))
+                    rows = [{"path": str(p)} for p in (a, b, c)]
+                    self.assertEqual(owner.lease_recordings_for_playback(rows, require_all=True), [])
+                    self.assertFalse(owner.retention.protected_paths_provider())
+                    self.assertEqual(owner.lease_recordings_for_playback(rows, ttl_seconds=20), rows[:2])
+                    self.assertEqual(owner.lease_recordings_for_playback(rows, ttl_seconds=900, require_all=True), [])
+                    self.assertEqual(owner._playback_leases, {str(a): 120.0, str(b): 120.0})
+                    self.assertEqual(owner.retention.protected_paths_provider(), {str(a), str(b)})
+                    self.assertIs(owner._playback.handles[str(a)], owner._playback.handles[str(b)])
+                self.assertTrue(cleaner._delete_recording_for_retention(c))
+                now = 110.0
+                owner.lease_recordings_for_playback([{"path": str(a)}], ttl_seconds=40)
+                now = 121.0
+                self.assertEqual(owner.retention.protected_paths_provider(), {str(a)})
+                self.assertTrue(cleaner._delete_recording_for_retention(b))
+                self.assertFalse(cleaner._delete_recording_for_retention(a))
+                now = 151.0
+                self.assertEqual(owner.retention.protected_paths_provider(), set())
+                self.assertTrue(cleaner._delete_recording_for_retention(a))
+
+    def test_retired_recorder_expires_manifest_and_abandoned_active_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "recordings").mkdir()
+            active, manifest = [root / "recordings" / name for name in ("active.mp4", "manifest.mp4")]
+            for clip in (active, manifest):
+                clip.write_bytes(b"video")
+            owner, cleaner = Recorder("ffmpeg", root), Recorder("ffmpeg", root)
+            now = 100.0
+            with patch("survng.app.recording_process.index.time", SimpleNamespace(monotonic=lambda: now)):
+                self.assertIsNotNone(owner.acquire_recording_for_playback({"path": str(active)}, ttl_seconds=60))
+                owner.lease_recordings_for_playback([{"path": str(manifest)}], ttl_seconds=60)
+                leases = owner._playback
+                del owner
+                self.assertFalse(cleaner._delete_recording_for_retention(active))
+                self.assertFalse(cleaner._delete_recording_for_retention(manifest))
+                # Wake the expiry worker after advancing the synthetic clock.
+                # No API call on the retired recorder can drive cleanup.
+                with leases.changed:
+                    now = 161.0
+                    leases.changed.notify_all()
+                    self.assertTrue(leases.changed.wait_for(lambda: not leases.running, timeout=2.0))
+                self.assertTrue(cleaner._delete_recording_for_retention(active))
+                self.assertTrue(cleaner._delete_recording_for_retention(manifest))
+
     def test_manifest_validation_removes_missing_rows_from_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)

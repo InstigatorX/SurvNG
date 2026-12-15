@@ -910,7 +910,9 @@ class MediaExportManager:
         if not rows:
             raise RuntimeError("no indexed recordings exist in the selected range")
         lease_seconds = max(600.0, min(21600.0, float(job["end_epoch"]) - float(job["start_epoch"]) + 600.0))
-        recorder.lease_recordings_for_playback(rows, ttl_seconds=lease_seconds)
+        leased = recorder.lease_recordings_for_playback(rows, ttl_seconds=lease_seconds, require_all=True)
+        if len(leased) != len(rows):
+            raise RuntimeError("Recording segments are busy or unavailable. Retry the export.")
         if cancel.is_set() or self._stop.is_set():
             raise InterruptedError
         work = Path(tempfile.mkdtemp(prefix=f"{job_id}-", dir=self.work_dir))
@@ -977,7 +979,9 @@ class MediaExportManager:
         for index, group in enumerate(groups, start=1):
             if cancel.is_set() or self._stop.is_set():
                 raise InterruptedError
-            self._recorder().lease_recordings_for_playback(group, ttl_seconds=900)
+            leased = self._recorder().lease_recordings_for_playback(group, ttl_seconds=900, require_all=True)
+            if len(leased) != len(group):
+                raise RuntimeError("Recording segments are busy or unavailable. Retry the export.")
             local_start, duration = concatenated_clip_timing(
                 group,
                 max(float(job["start_epoch"]), float(group[0]["start_epoch"])),

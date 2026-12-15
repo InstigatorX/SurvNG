@@ -19,9 +19,10 @@ from ..ffmpeg_input import ffmpeg_input_args, ffmpeg_timestamp_repair_args
 from ..ffmpeg_process import named_ffmpeg_executable
 from ..go2rtc import Go2RtcAdapter, Go2RtcError
 from ..media_storage import MediaStorageRegistry
+from ..recording_ownership import recording_locks
 from ..security import redact_secret_text
 from ..recording_retention import RecordingRetentionService
-from .index import RecordingIndexMixin
+from .index import PlaybackLeases, RecordingIndexMixin
 from .segments import OUTPUT, STAGE, SegmentPublisher
 
 
@@ -146,10 +147,9 @@ class Recorder(RecordingIndexMixin):
         self._external_protected_recording_paths = protected_recording_paths if protected_recording_paths is not None else set
         self._external_protected_recording_subset = protected_recording_subset
         self._migrate_snapshot_sizes = migrate_snapshot_sizes
-        self._playback_lease_lock = threading.Lock()
-        self._playback_leases: dict[str, float] = {}
-        self._playback_active_leases: dict[str, tuple[str, float]] = {}
-        self._retention_deletions: set[str] = set()
+        self._recording_locks = recording_locks(storage_dir, self.index_path.parent, media_storage)
+        self._playback = PlaybackLeases()
+        self._playback_leases = self._playback.manifests
         self._init_recording_index()
         self.retention = RecordingRetentionService(
             self.storage_dir,
@@ -160,7 +160,8 @@ class Recorder(RecordingIndexMixin):
             snapshot_plan_provider=snapshot_retention_plan,
             snapshot_cleanup_provider=apply_snapshot_retention,
             media_storage=self.media_storage,
-            delete_recording_provider=self._delete_recording_for_retention,
+            recording_locks=self._recording_locks,
+            delete_recording_provider=self._delete_fenced_recording,
             unsettled_timings_provider=self._unsettled_recording_timings,
             volume_verdict=self._file_verdict,
             protected_subset_provider=(
