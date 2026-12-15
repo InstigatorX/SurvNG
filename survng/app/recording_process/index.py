@@ -59,6 +59,10 @@ _GENERATED_STEM = re.compile(r"[0-9]{8}-[0-9]{6}\.[0-9]{6}[+-][0-9]{4}-[0-9a-f]{
 # A bounded closed-cut packet read, plus one sentinel to detect truncation.
 _CLOSED_CUT_PACKET_LIMIT = 4096
 _CLOSED_HEADER_RETRIES = 4096
+_DISCOVERY_VALIDATION_LIMIT = 20
+# Leave room for one unavailable batch to rotate behind new work. Explicit
+# playback requests are not subject to these automatic admission limits.
+_DISCOVERY_QUEUE_LIMIT = 2 * _DISCOVERY_VALIDATION_LIMIT
 RECORDING_PATH_REBASE_BATCH_SIZE = 1000
 # Limit the end-time seek and its small sort to the recent edge. Historical
 # windows may have more data after them than before them.
@@ -1630,7 +1634,6 @@ class RecordingIndexMixin:
                 row.get("playback_duration_seconds") if closed_timing or final_job is not None else None,
                 *job,
                 closed_timing, closed_timing, closed_timing,
-                None, None,  # compare-and-swap only after a verified identity change
             )
             for row in rows
         ]
@@ -1653,11 +1656,12 @@ class RecordingIndexMixin:
             # both duration and end against its span in the same statement.
             span = "min(recordings.duration_seconds,excluded.duration_seconds)"
         failed_replay = f"excluded.validated = 1 AND excluded.playable = 0 AND {same_file}"
-        upsert = f"""
+        insert = """
                 INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, start_epoch,
                                        duration_seconds, end_epoch, playable, health_error, validated,
                                        stream_fingerprint, fingerprint_checked, location_id, playback_duration_seconds)
-                {inputs}
+                """
+        update = f"""
                 ON CONFLICT(path) DO UPDATE SET
                     size_bytes=excluded.size_bytes,
                     modified_at=excluded.modified_at,
@@ -1685,10 +1689,14 @@ class RecordingIndexMixin:
                     validated=CASE WHEN excluded.validated = 1 THEN excluded.validated
                         WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN recordings.validated ELSE 0 END,
+                    -- A fresh file identity invalidates old metadata, but
+                    -- only validation can lift a pending playback suspension.
                     playable=CASE WHEN excluded.validated = 1 THEN excluded.playable
+                        WHEN recordings.playable = 0 AND recordings.validated = 0 THEN 0
                         WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN recordings.playable ELSE excluded.playable END,
                     health_error=CASE WHEN excluded.validated = 1 THEN excluded.health_error
+                        WHEN recordings.playable = 0 AND recordings.validated = 0 THEN recordings.health_error
                         WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN recordings.health_error ELSE '' END,
                     stream_fingerprint=CASE
@@ -1702,9 +1710,10 @@ class RecordingIndexMixin:
                         WHEN recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at
                         THEN MAX(recordings.fingerprint_checked, excluded.fingerprint_checked) ELSE 0 END,
                     location_id=excluded.location_id
+                """
+        upsert = f"""{insert} {inputs} {update}
                 WHERE (recordings.validated = 0 AND recordings.playable = 1) OR excluded.validated = 1
                     OR (recordings.size_bytes = excluded.size_bytes AND recordings.modified_at = excluded.modified_at)
-                    OR (recordings.size_bytes = ? AND recordings.modified_at = ?)
                 """
         with self._index_connection() as connection:
             changed = connection.executemany(upsert, values).rowcount
@@ -1715,30 +1724,45 @@ class RecordingIndexMixin:
             retry = []
             by_path = {row["path"]: (row, value) for row, value in zip(rows, values, strict=True)}
             paths = list(by_path)
+            conflicts = []
             with self._index_connection() as connection:
                 for offset in range(0, len(paths), 500):
                     batch = paths[offset:offset + 500]
                     placeholders = ",".join("?" for _ in batch)
-                    conflicts = connection.execute(
-                        f"SELECT path, size_bytes, modified_at FROM recordings "
+                    indexed = connection.execute(
+                        f"SELECT path, rowid, size_bytes, modified_at, validated, playable, health_error FROM recordings "
                         f"WHERE (validated = 1 OR playable = 0) AND path IN ({placeholders})", batch,
-                    ).fetchall()
-                    for path_value, size, modified in conflicts:
-                        row, value = by_path[path_value]
-                        identity = row["size_bytes"], row["modified_at"]
-                        if identity == (size, modified):
-                            continue
-                        path = Path(path_value)
-                        if self._file_verdict(path) != "present":
-                            continue
-                        try:
-                            stat = path.stat()
-                        except OSError:
-                            continue
-                        if (stat.st_size, stat.st_mtime) == identity:
-                            retry.append((*value[:-2], size, modified))
-                if retry:
-                    changed += connection.executemany(upsert, retry).rowcount
+                    )
+                    for stored in indexed:
+                        row, _ = by_path[stored[0]]
+                        if (row["size_bytes"], row["modified_at"]) != (stored[2], stored[3]):
+                            conflicts.append(stored)
+            # A volume check or stat can block on remote storage. Close the
+            # reader first and keep the original indexed identity for CAS.
+            for stored in conflicts:
+                path_value = stored[0]
+                row, value = by_path[path_value]
+                path = Path(path_value)
+                if self._file_verdict(path) != "present":
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if (stat.st_size, stat.st_mtime) == (row["size_bytes"], row["modified_at"]):
+                    # Bind the reader's evidence between the INSERT values
+                    # and the three timing flags used by the UPDATE.
+                    retry.append((*value[:-3], *stored, *value[-3:]))
+            if retry:
+                # A retry owns only the exact conflict. A WHERE on the
+                # UPDATE alone can resurrect a deletion via INSERT, or lose
+                # a new suspension or replacement to ordinary discovery.
+                guarded = f"""{insert} SELECT {fields} FROM recordings
+                    WHERE path=? AND rowid=? AND size_bytes=? AND modified_at=?
+                      AND validated=? AND playable=? AND health_error=?
+                    {update}"""
+                with self._index_connection() as connection:
+                    changed += connection.executemany(guarded, retry).rowcount
         if new_metadata_rows:
             self.resolve_recording_playback_metadata(new_metadata_rows)
         return changed
@@ -2123,6 +2147,93 @@ class RecordingIndexMixin:
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("storage maintenance was cancelled")
 
+    def _changed_discovery_rows(
+        self, rows: list[dict], pending: list[tuple[str, int, float]],
+    ) -> list[dict]:
+        """Skip ordinary rediscovery only when the upsert would change nothing."""
+        if not rows or len({row["path"] for row in rows}) != len(rows):
+            # Repeated paths must retain the writer's sequential semantics.
+            return rows
+        # Plain discovery supplies no validation or fingerprint results.
+        # Neither corrected starts nor measured spans can be overwritten by
+        # its filename estimates. Let the existing writer decide all other
+        # cases, including a concurrent finalization or identity change.
+        changed: set[str] = set()
+        with self._index_connection() as connection:
+            # Seven parameters per row, below SQLite's legacy limit of 999.
+            for offset in range(0, len(rows), 128):
+                batch = rows[offset:offset + 128]
+                placeholders = ",".join("(?,?,?,?,?,?,?)" for _ in batch)
+                values = [
+                    value for row in batch for value in (
+                        row["path"], row["size_bytes"], row["modified_at"], str(row.get("location_id") or "default"),
+                        row["start_epoch"], row["duration_seconds"], row["end_epoch"],
+                    )
+                ]
+                for path, dirty, suspended, size, modified in connection.execute(
+                    f"""WITH found(path, size, modified, location, start, duration, finish) AS (VALUES {placeholders}),
+                        checked AS (
+                            SELECT f.path, CASE WHEN r.size_bytes=f.size AND r.modified_at=f.modified
+                                AND r.location_id=f.location
+                                AND (r.start_epoch!=f.start OR (r.duration_seconds=f.duration AND r.end_epoch=f.finish)
+                                     OR (r.validated=1 AND r.playable=1)
+                                     OR (r.playable=0 AND r.playback_duration_seconds=r.duration_seconds))
+                                THEN 0 ELSE 1 END AS dirty,
+                                r.playable=0 AND r.validated=0 AS suspended, f.size, f.modified
+                            FROM found AS f LEFT JOIN recordings AS r ON r.path=f.path
+                        )
+                        SELECT path, dirty, suspended, size, modified FROM checked WHERE dirty OR suspended""", values,
+                ):
+                    if dirty:
+                        changed.add(path)
+                    # Only generated cuts have a validation worker fenced
+                    # against concurrent replacement and suspension.
+                    if suspended and _GENERATED_STEM.fullmatch(Path(path).stem):
+                        pending.append((path, size, modified))
+        return [row for row in rows if row["path"] in changed]
+
+    def _restore_discovered_validations(self, pending: list[tuple[str, int, float]], budget: int) -> int:
+        # A crash can also follow a replacement commit but precede its
+        # validation. Recover only paths seen on this scan, filling at most
+        # one maintenance batch without displacing explicit requests.
+        if not pending or budget <= 0:
+            return 0
+        with self._validation_lock:
+            room = min(budget, _DISCOVERY_QUEUE_LIMIT - len(self._validation_pending))
+            if room <= 0:
+                return 0
+            candidates = [item for item in pending if item[0] not in self._validation_pending_set]
+        if not candidates:
+            return 0
+        # Recheck identity after the guarded write. Never enqueue a failed
+        # replacement, a confirmed error or a cut with a durable final job.
+        eligible = []
+        with self._index_connection() as connection:
+            for offset in range(0, len(candidates), 128):
+                batch = candidates[offset:offset + 128]
+                placeholders = ",".join("(?,?,?)" for _ in batch)
+                values = [value for item in batch for value in item]
+                eligible.extend(row[0] for row in connection.execute(
+                    f"""WITH found(path, size, modified) AS (VALUES {placeholders})
+                        SELECT r.path FROM found AS f JOIN recordings AS r ON r.path=f.path
+                        WHERE r.size_bytes=f.size AND r.modified_at=f.modified
+                          AND r.playable=0 AND r.validated=0 AND NOT EXISTS (
+                              SELECT 1 FROM recording_index_metadata WHERE key='final-index:' || r.path
+                          ) LIMIT ?""", (*values, room - len(eligible)),
+                ))
+                if len(eligible) >= room:
+                    break
+        queued = 0
+        with self._validation_lock:
+            for path in eligible:
+                if len(self._validation_pending) >= _DISCOVERY_QUEUE_LIMIT:
+                    break
+                if path not in self._validation_pending_set:
+                    self._validation_pending.append(path)
+                    self._validation_pending_set.add(path)
+                    queued += 1
+        return queued
+
     def refresh_recording_index(
         self,
         camera_map: dict[str, CameraConfig],
@@ -2130,6 +2241,7 @@ class RecordingIndexMixin:
         run_maintenance: bool = True,
     ) -> None:
         wanted = self._wanted_keys(camera_map)
+        budget = _DISCOVERY_VALIDATION_LIMIT
         for camera_id, source in wanted:
             try:
                 if full:
@@ -2144,8 +2256,11 @@ class RecordingIndexMixin:
                 else:
                     files = self._recent_hour_recording_files(camera_id, source)
                 rows = self._recording_rows_for_files(camera_id, source, files)
-                self._store_recording_rows(camera_id, source, rows)
+                pending: list[tuple[str, int, float]] = []
+                updates = rows if full else self._changed_discovery_rows(rows, pending)
+                self._store_recording_rows(camera_id, source, updates)
                 if not full:
+                    budget -= self._restore_discovered_validations(pending, budget)
                     cutoff = time.time() - max(60.0, self.segment_seconds * 6)
                     self.queue_stream_fingerprints([row for row in rows if row["start_epoch"] >= cutoff])
                 if full and enumeration_complete:

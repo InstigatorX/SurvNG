@@ -2106,6 +2106,388 @@ def test_unconfirmed_compare_and_swap_preserves_correction_for_recovery(tmp_path
     assert row["size_bytes"] == path.stat().st_size
 
 
+@pytest.mark.parametrize("mutate", [False, True])
+def test_periodic_discovery_writes_only_changed_rows(tmp_path, mutate):
+    from contextlib import contextmanager
+
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    # Two hourly folders' worth of discovery, including a partial final file.
+    base = 1_735_689_600
+    rows = [
+        dict(path=str(tmp_path / f"{i}.mp4"), name=f"{i}.mp4", source="main", size_bytes=3000, modified_at=base,
+             start_epoch=base + i * 10, duration_seconds=10, end_epoch=base + i * 10 + 10, location_id="primary")
+        for i in range(721)
+    ]
+    recorder._store_recording_rows("gate", "main", rows[:-1])
+    connect = recorder._index_connection
+    with connect() as db:
+        db.execute("UPDATE recordings SET start_epoch=start_epoch+1.4323,duration_seconds=8.5,"
+                   "end_epoch=start_epoch+1.4323+8.5 WHERE path=?", (rows[0]["path"],))
+        db.execute("UPDATE recordings SET validated=1,duration_seconds=11.992,end_epoch=start_epoch+11.992,"
+                   "playback_duration_seconds=11.992 WHERE path=?", (rows[1]["path"],))
+        db.execute("UPDATE recordings SET playable=0,health_error='retry',duration_seconds=8.5,"
+                   "end_epoch=start_epoch+8.5,playback_duration_seconds=8.5 WHERE path=?", (rows[2]["path"],))
+        protected = db.execute("SELECT * FROM recordings ORDER BY start_epoch LIMIT 3").fetchall()
+    tail = rows[719]["path"]
+    recorder._checkpoint_closed_recordings([("gate", "main", [Path(tail)])])
+    if mutate:
+        rows[4].update(duration_seconds=7, end_epoch=rows[4]["start_epoch"] + 7)
+        rows[500].update(location_id="secondary")
+        rows[600].update(size_bytes=4096)
+        rows[601].update(modified_at=base + 1)
+    else:
+        rows.pop()
+    changes = steps = 0
+
+    def count():
+        nonlocal steps
+        steps += 100
+        return 0
+
+    @contextmanager
+    def measured():
+        nonlocal changes
+        with connect() as db:
+            db.set_progress_handler(count, 100)
+            yield db
+            changes += db.total_changes
+
+    with (
+        patch("time.time", return_value=base + 7200),
+        patch.object(recorder, "_recent_hour_recording_files", return_value=[]),
+        patch.object(recorder, "_recording_rows_for_files", return_value=rows),
+        patch.object(recorder, "_index_connection", side_effect=measured),
+        patch.object(recorder, "_log_index_exception") as failure,
+    ):
+        recorder.refresh_recording_index({"gate": _camera()}, run_maintenance=False)
+    failure.assert_not_called()
+    assert tail in recorder._fingerprint_pending_set
+    with connect() as db:
+        assert db.execute("SELECT 1 FROM recording_index_metadata WHERE key=?", ("final-index:" + tail,)).fetchone()
+        assert db.execute("SELECT * FROM recordings ORDER BY start_epoch LIMIT 3").fetchall() == protected
+        assert db.execute("SELECT count(*) FROM recordings").fetchone()[0] == (721 if mutate else 720)
+        for row in rows[3:]:
+            saved = db.execute("SELECT * FROM recordings WHERE path=?", (row["path"],)).fetchone()
+            assert all(saved[key] == value for key, value in row.items())
+    # Count trigger writes too. The new row and changed size each stamp a day.
+    assert changes == (7 if mutate else 0)
+    assert steps < 100 * len(rows)
+
+
+@pytest.mark.parametrize("race", ["unchanged", "volume_unknown", "new_index", "new_file"])
+def test_periodic_discovery_checks_changed_identity_outside_index_context(long_cut, race):
+    from contextlib import contextmanager
+
+    q = long_cut
+    connect = q.recorder._index_connection
+    with connect() as db:
+        db.execute("UPDATE recordings SET validated=1 WHERE path=?", (str(q.path),))
+    old_size = q.saved()["size_bytes"]
+    q.path.write_bytes(b"final video" * 500)
+    new_size = q.path.stat().st_size
+    active = 0
+    verdicts, stats = [], []
+    stat = Path.stat
+
+    @contextmanager
+    def tracked():
+        nonlocal active
+        with connect() as db:
+            active += 1
+            try:
+                yield db
+            finally:
+                active -= 1
+
+    def verdict(path):
+        assert path == q.path
+        verdicts.append(active)
+        if race == "new_index":
+            with connect() as db:
+                db.execute("UPDATE recordings SET size_bytes=size_bytes+1 WHERE path=?", (str(path),))
+        if race == "new_file":
+            path.write_bytes(b"another file")
+        return "unavailable" if race == "volume_unknown" else "present"
+
+    def observe(path, *args, **kwargs):
+        if path == q.path and verdicts:
+            stats.append(active)
+        return stat(path, *args, **kwargs)
+
+    with (
+        patch.object(q.recorder, "_recent_hour_recording_files", return_value=[q.path]),
+        patch.object(q.recorder, "_index_connection", side_effect=tracked),
+        patch.object(q.recorder, "_file_verdict", side_effect=verdict),
+        patch.object(Path, "stat", observe),
+        patch.object(q.recorder, "_log_index_exception") as failure,
+    ):
+        camera = _camera(record=False, record_sub=True, live_stream_url="rtsp://example.invalid/live")
+        q.recorder.refresh_recording_index({"gate": camera}, run_maintenance=False)
+    failure.assert_not_called()
+    row = q.saved()
+    expected_size = new_size if race == "unchanged" else old_size + int(race == "new_index")
+    assert row["size_bytes"] == expected_size and row["validated"] == int(race != "unchanged")
+    assert verdicts == [0]
+    assert stats == ([] if race == "volume_unknown" else [0])
+
+
+def test_periodic_discovery_respects_late_finalization_and_suspended_estimate(long_cut):
+    q = long_cut
+    q.close(duration=10.03)
+    paths = list(q.publisher.published_paths)
+    discovered = q.recorder._recording_rows_for_files("gate", "live", paths)
+    discovered[1].update(duration_seconds=7, end_epoch=discovered[1]["start_epoch"] + 7)
+    with q.recorder._index_connection() as db:
+        db.execute("UPDATE recordings SET duration_seconds=9,end_epoch=start_epoch+9 WHERE path=?", (str(q.path),))
+    q.recorder.schedule_revalidation(paths[1], "retry")
+    store = q.recorder._store_recording_rows
+
+    def finalize(*args):
+        # A concurrent final probe wins between discovery's read and write.
+        with q.recorder._index_connection() as db:
+            db.execute("UPDATE recordings SET validated=1,duration_seconds=11.992,"
+                       "playback_duration_seconds=11.992,end_epoch=start_epoch+11.992 WHERE path=?", (str(q.path),))
+        return store(*args)
+
+    with (
+        patch.object(q.recorder, "_recent_hour_recording_files", return_value=paths),
+        patch.object(q.recorder, "_recording_rows_for_files", return_value=discovered),
+        patch.object(q.recorder, "_store_recording_rows", side_effect=finalize),
+        patch.object(q.recorder, "_log_index_exception") as failure,
+    ):
+        camera = _camera(record=False, record_sub=True, live_stream_url="rtsp://example.invalid/live")
+        q.recorder.refresh_recording_index({"gate": camera}, run_maintenance=False)
+    failure.assert_not_called()
+    assert q.saved()["validated"] and q.saved()["duration_seconds"] == 11.992
+    with q.recorder._index_connection() as db:
+        row = db.execute("SELECT * FROM recordings WHERE path=?", (str(paths[1]),)).fetchone()
+    assert not row["playable"] and row["health_error"] == "retry" and row["duration_seconds"] == 7
+
+
+@pytest.mark.parametrize("race", ["deleted", "provisional", "reused_identity", "new_rowid", "suspend", "renew"])
+def test_periodic_discovery_retry_must_still_own_the_indexed_row(long_cut, race):
+    q = long_cut
+    with q.recorder._index_connection() as db:
+        db.execute("UPDATE recordings SET validated=1 WHERE path=?", (str(q.path),))
+    if race == "renew":
+        q.recorder.schedule_revalidation(q.path, "earlier suspension")
+    q.path.write_bytes(b"completed video" * 500)
+    stat = Path.stat
+    checking = False
+    expected = []
+
+    def verdict(path):
+        nonlocal checking
+        checking = True
+        return "present"
+
+    def replace_after_stat(path, *args, **kwargs):
+        nonlocal checking
+        found = stat(path, *args, **kwargs)
+        if checking and path == q.path:
+            checking = False
+            with q.recorder._index_connection() as db:
+                if race == "deleted":
+                    path.unlink()
+                    db.execute("DELETE FROM recordings")
+                elif race == "new_rowid":
+                    db.execute("UPDATE recordings SET rowid=rowid+1")
+                elif race in {"suspend", "renew"}:
+                    q.recorder.schedule_revalidation(path, "late suspension")
+                elif race == "provisional":
+                    path.write_bytes(b"new")
+                    db.execute("UPDATE recordings SET validated=0,size_bytes=3,modified_at=?",
+                               (stat(path).st_mtime,))
+                else:
+                    # A replacement can reuse the old rowid and stat tuple.
+                    db.execute("UPDATE recordings SET validated=0")
+                expected.append(db.execute("SELECT rowid,* FROM recordings").fetchone())
+        return found
+
+    with (
+        patch.object(q.recorder, "_recent_hour_recording_files", return_value=[q.path]),
+        patch.object(q.recorder, "_file_verdict", side_effect=verdict),
+        patch.object(Path, "stat", replace_after_stat),
+        patch.object(q.recorder, "_log_index_exception") as failure,
+    ):
+        camera = _camera(record=False, record_sub=True, live_stream_url="rtsp://example.invalid/live")
+        q.recorder.refresh_recording_index({"gate": camera}, run_maintenance=False)
+    failure.assert_not_called()
+    with q.recorder._index_connection() as db:
+        assert expected == [db.execute("SELECT rowid,* FROM recordings").fetchone()]
+
+
+@pytest.mark.parametrize("state", ["pending", "identical_retry", "restart", "confirmed_error"])
+def test_periodic_discovery_replacement_preserves_pending_validation(long_cut, state, tmp_path):
+    q = long_cut
+    q.close()
+    q.recorder._resume_final_index(recover=False)
+    assert q.saved()["validated"] and q.saved()["playback_duration_seconds"] == 11.992
+    q.recorder.schedule_revalidation(q.path, "late suspension")
+    if state == "confirmed_error":
+        q.probe.return_value = q.result("lead")
+        assert q.recorder._validate_index_batch() == 1
+        assert q.saved()["validated"] and not q.saved()["playable"]
+        q.probe.return_value = q.result()
+    q.path.write_bytes(b"replacement" * 500)
+    if state == "restart":
+        q.recorder = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+        assert str(q.path) not in q.recorder._validation_pending_set
+    fresh = q.path.stat()
+    stat = Path.stat
+    checking = False
+
+    def verdict(path):
+        nonlocal checking
+        checking = True
+        return "present"
+
+    def after_stat(path, *args, **kwargs):
+        nonlocal checking
+        result = stat(path, *args, **kwargs)
+        if checking and path == q.path:
+            checking = False
+            if state == "identical_retry":
+                q.recorder.schedule_revalidation(path, "late suspension")
+        return result
+
+    with (
+        patch.object(q.recorder, "_recent_hour_recording_files", return_value=[q.path]),
+        patch.object(q.recorder, "_file_verdict", side_effect=verdict) as checked,
+        patch.object(Path, "stat", after_stat),
+        patch.object(q.recorder, "_log_index_exception") as failure,
+    ):
+        camera = _camera(record=False, record_sub=True, live_stream_url="rtsp://example.invalid/live")
+        q.recorder.refresh_recording_index({"gate": camera}, run_maintenance=False)
+    failure.assert_not_called()
+    checked.assert_called_once_with(q.path)
+    assert not checking
+    row = q.saved()
+    assert (row["size_bytes"], row["modified_at"]) == (fresh.st_size, fresh.st_mtime)
+    assert not row["validated"] and row["playback_duration_seconds"] is None
+    assert not row["stream_fingerprint"] and not row["fingerprint_checked"]
+    if state == "confirmed_error":
+        assert row["playable"] and not row["health_error"]
+        assert str(q.path) not in q.recorder._validation_pending_set
+        return
+    assert not row["playable"] and row["health_error"] == "late suspension"
+    assert str(q.path) in q.recorder._validation_pending_set
+    q.metadata.return_value = ("replacement", 8.75)
+    with patch.object(q.recorder, "_recording_file_is_stable", return_value=True):
+        assert q.recorder._validate_index_batch() == 1
+    row = q.saved()
+    assert row["playable"] and row["validated"] and not row["health_error"]
+    assert row["stream_fingerprint"] == "replacement" and row["playback_duration_seconds"] == 8.75
+    assert str(q.path) not in q.recorder._validation_pending_set
+
+
+@pytest.mark.parametrize("state", ["pending", "confirmed_error", "final_owner"])
+def test_periodic_discovery_recovers_suspension_after_replacement_commit(long_cut, tmp_path, state):
+    from contextlib import contextmanager
+
+    q = long_cut
+    q.close()
+    q.recorder._resume_final_index(recover=False)
+    q.recorder.schedule_revalidation(q.path, "late suspension")
+    q.path.write_bytes(b"new video" * 500)
+    camera = _camera(record=False, record_sub=True, live_stream_url="rtsp://example.invalid/live")
+    with patch.object(q.recorder, "_recent_hour_recording_files", return_value=[q.path]):
+        q.recorder.refresh_recording_index({"gate": camera}, run_maintenance=False)
+    assert q.saved()["size_bytes"] == q.path.stat().st_size and not q.saved()["playable"]
+    assert not q.pending()
+    if state == "confirmed_error":
+        q.probe.return_value = q.result("lead")
+        with patch.object(q.recorder, "_recording_file_is_stable", return_value=True):
+            assert q.recorder._validate_index_batch() == 1
+        assert q.saved()["validated"] and not q.saved()["playable"]
+    if state == "final_owner":
+        q.recorder._checkpoint_closed_recordings([("gate", "live", [q.path])])
+        assert q.pending()
+    # A crash now loses the in-memory validation queue. The replacement
+    # identity is already current and must not require another index write.
+    restarted = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    connect = restarted._index_connection
+    changes = []
+    before = q.saved()
+
+    @contextmanager
+    def measured():
+        with connect() as db:
+            yield db
+            changes.append(db.total_changes)
+
+    with (
+        patch.object(restarted, "_recent_hour_recording_files", return_value=[q.path]),
+        patch.object(restarted, "_index_connection", side_effect=measured),
+        patch.object(restarted, "_log_index_exception") as failure,
+    ):
+        for _ in range(2):
+            restarted.refresh_recording_index({"gate": camera}, run_maintenance=False)
+    failure.assert_not_called()
+    assert changes and sum(changes) == 0 and q.saved() == before
+    if state != "pending":
+        assert not restarted._validation_pending
+        return
+    assert list(restarted._validation_pending) == [str(q.path)]
+    q.metadata.return_value = ("replacement", 8.75)
+    with patch.object(restarted, "_recording_file_is_stable", return_value=True):
+        assert restarted._validate_index_batch() == 1
+    assert q.saved()["playable"] and q.saved()["playback_duration_seconds"] == 8.75
+    assert not restarted._validation_pending
+
+
+@pytest.mark.parametrize("blocked", [0, 20])
+def test_periodic_discovery_bounds_restart_recovery_and_allows_rotation(long_cut, blocked):
+    q = long_cut
+    paths = [q.path.with_name(q.path.stem[:-9] + f"{i:09d}.mp4") for i in range(1, 66)]
+    rows = [dict(q.raw[0], path=str(path), name=path.name) for path in paths]
+    q.recorder._store_recording_rows(
+        "gate", "live", [dict(row, playable=False, health_error="retry") for row in rows],
+    )
+    q.recorder.queue_recording_validation(rows[:blocked])
+    camera = _camera(record=False, record_sub=True, live_stream_url="rtsp://example.invalid/live")
+    with (
+        patch.object(q.recorder, "_recent_hour_recording_files", return_value=paths),
+        patch.object(q.recorder, "_recording_rows_for_files", return_value=rows),
+        patch.object(q.recorder, "_log_index_exception") as failure,
+    ):
+        for expected in (blocked + 20, 40, 40):
+            q.recorder.refresh_recording_index({"gate": camera}, run_maintenance=False)
+            assert len(q.recorder._validation_pending) == len(q.recorder._validation_pending_set) == expected
+    failure.assert_not_called()
+    q.recorder.schedule_revalidation(q.path, "explicit request")
+    assert len(q.recorder._validation_pending) == 41
+    first = list(q.recorder._validation_pending)[:20]
+    with patch.object(q.recorder, "_file_verdict", return_value="unavailable"):
+        assert q.recorder._validate_index_batch(limit=20) == 0
+    assert not set(first).intersection(list(q.recorder._validation_pending)[:20])
+    assert q.recorder._validation_pending[20] == str(q.path)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_periodic_discovery_does_not_auto_retry_legacy_suspensions(tmp_path, changed):
+    recorder = Recorder("ffmpeg", tmp_path)
+    path = recorder._camera_dir("gate", "main") / "20250101-100000.mp4"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"old")
+    recorder._store_recording_rows("gate", "main", recorder._recording_rows_for_files("gate", "main", [path]))
+    recorder.schedule_revalidation(path, "explicit check required")
+    if changed:
+        path.write_bytes(b"replacement")
+    restarted = Recorder("ffmpeg", tmp_path)
+    with (
+        patch.object(restarted, "_recent_hour_recording_files", return_value=[path]),
+        patch.object(restarted, "_log_index_exception") as failure,
+    ):
+        restarted.refresh_recording_index({"gate": _camera()}, run_maintenance=False)
+    failure.assert_not_called()
+    assert not restarted._validation_pending
+    with restarted._index_connection() as db:
+        row = db.execute("SELECT * FROM recordings WHERE path=?", (str(path),)).fetchone()
+    assert not row["playable"] and not row["validated"] and row["health_error"] == "explicit check required"
+    assert row["size_bytes"] == path.stat().st_size
+
+
 def _staged_timing_backlog(tmp_path, count):
     publisher = SegmentPublisher.start(tmp_path)
     publisher.correct = Mock()
