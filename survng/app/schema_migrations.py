@@ -170,6 +170,9 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
         ),
         MEDIA_FAILURE_REVISION,
         _RECORDING_ISSUES,
+        Migration("track semantic cache block revisions", sql=(
+            "create table if not exists semantic_cache_blocks(block integer primary key, revision blob not null)",
+        )),
     ),
     "jobs": (_baseline(
         ("detection_jobs", "id camera_id dedupe_key payload_json state attempts available_at "
@@ -263,6 +266,7 @@ _ADOPTED_REQUIREMENTS = {
         ("survng_metadata", "key value"),
     ),
     ("main", 5): (("recording_attachment_issues", "event_id acquired_id scene_id attempted_path reason"),),
+    ("main", 6): (("semantic_cache_blocks", "block revision"),),
     ("recordings", 2): (("recording_total_days", "day revision"),),
     ("speech", 1): (("speech_metadata", "key value"),),
     ("telemetry", 1): (("telemetry_metadata", "key value"),),
@@ -302,6 +306,8 @@ def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: i
         if repair and missing <= {(table, field) for table, field, _ in repair.additions}:
             raise _IncompleteRestore(message)
         raise SchemaMigrationError(message)
+    if database == "main" and version >= 6:
+        _validate_revision_table(conn, "semantic_cache_blocks", "block")
     if database == "recordings" and version >= 2:
         _validate_revision_table(conn, "recording_total_days", "day")
         triggers = dict(conn.execute(

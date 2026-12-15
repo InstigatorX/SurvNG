@@ -67,6 +67,7 @@ def test_each_store_adopts_its_database_once(tmp_path):
 
 
 @pytest.mark.parametrize("database,previous,table", [
+    ("main", 5, "semantic_cache_blocks"),
     ("recordings", 1, "recording_total_days"),
 ])
 def test_adopt_cache_markers_without_rewriting_history(tmp_path, monkeypatch, database, previous, table):

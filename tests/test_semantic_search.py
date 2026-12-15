@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import cv2
 
+from survng.app import semantic_changes
 from survng.app.semantic_search import (
     OpenVinoManifestEncoder,
     SemanticEvidence,
@@ -2310,8 +2311,7 @@ class SemanticCacheWindowTest(unittest.TestCase):
                 self.assertEqual(cache.captured[position], expected)
 
     def test_the_cache_is_in_id_order_whatever_order_its_read_returns(self) -> None:
-        # The load reads vectors in index order (newest capture first, or by
-        # event) and places each by id, with no ORDER BY over the vectors.
+        # The covering index can return IDs by event or newest capture first.
         self.index.upsert(
             [SemanticEvidence(1, "gate", self.recent, "full_frame", "frame-b", "one-b.webp")],
             [[0.5, 0.5, 0]], self.identity,
@@ -2323,6 +2323,395 @@ class SemanticCacheWindowTest(unittest.TestCase):
             with patch.object(self.index, "VECTOR_LOAD_BATCH_ROWS", batch_rows):
                 self._assert_cache_holds(self._build(0), sorted(stored))
                 self._assert_cache_holds(self._build(30), recent)
+
+    def test_warm_reads_dense_and_sparse_vector_batches_by_primary_key(self) -> None:
+        other = SemanticModelIdentity("test", "model-a", "prep-b", 3)
+        extra = SemanticEvidence(1, "gate", self.recent, "object_crop", "crop", "crop.webp")
+        self.index.upsert([extra], [[0, 0, 1]], other)
+        foreign_id = max(self._stored_rows())
+        self.index.upsert([extra], [[0, 1, 0]], self.identity)
+        executed, traced = self._traced()
+        with traced, patch.object(self.index, "VECTOR_LOAD_BATCH_ROWS", 3):
+            self.index.warm_search_cache(self.identity)
+        self._assert_cache_holds(self.index._vector_cache, sorted(set(self._stored_rows()) - {foreign_id}))
+        reads = [sql for sql in executed if sql.startswith("select id, captured_at, embedding_size, embedding_blob")]
+        self.assertEqual(len(reads), 2)
+        with self.index._connect() as conn:
+            for sql in reads:
+                plan = [r[3] for r in conn.execute("explain query plan " + sql)]
+                self.assertTrue(any("SEARCH semantic_embeddings USING INTEGER PRIMARY KEY" in r for r in plan), plan)
+                self.assertFalse(any("TEMP B-TREE" in r for r in plan), plan)
+
+    def test_warm_uses_one_snapshot_across_vector_batches(self) -> None:
+        before = self._stored_rows()
+        victim = max(before)
+        removed = False
+
+        def remove_during_load(text):
+            nonlocal removed
+            if not removed:
+                with sqlite3.connect(self.database_path) as other:
+                    other.execute("delete from semantic_embeddings where id=?", (victim,))
+                removed = True
+            return _utc_epoch(text)
+
+        with (
+            patch.object(self.index, "VECTOR_LOAD_BATCH_ROWS", 1),
+            patch("survng.app.semantic_search._utc_epoch", side_effect=remove_during_load),
+        ):
+            self.index.warm_search_cache(self.identity)
+        self.assertTrue(removed)
+        self.assertEqual(self.index._vector_cache.row_ids.tolist(), sorted(before))
+        self.assertEqual(self.index._vector_cache.vectors[-1].tobytes(), before[victim][1])
+        self.index.warm_search_cache(self.identity)
+        self._assert_cache_holds(self.index._vector_cache, sorted(set(before) - {victim}))
+        self.assertEqual(self.index.search_cache_status()["last_build"]["reason"], "signature")
+
+    def _enable_stamps(self, *, sparse: bool = True) -> None:
+        # Rows predate the main-store migration. Untouched blocks have no
+        # stamp and must not need a synchronous startup backfill.
+        with sqlite3.connect(self.database_path) as connection:
+            if sparse:
+                connection.execute("update semantic_embeddings set id=id*512")
+            connection.execute(
+                "create table semantic_cache_blocks(block integer primary key, revision blob not null)"
+            )
+        self.index = SemanticIndex(self.database_path)
+        self.index.WARM_SINGLE_SNAPSHOT_ROWS = 1
+        self.index.WARM_INDEX_PAGE_ROWS = 1
+
+    def test_stamps_cover_hidden_replace_deletes_cascades_rollback_and_clone_counts(self) -> None:
+        self._enable_stamps()
+        with self.index._connect() as connection:
+            connection.execute("pragma recursive_triggers=off")
+            before = semantic_changes.revisions(connection)
+            self.assertEqual(before.blocks, {})
+            connection.execute(
+                "insert or replace into semantic_embeddings("
+                "id,event_id,camera_id,captured_at,source_kind,source_key,implementation,"
+                "model_fingerprint,preprocessing_fingerprint,embedding_size,embedding_blob,created_at) "
+                "select 4096,event_id,camera_id,captured_at,source_kind,source_key,implementation,"
+                "model_fingerprint,preprocessing_fingerprint,embedding_size,embedding_blob,created_at "
+                "from semantic_embeddings where event_id=1"
+            )
+            inserted = semantic_changes.revisions(connection)
+            self.assertEqual(before.changed(inserted), {1, 8})
+            connection.execute(
+                "update or replace semantic_embeddings set id=5120,event_id=2 "
+                "where event_id=1"
+            )
+            updated = semantic_changes.revisions(connection)
+            self.assertEqual(inserted.changed(updated), {2, 8, 10})
+            connection.execute("delete from events where id=2")
+            self.assertEqual(updated.changed(semantic_changes.revisions(connection)), {10})
+            connection.rollback()
+            self.assertEqual(semantic_changes.revisions(connection), before)
+        other = SemanticModelIdentity("test", "model-a", "prep-b", 3)
+        self.assertEqual(self.index.clone_image_generation(self.identity, other), 4)
+        self.assertEqual(self.index.clone_image_generation(self.identity, other), 0)
+
+    def test_segmented_warm_reloads_changed_blocks_and_publishes_only_one_exact_view(self) -> None:
+        self._enable_stamps()
+        self.index.set_cache_window_days(30)
+        decode = self.index._decode_vectors
+        decoded = []
+        new_vector = np.array([0, 0, 1], dtype=np.float16).tobytes()
+
+        def rewrite_between_reads(batch, dimensions):
+            # While decoding, no snapshot should block a checkpoint. A
+            # concurrent foreground search can score its own snapshot.
+            first_batch = not decoded
+            decoded.extend(row[0] for row in batch)
+            if first_batch:
+                self.assertEqual(self.index.search_cache_status()["state"], "cold")
+                self.assertEqual(len(self._ranked()), 4)
+                self.index.warm_search_cache(self.identity)
+                with self.index._connect() as other:
+                    other.execute("delete from events where id=3")
+                    other.execute("update semantic_embeddings set captured_at=? where event_id=1", (self.recent,))
+                    other.execute("update semantic_embeddings set embedding_blob=? where event_id=2", (new_vector,))
+                self.index.upsert(
+                    [SemanticEvidence(4, "gate", self.recent, "full_frame", "late", "late.webp")],
+                    [[0, 0, 1]], self.identity,
+                )
+                with sqlite3.connect(self.database_path, timeout=0.1) as other:
+                    self.assertEqual(other.execute("pragma wal_checkpoint(truncate)").fetchone()[0], 0)
+            return decode(batch, dimensions)
+
+        with patch.object(self.index, "_decode_vectors", side_effect=rewrite_between_reads):
+            self.index.warm_search_cache(self.identity)
+        stored = self._stored_rows()
+        recent = sorted(key for key, row in stored.items() if row[2] == self.recent)
+        self.assertEqual(len(recent), 3)
+        self._assert_cache_holds(self.index._vector_cache, recent)
+        self.assertEqual(self.index._vector_cache.signature, (4, max(stored)))
+        status = self.index.search_cache_status()
+        self.assertEqual(status["older_rows"], 1)
+        self.assertEqual(status["build_counts"], {"cold": 1})
+        self.assertGreaterEqual(status["last_build"]["elapsed_ms"], status["last_build"]["vector_fetch_ms"])
+        self.assertEqual(decoded.count(1024), 2)
+
+    def test_moving_rows_across_index_pages_and_during_catchup_converge(self) -> None:
+        self._enable_stamps()
+        page = semantic_changes.generation_page
+        reload = semantic_changes.reload_block
+        moved = retried = False
+
+        def move_row(*args):
+            nonlocal moved
+            rows = page(*args)
+            if not moved:
+                moved = True
+                # This row moves above the keyset cursor, into a new block.
+                with self.index._connect() as other:
+                    other.execute("update semantic_embeddings set id=5121,captured_at='tomorrow' where id=512")
+            return rows
+
+        def change_again(*args):
+            nonlocal retried
+            rows = reload(*args)
+            if not retried:
+                retried = True
+                with self.index._connect() as other:
+                    other.execute("delete from events where id=4")
+            return rows
+
+        with (
+            patch.object(semantic_changes, "generation_page", side_effect=move_row),
+            patch.object(semantic_changes, "reload_block", side_effect=change_again),
+            patch.object(self.index, "_pack_blocks", wraps=self.index._pack_blocks) as pack,
+        ):
+            self.index.warm_search_cache(self.identity)
+        pack.assert_called_once()
+        self.assertTrue(moved and retried)
+        self._assert_cache_holds(self.index._vector_cache, [1024, 1536, 5121])
+        self.assertEqual(self.index._vector_cache.signature, (3, 5121))
+
+    def test_large_background_rebuilds_stay_segmented_and_release_the_old_cache(self) -> None:
+        import weakref
+
+        self._enable_stamps()
+        self.index.warm_search_cache(self.identity)
+        for reason in ("age", "forced", "signature", "window", "delta_limit"):
+            previous = weakref.ref(self.index._vector_cache)
+            if reason == "age":
+                previous().built_monotonic -= self.index.VECTOR_CACHE_MAX_AGE_SECONDS
+            elif reason == "forced":
+                previous().force_rebuild = True
+            elif reason == "signature":
+                with sqlite3.connect(self.database_path) as other:
+                    other.execute("delete from semantic_embeddings where event_id=1")
+            elif reason == "window":
+                self.index.set_cache_window_days(30)
+            else:
+                self.index.VECTOR_CACHE_MAX_DELTA_ROWS = 0
+                self.index.upsert(
+                    [SemanticEvidence(2, "gate", self.recent, "full_frame", "frame", "two.webp")],
+                    [[0, 1, 0]], self.identity,
+                )
+            with (
+                self.subTest(reason=reason),
+                patch.object(self.index, "_build_vector_cache_locked") as single,
+                patch.object(self.index, "_generation_signature") as scan,
+                patch.object(semantic_changes, "generation_page", wraps=semantic_changes.generation_page) as pages,
+            ):
+                self.index.warm_search_cache(self.identity)
+                single.assert_not_called()
+                scan.assert_not_called()
+                self.assertGreater(pages.call_count, 1)
+                self.assertIsNone(previous())
+                self.assertEqual(self.index.search_cache_status()["last_build"]["reason"], reason)
+
+    def test_foreground_bypasses_an_excessive_number_of_dirty_blocks(self) -> None:
+        self._enable_stamps()
+        self.index.warm_search_cache(self.identity)
+        expected = self._ranked()
+        with sqlite3.connect(self.database_path) as other:
+            other.executemany(
+                "insert into semantic_embeddings("
+                "id,event_id,camera_id,captured_at,source_kind,source_key,implementation,"
+                "model_fingerprint,preprocessing_fingerprint,embedding_size,embedding_blob,created_at) "
+                "select ?,event_id,camera_id,captured_at,source_kind,source_key,implementation,"
+                "?,preprocessing_fingerprint,embedding_size,embedding_blob,created_at "
+                "from semantic_embeddings where id=512",
+                [(i * 512, f"other-{i}") for i in range(10, 19)],
+            )
+        with patch.object(self.index, "_build_vector_cache_locked") as single:
+            self.assertEqual(self._ranked(), expected)
+            self.index.warm_search_cache(self.identity)
+            single.assert_not_called()
+        self.assertEqual(self.index.search_cache_status()["last_build"]["reason"], "signature")
+        self.assertEqual(self._ranked(), expected)
+
+    def test_older_inserts_cannot_keep_the_generation_scan_open(self) -> None:
+        self._enable_stamps()
+        self.index.set_cache_window_days(30)
+        page = semantic_changes.generation_page
+        page_count = 0
+
+        def append_older(*args):
+            nonlocal page_count
+            page_count += 1
+            self.assertLessEqual(page_count, 5)
+            rows = page(*args)
+            self.index.upsert(
+                [SemanticEvidence(1, "gate", self.old, "full_frame", f"late-{page_count}", "late.webp")],
+                [[0, 0, 1]], self.identity,
+            )
+            return rows
+
+        with patch.object(semantic_changes, "generation_page", side_effect=append_older):
+            self.index.warm_search_cache(self.identity)
+        self.assertEqual(page_count, 5)
+        self._assert_cache_holds(self.index._vector_cache, [1024, 1536])
+        self.assertEqual(self.index._vector_cache.signature, (9, max(self._stored_rows())))
+        self.assertEqual(self.index._vector_cache.older_rows, 7)
+
+    def test_write_during_final_pack_never_publishes_or_builds_a_second_matrix(self) -> None:
+        self._enable_stamps()
+        pack = self.index._pack_blocks
+
+        def late_delete(*args):
+            result = pack(*args)
+            with sqlite3.connect(self.database_path) as other:
+                other.execute("delete from semantic_embeddings where id=512")
+            return result
+
+        with (
+            self.assertLogs("uvicorn.error", level="WARNING"),
+            patch.object(self.index, "_pack_blocks", side_effect=late_delete) as packed,
+        ):
+            self.index.warm_search_cache(self.identity)
+        packed.assert_called_once()
+        self.assertIsNone(self.index._vector_cache)
+        self.assertEqual(self.index.search_cache_status()["state"], "fallback")
+        self.assertEqual({event for event, _ in self._ranked()}, {2, 3, 4})
+
+    def test_local_upsert_cannot_hide_same_block_external_rewrite_after_warm(self) -> None:
+        self._enable_stamps(sparse=False)
+        self.index.warm_search_cache(self.identity)
+        with sqlite3.connect(self.database_path) as other:
+            other.execute(
+                "update semantic_embeddings set embedding_blob=? where event_id=1",
+                (np.array([0, 0, 1], dtype=np.float16).tobytes(),),
+            )
+        self.index.upsert(
+            [SemanticEvidence(2, "gate", self.recent, "full_frame", "frame", "two.webp")],
+            [[0, 1, 0]], self.identity,
+        )
+        self.assertEqual(self.index.search([0, 0, 1], self.identity)[0].event_id, 1)
+        self._assert_cache_holds(self.index._vector_cache, sorted(self._stored_rows()))
+
+    def test_segmented_warm_cancellation_window_and_budget_never_publish_partial_work(self) -> None:
+        self._enable_stamps()
+        stop = threading.Event()
+        decode = self.index._decode_vectors
+
+        def cancel(batch, dimensions):
+            stop.set()
+            return decode(batch, dimensions)
+
+        with patch.object(self.index, "_decode_vectors", side_effect=cancel):
+            self.index.warm_search_cache(self.identity, should_stop=stop.is_set)
+        self.assertFalse(self.index._warming)
+        self.assertEqual(self.index.search_cache_status()["state"], "cold")
+        self.assertIsNone(self.index._vector_cache)
+
+        def change_window(batch, dimensions):
+            self.index.set_cache_window_days(30)
+            return decode(batch, dimensions)
+
+        with patch.object(self.index, "_decode_vectors", side_effect=change_window):
+            self.index.warm_search_cache(self.identity)
+        self.assertEqual(self.index.search_cache_status()["state"], "cold")
+        self.index.VECTOR_CACHE_MAX_BYTES = 1
+        with self.assertLogs("uvicorn.error", level="WARNING"), patch.object(self.index, "_vector_batch") as read:
+            self.index.warm_search_cache(self.identity)
+        read.assert_not_called()
+        self.assertEqual(self.index.search_cache_status()["state"], "fallback")
+        self.assertEqual(len(self._ranked()), 4)
+
+    def test_missing_change_trigger_cannot_certify_a_partial_cache(self) -> None:
+        self._enable_stamps()
+        decode = self.index._decode_vectors
+        removed = False
+
+        def lose_tracking(batch, dimensions):
+            nonlocal removed
+            if not removed:
+                removed = True
+                with sqlite3.connect(self.database_path) as other:
+                    other.execute("drop trigger semantic_stamp_delete")
+                    other.execute("delete from semantic_embeddings where id=512")
+            return decode(batch, dimensions)
+
+        with (
+            self.assertLogs("uvicorn.error", level="WARNING"),
+            patch.object(self.index, "_decode_vectors", side_effect=lose_tracking),
+        ):
+            self.index.warm_search_cache(self.identity)
+        self.assertIsNone(self.index._vector_cache)
+        self.assertEqual(self.index.search_cache_status()["state"], "fallback")
+        self.assertEqual({event for event, _ in self._ranked()}, {2, 3, 4})
+
+    def test_segmented_warm_preserves_scope_and_malformed_vector_rules(self) -> None:
+        self._enable_stamps()
+        with sqlite3.connect(self.database_path) as other:
+            other.execute("update semantic_embeddings set embedding_blob=x'00' where id=512")
+            other.execute("update semantic_embeddings set captured_at='not UTC' where id=1024")
+            other.execute(
+                "update semantic_embeddings set embedding_blob=? where id=1536",
+                (np.array([0, np.nan, 0], dtype=np.float16).tobytes(),),
+            )
+            other.execute("update semantic_embeddings set preprocessing_fingerprint='other' where id=2048")
+        self.index.warm_search_cache(self.identity)
+        self._assert_cache_holds(self.index._vector_cache, [1024])
+        self.assertEqual(self.index._vector_cache.signature, (3, 1536))
+
+    def test_continuous_writes_exhaust_bounded_catchup_and_use_exact_fallback(self) -> None:
+        self._enable_stamps()
+        decode = self.index._decode_vectors
+
+        def rewrite(batch, dimensions):
+            with sqlite3.connect(self.database_path) as other:
+                other.execute("update semantic_embeddings set created_at='rewritten' where event_id=1")
+            return decode(batch, dimensions)
+
+        with (
+            self.assertLogs("uvicorn.error", level="WARNING"),
+            patch.object(self.index, "_decode_vectors", side_effect=rewrite) as reads,
+        ):
+            self.index.warm_search_cache(self.identity)
+        self.assertLessEqual(reads.call_count, 4 + self.index.WARM_CATCHUP_PASSES + 1)
+        self.assertIsNone(self.index._vector_cache)
+        self.assertEqual(self.index.search_cache_status()["state"], "fallback")
+        self.assertEqual(len(self._ranked()), 4)
+
+    def test_stop_between_short_vector_reads_or_before_publication_discards_build(self) -> None:
+        for stop_after in (1, len(self._stored_rows())):
+            stop = threading.Event()
+            decoded = 0
+
+            def request_stop(text):
+                nonlocal decoded
+                decoded += 1
+                if decoded == stop_after:
+                    stop.set()
+                return _utc_epoch(text)
+
+            with (
+                self.subTest(stop_after=stop_after),
+                patch.object(self.index, "VECTOR_LOAD_BATCH_ROWS", 1),
+                patch("survng.app.semantic_search._utc_epoch", side_effect=request_stop),
+            ):
+                self.index.warm_search_cache(self.identity, should_stop=stop.is_set)
+                self.assertEqual(decoded, stop_after)
+                self.assertIsNone(self.index._vector_cache)
+                self.assertEqual(self.index.search_cache_status()["build_counts"], {})
+                self.assertEqual(self.index._vector_cache_disabled_until, 0.0)
+                self.assertEqual(self.index._vector_cache_error, "")
+        self.index.warm_search_cache(self.identity)
+        self._assert_cache_holds(self.index._vector_cache, sorted(self._stored_rows()))
 
     def test_the_cache_leaves_out_unusable_vectors_and_keeps_unparsed_times(self) -> None:
         self.index.upsert(
