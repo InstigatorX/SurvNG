@@ -22,6 +22,9 @@ _optional: ContextVar[bool] = ContextVar("evidence_optional", default=False)
 _cancelled: ContextVar[Callable[[], bool] | None] = ContextVar("evidence_cancelled", default=None)
 
 
+_admission_expired: ContextVar[Callable[[], bool] | None] = ContextVar("inference_admission_expired", default=None)
+
+
 # Diagnostic-only caller name for optional inference admitted on this context.
 _inference_source: ContextVar[str] = ContextVar("inference_source", default="")
 
@@ -60,9 +63,28 @@ def evidence_wait_timeout(timeout: float) -> float:
     return min(timeout, 0.05) if _cancelled.get() is not None else timeout
 
 
-def check_evidence_cancellation() -> None:
-    if evidence_cancelled():
+def check_evidence_cancellation(*, after_reply: bool = False) -> None:
+    expired = _admission_expired.get()
+    if evidence_cancelled() or (not after_reply and expired is not None and expired()):
         raise EvidenceWorkPreempted()
+
+
+@contextmanager
+def cancellable_inference_wait(
+    cancelled: Callable[[], bool], *, expired: Callable[[], bool] | None = None,
+):
+    """Stop stale work even after dispatch, but apply budgets only before send."""
+    outer = _cancelled.get()
+    outer_expired = _admission_expired.get()
+    token = _cancelled.set(lambda: cancelled() or bool(outer and outer()))
+    budget = _admission_expired.set(
+        expired if outer_expired is None else lambda: outer_expired() or bool(expired and expired())
+    )
+    try:
+        yield
+    finally:
+        _admission_expired.reset(budget)
+        _cancelled.reset(token)
 
 
 @contextmanager

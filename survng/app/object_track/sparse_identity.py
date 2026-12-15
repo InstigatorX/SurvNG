@@ -145,7 +145,7 @@ class SparseIdentityObjectTracker(HybridObjectTracker):
         remaining = [
             item for item in (*high, *detections) if item[0] not in assignments
         ]
-        self._associate_entity_relink(remaining, captured_at, unmatched_tracks, assignments)
+        self._associate_entity_relink(remaining, captured_at, assignments)
 
     def _associate_geometry(
         self,
@@ -487,7 +487,6 @@ class SparseIdentityObjectTracker(HybridObjectTracker):
         self,
         detections: DetectionBatch,
         captured_at: float,
-        unmatched_tracks: set[int],
         assignments: dict[int, int],
     ) -> None:
         if not self.config.entity_relink_enabled or not self.config.appearance_reid_enabled:

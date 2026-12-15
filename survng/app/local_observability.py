@@ -523,6 +523,9 @@ _DEVICE_GATE_COUNTS = (
     "refinement_active",
     "optional_active",
 )
+_OPTIONAL_OBJECT_QUEUE_COUNTS = (
+    "waiting", "queued", "expired", "overflow", "cancelled", "fenced", "priority_deferred",
+)
 _DEVICE_GATE_CLASS_FIELDS = (
     "admitted",
     "completed",
@@ -539,8 +542,12 @@ def _device_gate_snapshot(raw: object) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
     classes = raw.get("classes")
+    queue = raw.get("optional_object_queue")
     return {
         "accepting": bool(raw.get("accepting")),
+        "optional_object_queue": {
+            name: int(_number(queue.get(name))) for name in _OPTIONAL_OBJECT_QUEUE_COUNTS
+        } if isinstance(queue, dict) else {},
         **{name: int(_number(raw.get(name))) for name in _DEVICE_GATE_COUNTS},
         "classes": {
             key: {

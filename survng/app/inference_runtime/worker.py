@@ -639,7 +639,7 @@ class _InferenceWorker:
                 completed = True
             finally:
                 self._lock.release()
-            check_evidence_cancellation()
+            check_evidence_cancellation(after_reply=True)
             return self._restore_object_boxes(response.get("result"), box_scale)
         finally:
             with self._admission:
