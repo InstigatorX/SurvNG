@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 import threading
 from types import SimpleNamespace
@@ -294,6 +295,65 @@ class LiveDeliveryTest(unittest.IsolatedAsyncioTestCase):
                     frames = [chunk async for chunk in response.body_iterator]
                 self.assertEqual(len(frames), 1 if stop == "disconnect" else 0)
                 self.assertEqual(worker.snapshot.call_count, 0 if stop == "before_frame" else 1)
+                session.close.assert_called_once_with()
+
+    async def _mjpeg_response(self):
+        worker = Mock()
+        worker.status.return_value = {"running": True}
+        worker.snapshot.return_value = b"jpeg"
+        manager = Mock(workers={"gate": worker})
+        session = manager.media_sessions.acquire.return_value
+        session.cancelled.return_value = False
+        route = create_camera_api_router(CameraApiDependencies(lambda: manager, threading.RLock()))
+        request = Mock(is_disconnected=AsyncMock(side_effect=[False, True]))
+        return await route.handlers["stream"]("gate", request), worker, session
+
+    async def test_drain_rechecks_session_cancelled_during_mjpeg_snapshot(self) -> None:
+        response, worker, session = await self._mjpeg_response()
+
+        def retiring_worker(_source):
+            session.cancelled.return_value = True
+            return b"jpeg"
+
+        worker.snapshot.side_effect = retiring_worker
+        with patch.object(process_exit, "_server", SimpleNamespace(should_exit=False)):
+            self.assertEqual([frame async for frame in response.body_iterator], [])
+        worker.snapshot.assert_called_once_with("live")
+        session.add_usage.assert_not_called()
+        session.close.assert_called_once_with()
+
+    async def test_drain_releases_mjpeg_session_once_for_each_asgi_exit(self) -> None:
+        for mode in ("fail_start", "cancel_start", "fail_frame", "complete"):
+            with self.subTest(mode=mode):
+                response, worker, session = await self._mjpeg_response()
+                started = asyncio.Event()
+
+                async def send(message):
+                    if message["type"] == "http.response.start":
+                        started.set()
+                        if mode == "cancel_start":
+                            await asyncio.Event().wait()
+                        if mode == "fail_start":
+                            raise RuntimeError("start failed")
+                    elif mode == "fail_frame":
+                        raise RuntimeError("frame failed")
+
+                scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+                task = asyncio.create_task(response(scope, asyncio.Event().wait, send))
+                if mode == "cancel_start":
+                    await asyncio.wait_for(started.wait(), 2)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                elif mode.startswith("fail_"):
+                    with self.assertRaisesRegex(RuntimeError, "failed"):
+                        await task
+                else:
+                    await task
+                self.assertEqual(worker.snapshot.call_count, 0 if mode.endswith("_start") else 1)
+                session.close.assert_called_once_with()
+                # A failed body send leaves the generator suspended at yield.
+                await response.body_iterator.aclose()
                 session.close.assert_called_once_with()
 
     async def test_mjpeg_streams_frames_until_the_camera_worker_is_replaced(self) -> None:

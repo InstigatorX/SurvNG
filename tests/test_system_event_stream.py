@@ -150,6 +150,25 @@ def test_server_drain_ends_replay_but_keeps_the_broker_available(monkeypatch):
     asyncio.run(run())
 
 
+def test_drain_skips_pending_sse_snapshot_work(monkeypatch):
+    async def run():
+        server = SimpleNamespace(should_exit=False)
+        monkeypatch.setattr(process_exit, "_server", server)
+        broker = StateEventBroker()
+        manager = SimpleNamespace(state_events=broker, statuses=Mock(return_value=[]))
+        telemetry = SimpleNamespace(system_status=Mock(return_value={}))
+        response = await stream_handler(manager, telemetry)(StreamRequest())
+        stream = response.body_iterator
+        assert "retry:" in await anext(stream)
+        server.should_exit = True
+        assert await anext(stream, None) is None
+        manager.statuses.assert_not_called()
+        telemetry.system_status.assert_not_called()
+        assert not broker._subscribers
+
+    asyncio.run(run())
+
+
 def test_native_last_event_id_takes_precedence_over_query_cursor() -> None:
     broker = StateEventBroker()
     first = broker.publish("camera_state", {"id": "gate", "running": False})

@@ -334,10 +334,12 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
         async def authorized_chunks():
             source = generate()
             try:
-                async for chunk in source:
+                # Advancing the source can start a fresh snapshot or replay.
+                while not process_exit.server_draining():
+                    chunk = await anext(source, None)
                     # Recheck after awaited snapshot work and before every replay,
                     # live event, and heartbeat leaves the server.
-                    if process_exit.server_draining() or not authorized():
+                    if chunk is None or process_exit.server_draining() or not authorized():
                         return
                     yield chunk
             finally:

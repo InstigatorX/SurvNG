@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import AsyncIterable, Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,24 @@ class CameraApiDependencies:
 class CameraApiRouteBundle:
     router: APIRouter
     handlers: dict[str, Callable[..., Any]]
+
+
+class _MjpegResponse(StreamingResponse):
+    """Release the session even when sending headers fails before iteration."""
+
+    def __init__(self, frames: AsyncIterable[bytes], cleanup: ExitStack) -> None:
+        super().__init__(
+            frames,
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+        self._cleanup = cleanup
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._cleanup.close()
 
 
 def cached_camera_snapshot(
@@ -317,6 +336,9 @@ def create_camera_api_router(deps: CameraApiDependencies) -> CameraApiRouteBundl
                 detail=str(exc),
                 headers={"Retry-After": "1"},
             ) from exc
+        # The response and direct iterator consumers share one release callback.
+        cleanup = ExitStack()
+        cleanup.callback(session.close)
         frame_interval = 1.0 / max(0.5, min(4.0, fps))
 
         def next_image() -> bytes | None | bool:
@@ -341,7 +363,7 @@ def create_camera_api_router(deps: CameraApiDependencies) -> CameraApiRouteBundl
                     and not await request.is_disconnected()
                 ):
                     image = await asyncio.to_thread(next_image)
-                    if image is False or process_exit.server_draining():
+                    if image is False or process_exit.server_draining() or session.cancelled():
                         return
                     if image is not None:
                         frame = (
@@ -360,13 +382,9 @@ def create_camera_api_router(deps: CameraApiDependencies) -> CameraApiRouteBundl
                         frame_interval if image is not None else 0.1
                     )
             finally:
-                session.close()
+                cleanup.close()
 
-        return StreamingResponse(
-            frames(),
-            media_type="multipart/x-mixed-replace; boundary=frame",
-            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
-        )
+        return _MjpegResponse(frames(), cleanup)
 
     async def relay_go2rtc_websocket(
         websocket: WebSocket, camera_id: str, transport: str
