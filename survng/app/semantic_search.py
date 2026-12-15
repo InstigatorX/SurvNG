@@ -842,8 +842,14 @@ class SemanticIndex:
             if force_rebuild or cache.force_rebuild:
                 cache.force_rebuild = True
                 return
-        # The signature is one statement that can take a while on a large
-        # install; a stop must not wait for it. The write itself is committed.
+            dirty = {int(event_id) for event_id in event_ids if int(event_id) > 0}
+            if self._tracked_vectors and cache.revisions is not None:
+                # The next reader already checks its own signature and all
+                # changed blocks. A count per committed write adds no proof.
+                cache.dirty_event_ids.update(dirty)
+                return
+        # Standalone stores need the post-commit signature. A stop must not
+        # wait for this potentially long statement.
         should_stop: Callable[[], bool] | None = getattr(self._thread_stop, "check", None)
         try:
             with self._connect() as connection:
@@ -865,9 +871,7 @@ class SemanticIndex:
             if self._vector_cache is not cache:
                 return
             cache.expected_signature = signature
-            cache.dirty_event_ids.update(
-                int(event_id) for event_id in event_ids if int(event_id) > 0
-            )
+            cache.dirty_event_ids.update(dirty)
 
     @staticmethod
     def _cache_horizon(window_days: int) -> str:
@@ -1042,9 +1046,9 @@ class SemanticIndex:
     ) -> bool:
         """Refresh local writes and check that they explain signature growth.
 
-        Another connection can insert rows just before a local write publishes
-        its signature. Count every new id, including rows outside the window
-        or unusable for scoring, before trusting that signature.
+        Another connection can insert rows before this snapshot. Count every
+        new id, including rows outside the window or unusable for scoring,
+        before trusting the signature.
         """
         previous_count, previous_max = cache.signature
         new_rows = 0
@@ -1182,8 +1186,8 @@ class SemanticIndex:
 
         A large background warm uses transactional block validation instead
         of holding a reader for the generation-wide count. An unchanged cache
-        keeps its previous signature. A local delta has its post-commit
-        signature, which the next foreground snapshot independently checks.
+        keeps its previous signature. A tracked delta uses the signature of
+        the same snapshot that validates its events and changed blocks.
         """
         cache = self._vector_cache
         if cache is None:
@@ -1195,14 +1199,16 @@ class SemanticIndex:
         if cache.window_days != window_days:
             return "window"
         if signature is not None and signature != cache.expected_signature:
-            return "signature"
+            if not (self._tracked_vectors and cache.revisions is not None and cache.dirty_event_ids):
+                return "signature"
+            cache.expected_signature = signature
         if time.monotonic() - cache.built_monotonic >= self.VECTOR_CACHE_MAX_AGE_SECONDS:
             return "age"
         if max(len(cache.dirty_event_ids), len(cache.overrides)) > self.VECTOR_CACHE_MAX_DELTA_ROWS:
             return "delta_limit"
-        if signature is None and not cache.dirty_event_ids:
-            # With no locally reported writes, changed stamps may include
-            # older rows outside the cache. Recount via the paged build.
+        if signature is None:
+            # Even a local write can change totals outside the cache window.
+            # Without an exact count, let the paged build recount changes.
             return "" if cache.revisions == changes.revisions(connection) else "signature"
         refreshed = not cache.dirty_event_ids or self._refresh_cache_events_locked(connection, cache, identity)
         if cache.force_rebuild:

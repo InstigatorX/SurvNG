@@ -2789,6 +2789,79 @@ class SemanticCacheWindowTest(unittest.TestCase):
         self.assertEqual(self.index.search_cache_status()["state"], "fallback")
         self.assertEqual({event for event, _ in self._ranked()}, {2, 3, 4})
 
+    def test_tracked_writes_share_the_next_reader_signature(self) -> None:
+        self._enable_stamps(sparse=False)
+        self.index.WARM_SINGLE_SNAPSHOT_ROWS = 20
+        self.index.warm_search_cache(self.identity)
+        cache = self.index._vector_cache
+        for reader in ("search", "warm"):
+            with (
+                self.subTest(reader=reader),
+                patch.object(self.index, "_generation_signature", wraps=self.index._generation_signature) as scan,
+            ):
+                self.index.upsert(
+                    [SemanticEvidence(2, "gate", self.recent, "full_frame", "frame", "two.webp")],
+                    [[0, 0, 1]], self.identity,
+                )
+                self.index.upsert(
+                    [SemanticEvidence(3, "gate", self.recent, "full_frame", reader, "late.webp")],
+                    [[1, 0, 0]], self.identity,
+                )
+                scan.assert_not_called()
+                if reader == "warm":
+                    self.index.warm_search_cache(self.identity)
+                else:
+                    self._ranked()
+                scan.assert_called_once()
+            self.assertIs(self.index._vector_cache, cache)
+            stored = self._stored_rows()
+            self.assertEqual(cache.signature, (len(stored), max(stored)))
+            ranked = self._ranked()
+            with patch.object(self.index, "_vector_cache_locked", return_value=None):
+                self.assertEqual(ranked, self._ranked())
+
+    def test_large_warm_recounts_dirty_generation_in_pages(self) -> None:
+        self._enable_stamps(sparse=False)
+        self.index.set_cache_window_days(30)
+        self.index.warm_search_cache(self.identity)
+        # A write outside the vector window changes the generation totals.
+        self.index.upsert(
+            [SemanticEvidence(1, "gate", self.old, "full_frame", "late", "late.webp")],
+            [[0, 0, 1]], self.identity,
+        )
+        with (
+            patch.object(self.index, "_generation_signature", wraps=self.index._generation_signature) as scan,
+            patch.object(semantic_changes, "generation_page", wraps=semantic_changes.generation_page) as pages,
+        ):
+            self.index.warm_search_cache(self.identity)
+            scan.assert_not_called()
+            self.assertGreater(pages.call_count, 1)
+        cache = self.index._vector_cache
+        self._assert_cache_holds(cache, [2, 3])
+        self.assertEqual(cache.signature, (5, max(self._stored_rows())))
+        self.assertEqual(cache.older_rows, 3)
+
+    def test_tracked_delta_checks_for_external_replacement_in_an_old_gap(self) -> None:
+        self._enable_stamps(sparse=False)
+        self.index.set_cache_window_days(30)
+        self.index.warm_search_cache(self.identity)
+        # The replaced row is outside the cached window, so comparing just
+        # cached vectors would miss it. The new local row explains net growth.
+        other = SemanticIndex(self.database_path)
+        other.delete_event(4)
+        other.upsert(
+            [SemanticEvidence(4, "gate", self.old, "full_frame", "frame", "four.webp")],
+            [[0, 0, 1]], self.identity,
+        )
+        self.index.upsert(
+            [SemanticEvidence(3, "gate", self.recent, "full_frame", "late", "late.webp")],
+            [[1, 0, 0]], self.identity,
+        )
+        ranked = self._ranked()
+        self.assertEqual(self.index.search_cache_status()["last_build"]["reason"], "signature")
+        with patch.object(self.index, "_vector_cache_locked", return_value=None):
+            self.assertEqual(ranked, self._ranked())
+
     def test_local_upsert_cannot_hide_same_block_external_rewrite_after_warm(self) -> None:
         self._enable_stamps(sparse=False)
         self.index.warm_search_cache(self.identity)
