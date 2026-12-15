@@ -1381,17 +1381,18 @@ class RecordedObjectConsensusTest(unittest.TestCase):
                     self.done.notify_all()
 
             def recording_at(self, _camera_id: str, epoch: float, request_refresh: bool = True):
+                if not request_refresh:
+                    self.rereads += 1
                 if self.indexed:
                     return {"path": "segment.mp4", "start_epoch": epoch}
                 if not request_refresh:
-                    self.rereads += 1
                     return None
-                # The real miss wakes the indexer; it finishes shortly after.
+                # Keep discovery pending for the whole pass. If a timer
+                # fires between offsets, a later lookup can find the clip
+                # and correctly skip the very wait this test exercises.
                 with self.done:
                     self.ticket += 1
-                    taken = self.ticket
                 self.requests.append(time.monotonic())
-                _threading.Timer(0.05, self._discover, args=(taken,)).start()
                 return None
 
             def recording_edge_refresh_ticket(self, _camera_id: str) -> int:
@@ -1400,6 +1401,8 @@ class RecordedObjectConsensusTest(unittest.TestCase):
 
             def wait_for_recording_edge_refresh(self, _camera_id, ticket, timeout):
                 self.waits.append(timeout)
+                assert ticket == self.ticket
+                _threading.Timer(0.05, self._discover, args=(ticket,)).start()
                 with self.done:
                     return self.done.wait_for(lambda: self.completed >= ticket, timeout)
 
@@ -1450,6 +1453,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
 
         self.assertEqual(result.frame_source, "recorded_main")
         self.assertEqual(len(recorder.waits), 1)
+        self.assertGreater(recorder.rereads, 0)
         self.assertEqual(self._request_bursts(recorder.requests), 1)
         # Without the wait this costs the whole 1 s retry interval.
         self.assertLess(elapsed, 0.6)
