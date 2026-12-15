@@ -2741,6 +2741,15 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       video.pause();
       return;
     }
+    // A measured MP4 can be paused at the end of its picture while its
+    // audio track continues. Rewind only on Play, through the normal seek
+    // path so the first video sample and the archive clock stay aligned.
+    const videoEnd = useSegmentPlayback ? recordingSegmentVideoEnd(nativeSegment) : null;
+    if (!heroSeeking && date !== today && Number.isFinite(videoEnd)
+        && (video.ended || video.currentTime >= videoEnd)) {
+      playAt(nativeSegment.start_epoch);
+      return;
+    }
     autoplayRef.current = true;
     requestRecordingPlay(video);
   }
@@ -3115,6 +3124,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       autoplayRef.current = true;
       setFollowTarget(nextEpoch);
       setPlaybackNotice("Waiting for the next recording...");
+    } else {
+      autoplayRef.current = false;
+      setHeroPlaying(false);
     }
   }
 

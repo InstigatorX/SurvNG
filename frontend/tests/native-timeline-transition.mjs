@@ -55,6 +55,40 @@ toggle.toggleHeroPlayback();
 assert.deepEqual(paused, [false, "pause"]);
 assert.equal(toggle.autoplayRef.current, false);
 
+// A measured MP4 can finish displaying video before the element itself ends.
+// Only the end of a past day's archive stops, and only Play rewinds it.
+for (const kind of ["past", "next", "today"]) {
+  const segment = { start_epoch: 100, end_epoch: 102, video_lead_seconds: .2 };
+  const timeline = [segment];
+  if (kind === "next") timeline.push({ start_epoch: 105, end_epoch: 115 });
+  const video = { currentTime: 2.2, duration: 5, paused: true, ended: false };
+  const calls = [];
+  const context = vm.createContext({
+    date: kind === "today" ? "today" : "yesterday", today: "today",
+    useSegmentPlayback: true, nativeSegment: segment, timeline,
+    recordingEpochAfterSegment: playback.recordingEpochAfterSegment,
+    recordingSegmentVideoEnd: playback.recordingSegmentVideoEnd, recordingSegmentLocalTime,
+    frameStep: { resume: () => null }, videoRef: { current: video },
+    heroSeeking: false, autoplayRef: { current: true }, desiredEpochRef: {},
+    setHeroPlaying: value => calls.push(["playing", value]),
+    playAt: epoch => calls.push(["seek", epoch]),
+    requestRecordingPlay: () => calls.push(["play", video.currentTime]),
+    setFollowTarget: epoch => calls.push(["wait", epoch]), setPlaybackNotice() {},
+  });
+  vm.runInContext(functionSource("continueRecordingPlayback", "changeDate"), context);
+  vm.runInContext(functionSource("toggleHeroPlayback", "beginFrameSearch"), context);
+  context.continueRecordingPlayback();
+  assert.equal(context.autoplayRef.current, kind !== "past");
+  assert.equal(video.currentTime, 2.2, "hold the last displayed frame");
+  if (kind === "past") {
+    assert.deepEqual(calls, [["playing", false]]);
+    context.toggleHeroPlayback();
+    assert.deepEqual(calls[1], ["seek", segment.start_epoch]);
+  } else {
+    assert.deepEqual(calls, kind === "next" ? [["seek", 105]] : [["wait", 102.01]]);
+  }
+}
+
 // A watchdog belonging to the outgoing element cannot seek or complete the
 // incoming clip, including when the same element has been recycled for a URL.
 for (const recycle of [false, true]) {
