@@ -3,9 +3,12 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
+from survng.app.config import SemanticSearchConfig
 from survng.app.runtime_monitor import ApplicationRuntimeMonitor
+from survng.app.semantic_search import DisabledSemanticSearch, SemanticSearchService, UnavailableSemanticSearch
 
 
 def runtime_monitor(
@@ -20,6 +23,7 @@ def runtime_monitor(
     }
     inference.status.return_value = {}
     inference.semantic_search.status.return_value = {"state": "disabled"}
+    inference.semantic_search.ready_worker_pid.return_value = None
     events = Mock()
     state_events = Mock()
     monitor = ApplicationRuntimeMonitor(
@@ -187,6 +191,7 @@ class ApplicationRuntimeMonitorTest(unittest.TestCase):
 
         self.assertFalse(monitor.running)
         inference.maintain.assert_called()
+        inference.semantic_search.status.assert_not_called()
         state_events.publish.assert_any_call("camera_state", status)
 
     def test_start_and_stop_are_idempotent(self) -> None:
@@ -216,12 +221,47 @@ class ApplicationRuntimeMonitorTest(unittest.TestCase):
 
         inference.maintain.assert_called()
 
+    def test_worker_memory_skips_coverage_until_status_is_requested(self) -> None:
+        monitor, inference, *_ = runtime_monitor()
+        index = Mock(database_path=Path("test.db"))
+        index.coverage.return_value = {"evidence_count": 7, "event_count": 3}
+        config = SemanticSearchConfig(enabled=True, person_attributes=False)
+        service = SemanticSearchService(config, index, Path(), {})
+        with patch(
+            "survng.app.runtime_monitor.process_memory_status_for_pid", return_value={"rss_bytes": 123}
+        ) as read:
+            for search in (
+                DisabledSemanticSearch(config, index), UnavailableSemanticSearch(config, index, "test"), service,
+            ):
+                inference.semantic_search = search
+                self.assertEqual(monitor.worker_memory_status()["workers"], {})
+            service.encoder = Mock(worker_pid=42)
+            for state in ("initializing", "recovering", "stopping"):
+                service._state = state
+                self.assertEqual(monitor.worker_memory_status()["workers"], {})
+            service._state = "ready"
+            self.assertEqual(monitor.worker_memory_status()["workers"]["semantic"]["rss_bytes"], 123)
+            read.assert_called_once_with(42)
+        index.coverage.assert_not_called()
+        self.assertEqual(service.status()["event_count"], 3)
+        index.coverage.assert_called_once_with(service.encoder.identity)
+
+    def test_worker_memory_uses_supplied_semantic_snapshot(self) -> None:
+        monitor, inference, *_ = runtime_monitor()
+        inference.semantic_search = None
+        snapshot = {"state": "ready", "worker_pid": 43}
+        with patch("survng.app.runtime_monitor.process_memory_status_for_pid", return_value={}) as read:
+            self.assertIn("semantic", monitor.worker_memory_status(semantic_status=snapshot)["workers"])
+            self.assertEqual(monitor.worker_memory_status(semantic_status={})["workers"], {})
+            read.assert_called_once_with(43)
+
     def test_worker_memory_deduplicates_shared_worker_pid(self) -> None:
         monitor, inference, _events, _state_events = runtime_monitor()
         inference.semantic_search.status.return_value = {
             "state": "ready",
             "worker_pid": 42,
         }
+        inference.semantic_search.ready_worker_pid.return_value = 42
         detector = {
             "workers": {
                 "object": {"worker_alive": True, "worker_pid": 42},

@@ -3170,6 +3170,10 @@ class DisabledSemanticSearch:
     def worker_pid(self) -> int | None:
         return getattr(getattr(self, "encoder", None), "worker_pid", None)
 
+    def ready_worker_pid(self) -> int | None:
+        """Report a ready worker for memory sampling without querying the index."""
+        return None
+
     def status(self) -> dict[str, Any]:
         return {
             "enabled": False,
@@ -5249,6 +5253,10 @@ class SemanticSearchService(DisabledSemanticSearch):
         if self.config.implementation == "ollama":
             return "ollama"
         return target_device
+
+    def ready_worker_pid(self) -> int | None:
+        with self._lifecycle_lock:
+            return self.worker_pid if self._state == "ready" else None
 
     def status(self) -> dict[str, Any]:
         with self._lifecycle_lock:
