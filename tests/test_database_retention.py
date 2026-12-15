@@ -1163,3 +1163,20 @@ def test_acquisition_cursors_include_retired_cameras_and_preserve_cutoffs(tmp_pa
         "activity-boundary", "empty-boundary", "recent-failed", "recent-recorded",
     }
     assert _ids(store, "acquired_observations") == {"boundary"}
+
+
+def test_daily_run_retries_refused_recording_links_but_dry_run_does_not(tmp_path: Path) -> None:
+    store = EventStore(tmp_path)
+    clip = tmp_path / "recordings" / ("20260105-000000.000000+0000-" + "a" * 32 + "-000000001.mp4")
+    clip.parent.mkdir()
+    clip.write_bytes(b"video")
+    busy = store._recordings.locks.exclusive([str(clip)])
+    assert busy is not None
+    with busy:
+        event = store.add_event("gate", "motion", recording_path=str(clip))
+    assert not event["recording_path"]
+    dry = _retention(store, dry_run=True).run_once()
+    assert "recording_links_reattached" not in dry
+    assert not store.get(event["id"])["recording_path"]
+    assert _retention(store).run_once()["recording_links_reattached"] == 1
+    assert store.get(event["id"])["recording_path"] == f"recordings/{clip.name}"

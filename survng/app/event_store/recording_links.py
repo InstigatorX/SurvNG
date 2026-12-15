@@ -12,7 +12,7 @@ import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from ..media_storage import MediaStorageRegistry
 from ..recording_ownership import RecordingLocks
@@ -20,6 +20,8 @@ from ..volume_identity import VolumeGate
 
 
 _PUBLISHED = re.compile(r"\d{8}-\d{6}\.\d{6}[+-]\d{4}-[0-9a-f]{32}-\d{9,10}\.mp4")
+# Refusals that describe the storage at that moment, not the recording.
+RETRYABLE_REASONS = ("busy", "unavailable", "unknown")
 _OWNER_TABLES = {
     "event_id": "events", "scene_id": "scene_observations", "acquired_id": "acquired_observations",
 }
@@ -78,8 +80,10 @@ class RecordingLinks:
         return None
 
     @contextmanager
-    def reserve(self, gate: VolumeGate, offered: str, objects: Any) -> Iterator[dict[str, str]]:
-        refs = {self.portable(raw) for raw in (offered, *_recording_values(objects)) if raw}
+    def reserve(
+        self, gate: VolumeGate, offered: str, objects: Any, extra: Iterable[str] = (),
+    ) -> Iterator[dict[str, str]]:
+        refs = {self.portable(raw) for raw in (offered, *_recording_values(objects), *extra) if raw}
         keys = {key for raw in refs if (key := self._key(raw)) is not None}
         if not keys:
             yield {}

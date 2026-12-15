@@ -36,6 +36,9 @@ The main store also completes both classifier hint columns at version 2.
 Version 5 adds `recording_attachment_issues` to the main store. Each incident or
 observation retains at most one refused recording link. Deleting the owner
 removes that entry. The migration leaves existing evidence unchanged.
+The daily database maintenance run offers links refused as `busy`,
+`unavailable` or `unknown` again under a fresh reservation. It does not run
+in dry-run mode or while database retention is off.
 
 Main version 6 adds revision markers for blocks of semantic embeddings.
 The optional semantic index installs the change triggers when it opens.
