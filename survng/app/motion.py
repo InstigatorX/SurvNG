@@ -21,6 +21,14 @@ MOTION_SCORE_THRESHOLDS = {
 }
 
 
+class ContinuousMotionFailure(RuntimeError):
+    """Report a failed analysis without retaining the worker's exception or frames."""
+
+    def __init__(self, error_type: str) -> None:
+        super().__init__(error_type)
+        self.error_type = error_type
+
+
 @dataclass(frozen=True)
 class MotionQualificationResult:
     accepted: bool

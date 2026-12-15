@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -2077,6 +2078,133 @@ class CameraWorkerTest(unittest.TestCase):
                 "noise",
             )
 
+    def test_continuous_analysis_failure_fails_open_only_for_affected_notices(self) -> None:
+        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
+        config = MotionQualificationConfig(mode="camera_rescue", post_trigger_seconds=0.5)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = make_worker(camera, Path(tmpdir), motion_config=config)
+            worker._stop.clear()
+            analysis = worker.motion_analysis
+            qualification = worker.motion_qualification
+            received_at = time.time() - 1.0
+            event_at = datetime.fromtimestamp(received_at, timezone.utc)
+            for index in range(6):
+                at = received_at - 0.8 + index * 0.2
+                analysis._preprocess_frame(np.zeros((90, 160, 3), dtype=np.uint8), at)
+            failed_at = analysis.frames[-1][0]
+            with (
+                patch.object(qualification, "run_pipeline", side_effect=RuntimeError("failed")) as run,
+                patch.object(qualification.stop_event, "wait", wraps=qualification.stop_event.wait) as wait,
+                patch.object(analysis, "consider_visual_backup") as promote,
+            ):
+                analysis.analyze_continuous(failed_at)
+                result, diagnostics = qualification.qualify_burst(
+                    event_at, received_at, "balanced", analysis,
+                )
+                self.assertEqual(result.reason, "validation_unavailable_fail_open")
+                self.assertTrue(result.accepted)
+                self.assertEqual(result.features["validation_failure_type"], "RuntimeError")
+                self.assertEqual(diagnostics["windows_evaluated"], 0)
+                self.assertEqual(worker.motion_state._stats["validation_fail_opens"], 1)
+                wait.assert_not_called()
+                promote.assert_not_called()
+                run.assert_called_once()
+            self.assertTrue(worker.motion_events.queue.empty())
+            self.assertEqual(analysis.qualification_results_since(failed_at + 0.01), [])
+
+            recovered_at = failed_at + 0.2
+            analysis._preprocess_frame(np.zeros((90, 160, 3), dtype=np.uint8), recovered_at)
+            analysis.analyze_continuous(recovered_at)
+            self.assertEqual(
+                [ts for ts, _ in analysis.qualification_results_since(received_at)],
+                [recovered_at],
+            )
+            # A subsequent failed capture cannot override a valid decision
+            # already available for this notice.
+            with patch.object(qualification, "run_pipeline", side_effect=RuntimeError("failed")):
+                later = recovered_at + 0.2
+                analysis._preprocess_frame(np.zeros((90, 160, 3), dtype=np.uint8), later)
+                analysis.analyze_continuous(later)
+            self.assertEqual(
+                [ts for ts, _ in analysis.qualification_results_since(received_at)],
+                [recovered_at],
+            )
+            analysis._reset_for_clock_discontinuity(received_at - 10)
+            self.assertEqual(analysis.qualification_results_since(0.0), [])
+
+    def test_pending_persistent_motion_verifies_generic_notices_without_replay(self) -> None:
+        # Two categorical rejections like the garage and foyer replays. The
+        # decision ID samples 5% of suppressions independently of the score.
+        for score in (0.5307, 0.5125):
+            for timing in ("held", "pending", "ready"):
+                for decision_id in ("notice-0", "notice-39"):
+                    with self.subTest(score=score, timing=timing, decision_id=decision_id):
+                        self._check_persistent_notice(score, timing, decision_id)
+
+    def _check_persistent_notice(self, score: float, timing: str, decision_id: str) -> None:
+        config = MotionQualificationConfig(
+            mode="camera_rescue", suppression_verification_rate=0.05,
+        )
+        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
+        result = MotionQualificationResult(False, score, 0.48, "persistent_scene_motion", 6, {
+            "motion_progress": 0.2, "direction_consistency": 0.3, "containment_radius": 0.02,
+        })
+        received = time.time() - 1.0
+        trigger = MotionTrigger(
+            topic="onvif/motion", message="motion", decision_id=decision_id,
+            event_at=datetime.fromtimestamp(received, timezone.utc), received_at=received,
+            audit_snapshot_path="",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as blockers:
+            worker = make_worker(camera, Path(tmpdir), motion_config=config)
+            worker._stop.clear()
+            analysis = worker.motion_analysis
+            for i in range(6):
+                analysis._preprocess_frame(np.zeros((90, 160, 3), np.uint8), received - 0.8 + i * 0.2)
+            analysis._pending_analysis_at = analysis.frames[-1][0]
+
+            def advance(_timeout: float) -> bool:
+                # Release the limiter after the first empty decision poll.
+                # End the wait once the decision thread has read the result.
+                if analysis.qualification_results_since(received):
+                    return True
+                blockers.close()
+                self.assertTrue(analysis._try_execute_pending_analysis())
+                return False
+
+            with (
+                patch.object(worker.motion_qualification, "run_pipeline", return_value=result) as run,
+                patch.object(worker.motion_qualification.stop_event, "wait", side_effect=advance),
+                patch.object(analysis, "samples_since", wraps=analysis.samples_since) as samples,
+                patch.object(worker.motion_incidents, "process", return_value=incident_outcome(
+                    event_id=None, snapshot_path="", object_detected=False,
+                )) as process,
+            ):
+                if timing == "held":
+                    for i in range(analysis.limiter.capacity):
+                        blockers.enter_context(analysis.limiter.acquire(f"other-{i}"))
+                    self.assertFalse(analysis._try_execute_pending_analysis())
+                    self.assertEqual(analysis.limiter.status()["pending"], 1)
+                elif timing == "ready":
+                    self.assertTrue(analysis._try_execute_pending_analysis())
+                worker.motion_decisions._process_batch(MotionTriggerBatch((trigger,)), worker._stop)
+
+            run.assert_called_once()
+            self.assertFalse(run.call_args.kwargs["isolated"])
+            samples.assert_not_called()
+            sampled = should_verify_suppression(decision_id, config.suppression_verification_rate)
+            self.assertEqual(sampled, decision_id == "notice-39")
+            if timing == "ready" and not sampled:
+                process.assert_not_called()
+                return
+            process.assert_called_once()
+            self.assertTrue(process.call_args.kwargs["require_eligible_object"])
+            qualification = process.call_args.args[3]
+            self.assertEqual(qualification["reason"], "persistent_scene_motion")
+            self.assertFalse(qualification["camera_notice_admission"]["motion_validated"])
+            self.assertEqual(qualification["camera_uncertainty_verification"], timing != "ready")
+            self.assertEqual(qualification["confident_nuisance"], timing == "ready")
+
     def test_camera_validation_pipeline_failure_fails_open(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
         config = MotionQualificationConfig(
@@ -2102,7 +2230,7 @@ class CameraWorkerTest(unittest.TestCase):
                     datetime.fromtimestamp(received_at, timezone.utc),
                     received_at,
                     "balanced",
-                    worker.motion_analysis,
+                    SimpleNamespace(samples_since=worker.motion_analysis.samples_since),
                 )
 
             self.assertTrue(result.accepted)
@@ -3328,7 +3456,7 @@ class CameraWorkerTest(unittest.TestCase):
                 datetime.fromtimestamp(received_at, timezone.utc),
                 received_at,
                 "balanced",
-                worker.motion_analysis,
+                SimpleNamespace(samples_since=worker.motion_analysis.samples_since),
             )
 
             self.assertTrue(result.accepted)

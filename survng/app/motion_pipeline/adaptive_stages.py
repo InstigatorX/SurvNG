@@ -281,25 +281,26 @@ class AdaptiveEmaBackgroundStage:
         persistent_change_ratios: list[float] = []
         global_changes: list[float] = []
         with state.lock:
-            first = frames[0].astype(np.float32, copy=False)
+            first = frames[0]
             timestamps = context.frame_timestamps
             if (
                 state.background is None
                 or state.background.shape != first.shape
             ):
-                background = first.copy()
-            else:
-                background = state.background.copy()
-            if state.background is None or state.background.shape != first.shape:
+                background = first.astype(np.float32, copy=True)
                 state.noise_ema = 4.0
-                state.brightness_ema = float(np.mean(first))
+                state.brightness_ema = float(np.mean(background))
+            else:
+                # accumulateWeighted mutates its target. Publish only on success.
+                background = state.background.copy()
             if (
                 state.persistent_change_seconds is None
                 or state.persistent_change_seconds.shape != first.shape
             ):
                 persistent_change_seconds = np.zeros(first.shape, dtype=np.float32)
             else:
-                persistent_change_seconds = state.persistent_change_seconds.copy()
+                # The transition below uses np.where, never an in-place update.
+                persistent_change_seconds = state.persistent_change_seconds
             noise_ema = state.noise_ema
             brightness_ema = state.brightness_ema
             sample_fps = max(1.0, float(context.configuration.get("sample_fps", 5.0)))
@@ -431,7 +432,8 @@ class AdaptiveEmaBackgroundStage:
                 state.noise_ema = noise_ema
                 state.brightness_ema = brightness_ema
                 state.last_processed_at = timestamps[-1] if timestamps else context.captured_at
-            context.background_image = np.clip(background, 0, 255).astype(np.uint8)
+            if context.configuration.get("materialize_background_image", True):
+                context.background_image = np.clip(background, 0, 255).astype(np.uint8)
             scene_noise = noise_ema
             brightness = brightness_ema
 
@@ -527,7 +529,6 @@ class AdaptiveStatisticalThresholdStage:
         state = context.runtime.state_for(self.stage_id, _ThresholdRuntime)
         masks: list[np.ndarray] = []
         thresholds: list[float] = []
-        noises: list[float] = []
         difference_timestamps = context.frame_timestamps[1:]
         with state.lock:
             for index, difference in enumerate(context.difference_history):
@@ -568,7 +569,6 @@ class AdaptiveStatisticalThresholdStage:
                 threshold = min(self.maximum, max(self.minimum, state.threshold_ema))
                 masks.append(cv2.threshold(difference, threshold, 255, cv2.THRESH_BINARY)[1])
                 thresholds.append(threshold)
-                noises.append(noise)
             noise_ema = state.noise_ema
 
         context.threshold_mask_history = tuple(masks)

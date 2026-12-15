@@ -1843,7 +1843,51 @@ def test_first_ema_candidate_persist_failure_is_logged_shortly_after_boot() -> N
         "survng.app.motion_analysis_service.time.monotonic",
         side_effect=[5.0, 6.0],
     ), patch("survng.app.motion_analysis_service.LOGGER") as logger:
-        service._persist_ema_route_candidate(100.0, {"accepted": True})
-        service._persist_ema_route_candidate(101.0, {"accepted": True})
+        result = MotionQualificationResult(True, 0.56, 0.48, "qualified", 3, {})
+        service._persist_ema_route_candidate(100.0, result)
+        service._persist_ema_route_candidate(101.0, result)
 
     logger.exception.assert_called_once()
+
+
+def test_route_cache_targets_follow_reload_and_preserve_preconfirmation_evidence() -> None:
+    watches = RouteDetectionWatch()
+    outgoing = CameraTransitionRoute(from_camera="gate", to_camera="garage")
+    hooks = _hooks()
+    service = _service(hooks)
+    sink = Mock()
+    service.set_security_verification_context(
+        route_watch=watches.match, record_ema_candidate=sink,
+        is_route_target=watches.is_inbound_target,
+    )
+    accepted = MotionQualificationResult(True, 0.56, 0.48, "qualified", 3, {})
+    hooks.qualification.run_pipeline.return_value = accepted
+    frame = np.zeros((8, 8, 3), dtype=np.uint8)
+    service.color_frames.append((99.0, frame))
+
+    def sample(at: float) -> None:
+        service.color_frames.append((at, frame))
+        service.analyze_continuous(at)
+
+    sample(100.0)
+    watches.reconfigure([outgoing, CameraTransitionRoute(
+        from_camera="drive", to_camera="gate", enabled=False,
+    )])
+    sample(101.0)
+    sink.assert_not_called()
+    assert service._last_submitted_ema_candidate_at == 0.0
+    watches.reconfigure([outgoing.model_copy(update={"bidirectional": True})])
+    assert watches.is_inbound_target("garage")
+    assert watches.is_inbound_target("gate")
+    sample(102.0)
+    sink.assert_called_once()
+    assert sink.call_args.args[:2] == ("gate", 102.0)
+    watch, = watches.observe_incident(
+        camera_id="garage", event_id=7, event_at=101.5,
+        objects=[{"label": "car", "incident_eligible": True}],
+    )
+    assert service.consider_route_watch(watch)
+    assert service.events.queue.get_nowait().detection_intent_id == "route:gate:garage:7"
+    watches.reconfigure([])
+    sample(103.0)
+    sink.assert_called_once()
