@@ -956,8 +956,13 @@ class OpenVinoDetector:
         mask_channels = int(prototypes.shape[0]) if prototypes is not None else 0
         if detections.ndim != 2:
             return []
+        raw_channels = 4 + len(self.labels) + mask_channels
         if self.output_format == "yolo-seg-e2e":
             if detections.shape[1] != 6 + mask_channels:
+                detections = detections.T
+        elif self.output_format == "yolo-seg" and self.labels and raw_channels in detections.shape:
+            # Small raw tensors may have fewer anchors than channels.
+            if detections.shape[1] != raw_channels:
                 detections = detections.T
         elif detections.shape[0] < detections.shape[1]:
             detections = detections.T
@@ -981,16 +986,32 @@ class OpenVinoDetector:
         if self.output_format in {"yolo-seg", "yolo-seg-e2e"}:
             raw_format = self.output_format == "yolo-seg"
 
-        for detection in detections:
+        # Keep original row indices so that scores, geometry and mask coefficients
+        # stay aligned even when most anchors are rejected before the Python loop.
+        candidate_rows: range | np.ndarray
+        if raw_format:
+            class_scores = np.asarray(detections[:, 4 : 4 + raw_class_count], dtype=np.float32)
+            if not class_scores.shape[1]:
+                return []
+            best_classes = np.argmax(class_scores, axis=1)
+            best_scores = class_scores[np.arange(len(detections)), best_classes]
+            coordinates = detections[:, :4]
+            candidate_rows = np.flatnonzero(
+                np.isfinite(class_scores).all(axis=1)
+                & (best_scores >= confidence_threshold)
+                & np.isfinite(coordinates).all(axis=1)
+                & (coordinates[:, 2] > 0)
+                & (coordinates[:, 3] > 0)
+            )
+        else:
+            candidate_rows = range(len(detections))
+
+        for row in candidate_rows:
+            detection = detections[row]
             if raw_format:
-                class_scores = np.asarray(detection[4 : 4 + raw_class_count], dtype=np.float32)
-                if class_scores.size == 0 or not np.all(np.isfinite(class_scores)):
-                    continue
-                class_id = int(np.argmax(class_scores))
-                confidence = float(class_scores[class_id])
+                class_id = int(best_classes[row])
+                confidence = float(best_scores[row])
                 center_x, center_y, width, height = [float(value) for value in detection[:4]]
-                if not np.all(np.isfinite([center_x, center_y, width, height])) or width <= 0 or height <= 0:
-                    continue
                 input_x1, input_y1 = center_x - width / 2, center_y - height / 2
                 input_x2, input_y2 = center_x + width / 2, center_y + height / 2
                 coeff = np.asarray(detection[4 + raw_class_count : 4 + raw_class_count + mask_channels])
