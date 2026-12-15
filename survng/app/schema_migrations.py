@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -87,6 +88,21 @@ MEDIA_FAILURE_REVISION = Migration(
                "failure_count last_error last_attempt_at next_attempt_at"),),
     additions=(("semantic_media_failures", "evidence_key", "text not null default ''"),),
 )
+_RECORDING_ISSUES = Migration(
+    "retain unresolved recording attachments with their evidence",
+    required=(("events", "id"), ("acquired_observations", "id"), ("scene_observations", "id")),
+    sql=("""
+        CREATE TABLE IF NOT EXISTS recording_attachment_issues (
+            event_id INTEGER UNIQUE REFERENCES events(id) ON DELETE CASCADE,
+            acquired_id TEXT UNIQUE REFERENCES acquired_observations(id) ON DELETE CASCADE,
+            scene_id TEXT UNIQUE REFERENCES scene_observations(id) ON DELETE CASCADE,
+            attempted_path TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            CHECK ((event_id IS NOT NULL) + (acquired_id IS NOT NULL) +
+                   (scene_id IS NOT NULL) = 1)
+        )
+    """,),
+)
 
 
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
@@ -120,6 +136,7 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
             ),
         ),
         MEDIA_FAILURE_REVISION,
+        _RECORDING_ISSUES,
     ),
     "jobs": (_baseline(
         ("detection_jobs", "id camera_id dedupe_key payload_json state attempts available_at "
@@ -209,6 +226,7 @@ _ADOPTED_REQUIREMENTS = {
         ("media_deletion_claims", "path role claimed_at"),
         ("survng_metadata", "key value"),
     ),
+    ("main", 5): (("recording_attachment_issues", "event_id acquired_id scene_id attempted_path reason"),),
     ("speech", 1): (("speech_metadata", "key value"),),
     ("telemetry", 1): (("telemetry_metadata", "key value"),),
 }
@@ -281,6 +299,25 @@ def _has_table(conn: sqlite3.Connection, table: str) -> bool:
     ).fetchone() is not None
 
 
+def _validate_recording_issues(conn: sqlite3.Connection) -> None:
+    # IF NOT EXISTS must not adopt an unrelated table or view. SQLite exposes
+    # no CHECK catalog. Compare this fixed definition, including its one-owner
+    # constraint, ignoring whitespace, case and the omitted IF NOT EXISTS.
+    row = conn.execute(
+        "select type, sql from main.sqlite_master where name='recording_attachment_issues' "
+        "collate nocase and type in ('table', 'view', 'index')"
+    ).fetchone()
+    if row is None:
+        return  # First install. A stamped v5 also checks _ADOPTED_REQUIREMENTS.
+    expected = _RECORDING_ISSUES.sql[0].replace(" IF NOT EXISTS", "")
+    if row[0] != "table" or re.findall(r"\w+|\S", row[1].lower()) != re.findall(r"\w+|\S", expected.lower()):
+        raise SchemaMigrationError("main: incompatible recording_attachment_issues definition")
+    for table, _ in _RECORDING_ISSUES.required:
+        columns = conn.execute(f"pragma main.table_info({table})").fetchall()
+        if columns and [col[1] for col in columns if col[5]] != ["id"]:
+            raise SchemaMigrationError(f"main: invalid recording_attachment_issues parent key {table}.id")
+
+
 def preflight_schema(
     conn: sqlite3.Connection, database: str, *, projection: bool = False,
 ) -> int:
@@ -302,6 +339,8 @@ def _read_history(conn: sqlite3.Connection, database: str, projection: bool) -> 
     header = conn.execute("pragma user_version").fetchone()[0]
     if header > len(steps):
         raise SchemaMigrationError(f"{database}: newer schema version {header}, upgrade SurvNG")
+    if database == "main":
+        _validate_recording_issues(conn)
     if database in ("speech", "telemetry"):
         # These are v2.1's original, independent metadata versions.
         metadata = f"{database}_metadata"
@@ -401,6 +440,11 @@ def migrate_schema(conn: sqlite3.Connection, database: str) -> None:
             conn.execute(f"pragma user_version = {version}")
             # A step must satisfy the same contract on adoption as on restart.
             preflight_schema(conn, database)
+            if step is _RECORDING_ISSUES:
+                # An interrupted bootstrap may already have this table and
+                # data. Check only its links, once, before committing the receipt.
+                if conn.execute("pragma main.foreign_key_check(recording_attachment_issues)").fetchone():
+                    raise SchemaMigrationError("main: orphaned recording_attachment_issues")
             conn.commit()
         except BaseException:
             conn.rollback()

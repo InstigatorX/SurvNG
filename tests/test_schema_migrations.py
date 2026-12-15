@@ -286,6 +286,7 @@ def test_adopted_export_schema_is_checked_before_restart_recovery(tmp_path):
     ("alter table events drop column evidence_revision", "evidence_revision"),
     ("alter table media_deletion_claims drop column claimed_at", "claimed_at"),
     ("drop table survng_metadata", "survng_metadata"),
+    ("drop table recording_attachment_issues", "recording_attachment_issues"),
     ("alter table scene_incidents rename to lost", "scene_incidents"),
     ("alter table schema_migrations drop column duration_ms", "duration_ms"),
 ])
@@ -427,3 +428,115 @@ def test_upgrade_existing_quarantine_preserves_attempts_and_recovers_from_failed
             "select failure_count, next_attempt_at, evidence_key from semantic_media_failures"
         ).fetchone()) == (45, 910, "")
     SemanticIndex(store.db_path)
+
+
+def _populated_main_v4(tmp_path, monkeypatch):
+    with monkeypatch.context() as previous:
+        previous.setitem(MIGRATIONS, "main", MIGRATIONS["main"][:4])
+        store = EventStore(tmp_path)
+    with store._connect() as conn:
+        assert preflight_schema(conn, "main") == 4
+        assert not conn.execute("select 1 from sqlite_master where name='recording_attachment_issues'").fetchone()
+        conn.execute(
+            "insert into events(id,camera_id,kind,recording_path,created_at) "
+            "values(17,'gate','motion','recordings/legacy.mp4','2026-11-01T12:00:00Z')"
+        )
+        return store, _history(conn)
+
+
+def test_recording_issues_clean_install_enforces_owner_and_cascades(tmp_path):
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion")
+    with store._connect() as conn:
+        assert preflight_schema(conn, "main") == len(MIGRATIONS["main"])
+        assert {tuple(row[2:5]) + (row[6],) for row in conn.execute(
+            "pragma foreign_key_list(recording_attachment_issues)"
+        )} == {
+            ("events", "event_id", "id", "CASCADE"),
+            ("acquired_observations", "acquired_id", "id", "CASCADE"),
+            ("scene_observations", "scene_id", "id", "CASCADE"),
+        }
+        conn.execute("insert into acquired_observations values('obs','gate',1,'{}','','')")
+        insert = "insert into recording_attachment_issues values(?,?,?,'recordings/old.mp4','busy')"
+        for invalid in ((None, None, None), (event["id"], "obs", None)):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+                conn.execute(insert, invalid)
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            conn.execute(insert, (None, None, "missing"))
+        conn.execute(insert, (event["id"], None, None))
+        conn.execute(insert, (None, "obs", None))
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            conn.execute(insert, (event["id"], None, None))
+        conn.execute("delete from events where id=?", (event["id"],))
+        assert conn.execute("select acquired_id from recording_attachment_issues").fetchone()[0] == "obs"
+        conn.execute("delete from acquired_observations where id='obs'")
+        assert not conn.execute("select 1 from recording_attachment_issues").fetchone()
+
+
+def test_recording_issues_upgrade_retries_atomically_without_changing_old_events(tmp_path, monkeypatch):
+    store, before = _populated_main_v4(tmp_path, monkeypatch)
+    original = MIGRATIONS["main"]
+    step = original[4]
+    with monkeypatch.context() as interrupted:
+        interrupted.setitem(MIGRATIONS, "main", original[:4] + (
+            Migration("interrupt", required=step.required, sql=step.sql + ("select * from missing_test_table",)),
+        ))
+        with pytest.raises(sqlite3.OperationalError, match="missing_test_table"):
+            EventStore(tmp_path)
+    with store._connect() as conn:
+        assert preflight_schema(conn, "main") == 4
+        assert _history(conn) == before
+        assert not conn.execute("select 1 from sqlite_master where name='recording_attachment_issues'").fetchone()
+    with EventStore(tmp_path)._connect() as conn:
+        after = _history(conn)
+        assert after[:4] == before
+        assert after[4][3] == step.checksum("main", 5)
+        assert conn.execute("select recording_path from events where id=17").fetchone()[0] == "recordings/legacy.mp4"
+        assert not conn.execute("select 1 from recording_attachment_issues").fetchone()
+    with EventStore(tmp_path)._connect() as conn:
+        assert _history(conn) == after
+
+
+def test_recording_issues_partial_install_rejects_orphans_and_preserves_valid_rows(tmp_path, monkeypatch):
+    store, before = _populated_main_v4(tmp_path, monkeypatch)
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        conn.execute("pragma foreign_keys=off")
+        conn.execute(MIGRATIONS["main"][4].sql[0])
+        conn.executemany("insert into recording_attachment_issues(event_id,attempted_path,reason) "
+                         "values(?,'recordings/new.mp4','busy')", [(17,), (99,)])
+        conn.commit()
+        with pytest.raises(SchemaMigrationError, match="orphaned recording_attachment_issues"):
+            migrate_schema(conn, "main")
+        assert _history(conn) == before and preflight_schema(conn, "main") == 4
+        conn.execute("delete from recording_attachment_issues where event_id=99")
+        conn.commit()
+    with EventStore(tmp_path)._connect() as conn:
+        assert _history(conn)[:4] == before
+        assert tuple(conn.execute("select event_id,attempted_path,reason from recording_attachment_issues").fetchone()) == (
+            17, "recordings/new.mp4", "busy",
+        )
+
+
+@pytest.mark.parametrize("version, original, replacement", [
+    (4, "INTEGER UNIQUE", "INTEGER"),
+    (4, "ON DELETE CASCADE", ""),
+    (5, "reason TEXT NOT NULL", "reason TEXT"),
+    (5, "= 1)", "<= 1)"),
+])
+def test_recording_issues_wrong_shape_rejected_before_bootstrap(tmp_path, monkeypatch, version, original, replacement):
+    if version == 4:
+        store, _ = _populated_main_v4(tmp_path, monkeypatch)
+    else:
+        store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.execute("drop table if exists recording_attachment_issues")
+        conn.execute(MIGRATIONS["main"][4].sql[0].replace(original, replacement, 1))
+        conn.execute("create table face_people(id integer primary key)")
+        before = _history(conn)
+    with pytest.raises(SchemaMigrationError, match="recording_attachment_issues"):
+        EventStore(tmp_path)
+    with pytest.raises(SchemaMigrationError, match="recording_attachment_issues"):
+        AppearanceIndex(store.db_path)
+    with store._connect() as conn:
+        assert _history(conn) == before
+        assert conn.execute("select 1 from sqlite_master where name='face_people'").fetchone()
