@@ -294,6 +294,9 @@ def test_live_discovery_keeps_untrusted_zone_geometry_out_of_alerts():
     from dataclasses import replace
     backend, sample = discovery_backend([person(confidence=.9)])
     backend.detector.config.event_confirmation_frames = 1
+    # The shared discovery fixture enables full-frame admission. This
+    # case requires an actual zone match, even for a confident detection.
+    backend.camera.require_incident_zone = True
     backend.camera.zones = [DetectionZone(name='yard', points=[
         {'x': 0, 'y': 0}, {'x': 1, 'y': 0}, {'x': 1, 'y': 1}, {'x': 0, 'y': 1},
     ])]

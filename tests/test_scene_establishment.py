@@ -77,15 +77,83 @@ def test_candidate_survives_without_an_event_incident_or_alert_and_restart(tmp_p
     assert review['items'][0]['observations'][0]['snapshot_available']
 
 
-def confirmation_result():
-    frames=[_RecordedDetectionSample(t,picture(x),[detection(x)],'main.mp4',requested_offset=t,exact_timestamp=True)
-            for t,x in [(0,20),(1,40),(2,60)]]
-    observations=[scene_observation(detection(x),captured_at_epoch=1000+t,frame_source='recorded_main',scene_track_key='physical-person')
-                  for t,x in [(0,20),(1,40),(2,60)]]
-    samples=_scene_sample_records(frames,observations,1000,'gate',(0,1,2))
-    result=RecordedDetectionResult(frame=picture(60),objects=[detection(60),{'status':'scene_observations','observations':observations,'samples':samples}],
-        recording_path='main.mp4',timings_ms={},frame_captured_at_epoch=1002,frame_source='recorded_main')
-    return result
+def confirmation_result(label="person"):
+    positions = [(0, 20), (1, 40), (2, 60)]
+    frames = [
+        _RecordedDetectionSample(t, picture(x), [detection(x, label=label)], "main.mp4",
+                                 requested_offset=t, exact_timestamp=True)
+        for t, x in positions
+    ]
+    observations = [
+        scene_observation(detection(x, label=label), captured_at_epoch=1000 + t,
+                          frame_source="recorded_main", scene_track_key=f"physical-{label}")
+        for t, x in positions
+    ]
+    samples = _scene_sample_records(frames, observations, 1000, "gate", (0, 1, 2))
+    batch = {"status": "scene_observations", "observations": observations, "samples": samples}
+    return RecordedDetectionResult(
+        frame=picture(60), objects=[detection(60, label=label), batch], recording_path="main.mp4",
+        timings_ms={}, frame_captured_at_epoch=1002, frame_source="recorded_main",
+    )
+
+
+@pytest.mark.parametrize(("label", "boundary", "retry_at", "verdict"), [
+    ("cat", .5, 1030, "supported"),
+    ("car", .8, 1030, "unsupported"),
+    ("cat", .5, 1300, "incomplete"),
+])
+def test_unaligned_discovery_waits_for_recorded_zone_evidence(tmp_path, monkeypatch, label, boundary, retry_at, verdict):
+    from tests.test_motion_incidents import _service
+    from tests.test_scene_zone_admission import policy, zone
+
+    store = EventStore(tmp_path)
+    now = 1000
+    monkeypatch.setattr("time.time", lambda: now)
+    zones = policy(zone("Ignored", "ignore", 0, boundary), zone("Yard", "incident", boundary, 1))
+    # The substream foot appears in the ignore zone, but cannot prove exclusion.
+    seed = detection(label=label, confidence=.9, frame_geometry_trusted=False,
+                     box={"x1": 20, "y1": 20, "x2": 40, "y2": 40})
+    live = RecordedDetectionResult(
+        picture(), [seed], "", {}, frame_captured_at_epoch=now, frame_source="live_discovery",
+    )
+    outcome = processor(store, live, tmp_path).refine(
+        "scene/discovery", "", datetime.fromtimestamp(now, timezone.utc),
+        {"scene_discovery": True, "establishment_zone_policy": zones}, existing_event_id=None,
+    )
+    assert outcome.event_id is None
+    service, *_ = _service(outcome, refinement_store=store)
+    failed = _scene_sample_records([], [], now, "gate", (0, 1, 2))
+    missing = RecordedDetectionResult(None, [{"status": "scene_observations", "samples": failed}], "", {})
+    service.decision_processor = processor(store, missing, tmp_path)
+    service.decision_processor.establishment_zone_policy = lambda: zones
+    now = 1014
+    assert not service._run_scene_candidate()
+    now = 1015
+    assert service._run_scene_candidate()
+    with store._connect() as conn:
+        job = conn.execute("select * from scene_candidate_jobs").fetchone()
+    assert job["state"] == "pending" and job["reason"] == "source_evidence_unavailable"
+    assert job["available_at_epoch"] == 1030 and job["deadline_epoch"] == 1300
+    assert store.list_scene_incidents() == []
+
+    # The main stream places the subject's foot at 70%. A complete recording
+    # can settle the case on retry, but may not revive an expired candidate.
+    service.decision_processor = processor(store, confirmation_result(label), tmp_path)
+    service.decision_processor.establishment_zone_policy = lambda: zones
+    now = 1029
+    assert not service._run_scene_candidate()
+    now = retry_at
+    assert service._run_scene_candidate() is (verdict != "incomplete")
+    with store._connect() as conn:
+        job = conn.execute("select * from scene_candidate_jobs").fetchone()
+    decision = store.scene_activity_decision(job["decision_id"])
+    assert decision["verdict"] == verdict
+    if verdict == "incomplete":
+        assert decision["reason"] == "verification_deadline"
+    elif verdict == "unsupported":
+        assert decision["reason"] == "ignored_zone"
+    assert len(store.list_scene_incidents()) == int(verdict == "supported")
+    assert not service._run_scene_candidate()
 
 
 def test_supported_activity_attaches_original_context_and_does_not_use_alert_rules(tmp_path):
@@ -399,6 +467,23 @@ def test_semantic_notice_still_honors_confidence_zones_and_ignore_zones():
                                            notice=camera_notice(GENERIC_NOTICE))
     assert generic["status"] == "unsupported"
     assert generic["reason"] == "camera_notice_unconfirmed"
+
+
+@pytest.mark.parametrize(("label", "admission"), [("cat", ANIMAL_NOTICE), ("car", VEHICLE_NOTICE)])
+def test_unaligned_semantic_notice_requires_full_frame_policy(label, admission):
+    from tests.test_scene_zone_admission import policy, zone
+
+    # Replay a single historically eligible observation with an apparent zone match.
+    samples = one_look(label, eligible=True, frame_source="live_fallback", frame_geometry_trusted=False)
+    yard = zone("Yard", "incident", .5, 1)
+    notice = camera_notice(admission)
+    required = evaluate_scene_establishment(samples, policy=policy(yard), notice=notice)
+    assert required["status"] == "unsupported"
+    assert required["reason"] == "insufficient_spatial_evidence"
+    optional = evaluate_scene_establishment(samples, policy=policy(yard, require=False), notice=notice)
+    assert optional["status"] == "supported"
+    assert optional["zone_interpretation"]["reason"] == "full_frame"
+    assert optional["zone_interpretation"]["observations"][0]["zones"] == []
 
 
 def test_generic_motion_regions_need_validated_motion_to_place_a_notice():

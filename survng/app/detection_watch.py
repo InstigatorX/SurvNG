@@ -3,7 +3,7 @@ from __future__ import annotations
 import threading
 from collections import deque
 from dataclasses import dataclass
-from typing import Iterable, Mapping
+from typing import Iterable, Mapping, Protocol
 
 from .config import CameraTransitionRoute
 
@@ -41,6 +41,12 @@ class DetectionWatch:
             "origin_camera_id": self.origin_camera_id,
             "origin_event_id": self.origin_event_id,
         }
+
+
+class RouteWatchProvider(Protocol):
+    def __call__(
+        self, camera_id: str, captured_at: float, requested: DetectionWatch | None = None, /
+    ) -> DetectionWatch | None: ...
 
 
 class RouteDetectionWatch:
@@ -162,7 +168,18 @@ class RouteDetectionWatch:
             self._trim(float(event_at))
             return tuple(created)
 
-    def match(self, camera_id: str, captured_at: float) -> DetectionWatch | None:
+    def is_active(self, watch: DetectionWatch, now: float) -> bool:
+        """A future window is retryable, a consumed or replaced instance is not."""
+        with self._lock:
+            return watch.expires_at >= now and any(item is watch for item in self._watches)
+
+    def match(
+        self,
+        camera_id: str,
+        captured_at: float,
+        requested: DetectionWatch | None = None,
+    ) -> DetectionWatch | None:
+        """Match live motion or revalidate the exact watch that requested a replay."""
         when = float(captured_at)
         with self._lock:
             self._trim(when)
@@ -171,6 +188,7 @@ class RouteDetectionWatch:
                 for watch in self._watches
                 if watch.target_camera_id == camera_id
                 and watch.eligible_at <= when <= watch.expires_at
+                and (requested is None or watch is requested)
             ]
             if not matches:
                 return None
