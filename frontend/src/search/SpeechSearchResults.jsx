@@ -11,6 +11,7 @@ import {
   speechSegmentsQuery,
   speechTranscriptGapLabel,
 } from "../speechSettings.mjs";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 const PAGE_SIZE = 50;
 
@@ -50,7 +51,7 @@ export function SpeechSearchWorkspace({ cameras, cameraId, timeZone, initialQuer
       const response = await fetch(`/api/speech/segments?${params}`, { signal: controller.signal });
       const payload = await response.json().catch(() => ({}));
       if (response.status === 401 || response.status === 403) throw new Error("Transcripts are visible to administrators only.");
-      if (!response.ok) throw new Error(payload.detail || "Speech search failed.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Speech search failed."));
       const rows = payload.segments || [];
       setSegments((current) => (append ? [...current, ...rows] : rows));
       setNextBeforeId(payload.next_before_id ?? null);

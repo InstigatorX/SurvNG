@@ -1,7 +1,7 @@
 import { incidentFilterValues } from "./incidentNavigation.mjs";
 
-export function semanticIncidentRequest({ query, cameraFilter, objectFilter, startAt, endAt, limit = 60 }) {
-  return {
+export function semanticIncidentRequest({ query, cameraFilter, objectFilter, startAt, endAt, limit = 60, attributes = [] }) {
+  const request = {
     query: String(query || "").trim(),
     camera_ids: incidentFilterValues(cameraFilter),
     object_labels: incidentFilterValues(objectFilter),
@@ -9,6 +9,10 @@ export function semanticIncidentRequest({ query, cameraFilter, objectFilter, sta
     end_at: String(endAt || ""),
     limit: Math.max(1, Math.min(100, Number(limit) || 60)),
   };
+  // Person attributes (an attribute-only search sends an empty query).
+  const wanted = [...new Set((Array.isArray(attributes) ? attributes : []).map((value) => String(value || "").trim()).filter(Boolean))];
+  if (wanted.length) request.attributes = wanted;
+  return request;
 }
 
 // The highest detector confidence an incident carries for the chosen object

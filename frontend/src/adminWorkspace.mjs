@@ -1,3 +1,5 @@
+import { apiErrorDetail } from "./shared/apiErrors.mjs";
+
 export const ADMIN_WORKSPACES = Object.freeze([
   { id: "home", label: "Overview" },
   { id: "general", label: "Settings" },
@@ -211,14 +213,15 @@ export function perCameraDirtyState(cameras = [], baselineCameras = []) {
 // was sent with. Matches are looked up in the baseline from before the save: a
 // new camera's assigned id can equal another sent camera's client id, and must
 // not replace that camera's entry.
-// The message for a refused save: the server's plain detail when it sent one
-// (a refusal that changed nothing says so and asks for a retry), otherwise the
-// body as before, or the fallback with the status when the body is empty.
+// The message for a refused save: the server's detail when it sent one (a
+// refusal that changed nothing says so and asks for a retry; a validation
+// failure names the field), otherwise the body as before, or the fallback with
+// the status when the body is empty.
 export async function saveFailureMessage(response, fallback) {
   const text = await response.text().catch(() => "");
   try {
-    const detail = JSON.parse(text)?.detail;
-    if (typeof detail === "string" && detail.trim()) return detail;
+    const detail = apiErrorDetail(JSON.parse(text), "");
+    if (detail) return detail;
   } catch {
     // Not JSON: show the body itself.
   }

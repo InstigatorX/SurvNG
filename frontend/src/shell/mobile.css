@@ -86,7 +86,20 @@
     display: none !important;
   }
 
-  .search-scope-panel:not(:has(.search-history-panel)) {
+  /* The camera heading goes with the camera list; the attribute heading
+     explains how ticks combine, so it stays, compactly. */
+  .search-attribute-panel>.search-attribute-heading {
+    display: grid !important;
+    min-height: 0;
+    padding: 8px 12px 4px;
+  }
+
+  .search-attribute-panel {
+    max-height: 40vh;
+    overflow-y: auto;
+  }
+
+  .search-scope-panel:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) {
     display: none !important;
   }
 
@@ -107,11 +120,11 @@
     grid-row: 2 !important;
   }
 
-  .search-page:not(:has(.search-history-panel)) {
+  .search-page:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) {
     grid-template-rows: minmax(0, 1fr) !important;
   }
 
-  .search-page:not(:has(.search-history-panel)) .semantic-search-workspace {
+  .search-page:not(:has(.search-history-panel, .search-attribute-panel, .search-attribute-notice)) .semantic-search-workspace {
     grid-row: 1 !important;
   }
 

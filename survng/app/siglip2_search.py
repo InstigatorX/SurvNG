@@ -128,14 +128,29 @@ def siglip2_semantic_contract() -> tuple[object, str]:
 
 
 def siglip2_package_dir(model_dir: str, storage_dir: Path) -> Path:
-    """Return the configured cache, or the storage-dir default."""
+    """Return the configured cache, or the storage-dir default.
+
+    A relative path is read from the working directory, like every other
+    model path (``models/...`` is the checkout's ``models`` folder). Empty
+    keeps the download under storage, which is writable even where the
+    models directory is a read-only mount.
+    """
     configured = str(model_dir or "").strip()
     if not configured:
         return Path(storage_dir) / "models" / SIGLIP2_PACKAGE_DIRNAME
     path = Path(configured)
     if path.is_absolute():
         return path
-    return Path(storage_dir) / path
+    # Relative paths used to be read from inside storage. Keep using a
+    # finished package there until one exists at the working-directory path,
+    # rather than downloading it again.
+    legacy = Path(storage_dir) / path
+    if (
+        not (path / "semantic_model.json").is_file()
+        and (legacy / "semantic_model.json").is_file()
+    ):
+        return legacy
+    return path
 
 
 def ensure_siglip2_package(

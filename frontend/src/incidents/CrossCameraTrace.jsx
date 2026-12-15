@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { crossCameraMatchCameraLabel, crossCameraMatchLabel, crossCameraTracePath } from "../crossCameraTrace.mjs";
 import { appUrl, fetch } from "../shared/api.js";
 import { formatDateTime } from "../shared/format.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 // Chronological matches of this incident on other cameras, from the trace API.
 // Moved from the old incident viewer (IncidentCard.jsx) for the incident page.
@@ -38,7 +39,7 @@ export function CrossCameraTracePanel({
     fetch(appUrl(crossCameraTracePath(anchorEventId, { time_zone: timeZone })), {
       signal: controller.signal,
     })
-      .then((response) => response.ok ? response.json() : response.json().then((payload) => Promise.reject(new Error(payload.detail || "Cross-camera trace unavailable"))))
+      .then((response) => response.ok ? response.json() : response.json().then((payload) => Promise.reject(new Error(apiErrorDetail(payload, "Cross-camera trace unavailable")))))
       .then((payload) => {
         if (!cancelled) setTrace(payload);
       })

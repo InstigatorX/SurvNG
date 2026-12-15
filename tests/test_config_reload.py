@@ -1029,6 +1029,33 @@ class ConfigReloadTest(unittest.TestCase):
                 self.assertEqual(result["apply_mode"], "hot")
                 self.assertFalse(result["camera_workers_restarted"])
 
+    def test_parked_double_check_hot_applies_globally_and_per_camera(self) -> None:
+        for change in ("detector", "camera"):
+            with self.subTest(change=change):
+                active = Mock()
+                current = AppConfig(cameras=[
+                    CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"),
+                ])
+                active.config = current
+                main.config = current
+                main.manager = active
+                incoming = current.model_copy(deep=True)
+                if change == "detector":
+                    incoming.detector.parked_double_check_seconds = 10
+                else:
+                    incoming.cameras[0].parked_double_check_seconds = 0
+
+                with (
+                    patch("survng.app.main.reload_manager") as reload,
+                    patch("survng.app.main.save_config"),
+                ):
+                    effective, result = main.apply_config_update(incoming)
+
+                reload.assert_not_called()
+                active.reconfigure_detector_policy.assert_called_once_with(effective)
+                self.assertEqual(result["apply_mode"], "hot")
+                self.assertFalse(result["camera_workers_restarted"])
+
     def test_a_camera_worker_hot_applies_person_suppression_to_its_attributor(self) -> None:
         from types import SimpleNamespace
 

@@ -8,19 +8,12 @@ import { LeftAlone } from "./LeftAlone.jsx";
 import { PastReviews } from "./PastReviews.jsx";
 import { ReviewHeader } from "./ReviewHeader.jsx";
 import { SuggestionCard } from "./SuggestionCard.jsx";
+import { apiErrorDetail } from "../../shared/apiErrors.mjs";
 
 async function readPayload(response) {
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const detail = payload?.detail;
-    const message = typeof detail === "string"
-      ? detail
-      : Array.isArray(detail)
-        ? detail.map((item) => item?.msg || item).filter(Boolean).join("; ")
-        : typeof detail?.message === "string"
-          ? detail.message
-          : "";
-    throw new Error(message || `System review could not be updated (${response.status})`);
+    throw new Error(apiErrorDetail(payload, `System review could not be updated (${response.status})`));
   }
   return payload;
 }

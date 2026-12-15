@@ -68,6 +68,7 @@ import { secretInputValue, secretInputHint } from "../shared/secrets.js";
 import { formatDateTime, formatTimeOnly, formatBytes, formatMilliseconds, formatAge, formatDuration, formatCompactDuration } from "../shared/format.js";
 import { useStoredState, useModalFocus } from "../shared/hooks.js";
 import { mediaStorageConfigurationError, slugify, inferredBackendLabel, cameraWithDerivedConnection, camerasWithGeneratedIds } from "../shared/cameras.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { defaultCamera, CameraStreamsEditor, CameraOnvifEditor, LiveViewFramingEditor, defaultCameraMotionQualification, cameraMotionQualificationInherited } from "./cameraEditors.jsx";
 import { StationarySettingsFields } from "./StationarySettingsFields.jsx";
 import { AccessSettings } from "./AccessSettings.jsx";
@@ -1394,7 +1395,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
-      setTelemetryError(payload.detail || `Unable to start diagnostics (${response.status})`);
+      setTelemetryError(apiErrorDetail(payload, `Unable to start diagnostics (${response.status})`));
       return;
     }
     await loadTelemetry();
@@ -1439,7 +1440,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
       });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        throw new Error(payload.detail || `Maintenance could not start (${response.status})`);
+        throw new Error(apiErrorDetail(payload, `Maintenance could not start (${response.status})`));
       }
       setMaintenance(await response.json());
     } catch (error) {
@@ -1452,7 +1453,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
       const response = await fetch("/api/maintenance/storage", { method: "DELETE" });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        throw new Error(payload.detail || `Maintenance could not be cancelled (${response.status})`);
+        throw new Error(apiErrorDetail(payload, `Maintenance could not be cancelled (${response.status})`));
       }
       setMaintenance(await response.json());
     } catch (error) {
@@ -1815,10 +1816,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
       });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        const detail = typeof payload.detail === "string"
-          ? payload.detail
-          : `Configuration could not be saved (${response.status}).`;
-        throw new Error(detail);
+        throw new Error(apiErrorDetail(payload, `Configuration could not be saved (${response.status}).`));
       }
       const payload = await response.json();
       if (payload.apply_mode === "restart_pending" || payload.apply_mode === "restart_required") {
@@ -3895,7 +3893,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     try {
       const response = await fetch("/api/system/restart", { method: "POST" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to restart SurvNG.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Unable to restart SurvNG."));
       const previousInstance = String(payload.instance_id || "");
       setServerRestart({ state: "waiting", text: "Restarting SurvNG..." });
       const deadline = Date.now() + 90_000;
@@ -3928,7 +3926,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
       if (selectedBranch) params.set("branch", selectedBranch);
       const response = await fetch(`/api/system/update?${params.toString()}`, { cache: "no-store" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to load update status.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Unable to load update status."));
       setProductUpdate(payload);
       const nextBranch = String(payload.target_branch || payload.branch || selectedBranch || "").trim();
       if (nextBranch && nextBranch !== productUpdateBranch) {
@@ -3985,7 +3983,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         body: JSON.stringify(targetBranch ? { branch: targetBranch } : {}),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to start product update.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Unable to start product update."));
       setProductUpdate(payload);
       const deadline = Date.now() + 900_000;
       while (Date.now() < deadline) {
@@ -4048,7 +4046,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Could not create API token");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not create API token"));
       commitImmediateConfig(["api_auth", "tokens"], [
         ...(config.api_auth?.tokens || []),
         { ...payload.credential, token_hash: "__SURVNG_SECRET_SET__" },
@@ -4070,7 +4068,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     try {
       const response = await fetch(`/api/config/api-tokens/${encodeURIComponent(tokenId)}`, { method: "DELETE" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Could not delete API token");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not delete API token"));
       commitImmediateConfig(["api_auth", "tokens"], (config.api_auth?.tokens || []).filter((token) => token.id !== tokenId));
       if (!payload.enabled) commitImmediateConfig(["api_auth", "enabled"], false);
       setApiTokenSecret("");
@@ -4660,7 +4658,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                   <option value="128">128 · text-first shortlist</option>
                 </select><small>Queries and stored images must use the same size. Changing it starts a new search index.</small></label>
               </> : config.semantic_search?.implementation === "siglip2" ? <>
-                <label>Model cache<input value={config.semantic_search?.siglip2_model_dir ?? ""} onChange={(event) => updateConfig(["semantic_search", "siglip2_model_dir"], event.target.value)} placeholder="models/siglip2-base-patch16-224" /><small>Leave this empty and SurvNG downloads SigLIP 2 base (224) into the storage models directory the first time Smart Search starts. The download is about 765 MB. Pictures stay on this host, and this provider keeps its own index.</small></label>
+                <label>Model cache<input value={config.semantic_search?.siglip2_model_dir ?? ""} onChange={(event) => updateConfig(["semantic_search", "siglip2_model_dir"], event.target.value)} placeholder="models/siglip2-base-patch16-224" /><small>Leave this empty and SurvNG downloads SigLIP 2 base (224) into the storage models directory the first time Smart Search starts. A relative path such as models/siglip2-base-patch16-224 is read from the SurvNG folder, like the other model paths. The download is about 765 MB. Pictures stay on this host, and this provider keeps its own index.</small></label>
                 <label>Inference device<input value={config.semantic_search?.device ?? "GPU"} onChange={(event) => updateConfig(["semantic_search", "device"], event.target.value)} /><small>GPU is recommended on Intel systems. This does not share the object detector queue.</small></label>
               </> : <>
                 <label>Model package<input value={config.semantic_search?.model_dir ?? ""} onChange={(event) => updateConfig(["semantic_search", "model_dir"], event.target.value)} placeholder="/path/to/SurvNG/models/mobileclip2-b-openvino-fp16" /><small>Use the host path for systemd or the mounted container path for Docker. The package contains semantic_model.json, both encoders, and tokenizer assets.</small></label>
@@ -4670,6 +4668,8 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
               <label>Historical pacing<input type="number" min="0.01" max="5" step="0.05" value={config.semantic_search?.backfill_pause_seconds ?? 0.25} onChange={(event) => updateConfig(["semantic_search", "backfill_pause_seconds"], Number(event.target.value))} /><small>Pause between older incidents so object detection and new Smart Search evidence retain priority.</small></label>
               <label className="compact-toggle"><input type="checkbox" checked={config.semantic_search?.index_full_frame ?? true} onChange={(event) => updateConfig(["semantic_search", "index_full_frame"], event.target.checked)} /><span>Index whole incident image</span></label>
               <label className="compact-toggle"><input type="checkbox" checked={config.semantic_search?.index_object_crops ?? true} onChange={(event) => updateConfig(["semantic_search", "index_object_crops"], event.target.checked)} /><span>Index detected object crops</span></label>
+              <label className="compact-toggle"><input type="checkbox" checked={config.semantic_search?.person_attributes ?? true} onChange={(event) => updateConfig(["semantic_search", "person_attributes"], event.target.checked)} /><span>Person attribute filters</span></label>
+              <label>Attribute calibration<input value={config.semantic_search?.attribute_calibration_path ?? ""} onChange={(event) => updateConfig(["semantic_search", "attribute_calibration_path"], event.target.value)} placeholder="semantic-attributes.json beside the database" /><small>Thresholds from scripts/calibrate-semantic-attributes.py report for the active Smart Search model. Only calibrated attributes such as gender, hat or shorts are offered. A relative path is read from the SurvNG folder.</small></label>
               <label>Object crops per incident<input type="number" min="1" max="100" step="1" value={config.semantic_search?.max_object_crops_per_event ?? 24} onChange={(event) => updateConfig(["semantic_search", "max_object_crops_per_event"], Number(event.target.value))} /><small>Caps crop inference and memory for unusually busy incidents; highest-confidence detections are indexed first.</small></label>
             </div>
           </details> : null}

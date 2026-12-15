@@ -1896,11 +1896,21 @@ class EventStoreSceneMixin:
         with self._connect() as conn:
             conn.execute("begin")
             try:
-                rows = conn.execute(
-                    "select incident_id, revision from scene_notification_outbox where payload_json='' order by rowid limit ?",
-                    (limit,),
-                ).fetchall()
-                for row in rows:
+                # An incident waiting for a clearer look at a parked subject
+                # stays queued and is built once settled; it never takes a
+                # place in the page from the incidents behind it.
+                rows, after = [], -1
+                while len(rows) < limit:
+                    page = conn.execute(
+                        "select rowid, incident_id, revision from scene_notification_outbox "
+                        "where payload_json='' and rowid>? order by rowid limit ?",
+                        (after, limit),
+                    ).fetchall()
+                    if not page:
+                        break
+                    after = page[-1]["rowid"]
+                    rows.extend(row for row in page if not self._scene_establishment_held(conn, str(row["incident_id"])))
+                for row in rows[:limit]:
                     incident_id = str(row["incident_id"])
                     payload = (
                         self._scene_notification_payload(conn, incident_id)
@@ -1936,6 +1946,7 @@ class EventStoreSceneMixin:
     def settle_scene_incidents(self,now=None):
         now=time.time() if now is None else now
         with self._lock,self._connect() as conn:
+            self._settle_provisional_establishments(conn, now)
             ids=conn.execute("select i.id from scene_incidents i where state='active' and "
                              "exists(select 1 from scene_episodes p where p.incident_id=i.id) and "
                              "not exists(select 1 from scene_episodes p where p.incident_id=i.id and p.last_activity_epoch>?)",(now-45,)).fetchall()

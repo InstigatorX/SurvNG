@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { EyeOff, UserCheck } from "lucide-react";
 import { appUrl, fetch } from "../shared/api.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 // Faces captured in an incident's events, grouped by person (face capture).
 // Admin-only data: for anyone else the API refuses and nothing is shown.
@@ -146,7 +147,7 @@ export function IncidentPeople({ incidentId = null, revision = null, eventIds, o
         body: JSON.stringify(body || {}),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "That did not work.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "That did not work."));
       await load(signalRef.current);
       return true;
     } catch (reason) {

@@ -42,6 +42,7 @@ import {
 import { IncidentRecordingPlayer, incidentRecordingBounds } from "./IncidentRecordingPlayer.jsx";
 import { ReplayAnalysisControls } from "./IncidentReplayAnalysis.jsx";
 import { RelatedAppearanceIncidents } from "./RelatedIncidents.jsx";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 function evidenceSpanLabel(seconds) {
   if (!Number.isFinite(seconds) || seconds < 1) return "";
@@ -569,7 +570,7 @@ export function VisualSimilarIncidents({
           .then(async (response) => {
             const payload = await response.json().catch(() => ({}));
             if (!response.ok) {
-              throw new Error(payload.detail || "Appearance search unavailable");
+              throw new Error(apiErrorDetail(payload, "Appearance search unavailable"));
             }
             return Array.isArray(payload.matches) ? payload.matches : [];
           })
@@ -592,7 +593,7 @@ export function VisualSimilarIncidents({
         .then(async (response) => {
           const payload = await response.json().catch(() => ({}));
           if (!response.ok) {
-            throw new Error(payload.detail || "Visual search unavailable");
+            throw new Error(apiErrorDetail(payload, "Visual search unavailable"));
           }
           return Array.isArray(payload.results) ? payload.results : [];
         })

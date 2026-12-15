@@ -9,7 +9,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
@@ -88,7 +88,11 @@ DROPPED_CONNECTION_WORDS = (
 TIMEOUT_WORDS = ("timed out", "timeout", "read timed out", "operation timed out")
 PULLPOINT_NAMESPACE = "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription"
 SUBSCRIPTION_MANAGER_BINDING = "{http://www.onvif.org/ver10/events/wsdl}SubscriptionManagerBinding"
-SUBSCRIPTION_DURATION = "PT1H"
+# ONVIF cannot list subscriptions, so one left behind by a crash or a failed
+# Unsubscribe holds a camera slot (scarce on Dahua) until it expires. A short
+# lifetime, renewed ahead of expiry, bounds that to about ten minutes.
+SUBSCRIPTION_DURATION = "PT10M"
+SUBSCRIPTION_DURATION_SECONDS = 600.0
 SUBSCRIPTION_RENEW_MAX_MARGIN_SECONDS = 300.0
 SUBSCRIPTION_RENEW_MIN_MARGIN_SECONDS = 5.0
 SUBSCRIPTION_RENEW_RETRY_ATTEMPTS = 3
@@ -326,6 +330,10 @@ class OnvifEventListener:
         self.subscription_lifetime_seconds: float | None = None
         self._subscription_granted_lifetime_seconds: float | None = None
         self._subscription_expires_monotonic: float | None = None
+        # Camera clock minus ours, from the last response carrying CurrentTime.
+        self._camera_clock_offset_seconds: float | None = None
+        # TerminationTime whose lifetime was assumed (see _record_subscription_times).
+        self._assumed_lifetime_termination: datetime | None = None
         ONVIF_INSPECTOR.register_listener(self.camera.id, self)
 
     @property
@@ -1009,15 +1017,34 @@ class OnvifEventListener:
     def _record_subscription_times(self, response: Any) -> None:
         current = self._parse_event_time(getattr(response, "CurrentTime", None))
         termination = self._parse_event_time(getattr(response, "TerminationTime", None))
+        now = datetime.now(timezone.utc)
         if current is not None:
             self.subscription_current_time = current.isoformat()
+            self._camera_clock_offset_seconds = (current - now).total_seconds()
         if termination is not None:
             self.subscription_termination_time = termination.isoformat()
         if termination is not None:
-            lifetime_reference = current or datetime.now(timezone.utc)
-            self.subscription_lifetime_seconds = max(
-                0.0, (termination - lifetime_reference).total_seconds()
-            )
+            if current is not None:
+                lifetime = max(0.0, (termination - current).total_seconds())
+            else:
+                # Without CurrentTime, read the camera's clock through the
+                # last known offset. With none known, a camera clock behind
+                # ours gives no lifetime (a renew loop that never pulls) and
+                # one ahead delays renewal past expiry, so a lifetime outside
+                # what was asked for is assumed to be the requested one, once
+                # per TerminationTime: pulls repeating it must not keep
+                # pushing renewal back.
+                camera_now = now + timedelta(seconds=self._camera_clock_offset_seconds or 0.0)
+                lifetime = (termination - camera_now).total_seconds()
+                if not 0.0 < lifetime <= SUBSCRIPTION_DURATION_SECONDS:
+                    if (
+                        termination == self._assumed_lifetime_termination
+                        and self._subscription_expires_monotonic is not None
+                    ):
+                        return
+                    self._assumed_lifetime_termination = termination
+                    lifetime = SUBSCRIPTION_DURATION_SECONDS
+            self.subscription_lifetime_seconds = lifetime
             self._subscription_expires_monotonic = (
                 time.monotonic() + self.subscription_lifetime_seconds
             )

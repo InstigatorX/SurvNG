@@ -62,6 +62,7 @@ try {
   const parked = "Parked and fixed objects";
   const sitting = "When a learned object is just sitting there";
   const people = "People standing or sitting still";
+  const check = "Double-check a parked car before alerting";
   await global.getByLabel(starts(parked)).waitFor();
 
   assert.deepEqual(await options(global, parked), ["Enforce", "Shadow", "Off"]);
@@ -70,10 +71,14 @@ try {
   assert.deepEqual(await options(camera, parked), ["Use global setting: Enforce", "Enforce", "Shadow", "Off"]);
   assert.deepEqual(await options(camera, sitting), ["Use global setting: Ignore it until it moves", "Ignore it until it moves", "Count it anyway"]);
   assert.deepEqual(await options(camera, people), ["Use global setting: Always count them", "Always count them", "Ignore them like a parked car"]);
+  assert.deepEqual(await options(global, check), ["Off", "3 seconds", "5 seconds", "10 seconds", "30 seconds"]);
+  assert.deepEqual(await options(camera, check), ["Use global setting: 5 seconds", "Off", "3 seconds", "5 seconds", "10 seconds", "30 seconds"]);
+  assert.equal(await global.getByLabel(starts(check)).inputValue(), "5");
   for (const scope of [camera, global]) {
     assert.match(await scope.getByText(/SurvNG can learn that an object keeps sitting/).textContent(), /Anything that moves, arrives or leaves still counts\.$/);
     await scope.getByText(/Applies to objects SurvNG has learned are parked or fixed\./).waitFor();
     await scope.getByText(/Whether someone who stays in one place can raise an incident and alert\./).waitFor();
+    await scope.getByText(/wait this long for a clearer look before alerting\./).waitFor();
   }
 
   // The camera's inherit option follows the global value.
@@ -97,22 +102,33 @@ try {
   await global.getByLabel(starts(parked)).selectOption({ label: "Enforce" });
   assert.equal((await config()).detector.object_activity_attribution, "enforce");
 
+  // The double-check stores numbers, and a camera's Off (0) stays Off, not inherit.
+  await global.getByLabel(starts(check)).selectOption({ label: "10 seconds" });
+  assert.equal((await config()).detector.parked_double_check_seconds, 10);
+  assert.equal((await options(camera, check))[0], "Use global setting: 10 seconds");
+  await camera.getByLabel(starts(check)).selectOption({ label: "Off" });
+  assert.equal((await config()).cameras[0].parked_double_check_seconds, 0);
+  assert.equal(await camera.getByLabel(starts(check)).inputValue(), "0");
+  await camera.getByLabel(starts(check)).selectOption({ label: "Use global setting: 10 seconds" });
+  assert.equal((await config()).cameras[0].parked_double_check_seconds, "inherit");
+
   const shots = process.env.STATIONARY_SCREENSHOT_DIR;
   if (shots) {
     await camera.screenshot({ path: join(shots, "stationary-camera.png") });
     await global.screenshot({ path: join(shots, "stationary-global.png") });
   }
 
-  // One group heading on each page, the three controls after it in order.
+  // One group heading on each page, the four controls after it in order.
   for (const scope of [camera, global]) {
     assert.equal(await scope.getByText("Things that don't move", { exact: true }).count(), 1);
     const labels = await scope.locator("label").evaluateAll((nodes) => nodes.map((node) => node.firstChild.textContent));
-    assert.deepEqual(labels, [parked, sitting, people]);
+    assert.deepEqual(labels, [parked, sitting, people, check]);
   }
 
-  // Settings 2 and 3 are disabled while setting 1 is effectively Off; values stay.
+  // Settings 2 to 4 are disabled while setting 1 is effectively Off; values stay.
   const note = "No effect while Parked and fixed objects is Off";
-  const enabled = async (scope) => [await scope.getByLabel(starts(sitting)).isEnabled(), await scope.getByLabel(starts(people)).isEnabled()];
+  const enabled = async (scope) => [await scope.getByLabel(starts(sitting)).isEnabled(), await scope.getByLabel(starts(people)).isEnabled(),
+    await scope.getByLabel(starts(check)).isEnabled()];
   const values = async () => {
     const current = await config();
     const pick = (source) => [source.stationary_subject_presence, source.stationary_person_suppression];
@@ -122,14 +138,14 @@ try {
   await camera.getByLabel(starts(people)).selectOption({ label: "Ignore them like a parked car" });
   const before = await values();
   assert.deepEqual(before, { global: ["activity", "suppress"], camera: ["ignore", "suppress"] });
-  assert.deepEqual([await enabled(camera), await enabled(global)], [[true, true], [true, true]]);
+  assert.deepEqual([await enabled(camera), await enabled(global)], [[true, true, true], [true, true, true]]);
   assert.equal(await page.getByText(note).count(), 0);
 
   await global.getByLabel(starts(parked)).selectOption({ label: "Off" });
-  assert.deepEqual(await enabled(global), [false, false], "global page follows the global value");
-  assert.deepEqual(await enabled(camera), [false, false], "an inheriting camera follows the global value");
-  assert.equal(await global.getByText(note).count(), 2);
-  assert.equal(await camera.getByText(note).count(), 2);
+  assert.deepEqual(await enabled(global), [false, false, false], "global page follows the global value");
+  assert.deepEqual(await enabled(camera), [false, false, false], "an inheriting camera follows the global value");
+  assert.equal(await global.getByText(note).count(), 3);
+  assert.equal(await camera.getByText(note).count(), 3);
   assert.equal(await global.getByLabel(starts(parked)).isEnabled(), true);
   assert.equal(await camera.getByLabel(starts(parked)).isEnabled(), true);
   assert.equal((await options(camera, parked))[0], "Use global setting: Off");
@@ -141,14 +157,14 @@ try {
   }
 
   await camera.getByLabel(starts(parked)).selectOption({ label: "Enforce" });
-  assert.deepEqual(await enabled(camera), [true, true], "a camera's own value overrides an Off global value");
-  assert.deepEqual(await enabled(global), [false, false]);
+  assert.deepEqual(await enabled(camera), [true, true, true], "a camera's own value overrides an Off global value");
+  assert.deepEqual(await enabled(global), [false, false, false]);
   assert.equal(await camera.getByText(note).count(), 0);
 
   await global.getByLabel(starts(parked)).selectOption({ label: "Shadow" });
   await camera.getByLabel(starts(parked)).selectOption({ label: "Off" });
-  assert.deepEqual(await enabled(camera), [false, false], "a camera's own Off disables its settings");
-  assert.deepEqual(await enabled(global), [true, true]);
+  assert.deepEqual(await enabled(camera), [false, false, false], "a camera's own Off disables its settings");
+  assert.deepEqual(await enabled(global), [true, true, true]);
   assert.deepEqual(await values(), before, "disabling never changes or clears stored values");
   assert.deepEqual(pageErrors, []);
   console.log("Stationary settings labels, inherit text, stored values, grouping, and Off disabling passed on both pages");

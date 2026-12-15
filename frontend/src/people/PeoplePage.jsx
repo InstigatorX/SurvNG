@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { CircleAlert, EyeOff, RotateCcw, ScanFace, UserCheck, UserMinus, Users, X } from "lucide-react";
 import { appUrl, fetch, recordingsHref } from "../shared/api.js";
 import { formatDateTime } from "../shared/format.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 const PAGE_SIZE = 48;
 const MAX_REQUEST = 200; // the API's largest page
@@ -16,11 +17,6 @@ function faceUrl(faceId) {
   return appUrl(`/api/face-captures/${faceId}/image`);
 }
 
-function apiDetail(payload, fallback) {
-  const detail = payload?.detail;
-  return typeof detail === "string" && detail ? detail : fallback;
-}
-
 async function call(path, { method = "GET", body } = {}) {
   const response = await fetch(path, {
     method,
@@ -31,7 +27,7 @@ async function call(path, { method = "GET", body } = {}) {
   if (response.status === 401 || response.status === 403) {
     throw Object.assign(new Error("Only administrators can see and name people."), { forbidden: true });
   }
-  if (!response.ok) throw new Error(apiDetail(payload, "The request failed."));
+  if (!response.ok) throw new Error(apiErrorDetail(payload, "The request failed."));
   return payload;
 }
 

@@ -40,6 +40,22 @@ def localized_change_supported(local, background) -> bool:
     )
 
 
+def unconfirmed_single_sighting(payload) -> bool:
+    """SurvNG's own tracker saw this undecided subject in one sample only.
+
+    Only an explicit record counts: an observation without track fields
+    (a raw per-sample detection, a legacy record) is not judged by this.
+    """
+    if not isinstance(payload, dict) or payload.get("temporal_consensus") is True:
+        return False
+    if str(payload.get("activity_role") or "") == "active":
+        return False
+    observed = payload.get("temporal_track_observations")
+    if isinstance(observed, bool) or not isinstance(observed, (int, float)):
+        return False
+    return observed < 2
+
+
 def evaluate_scene_activity(samples, *, policy_version=1, ignore_stationary_scene_context=False,
                             stationary_exempt_labels=frozenset()) -> dict[str, Any]:
     if policy_version != 1:
@@ -75,6 +91,18 @@ def evaluate_scene_activity(samples, *, policy_version=1, ignore_stationary_scen
               "start_epoch": min(epochs) if epochs else None}
     supported = []
     witnesses = []
+    # Distinct frames in which each tracked subject was observed. Live
+    # tracking stamps a track's count as it stood at that frame, so its first
+    # frame reads one even when later frames of this decision show it again.
+    track_frames: dict[str, set[float]] = {}
+    for (_camera, captured), variants in complete.items():
+        for sample in variants:
+            for observation in sample.get("observations", []):
+                if isinstance(observation, dict):
+                    payload = observation.get("payload", observation)
+                    track = payload.get("scene_track_key") if isinstance(payload, dict) else None
+                    if track:
+                        track_frames.setdefault(str(track), set()).add(captured)
     for variants in complete.values():
         for sample in variants:
             metadata = sample.get("metadata") or {}
@@ -111,15 +139,31 @@ def evaluate_scene_activity(samples, *, policy_version=1, ignore_stationary_scen
                 if not localized_change_supported(local, background):
                     continue
                 ids = [str(key) for key in witness.get("observation_ids", []) if str(key) in observations]
+                if metadata.get("frame_monochrome") is True:
+                    # In an infrared frame an insect or a snowflake at the
+                    # lens is a bright, sudden, local change that the
+                    # detector can name once. A subject the tracker saw in
+                    # one sample only is not a witness there. In colour a
+                    # brief one-frame arrival still is.
+                    ids = [
+                        key for key in ids
+                        if not unconfirmed_single_sighting(observations[key])
+                        or len(track_frames.get(str(observations[key].get("scene_track_key") or ""), ())) >= 2
+                    ]
                 if not ids:
                     continue
                 if witness["kind"] == "localized_movement":
                     displacement = _number(witness.get("normalized_displacement"))
                     if displacement is None or displacement < .01:
                         continue
+                # Whatever the frame-to-frame kind. The kind compares a box
+                # only with the nearest detection in the previous frame: when
+                # snow hides a parked car there it reads as an arrival, and a
+                # snow-shortened box there reads as movement. The track-level
+                # role already weighs arrival and departure, and a subject that
+                # moves credibly is active, not scene context.
                 if (
                     ignore_stationary_scene_context
-                    and witness["kind"] == "localized_motion"
                     and all(
                         str(observations[key].get("activity_role") or "") == "scene_context"
                         and str(observations[key].get("label") or "").strip().lower()
@@ -127,8 +171,8 @@ def evaluate_scene_activity(samples, *, policy_version=1, ignore_stationary_scen
                         for key in ids
                     )
                 ):
-                    # In-place pixel change on a known stationary subject is
-                    # retained on the sample, but it is not activity. An
+                    # Pixel change on a known stationary subject is retained
+                    # on the sample, but it is not activity. An
                     # exempt label (a still person, when so configured) is.
                     continue
                 supported.append((after, ids, "video_verified_activity"))

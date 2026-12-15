@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Home, KeyRound, RotateCcw } from "lucide-react";
 import { fetch, appUrl } from "../shared/api.js";
 import "./homekit.css";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 const ERROR_LABELS = {
   state_in_use: "Waiting for the previous HomeKit camera worker to finish shutting down.",
@@ -174,7 +175,7 @@ export function HomeKitSettings({ config, updateConfig, cameraId = "" }) {
         method: "POST", cache: "no-store", signal: AbortSignal.timeout(15000),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Could not start the HomeKit worker build.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not start the HomeKit worker build."));
       setStatus((current) => current && { ...current, workerBuildJob: payload.job || current.workerBuildJob });
     } catch (failure) { setBuildError(failure.message || "Could not start the HomeKit worker build."); }
     finally { setBusy(""); }
@@ -185,7 +186,7 @@ export function HomeKitSettings({ config, updateConfig, cameraId = "" }) {
     try {
       const response = await fetch("/api/homekit/nodes", { method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store", body: "{}" });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "Could not create an encoder installer.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not create an encoder installer."));
       setInstaller(payload.command || "");
     } catch (failure) { setError(failure.message || "Could not create an encoder installer."); }
     finally { setBusy(""); }
@@ -207,7 +208,7 @@ export function HomeKitSettings({ config, updateConfig, cameraId = "" }) {
         body: JSON.stringify(action === "reset-pairing" ? { confirm_camera_id: camera.id } : {}),
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "HomeKit request failed.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "HomeKit request failed."));
       if (action === "pairing" && !controller.signal.aborted && !document.hidden) setPairing({ id: camera.id, name: camera.name, ...payload });
     } catch (failure) { if (!controller.signal.aborted) setError(failure.message || "HomeKit request failed."); }
     finally { if (pairingRequest.current === controller) pairingRequest.current = null; setBusy(""); }

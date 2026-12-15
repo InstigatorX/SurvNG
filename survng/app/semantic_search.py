@@ -12,7 +12,7 @@ import itertools
 import multiprocessing
 import time
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Callable
@@ -24,6 +24,19 @@ import cv2
 
 from .config import SemanticSearchConfig
 from .incident_utils import event_snapshot_path
+from .semantic_attributes import (
+    DEFAULT_PERSON_ATTRIBUTES,
+    AttributeBank,
+    AttributeCalibration,
+    AttributeCalibrationError,
+    attribute_catalog,
+    attribute_mask,
+    attribute_tags,
+    build_attribute_bank,
+    class_probabilities,
+    gated_probabilities,
+    load_attribute_calibration,
+)
 from .main_database import connect_main_database, create_index_logged
 from .media_storage import MediaStorageRegistry
 from .openclip_tokenizer import OpenClipBpeTokenizer
@@ -45,6 +58,14 @@ OLLAMA_MAX_IMAGE_EDGE = 768
 OLLAMA_IMAGE_BATCH_SIZE = 8
 OLLAMA_KEEP_ALIVE = "30m"
 OLLAMA_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+# Ranks an attribute-only search (no description) among matching people.
+ATTRIBUTE_ONLY_QUERY = "a photo of a person"
+
+
+class SemanticAttributeError(ValueError):
+    """Requested person attributes are unknown, uncalibrated, or turned off."""
 
 
 class SemanticInferenceError(RuntimeError):
@@ -103,6 +124,23 @@ class SemanticSearchHit:
     match_strength: str = "visual_similarity"
     component_scores: Mapping[str, float] | None = None
     observation_id: str = ""
+    attributes: Mapping[str, float] | None = None
+
+
+@dataclass(frozen=True)
+class SemanticAttributeQuery:
+    """Person attributes to require during a search and to tag hits with.
+
+    For ``required`` attributes, only their groups' prototypes join the query
+    matrix, so the filter comes from the same multiply as the prompt scores.
+    Returned person hits are tagged from their own vectors afterwards. Only
+    crops with a usable box at least ``min_crop_height`` tall (and at least
+    1 px) are matched or tagged: the population calibration can label.
+    """
+
+    bank: AttributeBank
+    required: tuple[str, ...] = ()
+    min_crop_height: int = 0
 
 
 @dataclass(frozen=True)
@@ -934,6 +972,7 @@ class SemanticIndex:
         limit: int = 100,
         minimum_score: float = -1.0,
         timing: dict[str, float] | None = None,
+        attributes: SemanticAttributeQuery | None = None,
     ) -> list[SemanticSearchHit]:
         """Rank evidence for a query; ``timing`` receives per-phase milliseconds."""
         started = time.perf_counter()
@@ -943,6 +982,21 @@ class SemanticIndex:
         component_names = tuple(plan.prompts)
         if query.shape != (len(component_names), identity.dimensions):
             raise ValueError("semantic query dimensions do not match the model")
+        attribute_offset = len(component_names)
+        if attributes is not None:
+            full_prototypes = np.asarray(attributes.bank.prototypes, dtype=np.float32)
+            if full_prototypes.ndim != 2 or full_prototypes.shape[1] != identity.dimensions:
+                raise ValueError("attribute prototypes do not match the model")
+        filter_bank = (
+            attributes.bank.restricted(attributes.required)
+            if attributes is not None and attributes.required else None
+        )
+        if filter_bank is not None:
+            prototypes = np.asarray(filter_bank.prototypes, dtype=np.float32)
+            query = np.vstack((query, prototypes))
+            component_names = component_names + tuple(
+                f"attribute:{index}" for index in range(prototypes.shape[0])
+            )
         clauses = ["model_fingerprint = ?", "preprocessing_fingerprint = ?"]
         parameters: list[Any] = [
             identity.model_fingerprint,
@@ -982,36 +1036,29 @@ class SemanticIndex:
         if end_at:
             clauses.append("captured_at <= ?")
             parameters.append(str(end_at))
+        if filter_bank is not None and attributes is not None:
+            # Attributes describe a calibrated person crop. The person-label
+            # clause is added below, once the effective label is known.
+            clauses.append("source_kind = 'object_crop'")
+            # A usable box at least the calibrated height: the crops the
+            # calibration script could cut out and label.
+            clauses.append(
+                "(case when json_valid(bbox_json) "
+                "and json_extract(bbox_json, '$[2]') > json_extract(bbox_json, '$[0]') then "
+                "json_extract(bbox_json, '$[3]') - json_extract(bbox_json, '$[1]') "
+                "else -1 end) >= ?"
+            )
+            parameters.append(max(1, int(attributes.min_crop_height)))
         with self._cache_lock, self._connect() as connection:
             connection.execute("begin")
-            columns = {row[1] for row in connection.execute("pragma table_info(events)")}
-            has_scene_observations = connection.execute(
-                "select 1 from sqlite_master where type='table' and name='scene_observations'"
-            ).fetchone() is not None
-            effective_label = "object_label"
-            if has_scene_observations:
-                effective_label = ("coalesce((select s.label_override from scene_observations o "
-                                   "join scene_objects s on s.id=o.object_id where "
-                                   "o.id=semantic_embeddings.observation_id),object_label)")
-                clauses = [clause.replace("object_label in", f"{effective_label} in") for clause in clauses]
-                # A retained observation supersedes the identical cover crop,
-                # including its corrected label, without duplicating a hit.
-                clauses.append("not(observation_id='' and source_kind='object_crop' and exists("
-                               "select 1 from semantic_embeddings observed where observed.observation_id<>'' "
-                               "and observed.event_id=semantic_embeddings.event_id "
-                               "and observed.image_path=semantic_embeddings.image_path "
-                               "and observed.bbox_json=semantic_embeddings.bbox_json "
-                               "and observed.model_fingerprint=semantic_embeddings.model_fingerprint "
-                               "and observed.preprocessing_fingerprint=semantic_embeddings.preprocessing_fingerprint))")
-            if "evidence_revision" in columns and "snapshot_path" in columns:
-                # Retain prior embeddings until replacement succeeds, but never
-                # present their scores/crops as evidence for the current image.
-                current = ("(observation_id='' and exists(select 1 from events e where e.id=semantic_embeddings.event_id "
-                           "and e.evidence_revision=semantic_embeddings.evidence_revision "
-                           "and e.snapshot_path=semantic_embeddings.image_path))")
-                retained = ("(observation_id<>'' and exists(select 1 from scene_observations o "
-                            "where o.id=semantic_embeddings.observation_id and o.snapshot_path=semantic_embeddings.image_path))")
-                clauses.append(f"({current} or {retained})" if has_scene_observations else current)
+            effective_label, scope_clauses = self.evidence_scope(connection)
+            clauses = [clause.replace("object_label in", f"{effective_label} in") for clause in clauses]
+            clauses.extend(scope_clauses)
+            if filter_bank is not None:
+                # Operator corrections are free text; compare like tagging does.
+                # Appended last so its parameter stays last.
+                clauses.append(f"lower(trim({effective_label})) = ?")
+                parameters.append("person")
             selected_columns = (
                 "id,event_id,camera_id,captured_at,source_kind,source_key,"
                 "image_path,bbox_json,observation_id,"
@@ -1044,6 +1091,14 @@ class SemanticIndex:
                     all_components = np.concatenate((
                         all_components, np.stack(extra_components),
                     ))
+                if filter_bank is not None:
+                    # Drop rows without the requested attributes before the
+                    # ranked walk, so the top-k is taken among matches only.
+                    keep = self._attribute_rows(
+                        filter_bank, attributes.required, all_components[:, attribute_offset:],
+                    )
+                    scored_ids = scored_ids[keep]
+                    all_components = all_components[keep]
                 marks["score"] = time.perf_counter()
                 if plan.composed:
                     candidates, component_matrix = self._composed_candidates(
@@ -1149,6 +1204,12 @@ class SemanticIndex:
                     if component_batches
                     else np.empty((0, len(component_names)), dtype=np.float32)
                 )
+                if filter_bank is not None and len(candidates):
+                    keep = self._attribute_rows(
+                        filter_bank, attributes.required, component_matrix[:, attribute_offset:],
+                    )
+                    candidates = [row for row, kept in zip(candidates, keep.tolist(), strict=True) if kept]
+                    component_matrix = component_matrix[keep]
             marks["database"] = time.perf_counter()
         if timing is not None:
             timing.update({
@@ -1191,6 +1252,7 @@ class SemanticIndex:
             best_rank = float(rank_scores.max())
         ordered = np.argsort(rank_scores)[::-1]
         hits: list[SemanticSearchHit] = []
+        tag_rows: list[tuple[int, int]] = []
         seen_event_ids: set[int] = set()
         for candidate_index in ordered:
             if not bool(eligible[candidate_index]):
@@ -1221,6 +1283,16 @@ class SemanticIndex:
                 for name, index in component_indexes.items()
                 if name == "full" or name in plan.required
             }
+            if (
+                attributes is not None
+                and str(row["source_kind"]) == "object_crop"
+                # Same normalization as the SQL filter: trim() strips spaces only.
+                and str(row["search_object_label"]).strip(" ").lower() == "person"
+                and bbox is not None
+                and bbox[2] > bbox[0]
+                and bbox[3] - bbox[1] >= max(1, attributes.min_crop_height)
+            ):
+                tag_rows.append((len(hits), int(row["id"])))
             hits.append(SemanticSearchHit(
                 event_id=event_id, camera_id=str(row["camera_id"]),
                 captured_at=str(row["captured_at"]), source_kind=str(row["source_kind"]),
@@ -1234,9 +1306,51 @@ class SemanticIndex:
             seen_event_ids.add(event_id)
             if len(hits) >= max(1, min(int(limit), 500)):
                 break
+        if attributes is not None and tag_rows:
+            hits = self._tag_person_hits(hits, tag_rows, attributes.bank, identity)
         if timing is not None:
             timing["rank_ms"] = (time.perf_counter() - marks["database"]) * 1000.0
         return hits
+
+    def _tag_person_hits(
+        self,
+        hits: list[SemanticSearchHit],
+        tag_rows: Sequence[tuple[int, int]],
+        bank: AttributeBank,
+        identity: SemanticModelIdentity,
+    ) -> list[SemanticSearchHit]:
+        """Tag returned person hits from their own stored vectors.
+
+        Only the (at most a few hundred) returned rows are scored, so a plain
+        search pays nothing for attributes over the rest of the generation.
+        """
+        row_ids = [row_id for _position, row_id in tag_rows]
+        with self._connect() as connection:
+            rows = connection.execute(
+                "select id, embedding_size, embedding_blob from semantic_embeddings "
+                f"where id in ({','.join('?' for _ in row_ids)})",
+                row_ids,
+            ).fetchall()
+        vectors: dict[int, np.ndarray] = {}
+        for row in rows:
+            raw = row["embedding_blob"]
+            size = int(row["embedding_size"] or 0)
+            if size != identity.dimensions or not isinstance(raw, bytes) or len(raw) != size * 2:
+                continue
+            vector = np.frombuffer(raw, dtype=np.float16).astype(np.float32)
+            if np.all(np.isfinite(vector)):
+                vectors[int(row["id"])] = vector
+        present = [(position, row_id) for position, row_id in tag_rows if row_id in vectors]
+        if not present:
+            return hits
+        # Stored vectors are used as-is, exactly as the filter and the
+        # calibration script score them, so a hit and its tags agree.
+        matrix = np.stack([vectors[row_id] for _position, row_id in present])
+        scores = gated_probabilities(bank, class_probabilities(bank, matrix @ bank.prototypes.T))
+        tagged = list(hits)
+        for index, (position, _row_id) in enumerate(present):
+            tagged[position] = replace(tagged[position], attributes=attribute_tags(bank, scores, index))
+        return tagged
 
     def _validation_batches(self, total: int, first: int) -> Iterator[tuple[int, int]]:
         """Grow validation batches from what the caller needs to the bulk size.
@@ -1251,6 +1365,55 @@ class SemanticIndex:
             yield start, min(total, start + size)
             start += size
             size = min(self.VECTOR_LOAD_BATCH_ROWS, size * 4)
+
+    @staticmethod
+    def evidence_scope(connection: sqlite3.Connection) -> tuple[str, list[str]]:
+        """The effective label expression and the clauses for current evidence.
+
+        Shared by search and attribute calibration so both see the same
+        rows: operator label corrections apply, a retained observation
+        supersedes its identical cover crop, and embeddings of replaced
+        evidence revisions are excluded. The clauses take no parameters.
+        """
+        columns = {row[1] for row in connection.execute("pragma table_info(events)")}
+        has_scene_observations = connection.execute(
+            "select 1 from sqlite_master where type='table' and name='scene_observations'"
+        ).fetchone() is not None
+        effective_label = "object_label"
+        clauses: list[str] = []
+        if has_scene_observations:
+            effective_label = ("coalesce((select s.label_override from scene_observations o "
+                               "join scene_objects s on s.id=o.object_id where "
+                               "o.id=semantic_embeddings.observation_id),object_label)")
+            # A retained observation supersedes the identical cover crop,
+            # including its corrected label, without duplicating a hit.
+            clauses.append("not(observation_id='' and source_kind='object_crop' and exists("
+                           "select 1 from semantic_embeddings observed where observed.observation_id<>'' "
+                           "and observed.event_id=semantic_embeddings.event_id "
+                           "and observed.image_path=semantic_embeddings.image_path "
+                           "and observed.bbox_json=semantic_embeddings.bbox_json "
+                           "and observed.model_fingerprint=semantic_embeddings.model_fingerprint "
+                           "and observed.preprocessing_fingerprint=semantic_embeddings.preprocessing_fingerprint))")
+        if "evidence_revision" in columns and "snapshot_path" in columns:
+            # Retain prior embeddings until replacement succeeds, but never
+            # present their scores/crops as evidence for the current image.
+            current = ("(observation_id='' and exists(select 1 from events e where e.id=semantic_embeddings.event_id "
+                       "and e.evidence_revision=semantic_embeddings.evidence_revision "
+                       "and e.snapshot_path=semantic_embeddings.image_path))")
+            retained = ("(observation_id<>'' and exists(select 1 from scene_observations o "
+                        "where o.id=semantic_embeddings.observation_id and o.snapshot_path=semantic_embeddings.image_path))")
+            clauses.append(f"({current} or {retained})" if has_scene_observations else current)
+        return effective_label, clauses
+
+    @staticmethod
+    def _attribute_rows(
+        bank: AttributeBank, required: Sequence[str], similarities: np.ndarray,
+    ) -> np.ndarray:
+        """Boolean mask of rows carrying every required attribute group."""
+        if len(similarities) == 0:
+            return np.zeros(0, dtype=bool)
+        scores = gated_probabilities(bank, class_probabilities(bank, similarities))
+        return attribute_mask(bank, scores, required)
 
     def _composed_candidates(
         self,
@@ -2971,6 +3134,8 @@ class SemanticMediaUnavailable(RuntimeError):
 class SemanticSearchService(DisabledSemanticSearch):
     """Low-priority asynchronous incident indexer and text search service."""
 
+    ATTRIBUTE_BANK_RETRY_SECONDS = 60.0
+
     def __init__(self, config: SemanticSearchConfig, index: SemanticIndex, model_dir: Path, manifest: dict[str, Any]) -> None:
         super().__init__(config, index)
         self.model_dir = model_dir
@@ -3002,6 +3167,14 @@ class SemanticSearchService(DisabledSemanticSearch):
         # Tokens are retained by queued/in-flight work, not by process lifetime.
         self._event_revisions: weakref.WeakValueDictionary[int, _SemanticEventRevision] = weakref.WeakValueDictionary()
         self._event_store: Any = None
+        self._attribute_lock = threading.Lock()
+        self._attribute_calibration_key: tuple[Any, ...] | None = None
+        self._attribute_calibration: AttributeCalibration | None = None
+        self._attribute_calibration_error = ""
+        self._attribute_bank: AttributeBank | None = None
+        self._attribute_bank_key: tuple[Any, ...] | None = None
+        self._attribute_bank_retry_at = 0.0
+        self._attribute_bank_failed_key: tuple[Any, ...] | None = None
 
     def start(self, event_store: Any, storage_dir: Path, media_storage: MediaStorageRegistry | None = None) -> None:
         with self._lifecycle_lock:
@@ -3980,33 +4153,185 @@ class SemanticSearchService(DisabledSemanticSearch):
             **filters,
         )
 
-    def search_text(self, query: str, **filters: Any) -> list[SemanticSearchHit]:
+    def search_text(
+        self, query: str, attributes: Sequence[str] = (), **filters: Any,
+    ) -> list[SemanticSearchHit]:
         if self.encoder is None:
             raise RuntimeError(self._error or "semantic search is unavailable")
+        requested = tuple(dict.fromkeys(
+            str(name).strip() for name in attributes or () if str(name).strip()
+        ))
         text = str(query).strip()
-        if not text:
+        if not text and not requested:
             raise ValueError("semantic search query cannot be empty")
-        plan = semantic_query_plan(text)
+        plan = semantic_query_plan(text or ATTRIBUTE_ONLY_QUERY)
         timing: dict[str, float] = {}
         started = time.perf_counter()
         with self._encoder_lock:
             locked = time.perf_counter()
             if self.encoder is None:
                 raise RuntimeError(self._error or "semantic search is unavailable")
-            embedding = self.encoder.encode_text(list(plan.prompts.values()))
             identity = self.encoder.identity
+            attribute_query = self._attribute_query(requested, self.encoder)
+            embedding = self.encoder.encode_text(list(plan.prompts.values()))
         encoded = time.perf_counter()
         hits = self.index.search(
             embedding,
             identity,
             query_plan=plan,
             timing=timing,
+            attributes=attribute_query,
             **filters,
         )
         self._count_search(
             "text", _search_timing(started, locked, encoded, timing, len(plan.prompts)),
         )
         return hits
+
+    def _attribute_calibration_path(self) -> Path:
+        configured = str(self.config.attribute_calibration_path or "").strip()
+        if configured:
+            return Path(configured).expanduser()
+        return self.index.database_path.parent / "semantic-attributes.json"
+
+    def _current_attribute_calibration(self) -> tuple[AttributeCalibration | None, str]:
+        """Parse the calibration file again only when it changes on disk."""
+        path = self._attribute_calibration_path()
+        try:
+            stat = path.stat()
+            # ctime and inode also change on chmod and on atomic replacement.
+            key: tuple[Any, ...] | None = (
+                str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_size,
+            )
+        except FileNotFoundError:
+            key = None
+        except OSError:
+            # Not cached: an inaccessible path is checked again next time.
+            return None, "calibration file is unreadable"
+        with self._attribute_lock:
+            if key is not None and key == self._attribute_calibration_key:
+                return self._attribute_calibration, self._attribute_calibration_error
+            if key is None:
+                calibration, error = None, "no calibration file"
+            else:
+                try:
+                    calibration, error = load_attribute_calibration(path), ""
+                except AttributeCalibrationError as exc:
+                    calibration, error = None, str(exc)
+            self._attribute_calibration_key = key
+            self._attribute_calibration = calibration
+            self._attribute_calibration_error = error
+            return calibration, error
+
+    def _attribute_thresholds(
+        self, identity: SemanticModelIdentity | None,
+    ) -> tuple[str, str, AttributeCalibration | None, dict[str, float], list[str]]:
+        """Resolve (state, detail, calibration, thresholds, stale) for status and search."""
+        if not self.config.person_attributes:
+            return "off", "Person attribute filters are turned off.", None, {}, []
+        calibration, error = self._current_attribute_calibration()
+        if calibration is None:
+            state = "missing" if error == "no calibration file" else "invalid"
+            return state, error, None, {}, []
+        if identity is None:
+            return "waiting", "Smart Search is not ready.", calibration, {}, []
+        if calibration.generation != identity.generation:
+            return (
+                "model_mismatch",
+                "The attribute calibration is for a different Smart Search model.",
+                calibration, {}, [],
+            )
+        thresholds, stale = calibration.current_thresholds(DEFAULT_PERSON_ATTRIBUTES)
+        if not thresholds:
+            return "uncalibrated", "No attribute passed calibration.", calibration, {}, stale
+        return "ready", "", calibration, thresholds, stale
+
+    def _attribute_query(
+        self, requested: Sequence[str], encoder: SemanticEncoder,
+    ) -> SemanticAttributeQuery | None:
+        """Bank for tagging hits and the validated attribute filter.
+
+        Called with the encoder lock held. Without a usable calibration a
+        plain search still runs untagged; a search that asked for attributes
+        fails instead of silently ignoring them.
+        """
+        identity = encoder.identity
+        state, detail, calibration, thresholds, _stale = self._attribute_thresholds(identity)
+        if state != "ready" or calibration is None:
+            if requested:
+                raise SemanticAttributeError(detail or "Person attributes are unavailable.")
+            return None
+        unknown = [name for name in requested if name not in thresholds]
+        if unknown:
+            raise SemanticAttributeError(
+                "Unknown or uncalibrated person attribute: " + ", ".join(unknown)
+            )
+        key = self._attribute_bank_cache_key(identity, calibration, thresholds)
+        bank = self._attribute_bank if self._attribute_bank_key == key else None
+        if bank is None:
+            now = time.monotonic()
+            if self._attribute_bank_failing(key, now):
+                return self._attribute_bank_unavailable(requested)
+            try:
+                bank = build_attribute_bank(
+                    encoder.encode_text,
+                    identity.generation,
+                    temperature=calibration.temperature,
+                    thresholds=thresholds,
+                )
+            except Exception as exc:
+                # Attribute prompts are an addition to search: a failure here
+                # must not fail plain searches, and is retried with backoff
+                # rather than on every search while holding the encoder lock.
+                self._attribute_bank_retry_at = now + self.ATTRIBUTE_BANK_RETRY_SECONDS
+                self._attribute_bank_failed_key = key
+                LOGGER.warning(
+                    "person attribute prompts could not be encoded (%s); retrying in %.0f s",
+                    type(exc).__name__, self.ATTRIBUTE_BANK_RETRY_SECONDS,
+                )
+                return self._attribute_bank_unavailable(requested)
+            self._attribute_bank = bank
+            self._attribute_bank_key = key
+            self._attribute_bank_failed_key = None
+        return SemanticAttributeQuery(bank, tuple(requested), calibration.min_crop_height)
+
+    @staticmethod
+    def _attribute_bank_cache_key(
+        identity: SemanticModelIdentity,
+        calibration: AttributeCalibration,
+        thresholds: Mapping[str, float],
+    ) -> tuple[Any, ...]:
+        return (identity.generation, calibration.temperature, tuple(sorted(thresholds.items())))
+
+    def _attribute_bank_failing(self, key: tuple[Any, ...], now: float) -> bool:
+        """Whether this exact bank failed to build and is still backing off.
+
+        A changed calibration (another key) is tried at once, and a working
+        cached bank is never reported as failing because a different key did.
+        """
+        return key == self._attribute_bank_failed_key and now < self._attribute_bank_retry_at
+
+    def _attribute_bank_unavailable(self, requested: Sequence[str]) -> None:
+        if requested:
+            raise RuntimeError("Person attributes are temporarily unavailable.")
+        return None
+
+    def _attribute_status(self, identity: SemanticModelIdentity | None) -> dict[str, Any]:
+        state, detail, calibration, thresholds, stale = self._attribute_thresholds(identity)
+        if (
+            state == "ready" and identity is not None and calibration is not None
+            and self._attribute_bank_failing(
+                self._attribute_bank_cache_key(identity, calibration, thresholds), time.monotonic(),
+            )
+        ):
+            state, detail, thresholds = "error", "Person attribute prompts could not be encoded; retrying shortly.", {}
+        return {
+            "state": state,
+            "detail": detail,
+            "calibration_path": str(self._attribute_calibration_path()),
+            "groups": attribute_catalog(DEFAULT_PERSON_ATTRIBUTES, thresholds),
+            "stale": stale,
+        }
 
     def _reported_device(self, target_device: str) -> str:
         if self.config.implementation == "ollama":
@@ -4038,6 +4363,7 @@ class SemanticSearchService(DisabledSemanticSearch):
             "skipped_missing_since_start": self._skipped_missing,
             "worker_pid": getattr(self.encoder, "worker_pid", None),
             "search_cache": self.index.search_cache_status(identity),
+            "attributes": self._attribute_status(identity),
             **self.index.coverage(identity),
         }
 

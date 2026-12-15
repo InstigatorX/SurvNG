@@ -573,7 +573,7 @@ class MotionDecisionOrchestrator:
             if intent.camera_notice is not None
         ]
         semantic_reports: list[dict[str, object]] = []
-        report_keys: set[tuple[str, str, str, tuple[str, ...]]] = set()
+        report_keys: set[tuple[str, str, str, str, tuple[str, ...]]] = set()
         sources = [
             (trigger.topic, trigger.message, trigger.camera_semantics)
             for trigger in triggers
@@ -595,6 +595,7 @@ class MotionDecisionOrchestrator:
                     str(report.get("topic") or ""),
                     str(report.get("category") or ""),
                     str(report.get("reported_class") or ""),
+                    str(report.get("basis") or ""),
                     tuple(str(value) for value in report.get("candidate_model_classes", [])),
                 )
                 if key not in report_keys:
