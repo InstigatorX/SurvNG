@@ -437,11 +437,19 @@ class MotionDecisionOrchestrator:
             rescue_margin,
         )
         verification_rate = self._qualification.suppression_verification_rate()
+        confident_nuisance = is_confident_nuisance(result)
         if batch.trigger_class == TRIGGER_GENERIC_CAMERA:
             # Measured motion regions may place a generic notice in a zone only
             # when SurvNG's own qualification accepted that motion.
             batch.camera_notice_policy["motion_validated"] = bool(result.accepted)
-        confident_nuisance = is_confident_nuisance(result)
+            # A late background verdict can classify the scene as persistent
+            # after the subject that triggered the notice has moved on. Verify
+            # the object without treating the motion as validated.
+            if (
+                result.reason == "persistent_scene_motion"
+                and diagnostics.get("continuous_initially_pending")
+            ):
+                confident_nuisance = False
         suppression_verification_candidate = bool(
             mode in ENFORCING_MODES
             and not result.accepted

@@ -143,6 +143,22 @@ class AdaptiveMotionPipelineTest(unittest.TestCase):
             runtime=self.pipeline.runtime,
         ))
 
+    def test_background_transitions_do_not_mutate_previous_state_arrays(self) -> None:
+        frames = moving_subject_frames(3)
+        self.process_timed(frames[:2], [100.0, 100.2])
+        state = self.pipeline.runtime.stage_state["background"]
+        old_background = state.background
+        old_change = state.persistent_change_seconds
+        expected_background = old_background.copy()
+        expected_change = old_change.copy()
+
+        self.process_timed(frames[1:], [100.2, 100.4])
+
+        np.testing.assert_array_equal(old_background, expected_background)
+        np.testing.assert_array_equal(old_change, expected_change)
+        self.assertFalse(np.array_equal(state.persistent_change_seconds, old_change))
+        self.assertFalse(np.array_equal(state.background, old_background))
+
     def test_coherent_subject_is_accepted_with_adaptive_artifacts(self) -> None:
         result = self.process(moving_subject_frames())
 

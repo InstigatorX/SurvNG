@@ -13,7 +13,7 @@ from typing import Any, Callable, Protocol
 import cv2
 import numpy as np
 
-from .motion import MotionQualificationResult, preprocess_motion_frame
+from .motion import ContinuousMotionFailure, MotionQualificationResult, preprocess_motion_frame
 from .config import MotionQualificationConfig
 from .detection_watch import DetectionWatch, RouteWatchProvider
 from .domain_events import MotionObserved
@@ -248,6 +248,7 @@ class MotionAnalysisService:
         self._pending_analysis_at = 0.0
         self._analysis_request_deferred = False
         self.last_continuous_result: MotionQualificationResult | None = None
+        self._continuous_failure: tuple[float, str] | None = None
         self.last_scene_change_at = float("-inf")
         self._visual_lock = threading.Lock()
         self._visual_nonpromotion_episode: _VisualBackupNonpromotionEpisode | None = None
@@ -262,6 +263,7 @@ class MotionAnalysisService:
         self._ema_candidate_source: (
             Callable[[str, float, float], list[tuple[float, dict[str, Any]]]] | None
         ) = None
+        self._is_route_target: Callable[[str], bool] | None = None
         self._last_submitted_ema_candidate_at = 0.0
         self._last_ema_candidate_failure_log_monotonic = -math.inf
         self._stop_event: threading.Event | None = None
@@ -364,12 +366,14 @@ class MotionAnalysisService:
         load_ema_candidates: (
             Callable[[str, float, float], list[tuple[float, dict[str, Any]]]] | None
         ) = None,
+        is_route_target: Callable[[str], bool] | None = None,
     ) -> None:
         """Attach advisory signals that may accelerate persistent EMA checks."""
         self._onvif_effectiveness_provider = onvif_effectiveness
         self._route_watch_provider = route_watch
         self._ema_candidate_sink = record_ema_candidate
         self._ema_candidate_source = load_ema_candidates
+        self._is_route_target = is_route_target
 
     def request_stop(self) -> None:
         with self._admission_lock:
@@ -410,6 +414,7 @@ class MotionAnalysisService:
             self.evidence_frames.clear()
             self.processed_frames.clear()
             self.qualification_results.clear()
+            self._continuous_failure = None
             self.recent_accepted_results.clear()
             self._last_submitted_ema_candidate_at = 0.0
             self.last_sample_clock = 0.0
@@ -660,6 +665,7 @@ class MotionAnalysisService:
             self.evidence_frames.clear()
             self.processed_frames.clear()
             self.qualification_results.clear()
+            self._continuous_failure = None
             self.recent_accepted_results.clear()
             self._last_submitted_ema_candidate_at = 0.0
             self.last_continuous_result = None
@@ -798,13 +804,17 @@ class MotionAnalysisService:
         self,
         captured_at: float,
     ) -> list[tuple[float, MotionQualificationResult]]:
-        """Return already-computed EMA results without replaying frame state."""
+        """Distinguish a pending window from one whose only analysis failed."""
         with self.frame_lock:
-            return [
+            results = [
                 (timestamp, result)
                 for timestamp, result in self.qualification_results
                 if timestamp >= captured_at
             ]
+            failure = self._continuous_failure
+            if not results and failure is not None and failure[0] >= captured_at:
+                raise ContinuousMotionFailure(failure[1])
+            return results
 
     def status(self) -> dict[str, Any]:
         with self.frame_lock:
@@ -1236,14 +1246,19 @@ class MotionAnalysisService:
                     history_frame_count=history_frame_count,
                 )
         except Exception as error:
+            # Only the notice-validation thread may fail open. Never put a
+            # synthetic accepted result into the EMA or route histories.
+            with self.frame_lock:
+                self._continuous_failure = (captured_at, type(error).__name__)
             LOGGER.warning(
                 "continuous motion analysis failed for %s: %s",
                 self.camera_id,
                 error,
             )
             return
-        persist_candidate: dict[str, Any] | None = None
+        candidate = result.accepted and result.reason not in VISUAL_BACKUP_EXCLUDED_REASONS
         with self.frame_lock:
+            self._continuous_failure = None
             self.last_continuous_result = result
             self._pipeline_anchor_at = samples[-1][0]
             self._pipeline_anchor_generation = pipeline_generation
@@ -1257,24 +1272,8 @@ class MotionAnalysisService:
                 self.qualification_results[-1] = (captured_at, result)
             else:
                 self.qualification_results.append((captured_at, result))
-            if (
-                result.accepted
-                and result.reason not in VISUAL_BACKUP_EXCLUDED_REASONS
-            ):
+            if candidate:
                 self.recent_accepted_results.append((captured_at, result))
-                if (
-                    self._ema_candidate_sink is not None
-                    and captured_at - self._last_submitted_ema_candidate_at >= 0.5
-                ):
-                    persist_candidate = {
-                        "accepted": bool(result.accepted),
-                        "score": float(result.score),
-                        "threshold": float(result.threshold),
-                        "reason": str(result.reason),
-                        "frame_count": int(result.frame_count),
-                        "features": dict(result.features),
-                        "telemetry": dict(result.telemetry),
-                    }
         self._record_continuous_stats(result)
         if self._stopping():
             return
@@ -1286,21 +1285,35 @@ class MotionAnalysisService:
                 captured_at,
                 trigger_mode=trigger_mode,
             )
-            self._persist_ema_route_candidate(captured_at, persist_candidate)
-            return
+            if candidate:
+                self._persist_ema_route_candidate(captured_at, result)
 
     def _persist_ema_route_candidate(
         self,
         captured_at: float,
-        payload: dict[str, Any] | None,
+        result: MotionQualificationResult,
     ) -> None:
-        if payload is None or self._ema_candidate_sink is None:
+        if (
+            self._ema_candidate_sink is None
+            or captured_at - self._last_submitted_ema_candidate_at < 0.5
+        ):
             return
         # Admission has already run. This optional restart cache must never
         # stand in front of immediate detector work or wait materially on the
         # security ledger's writer.
-        self._last_submitted_ema_candidate_at = captured_at
         try:
+            if self._is_route_target is not None and not self._is_route_target(self.camera_id):
+                return
+            self._last_submitted_ema_candidate_at = captured_at
+            payload = {
+                "accepted": bool(result.accepted),
+                "score": float(result.score),
+                "threshold": float(result.threshold),
+                "reason": str(result.reason),
+                "frame_count": int(result.frame_count),
+                "features": dict(result.features),
+                "telemetry": dict(result.telemetry),
+            }
             outcome = self._ema_candidate_sink(self.camera_id, captured_at, payload)
             if outcome in {
                 EmaCandidateSubmitResult.STOPPED,
