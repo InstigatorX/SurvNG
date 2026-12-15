@@ -260,7 +260,10 @@ class SegmentPublisher:
         # on replay. Avoid another index write for ordinary frame rounding.
         if self.correct is None:
             return
-        if not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end:
+        # A zero first CSV end still closes the first file. Its marker is
+        # only a request to probe that file, never a measured video span.
+        probe_only = sequence == 0 and provisional == start == end == 0
+        if not probe_only and (not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end):
             # A reset or truncated final cut can lack a usable video span.
             # Keep its provisional start for the normal final media probe.
             now = time.monotonic()
@@ -384,7 +387,11 @@ class SegmentPublisher:
                 if self.correct is None:
                     raise OSError("unavailable recording timing correction")
                 seq, opened, start, duration = _TIMING.unpack(bytes.fromhex(name[7:]))
-                if seq >= 10**10 or not all(math.isfinite(x) for x in (opened, start, duration)) or duration <= 0:
+                probe_only = seq == 0 and opened == start and opened > 0 and duration == 0
+                if (
+                    seq >= 10**10 or not all(math.isfinite(x) for x in (opened, start, duration))
+                    or (duration <= 0 and not probe_only)
+                ):
                     raise ValueError("invalid recording timing marker")
                 self.correct(self._named_path(seq, opened), start, duration)
                 marker.unlink()

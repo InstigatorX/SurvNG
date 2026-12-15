@@ -670,7 +670,7 @@ def test_first_cut_probe_is_durable_and_ignores_a_later_container_measurement(tm
 
 
 @pytest.fixture
-def cut_probe(tmp_path):
+def cut_probe(tmp_path, request):
     import json
 
     recorder = Recorder("ffmpeg", tmp_path, segment_seconds=2)
@@ -680,10 +680,17 @@ def cut_probe(tmp_path):
     publisher.correct = lambda *args: recorder._store_segment_timing("gate", "main", *args)
     try:
         _stage_cut(publisher, 0)
-        _stage_cut(publisher, 1)
-        publisher.journal.write_text("000000000.mp4,0,3.8\n")
+        first_end = 0 if getattr(request, "param", None) == "zero_end" else 3.8
+        publisher.journal.write_text(f"000000000.mp4,0,{first_end}\n")
         with patch("time.time", return_value=1_735_689_600.0):
             publisher.publish()
+            _stage_cut(publisher, 1)
+            if getattr(request, "param", None) == "delayed_link":
+                with patch("os.link", side_effect=OSError("link failed")), pytest.raises(OSError, match="link failed"):
+                    publisher.publish()
+                assert len(publisher.published_paths) == 1 and publisher.timing_ready.is_set()
+            else:
+                publisher.publish()
         path = publisher.published_paths[0]
         raw = recorder._recording_rows_for_files("gate", "main", [path], writer_closed=True)
         recorder._store_recording_rows("gate", "main", raw)
@@ -872,6 +879,129 @@ def test_first_cut_validation_refreshes_cached_open_segment(cut_probe):
         assert q.recorder.open_recording("gate", q.origin + 3.4) is None
         q.recorder._validate_index_batch()
         assert q.recorder.open_recording("gate", q.origin + 3.4)["path"] == str(q.path)
+
+
+@pytest.mark.parametrize("cut_probe", ["delayed_link"], indirect=True)
+@pytest.mark.parametrize("state", ["cached", "suspended", "during_read"])
+def test_first_cut_latest_file_uses_final_probe_before_successor_link(cut_probe, state):
+    q = cut_probe
+    process = Mock()
+    process.poll.return_value = None
+    q.recorder.processes["gate", "main"] = (process, threading.Event(), q.publisher)
+    q.recorder._fragmented_keys.add(("gate", "main"))
+
+    def finalize(*_):
+        q.publisher.drain_timings()
+        q.recorder._resume_final_index()
+        return 3.0, None
+
+    with (
+        patch("time.time", return_value=q.origin + 4.0),
+        patch("survng.app.recording_process.index.fragmented_readable_progress", return_value=(3, None)) as scan,
+    ):
+        assert q.recorder.open_recording("gate", q.origin + 1)["open"]
+        if state == "during_read":
+            scan.side_effect = finalize
+        else:
+            finalize()
+            if state == "suspended":
+                q.recorder.schedule_revalidation(q.path, "retry")
+        assert q.recorder.open_recording("gate", q.origin + .4) is None
+        scan.side_effect = None
+        found, closed = q.recorder._find_open_segment("gate", "main", q.origin + 4)
+        assert found is None
+        if state == "suspended":
+            assert q.recorder.open_recording("gate", q.origin + 1) is None
+            q.recorder._validate_index_batch()
+        else:
+            assert closed[:2] == (q.path, q.origin + .8)
+        row = q.recorder.open_recording("gate", q.origin + 3.4)
+        assert row["path"] == str(q.path) and not row["open"] and row["end_epoch"] == q.origin + 3.8
+        assert q.recorder.open_recording("gate", q.origin + 3.8) is None
+        q.publisher.publish()
+        successor = q.recorder.open_recording("gate", q.origin + 3.9)
+        assert successor["path"] == str(q.publisher.published_paths[1]) and successor["open"]
+
+
+def test_first_cut_predecessor_probe_commits_during_fragment_read(cut_probe):
+    q = cut_probe
+    process = Mock()
+    process.poll.return_value = None
+    q.recorder.processes["gate", "main"] = (process, threading.Event(), q.publisher)
+    q.recorder._fragmented_keys.add(("gate", "main"))
+
+    def finalize(path):
+        assert path == q.path
+        q.publisher.drain_timings()
+        q.recorder._resume_final_index()
+        return 3.0
+
+    with (
+        patch("time.time", return_value=q.origin + 4.0),
+        patch("survng.app.recording_process.index.fragmented_readable_seconds", side_effect=finalize),
+    ):
+        row = q.recorder.open_recording("gate", q.origin + 3.4)
+    assert row["path"] == str(q.path) and not row["open"] and "covers_from" not in row
+    assert row["start_epoch"] == q.origin + .8 and row["end_epoch"] == q.origin + 3.8
+
+
+@pytest.mark.parametrize("cut_probe", ["zero_end"], indirect=True)
+def test_first_cut_zero_csv_end_still_checkpoints_probe(cut_probe):
+    q = cut_probe
+    with q.publisher.journal.open("a") as journal:
+        journal.write("000000001.mp4,0,10\n")
+    _stage_cut(q.publisher, 2)
+    q.publisher.publish()
+    assert q.publisher.sequence == 3 and q.publisher.settled_sequence_limit() == 0
+    q.publisher.drain_timings()
+    assert q.pending() and q.publisher.settled_sequence_limit() == 1
+    q.recorder._resume_final_index()
+    assert not q.pending() and q.saved()["end_epoch"] == q.origin + 3.8
+
+
+def test_first_cut_ack_after_suspension_retries_across_restart(cut_probe, tmp_path):
+    q = cut_probe
+    q.publisher.drain_timings()
+    q.publisher.cleanup()
+    finalize = q.recorder._index_closed_recording
+
+    def suspend_after_commit(*args):
+        assert finalize(*args) and q.pending()
+        q.recorder.schedule_revalidation(q.path, "retry")
+        return True
+
+    with patch.object(q.recorder, "_index_closed_recording", side_effect=suspend_after_commit):
+        q.recorder._resume_final_index()
+    assert q.pending() and not q.saved()["playable"]
+    reopened = Recorder("ffmpeg", tmp_path, segment_seconds=2)
+    reopened._resume_final_index()
+    assert not q.pending() and q.saved()["playable"] and q.saved()["end_epoch"] == q.origin + 3.8
+
+
+def test_first_cut_ack_after_suspension_during_probe_rejects_stale_result(cut_probe):
+    q = cut_probe
+    q.publisher.drain_timings()
+
+    def suspend_during_probe(*args, **kwargs):
+        q.recorder.schedule_revalidation(q.path, "retry")
+        return q.result()
+
+    q.probe.side_effect = suspend_during_probe
+    q.recorder._resume_final_index()
+    row = q.saved()
+    assert q.pending() and not row["playable"] and not row["validated"] and row["health_error"] == "retry"
+    q.probe.side_effect = None
+    q.recorder._resume_final_index()
+    assert not q.pending() and q.saved()["playable"] and q.saved()["end_epoch"] == q.origin + 3.8
+
+
+def test_first_cut_ack_after_confirmed_absence_retires_suspended_job(cut_probe):
+    q = cut_probe
+    q.publisher.drain_timings()
+    q.recorder.schedule_revalidation(q.path, "retry")
+    q.path.unlink()
+    q.recorder._resume_final_index()
+    assert not q.pending()
 
 
 def test_first_cut_suspension_between_commit_and_final_ack_keeps_validation(cut_probe):

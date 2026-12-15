@@ -962,29 +962,33 @@ class RecordingIndexMixin:
         # items behind other disks so an outage cannot starve healthy readers.
         with self._index_connection() as connection:
             pending = connection.execute(
-                """SELECT key, value FROM recording_index_metadata
+                """SELECT rowid, key, value FROM recording_index_metadata
                    WHERE key GLOB 'final-index:*' ORDER BY rowid LIMIT ?""", (limit,),
             ).fetchall()
         deadline = time.monotonic() + 2.0
-        for key, value in pending:
+        for job, key, value in pending:
             if self._index_stop.is_set() or time.monotonic() >= deadline:
                 break
             try:
                 camera_id, source, path = json.loads(value)
-                complete = self._index_closed_recording(camera_id, source, Path(path))
+                complete = self._index_closed_recording(camera_id, source, Path(path), job)
             except Exception:
                 self._log_index_exception("final-index", "Final recording index refresh failed")
                 complete = False
             with self._index_connection() as connection:
+                # A playback suspension may have renewed this job after the
+                # probe committed. Acknowledge only the work we picked up.
                 if complete:
-                    connection.execute("DELETE FROM recording_index_metadata WHERE key = ?", (key,))
+                    connection.execute("DELETE FROM recording_index_metadata WHERE key=? AND rowid=?", (key, job))
                 else:
                     connection.execute(
-                        "INSERT OR REPLACE INTO recording_index_metadata(key, value) VALUES (?, ?)", (key, value),
+                        """UPDATE recording_index_metadata
+                           SET rowid=(SELECT max(rowid)+1 FROM recording_index_metadata)
+                           WHERE key=? AND rowid=?""", (key, job),
                     )
 
     def _index_closed_recording(
-        self, camera_id: str, source: str, path: Path, *, validation_rowid: int | None = None,
+        self, camera_id: str, source: str, path: Path, final_job: int | None = None, *, validation_rowid: int | None = None,
     ) -> bool:
         verdict = self._file_verdict(path)
         if verdict != "present":
@@ -1053,7 +1057,10 @@ class RecordingIndexMixin:
         # media probes or recorder lock while waiting for a database writer.
         with self._first_cut_writes:
             if validation_rowid is None:
-                self._store_recording_rows(camera_id, source, rows, closed_timing=first_video)
+                if not self._store_recording_rows(
+                    camera_id, source, rows, closed_timing=first_video, final_job=final_job,
+                ):
+                    return False
             elif not self._update_first_cut_validation(camera_id, source, row, validation_rowid):
                 return False
             self._cache_first_cut(path, row["start_epoch"], row["duration_seconds"] if first_video else 0.0)
@@ -1288,9 +1295,10 @@ class RecordingIndexMixin:
 
     def _store_recording_rows(
         self, camera_id: str, source: str, rows: list[dict], validate_new: bool = False, *, closed_timing: bool = False,
-    ) -> None:
+        final_job: int | None = None,
+    ) -> int:
         if not rows:
-            return
+            return 0
         new_metadata_rows = []
         if validate_new:
             with self._index_connection() as connection:
@@ -1319,7 +1327,16 @@ class RecordingIndexMixin:
                 validated_rows.append(row)
             rows = validated_rows
             if not rows:
-                return
+                return 0
+        fields = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+        inputs = f"VALUES ({fields})"
+        job = ()
+        if final_job is not None:
+            # The probe can outlive its job. Guard both INSERT and UPDATE
+            # against a suspension during media reads, in the write itself.
+            assert len(rows) == 1
+            inputs = f"SELECT {fields} FROM recording_index_metadata WHERE rowid=? AND key=?"
+            job = (final_job, "final-index:" + rows[0]["path"])
         values = [
             (
                 row["path"], camera_id, source, row["name"], row["size_bytes"], row["modified_at"],
@@ -1330,6 +1347,7 @@ class RecordingIndexMixin:
                 1 if row.get("fingerprint_checked", False) else 0,
                 str(row.get("location_id") or "default"),
                 row.get("playback_duration_seconds") if closed_timing else None,
+                *job,
                 closed_timing, closed_timing, closed_timing,
                 None, None,  # compare-and-swap only after a verified identity change
             )
@@ -1348,7 +1366,7 @@ class RecordingIndexMixin:
                 INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, start_epoch,
                                        duration_seconds, end_epoch, playable, health_error, validated,
                                        stream_fingerprint, fingerprint_checked, location_id, playback_duration_seconds)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                {inputs}
                 ON CONFLICT(path) DO UPDATE SET
                     size_bytes=excluded.size_bytes,
                     modified_at=excluded.modified_at,
@@ -1399,7 +1417,7 @@ class RecordingIndexMixin:
                 """
         with self._index_connection() as connection:
             changed = connection.executemany(upsert, values).rowcount
-        if changed < len(values):
+        if final_job is None and changed < len(values):
             # Ordinary discovery can race writer close. Only revisit a
             # conflicting validated or suspended identity if discovery describes
             # the file on disk. Never stat media inside a write transaction.
@@ -1429,9 +1447,10 @@ class RecordingIndexMixin:
                         if (stat.st_size, stat.st_mtime) == identity:
                             retry.append((*value[:-2], size, modified))
                 if retry:
-                    connection.executemany(upsert, retry)
+                    changed += connection.executemany(upsert, retry).rowcount
         if new_metadata_rows:
             self.resolve_recording_playback_metadata(new_metadata_rows)
+        return changed
 
     def start_indexer(self, cameras: list[CameraConfig]) -> None:
         self._rebase_recording_index_paths()
@@ -2211,6 +2230,15 @@ class RecordingIndexMixin:
                     "UPDATE recordings SET playable = 0, health_error = ?, validated = 0 WHERE path = ?",
                     (str(error)[-500:], path_value),
                 )
+                if origin is not None:
+                    # Move an in-flight final probe to the back of the queue
+                    # atomically with suspension. Allocate its new rowid while
+                    # the old one still exists, even for a single pending job.
+                    connection.execute(
+                        """UPDATE recording_index_metadata
+                           SET rowid=(SELECT max(rowid)+1 FROM recording_index_metadata)
+                           WHERE key=?""", ("final-index:" + path_value,),
+                    )
             if origin is not None:
                 self._cache_first_cut(path, origin, 0.0)
         with self._validation_lock:
@@ -2351,23 +2379,51 @@ class RecordingIndexMixin:
             cached = listed
         path, start_epoch, _listed_at = cached
         if path is not None and epoch >= start_epoch:
-            return self._open_segment_row(key, path, start_epoch)
-        if previous is None or now >= previous[2] or epoch < previous[1]:
+            selected = path
+        elif previous is not None and now < previous[2]:
+            selected = previous[0]
+        else:
             return None
-        with self._lock:
-            measured = self._first_cut_results.get(key)
-        if measured is not None and measured[0] == previous[0]:
-            # A list cached before the first probe has the file's time zero,
-            # possibly in leading audio. A confirmed interval owns neither
-            # that lead nor a gap to the next cut.
-            first, start, duration = measured
-            if not start <= epoch < start + duration:
-                return None
-            return {
-                "path": str(first), "name": first.name, "source": key[1],
-                "start_epoch": start, "end_epoch": start + duration,
-                "duration_seconds": duration, "open": False,
-            }
+        # The successor's link can lag behind the first closed-file probe.
+        # Check both the newest and the previous file, including a probe
+        # completed while scanning fragments or bridging to the next cut.
+        first = selected.name.endswith("-000000000.mp4")
+        if first:
+            with self._lock:
+                measured = self._first_cut_results.get(key)
+            if measured is not None and measured[0] == selected:
+                return self._measured_first_row(key, epoch, measured)
+        row = self._read_open_recording(key, epoch, path, start_epoch, previous)
+        if first:
+            with self._lock:
+                if key not in self._fragmented_keys or self._recorder_generation.get(key, 0) != generation:
+                    return None
+                measured = self._first_cut_results.get(key)
+            if measured is not None and measured[0] == selected:
+                return self._measured_first_row(key, epoch, measured)
+        return row
+
+    @staticmethod
+    def _measured_first_row(key: RecorderKey, epoch: float, measured: tuple[Path, float, float]) -> dict | None:
+        # A confirmed interval owns neither the audio lead nor a gap to
+        # the next cut. A suspended interval has zero duration.
+        first, start, duration = measured
+        if not start <= epoch < start + duration:
+            return None
+        return {
+            "path": str(first), "name": first.name, "source": key[1],
+            "start_epoch": start, "end_epoch": start + duration,
+            "duration_seconds": duration, "open": False,
+        }
+
+    def _read_open_recording(
+        self, key: RecorderKey, epoch: float, path: Path | None, start_epoch: float,
+        previous: tuple[Path, float, float, bool] | None,
+    ) -> dict | None:
+        if path is not None and epoch >= start_epoch:
+            return self._open_segment_row(key, path, start_epoch)
+        if previous is None or epoch < previous[1]:
+            return None
         closed_row = self._closed_segment_row(key, previous[0], previous[1], previous[3])
         if (
             path is not None
@@ -2464,6 +2520,7 @@ class RecordingIndexMixin:
         with self._lock:
             item = self.processes.get((camera_id, source))
             published = getattr(item[2], "published_paths", None) if item else None
+            measured = self._first_cut_results.get((camera_id, source))
         if isinstance(published, deque):
             # A restarted process can share the previous writer's second,
             # or start earlier after a clock correction. Only this generation
@@ -2471,6 +2528,8 @@ class RecordingIndexMixin:
             recent = list(published)[-2:]
             if not recent:
                 return None, None
+            if measured is not None and measured[0] == recent[-1]:
+                return None, (recent[-1], measured[1], False)
             latest = self.recording_start_epoch(recent[-1])
             if latest is None:
                 return None, None
@@ -2482,11 +2541,8 @@ class RecordingIndexMixin:
                 path, corrected = corrections[-1]
                 if path == recent[0]:
                     previous = corrected
-            if previous is not None:
-                with self._lock:
-                    measured = self._first_cut_results.get((camera_id, source))
-                if measured is not None and measured[0] == recent[0]:
-                    previous = measured[1]
+            if previous is not None and measured is not None and measured[0] == recent[0]:
+                previous = measured[1]
             closed = (recent[0], previous, True) if previous is not None else None
             return (recent[-1], latest), closed
 
