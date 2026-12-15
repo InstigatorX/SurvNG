@@ -13933,6 +13933,30 @@ video.recording-startup-pending {
   cursor: inherit;
 }
 
+/* Zoom on a recording from an ordinary camera (MediaZoom). The surface takes
+   the gestures; the player's pictures, including the Timeline's scrubbed and
+   stepped frames, share one transform set on their parent. */
+.media-zoom-surface {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  touch-action: pan-x pan-y;
+}
+
+.media-zoom-surface.zoomed {
+  touch-action: none;
+  cursor: grab;
+}
+
+.media-zoom-surface.zoomed:active {
+  cursor: grabbing;
+}
+
+:has(> .media-zoom-surface) > :is(video, .recording-scrub-frame, .recording-frame-step) {
+  transform: var(--media-zoom, none);
+  transform-origin: 50% 50%;
+}
+
 /* Timeline: above the player's control bar (its height is measured). */
 .recording-hero-media .fisheye-view-controls {
   bottom: calc(var(--timeline-controls-cover, 0px) + 8px);
