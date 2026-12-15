@@ -11,6 +11,8 @@ results when an incident is read (event_store/object_classes.py).
   then crops past the id cursor are scored and the cursor moves.
 * **Catch-up.** Each start walks again from ``REWIND_ROWS`` before the cursor.
   With no cursor yet (first enable) the archive is walked silently.
+  Missing vectors are pruned silently one result page per pass, interleaved
+  with live work. Restart always requests a new sweep from the beginning.
 * **Rescore.** When a classifier's revision, its tags or the generation
   change, its crops are re-walked in batches, resuming after a stop, with new
   crops scored between batches.
@@ -140,6 +142,8 @@ class ObjectClassificationService:
         self._prepared: dict[int, _Prepared] = {}
         self._text_cache: dict[tuple, TextBank] = {}
         self._caught_up = False
+        self._prune_cursor: tuple[int, int] | None = None
+        self._prune_requested = False
         self._last_error_log = 0.0
         self.state = "stopped"
         self.last_error = ""
@@ -158,6 +162,8 @@ class ObjectClassificationService:
                 return
         self._stop.clear()
         self._caught_up = False
+        self._prune_cursor = None
+        self._prune_requested = False
         self._generation = None
         self.request_refresh(delay=0.0)
         self._index.add_write_listener(self._on_index_write)
@@ -339,9 +345,34 @@ class ObjectClassificationService:
             if self._drain_woken():
                 self._caught_up = False
             return
+        was_idle = self.state == "idle" and self._caught_up and not refresh_due
         self.state = "scoring"
         if not self._caught_up:
-            self._prune_orphans()
+            # A missed wake or a source purge may affect rows already
+            # visited. Coalesce a follow-up without starving the current tail.
+            self._prune_requested = True
+        page = None
+        continuation_only = False
+        if self._prune_requested or self._prune_cursor is not None:
+            if not self._keep_walking(generation):
+                return
+            # Discover before draining wakes, but leave results in place until
+            # live deletes have published their changes. A later delete cannot
+            # put a previously healthy result in this page's orphan list.
+            page = self._events.orphaned_object_crop_page(self._prune_cursor, limit=BATCH_ROWS)
+            if not self._keep_walking(generation):
+                return
+            if page[0] and self._index.crop_delete_pending():
+                # A committed removal may still be waiting to queue its event.
+                # Retry this page on the wake (or idle poll), without blocking
+                # other live work or waiting for a cache lock.
+                page = None
+            else:
+                # A continuation alone need not re-read rescore state and the
+                # embedding tail on every page. Always check them on the last.
+                continuation_only = (was_idle and page[1] is not None
+                                     and self._woken.empty() and not self._overflow.is_set())
+        if not self._caught_up:
             cursor = self._events.object_classifier_cursor(generation)
             if cursor is None:
                 # First enable: the archive is classified without publishing.
@@ -358,9 +389,12 @@ class ObjectClassificationService:
             elif not self._tail_walk(generation, max(0, cursor - REWIND_ROWS), silent=False):
                 return
             self._caught_up = True
-        if not self._rescore_pending(generation):
-            return  # stopped, switched off, a retrain due, or a catch-up needed: it resumes after
-        self._live_work(generation)
+        if not continuation_only:
+            if not self._rescore_pending(generation):
+                return  # stopped, switched off, a retrain due, or a catch-up needed: it resumes after
+            self._live_work(generation)
+        if page is not None and not self._finish_prune_page(generation, *page):
+            return
         self.state = "idle"
 
     def _live_work(self, generation: tuple[str, str]) -> None:
@@ -564,6 +598,7 @@ class ObjectClassificationService:
             or current["class_key"] != row["class_key"]
             or current["embedding_created_at"] != row["embedding_created_at"]
             or current["model_fingerprint"] != row["model_fingerprint"]
+            or current["preprocessing_fingerprint"] != row["preprocessing_fingerprint"]
             or current["hint_class"] != row.get("hint_class", OTHER)
             or abs(float(current["hint_score"]) - float(row.get("hint_score", 0.0))) > 1e-4
         ]
@@ -695,14 +730,23 @@ class ObjectClassificationService:
         self._events.set_object_classifier_meta(
             f"rescore:{classifier_id}", json.dumps({"key": key, "after": after, "done": done}))
 
-    def _prune_orphans(self) -> None:
-        while not self._stop.is_set():
-            orphans = self._events.orphaned_object_crop_results(BATCH_ROWS)
-            if not orphans:
-                return
-            self._events.write_object_crop_results([], removed=orphans, now_epoch=self._clock(), silent=True)
-            if len(orphans) < BATCH_ROWS:
-                return
+    def _finish_prune_page(
+        self, generation: tuple[str, str], orphans: list[tuple[str, int]], more: tuple[int, int] | None,
+    ) -> bool:
+        """Apply this page after live reconciliation. Advance only on success."""
+        if not self._keep_walking(generation):
+            return False
+        if orphans:
+            self._events.write_object_crop_results(
+                [], removed=orphans, now_epoch=self._clock(), silent=True, only_if_orphaned=True)
+        if self._prune_cursor is None:
+            self._prune_requested = False
+        self._prune_cursor = more
+        if more is not None or self._prune_requested:
+            # The next pass should not wait for an unrelated write or idle
+            # timeout. Live scoring still runs between pages.
+            self._wake.set()
+        return self._keep_walking(generation)
 
     # Tagging ---------------------------------------------------------------
 

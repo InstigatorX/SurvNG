@@ -25,6 +25,14 @@ from ..object_classes.model import (
 # the newest MAX_TRAINING_SAMPLES_PER_CLASS of each class (service.py).
 LIVE_SECONDS = 30 * 60.0
 
+# Probe idx_semantic_observation, never a generation for every result.
+# One predicate for discovery and the final check under the writer lock.
+_ORPHAN_CROP_SQL = (
+    "not exists(select 1 from semantic_embeddings e where e.observation_id=r.observation_id "
+    "and +e.model_fingerprint=r.model_fingerprint and +e.preprocessing_fingerprint=r.preprocessing_fingerprint "
+    "and e.source_kind='object_crop')"
+)
+
 _SCHEMA = """
 create table if not exists object_classifiers (
   id integer primary key, key text unique not null, name text not null,
@@ -834,11 +842,35 @@ class EventStoreObjectClassMixin:
         """Results whose crop vector of that generation is gone (retention, purge)."""
         with self._connect() as conn:
             return [(str(row[0]), int(row[1])) for row in conn.execute(
-                "select r.observation_id, r.classifier_id from object_crop_classes r where not exists("
-                "select 1 from semantic_embeddings e where e.observation_id=r.observation_id "
-                # Unary +: probe idx_semantic_observation, not the generation index.
-                "and +e.model_fingerprint=r.model_fingerprint and +e.preprocessing_fingerprint=r.preprocessing_fingerprint "
-                "and e.source_kind='object_crop') limit ?", (int(limit),))]
+                "select r.observation_id, r.classifier_id from object_crop_classes r "
+                f"where {_ORPHAN_CROP_SQL} order by r.rowid limit ?", (int(limit),))]
+
+    def orphaned_object_crop_page(
+        self, cursor: tuple[int, int] | None, *, limit: int,
+    ) -> tuple[list[tuple[str, int]], tuple[int, int] | None]:
+        """Check at most limit results, returning orphans and (last rowid, sweep end).
+
+        LIMIT on missing vectors alone can probe the entire embedding archive
+        just to return zero rows. Project existence instead, so even a page of
+        live results advances. Each page releases its own read snapshot.
+        """
+        if limit < 1:
+            raise ValueError("crop sweep page size must be positive")
+        with self._connect() as conn:
+            if cursor is None:
+                conn.execute("begin")
+                end = conn.execute("select max(rowid) from object_crop_classes").fetchone()[0]
+                if end is None:
+                    return [], None
+                where, args = "r.rowid<=?", (end,)
+            else:
+                after, end = cursor
+                where, args = "r.rowid>? and r.rowid<=?", (after, end)
+            rows = conn.execute(
+                f"select r.rowid, r.observation_id, r.classifier_id, {_ORPHAN_CROP_SQL} "
+                f"from object_crop_classes r where {where} order by r.rowid limit ?", (*args, limit)).fetchall()
+        more = (rows[-1][0], end) if len(rows) == limit and rows[-1][0] < end else None
+        return [(str(oid), int(cid)) for _, oid, cid, orphan in rows if orphan], more
 
     def recent_object_crop_vectors(self, generation: tuple[str, str], labels: Iterable[str], limit: int) -> list[dict]:
         """Newest observation-linked crops of a generation (auto background pool)."""
@@ -882,7 +914,7 @@ class EventStoreObjectClassMixin:
 
     def write_object_crop_results(
         self, rows: Sequence[Mapping[str, Any]], *, removed: Sequence[tuple[str, int]] = (),
-        now_epoch: float | None = None, silent: bool = False,
+        now_epoch: float | None = None, silent: bool = False, only_if_orphaned: bool = False,
     ) -> list[dict]:
         """Store crop results; bump each incident whose object classes changed.
 
@@ -939,8 +971,11 @@ class EventStoreObjectClassMixin:
                     (row["observation_id"], int(row["classifier_id"]), row["class_key"], row["embedding_created_at"],
                      row["model_fingerprint"], row["preprocessing_fingerprint"], int(row["classifier_revision"]), stamp,
                      row.get("hint_class", OTHER), float(row.get("hint_score", 0.0))))
+            # A vector can reappear, or a score change generation, after a
+            # sweep reads its page. Reconcile-by-event has independent rules.
+            guard = f" and {_ORPHAN_CROP_SQL}" if only_if_orphaned else ""
             for observation_id, classifier_id in removed:
-                conn.execute("delete from object_crop_classes where observation_id=? and classifier_id=?",
+                conn.execute("delete from object_crop_classes as r where observation_id=? and classifier_id=?" + guard,
                              (observation_id, int(classifier_id)))
             after = self._object_classes(conn, objects)
             changes = []

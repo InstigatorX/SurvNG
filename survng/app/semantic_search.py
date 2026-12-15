@@ -476,6 +476,8 @@ class SemanticIndex:
             tuple[str, str] | None, tuple[float, int, dict[str, int]]
         ] = {}
         self._write_listeners: list[Callable[[SemanticModelIdentity | None, frozenset[int]], None]] = []
+        self._crop_delete_lock = threading.Lock()
+        self._pending_crop_deletes = 0
         self._init_db()
 
     def add_write_listener(
@@ -2465,6 +2467,26 @@ class SemanticIndex:
             self._notify_write_listeners(identity, ())
         return deleted
 
+    @contextlib.contextmanager
+    def _pending_crop_delete(self) -> Iterator[None]:
+        """Mark a deletion before commit until listeners have been notified.
+
+        Never hold the counter lock over a commit, cache work or callbacks.
+        Writers can overlap here once the first transaction releases its lock.
+        """
+        with self._crop_delete_lock:
+            self._pending_crop_deletes += 1
+        try:
+            yield
+        finally:
+            with self._crop_delete_lock:
+                self._pending_crop_deletes -= 1
+
+    def crop_delete_pending(self) -> bool:
+        """A per-event deletion could be visible before its classifier wake."""
+        with self._crop_delete_lock:
+            return self._pending_crop_deletes > 0
+
     def delete_event(
         self,
         event_id: int,
@@ -2479,35 +2501,38 @@ class SemanticIndex:
         the event has no scene media left, so a retired observation cannot
         stay searchable.
         """
-        with self._lock, self._connect() as connection:
-            connection.execute("begin immediate")
-            if expected_event is not None and not self._event_matches(connection, expected_event):
-                return 0
-            # An unguarded delete removes every generation. A guarded delete
-            # keeps scene rows unless the caller has already seen that none remain.
-            predicate = "where event_id = ?"
-            if expected_event is not None and not include_observations:
-                predicate += " and observation_id=''"
-            # Read only generation keys, under the same write transaction as
-            # the delete. The loaded generation may switch before we commit.
-            generations = {
-                f"{model}:{preprocessing}" for model, preprocessing in connection.execute(
-                    "select distinct model_fingerprint, preprocessing_fingerprint "
-                    "from semantic_embeddings " + predicate, (int(event_id),),
+        with contextlib.ExitStack() as pending:
+            with self._lock, self._connect() as connection:
+                connection.execute("begin immediate")
+                if expected_event is not None and not self._event_matches(connection, expected_event):
+                    return 0
+                # An unguarded delete removes every generation. A guarded delete
+                # keeps scene rows unless the caller has already seen that none remain.
+                predicate = "where event_id = ?"
+                if expected_event is not None and not include_observations:
+                    predicate += " and observation_id=''"
+                # Read only generation keys, under the same write transaction as
+                # the delete. The loaded generation may switch before we commit.
+                generations = {
+                    f"{model}:{preprocessing}" for model, preprocessing in connection.execute(
+                        "select distinct model_fingerprint, preprocessing_fingerprint "
+                        "from semantic_embeddings " + predicate, (int(event_id),),
+                    )
+                }
+                cursor = connection.execute(
+                    "delete from semantic_embeddings " + predicate,
+                    (int(event_id),),
                 )
-            }
-            cursor = connection.execute(
-                "delete from semantic_embeddings " + predicate,
-                (int(event_id),),
-            )
-            connection.execute("delete from semantic_projection_receipts where event_id=?", (int(event_id),))
-        deleted = max(0, int(cursor.rowcount or 0))
-        if deleted:
-            with self._cache_lock:
-                if self._vector_cache is not None and self._vector_cache.generation in generations:
-                    self._vector_cache.force_rebuild = True
-            self._notify_write_listeners(None, {int(event_id)})
-        return deleted
+                connection.execute("delete from semantic_projection_receipts where event_id=?", (int(event_id),))
+                if cursor.rowcount > 0:
+                    pending.enter_context(self._pending_crop_delete())
+            deleted = max(0, int(cursor.rowcount or 0))
+            if deleted:
+                with self._cache_lock:
+                    if self._vector_cache is not None and self._vector_cache.generation in generations:
+                        self._vector_cache.force_rebuild = True
+                self._notify_write_listeners(None, {int(event_id)})
+            return deleted
 
     def indexed_observation_keys(self, event_id: int, identity: SemanticModelIdentity) -> set[tuple[str, str]]:
         """Observation/image pairs already stored for this event and model generation."""
@@ -2528,27 +2553,30 @@ class SemanticIndex:
     ) -> int:
         """Delete retired observation vectors under the event revision guard."""
         event_id = int(event.get("id") or 0)
-        with self._lock, self._connect() as connection:
-            connection.execute("begin immediate")
-            if not self._event_matches(connection, event):
-                return 0
-            rows = connection.execute(
-                "select id,observation_id,image_path from semantic_embeddings "
-                "where event_id=? and model_fingerprint=? and preprocessing_fingerprint=? "
-                "and observation_id!=''",
-                (event_id, identity.model_fingerprint, identity.preprocessing_fingerprint),
-            ).fetchall()
-            retired = [
-                int(row["id"]) for row in rows
-                if (str(row["observation_id"]), str(row["image_path"])) not in desired
-            ]
-            connection.executemany(
-                "delete from semantic_embeddings where id=?", ((row_id,) for row_id in retired),
-            )
-        if retired:
-            self._record_cache_mutation(identity, [event_id])
-            self._notify_write_listeners(identity, {event_id})
-        return len(retired)
+        with contextlib.ExitStack() as pending:
+            with self._lock, self._connect() as connection:
+                connection.execute("begin immediate")
+                if not self._event_matches(connection, event):
+                    return 0
+                rows = connection.execute(
+                    "select id,observation_id,image_path from semantic_embeddings "
+                    "where event_id=? and model_fingerprint=? and preprocessing_fingerprint=? "
+                    "and observation_id!=''",
+                    (event_id, identity.model_fingerprint, identity.preprocessing_fingerprint),
+                ).fetchall()
+                retired = [
+                    int(row["id"]) for row in rows
+                    if (str(row["observation_id"]), str(row["image_path"])) not in desired
+                ]
+                connection.executemany(
+                    "delete from semantic_embeddings where id=?", ((row_id,) for row_id in retired),
+                )
+                if retired:
+                    pending.enter_context(self._pending_crop_delete())
+            if retired:
+                self._record_cache_mutation(identity, [event_id])
+                self._notify_write_listeners(identity, {event_id})
+            return len(retired)
 
     def indexed_event_ids(self) -> set[int]:
         """Return event IDs with any semantic evidence, across model generations."""
