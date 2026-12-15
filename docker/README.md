@@ -59,8 +59,8 @@ uses `/var/lib/survng/{config,data,models}` and your media path.
 - go2rtc 1.9.15 at `/usr/local/bin/go2rtc`. The entrypoint starts it before
   SurvNG unless `SURVNG_GO2RTC=0`.
 - `runtime-intel` adds Intel's user-space GPU and media drivers from
-  `ppa:kobuk-team/intel-graphics`: compute runtime 26.40.40196.15, IGC
-  2.42.14, gmmlib 22.10.2, Level Zero 1.34.0, media driver 26.4.1 and oneVPL
+  `ppa:kobuk-team/intel-graphics`: compute runtime 26.44.40734.11, IGC
+  2.43.10, gmmlib 22.10.2, Level Zero 1.34.0, media driver 26.4.3 and oneVPL
   2.17. The kernel driver comes from the host through `/dev/dri`. These
   versions are build arguments; change them together.
 - The user guide, served at `/help`.
