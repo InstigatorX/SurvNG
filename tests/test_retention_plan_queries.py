@@ -537,9 +537,19 @@ def test_snapshot_rollup_cost_and_winners(tmp_path: Path, monkeypatch) -> None:
         ticks += 1
         return 0
 
+    materialized = 0
+
     def measured():
         conn = real()
         conn.set_progress_handler(progress, 100)
+        factory = conn.row_factory
+
+        def counted(cursor, fields):
+            nonlocal materialized
+            materialized += 1
+            return factory(cursor, fields)
+
+        conn.row_factory = counted
         return conn
 
     monkeypatch.setattr(store, "_connect", measured)
@@ -553,6 +563,8 @@ def test_snapshot_rollup_cost_and_winners(tmp_path: Path, monkeypatch) -> None:
         ],
     }
     assert store.snapshot_retention_plan(0) == expected
+    # These positional projections need no per-file named row objects.
+    assert materialized < 10
     # Two streaming projections. Ranking both sources with windows uses
     # over 200 VM instructions per path even with the covering index.
     assert ticks * 100 < n * 80

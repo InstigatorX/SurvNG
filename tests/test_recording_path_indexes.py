@@ -118,6 +118,42 @@ def test_subset_only_normalizes_aliases_for_canonical_candidates(tmp_path: Path,
     assert store.protected_recording_subset(unusual) == expected
 
 
+def test_subset_returns_bounded_results_for_dense_pages(tmp_path: Path, monkeypatch) -> None:
+    store = EventStore(tmp_path)
+    names = [f"clips/{i:04d} '🎥, [1].mp4" for i in range(1000)]
+    candidates = {str(tmp_path / name) for name in names}
+    # Include the first and last positions, a page boundary and a miss in
+    # both pages. Only the candidate spelling can identify a protected file.
+    referenced = [name for i, name in enumerate(names) if i not in (1, 998)]
+    connect = store._connect
+    with connect() as conn:
+        conn.executemany(
+            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
+            [(str(i), name) for i, name in enumerate(referenced)],
+        )
+
+    returned = 0
+
+    def measured():
+        conn = connect()
+        factory = conn.row_factory
+
+        def counted(cursor, fields):
+            nonlocal returned
+            returned += 1
+            return factory(cursor, fields)
+
+        conn.row_factory = counted
+        return conn
+
+    expected = store.protected_recording_paths() & candidates
+    assert expected == {str(tmp_path / name) for name in referenced}
+    monkeypatch.setattr(store, "_connect", measured)
+    assert store.protected_recording_subset(candidates) == expected
+    # Returning every hit takes the interpreter lock for each busy index row.
+    assert returned <= 4
+
+
 def test_subset_stops_after_one_matching_observation(tmp_path: Path, monkeypatch) -> None:
     store = EventStore(tmp_path)
     with store._connect() as conn:

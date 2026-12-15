@@ -75,9 +75,16 @@ def _snapshot_rollup(conn: sqlite3.Connection, cutoff: str) -> list[dict[str, An
     Assets have a path primary key, so each match consumes one event winner.
     A second window sort across both histories is unnecessary.
     """
+    def positional(sql: str) -> sqlite3.Cursor:
+        # These large projections only use tuple unpacking. Leave the
+        # connection's named rows intact for the fallback and other callers.
+        cursor = conn.execute(sql)
+        cursor.row_factory = None
+        return cursor
+
     budget = _SNAPSHOT_PLAN_BYTES
     checked: set[str] = set()
-    for (path,) in conn.execute("select snapshot_path from snapshot_size_migration"):
+    for (path,) in positional("select snapshot_path from snapshot_size_migration"):
         if path is None:
             continue
         budget -= sys.getsizeof(path) + 96
@@ -86,7 +93,7 @@ def _snapshot_rollup(conn: sqlite3.Connection, cutoff: str) -> list[dict[str, An
         checked.add(path)
 
     events: dict[str, tuple[str, int, str, int]] = {}
-    for path, created, event_id, camera, size in conn.execute(
+    for path, created, event_id, camera, size in positional(
         "select snapshot_path, created_at, id, camera_id, snapshot_size_bytes "
         "from events where snapshot_path != '' order by snapshot_path, created_at desc, id desc"
     ):
@@ -126,7 +133,7 @@ def _snapshot_rollup(conn: sqlite3.Connection, cutoff: str) -> list[dict[str, An
             row.expired_size += length
         return True
 
-    for path, created, camera, size in conn.execute(
+    for path, created, camera, size in positional(
         "select snapshot_path, created_at, camera_id, snapshot_size_bytes from scene_snapshot_assets"
     ):
         # The legacy text primary key still permits multiple NULLs. Let
@@ -163,6 +170,30 @@ _RECORDING_ALIAS = """recording_path != '' AND (
     OR instr('/' || recording_path || '/', '/../')
     OR typeof(recording_path) != 'text'
 )"""
+
+
+# A dense expiry page can match every clip. Return one bounded array of
+# positions instead of crossing into Python and decoding each path again.
+# Only fixed ordinal literals enter the SQL. All paths stay bound values.
+_RECORDING_PAGE_MATCHES = (
+    "WITH probe(i,path) AS (VALUES "
+    + ",".join(f"({i},?)" for i in range(_RECORDING_PROBE_PAGE))
+    + f") SELECT json_group_array(i) FROM probe WHERE {_RECORDING_MATCH}"
+)
+
+
+def _matching_recordings(conn: sqlite3.Connection, page: list[str]) -> Iterator[str]:
+    if len(page) == _RECORDING_PROBE_PAGE:
+        positions = conn.execute(_RECORDING_PAGE_MATCHES, page).fetchone()[0]
+        for i in json.loads(positions):
+            yield page[i]
+    else:
+        # Keep the small, frequently empty playback and deletion checks cheap.
+        values = ",".join(["(?)"] * len(page))
+        for (key,) in conn.execute(
+            f"WITH probe(path) AS (VALUES {values}) SELECT path FROM probe WHERE {_RECORDING_MATCH}", page,
+        ):
+            yield key
 
 
 # Is a snapshot still referenced by any durable row? The events index on
@@ -524,15 +555,11 @@ class EventStore(
                 # ranges visited every observation of a heavily used clip.
                 for offset in range(0, len(keys), _RECORDING_PROBE_PAGE):
                     page = keys[offset:offset + _RECORDING_PROBE_PAGE]
-                    values = ",".join(["(?)"] * len(page))
-                    rows = conn.execute(
-                        f"WITH probe(path) AS (VALUES {values}) "
-                        f"SELECT path FROM probe WHERE {_RECORDING_MATCH}", page,
-                    )
+                    rows = _matching_recordings(conn, page)
                     if canonical:
-                        protected.update(key if key.startswith("/") else prefix + key for key, in rows)
+                        protected.update(key if key.startswith("/") else prefix + key for key in rows)
                     else:
-                        protected.update(self._recording_keys((row[0] for row in rows), root, real))
+                        protected.update(self._recording_keys(rows, root, real))
 
             for offset in range(0, len(ordered), _RECORDING_PROBE_PAGE):
                 page = ordered[offset:offset + _RECORDING_PROBE_PAGE]
