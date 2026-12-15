@@ -105,6 +105,39 @@ _RECORDING_ISSUES = Migration(
 )
 
 
+# Invalidate whole UTC days. A row moved by UPDATE or implicitly displaced
+# by REPLACE can affect a different day. SQLite can skip the implicit delete
+# trigger when recursive_triggers is off, so capture conflicts beforehand.
+_STAMP_DAY = """
+    insert into recording_total_days(day,revision)
+    values (cast({row}.end_epoch / 86400 as integer), randomblob(16))
+    on conflict(day) do update set revision=excluded.revision;
+"""
+_DISPLACED_DAYS = """
+    insert into recording_total_days(day,revision)
+    select cast(end_epoch / 86400 as integer), randomblob(16)
+    from recordings where (path=new.path or rowid=new.rowid)
+      and cast(end_epoch / 86400 as integer) != cast(new.end_epoch / 86400 as integer)
+    on conflict(day) do update set revision=excluded.revision;
+"""
+RECORDING_DAY_TRIGGERS = (
+    "create trigger if not exists retention_days_conflict before insert on recordings begin "
+    f"{_DISPLACED_DAYS} end",
+    "create trigger if not exists retention_days_insert after insert on recordings begin "
+    f"{_STAMP_DAY.format(row='new')} end",
+    "create trigger if not exists retention_days_move before update on recordings "
+    "when old.path is not new.path or old.rowid!=new.rowid or "
+    "cast(old.end_epoch / 86400 as integer)!=cast(new.end_epoch / 86400 as integer) begin "
+    f"{_DISPLACED_DAYS} {_STAMP_DAY.format(row='old')} end",
+    "create trigger if not exists retention_days_update after update on recordings "
+    "when old.path is not new.path or old.rowid!=new.rowid or old.size_bytes!=new.size_bytes "
+    "or old.camera_id!=new.camera_id or old.source!=new.source "
+    "or cast(old.end_epoch / 86400 as integer)!=cast(new.end_epoch / 86400 as integer) begin "
+    f"{_STAMP_DAY.format(row='new')} end",
+    f"create trigger if not exists retention_days_delete before delete on recordings begin "
+    f"{_STAMP_DAY.format(row='old')} end",
+)
+
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
     "main": (
         _baseline(
@@ -150,7 +183,10 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
          "end_epoch playable health_error validated stream_fingerprint fingerprint_checked "
          "playback_duration_seconds location_id"),
         ("recording_index_metadata", "key value"),
-    ),),
+    ), Migration("track recording total revisions by day", sql=(
+        "create table if not exists recording_total_days(day integer primary key, revision blob not null)",
+        *RECORDING_DAY_TRIGGERS,
+    ))),
     "exports": (_baseline(
         ("media_exports", "id kind camera_id source start_epoch end_epoch options_json status phase progress "
          "output_path output_name size_bytes error created_at started_at finished_at expires_at "
@@ -227,6 +263,7 @@ _ADOPTED_REQUIREMENTS = {
         ("survng_metadata", "key value"),
     ),
     ("main", 5): (("recording_attachment_issues", "event_id acquired_id scene_id attempted_path reason"),),
+    ("recordings", 2): (("recording_total_days", "day revision"),),
     ("speech", 1): (("speech_metadata", "key value"),),
     ("telemetry", 1): (("telemetry_metadata", "key value"),),
 }
@@ -265,6 +302,28 @@ def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: i
         if repair and missing <= {(table, field) for table, field, _ in repair.additions}:
             raise _IncompleteRestore(message)
         raise SchemaMigrationError(message)
+    if database == "recordings" and version >= 2:
+        _validate_revision_table(conn, "recording_total_days", "day")
+        triggers = dict(conn.execute(
+            "select name,sql from main.sqlite_schema where type='trigger' and tbl_name='recordings'"
+        ))
+        for ddl in RECORDING_DAY_TRIGGERS:
+            expected = ddl.replace("create trigger if not exists", "CREATE TRIGGER")
+            if expected not in triggers.values():
+                raise SchemaMigrationError("recordings: invalid retention revision triggers")
+
+
+def _validate_revision_table(conn: sqlite3.Connection, table: str, key: str) -> None:
+    # A text key misses integer lookups. A non-unique key breaks upserts.
+    # Require our own layout, including INTEGER PRIMARY KEY rowid semantics.
+    row = conn.execute(
+        "select sql from main.sqlite_schema where type='table' and name=?", (table,),
+    ).fetchone()
+    expected = f"create table {table}({key} integer primary key, revision blob not null)"
+    if not row or str(row[0]).lower() != expected or conn.execute(
+        f"pragma main.index_list({table})"
+    ).fetchone():
+        raise SchemaMigrationError(f"incompatible revision table: {table}")
 
 
 def preflight_owner_schema(conn: sqlite3.Connection, database: str) -> None:

@@ -90,6 +90,73 @@ def test_subset_preserves_path_aliases_and_seeks_past_history(tmp_path: Path, mo
     assert ticks < 100, ticks
 
 
+def test_subset_stops_after_one_matching_observation(tmp_path: Path, monkeypatch) -> None:
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
+            ((str(i), "shared.mp4") for i in range(6000)),
+        )
+
+    ticks = 0
+    connect = store._connect
+
+    def tick():
+        nonlocal ticks
+        ticks += 1
+        return 0
+
+    def measured():
+        conn = connect()
+        conn.set_progress_handler(tick, 100)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", measured)
+    shared = str(tmp_path / "shared.mp4")
+    assert store.protected_recording_subset({shared, str(tmp_path / "free.mp4")}) == {shared}
+    # Membership should cost a few index seeks, regardless of the number
+    # of observations that refer to the same clip.
+    assert ticks < 100, ticks
+
+
+def test_subset_keeps_one_snapshot_across_mixed_recording_pages(tmp_path: Path, monkeypatch) -> None:
+    store = EventStore(tmp_path)
+    paths = [f"{i:04d}.mp4" for i in range(1200)]
+    moved = str(tmp_path / "late.mp4")
+    candidates = {str(tmp_path / name) for name in paths} | {moved}
+    connect = store._connect
+    with connect() as conn:
+        conn.executemany(
+            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
+            ((str(i), str(tmp_path / name) if i % 2 else name) for i, name in enumerate(paths)),
+        )
+
+    probes = []
+    with connect() as writer:
+        def trace(sql):
+            if "recording_path" in sql and "_recording_aliases" not in sql:
+                probes.append(sql)
+                if len(probes) == 2:
+                    writer.execute("update acquired_observations set recording_path=?", (moved,))
+                    writer.commit()
+
+        def measured():
+            conn = connect()
+            conn.set_trace_callback(trace)
+            return conn
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_connect", measured)
+            result = store.protected_recording_subset(candidates)
+    assert len(probes) >= 2
+    assert result == candidates - {moved}
+    assert store.protected_recording_subset(candidates) == {moved}
+    with connect() as conn:
+        plan = [row[3] for row in conn.execute("explain query plan " + probes[0])]
+    for index in ("idx_events_recording_retention", "scene_observation_recording", "acquired_observation_recording"):
+        assert any("SEARCH" in step and f"COVERING INDEX {index}" in step for step in plan), plan
+
+
 def test_readers_exclude_other_owners_but_not_unrelated_files(tmp_path: Path) -> None:
     from survng.app.recording_ownership import RecordingLocks
 

@@ -251,20 +251,20 @@ class RecordingIndexMixin:
                         updates.append((str(candidate), old_path))
                 if not updates:
                     continue
-                before = connection.total_changes
                 # A target may already exist when two old roots indexed the
                 # same segment. Preserve that row, then discard the duplicate
                 # source path. Processing bounded batches avoids a multi-
                 # million-entry Python set during a real mount migration.
-                connection.executemany(
+                renamed = connection.executemany(
                     "UPDATE OR IGNORE recordings SET path = ? WHERE path = ?",
                     updates,
-                )
-                connection.executemany(
+                ).rowcount
+                discarded = connection.executemany(
                     "DELETE FROM recordings WHERE path = ?",
                     [(old_path,) for _new_path, old_path in updates],
-                )
-                changed += connection.total_changes - before
+                ).rowcount
+                # total_changes also counts cache invalidations by triggers.
+                changed += renamed + discarded
                 connection.commit()
             connection.execute(
                 """

@@ -66,6 +66,50 @@ def test_each_store_adopts_its_database_once(tmp_path):
     assert histories() == before
 
 
+@pytest.mark.parametrize("database,previous,table", [
+    ("recordings", 1, "recording_total_days"),
+])
+def test_adopt_cache_markers_without_rewriting_history(tmp_path, monkeypatch, database, previous, table):
+    with monkeypatch.context() as setup:
+        setup.setitem(MIGRATIONS, database, MIGRATIONS[database][:previous])
+        store = EventStore(tmp_path)
+        owner = RecordingIndexMixin()
+        owner.index_path = tmp_path / "recordings.sqlite3"
+        owner.recordings_dir = tmp_path / "recordings"
+        owner._init_recording_index()
+        store.add_event("gate", "motion", recording_path="a.mp4")
+    path = store.db_path if database == "main" else owner.index_path
+    with closing(sqlite3.connect(path)) as conn:
+        if database == "recordings":
+            conn.execute("insert into recordings(path,camera_id,source,name,size_bytes,modified_at,"
+                         "start_epoch,duration_seconds,end_epoch) values ('a','a','main','a',5,1,0,1,1)")
+        conn.commit()
+        history = _history(conn)
+        assert len(history) == previous
+        # Make DDL fail. The version and history must stay at the deployed state.
+        conn.execute(f"create table {table}(bogus text)")
+        with pytest.raises((sqlite3.OperationalError, SchemaMigrationError)):
+            migrate_schema(conn, database)
+        assert _history(conn) == history
+        assert conn.execute("pragma user_version").fetchone()[0] == previous
+        conn.execute(f"drop table {table}")
+        key = "day" if database == "recordings" else "block"
+        for declaration in ("text primary key", "integer", "integer primary key desc"):
+            conn.execute(f"create table {table}({key} {declaration}, revision blob not null)")
+            with pytest.raises(SchemaMigrationError, match=table):
+                migrate_schema(conn, database)
+            assert _history(conn) == history
+            assert conn.execute("pragma user_version").fetchone()[0] == previous
+            conn.execute(f"drop table {table}")
+        migrate_schema(conn, database)
+        assert preflight_schema(conn, database) == previous + 1
+        assert _history(conn)[:-1] == history
+        assert conn.execute(f"select count(*) from {table}").fetchone()[0] == 0
+        source = "events" if database == "main" else "recordings"
+        assert conn.execute(f"select count(*) from {source}").fetchone()[0] == 1
+        assert conn.execute("pragma quick_check").fetchone() == ("ok",)
+
+
 @pytest.mark.parametrize("missing", ["hint_score", "hint_class", "both", "neither"])
 def test_adopt_untracked_v21_and_preserve_partial_classifier_data(tmp_path, missing):
     store = EventStore(tmp_path)

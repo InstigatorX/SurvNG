@@ -19,6 +19,7 @@ from threading import Thread
 
 from .config import CameraConfig, RecordingRetentionConfig
 from .media_storage import MediaStorageRegistry, path_presence
+from .recording_totals import RecordingTotals
 
 if TYPE_CHECKING:
     from .recording_ownership import RecordingLocks
@@ -46,6 +47,8 @@ _IDENTITY_COLUMNS = (
 _SAME_RECORDING = " AND ".join(f"{column} = ?" for column in _IDENTITY_COLUMNS)
 _MAX_PROTECTION_PAGE_SIZE = 1024
 _SMALL_EXPIRY_LIMIT = 4096
+# Cap the temporary path set (including its SQLite rows and aliases).
+_MAX_EXPIRY_PROBES = 150_000
 # Match storage repair: a low-space, full, or read-only location can still prove
 # a file is gone. Offline, unmounted, or unavailable locations cannot. Low space
 # is the state that triggers pressure cleanup, so it must not block deletion.
@@ -117,6 +120,7 @@ class RecordingRetentionService:
         self.storage_dir = storage_dir.resolve()
         self.recordings_dir = recordings_dir.resolve()
         self.connection_factory = connection_factory
+        self._totals = RecordingTotals()
         self.config = config
         self.protected_paths_provider = protected_paths_provider if protected_paths_provider is not None else set
         self.protected_subset_provider = protected_subset_provider
@@ -312,11 +316,40 @@ class RecordingRetentionService:
 
     @staticmethod
     def _group_totals(connection: sqlite3.Connection) -> tuple[list[sqlite3.Row], str]:
-        """Discover streams and aggregate their usage in one covering scan."""
+        """Seek past duplicate stream keys on the caller's read snapshot."""
         hint = f"INDEXED BY {RETENTION_TOTALS_INDEX}"
+        first = f"SELECT camera_id, source FROM recordings {hint}"
+        order = " ORDER BY camera_id, source LIMIT 1"
         try:
-            return connection.execute(GROUP_TOTALS_SQL.format(hint=hint)).fetchall(), hint
+            stream = connection.execute(first + order).fetchone()
+            groups: list[sqlite3.Row] = []
+            while stream is not None:
+                # Only size needs a full pass. Both timestamp extrema are
+                # endpoints, but in different indexes (overlapping segments).
+                camera, source = stream
+                groups.append(connection.execute(
+                    f"""
+                    SELECT :cam AS camera_id, :src AS source, count(*) AS file_count,
+                           coalesce(sum(size_bytes), 0) AS bytes,
+                           (SELECT min(start_epoch) FROM recordings INDEXED BY recordings_range
+                            WHERE camera_id=:cam AND source=:src) AS oldest,
+                           (SELECT max(end_epoch) FROM recordings {hint}
+                            WHERE camera_id=:cam AND source=:src) AS newest
+                    FROM recordings {hint} WHERE camera_id=:cam AND source=:src
+                    """,
+                    {"cam": camera, "src": source},
+                ).fetchone())
+                stream = connection.execute(
+                    first + " WHERE camera_id=? AND source>?" + order, (camera, source),
+                ).fetchone()
+                if stream is None:
+                    stream = connection.execute(
+                        first + " WHERE camera_id>?" + order, (camera,),
+                    ).fetchone()
+            return groups, hint
         except sqlite3.OperationalError as error:
+            if "no such index: recordings_range" in str(error):
+                return connection.execute(GROUP_TOTALS_SQL.format(hint=hint)).fetchall(), hint
             if "no such index" not in str(error):
                 raise
             global _TOTALS_INDEX_WARNED
@@ -349,38 +382,29 @@ class RecordingRetentionService:
                 counts[key] = count + 1, total + size
         return counts
 
+    @staticmethod
+    def _expired_by_rowid(connection: sqlite3.Connection, hint: str) -> sqlite3.Cursor:
+        # Sort narrow rowids before reading interleaved streams' table pages.
+        return connection.execute(
+            "SELECT r.path, r.camera_id, r.source, r.size_bytes "
+            "FROM recordings AS r NOT INDEXED WHERE r.rowid IN ("
+            "SELECT e.rowid FROM retention_policy AS p "
+            f"CROSS JOIN recordings AS e {hint} "
+            "WHERE e.camera_id=p.camera_id AND e.source=p.source AND e.end_epoch<p.cutoff)"
+        )
+
     def _protected_expired(
         self, connection: sqlite3.Connection, hint: str, expired_count: int,
     ) -> dict[tuple[str, str], tuple[int, int]]:
-        """Read paths from the smaller side of the expiry/protection intersection."""
+        """Stream a large backlog against the complete reference set."""
         if not expired_count:
             return {}
-        if self.protected_subset_provider is not None and expired_count <= _SMALL_EXPIRY_LIMIT:
-            # Stay on the same recording snapshot as the usage/expiry totals.
-            rows = connection.execute(
-                f"SELECT r.path, r.camera_id, r.source, r.size_bytes "
-                f"FROM retention_policy AS p CROSS JOIN recordings AS r {hint} "
-                "WHERE r.camera_id=p.camera_id AND r.source=p.source AND r.end_epoch<p.cutoff"
-            ).fetchall()
-            protected = self.protected_subset_provider({row["path"] for row in rows})
-            if protected is not None:
-                return self._count_protected_rows(rows, protected)
         paths = self._normalized_protected_paths()
         if not paths:
             return {}
         if expired_count <= len(paths):
             if hint and expired_count > _SMALL_EXPIRY_LIMIT:
-                # Collect just rowids from the covering index. Seeking paths
-                # in rowid order avoids rereading table pages for each stream.
-                # Count on the fly so a GROUP BY need not sort the matches.
-                rows_by_id = connection.execute(
-                    "SELECT r.path, r.camera_id, r.source, r.size_bytes "
-                    "FROM recordings AS r NOT INDEXED WHERE r.rowid IN ("
-                    "SELECT e.rowid FROM retention_policy AS p "
-                    f"CROSS JOIN recordings AS e {hint} "
-                    "WHERE e.camera_id=p.camera_id AND e.source=p.source AND e.end_epoch<p.cutoff)"
-                )
-                return self._count_protected_rows(rows_by_id, paths)
+                return self._count_protected_rows(self._expired_by_rowid(connection, hint), paths)
             self._register_protection_function(connection, paths)
             sql = EXPIRED_TOTALS_SQL.format(
                 hint=hint, protection="AND survng_path_protected(r.path) = 1",
@@ -419,13 +443,19 @@ class RecordingRetentionService:
         total_bytes = sum(item["total_bytes"] for item in capacity_groups)
         free_bytes = sum(item["free_bytes"] for item in capacity_groups)
         used_bytes = max(0, total_bytes - free_bytes)
+        prepared = self._totals.prepare(self.connection_factory, self._stop.is_set)
         with self.connection_factory() as connection:
             connection.set_progress_handler(lambda: int(self._stop.is_set()), 10_000)
             # SELECT alone does not open a transaction in sqlite3's legacy mode.
             # Keep totals and both expiry queries on the same recording snapshot.
             if not connection.in_transaction:
                 connection.execute("BEGIN")
-            groups, hint = self._group_totals(connection)
+            cached = self._totals.finish(connection, prepared)
+            groups: Sequence[Any]
+            if cached is None:
+                groups, hint = self._group_totals(connection)
+            else:
+                groups, hint = cached, f"INDEXED BY {RETENTION_TOTALS_INDEX}"
             # Only streams with a known retention policy may enter cleanup.
             groups = [row for row in groups if row["source"] in ("main", "live")]
             connection.execute(
@@ -459,67 +489,87 @@ class RecordingRetentionService:
             expired = self._expiry_counts(
                 connection, EXPIRED_TOTALS_SQL.format(hint=hint, protection=""),
             )
-            protected = self._protected_expired(
-                connection, hint, sum(count for count, _ in expired.values()),
+            due = sum(count for count, _ in expired.values())
+            lookup = self.protected_subset_provider
+            prefix = None
+            # When only a small fraction of the archive is expired, indexed
+            # membership probes avoid reading the rest of the incident history.
+            sparse = due * 4 <= sum(row["file_count"] for row in groups)
+            if lookup is not None and due and (due <= _SMALL_EXPIRY_LIMIT or (
+                hint and sparse and due <= _MAX_EXPIRY_PROBES
+            )):
+                prefix = self._expired_by_rowid(connection, hint).fetchall()
+            else:
+                protected = self._protected_expired(connection, hint, due)
+
+        if prefix is not None:
+            # All recording values now come from the same materialized
+            # snapshot. Release its WAL reader before opening the main one.
+            # The provider must see the whole set in one call: a reference
+            # can move between pages. A declined lookup requires full history.
+            assert lookup is not None
+            matches = lookup({row["path"] for row in prefix})
+            protected = self._count_protected_rows(
+                prefix, self._normalized_protected_paths() if matches is None else matches,
             )
 
-            totals: dict[str, int | float | None] = {
-                "file_count": 0,
-                "bytes": 0,
-                "oldest": None,
-                "newest": None,
+        totals: dict[str, int | float | None] = {
+            "file_count": 0,
+            "bytes": 0,
+            "oldest": None,
+            "newest": None,
+        }
+        per_camera: list[dict[str, Any]] = []
+        expired_count = 0
+        expired_bytes = 0
+        protected_expired_count = 0
+        protected_expired_bytes = 0
+        for row in groups:
+            camera_id = str(row["camera_id"])
+            source = str(row["source"])
+            key = (camera_id, source)
+            retention_days = retention_days_by_group[key]
+            group_protected_expired_files, group_protected_expired_bytes = protected.get(key, (0, 0))
+            group_expired_files, group_expired_bytes = expired.get(key, (0, 0))
+            eligible_expired_files = group_expired_files - group_protected_expired_files
+            eligible_expired_bytes = group_expired_bytes - group_protected_expired_bytes
+            group_bytes = int(row["bytes"] or 0)
+            oldest = _optional_float(row["oldest"])
+            newest = _optional_float(row["newest"])
+            totals["file_count"] = int(totals["file_count"] or 0) + int(
+                row["file_count"] or 0
+            )
+            totals["bytes"] = int(totals["bytes"] or 0) + group_bytes
+            totals["oldest"] = (
+                oldest
+                if totals["oldest"] is None
+                else min(float(totals["oldest"]), oldest or float(totals["oldest"]))
+            )
+            totals["newest"] = (
+                newest
+                if totals["newest"] is None
+                else max(float(totals["newest"]), newest or float(totals["newest"]))
+            )
+            span = max(1.0, (newest or now) - (oldest or now))
+            bytes_per_day = group_bytes / span * SECONDS_PER_DAY
+            item = {
+                "camera_id": camera_id,
+                "source": source,
+                "file_count": int(row["file_count"] or 0),
+                "bytes": group_bytes,
+                "bytes_per_day": round(bytes_per_day),
+                "retention_days": retention_days,
+                "projected_bytes": round(bytes_per_day * retention_days),
+                "expired_files": eligible_expired_files,
+                "expired_bytes": eligible_expired_bytes,
+                "protected_expired_files": group_protected_expired_files,
+                "protected_expired_bytes": group_protected_expired_bytes,
             }
-            per_camera: list[dict[str, Any]] = []
-            expired_count = 0
-            expired_bytes = 0
-            protected_expired_count = 0
-            protected_expired_bytes = 0
-            for row in groups:
-                camera_id = str(row["camera_id"])
-                source = str(row["source"])
-                key = (camera_id, source)
-                retention_days = retention_days_by_group[key]
-                group_protected_expired_files, group_protected_expired_bytes = protected.get(key, (0, 0))
-                group_expired_files, group_expired_bytes = expired.get(key, (0, 0))
-                eligible_expired_files = group_expired_files - group_protected_expired_files
-                eligible_expired_bytes = group_expired_bytes - group_protected_expired_bytes
-                group_bytes = int(row["bytes"] or 0)
-                oldest = _optional_float(row["oldest"])
-                newest = _optional_float(row["newest"])
-                totals["file_count"] = int(totals["file_count"] or 0) + int(
-                    row["file_count"] or 0
-                )
-                totals["bytes"] = int(totals["bytes"] or 0) + group_bytes
-                totals["oldest"] = (
-                    oldest
-                    if totals["oldest"] is None
-                    else min(float(totals["oldest"]), oldest or float(totals["oldest"]))
-                )
-                totals["newest"] = (
-                    newest
-                    if totals["newest"] is None
-                    else max(float(totals["newest"]), newest or float(totals["newest"]))
-                )
-                span = max(1.0, (newest or now) - (oldest or now))
-                bytes_per_day = group_bytes / span * SECONDS_PER_DAY
-                item = {
-                    "camera_id": camera_id,
-                    "source": source,
-                    "file_count": int(row["file_count"] or 0),
-                    "bytes": group_bytes,
-                    "bytes_per_day": round(bytes_per_day),
-                    "retention_days": retention_days,
-                    "projected_bytes": round(bytes_per_day * retention_days),
-                    "expired_files": eligible_expired_files,
-                    "expired_bytes": eligible_expired_bytes,
-                    "protected_expired_files": group_protected_expired_files,
-                    "protected_expired_bytes": group_protected_expired_bytes,
-                }
-                expired_count += item["expired_files"]
-                expired_bytes += item["expired_bytes"]
-                protected_expired_count += item["protected_expired_files"]
-                protected_expired_bytes += item["protected_expired_bytes"]
-                per_camera.append(item)
+            expired_count += item["expired_files"]
+            expired_bytes += item["expired_bytes"]
+            protected_expired_count += item["protected_expired_files"]
+            protected_expired_bytes += item["protected_expired_bytes"]
+            per_camera.append(item)
 
         indexed_bytes = int(totals["bytes"] or 0)
         storage_limit_bytes = round(config.storage_limit_tb * TIB)

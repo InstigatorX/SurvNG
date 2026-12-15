@@ -88,6 +88,152 @@ def test_recording_totals_come_from_the_covering_index(tmp_path: Path) -> None:
     assert "recordings_retention_expiry" not in indexes  # superseded by the covering index
 
 
+def test_totals_seek_stream_boundaries_and_preserve_extrema(tmp_path: Path) -> None:
+    path = _recording_index(tmp_path)
+    # The earliest start need not have the earliest end. Include a skewed
+    # stream and keys that would be lost by a nonempty initial seek.
+    with _connect(path)() as conn:
+        conn.executemany(
+            "insert into recordings(path, camera_id, source, name, size_bytes, "
+            "modified_at, start_epoch, duration_seconds, end_epoch) "
+            "values (?, ?, ?, 'clip', ?, 0, ?, 1, ?)",
+            [
+                ("long", "a", "live", 11, -10, 50000),
+                ("empty", "", "main", 12, 12, 13),
+                ("unknown", "a", "other", 13, 0, 1),
+                ("short", "z", "live", 7, 4, 5),
+                *((str(i), "a", "live", 3, i, i + 1) for i in range(10000)),
+            ],
+        )
+        expected = [tuple(r) for r in conn.execute(GROUP_TOTALS_SQL.format(hint=""))]
+        steps = 0
+
+        def tick() -> int:
+            nonlocal steps
+            steps += 100
+            return 0
+
+        conn.set_progress_handler(tick, 100)
+        groups, hint = RecordingRetentionService._group_totals(conn)
+        conn.set_progress_handler(None, 0)
+        assert [tuple(row) for row in groups] == expected
+        assert RETENTION_TOTALS_INDEX in hint
+        # Leave room for VM differences. The old grouped min/max scan takes
+        # about 200k instructions for this fixture.
+        assert steps < 120_000
+        conn.execute("drop index recordings_range")
+        fallback, _ = RecordingRetentionService._group_totals(conn)
+        assert [tuple(row) for row in fallback] == expected
+
+
+def test_daily_totals_reuse_and_recheck_retired_buckets(tmp_path: Path) -> None:
+    path = _recording_index(tmp_path)
+    _insert_clips(path, [(str(i), "gate", i, i + 1, "default") for i in range(40_000)])
+    ticks = 0
+
+    def measure():
+        nonlocal ticks
+        ticks += 1
+        return 0
+
+    class Measured(sqlite3.Connection):
+        def set_progress_handler(self, callback, interval):
+            # Keep the counter active when the planner installs cancellation.
+            super().set_progress_handler(lambda: measure() or (callback and callback()), 100)
+
+    def connect():
+        c = sqlite3.connect(path, factory=Measured)
+        c.row_factory = sqlite3.Row
+        c.set_progress_handler(lambda: 0, 100)
+        return c
+
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", connect, RecordingRetentionConfig(main_days=7),
+    )
+
+    def totals():
+        plan = service.plan(now_epoch=4 * DAY)["indexed"]
+        return plan["file_count"], plan["bytes"]
+
+    assert totals() == (40000, 40000)
+    first = ticks
+    ticks = 0
+    assert totals() == (40000, 40000)
+    assert ticks < first // 5
+    with sqlite3.connect(path) as writer:
+        writer.execute("update recordings set size_bytes=20, end_epoch=? where path='1'", (DAY,))
+        writer.execute("delete from recordings where path='2'")
+    assert totals() == (39999, 40018)
+    with sqlite3.connect(path) as writer:
+        # REPLACE does not fire a delete trigger for the conflicting path.
+        writer.execute("pragma recursive_triggers=off")
+        writer.execute("insert or replace into recordings(path,camera_id,source,name,size_bytes,modified_at,"
+                       "start_epoch,duration_seconds,end_epoch) values ('3','yard','main','x',10,0,0,1,?)",
+                       (2 * DAY,))
+    assert totals() == (39999, 40027)
+    with sqlite3.connect(path) as writer:
+        writer.execute("update or replace recordings set path='4' where path='3'")
+    assert totals() == (39998, 40026)
+
+
+def test_changed_day_is_reread_with_expiry_and_a_new_stream(tmp_path: Path) -> None:
+    path = _recording_index(tmp_path)
+    _insert_clips(path, [("one", "gate", 0, 5, "default"), ("two", "gate", 5, 10, "default")])
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(path), RecordingRetentionConfig(main_days=7),
+    )
+    prepare = service._totals.prepare
+
+    def concurrent(connect, stopping):
+        ready = prepare(connect, stopping)
+        assert ready is not None
+        with sqlite3.connect(path, timeout=0) as writer:
+            writer.execute("update recordings set size_bytes=9 where path='one'")
+            writer.execute("update recordings set camera_id='yard',end_epoch=? where path='two'", (9 * DAY,))
+        return ready
+
+    service._totals.prepare = concurrent
+    plan = service.plan(now_epoch=10 * DAY)
+    assert [(r["camera_id"], r["bytes"], r["expired_bytes"]) for r in plan["per_camera"]] == [
+        ("gate", 9, 9), ("yard", 1, 0),
+    ]
+
+
+def test_drop_revision_trigger_falls_back_to_uncached_totals(tmp_path: Path) -> None:
+    path = _recording_index(tmp_path)
+    _insert_clips(path, [("one", "gate", 0, 5, "default")])
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(path), RecordingRetentionConfig(),
+    )
+    assert service.plan()["indexed"]["bytes"] == 1
+    with sqlite3.connect(path) as writer:
+        definition = writer.execute(
+            "select sql from sqlite_schema where name='retention_days_update'"
+        ).fetchone()[0]
+        writer.execute("drop trigger retention_days_update")
+        writer.execute("update recordings set size_bytes=9")
+    assert service.plan()["indexed"]["bytes"] == 9
+    with sqlite3.connect(path) as writer:
+        writer.execute(definition)
+    assert service.plan()["indexed"]["bytes"] == 9
+
+
+def test_totals_do_not_rewrite_markers_on_rescan(tmp_path: Path) -> None:
+    path = _recording_index(tmp_path)
+    _insert_clips(path, [("one", "gate", 0, 5, "default")])
+    with sqlite3.connect(path) as conn:
+        before = conn.total_changes
+        conn.execute(
+            "insert into recordings(path,camera_id,source,name,size_bytes,modified_at,"
+            "start_epoch,duration_seconds,end_epoch) values ('one','gate','main','clip',1,1,0,5,5) "
+            "on conflict(path) do update set size_bytes=excluded.size_bytes,"
+            "modified_at=excluded.modified_at,end_epoch=excluded.end_epoch"
+        )
+        assert conn.total_changes - before == 1
+        conn.execute("update recordings set size_bytes=20 where path='one'")
+        assert conn.total_changes - before == 3
+
+
 def test_recording_plan_splits_expired_segments_by_protection(tmp_path: Path) -> None:
     path = _recording_index(tmp_path)
     now = time.time()
@@ -136,6 +282,43 @@ def test_recording_plan_splits_expired_segments_by_protection(tmp_path: Path) ->
     assert groups[("gate", "live")]["protected_expired_bytes"] == 1600
     assert (groups[("yard", "main")]["expired_files"], groups[("yard", "main")]["expired_bytes"]) == (1, 3200)
     assert groups[("yard", "main")]["protected_expired_files"] == 0  # protected but not expired
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_plan_checks_a_sparse_expired_prefix_after_releasing_index(tmp_path: Path, fallback: bool) -> None:
+    path = _recording_index(tmp_path)
+    clips = [str(tmp_path / f"{i}.mp4") for i in range(5000)]
+    _insert_clips(path, [(clip, "gate", 0, 1, "default") for clip in clips])
+    with sqlite3.connect(path) as conn:
+        conn.executemany(
+            "insert into recordings(path,camera_id,source,name,size_bytes,modified_at,"
+            "start_epoch,duration_seconds,end_epoch) values (?,'gate','main','clip',1,0,?,1,?)",
+            ((f"new-{i}", 2_000_000, 2_000_001) for i in range(20000)),
+        )
+    opened = []
+
+    def connect():
+        connection = _connect(path)()
+        opened.append(connection)
+        return connection
+
+    def subset(paths):
+        assert paths == set(clips)
+        assert all(not conn.in_transaction for conn in opened)
+        with sqlite3.connect(path, timeout=0) as writer:
+            writer.execute("delete from recordings where path=?", (clips[0],))
+        return None if fallback else {clips[0]}
+
+    full = Mock(return_value={clips[0]})
+    probe = Mock(side_effect=subset)
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", connect, RecordingRetentionConfig(main_days=7),
+        protected_paths_provider=full, protected_subset_provider=probe,
+    )
+    group, = service.plan(now_epoch=2_000_000)["per_camera"]
+    assert (group["file_count"], group["expired_files"], group["protected_expired_files"]) == (25000, 4999, 1)
+    assert probe.call_count == 1
+    assert full.call_count == int(fallback)
 
 
 def test_protected_expiry_reads_interleaved_segments_by_rowid(tmp_path: Path) -> None:

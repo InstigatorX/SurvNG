@@ -54,6 +54,11 @@ LOGGER = logging.getLogger(__name__)
 # Normal references can be probed by exact absolute or storage-relative path.
 # Keep a sparse index of legacy spellings that require lexical normalization.
 _RECORDING_TABLES = ("events", "scene_observations", "acquired_observations")
+_RECORDING_PROBE_PAGE = 500
+_RECORDING_MATCH = " OR ".join(
+    f"EXISTS (SELECT 1 FROM {table} WHERE recording_path != '' AND recording_path = probe.path)"
+    for table in _RECORDING_TABLES
+)
 _RECORDING_ALIAS = """recording_path != '' AND (
     instr(recording_path, '//') OR substr(recording_path, -1) = '/'
     OR instr('/' || recording_path || '/', '/./')
@@ -390,15 +395,12 @@ class EventStore(
         if os.sep != "/" or self.storage_dir == Path(".") or root == "/" or real == "/":
             # Home expansion under the working directory is not invertible.
             return None
-        probes = set(candidates)
-        for path in candidates:
-            if path.startswith(root + "/"):
-                probes.add(path[len(root) + 1:])
-            if path.startswith(real + "/"):
-                suffix = path[len(real) + 1:]
-                probes.update((suffix, os.path.join(root, suffix)))
-        keys = list(probes)
-        found: set[str] = set()
+        # Sort before opening the read snapshot. Adjacent probes then reuse
+        # index pages even for a large expiry set spanning many cameras.
+        ordered = sorted(candidates)
+        prefix = root + "/"
+        real_prefix = real + "/"
+        legacy: set[str] = set()
         with self._connect() as conn:
             conn.execute("BEGIN")
             for table in _RECORDING_TABLES:
@@ -410,15 +412,40 @@ class EventStore(
                 ).fetchall()
                 if len(aliases) > 128:
                     return None
-                found.update(str(row[0]) for row in aliases)
-                for offset in range(0, len(keys), 500):
-                    page = keys[offset:offset + 500]
-                    marks = ",".join("?" for _ in page)
-                    found.update(str(row[0]) for row in conn.execute(
-                        f"SELECT DISTINCT recording_path FROM {table} "
-                        f"WHERE recording_path != '' AND recording_path IN ({marks})", page,
-                    ))
-        return self._recording_keys(found, root, real) & candidates
+                legacy.update(str(row[0]) for row in aliases)
+            protected = self._recording_keys(legacy, root, real)
+
+            def probe(keys: list[str]) -> None:
+                # One reference is enough. DISTINCT over matching index
+                # ranges visited every observation of a heavily used clip.
+                for offset in range(0, len(keys), _RECORDING_PROBE_PAGE):
+                    page = keys[offset:offset + _RECORDING_PROBE_PAGE]
+                    values = ",".join(["(?)"] * len(page))
+                    rows = conn.execute(
+                        f"WITH probe(path) AS (VALUES {values}) "
+                        f"SELECT path FROM probe WHERE {_RECORDING_MATCH}", page,
+                    )
+                    protected.update(self._recording_keys((row[0] for row in rows), root, real))
+
+            for offset in range(0, len(ordered), _RECORDING_PROBE_PAGE):
+                page = ordered[offset:offset + _RECORDING_PROBE_PAGE]
+                relative = [path[len(prefix):] for path in page if path.startswith(prefix)]
+                if root == real:
+                    # Try the portable spelling first. A hit already protects
+                    # the absolute key, so probe only the remaining paths.
+                    probe(relative)
+                    probe([path for path in page if path not in protected])
+                else:
+                    # A configured root can itself be a symlink. Retain all
+                    # spellings, including overlapping root prefixes.
+                    keys = set(page)
+                    keys.update(relative)
+                    for path in page:
+                        if path.startswith(real_prefix):
+                            suffix = path[len(real_prefix):]
+                            keys.update((suffix, os.path.join(root, suffix)))
+                    probe(sorted(keys))
+        return protected & candidates
 
     def _recording_keys(
         self, paths: Iterable[str], configured_root: str, resolved_root: str,

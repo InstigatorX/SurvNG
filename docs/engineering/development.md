@@ -37,6 +37,12 @@ Version 5 adds `recording_attachment_issues` to the main store. Each incident or
 observation retains at most one refused recording link. Deleting the owner
 removes that entry. The migration leaves existing evidence unchanged.
 
+Recording index version 2 records changes to the days in which segments
+end. The marker table starts empty. No historical scan runs
+inside the migration. A planner can reuse a day's file count and byte sum
+only after validating its marker on the snapshot used for expiry. Reference
+checks and media ownership stay independent of those counts.
+
 Stop all older writers before upgrading. All local managers must use the same
 persistent `.recording-ownership.lock` alongside volume identity metadata
 (or the storage root for standalone stores). Keep that file in place. Linux
@@ -44,7 +50,7 @@ uses nonblocking open-file-description locks on supported 64-bit hosts.
 Other POSIX builds use a coarser file lock. Never mix the two implementations
 or share media with a writer outside this protocol.
 
-Older binaries reject version 5. Before rollout, drain recording journals and
+Older binaries reject newer versions, including recording index version 2. Before rollout, drain recording journals and
 verify a recoverable, consistent backup of the databases, sidecars, identities
 and matching media. A downgrade requires restoring that set while stopped.
 The legacy speech and telemetry metadata counters stay at 4.
