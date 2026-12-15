@@ -498,6 +498,12 @@ class EventStore(
         ordered = sorted(candidates)
         prefix = root + "/"
         real_prefix = real + "/"
+        # A probe returns the input spelling. For canonical absolute paths
+        # without a root alias we can reconstruct the key directly instead
+        # of joining and normalizing every hit inside the WAL snapshot.
+        canonical = root == real and all(
+            path.startswith("/") and os.path.normpath(path) == path for path in ordered
+        )
         legacy: set[str] = set()
         with self._connect() as conn:
             conn.execute("BEGIN")
@@ -523,7 +529,10 @@ class EventStore(
                         f"WITH probe(path) AS (VALUES {values}) "
                         f"SELECT path FROM probe WHERE {_RECORDING_MATCH}", page,
                     )
-                    protected.update(self._recording_keys((row[0] for row in rows), root, real))
+                    if canonical:
+                        protected.update(key if key.startswith("/") else prefix + key for key, in rows)
+                    else:
+                        protected.update(self._recording_keys((row[0] for row in rows), root, real))
 
             for offset in range(0, len(ordered), _RECORDING_PROBE_PAGE):
                 page = ordered[offset:offset + _RECORDING_PROBE_PAGE]

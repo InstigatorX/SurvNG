@@ -90,6 +90,34 @@ def test_subset_preserves_path_aliases_and_seeks_past_history(tmp_path: Path, mo
     assert ticks < 100, ticks
 
 
+def test_subset_only_normalizes_aliases_for_canonical_candidates(tmp_path: Path, monkeypatch) -> None:
+    store = EventStore(tmp_path)
+    clips = [f"clips/{i}.mp4" for i in range(1200)]
+    other = str(tmp_path.parent / "external.mp4")
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
+            [(str(i), name if i % 2 else str(tmp_path / name)) for i, name in enumerate(clips)]
+            + [("outside", other), ("old", "clips/../legacy.mp4")],
+        )
+    candidates = {str(tmp_path / name) for name in clips + ["legacy.mp4", "free.mp4"]} | {other}
+    expected = store.protected_recording_paths() & candidates
+    assert expected == candidates - {str(tmp_path / "free.mp4")}
+    normalize = store._recording_keys
+    seen = []
+
+    def counted(rows, root, real):
+        keys = list(rows)
+        seen.extend(keys)
+        return normalize(keys, root, real)
+
+    monkeypatch.setattr(store, "_recording_keys", counted)
+    assert store.protected_recording_subset(candidates) == expected
+    assert seen == ["clips/../legacy.mp4"]
+    unusual = candidates | {"clips/3.mp4", str(tmp_path) + "/./clips/3.mp4"}
+    assert store.protected_recording_subset(unusual) == expected
+
+
 def test_subset_stops_after_one_matching_observation(tmp_path: Path, monkeypatch) -> None:
     store = EventStore(tmp_path)
     with store._connect() as conn:

@@ -322,6 +322,116 @@ def test_plan_checks_a_sparse_expired_prefix_after_releasing_index(tmp_path: Pat
     assert full.call_count == int(fallback)
 
 
+@pytest.mark.parametrize("layout", ["clustered", "interleaved", "reversed", "fragmented", "damaged"])
+def test_large_sparse_plan_reads_paths_in_ranges_without_inferring_age_from_names(
+    tmp_path: Path, layout: str,
+) -> None:
+    path = _recording_index(tmp_path)
+    now = 2_000_000.0
+    names = [str(tmp_path / f"{i:06d}.mp4") for i in range(25_000)]
+    order = list(range(25_000))
+    if layout == "interleaved":
+        order = order[::5] + [i for i in order if i % 5]
+    if layout == "fragmented":
+        first = list(range(0, 2560, 5))
+        order = first + order[2560:] + [i for i in range(2560) if i % 5]
+    if layout == "reversed":
+        order.reverse()
+    # Age follows end_epoch, even for out-of-order and differently sized files.
+    rows = []
+    for i, key in enumerate(order):
+        end = i if i < 5000 else now - 7 * DAY
+        rows.append((names[key], i + 1, end - 1, end))
+    with sqlite3.connect(path) as writer:
+        writer.execute("pragma journal_mode=wal")
+        writer.executemany(
+            "insert into recordings(path,camera_id,source,name,size_bytes,modified_at,"
+            "start_epoch,duration_seconds,end_epoch) values (?,'gate','main','clip',?,0,?,1,?)",
+            rows,
+        )
+        if layout == "damaged":
+            # A nonexpired, malformed legacy filename sorts among the hits.
+            writer.execute(
+                "update recordings set path=cast(? as text) where path=?",
+                (names[1].encode() + b"\xff", names[-1]),
+            )
+        writer.commit()
+        ranges = []
+        before = {row[0] for row in rows[:5000]}
+        moved = str(tmp_path / "renamed.mp4")
+        prior = rows[123][0]
+
+        def trace(sql):
+            query = " ".join(sql.lower().split())
+            if "from recordings where path >" in query:
+                ranges.append(sql)
+                if len(ranges) == 1:
+                    writer.execute("update recordings set path=? where path=?", (moved, prior))
+                    writer.commit()
+
+        def connect():
+            conn = _connect(path)()
+            conn.set_trace_callback(trace)
+            return conn
+
+        seen = []
+
+        def subset(paths):
+            seen.append(paths.copy())
+            return {prior, rows[4999][0]} & paths
+
+        service = RecordingRetentionService(
+            tmp_path, tmp_path / "recordings", connect, RecordingRetentionConfig(main_days=7),
+            protected_paths_provider=Mock(side_effect=AssertionError("unexpected full scan")),
+            protected_subset_provider=subset,
+        )
+        first, = service.plan(now_epoch=now)["per_camera"]
+        assert seen == [before]
+        assert first["protected_expired_bytes"] == 124 + 5000
+        assert first["expired_bytes"] == sum(range(1, 5001)) - 124 - 5000
+        if layout == "reversed":
+            assert not ranges
+            return
+        assert ranges
+        assert any("COVERING INDEX" in detail for detail in _plan_steps(writer, ranges[0]))
+        if layout == "interleaved":
+            assert 0 < len(ranges) < 5  # bound unproductive probes
+        elif layout != "damaged":
+            assert len(ranges) > 1
+        second, = service.plan(now_epoch=now)["per_camera"]
+        assert seen[1] == (before - {prior}) | {moved}
+        assert second["protected_expired_bytes"] == 5000
+
+
+def test_plan_cancellation_between_short_pages_skips_reference_lookup(tmp_path: Path) -> None:
+    path = _recording_index(tmp_path)
+    _insert_clips(path, [(f"{5000 - i:05d}", "gate", i, i + 1, "") for i in range(5000)])
+    _insert_clips(path, [(f"keep{i}", "gate", 2_000_000, 2_000_001, "") for i in range(15000)])
+    pages = []
+
+    def trace(sql):
+        if "where rowid in (" in sql.lower():
+            pages.append(sql)
+            service._stop.set()
+
+    def connect():
+        conn = sqlite3.connect(path, cached_statements=0)
+        conn.row_factory = sqlite3.Row
+        conn.set_trace_callback(trace)
+        return conn
+
+    lookup = Mock(return_value=set())
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", connect, RecordingRetentionConfig(main_days=7),
+        protected_paths_provider=Mock(side_effect=AssertionError("unexpected full scan")),
+        protected_subset_provider=lookup,
+    )
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        service.plan(now_epoch=2_000_000.0)
+    assert len(pages) == 1
+    lookup.assert_not_called()
+
+
 def test_protected_expiry_reads_interleaved_segments_by_rowid(tmp_path: Path) -> None:
     path = _recording_index(tmp_path)
     now = 2_000_000.0

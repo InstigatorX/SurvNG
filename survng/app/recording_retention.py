@@ -51,6 +51,7 @@ _MAX_PROTECTION_PAGE_SIZE = 1024
 _SMALL_EXPIRY_LIMIT = 4096
 # Cap the temporary path set (including its SQLite rows and aliases).
 _MAX_EXPIRY_PROBES = 150_000
+_EXPIRY_PATH_STRIDE = 512
 # Match storage repair: a low-space, full, or read-only location can still prove
 # a file is gone. Offline, unmounted, or unavailable locations cannot. Low space
 # is the state that triggers pressure cleanup, so it must not block deletion.
@@ -424,7 +425,7 @@ class RecordingRetentionService:
 
     @staticmethod
     def _count_protected_rows(
-        rows: Iterable[sqlite3.Row], paths: set[str],
+        rows: Iterable[sqlite3.Row | tuple[str, str, str, int]], paths: set[str],
     ) -> dict[tuple[str, str], tuple[int, int]]:
         counts: dict[tuple[str, str], tuple[int, int]] = {}
         for path, camera, source, size in rows:
@@ -444,6 +445,92 @@ class RecordingRetentionService:
             f"CROSS JOIN recordings AS e {hint} "
             "WHERE e.camera_id=p.camera_id AND e.source=p.source AND e.end_epoch<p.cutoff)"
         )
+
+    def _check_plan_cancelled(self) -> None:
+        # Many short queries can each finish below the progress interval.
+        if self._stop.is_set():
+            raise sqlite3.OperationalError("interrupted")
+
+    def _expired_path_rows(
+        self, connection: sqlite3.Connection, hint: str,
+    ) -> list[tuple[str, str, str, int]]:
+        """Read the exact expired rows using the two narrow covering indexes.
+
+        The totals index supplies membership, group and size. Sample paths
+        from each stream in time order so clustered runs can read the primary
+        key index sequentially. A name never determines eligibility: only a
+        rowid in the same read snapshot can supply a path.
+        """
+        pending: dict[int, tuple[str, str, int]] = {}
+        streams: list[list[int]] = []
+        for camera, source, cutoff in connection.execute(
+            "SELECT camera_id, source, cutoff FROM retention_policy"
+        ):
+            self._check_plan_cancelled()
+            anchors = []
+            last = None
+            for index, (rowid, size) in enumerate(connection.execute(
+                f"SELECT rowid, size_bytes FROM recordings {hint} "
+                "WHERE camera_id=? AND source=? AND end_epoch<? ORDER BY end_epoch",
+                (camera, source, cutoff),
+            )):
+                if index % _EXPIRY_PATH_STRIDE == 0:
+                    anchors.append(rowid)
+                pending[rowid] = camera, source, size
+                last = rowid
+            if last is not None and len(anchors) >= 2:
+                if last != anchors[-1]:
+                    anchors.append(last)
+                streams.append(anchors)
+
+        def paths(ids: list[int]) -> Iterator[tuple[int, str]]:
+            ids.sort()
+            for offset in range(0, len(ids), _EXPIRY_PATH_STRIDE):
+                self._check_plan_cancelled()
+                page = ids[offset:offset + _EXPIRY_PATH_STRIDE]
+                args = ",".join("?" for _ in page)
+                yield from connection.execute(
+                    f"SELECT rowid, path FROM recordings WHERE rowid IN ({args})", page,
+                )
+
+        output: list[tuple[str, str, str, int]] = []
+        samples = dict(paths([rowid for anchors in streams for rowid in anchors]))
+        for rowid, path in samples.items():
+            output.append((path, *pending.pop(rowid)))
+        for anchors in streams:
+            misses = 0
+            for first, last_id in zip(anchors, anchors[1:]):
+                self._check_plan_cancelled()
+                lower, upper = samples[first], samples[last_id]
+                if not isinstance(lower, str) or not isinstance(upper, str) or lower >= upper:
+                    continue
+                found = 0
+                try:
+                    for rowid, path in connection.execute(
+                        "SELECT rowid, path FROM recordings WHERE path > ? AND path < ? "
+                        "ORDER BY path LIMIT ?", (lower, upper, _EXPIRY_PATH_STRIDE * 2),
+                    ):
+                        item = pending.pop(rowid, None)
+                        if item is not None:
+                            output.append((path, *item))
+                            found += 1
+                except sqlite3.OperationalError as error:
+                    # A range can touch malformed TEXT on an unrelated row.
+                    # Retry outstanding rowids exactly. A damaged expired
+                    # path still fails there, as it would without the scan.
+                    if not str(error).startswith("Could not decode to UTF-8 column 'path'"):
+                        raise
+                    break
+                # A run may start in a mixed directory or cross a rename.
+                # Abandon only persistently unproductive streams.
+                misses = misses + 1 if found < _EXPIRY_PATH_STRIDE // 2 else 0
+                if misses >= 4:
+                    break
+        for rowid, path in paths(list(pending)):
+            output.append((path, *pending.pop(rowid)))
+        if pending:
+            raise RuntimeError("incomplete path lookup in recording retention snapshot")
+        return output
 
     def _protected_expired(
         self, connection: sqlite3.Connection, hint: str, expired_count: int,
@@ -543,14 +630,19 @@ class RecordingRetentionService:
             )
             due = sum(count for count, _ in expired.values())
             lookup = self.protected_subset_provider
-            prefix = None
+            prefix: Sequence[sqlite3.Row | tuple[str, str, str, int]] | None = None
             # When only a small fraction of the archive is expired, indexed
             # membership probes avoid reading the rest of the incident history.
             sparse = due * 4 <= sum(row["file_count"] for row in groups)
             if lookup is not None and due and (due <= _SMALL_EXPIRY_LIMIT or (
                 hint and sparse and due <= _MAX_EXPIRY_PROBES
             )):
-                prefix = self._expired_by_rowid(connection, hint).fetchall()
+                if due > _SMALL_EXPIRY_LIMIT and [
+                    col[1] for col in connection.execute("PRAGMA table_info(recordings)") if col[5]
+                ] == ["path"]:
+                    prefix = self._expired_path_rows(connection, hint)
+                else:
+                    prefix = self._expired_by_rowid(connection, hint).fetchall()
             else:
                 protected = self._protected_expired(connection, hint, due)
 
@@ -560,7 +652,9 @@ class RecordingRetentionService:
             # The provider must see the whole set in one call: a reference
             # can move between pages. A declined lookup requires full history.
             assert lookup is not None
-            matches = lookup({row["path"] for row in prefix})
+            self._check_plan_cancelled()
+            matches = lookup({row[0] for row in prefix})
+            self._check_plan_cancelled()
             protected = self._count_protected_rows(
                 prefix, self._normalized_protected_paths() if matches is None else matches,
             )
