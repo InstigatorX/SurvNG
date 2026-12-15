@@ -259,6 +259,9 @@ def test_dry_run_seeks_past_earlier_pages(tmp_path, monkeypatch):
 
 
 def test_motion_audit_cursor_seeks_within_one_large_timestamp(tmp_path, monkeypatch):
+    # Keep the original 5,000-row cursor stress test independent of the
+    # tighter production reader cap exercised below.
+    monkeypatch.setattr("survng.app.database_retention.MOTION_AUDIT_SCAN_ROWS", 5000)
     store = EventStore(tmp_path)
     event_id = store.add_event("gate", "motion")["id"]
     created = _iso(NOW - 40 * DAY)
@@ -278,13 +281,81 @@ def test_motion_audit_cursor_seeks_within_one_large_timestamp(tmp_path, monkeypa
         counts = work["motion_audits"]
         assert len(counts) == 6
         full, tail, empty = counts[:4], counts[4], counts[5]
-        # Four 5,000-row pages, 334 remaining candidates, then exhaustion.
+        # Four 5,000-row pages, 335 remaining audits, then exhaustion.
         # A timestamp-only seek revisits 20,000 rows on both final probes.
         assert 0 < min(full) and max(full) < 2 * min(full), counts
         assert tail < min(full) // 5 and empty < 5000, counts
     applied = _retention(store).run_once()
     assert applied["steps"]["motion_audits"] == {"eligible": 20_334, "deleted": 20_334}
     assert _ids(store, "motion_audits") == {41}
+
+
+@pytest.mark.parametrize("analyze", [False, True])
+def test_motion_audit_pages_bound_work_across_retained_runs(tmp_path, monkeypatch, analyze):
+    store = EventStore(tmp_path)
+    linked = store.add_event("gate", "motion")["id"]
+    old, later, cutoff = (_iso(NOW - days * DAY) for days in (41, 40, 30))
+    # Sparse candidates in a large tie, followed by a fully retained tail.
+    # Include nonpositive IDs at a valid timestamp and an exact cutoff.
+    eligible = {-13, 0, 17, 8012}
+    rows = [
+        (i, old if i <= 8000 else later, None if i in eligible else linked)
+        for i in range(-8000, 16_000)
+    ]
+    rows.append((16_000, cutoff, None))
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into motion_audits (id, created_at, related_event_id, camera_id, mode, "
+            "sensitivity, score, threshold, reason) values (?, ?, ?, 'gate', 'm', 'normal', 0, 0, 'clear')",
+            rows,
+        )
+        if analyze:
+            conn.execute("analyze motion_audits")
+
+    result, work = _measure_dry_run(store, monkeypatch)
+    assert result["steps"]["motion_audits"] == {"eligible": len(eligible), "deleted": 0}
+    # A limit on matching rows alone leaves this as one 24,000-row scan.
+    # Count VM instructions within each reader, including both index ranges.
+    assert 0 < max(work["motion_audits"]) < 25_000, work["motion_audits"]
+
+    applied = _retention(store).run_once()
+    assert applied["steps"]["motion_audits"] == {"eligible": len(eligible), "deleted": len(eligible)}
+    assert _ids(store, "motion_audits") == set(range(-8000, 16_001)) - eligible
+
+
+def test_motion_audit_sparse_pages_keep_delete_batches_and_recheck_links(tmp_path, monkeypatch):
+    from survng.app import database_retention
+
+    monkeypatch.setattr(database_retention, "SCAN_ROWS", 12)
+    monkeypatch.setattr(database_retention, "BATCH_ROWS", 4)
+    store = EventStore(tmp_path)
+    linked = store.add_event("gate", "motion")["id"]
+    created = _iso(NOW - 40 * DAY)
+    eligible = set(range(1, 100, 11))
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into motion_audits (id, created_at, related_event_id, camera_id, mode, "
+            "sensitivity, score, threshold, reason) values (?, ?, ?, 'gate', 'm', 'normal', 0, 0, 'clear')",
+            ((i, created, None if i in eligible else linked) for i in range(1, 100)),
+        )
+
+    retention = _retention(store)
+    batches = []
+    write = retention._write
+
+    def attach_before_write(step, operation):
+        before = step["deleted"]
+        if not batches:
+            with store._connect() as conn:
+                conn.execute("update motion_audits set event_id=? where id=1", (linked,))
+        write(step, operation)
+        batches.append(step["deleted"] - before)
+
+    monkeypatch.setattr(retention, "_write", attach_before_write)
+    result = retention.run_once()
+    assert result["steps"]["motion_audits"] == {"eligible": 9, "deleted": 8}
+    assert batches == [3, 4, 1]
+    assert _ids(store, "motion_audits") == (set(range(1, 100)) - eligible) | {1}
 
 
 def test_status_reports_policy_and_last_run(store: EventStore) -> None:

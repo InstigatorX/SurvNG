@@ -60,6 +60,9 @@ SCAN_ROWS = 5000
 # Acquisition eligibility may probe several separate indexes per row.
 # Release the read snapshot sooner on sparse, cold or heavily linked pages.
 ACQUISITION_SCAN_ROWS = 1000
+# The time index lacks both event links. Limit table visits even when an
+# entire run of old audits is linked and none qualify for deletion.
+MOTION_AUDIT_SCAN_ROWS = 500
 BATCH_PAUSE_SECONDS = 0.05
 STEPS = (
     "candidate_jobs",
@@ -637,6 +640,12 @@ class DatabaseRetention:
         step = result["steps"]["motion_audits"]
         cutoff = _iso(cutoffs["audit"])
         unlinked = "coalesce(event_id,0)=0 and coalesce(related_event_id,0)=0"
+        select = (
+            f"select id, created_at, case when {unlinked} then 1 else 0 end as prunable "
+            "from motion_audits indexed by idx_motion_audits_created_at "
+        )
+        page_size = min(SCAN_ROWS, MOTION_AUDIT_SCAN_ROWS)
+        pending: list[int] = []
         last_created, last_id = "", 0
         while True:
             self._check_stop()
@@ -648,25 +657,30 @@ class DatabaseRetention:
                 # for the tie so ANALYZE cannot turn it into a rowid-only scan.
                 conn.execute("begin")
                 rows = conn.execute(
-                    "select id, created_at from motion_audits indexed by idx_motion_audits_created_at "
-                    f"where created_at = ? and id > ? and created_at < ? and {unlinked} "
+                    f"{select}where created_at = ? and id > ? and created_at < ? "
                     "order by created_at, id limit ?",
-                    (last_created, last_id, cutoff, SCAN_ROWS),
+                    (last_created, last_id, cutoff, page_size),
                 ).fetchall()
-                if len(rows) < SCAN_ROWS:
+                if len(rows) < page_size:
                     rows.extend(conn.execute(
-                        "select id, created_at from motion_audits "
-                        f"where created_at > ? and created_at < ? and {unlinked} "
+                        f"{select}where created_at > ? and created_at < ? "
                         "order by created_at, id limit ?",
-                        (last_created, cutoff, SCAN_ROWS - len(rows)),
+                        (last_created, cutoff, page_size - len(rows)),
                     ).fetchall())
-            if not rows:
+            if rows:
+                last_created, last_id = str(rows[-1][1]), int(rows[-1][0])
+                eligible = [int(row[0]) for row in rows if row[2]]
+                step["eligible"] += len(eligible)
+                if dry:
+                    continue
+                # Keep the original deletion groups. Flushing every sparse
+                # page would repeatedly drain the queue for just a few files.
+                pending.extend(eligible)
+                if len(pending) < SCAN_ROWS:
+                    continue
+            elif not pending:
                 return
-            last_created, last_id = str(rows[-1][1]), int(rows[-1][0])
-            ids = [int(row[0]) for row in rows]
-            step["eligible"] += len(ids)
-            if dry:
-                continue
+            ids, pending = pending[:SCAN_ROWS], pending[SCAN_ROWS:]
             for batch in _chunks(ids, BATCH_ROWS):
                 paths: list[str] = []
 
@@ -702,6 +716,8 @@ class DatabaseRetention:
 
                 self._write(step, delete)
                 self._drain_motion_deletions(result)
+            if not rows:
+                return
 
     # -------------------------------------------------------------- helpers
     def _ensure_deletion_work(self) -> None:
