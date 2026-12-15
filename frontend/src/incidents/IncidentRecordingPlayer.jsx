@@ -20,6 +20,7 @@ import { preferredStreamSource } from "../shared/cameras.js";
 import { formatTimeOnly } from "../shared/format.js";
 import { recordingDayHlsUrl, recordingSegmentUrl, recordingWindowUrl } from "../shared/mediaUrls.js";
 import { FisheyeView } from "../shared/FisheyeView.jsx";
+import { MediaZoom } from "../shared/MediaZoom.jsx";
 import { NativeRecordingVideo } from "../shared/NativeRecordingVideo.jsx";
 import { RecordingHlsVideo } from "../shared/RecordingHlsVideo.jsx";
 import { DebugDetectionOverlay, StoredTrackVideoOverlay } from "../shared/evidence.jsx";
@@ -497,6 +498,7 @@ export function IncidentRecordingPlayer({
         />
       ) : null}
       <FisheyeView camera={camera} interactive sources=":scope > video" disabled={analysisMode !== "clean"} />
+      <MediaZoom camera={camera} disabled={analysisMode !== "clean"} />
       {showTracks ? (
         <StoredTrackVideoOverlay
           videoRef={videoRef}
