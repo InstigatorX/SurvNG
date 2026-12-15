@@ -77,6 +77,16 @@ def managed_server_attached() -> bool:
         return _server is not None
 
 
+def server_draining() -> bool:
+    """End open-ended HTTP responses before Uvicorn waits for lifespan shutdown.
+
+    Both signals and supervised restarts set should_exit. A settings freeze or
+    an unsuccessful restart request alone must leave existing streams intact.
+    """
+    with _lock:
+        return _server is not None and _server.should_exit
+
+
 def _parent_pid(pid: int) -> int | None:
     """The parent of ``pid`` from /proc, or None where that is unavailable."""
     if pid == os.getpid():

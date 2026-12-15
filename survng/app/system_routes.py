@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from . import process_exit
 from .detector_labels import openvino_package_classes
 from .motion_pipeline import MotionStageRegistry, motion_pipeline_catalog
 from .security import authenticate_api_token, authenticate_session
@@ -274,7 +275,8 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
                 last_sequence = active_manager.state_events.sequence(connection_cursor)
                 next_heartbeat = time.monotonic() + SSE_HEARTBEAT_SECONDS
                 next_system_state = time.monotonic() + SYSTEM_STATE_STREAM_SECONDS
-                while True:
+                # Idle streams may have no chunks to check until the next heartbeat.
+                while not process_exit.server_draining():
                     if not authorized() or await request.is_disconnected():
                         return
                     if include_state and time.monotonic() >= next_system_state:
@@ -335,7 +337,7 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
                 async for chunk in source:
                     # Recheck after awaited snapshot work and before every replay,
                     # live event, and heartbeat leaves the server.
-                    if not authorized():
+                    if process_exit.server_draining() or not authorized():
                         return
                     yield chunk
             finally:

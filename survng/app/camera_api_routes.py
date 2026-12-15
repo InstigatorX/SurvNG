@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebS
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
+from . import process_exit
 from .go2rtc import Go2RtcError
 from .incident_utils import event_snapshot_path, snapshot_media_type
 from .manager import AppManager
@@ -335,11 +336,12 @@ def create_camera_api_router(deps: CameraApiDependencies) -> CameraApiRouteBundl
         async def frames():
             try:
                 while (
-                    not session.cancelled()
+                    not process_exit.server_draining()
+                    and not session.cancelled()
                     and not await request.is_disconnected()
                 ):
                     image = await asyncio.to_thread(next_image)
-                    if image is False:
+                    if image is False or process_exit.server_draining():
                         return
                     if image is not None:
                         frame = (

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from fastapi import HTTPException
 from starlette.responses import Response
 
+from survng.app import process_exit
 from survng.app.camera_api_routes import CameraApiDependencies, create_camera_api_router
 from survng.app.manager_access import ManagerAccessCoordinator
 from survng.app.main import _camera_api_route_bundle
@@ -270,6 +271,30 @@ class LiveDeliveryTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(HTTPException, "powered off"):
                 await stream("gate", Mock())
 
+
+    async def test_server_drain_or_peer_disconnect_releases_mjpeg_session(self) -> None:
+        for stop in ("before_frame", "during_frame", "disconnect"):
+            with self.subTest(stop=stop):
+                server = SimpleNamespace(should_exit=stop == "before_frame")
+                worker = Mock()
+                worker.status.return_value = {"running": True}
+
+                def snapshot(_source):
+                    server.should_exit = stop == "during_frame"
+                    return b"jpeg"
+
+                worker.snapshot.side_effect = snapshot
+                manager = Mock(workers={"gate": worker})
+                session = manager.media_sessions.acquire.return_value
+                session.cancelled.return_value = False
+                route = create_camera_api_router(CameraApiDependencies(lambda: manager, threading.RLock()))
+                request = Mock(is_disconnected=AsyncMock(side_effect=[False, True]))
+                with patch.object(process_exit, "_server", server):
+                    response = await route.handlers["stream"]("gate", request)
+                    frames = [chunk async for chunk in response.body_iterator]
+                self.assertEqual(len(frames), 1 if stop == "disconnect" else 0)
+                self.assertEqual(worker.snapshot.call_count, 0 if stop == "before_frame" else 1)
+                session.close.assert_called_once_with()
 
     async def test_mjpeg_streams_frames_until_the_camera_worker_is_replaced(self) -> None:
         worker = Mock()

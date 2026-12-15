@@ -4,7 +4,10 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import uvicorn
+
 import survng.app.system_routes as system_routes
+from survng.app import process_exit
 from survng.app.config import AppConfig
 from survng.app.state_events import StateEventBroker
 from survng.app.motion_pipeline import build_builtin_motion_registry
@@ -86,6 +89,65 @@ def test_unconsumed_stream_does_not_subscribe_to_the_broker() -> None:
         assert not broker._subscribers
 
     asyncio.run(create_without_consuming())
+
+
+def test_server_drain_finishes_idle_sse_before_lifespan_shutdown(monkeypatch):
+    # Exercise Uvicorn's real drain with a Starlette response and an open peer.
+    # The broker is not closed until lifespan shutdown, after the HTTP drain.
+    async def run():
+        broker = StateEventBroker()
+        manager = SimpleNamespace(state_events=broker)
+        response = await stream_handler(manager, Mock())(StreamRequest(types="incident"))
+        server = uvicorn.Server(uvicorn.Config(app=response, log_config=None, timeout_graceful_shutdown=1))
+        server.servers = []
+        connected = asyncio.Event()
+        order = []
+
+        async def send(message):
+            if b"event: connected" in message.get("body", b""):
+                connected.set()
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                order.append("eof")
+
+        async def shutdown():
+            order.append("lifespan")
+            assert not broker._subscribers
+
+        server.lifespan = SimpleNamespace(shutdown=shutdown)
+        monkeypatch.setattr(process_exit, "_server", server)
+        monkeypatch.setattr(system_routes, "SSE_DISCONNECT_POLL_SECONDS", 0.01)
+        scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+        task = asyncio.create_task(response(scope, asyncio.Event().wait, send))
+        server.server_state.tasks.add(task)
+        task.add_done_callback(server.server_state.tasks.discard)
+        await asyncio.wait_for(connected.wait(), 2)
+        assert broker._subscribers
+        server.should_exit = True
+        await server.shutdown()
+        assert order == ["eof", "lifespan"]
+        await task
+
+    asyncio.run(run())
+
+
+def test_server_drain_ends_replay_but_keeps_the_broker_available(monkeypatch):
+    async def run():
+        server = SimpleNamespace(should_exit=False)
+        monkeypatch.setattr(process_exit, "_server", server)
+        broker = StateEventBroker()
+        cursor = broker.publish("incident", {})
+        event = broker.publish("incident", {})
+        manager = SimpleNamespace(state_events=broker)
+        handler = stream_handler(manager, Mock())
+        response = await handler(StreamRequest(header_cursor=cursor.id))
+        stream = response.body_iterator
+        assert "retry:" in await anext(stream)
+        server.should_exit = True
+        assert await anext(stream, None) is None
+        assert not broker._subscribers
+        assert broker.events_after(cursor.id) == [event]
+
+    asyncio.run(run())
 
 
 def test_native_last_event_id_takes_precedence_over_query_cursor() -> None:
