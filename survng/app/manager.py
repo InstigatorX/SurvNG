@@ -317,6 +317,7 @@ class AppManager:
             apply_snapshot_retention=self.events.apply_snapshot_retention,
             migrate_snapshot_sizes=self.events.migrate_snapshot_sizes,
             media_storage=self.media_storage,
+            initial_plan_ready=self._startup_cameras_ready,
         )
         # Compatibility handle for media APIs and camera dependencies. Shared
         # lifecycle/reconfiguration ownership lives in ``self.recording``.
@@ -953,12 +954,14 @@ class AppManager:
                 self._started = False
                 raise
 
+    def _startup_cameras_ready(self) -> bool:
+        return self._startup_services_ready and not self._stopping and self.wait_for_camera_startup(0)
+
     def _startup_retention_ready(self) -> bool:
         # These probes run on the existing background workers. Never wait
         # on the manager lifecycle lock while shutdown may be joining them.
         return time.monotonic() >= self._startup_read_deadline or (
-            self._startup_services_ready and self.wait_for_camera_startup(0)
-            and self.recorder.retention_status()["state"] == "idle"
+            self._startup_cameras_ready() and self.recorder.retention_status()["state"] == "idle"
         )
 
     def _startup_cache_ready(self) -> bool:

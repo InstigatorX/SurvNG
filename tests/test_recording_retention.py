@@ -838,6 +838,59 @@ class RecordingRetentionServiceTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(predicate())
 
+    def first_plan_times(self, *, admitted=120, interrupt="", second=None):
+        """Exercise the worker with a local fake wait, including its real wake flags."""
+        service = self.service(automatic_cleanup=True)
+        now = 0.0
+        service._initial_plan_ready = lambda: now >= admitted
+        healthy = dict(state="online", total_bytes=100, free_percent=40, reserve_percent=5)
+        service._location_usage = Mock(return_value=[healthy, {**healthy, **(second or {})}])
+        times = []
+
+        def wait(seconds):
+            nonlocal now
+            self.assertGreater(seconds, 0)
+            if interrupt and now < 7 <= now + seconds:
+                now = 7
+                if interrupt == "manual":
+                    service.request_run()
+                elif interrupt == "pressure":
+                    service.notify_storage_pressure()
+                elif interrupt == "reconfigure":
+                    service.reconfigure(service.config, [])
+                else:
+                    service.stop()
+            else:
+                now += seconds
+            return service._wake.is_set()
+
+        def plan():
+            times.append(now)
+            service._stop.set()
+            raise sqlite3.OperationalError("interrupted")
+
+        with patch("survng.app.recording_retention.time") as clock, \
+                patch.object(service._wake, "wait", side_effect=wait), \
+                patch.object(service, "plan", side_effect=plan):
+            clock.monotonic.side_effect = lambda: now
+            service._loop()
+        return times
+
+    def test_first_plan_waits_only_while_admission_is_active_and_storage_healthy(self):
+        self.assertEqual(self.first_plan_times(admitted=0), [5])
+        self.assertEqual(self.first_plan_times(admitted=12), [15])
+        self.assertEqual(self.first_plan_times(), [60])
+        for issue in ({"state": "offline"}, {"total_bytes": 0}, {"free_percent": 15},
+                      {"free_percent": 18, "reserve_percent": 20}):
+            with self.subTest(issue=issue):
+                self.assertEqual(self.first_plan_times(second=issue), [5])
+
+    def test_first_plan_stays_interruptible_during_admission(self):
+        for reason in ("manual", "pressure", "reconfigure"):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.first_plan_times(interrupt=reason), [7])
+        self.assertEqual(self.first_plan_times(interrupt="stop"), [])
+
     @patch("survng.app.recording_retention.shutil.disk_usage", return_value=DiskUsage(1000, 500, 500))
     def test_registry_pressure_wakes_worker_and_preserves_protected_recording(self, usage) -> None:
         eligible = self.insert_recording(age_days=2, size=100, location_id="one")

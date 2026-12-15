@@ -63,6 +63,7 @@ class Recorder(RecordingIndexMixin):
         migrate_snapshot_sizes: Callable[..., int] | None = None,
         media_storage: MediaStorageRegistry | None = None,
         protected_recording_subset: Callable[[set[str]], set[str] | None] | None = None,
+        initial_plan_ready: Callable[[], bool] | None = None,
     ) -> None:
         if protected_recording_subset is not None and protected_recording_paths is None:
             raise ValueError("subset lookup requires a full protection provider")
@@ -160,6 +161,7 @@ class Recorder(RecordingIndexMixin):
             snapshot_plan_provider=snapshot_retention_plan,
             snapshot_cleanup_provider=apply_snapshot_retention,
             media_storage=self.media_storage,
+            initial_plan_ready=initial_plan_ready,
             recording_locks=self._recording_locks,
             delete_recording_provider=self._delete_fenced_recording,
             unsettled_timings_provider=self._unsettled_recording_timings,

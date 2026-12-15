@@ -37,6 +37,7 @@ RETENTION_PLAN_INTERVAL_SECONDS = SECONDS_PER_DAY
 RETENTION_CLEANUP_INTERVAL_SECONDS = 15 * 60
 RETENTION_RETRY_SECONDS = 10
 RETENTION_INITIAL_DELAY_SECONDS = 5
+RETENTION_ADMISSION_DEADLINE_SECONDS = 60
 RETENTION_BATCH_TIME_BUDGET_SECONDS = 10.0
 RETENTION_FAILURE_RETRY_MAX_SECONDS = 15 * 60
 RETENTION_PRESSURE_IDLE_RETRY_SECONDS = 60
@@ -167,6 +168,7 @@ class RecordingRetentionService:
         protected_subset_provider: Callable[[set[str]], set[str] | None] | None = None,
         unsettled_timings_provider: Callable[[list[sqlite3.Row]], dict[str, str]] | None = None,
         recording_locks: RecordingLocks | None = None,
+        initial_plan_ready: Callable[[], bool] | None = None,
     ) -> None:
         if protected_subset_provider is not None and protected_paths_provider is None:
             raise ValueError("subset lookup requires a full protection provider")
@@ -188,6 +190,7 @@ class RecordingRetentionService:
         self.delete_recording_provider = delete_recording_provider
         self.volume_verdict = volume_verdict
         self._cameras: dict[str, CameraConfig] = {}
+        self._initial_plan_ready = initial_plan_ready
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: Thread | None = None
@@ -1150,10 +1153,44 @@ class RecordingRetentionService:
         result["finished_at"] = _iso_time(time.time())
         return result
 
-    def _loop(self) -> None:
-        wait_seconds = float(RETENTION_INITIAL_DELAY_SECONDS)
+    def _wait_for_first_plan(self) -> None:
+        """Give cameras priority over the first automatic scan on healthy volumes."""
+        deadline = time.monotonic() + RETENTION_ADMISSION_DEADLINE_SECONDS
+        delay = float(RETENTION_INITIAL_DELAY_SECONDS)
         while not self._stop.is_set():
-            self._wait_for_cycle(wait_seconds)
+            # Manual requests, configuration changes and pressure must wake
+            # this worker immediately, including during the initial delay.
+            if self._wake.wait(delay):
+                self._wake.clear()
+                return
+            if (self._stop.is_set() or self._initial_plan_ready is None
+                    or not self.config.enabled or not self.config.automatic_cleanup
+                    or time.monotonic() >= deadline):
+                return
+            try:
+                if self._initial_plan_ready():
+                    return
+                locations = self._location_usage()
+                if not locations or any(
+                    item["state"] != "online" or item["total_bytes"] <= 0
+                    or self._location_below_minimum(item) for item in locations
+                ):
+                    return
+            except Exception:
+                LOGGER.warning("Could not confirm startup capacity and admission, proceeding with retention",
+                               exc_info=True)
+                return
+            delay = min(RETENTION_RETRY_SECONDS, deadline - time.monotonic())
+            if delay <= 0:
+                return
+
+    def _loop(self) -> None:
+        wait_seconds = None
+        while not self._stop.is_set():
+            if wait_seconds is None:
+                self._wait_for_first_plan()
+            else:
+                self._wait_for_cycle(wait_seconds)
             if self._stop.is_set():
                 return
             with self._state_lock:
@@ -1383,19 +1420,16 @@ class RecordingRetentionService:
         finally:
             self._run_lock.release()
 
-    def _storage_below_minimum(self) -> bool:
-        return any(
-            int(item["total_bytes"]) > 0
-            and (
-                item["state"] in {"low_space", "full"}
-                or item["free_percent"]
-                <= max(
-                    float(self.config.minimum_free_percent),
-                    float(item.get("reserve_percent") or 0.0),
-                )
+    def _location_below_minimum(self, item: Mapping[str, Any]) -> bool:
+        return int(item["total_bytes"]) > 0 and (
+            item["state"] in {"low_space", "full"}
+            or item["free_percent"] <= max(
+                float(self.config.minimum_free_percent), float(item.get("reserve_percent") or 0.0)
             )
-            for item in self._location_usage()
         )
+
+    def _storage_below_minimum(self) -> bool:
+        return any(self._location_below_minimum(item) for item in self._location_usage())
 
     def _set_reclaim_budgets(self, plan: Mapping[str, Any]) -> None:
         reclaim = plan.get("reclaim") or {}

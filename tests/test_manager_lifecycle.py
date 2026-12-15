@@ -126,6 +126,19 @@ def manager_with_mocks() -> AppManager:
 
 
 class ManagerLifecycleTest(unittest.TestCase):
+    def test_first_recording_plan_depends_on_admission_not_retention_state(self) -> None:
+        manager = manager_with_mocks()
+        manager.wait_for_camera_startup = Mock(return_value=False)
+        self.assertFalse(manager._startup_cameras_ready())
+        manager._startup_services_ready = True
+        self.assertFalse(manager._startup_cameras_ready())
+        manager.wait_for_camera_startup.assert_called_once_with(0)
+        manager.wait_for_camera_startup.return_value = True
+        self.assertTrue(manager._startup_cameras_ready())
+        manager.recorder.retention_status.assert_not_called()
+        manager._stopping = True
+        self.assertFalse(manager._startup_cameras_ready())
+
     def test_startup_reads_follow_admission_and_first_cleanup_with_bounded_waits(self) -> None:
         manager = manager_with_mocks()
         manager.speech = Mock(initial_retention_pending=True)

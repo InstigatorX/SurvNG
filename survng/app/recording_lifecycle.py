@@ -40,6 +40,7 @@ class RecordingLifecycle:
         media_storage: MediaStorageRegistry | None = None,
         protected_recording_subset: Callable[[set[str]], set[str] | None] | None = None,
         recorder: Recorder | None = None,
+        initial_plan_ready: Callable[[], bool] | None = None,
     ) -> None:
         recording_index_dir = (
             Path(config.recording_index_dir)
@@ -59,6 +60,7 @@ class RecordingLifecycle:
             apply_snapshot_retention=apply_snapshot_retention,
             migrate_snapshot_sizes=migrate_snapshot_sizes,
             media_storage=media_storage,
+            initial_plan_ready=initial_plan_ready,
         )
         self._lock = threading.RLock()
         self._closed = False
