@@ -44,6 +44,7 @@ class InferenceSupervisor:
         self._object_route_cursor = 0
         self._device_condition = threading.Condition(threading.Lock())
         self._device_accepting = True
+        self._object_model_unavailable = False
         self._stopping = False
         # Only restoration of every affected role may release a rollback fence.
         self._recovery_roles: set[str] = set()
@@ -109,6 +110,12 @@ class InferenceSupervisor:
             _InferenceWorker(config, "object", self._base_detector_status())
             for _index in range(self._effective_object_worker_count(config))
         ]
+
+    @staticmethod
+    def _object_pool_ready(config: DetectorConfig, workers: list[_InferenceWorker]) -> bool:
+        # IPC readiness alone is sufficient for disabled detector probes.
+        # For detection, one loaded peer suffices for request failover.
+        return not config.enabled or any(worker.object_model_loaded() for worker in workers)
 
     def _ordered_object_workers(
         self,
@@ -402,10 +409,16 @@ class InferenceSupervisor:
             self.labels = next_labels
             self.enabled = next_enabled
 
+    def object_model_unavailable(self) -> bool:
+        with self._device_condition:
+            return self._object_model_unavailable
+
     def reconfigure_roles(
         self,
         config: DetectorConfig,
         roles: set[str],
+        *,
+        restore_degraded: bool = False,
     ) -> None:
         """Fence new inference while replacing process generations."""
         with self._device_condition:
@@ -415,7 +428,8 @@ class InferenceSupervisor:
         resume_admission = previously_accepting
         completed = False
         try:
-            self._reconfigure_roles_unfenced(config, roles)
+            self._reconfigure_roles_unfenced(config, roles, restore_degraded=restore_degraded)
+            unavailable = restore_degraded and not self._object_pool_ready(config, self._object_workers)
             completed = True
         except InferenceRollbackIncomplete:
             # A partially restored pool must remain fenced until an explicit
@@ -427,6 +441,8 @@ class InferenceSupervisor:
             raise
         finally:
             with self._device_condition:
+                if completed and "object" in roles:
+                    self._object_model_unavailable = unavailable
                 if completed and self._recovery_roles:
                     self._recovery_roles.difference_update(roles)
                     resume_admission = not self._recovery_roles
@@ -437,6 +453,8 @@ class InferenceSupervisor:
         self,
         config: DetectorConfig,
         roles: set[str],
+        *,
+        restore_degraded: bool,
     ) -> None:
         """Restart only selected inference processes, transactionally."""
         invalid = roles - {"object", "face", "reid", "depth"}
@@ -461,6 +479,9 @@ class InferenceSupervisor:
             previous_config = self.config.model_copy(deep=True)
             previous_labels = list(self.labels)
             previous_enabled = self.enabled
+            restore_object_engine = "object" in roles and self._object_pool_ready(
+                previous_config, self._object_workers,
+            )
             completed: list[str] = []
 
             def apply_supervisor_config(
@@ -502,7 +523,7 @@ class InferenceSupervisor:
                     if role not in roles:
                         continue
                     if role == "object":
-                        self._reconfigure_object_workers(next_config)
+                        self._reconfigure_object_workers(next_config, require_loaded=not restore_degraded)
                     else:
                         worker, status, start_enabled = role_settings(role)
                         worker.reconfigure(
@@ -530,7 +551,7 @@ class InferenceSupervisor:
                 for role in reversed(completed):
                     try:
                         if role == "object":
-                            self._reconfigure_object_workers(previous_config)
+                            self._reconfigure_object_workers(previous_config, require_loaded=restore_object_engine)
                         else:
                             worker, status, start_enabled = role_settings(role)
                             worker.reconfigure(
@@ -548,6 +569,8 @@ class InferenceSupervisor:
                 if "object" not in completed:
                     for worker in self._object_workers:
                         worker.update_config_reference(previous_config)
+                if restore_object_engine and not self._object_pool_ready(previous_config, self._object_workers):
+                    rollback_failures.append("object model")
                 if "face" not in completed:
                     self._face.update_config_reference(previous_config)
                 if "reid" not in completed:
@@ -561,7 +584,7 @@ class InferenceSupervisor:
                     ) from reconfigure_error
                 raise
 
-    def _reconfigure_object_workers(self, config: DetectorConfig) -> None:
+    def _reconfigure_object_workers(self, config: DetectorConfig, *, require_loaded: bool) -> None:
         """Transactionally apply object-engine settings, including pool size."""
         expected = self._effective_object_worker_count(config)
         current = list(self._object_workers)
@@ -576,6 +599,8 @@ class InferenceSupervisor:
                         start_enabled=True,
                     )
                     completed.append(worker)
+                if require_loaded and not self._object_pool_ready(config, current):
+                    raise InferenceUnavailable("No object inference worker loaded the configured model.")
             except BaseException as error:
                 rollback_errors: list[BaseException] = []
                 for worker in reversed(completed):
@@ -627,6 +652,8 @@ class InferenceSupervisor:
                         worker.isolation_status().get("last_error")
                         or "object inference worker failed to start"
                     )
+            if require_loaded and not self._object_pool_ready(config, replacements):
+                raise InferenceUnavailable("No object inference worker loaded the configured model.")
         except BaseException as error:
             for worker in reversed(replacements):
                 try:
@@ -706,19 +733,46 @@ class InferenceSupervisor:
             "store_heatmap": depth.store_heatmap,
         }
 
+    def maintenance_retry_needed(self, *, core_ready: bool) -> bool:
+        """Recheck model readiness after a request-driven worker restart."""
+        with self._device_condition:
+            if self._stopping or self._recovery_roles:
+                return False
+            if not core_ready:
+                return True
+            if not self._device_accepting or not self.config.enabled:
+                return False
+            if not all(worker.live_object_model_unloaded() for worker in self._object_workers):
+                return False
+            self._object_model_unavailable = True
+            return True
+
     def start(self) -> bool:
+        with self._device_condition:
+            retry_model = self._object_model_unavailable
+            self._device_accepting = False
+            self._device_condition.notify_all()
         object_ready = True
         for worker in self._object_workers:
+            if retry_model:
+                # A live, unloaded worker can inspect models but will not
+                # reload one until the next maintenance attempt respawns it.
+                worker.stop()
             object_ready = worker.start() and object_ready
+        model_ready = self._object_pool_ready(self.config, self._object_workers)
         face_ready = self._face.start()
         reid_ready = self._reid.start()
         depth_ready = self._depth.start()
-        ready = object_ready and face_ready and reid_ready and depth_ready
+        transport_ready = object_ready and face_ready and reid_ready and depth_ready
+        ready = transport_ready and model_ready
         with self._device_condition:
             self._stopping = False
+            self._object_model_unavailable = not model_ready
             if ready:
                 self._recovery_roles.clear()
-            self._device_accepting = bool(ready)
+            # Do not strand model inspection, device probes or unrelated
+            # inference roles when only the configured object model failed.
+            self._device_accepting = bool(transport_ready and not self._recovery_roles)
             self._device_condition.notify_all()
         return ready
 
@@ -837,6 +891,8 @@ class InferenceSupervisor:
         *,
         source: str = "",
     ) -> list[dict[str, Any]]:
+        if self.object_model_unavailable():
+            return [{"status": "detector_unavailable"}]
         recovering_cover = optional_evidence_work_active()
         if recovering_cover:
             # Cover recovery shares the sampler, but must yield to security

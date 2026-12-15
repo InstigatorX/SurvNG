@@ -14,6 +14,20 @@ def _class_applies(zone: DetectionZone, label: str) -> bool:
     return not classes or label.lower() in classes
 
 
+def zone_geometry_required(camera: CameraConfig, label: str, require_incident_zone: bool = True) -> bool:
+    """Can unknown alignment change whether a full-confidence box is admitted?"""
+    required = camera.require_incident_zone
+    if required is None:
+        required = require_incident_zone
+    return any(
+        zone.enabled and len(zone.points) >= 3 and (
+            (zone.behavior == "incident" and required)
+            or (zone.behavior == "ignore" and _class_applies(zone, label))
+        )
+        for zone in camera.zones
+    )
+
+
 def _point_on_segment(
     x: float,
     y: float,
