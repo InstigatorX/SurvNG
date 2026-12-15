@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -2536,8 +2537,20 @@ class SemanticCacheWindowTest(unittest.TestCase):
                 "from semantic_embeddings where id=512",
                 [(i * 512, f"other-{i}") for i in range(10, 19)],
             )
-        with patch.object(self.index, "_build_vector_cache_locked") as single:
-            self.assertEqual(self._ranked(), expected)
+        # Both searches pass the pre-warm check before either takes the
+        # lock. Neither may fall through to a single-snapshot rebuild.
+        ready = threading.Barrier(2, timeout=5)
+        connect = self.index._connect
+
+        def simultaneous():
+            ready.wait()
+            return connect()
+
+        with patch.object(self.index, "_build_vector_cache_locked", wraps=self.index._build_vector_cache_locked) as single:
+            with patch.object(self.index, "_connect", simultaneous), ThreadPoolExecutor(max_workers=2) as pool:
+                searches = [pool.submit(self._ranked) for _ in range(2)]
+                self.assertEqual([task.result(timeout=10) for task in searches], [expected, expected])
+            single.assert_not_called()
             self.assertEqual(self.index.search_cache_status()["state"], "cold")
             # The backfill thread can have exited already. The next
             # ordinary search must be able to recover without a manual warm.

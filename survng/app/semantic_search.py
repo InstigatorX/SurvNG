@@ -1222,6 +1222,11 @@ class SemanticIndex:
         started = time.perf_counter()
         try:
             cache = self._vector_cache
+            # Another search may have retired the matrix between our
+            # pre-warm check and acquiring the lock. Score this snapshot
+            # directly instead of rebuilding the full generation under it.
+            if not small_warm and cache is None and self._pending_warm == identity.generation:
+                return None
             if (
                 not small_warm and self._tracked_vectors and cache is not None and cache.generation == identity.generation
                 and cache.revisions is not None and cache.signature[0] > self.WARM_SINGLE_SNAPSHOT_ROWS
