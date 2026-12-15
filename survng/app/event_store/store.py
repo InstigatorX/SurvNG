@@ -1277,11 +1277,13 @@ class EventStore(
     ) -> list[dict[str, Any]]:
         """Return compact events strictly newer than a saved semantic head."""
         bounded_limit = max(1, min(int(limit), 10000))
-        clauses = ["(created_at > ? or (created_at = ? and id > ?))"]
-        parameters: list[Any] = [after_created_at, after_created_at, int(after_id)]
+        # Keep the lower bound usable by the timestamp index even when
+        # there is nothing newer. The id breaks ties at both page edges.
+        clauses = ["(created_at, id) > (?, ?)"]
+        parameters: list[Any] = [after_created_at, int(after_id)]
         if before_created_at is not None and before_id is not None:
-            clauses.append("(created_at < ? or (created_at = ? and id < ?))")
-            parameters.extend([before_created_at, before_created_at, int(before_id)])
+            clauses.append("(created_at, id) < (?, ?)")
+            parameters.extend([before_created_at, int(before_id)])
         parameters.append(bounded_limit)
         with self._connect() as conn:
             rows = conn.execute(

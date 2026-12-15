@@ -2722,6 +2722,40 @@ class EventStoreTest(unittest.TestCase):
             self.assertTrue(first_page[0]["snapshot_path"])
             self.assertTrue(first_page[0]["recording_path"])
 
+    def test_semantic_head_read_skips_older_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            head = "2026-07-15T12:00:00+00:00"
+            newer = "2026-07-15T12:00:01+00:00"
+            with store._connect() as conn:
+                conn.executemany(
+                    "insert into events(camera_id,kind,created_at) values('gate','motion',?)",
+                    [("2026-07-01T12:00:00+00:00",)] * 10_000 + [(head,)] * 4 + [(newer,)] * 2,
+                )
+
+            steps = 0
+            connect = store._connect
+
+            def count() -> int:
+                nonlocal steps
+                steps += 100
+                return 0
+
+            def measured():
+                reader = connect()
+                reader.set_progress_handler(count, 100)
+                return reader
+
+            with patch.object(store, "_connect", measured):
+                self.assertEqual(store.recent_compact_since(10, newer, 10_006), [])
+                first = store.recent_compact_since(2, head, 10_001)
+                second = store.recent_compact_since(10, head, 10_001, newer, first[-1]["id"])
+                tied = store.recent_compact_since(10, head, 10_001, head, 10_004)
+            self.assertEqual([r["id"] for r in first + second], [10_006, 10_005, 10_004, 10_003, 10_002])
+            self.assertEqual([r["id"] for r in tied], [10_003, 10_002])
+            # The empty poll and the bounded pages should all seek to the saved head.
+            self.assertLess(steps, 20_000)
+
     def test_between_compact_returns_complete_range_without_large_payloads(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))
