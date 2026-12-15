@@ -1134,6 +1134,103 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(indexed, 1)
 
 
+    def test_recording_range_seek_cost_and_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            # An idle camera's last recording can be far from the current clock.
+            first = 1_700_000_000
+            last = first + 120_000
+            connect = recorder._index_connection
+            with connect() as connection:
+                connection.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, "
+                    "modified_at, start_epoch, duration_seconds, end_epoch) "
+                    "VALUES (?, 'gate', 'main', 'clip', 2048, 0, ?, 10, ?)",
+                    ((str(start), start, start + 10) for start in range(first, last, 10)),
+                )
+
+            def progress():
+                nonlocal steps
+                steps += 100
+                return 0
+
+            def measured():
+                connection = connect()
+                connection.set_progress_handler(progress, 100)
+                return connection
+
+            for start, end, discover in (
+                (first, first + 60, False),
+                (last - 60, last, False),
+                (last - 900, last, False),
+                (last - 60, last, True),
+            ):
+                with (
+                    self.subTest(start=start, discover=discover),
+                    patch.object(recorder, "_index_connection", side_effect=measured),
+                    patch.object(recorder, "_file_verdict", return_value="present"),
+                    patch.object(recorder, "_recording_search_dirs", return_value=[]),
+                ):
+                    steps = 0
+                    rows = recorder.recording_rows_between("gate", start, end, discover_missing=discover)
+                    self.assertEqual([row["path"] for row in rows], [str(t) for t in range(start, end, 10)])
+                    # Count all queries, including the discovery path check.
+                    # Walking the 12,000-row history costs > 80k VM steps.
+                    self.assertLess(steps, 10_000)
+
+            # The planner's work limit must never truncate actual results.
+            for start, end in ((first + 60_000, first + 60_060), (last - 7_000, last)):
+                rows = recorder.recording_rows_between("gate", start, end, discover_missing=False)
+                self.assertEqual([row["path"] for row in rows], [str(t) for t in range(start, end, 10)])
+
+    def test_recording_range_seek_matches_legacy_overlap_and_ties(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            with recorder._index_connection() as connection:
+                connection.executemany(
+                    "INSERT INTO recordings(path, camera_id, source, name, size_bytes, modified_at, "
+                    "start_epoch, duration_seconds, end_epoch, playback_duration_seconds, playable) "
+                    "VALUES (?, ?, ?, 'clip', ?, 0, ?, ?, ?, ?, ?)",
+                    [
+                        ("long", "gate", "main", 2048, 10, 9991, 10001, None, 1),
+                        ("touches-start", "gate", "main", 2048, 9990, 10, 10000, None, 1),
+                        ("short", "gate", "main", 2048, 9998, 10, 10008, 2, 1),
+                        ("first-tie", "gate", "main", 4096, 10001, 10, 10011, None, 1),
+                        ("second-tie", "gate", "main", 2048, 10001, 10, 10011, None, 1),
+                        ("earlier-end", "gate", "main", 2048, 10001, 8, 10009, None, 1),
+                        ("clamped", "gate", "main", 2048, 10005, 10, 10015, 1.5, 1),
+                        ("touches-end", "gate", "main", 2048, 10010, 10, 10020, None, 1),
+                        ("bad", "gate", "main", 2048, 10001, 10, 10011, None, 0),
+                        ("other", "other", "main", 2048, 10001, 10, 10011, None, 1),
+                        ("live", "gate", "live", 2048, 10001, 10, 10011, None, 1),
+                    ],
+                )
+            rows = recorder.recording_rows_between("gate", 10000, 10010, discover_missing=False)
+            self.assertEqual(
+                [row["path"] for row in rows],
+                ["long", "earlier-end", "first-tie", "second-tie", "clamped"],
+            )
+            self.assertEqual(rows[-1]["end_epoch"], 10006.5)
+            self.assertEqual(rows[-1]["duration_seconds"], 1.5)
+            with recorder._index_connection() as connection:
+                connection.execute("DROP INDEX recordings_retention_totals")
+            self.assertEqual(
+                recorder.recording_rows_between("gate", 10000, 10010, discover_missing=False), rows,
+            )
+
+    def test_recording_range_seek_discovery_keeps_indexed_unplayable_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            hour = Path(tmpdir) / "recordings" / "gate" / "main" / "2026-07-11" / "11"
+            hour.mkdir(parents=True)
+            clip = hour / "20260711-113000.mp4"
+            clip.write_bytes(b"x" * 2048)
+            start = recorder.recording_start_epoch(clip)
+            self.assertIsNotNone(start)
+            recorder._store_recording_rows("gate", "main", [dict(self._row(clip, start), playable=False)])
+            with patch.object(recorder, "_recording_rows_for_files", side_effect=AssertionError("rediscovered")):
+                self.assertEqual(recorder.recording_rows_between("gate", start, start + 10), [])
+
     def test_recording_range_removes_missing_index_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)

@@ -365,16 +365,38 @@ class RecordingIndexMixin:
         discover_missing: bool = True,
     ) -> list[dict]:
         source = "main" if source == "main" else "live"
+
+        def range_hint(connection: sqlite3.Connection) -> str:
+            # ORDER BY start_epoch normally walks all earlier segments.
+            # Probe the end-time index in the same snapshot instead of
+            # assuming that the last segment is near the current clock.
+            # Only the probe is capped: a long clip may overlap any window.
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            try:
+                large_tail = connection.execute(
+                    f"SELECT 1 FROM recordings INDEXED BY {RETENTION_TOTALS_INDEX} "
+                    "WHERE camera_id = ? AND source = ? AND end_epoch > ? LIMIT 1 OFFSET 512",
+                    (camera_id, source, start_epoch),
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                if str(error) != f"no such index: {RETENTION_TOTALS_INDEX}":
+                    raise
+                return ""  # Older indexes still support the original query.
+            return "" if large_tail else f"INDEXED BY {RETENTION_TOTALS_INDEX}"
+
         def indexed_rows() -> list[dict]:
             with self._index_connection() as connection:
+                hint = range_hint(connection)
+                # Preserve the start-time index's tie order on either plan.
                 indexed = connection.execute(
-                    """
+                    f"""
                     SELECT path, name, size_bytes, modified_at, start_epoch, duration_seconds, end_epoch, source,
                            playable, health_error, stream_fingerprint, fingerprint_checked,
                            playback_duration_seconds, location_id
-                    FROM recordings
+                    FROM recordings {hint}
                     WHERE camera_id = ? AND source = ? AND playable = 1 AND end_epoch > ? AND start_epoch < ?
-                    ORDER BY start_epoch
+                    ORDER BY start_epoch, end_epoch, rowid
                     """,
                     (camera_id, source, start_epoch, end_epoch),
                 ).fetchall()
@@ -418,11 +440,12 @@ class RecordingIndexMixin:
                 files.extend(self._glob_mp4s(day_dir, "??/*.mp4"))
             current_date += timedelta(days=1)
         with self._index_connection() as connection:
+            hint = range_hint(connection)
             indexed_paths = {
                 str(row[0])
                 for row in connection.execute(
-                    """
-                    SELECT path FROM recordings
+                    f"""
+                    SELECT path FROM recordings {hint}
                     WHERE camera_id = ? AND source = ? AND end_epoch > ? AND start_epoch < ?
                     """,
                     (camera_id, source, start_epoch, end_epoch),
