@@ -9,6 +9,7 @@ import queue
 import shutil
 import time
 from collections.abc import Callable
+from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -87,6 +88,14 @@ def _sse_message(event_type: str, payload: object, event_id: str | None = None) 
     lines.append(f"event: {event_type}")
     lines.append(f"data: {json.dumps(payload, separators=(',', ':'), default=str)}")
     return "\n".join(lines) + "\n\n"
+
+
+class _EventStreamResponse(StreamingResponse):
+    """Unsubscribe even if sending a yielded event raises or is cancelled."""
+
+    async def stream_response(self, send) -> None:
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
 
 
 # Camera fields integrations display. camera_state also fires on ONVIF poll
@@ -227,12 +236,17 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
                     connection_cursor = subscription_cursor if incidents_only else active_manager.state_events.cursor
                     snapshot_sequence = active_manager.state_events.sequence(connection_cursor)
                     if incidents_only:
-                        yield _sse_message("incident_notifications_state", {
-                            "schema_version": 3,
-                            "incidents": [active_manager.incident_notification_payload(item)
-                                          for item in await asyncio.to_thread(active_manager.incidents.snapshot)
-                                          if active_manager.incident_notification_allowed(item)],
-                        })
+                        # Projection and encoding can touch the entire roster
+                        # for hundreds of incidents on an initial connection.
+                        def initial_incidents() -> str:
+                            return _sse_message("incident_notifications_state", {
+                                "schema_version": 3,
+                                "incidents": [active_manager.incident_notification_payload(item)
+                                              for item in active_manager.incidents.snapshot()
+                                              if active_manager.incident_notification_allowed(item)],
+                            })
+
+                        yield await asyncio.to_thread(initial_incidents)
                     else:
                         if wanted("cameras_state"):
                             yield _sse_message("cameras_state", await asyncio.to_thread(active_manager.statuses))
@@ -345,7 +359,7 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
             finally:
                 await source.aclose()
 
-        return StreamingResponse(
+        return _EventStreamResponse(
             authorized_chunks(),
             media_type="text/event-stream",
             headers={

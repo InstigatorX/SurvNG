@@ -1,10 +1,12 @@
 import asyncio
 import json
+import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import uvicorn
+import pytest
 
 import survng.app.system_routes as system_routes
 from survng.app import process_exit
@@ -89,6 +91,50 @@ def test_unconsumed_stream_does_not_subscribe_to_the_broker() -> None:
         assert not broker._subscribers
 
     asyncio.run(create_without_consuming())
+
+
+def test_failed_sse_send_releases_subscription_before_response_is_discarded():
+    async def run():
+        broker = StateEventBroker()
+        manager = SimpleNamespace(state_events=broker)
+        response = await stream_handler(manager, Mock())(StreamRequest(types="incident"))
+
+        async def fail_body(message):
+            if message["type"] == "http.response.body":
+                assert broker._subscribers
+                raise RuntimeError("peer went away")
+
+        with pytest.raises(RuntimeError, match="peer went away"):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, asyncio.Event().wait, fail_body)
+        assert not broker._subscribers
+
+    asyncio.run(run())
+
+
+def test_initial_sse_incident_projection_runs_off_the_loop(monkeypatch):
+    loop_thread = threading.get_ident()
+    called = []
+    encode = system_routes._sse_message
+
+    def checked_encode(name, *args, **kwargs):
+        if name == "incident_notifications_state":
+            called.append(threading.get_ident())
+        return encode(name, *args, **kwargs)
+
+    def project(item):
+        called.append(threading.get_ident())
+        return item
+
+    monkeypatch.setattr(system_routes, "_sse_message", checked_encode)
+    manager = SimpleNamespace(
+        state_events=StateEventBroker(), incident_notification_allowed=lambda item: True,
+        incident_notification_payload=project, incidents=SimpleNamespace(snapshot=lambda: [{"revision": 1}]),
+    )
+    request = StreamRequest()
+    request.query_params["incidents_only"] = "1"
+    chunks = asyncio.run(read_chunks(stream_handler(manager, Mock()), request, 3))
+    assert '"revision":1' in chunks[1]
+    assert len(called) == 2 and loop_thread not in called
 
 
 def test_server_drain_finishes_idle_sse_before_lifespan_shutdown(monkeypatch):
