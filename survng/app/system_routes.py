@@ -81,12 +81,30 @@ class SystemRouteBundle:
     handlers: dict[str, Callable[..., Any]]
 
 
+def _sse_data(event_type: str, payload: object) -> str:
+    encode = json.JSONEncoder(separators=(",", ":"), default=str).encode
+    if event_type != "incident_notifications_state" or not isinstance(payload, dict):
+        return encode(payload)
+
+    # The native JSON encoder can hold the GIL through an entire recovery
+    # snapshot, even on a worker thread. Give the loop a turn between
+    # incidents while keeping one atomic SSE message for the subscriber.
+    fields = []
+    for key, value in payload.items():
+        if key == "incidents" and isinstance(value, list):
+            encoded = "[" + ",".join(map(encode, value)) + "]"
+        else:
+            encoded = encode(value)
+        fields.append(f"{encode(key)}:{encoded}")
+    return "{" + ",".join(fields) + "}"
+
+
 def _sse_message(event_type: str, payload: object, event_id: str | None = None) -> str:
     lines = []
     if event_id is not None:
         lines.append(f"id: {event_id}")
     lines.append(f"event: {event_type}")
-    lines.append(f"data: {json.dumps(payload, separators=(',', ':'), default=str)}")
+    lines.append(f"data: {_sse_data(event_type, payload)}")
     return "\n".join(lines) + "\n\n"
 
 

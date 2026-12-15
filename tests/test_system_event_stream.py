@@ -111,6 +111,28 @@ def test_failed_sse_send_releases_subscription_before_response_is_discarded():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("count", [0, 3])
+def test_incident_snapshot_bounds_json_work_and_preserves_wire_format(monkeypatch, count):
+    items = [
+        {"id": number, "text": 'door "open"\n☃', "at": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        for number in range(count)
+    ]
+    payload = {"schema_version": 3, "incidents": items}
+    expected = json.dumps(payload, separators=(",", ":"), default=str)
+    encode = json.JSONEncoder.encode
+
+    def bounded(self, value):
+        # A single native JSON call over the full roster holds the GIL
+        # even when the recovery frame is produced on a worker thread.
+        if items:
+            assert value is not payload and value is not items
+        return encode(self, value)
+
+    monkeypatch.setattr(json.JSONEncoder, "encode", bounded)
+    frame = system_routes._sse_message("incident_notifications_state", payload, "cursor")
+    assert frame == f"id: cursor\nevent: incident_notifications_state\ndata: {expected}\n\n"
+
+
 def test_initial_sse_incident_projection_runs_off_the_loop(monkeypatch):
     loop_thread = threading.get_ident()
     called = []
