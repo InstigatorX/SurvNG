@@ -126,6 +126,70 @@ def manager_with_mocks() -> AppManager:
 
 
 class ManagerLifecycleTest(unittest.TestCase):
+    def test_startup_reads_follow_admission_and_first_cleanup_with_bounded_waits(self) -> None:
+        manager = manager_with_mocks()
+        manager.speech = Mock(initial_retention_pending=True)
+        manager.semantic_index = Mock(initial_warm_pending=True)
+        manager._startup_services_ready = True
+        manager._startup_read_deadline = 120.0
+        manager.wait_for_camera_startup = Mock(return_value=False)
+        manager.recorder.retention_status.return_value = {"state": "idle"}
+        with patch("survng.app.manager.time.monotonic", return_value=10.0) as clock:
+            self.assertFalse(manager._startup_retention_ready())
+            manager.wait_for_camera_startup.assert_called_once_with(0)
+            manager.wait_for_camera_startup.return_value = True
+            for state in ("queued", "planning", "cleaning", "waiting"):
+                manager.recorder.retention_status.return_value = {"state": state}
+                self.assertFalse(manager._startup_retention_ready())
+            manager.recorder.retention_status.return_value = {"state": "idle"}
+            self.assertTrue(manager._startup_retention_ready())
+            self.assertFalse(manager._startup_cache_ready())
+            manager.speech.initial_retention_pending = False
+            self.assertTrue(manager._startup_cache_ready())
+            self.assertFalse(manager._startup_prune_ready())
+            manager.semantic_index.initial_warm_pending = False
+            self.assertTrue(manager._startup_prune_ready())
+            # A busy recorder, absent listener or failed warm cannot starve the next job.
+            manager.wait_for_camera_startup.return_value = False
+            manager.speech.initial_retention_pending = True
+            manager.semantic_index.initial_warm_pending = True
+            clock.return_value = 120.0
+            self.assertTrue(manager._startup_retention_ready())
+            self.assertFalse(manager._startup_cache_ready())
+            clock.return_value = 150.0
+            self.assertTrue(manager._startup_cache_ready())
+            self.assertFalse(manager._startup_prune_ready())
+            clock.return_value = 210.0
+            self.assertTrue(manager._startup_prune_ready())
+
+    def test_startup_retention_keeps_reconciling_until_first_scheduled_read(self) -> None:
+        for state in ("running", "disabled"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                manager = manager_with_mocks()
+                manager.database_dir = Path(directory)
+                manager._startup_retention_ready = Mock(side_effect=[False, False, True])
+                speech = manager._build_speech(manager.config)
+                speech._state = state
+                speech._reconcile = Mock()
+                speech.store = Mock()
+                reads = []
+                ticks = iter(range(5))
+
+                def wait(seconds):
+                    self.assertEqual(seconds, 5)
+                    return next(ticks) == 4
+
+                def candidates(*args, **kwargs):
+                    reads.append(speech._stop.wait.call_count)
+                    return []
+
+                speech.store.retention_candidates.side_effect = candidates
+                with patch.object(speech._stop, "wait", side_effect=wait):
+                    speech._run()
+                self.assertEqual(reads, [3])
+                self.assertEqual(speech._reconcile.call_count, 4 if state == "running" else 0)
+                self.assertEqual(manager._startup_retention_ready.call_count, 3)
+
     def test_restart_reconstructs_unexpired_route_watch_from_incident_store(self) -> None:
         now = datetime.now(timezone.utc)
         manager = object.__new__(AppManager)

@@ -115,7 +115,10 @@ class ObjectClassificationService:
         on_changes: Callable[[list[dict]], None] | None = None,
         read_frame: Callable[[str], np.ndarray | None] | None = None,
         clock: Callable[[], float] = time.time,
+        initial_prune_ready: Callable[[], bool] | None = None,
     ) -> None:
+        self._initial_prune_ready = initial_prune_ready
+        self._initial_prune_started: float | None = None
         self._events = events
         self._index = semantic_index
         self._search = semantic_search
@@ -247,6 +250,8 @@ class ObjectClassificationService:
                 self._wake.clear()
                 continue
             timeout = IDLE_SECONDS
+            if self._prune_requested and self._initial_prune_ready is not None:
+                timeout = BLOCKED_POLL_SECONDS
             with self._refresh_lock:
                 if self._refresh_at is not None:
                     timeout = max(0.05, min(timeout, self._refresh_at - time.monotonic()))
@@ -353,7 +358,15 @@ class ObjectClassificationService:
             self._prune_requested = True
         page = None
         continuation_only = False
-        if self._prune_requested or self._prune_cursor is not None:
+        prune = self._prune_requested or self._prune_cursor is not None
+        if prune and self._initial_prune_ready is not None:
+            # Keep the request pending without self-waking. New events and
+            # deletes are still reconciled on this pass.
+            prune = self._initial_prune_ready()
+            if prune:
+                self._initial_prune_ready = None
+                self._initial_prune_started = time.monotonic()
+        if prune:
             if not self._keep_walking(generation):
                 return
             # Discover before draining wakes, but leave results in place until
@@ -742,6 +755,9 @@ class ObjectClassificationService:
         if self._prune_cursor is None:
             self._prune_requested = False
         self._prune_cursor = more
+        if more is None and self._initial_prune_started is not None:
+            LOGGER.info("Initial crop sweep finished in %.3fs", time.monotonic() - self._initial_prune_started)
+            self._initial_prune_started = None
         if more is not None or self._prune_requested:
             # The next pass should not wait for an unrelated write or idle
             # timeout. Live scoring still runs between pages.

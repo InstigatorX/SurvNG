@@ -2190,6 +2190,54 @@ class SemanticCacheWindowTest(unittest.TestCase):
         self.assertEqual((status["window_days"], status["rows"], status["older_rows"]), (30, 2, 2))
         self.assertTrue(self.old < status["horizon"] < self.recent)
 
+    def test_startup_defers_vector_warm_without_blocking_search_or_shutdown(self) -> None:
+        from survng.app.config import SemanticSearchConfig
+
+        self.index._initial_warm_ready = Mock(side_effect=[False, True])
+        service = SemanticSearchService(
+            SemanticSearchConfig(enabled=True), self.index, Path(self.temporary.name), {}
+        )
+        service.encoder = Mock(identity=self.identity)
+        during = []
+
+        def pending(seconds):
+            self.assertLessEqual(seconds, 1)
+            self.assertFalse(service._backfill_running)
+            during.append(self._ranked())
+            self.assertIsNone(self.index._vector_cache)
+            return False
+
+        with (
+            patch.object(service, "_retry_quarantined_media"),
+            patch.object(service, "_backfill"),
+            patch.object(self.index, "has_media_failures", return_value=False),
+            patch.object(service._stop, "wait", side_effect=pending),
+        ):
+            service._run_backfill(object())
+        self.assertEqual(during, [self._ranked()])
+        self.assertEqual([key for key, _ in during[0]], [1, 2, 4, 3])
+        self.assertIsNotNone(self.index._vector_cache)
+        self.assertFalse(self.index.initial_warm_pending)
+
+    def test_startup_stop_wakes_cache_deferral(self) -> None:
+        from survng.app.config import SemanticSearchConfig
+
+        self.index._initial_warm_ready = lambda: False
+        service = SemanticSearchService(
+            SemanticSearchConfig(enabled=True), self.index, Path(self.temporary.name), {}
+        )
+        service.encoder = Mock(identity=self.identity)
+        with (
+            patch.object(service, "_retry_quarantined_media"),
+            patch.object(service, "_backfill"),
+            patch.object(self.index, "has_media_failures", return_value=False),
+            patch.object(self.index, "warm_search_cache") as warm,
+            patch.object(service._stop, "wait", return_value=True) as wait,
+        ):
+            service._run_backfill(object())
+        warm.assert_not_called()
+        wait.assert_called_once()
+
     def test_a_range_inside_the_window_reads_no_vectors_from_the_database(self) -> None:
         self.index.set_cache_window_days(30)
         self._ranked()

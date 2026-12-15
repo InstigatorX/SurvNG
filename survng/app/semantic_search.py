@@ -452,8 +452,12 @@ class SemanticIndex:
         self,
         database_path: Path,
         database_write_lock: threading.RLock | None = None,
+        *,
+        initial_warm_ready: Callable[[], bool] | None = None,
     ) -> None:
         self.database_path = Path(database_path)
+        self._initial_warm_ready = initial_warm_ready
+        self._deferring_warm = False
         self._lock = threading.Lock()
         self._database_write_lock = database_write_lock or threading.RLock()
         self._cache_lock = threading.RLock()
@@ -571,8 +575,7 @@ class SemanticIndex:
                 on semantic_embeddings(event_id)
                 """
             )
-            # coverage() runs on every status read (telemetry, runtime
-            # monitor, status API). Covering the generation's event_id keeps
+            # coverage() runs on full status reads. Covering the generation's event_id keeps
             # count(distinct event_id) on index pages instead of reading every
             # embedding row (each carries a multi-KB vector blob).
             create_index_logged(
@@ -1305,6 +1308,32 @@ class SemanticIndex:
                 if should_stop is not None:
                     connection.set_progress_handler(None, 0)
 
+    @property
+    def initial_warm_pending(self) -> bool:
+        return self._initial_warm_ready is not None
+
+    def warm_after_backfill(self, identity: SemanticModelIdentity, stop: threading.Event) -> None:
+        ready = self._initial_warm_ready
+        if ready is None:
+            self.warm_search_cache(identity, should_stop=stop.is_set)
+            return
+        # Wait outside the cache lock and without holding a reader. Live
+        # indexing continues, and searches can still score their own snapshot.
+        self._deferring_warm = True
+        try:
+            while not ready():
+                if stop.wait(1.0):
+                    return
+            if stop.is_set():
+                return
+            started = time.monotonic()
+            self.warm_search_cache(identity, should_stop=stop.is_set)
+            if not stop.is_set():
+                self._initial_warm_ready = None
+                LOGGER.info("Initial semantic cache pass finished in %.3fs", time.monotonic() - started)
+        finally:
+            self._deferring_warm = False
+
     def warm_search_cache(
         self,
         identity: SemanticModelIdentity,
@@ -1652,7 +1681,7 @@ class SemanticIndex:
         # cache. Only when the loaded cache is for the current window, else
         # the search would never load a changed one.
         current = self._vector_cache
-        skip_cache = bool(
+        skip_cache = (current is None and self._deferring_warm) or bool(
             end_at and current is not None and current.horizon
             and current.generation == identity.generation
             and not current.force_rebuild
@@ -4258,9 +4287,7 @@ class SemanticSearchService(DisabledSemanticSearch):
                     self._set_backfill_running(False)
                 encoder = self.encoder
                 if encoder is not None:
-                    self.index.warm_search_cache(
-                        encoder.identity, should_stop=self._stop.is_set,
-                    )
+                    self.index.warm_after_backfill(encoder.identity, self._stop)
                 if encoder is None or not self.index.has_media_failures(encoder.identity):
                     return
                 if self._stop.wait(SEMANTIC_MEDIA_QUARANTINE_RETRY_SECONDS):

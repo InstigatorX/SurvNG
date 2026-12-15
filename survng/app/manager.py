@@ -98,6 +98,11 @@ FACE_IDENTITY_LIVE_SECONDS = 30 * 60.0
 FACE_CAPTURE_IDENTITY_OFFSET = 1_000_000_000
 # A name sync that could not record anything waits this long to try again.
 IDENTITY_SYNC_RETRY_SECONDS = 60.0
+# Give the first recording pass priority. Even sustained storage pressure,
+# a stuck optional service or a large backfill must not starve later work.
+STARTUP_RETENTION_WAIT_SECONDS = 120.0
+STARTUP_SPEECH_WAIT_SECONDS = 30.0
+STARTUP_CACHE_WAIT_SECONDS = 60.0
 
 
 def _route_provenance_from_event(
@@ -300,7 +305,8 @@ class AppManager:
             self.events.db_path, self.database_write_lock
         )
         self.semantic_index = SemanticIndex(
-            self.events.db_path, self.database_write_lock
+            self.events.db_path, self.database_write_lock,
+            initial_warm_ready=self._startup_cache_ready,
         )
         self.recording = RecordingLifecycle(
             config=config,
@@ -419,6 +425,7 @@ class AppManager:
             storage_dir=self.storage_dir,
             media_storage=self.media_storage,
             on_changes=self._object_class_changes,
+            initial_prune_ready=self._startup_prune_ready,
         )
         self.database_retention = DatabaseRetention(
             self.events, lambda: self.config.database_retention,
@@ -460,6 +467,7 @@ class AppManager:
         self._started = False
         self._closed = False
         self._startup_services_ready = False
+        self._startup_read_deadline = 0.0
         self._startup_timings: dict[str, float] = {}
         camera_startup = CameraStartupCoordinator(
             max_concurrency=CAMERA_STARTUP_MAX_CONCURRENCY,
@@ -859,6 +867,7 @@ class AppManager:
             self._stopping = False
             self._startup_services_ready = False
             startup_started = time.monotonic()
+            self._startup_read_deadline = startup_started + STARTUP_RETENTION_WAIT_SECONDS
             phase_started = startup_started
             try:
                 self.ema_route_candidates.start()
@@ -944,6 +953,23 @@ class AppManager:
                 self._started = False
                 raise
 
+    def _startup_retention_ready(self) -> bool:
+        # These probes run on the existing background workers. Never wait
+        # on the manager lifecycle lock while shutdown may be joining them.
+        return time.monotonic() >= self._startup_read_deadline or (
+            self._startup_services_ready and self.wait_for_camera_startup(0)
+            and self.recorder.retention_status()["state"] == "idle"
+        )
+
+    def _startup_cache_ready(self) -> bool:
+        return time.monotonic() >= self._startup_read_deadline + STARTUP_SPEECH_WAIT_SECONDS or (
+            self._startup_retention_ready() and not self.speech.initial_retention_pending
+        )
+
+    def _startup_prune_ready(self) -> bool:
+        deadline = self._startup_read_deadline + STARTUP_SPEECH_WAIT_SECONDS + STARTUP_CACHE_WAIT_SECONDS
+        return time.monotonic() >= deadline or not self.semantic_index.initial_warm_pending
+
     def _build_speech(self, config: AppConfig) -> SpeechLifecycle:
         return SpeechLifecycle(
             config,
@@ -954,6 +980,7 @@ class AppManager:
             episode_windows=lambda camera_id, start, end: self.events.scene_episode_windows_overlapping(camera_id, start, end),
             recording_windows=self._speech_recording_ranges,
             request_incident_check=self._speech_incident_check,
+            initial_retention_ready=self._startup_retention_ready,
         )
 
     def reconfigure_speech(self, config: AppConfig) -> None:

@@ -555,6 +555,31 @@ class ObjectClassServiceTest(unittest.TestCase):
         self.assertGreater(self.index.delete_generation_source(IDENTITY, "object_crop"), 0)
         self.assertTrue(self.service._overflow.is_set())
 
+    def test_startup_prune_preserves_live_scoring_and_resumes_without_another_write(self):
+        old = self.add()
+        self.index_event(old, self.fedex())
+        self.service.run_once()
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("delete from semantic_embeddings")
+        worker = self.make_service()
+        ready = False
+        worker._initial_prune_ready = lambda: ready
+        worker.run_once()
+        self.assertTrue(self.classes(old))
+        live = self.add(seconds=1800)
+        self.index_event(live, self.fedex())
+        worker._wake.clear()
+        worker.run_once()
+        self.assertTrue(self.classes(live))
+        self.assertTrue(self.classes(old))
+        self.assertFalse(worker._wake.is_set())
+        ready = True
+        worker.run_once()
+        self.assertFalse(self.classes(old))
+        self.assertTrue(self.classes(live))
+        self.assertFalse(worker._prune_requested)
+        self.assertIsNone(worker._prune_cursor)
+
     def test_prune_yields_after_a_healthy_page_then_visits_each_orphan_while_scoring_live(self):
         events = [self.add(seconds=n * 3600) for n in range(3)]
         for event in events:
