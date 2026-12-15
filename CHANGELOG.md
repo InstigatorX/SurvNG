@@ -2,14 +2,13 @@
 
 ## Unreleased
 
-- **Zoom into recordings from any camera.** While an incident plays (in the
-  incident preview or on the incident page) or on the Timeline, scroll or
-  pinch over the video to zoom, drag to move around and double-click or use
-  *Reset zoom* to see the whole picture again, as fisheye and panorama
-  cameras already allowed. Panning stops at the picture's edges. The Timeline
-  keeps the zoom while you scrub and resets it when you change camera; the
-  zoom is off while AI, track or depth overlays are shown so their boxes line
-  up.
+- **Zoom into incident recordings from any camera.** While an incident
+  plays, in the incident preview or on the incident page, scroll or pinch
+  over the video to zoom, drag to move around and double-click or use
+  *Reset zoom* to see the whole picture again, as the Timeline and fisheye
+  and panorama cameras already allowed. Panning stops at the picture's edges.
+  The zoom is off while AI, track or depth overlays are shown so their boxes
+  line up.
 
 ## SurvNG v3.0
 

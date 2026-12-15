@@ -59,6 +59,15 @@ function ZoomSurface() {
     const surface = surfaceRef.current;
     if (!surface) return undefined;
     const wheel = (event) => {
+      // A sideways scroll is not a zoom.
+      if (!event.deltaY) return;
+      if (zoomRef.current.scale <= 1) {
+        // As on the Timeline: nothing to zoom out of leaves the wheel to the
+        // page, and a page scrolled down is being scrolled back up, not
+        // zoomed, unless the wheel is a pinch (which arrives with Ctrl held).
+        if (event.deltaY > 0) return;
+        if (!event.ctrlKey && (document.scrollingElement?.scrollTop || 0) > 0) return;
+      }
       event.preventDefault();
       event.stopPropagation();
       setZoom(zoomPictureAt(zoomRef.current, event.deltaY, ...fromCenter(event.clientX, event.clientY)));
@@ -146,8 +155,9 @@ function ZoomSurface() {
 }
 
 /**
- * Scroll or pinch to zoom, and drag to move around, a recording from a camera
- * with an ordinary lens; a fisheye or panorama camera has FisheyeView instead.
+ * Scroll or pinch to zoom, and drag to move around, an incident recording
+ * from a camera with an ordinary lens, as the Timeline player allows
+ * (useFollowCamera); a fisheye or panorama camera has FisheyeView instead.
  *
  * Render it inside the positioned element that holds the player's <video>
  * elements, next to FisheyeView. The zoom lasts until resetKey changes or the

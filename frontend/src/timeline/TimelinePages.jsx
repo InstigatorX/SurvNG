@@ -38,7 +38,6 @@ import {
 } from "lucide-react";
 import { liveFramingStyle } from "../liveFraming.mjs";
 import { FisheyeView } from "../shared/FisheyeView.jsx";
-import { MediaZoom } from "../shared/MediaZoom.jsx";
 import { browserStorage } from "../storage.mjs";
 import { canSetClipBoundaryAtPlayhead, clipPreviewReachedEnd, clipRangeIsValid, setClipBoundaryAtPlayhead } from "../recordingClipSelection.mjs";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
@@ -3601,7 +3600,6 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
             />
           ) : null}
           <FisheyeView camera={cameras.find((camera) => camera.id === activeCameraId)} interactive sources=":scope > video" disabled={aiOverlayActive} />
-          <MediaZoom camera={cameras.find((camera) => camera.id === activeCameraId)} resetKey={activeCameraId} disabled={aiOverlayActive} />
           {coveringNativeStartup ? <div className="recording-hero-startup-cover" aria-hidden="true" /> : null}
           <FrameStepOverlay stepper={frameStep} />
           <ScrubFrameOverlay ref={scrubOverlayRef} seeking={heroSeeking} />
