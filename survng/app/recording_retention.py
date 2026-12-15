@@ -1458,10 +1458,51 @@ class RecordingRetentionService:
         match = _GENERATED_SUFFIX.search(path)
         return match.group(1) if match else path
 
+    def _oldest_member_rows(
+        self,
+        bounds: tuple[int, int],
+        camera: str,
+        source: str,
+        cutoff: float,
+        location: str | None,
+    ) -> Iterator[sqlite3.Row]:
+        """Release the index snapshot before merging or checking references."""
+        index = "recordings_location_retention" if location is not None else "recordings_range"
+        clause = "AND location_id = ?" if location is not None else ""
+        params = (camera, source, cutoff, cutoff, *bounds)
+        if location is not None:
+            params += (location,)
+        # A moved row may reappear later. Bound even an all-protected scan
+        # by the original rowid span without counting the entire archive.
+        available = bounds[1] - bounds[0] + 1
+        fetched = 0
+        after: tuple[float, float, int] | None = None
+        while fetched < available and not self._stop.is_set():
+            # Start small for younger streams, then grow during long prefixes.
+            size = min(max(8, fetched), _PROTECTION_PAGE_SIZE, available - fetched)
+            seek = "AND (start_epoch, end_epoch, rowid) > (?, ?, ?)" if after else ""
+            with self.connection_factory() as connection:
+                page = connection.execute(
+                    f"""
+                    SELECT {", ".join(_IDENTITY_COLUMNS)}
+                    FROM recordings INDEXED BY {index}
+                    WHERE camera_id = ? AND source = ? AND start_epoch < ? AND end_epoch < ?
+                      AND rowid BETWEEN ? AND ? {clause} {seek}
+                    ORDER BY start_epoch, end_epoch, rowid LIMIT ?
+                    """,
+                    (*params, *(after or ()), size),
+                ).fetchall()
+            yield from page
+            if len(page) < size:
+                return
+            fetched += len(page)
+            last = page[-1]
+            after = last["start_epoch"], last["end_epoch"], last["rowid"]
+
     @contextmanager
     def _oldest_group_rows(
         self,
-        connection: sqlite3.Connection,
+        bounds: tuple[int, int],
         groups: Sequence[Mapping[str, Any]],
         *,
         excluded: Callable[[set[str]], set[str]],
@@ -1474,8 +1515,6 @@ class RecordingRetentionService:
         """Merge oldest-first streams, seeking only the requested pressure locations."""
         # An IN over several volumes can sort the whole backlog. Use one
         # ordered seek per member, merging before the shared per-stream limit.
-        index = "recordings_location_retention" if location_ids else "recordings_range"
-        clause = "AND location_id = ?" if location_ids else ""
         with ExitStack() as stack:
             streams: list[Iterator[sqlite3.Row]] = []
             for group in groups:
@@ -1489,18 +1528,10 @@ class RecordingRetentionService:
                     )
                 members = []
                 for location in location_ids or (None,):
-                    params = (group["camera_id"], group["source"], cutoff, cutoff)
-                    cursor = connection.execute(
-                        f"""
-                        SELECT {", ".join(_IDENTITY_COLUMNS)}
-                        FROM recordings INDEXED BY {index}
-                        WHERE camera_id = ? AND source = ? AND start_epoch < ? AND end_epoch < ?
-                          {clause}
-                        ORDER BY start_epoch, end_epoch, rowid
-                        """,
-                        params if location is None else (*params, location),
+                    rows = self._oldest_member_rows(
+                        bounds, group["camera_id"], group["source"], cutoff, location,
                     )
-                    members.append(stack.enter_context(closing(cursor)))
+                    members.append(stack.enter_context(closing(rows)))
                 ordered = heapq.merge(
                     *members, key=lambda row: (row["start_epoch"], row["end_epoch"], row["rowid"]),
                 )
@@ -1591,10 +1622,16 @@ class RecordingRetentionService:
         excluded = self._selection_protection()
         candidates: dict[str, sqlite3.Row] = {}
         with self.connection_factory() as connection:
+            # Two independent seeks. Leave backfilled rows for the next pass.
+            first, last = connection.execute(
+                "SELECT (SELECT min(rowid) FROM recordings), (SELECT max(rowid) FROM recordings)"
+            ).fetchone()
+        if first is not None:
+            bounds = first, last
             expiring_groups = list(groups)
             if expiring_groups:
                 with self._oldest_group_rows(
-                    connection,
+                    bounds,
                     expiring_groups,
                     excluded=excluded,
                     protected_cutoff=protected_cutoff,
@@ -1639,7 +1676,7 @@ class RecordingRetentionService:
                 if budget <= already_selected:
                     continue
                 with self._oldest_group_rows(
-                    connection,
+                    bounds,
                     expiring_groups,
                     excluded=excluded,
                     protected_cutoff=protected_cutoff,
@@ -1669,7 +1706,7 @@ class RecordingRetentionService:
                             break
             if quota_remaining > selected_bytes and len(candidates) < limit:
                 with self._oldest_group_rows(
-                    connection,
+                    bounds,
                     expiring_groups,
                     excluded=excluded,
                     protected_cutoff=protected_cutoff,

@@ -457,12 +457,17 @@ def test_small_expiry_does_not_stage_all_protected_paths(tmp_path: Path) -> None
     assert len(statements) < 50
     # With known expiry go straight to selection, rechecking the released lease.
     connections.clear()
+    statements.clear()
     paths.remove(segment)
     batch = service._candidates(
         plan, now_epoch=now, quota_reclaim_bytes=0, free_reclaim_by_location={},
     )
     assert [row["path"] for row in batch] == [segment]
-    assert len(connections) == 1
+    # One short read captures the rowid bounds, then one page supplies the
+    # candidate. Neither an idle expiry probe nor a second page is needed.
+    assert len(connections) == len(statements) == 2
+    assert "max(rowid)" in statements[0].lower()
+    assert "order by start_epoch" in statements[1].lower()
 
 
 @pytest.mark.parametrize("backlog", [False, True])
@@ -568,6 +573,67 @@ def test_global_batch_bounds_probes_of_younger_protected_stream(tmp_path: Path, 
     )
     assert [row["path"] for row in rows] == [row[0] for row in oldest]
     assert sum(len(call.args[0]) for call in subset.call_args_list) <= 256
+
+
+@pytest.mark.parametrize("mode", ["age", "quota", "pooled"])
+def test_selection_releases_index_before_each_protection_lookup(tmp_path: Path, mode: str) -> None:
+    index = _recording_index(tmp_path)
+    # Equal timestamps force continuation through the rowid tie-breaker.
+    clips = [(f"/gate/{i}", "gate", 1, 2, "a" if i % 2 else "b") for i in range(800)]
+    _insert_clips(index, clips)
+    protected = {row[0] for row in clips[:750]}
+
+    def subset(paths):
+        # A writer can commit even when a WAL reader still pins old frames.
+        # Truncation also requires all the recording readers to have left.
+        with sqlite3.connect(index, timeout=0) as writer:
+            writer.execute("update recordings set modified_at=modified_at+1 where path='/gate/0'")
+            writer.commit()
+            assert writer.execute("pragma wal_checkpoint(truncate)").fetchone() == (0, 0, 0)
+        return protected.intersection(paths)
+
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(index), RecordingRetentionConfig(),
+        protected_paths_provider=set, protected_subset_provider=subset,
+    )
+    groups = [{"camera_id": "gate", "source": "main", "retention_days": 7 if mode == "age" else 30}]
+    rows = service._candidates(
+        {"per_camera": groups, "reclaim": {"pressure_location_ids": {"pool": ["a", "b"]}}},
+        now_epoch=2_000_000, quota_reclaim_bytes=50 if mode == "quota" else 0,
+        free_reclaim_by_location={"pool": 50} if mode == "pooled" else {},
+    )
+    assert [row["path"] for row in rows] == [row[0] for row in clips[750:]]
+
+
+def test_selection_does_not_chase_new_or_retimed_clips(tmp_path: Path) -> None:
+    index = _recording_index(tmp_path)
+    clips = [(f"/gate/{i}", "gate", i, i + 1, "a") for i in range(1024)]
+    _insert_clips(index, clips)
+    with sqlite3.connect(index) as writer:
+        # Rowids are signed. A negative maximum is still a nonempty archive.
+        writer.execute("update recordings set rowid=rowid-2048")
+    seen = set()
+
+    def subset(paths):
+        assert not paths & seen
+        if not seen:
+            # A backfill lands in the unread suffix and the first page moves
+            # past the end. The next cleanup pass can inspect those changes.
+            _insert_clips(index, [("/new", "gate", 900, 901, "a")])
+            with sqlite3.connect(index) as writer:
+                writer.execute("update recordings set start_epoch=2000,end_epoch=2001 where path='/gate/0'")
+        seen.update(paths)
+        return paths
+
+    service = RecordingRetentionService(
+        tmp_path, tmp_path / "recordings", _connect(index), RecordingRetentionConfig(),
+        protected_paths_provider=set, protected_subset_provider=subset,
+    )
+    assert service._candidates(
+        {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
+        now_epoch=2_000_000, quota_reclaim_bytes=0, free_reclaim_by_location={},
+    ) == []
+    assert seen == {row[0] for row in clips}
 
 
 def test_long_protected_prefix_uses_fewer_bounded_lookups(tmp_path: Path) -> None:
