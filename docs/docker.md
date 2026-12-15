@@ -138,6 +138,13 @@ to delete volumes. The archive covers `/config` and `/data`. For an upgrade,
 back up every media volume including snapshots and volume identities while
 the service is stopped.
 
+`volume-identity.sqlite3` in `/data/database` (in the archive)
+pairs each media location with the `.survng-volume` file on its disk.
+Restore it together with the other databases. If they come back without
+it, SurvNG defers new recordings and cleanup on the locations they
+reference until each volume is verified. See
+[Verifying mounted media](storage.md#verifying-mounted-media).
+
 ## Stopping
 
 Docker allows 60 seconds (`stop_grace_period`). The entrypoint releases ONVIF
