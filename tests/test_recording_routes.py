@@ -382,6 +382,32 @@ class RecordingRouteLifecycleTests(TestCase):
                     if kind == "event":
                         self.assertEqual(query["trim_end"], ["true"])
 
+    def test_recording_window_includes_raw_video_lead_without_paths(self) -> None:
+        manager = _Manager("current")
+        origin = 1735689600.0004
+        stem = "20250101-000000.000400+0000-" + "a" * 32
+        first = f"/private/{stem}-000000000.mp4"
+        later = f"/private/{stem}-000000001.mp4"
+        rows = [
+            {"path": first, "start_epoch": origin + .8, "end_epoch": origin + 3.8,
+             "duration_seconds": 3.0, "playback_duration_seconds": 3.0},
+            {"path": later, "start_epoch": origin + 4, "end_epoch": origin + 7,
+             "duration_seconds": 3.0, "playback_duration_seconds": 3.0},
+        ]
+        dependencies = replace(_dependencies(lambda: manager), recording_day_rows=lambda *_: rows)
+        window = create_recording_router(dependencies).handlers["recording_window"]
+        public = window("gate", origin, origin + 10)["recordings"]
+        self.assertEqual(public[0].get("video_lead_seconds"), .8)
+        self.assertEqual(public[0]["start_epoch"], rows[0]["start_epoch"])
+        self.assertNotIn("video_lead_seconds", public[1])
+        self.assertNotIn("/private/", str(public))
+        self.assertEqual(rows[0]["path"], first)
+        self.assertNotIn("video_lead_seconds", rows[0])
+        # A first cut may have an audio tail without a lead.
+        rows[0].update(start_epoch=origin, end_epoch=origin + 3)
+        public = window("gate", origin, origin + 10)["recordings"]
+        self.assertEqual(public[0].get("video_lead_seconds"), 0.0)
+
     def test_native_segment_uses_indexed_epoch_lookup(self) -> None:
         manager = _Manager("current")
         requested: list[tuple[object, ...]] = []

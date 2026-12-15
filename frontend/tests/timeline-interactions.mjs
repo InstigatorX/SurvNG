@@ -48,6 +48,11 @@ try {
   mkdirSync(media);
   execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=12:d=30", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "120", "-sc_threshold", "0", "-f", "hls", "-hls_time", "10", "-hls_playlist_type", "vod", "-hls_segment_filename", join(media, "%d.ts"), join(media, "index.m3u8")]);
   execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-i", join(media, "0.ts"), "-c", "copy", "-movflags", "+faststart", join(media, "segment.mp4")]);
+  execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=10:d=2",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+    "-vf", "setpts=PTS+0.2/TB", "-fps_mode", "passthrough", "-c:v", "libx264",
+    "-threads", "1", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", join(media, "tail.mp4")]);
   execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-i", join(media, "0.ts"), "-frames:v", "1", join(media, "preview.jpg")]);
   server = await createServer({ root, configFile: false, logLevel: "error", cacheDir: join(temporary, "vite"), server: { host: "127.0.0.1", port: Number(process.env.TIMELINE_INTERACTIONS_PORT) || 0 }, plugins: [{ name: "full-timeline-fixture", configureServer(vite) {
     vite.middlewares.use((req, res, next) => {
@@ -80,7 +85,7 @@ try {
         if (kind === "segment.mp4") { serveFile(req, res, join(media, "segment.mp4")); return; }
         if (kind === "preview.jpg") { serveFile(req, res, join(media, "preview.jpg")); return; }
       }
-      if (/^\/timeline-interactions-media\/[012]\.ts$/.test(path)) { serveFile(req, res, join(media, path.split("/").at(-1))); return; }
+      if (/^\/timeline-interactions-media\/([012]\.ts|tail\.mp4)$/.test(path)) { serveFile(req, res, join(media, path.split("/").at(-1))); return; }
       if (path.startsWith("/api/")) { res.writeHead(404); res.end(`Unmocked fixture API: ${path}`); return; }
       next();
     });
@@ -94,6 +99,7 @@ try {
     const engine = process.env.TIMELINE_INTERACTIONS_BROWSER || "chromium";
     const macChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
     browser = engine === "webkit" ? await webkit.launch() : await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || (existsSync(macChrome) ? macChrome : undefined), headless: true });
+    await runArchiveReplayCheck(browser, url);
     await runAvailabilityPlaybackCheck(browser, url);
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
     const errors = [];
@@ -177,6 +183,47 @@ try {
   for (const response of streams) response.end();
   await server?.close();
   rmSync(temporary, { recursive: true, force: true });
+}
+
+async function runArchiveReplayCheck(browser, url) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  await page.clock.setFixedTime(new Date((dayStart + 36 * 3600) * 1000));
+  const start = Number(new URL(url).searchParams.get("at"));
+  const range = { start_epoch: start, end_epoch: start + 2 };
+  await page.route("**/recordings/day?**", route => route.fulfill({ json: {
+    available_sources: ["main"], availability: [range], incidents: [],
+  } }));
+  await page.route("**/recordings/window?**", route => {
+    const query = new URL(route.request().url()).searchParams;
+    return route.fulfill({ json: {
+      start_epoch: Number(query.get("start_epoch")), end_epoch: Number(query.get("end_epoch")),
+      recordings: [{ ...range, duration_seconds: 2, video_lead_seconds: .2 }],
+    } });
+  });
+  await page.route("**/recordings/segment.mp4?**", route => route.continue({
+    url: new URL("/timeline-interactions-media/tail.mp4", route.request().url()).href,
+  }));
+  await page.goto(url + "&transport=original");
+  const video = page.locator(".recording-hero-media video.active");
+  await video.waitFor();
+  const play = page.locator(".recording-hero-controls").getByRole("button", { name: "Play", exact: true });
+  await play.click();
+  await page.waitForFunction(() => {
+    const video = document.querySelector(".recording-hero-media video.active");
+    return video?.paused && video.currentTime >= 2.2;
+  });
+  assert.ok(await video.evaluate(v => !v.ended && v.duration >= 4.9 && v.currentTime < 3),
+    "stop on the last video frame before the audio tail");
+  await play.waitFor({ state: "visible", timeout: 2000 });
+  await video.evaluate(v => v.addEventListener("seeking", () => { window.replayTime = v.currentTime; }, { once: true }));
+  await play.click();
+  await page.waitForFunction(() => {
+    const video = document.querySelector(".recording-hero-media video.active");
+    return !video.paused && !video.seeking && video.currentTime > .3 && video.currentTime < 2;
+  });
+  assert.ok(Math.abs(await page.evaluate(() => window.replayTime) - .2) < .05,
+    "replay starts at the first video sample, after audio preroll");
+  await page.close();
 }
 
 async function runAvailabilityPlaybackCheck(browser, url) {

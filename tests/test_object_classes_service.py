@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -553,6 +554,224 @@ class ObjectClassServiceTest(unittest.TestCase):
         self.service._overflow.clear()
         self.assertGreater(self.index.delete_generation_source(IDENTITY, "object_crop"), 0)
         self.assertTrue(self.service._overflow.is_set())
+
+    def test_startup_prune_preserves_live_scoring_and_resumes_without_another_write(self):
+        old = self.add()
+        self.index_event(old, self.fedex())
+        self.service.run_once()
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("delete from semantic_embeddings")
+        worker = self.make_service()
+        ready = False
+        worker._initial_prune_ready = lambda: ready
+        worker.run_once()
+        self.assertTrue(self.classes(old))
+        live = self.add(seconds=1800)
+        self.index_event(live, self.fedex())
+        worker._wake.clear()
+        worker.run_once()
+        self.assertTrue(self.classes(live))
+        self.assertTrue(self.classes(old))
+        self.assertFalse(worker._wake.is_set())
+        ready = True
+        worker.run_once()
+        self.assertFalse(self.classes(old))
+        self.assertTrue(self.classes(live))
+        self.assertFalse(worker._prune_requested)
+        self.assertIsNone(worker._prune_cursor)
+
+    def test_prune_yields_after_a_healthy_page_then_visits_each_orphan_while_scoring_live(self):
+        events = [self.add(seconds=n * 3600) for n in range(3)]
+        for event in events:
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        # Two vectors were removed while the worker was offline. The first
+        # result still has its vector. A limit on *orphans* walks past it.
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("delete from semantic_embeddings where event_id!=?", (events[0]["id"],))
+        worker = self.make_service()
+        self.small_batches()
+        worker.run_once()
+        self.assertTrue(self.classes(events[1]))
+        self.assertTrue(self.classes(events[2]))
+        live = self.add(seconds=1800)
+        self.index_event(live, self.fedex())
+        worker._wake.clear()
+        worker.run_once()
+        self.assertFalse(self.classes(events[1]))
+        self.assertTrue(self.classes(events[2]))
+        self.assertTrue(self.classes(live))
+        self.assertTrue(worker._wake.is_set())
+        worker._wake.clear()
+        worker.run_once()
+        self.assertFalse(self.classes(events[2]))
+        self.assertFalse(worker._wake.is_set(), "the sweep chased a newly inserted result")
+        self.assertTrue(self.classes(events[0]))
+        self.assertTrue(self.classes(live))
+        self.assertFalse(any(change["action"] == "cleared" for change in self.published))
+
+    def test_prune_publishes_live_deletion_queued_before_next_page(self):
+        self.check_live_delete_during_sweep(during_read=False)
+
+    def test_prune_publishes_live_deletion_queued_during_next_page_read(self):
+        self.check_live_delete_during_sweep(during_read=True)
+
+    def check_live_delete_during_sweep(self, *, during_read):
+        first, second = self.add(), self.add(seconds=600)
+        self.now = BASE + 660
+        for event in (first, second):
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.small_batches()
+        worker = self.make_service()
+        worker.run_once()
+        self.assertTrue(worker._caught_up)
+        self.assertTrue(self.classes(second))
+        self.published.clear()
+        self.acknowledge()
+        if during_read:
+            read_page = self.store.orphaned_object_crop_page
+
+            def delete_then_read(*args, **kwargs):
+                self.store.orphaned_object_crop_page = read_page
+                self.index.delete_event(second["id"])
+                return read_page(*args, **kwargs)
+
+            self.store.orphaned_object_crop_page = delete_then_read
+        else:
+            self.index.delete_event(second["id"])
+        worker.run_once()
+        self.assertTrue(self.classes(first))
+        self.assertFalse(self.classes(second))
+        self.assertEqual([(p["event_id"], p["action"]) for p in self.published], [(second["id"], "cleared")])
+        self.assertEqual(self.pending(), {self.store.scene_incident(event_id=second["id"])["id"]})
+        worker.run_once()
+        self.assertEqual(len(self.published), 1)
+
+    def test_prune_defers_a_committed_event_deletion_waiting_to_notify(self):
+        self.check_unannounced_crop_delete(batch=False)
+
+    def test_prune_defers_committed_observation_retirement_waiting_to_notify(self):
+        self.check_unannounced_crop_delete(batch=True)
+
+    def check_unannounced_crop_delete(self, *, batch):
+        first, second = self.add(), self.add(seconds=600)
+        self.now = BASE + 660
+        for event in (first, second):
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.small_batches()
+        worker = self.make_service()
+        worker.run_once()
+        self.published.clear()
+        # Independent live work must make progress even while the other
+        # event's writer is paused after commit and before listener delivery.
+        self.index_event(first, unit(E[1] + 0.3 * E[7]))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with self.index._cache_lock:
+                if batch:
+                    with sqlite3.connect(self.store.db_path) as conn:
+                        conn.row_factory = sqlite3.Row
+                        current = dict(conn.execute("select * from events where id=?", (second["id"],)).fetchone())
+                    deleted = pool.submit(self.index.reconcile_observation_keys, current, IDENTITY, set())
+                else:
+                    deleted = pool.submit(self.index.delete_event, second["id"])
+                deadline = time.monotonic() + 5
+                while self.index.has_event_evidence(second["id"]):
+                    self.assertLess(time.monotonic(), deadline, "semantic delete did not commit")
+                    time.sleep(0.005)
+                self.assertFalse(deleted.done())
+                pool.submit(worker.run_once).result(timeout=5)
+                self.assertEqual(self.classes(first), ["delivery_vehicle:ups"])
+                self.assertEqual(self.classes(second), ["delivery_vehicle:fedex"])
+            self.assertEqual(deleted.result(timeout=5), 1)
+        self.assertFalse(self.index.crop_delete_pending())
+        worker.run_once()
+        self.assertFalse(self.classes(second))
+        self.assertEqual([(p["event_id"], p["action"]) for p in self.published],
+                         [(first["id"], "assigned"), (second["id"], "cleared")])
+
+    def test_prune_retries_the_same_page_after_stop_and_failed_removal(self):
+        events = [self.add(seconds=n * 3600) for n in range(2)]
+        for event in events:
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.index.delete_generation_source(IDENTITY, "object_crop")
+        worker = self.make_service()
+        self.small_batches()
+        worker.run_once()
+        self.assertFalse(self.classes(events[0]))
+        self.assertTrue(self.classes(events[1]))
+        page = self.store.orphaned_object_crop_page
+        write = self.store.write_object_crop_results
+
+        def stop_after_read(*args, **kwargs):
+            result = page(*args, **kwargs)
+            worker._stop.set()
+            return result
+
+        def fail(*args, **kwargs):
+            raise sqlite3.OperationalError("locked")
+
+        self.store.orphaned_object_crop_page = stop_after_read
+        worker.run_once()
+        self.assertTrue(self.classes(events[1]))
+        worker._stop.clear()
+        self.store.orphaned_object_crop_page = page
+        self.store.write_object_crop_results = fail
+        with self.assertRaises(sqlite3.OperationalError):
+            worker.run_once()
+        self.assertTrue(self.classes(events[1]))
+        self.store.write_object_crop_results = write
+        worker.run_once()
+        self.assertFalse(self.classes(events[1]))
+
+    def test_rewind_updates_preprocessing_before_a_later_orphan_page(self):
+        first, second = self.add(), self.add(seconds=3600)
+        for event in (first, second):
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        # Same crop, model, timestamp and answer, but a stale preprocessing
+        # fingerprint. Catch-up reaches this vector before the orphan sweep.
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update object_crop_classes set preprocessing_fingerprint='old' where observation_id=?",
+                         (self.observations(second)[0],))
+        worker = self.make_service()
+        self.small_batches()
+        worker.run_once()
+        worker.run_once()
+        self.assertTrue(self.classes(second))
+        self.assertEqual(self.store.orphaned_object_crop_results(), [])
+
+    def test_prune_revisits_a_purge_behind_its_cursor_and_keeps_a_restored_vector(self):
+        events = [self.add(seconds=n * 3600) for n in range(3)]
+        for event in events:
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        worker = self.make_service()
+        self.small_batches()
+        worker.run_once()  # live first page
+        self.index.delete_generation_source(IDENTITY, "object_crop")
+        worker.run_once()  # removes the second, receives a source-wide notification
+        self.assertTrue(self.classes(events[0]))
+        self.assertFalse(self.classes(events[1]))
+        write = self.store.write_object_crop_results
+
+        def restore_then_write(*args, **kwargs):
+            self.store.write_object_crop_results = write
+            self.index_event(events[2], self.fedex())
+            changed = write(*args, **kwargs)
+            self.assertTrue(self.classes(events[2]), "stale discovery erased a newly backed score")
+            return changed
+
+        self.store.write_object_crop_results = restore_then_write
+        worker._wake.clear()
+        worker.run_once()
+        self.assertIs(self.store.write_object_crop_results, write)
+        self.assertTrue(worker._wake.is_set())
+        worker.run_once()  # follow-up starts at the beginning
+        self.assertFalse(self.classes(events[0]))
+        self.assertTrue(self.classes(events[2]))
 
     def test_crops_indexed_during_the_first_walk_still_publish(self):
         archived = self.add(seconds=-7200)

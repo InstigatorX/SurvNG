@@ -1,21 +1,31 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import heapq
 import logging
 import os
+import re
 import shutil
 import sqlite3
+import struct
+import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from threading import Thread
 
 from .config import CameraConfig, RecordingRetentionConfig
 from .media_storage import MediaStorageRegistry, path_presence
+from .recording_totals import RecordingTotals
+
+if TYPE_CHECKING:
+    from .recording_ownership import RecordingLocks
 
 
 LOGGER = logging.getLogger(__name__)
@@ -23,13 +33,30 @@ GIB = 1024**3
 TIB = 1024**4
 SECONDS_PER_DAY = 24 * 60 * 60
 RECENT_RECORDING_PROTECTION_SECONDS = 5 * 60
+_GENERATED_SUFFIX = re.compile(r"-([0-9a-f]{32})-[0-9]{9,10}\.mp4$")
 RETENTION_PLAN_INTERVAL_SECONDS = SECONDS_PER_DAY
 RETENTION_CLEANUP_INTERVAL_SECONDS = 15 * 60
 RETENTION_RETRY_SECONDS = 10
 RETENTION_INITIAL_DELAY_SECONDS = 5
+RETENTION_ADMISSION_DEADLINE_SECONDS = 60
 RETENTION_BATCH_TIME_BUDGET_SECONDS = 10.0
 RETENTION_FAILURE_RETRY_MAX_SECONDS = 15 * 60
 RETENTION_PRESSURE_IDLE_RETRY_SECONDS = 60
+_PROTECTION_PAGE_SIZE = 128
+_DELETION_CHUNK_SIZE = 32
+_IDENTITY_COLUMNS = (
+    "path", "size_bytes", "start_epoch", "location_id", "end_epoch", "rowid",
+    "modified_at", "camera_id", "source", "duration_seconds",
+)
+_SAME_RECORDING = " AND ".join(f"{column} = ?" for column in _IDENTITY_COLUMNS)
+_MAX_PROTECTION_PAGE_SIZE = 1024
+_SMALL_EXPIRY_LIMIT = 4096
+# Cap the temporary path set (including its SQLite rows and aliases).
+_MAX_EXPIRY_PROBES = 150_000
+_EXPIRY_PATH_STRIDE = 512
+# In addition to the sparse-row cap, bound retained strings for long paths.
+_EXPIRY_PATH_BYTES = 32 * 1024**2
+_ExpiryDays = dict[int, tuple[bytes | None, dict[int, str]]]
 # Match storage repair: a low-space, full, or read-only location can still prove
 # a file is gone. Offline, unmounted, or unavailable locations cannot. Low space
 # is the state that triggers pressure cleanup, so it must not block deletion.
@@ -48,16 +75,21 @@ _TOTALS_INDEX_WARNED = False
 GROUP_TOTALS_SQL = """
     SELECT r.camera_id, r.source, count(*) AS file_count,
            coalesce(sum(r.size_bytes), 0) AS bytes,
-           min(r.start_epoch) AS oldest, max(r.end_epoch) AS newest,
-           coalesce(sum(CASE WHEN r.end_epoch < policy.cutoff THEN 1 ELSE 0 END), 0)
-               AS expired_file_count,
-           coalesce(sum(CASE WHEN r.end_epoch < policy.cutoff THEN r.size_bytes ELSE 0 END), 0)
-               AS expired_bytes
+           min(r.start_epoch) AS oldest, max(r.end_epoch) AS newest
     FROM recordings AS r {hint}
-    JOIN retention_policy AS policy
-      ON policy.camera_id = r.camera_id AND policy.source = r.source
     GROUP BY r.camera_id, r.source
     ORDER BY r.camera_id, r.source
+"""
+# Seek to the expired prefix of each stream. Only the small-expiry protection
+# check needs the path from the table; totals stay on the covering index.
+EXPIRED_TOTALS_SQL = """
+    SELECT policy.camera_id, policy.source, count(*) AS file_count,
+           coalesce(sum(r.size_bytes), 0) AS bytes
+    FROM retention_policy AS policy
+    CROSS JOIN recordings AS r {hint}
+    WHERE r.camera_id = policy.camera_id AND r.source = policy.source
+      AND r.end_epoch < policy.cutoff {protection}
+    GROUP BY policy.camera_id, policy.source
 """
 # CROSS JOIN keeps the protected set as the outer loop: one primary-key
 # lookup per protected path instead of one per segment.
@@ -71,6 +103,56 @@ PROTECTED_EXPIRED_SQL = """
     WHERE r.end_epoch < policy.cutoff
     GROUP BY r.camera_id, r.source
 """
+
+
+class _SelectionChanged(Exception):
+    """An ordered recording prefix changed between protection checks."""
+
+
+class _OrderedPrefix:
+    """Constant-space witness of the index keys read for a single stream."""
+
+    def __init__(self, query: str, params: tuple[Any, ...]) -> None:
+        self.query = query
+        self.params = params
+        self.digest = hashlib.sha256()
+        self.count = 0
+        self.exhausted = False
+
+    @staticmethod
+    def _key(row: sqlite3.Row) -> bytes:
+        return struct.pack("!ddq", row["start_epoch"], row["end_epoch"], row["rowid"])
+
+    def record(self, page: list[sqlite3.Row], limit: int) -> None:
+        for row in page:
+            self.digest.update(self._key(row))
+        self.count += len(page)
+        self.exhausted = len(page) < limit
+
+    def matches(self, connection: sqlite3.Connection, stopped: Callable[[], bool]) -> bool:
+        current = hashlib.sha256()
+        # The range and location indexes cover the order keys. Avoid
+        # visiting table pages or probing incident references a second time.
+        rows = connection.execute(
+            f"SELECT start_epoch, end_epoch, rowid {self.query} "
+            "ORDER BY start_epoch, end_epoch, rowid LIMIT ?",
+            (*self.params, self.count + int(self.exhausted)),
+        )
+        for i, row in enumerate(rows):
+            if i % _PROTECTION_PAGE_SIZE == 0 and stopped():
+                return False
+            current.update(self._key(row))
+        return current.digest() == self.digest.digest()
+
+
+class _SelectionReads:
+    """Share one recording snapshot per raw merge page across all streams."""
+
+    def __init__(self) -> None:
+        self.prefixes: list[_OrderedPrefix] = []
+        self.connection: sqlite3.Connection | None = None
+        self.pages = 0
+
 
 class RecordingRetentionService:
     """Index-driven continuous-recording retention with bounded NFS work."""
@@ -87,18 +169,33 @@ class RecordingRetentionService:
         media_storage: MediaStorageRegistry | None = None,
         delete_recording_provider: Callable[[Path], bool] | None = None,
         volume_verdict: Callable[[Path], str] | None = None,
+        protected_subset_provider: Callable[[set[str]], set[str] | None] | None = None,
+        unsettled_timings_provider: Callable[[list[sqlite3.Row]], dict[str, str]] | None = None,
+        recording_locks: RecordingLocks | None = None,
+        initial_plan_ready: Callable[[], bool] | None = None,
     ) -> None:
+        if protected_subset_provider is not None and protected_paths_provider is None:
+            raise ValueError("subset lookup requires a full protection provider")
         self.storage_dir = storage_dir.resolve()
         self.recordings_dir = recordings_dir.resolve()
         self.connection_factory = connection_factory
+        self._totals = RecordingTotals()
+        self._expiry_paths: tuple[str | None, _ExpiryDays] = (None, {})
         self.config = config
-        self.protected_paths_provider = protected_paths_provider or set
+        self.protected_paths_provider = protected_paths_provider if protected_paths_provider is not None else set
+        self.protected_subset_provider = protected_subset_provider
+        self.unsettled_timings_provider = unsettled_timings_provider
+        self.recording_locks = recording_locks
+        # Full paths for individual probes, stale rows or busy owners, UUIDs
+        # only for an unsettled generation. Neither grants permission.
+        self._deferred_timings: set[str] = set()
         self.snapshot_plan_provider = snapshot_plan_provider
         self.snapshot_cleanup_provider = snapshot_cleanup_provider
         self.media_storage = media_storage
         self.delete_recording_provider = delete_recording_provider
         self.volume_verdict = volume_verdict
         self._cameras: dict[str, CameraConfig] = {}
+        self._initial_plan_ready = initial_plan_ready
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: Thread | None = None
@@ -278,18 +375,42 @@ class RecordingRetentionService:
             "batches_completed": self._cleanup_batches_completed,
         }
 
-    def _group_totals(self, connection: sqlite3.Connection) -> list[dict[str, Any]]:
-        """Per camera and source: all segments, and expired ones split by protection.
-
-        Needs the ``retention_policy`` and ``retention_protected`` temp tables.
-        Totals and expiry come from one scan of the covering retention index;
-        protected expired segments are found from the protected paths (usually
-        far fewer than segments) and subtracted. Joining every segment to the
-        protected set and reading its table row cost ~90 s on production.
-        """
+    @staticmethod
+    def _group_totals(connection: sqlite3.Connection) -> tuple[list[sqlite3.Row], str]:
+        """Seek past duplicate stream keys on the caller's read snapshot."""
+        hint = f"INDEXED BY {RETENTION_TOTALS_INDEX}"
+        first = f"SELECT camera_id, source FROM recordings {hint}"
+        order = " ORDER BY camera_id, source LIMIT 1"
         try:
-            totals = connection.execute(GROUP_TOTALS_SQL.format(hint=f"INDEXED BY {RETENTION_TOTALS_INDEX}")).fetchall()
+            stream = connection.execute(first + order).fetchone()
+            groups: list[sqlite3.Row] = []
+            while stream is not None:
+                # Only size needs a full pass. Both timestamp extrema are
+                # endpoints, but in different indexes (overlapping segments).
+                camera, source = stream
+                groups.append(connection.execute(
+                    f"""
+                    SELECT :cam AS camera_id, :src AS source, count(*) AS file_count,
+                           coalesce(sum(size_bytes), 0) AS bytes,
+                           (SELECT min(start_epoch) FROM recordings INDEXED BY recordings_range
+                            WHERE camera_id=:cam AND source=:src) AS oldest,
+                           (SELECT max(end_epoch) FROM recordings {hint}
+                            WHERE camera_id=:cam AND source=:src) AS newest
+                    FROM recordings {hint} WHERE camera_id=:cam AND source=:src
+                    """,
+                    {"cam": camera, "src": source},
+                ).fetchone())
+                stream = connection.execute(
+                    first + " WHERE camera_id=? AND source>?" + order, (camera, source),
+                ).fetchone()
+                if stream is None:
+                    stream = connection.execute(
+                        first + " WHERE camera_id>?" + order, (camera,),
+                    ).fetchone()
+            return groups, hint
         except sqlite3.OperationalError as error:
+            if "no such index: recordings_range" in str(error):
+                return connection.execute(GROUP_TOTALS_SQL.format(hint=hint)).fetchall(), hint
             if "no such index" not in str(error):
                 raise
             global _TOTALS_INDEX_WARNED
@@ -299,28 +420,194 @@ class RecordingRetentionService:
                     "Recording index lacks %s; retention planning reads table rows",
                     RETENTION_TOTALS_INDEX,
                 )
-            totals = connection.execute(GROUP_TOTALS_SQL.format(hint="")).fetchall()
-        protected = {
-            (str(row["camera_id"]), str(row["source"])): (int(row["file_count"]), int(row["bytes"]))
-            for row in connection.execute(PROTECTED_EXPIRED_SQL).fetchall()
+            return connection.execute(GROUP_TOTALS_SQL.format(hint="")).fetchall(), ""
+
+    @staticmethod
+    def _expiry_counts(
+        connection: sqlite3.Connection, sql: str,
+    ) -> dict[tuple[str, str], tuple[int, int]]:
+        return {
+            (row["camera_id"], row["source"]): (row["file_count"], row["bytes"])
+            for row in connection.execute(sql)
         }
-        groups: list[dict[str, Any]] = []
-        for row in totals:
-            key = (str(row["camera_id"]), str(row["source"]))
-            protected_files, protected_bytes = protected.get(key, (0, 0))
-            groups.append({
-                "camera_id": row["camera_id"],
-                "source": row["source"],
-                "file_count": row["file_count"],
-                "bytes": row["bytes"],
-                "oldest": row["oldest"],
-                "newest": row["newest"],
-                "expired_file_count": int(row["expired_file_count"] or 0) - protected_files,
-                "expired_bytes": int(row["expired_bytes"] or 0) - protected_bytes,
-                "protected_file_count": protected_files,
-                "protected_bytes": protected_bytes,
-            })
-        return groups
+
+    @staticmethod
+    def _count_protected_rows(
+        rows: Iterable[sqlite3.Row | tuple[str, str, str, int]], paths: set[str],
+    ) -> dict[tuple[str, str], tuple[int, int]]:
+        counts: dict[tuple[str, str], tuple[int, int]] = {}
+        for path, camera, source, size in rows:
+            if path in paths:
+                key = (camera, source)
+                count, total = counts.get(key, (0, 0))
+                counts[key] = count + 1, total + size
+        return counts
+
+    @staticmethod
+    def _expired_by_rowid(connection: sqlite3.Connection, hint: str) -> sqlite3.Cursor:
+        # Sort narrow rowids before reading interleaved streams' table pages.
+        return connection.execute(
+            "SELECT r.path, r.camera_id, r.source, r.size_bytes "
+            "FROM recordings AS r NOT INDEXED WHERE r.rowid IN ("
+            "SELECT e.rowid FROM retention_policy AS p "
+            f"CROSS JOIN recordings AS e {hint} "
+            "WHERE e.camera_id=p.camera_id AND e.source=p.source AND e.end_epoch<p.cutoff)"
+        )
+
+    def _check_plan_cancelled(self) -> None:
+        # Many short queries can each finish below the progress interval.
+        if self._stop.is_set():
+            raise sqlite3.OperationalError("interrupted")
+
+    def _expired_path_rows(
+        self, connection: sqlite3.Connection, hint: str, index_identity: str | None,
+    ) -> list[tuple[str, str, str, int]]:
+        """Read the exact expired rows using the two narrow covering indexes.
+
+        The totals index supplies membership, group and size. Sample paths
+        from each stream in time order so clustered runs can read the primary
+        key index sequentially. A name never determines eligibility: only a
+        rowid in the same read snapshot can supply a path.
+        """
+        # The daily triggers cover rowid, path and day changes, including
+        # conflicts displaced by REPLACE. They intentionally ignore a retime
+        # within a day, so always read current membership and sizes below.
+        old_identity, old_days = self._expiry_paths
+        if index_identity is None or index_identity != old_identity:
+            old_days = {}
+        days: _ExpiryDays = {}
+        reusable: dict[int, dict[int, str]] = {}
+        remaining = _EXPIRY_PATH_BYTES
+        output: list[tuple[str, str, str, int]] = []
+        pending: dict[int, tuple[str, str, int, int]] = {}
+
+        def add(rowid: int, path: str, camera: str, source: str, size: int, day: int) -> None:
+            nonlocal remaining
+            output.append((path, camera, source, size))
+            if index_identity is not None and remaining > 0 and isinstance(path, str):
+                remaining -= sys.getsizeof(path)
+                if remaining >= 0:
+                    days[day][1][rowid] = path
+
+        def previous(day: int) -> dict[int, str]:
+            if day not in reusable:
+                reusable[day] = {}
+                if index_identity is not None:
+                    row = connection.execute(
+                        "SELECT revision FROM recording_total_days WHERE day=?", (day,),
+                    ).fetchone()
+                    revision = row[0] if row else None
+                    days[day] = (revision, {})
+                    old = old_days.get(day)
+                    if old is not None and old[0] == revision:
+                        reusable[day] = old[1]
+            return reusable[day]
+
+        streams: list[list[int]] = []
+        for camera, source, cutoff in connection.execute(
+            "SELECT camera_id, source, cutoff FROM retention_policy"
+        ):
+            self._check_plan_cancelled()
+            anchors = []
+            last = None
+            misses = 0
+            for rowid, size, day in connection.execute(
+                "SELECT rowid, size_bytes, cast(end_epoch / 86400 as integer) "
+                f"FROM recordings {hint} "
+                "WHERE camera_id=? AND source=? AND end_epoch<? ORDER BY end_epoch",
+                (camera, source, cutoff),
+            ):
+                path = previous(day).get(rowid)
+                if path is not None:
+                    add(rowid, path, camera, source, size, day)
+                    continue
+                if misses % _EXPIRY_PATH_STRIDE == 0:
+                    anchors.append(rowid)
+                misses += 1
+                pending[rowid] = camera, source, size, day
+                last = rowid
+            if last is not None and len(anchors) >= 2:
+                if last != anchors[-1]:
+                    anchors.append(last)
+                streams.append(anchors)
+
+        def paths(ids: list[int]) -> Iterator[tuple[int, str]]:
+            ids.sort()
+            for offset in range(0, len(ids), _EXPIRY_PATH_STRIDE):
+                self._check_plan_cancelled()
+                page = ids[offset:offset + _EXPIRY_PATH_STRIDE]
+                args = ",".join("?" for _ in page)
+                yield from connection.execute(
+                    f"SELECT rowid, path FROM recordings WHERE rowid IN ({args})", page,
+                )
+
+        samples = dict(paths([rowid for anchors in streams for rowid in anchors]))
+        for rowid, path in samples.items():
+            add(rowid, path, *pending.pop(rowid))
+        for anchors in streams:
+            misses = 0
+            for first, last_id in zip(anchors, anchors[1:]):
+                self._check_plan_cancelled()
+                lower, upper = samples[first], samples[last_id]
+                if not isinstance(lower, str) or not isinstance(upper, str) or lower >= upper:
+                    continue
+                found = 0
+                try:
+                    for rowid, path in connection.execute(
+                        "SELECT rowid, path FROM recordings WHERE path > ? AND path < ? "
+                        "ORDER BY path LIMIT ?", (lower, upper, _EXPIRY_PATH_STRIDE * 2),
+                    ):
+                        item = pending.pop(rowid, None)
+                        if item is not None:
+                            add(rowid, path, *item)
+                            found += 1
+                except sqlite3.OperationalError as error:
+                    # A range can touch malformed TEXT on an unrelated row.
+                    # Retry outstanding rowids exactly. A damaged expired
+                    # path still fails there, as it would without the scan.
+                    if not str(error).startswith("Could not decode to UTF-8 column 'path'"):
+                        raise
+                    break
+                # A run may start in a mixed directory or cross a rename.
+                # Abandon only persistently unproductive streams.
+                misses = misses + 1 if found < _EXPIRY_PATH_STRIDE // 2 else 0
+                if misses >= 4:
+                    break
+        for rowid, path in paths(list(pending)):
+            add(rowid, path, *pending.pop(rowid))
+        if pending:
+            raise RuntimeError("incomplete path lookup in recording retention snapshot")
+        # Publish a complete, private result. Concurrent planners can use
+        # either version only after checking stamps on their own snapshot.
+        self._expiry_paths = (index_identity, days)
+        return output
+
+    def _protected_expired(
+        self, connection: sqlite3.Connection, hint: str, expired_count: int,
+    ) -> dict[tuple[str, str], tuple[int, int]]:
+        """Stream a large backlog against the complete reference set."""
+        if not expired_count:
+            return {}
+        paths = self._normalized_protected_paths()
+        if not paths:
+            return {}
+        if expired_count <= len(paths):
+            if hint and expired_count > _SMALL_EXPIRY_LIMIT:
+                return self._count_protected_rows(self._expired_by_rowid(connection, hint), paths)
+            self._register_protection_function(connection, paths)
+            sql = EXPIRED_TOTALS_SQL.format(
+                hint=hint, protection="AND survng_path_protected(r.path) = 1",
+            )
+        else:
+            # For a large backlog, avoid fetching every expired segment's table row.
+            connection.execute(
+                "CREATE TEMP TABLE retention_protected (path TEXT PRIMARY KEY) WITHOUT ROWID"
+            )
+            connection.executemany(
+                "INSERT INTO retention_protected(path) VALUES (?)", ((path,) for path in paths),
+            )
+            sql = PROTECTED_EXPIRED_SQL
+        return self._expiry_counts(connection, sql)
 
     def plan(self, *, now_epoch: float | None = None) -> dict[str, Any]:
         now = time.time() if now_epoch is None else float(now_epoch)
@@ -345,21 +632,31 @@ class RecordingRetentionService:
         total_bytes = sum(item["total_bytes"] for item in capacity_groups)
         free_bytes = sum(item["free_bytes"] for item in capacity_groups)
         used_bytes = max(0, total_bytes - free_bytes)
-        protected_paths = self._normalized_protected_paths()
+        prepared = self._totals.prepare(self.connection_factory, self._stop.is_set)
         with self.connection_factory() as connection:
+            connection.set_progress_handler(lambda: int(self._stop.is_set()), 10_000)
+            # SELECT alone does not open a transaction in sqlite3's legacy mode.
+            # Keep totals and both expiry queries on the same recording snapshot.
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            cached = self._totals.finish(connection, prepared)
+            groups: Sequence[Any]
+            if cached is None:
+                groups, hint = self._group_totals(connection)
+            else:
+                groups, hint = cached, f"INDEXED BY {RETENTION_TOTALS_INDEX}"
+            # Only streams with a known retention policy may enter cleanup.
+            groups = [row for row in groups if row["source"] in ("main", "live")]
             connection.execute(
                 "CREATE TEMP TABLE retention_policy ("
                 "camera_id TEXT NOT NULL, source TEXT NOT NULL, cutoff REAL NOT NULL, "
                 "PRIMARY KEY (camera_id, source)) WITHOUT ROWID"
             )
-            group_keys = connection.execute(
-                "SELECT DISTINCT camera_id, source FROM recordings"
-            ).fetchall()
             policy_rows: list[tuple[str, str, float]] = []
             retention_days_by_group: dict[tuple[str, str], int] = {}
-            for key in group_keys:
+            for key in groups:
                 camera_id = str(key["camera_id"])
-                source = "main" if str(key["source"]) == "main" else "live"
+                source = str(key["source"])
                 camera = cameras.get(camera_id)
                 override = None
                 if camera is not None:
@@ -378,75 +675,100 @@ class RecordingRetentionService:
                 "INSERT INTO retention_policy(camera_id, source, cutoff) VALUES (?, ?, ?)",
                 policy_rows,
             )
-            connection.execute(
-                "CREATE TEMP TABLE retention_protected (path TEXT PRIMARY KEY) WITHOUT ROWID"
+            expired = self._expiry_counts(
+                connection, EXPIRED_TOTALS_SQL.format(hint=hint, protection=""),
             )
-            connection.executemany(
-                "INSERT OR IGNORE INTO retention_protected(path) VALUES (?)",
-                ((path,) for path in protected_paths),
-            )
-            connection.set_progress_handler(
-                lambda: int(self._stop.is_set()),
-                10_000,
-            )
-            groups = self._group_totals(connection)
+            due = sum(count for count, _ in expired.values())
+            lookup = self.protected_subset_provider
+            prefix: Sequence[sqlite3.Row | tuple[str, str, str, int]] | None = None
+            # When only a small fraction of the archive is expired, indexed
+            # membership probes avoid reading the rest of the incident history.
+            sparse = due * 4 <= sum(row["file_count"] for row in groups)
+            if lookup is not None and due and (due <= _SMALL_EXPIRY_LIMIT or (
+                hint and sparse and due <= _MAX_EXPIRY_PROBES
+            )):
+                if due > _SMALL_EXPIRY_LIMIT and [
+                    col[1] for col in connection.execute("PRAGMA table_info(recordings)") if col[5]
+                ] == ["path"]:
+                    # finish validated the database identity and day triggers
+                    # on this transaction. A fallback must not reuse paths.
+                    identity = prepared[0] if prepared is not None and cached is not None else None
+                    prefix = self._expired_path_rows(connection, hint, identity)
+                else:
+                    prefix = self._expired_by_rowid(connection, hint).fetchall()
+            else:
+                protected = self._protected_expired(connection, hint, due)
 
-            totals: dict[str, int | float | None] = {
-                "file_count": 0,
-                "bytes": 0,
-                "oldest": None,
-                "newest": None,
+        if prefix is not None:
+            # All recording values now come from the same materialized
+            # snapshot. Release its WAL reader before opening the main one.
+            # The provider must see the whole set in one call: a reference
+            # can move between pages. A declined lookup requires full history.
+            assert lookup is not None
+            self._check_plan_cancelled()
+            matches = lookup({row[0] for row in prefix})
+            self._check_plan_cancelled()
+            protected = self._count_protected_rows(
+                prefix, self._normalized_protected_paths() if matches is None else matches,
+            )
+
+        totals: dict[str, int | float | None] = {
+            "file_count": 0,
+            "bytes": 0,
+            "oldest": None,
+            "newest": None,
+        }
+        per_camera: list[dict[str, Any]] = []
+        expired_count = 0
+        expired_bytes = 0
+        protected_expired_count = 0
+        protected_expired_bytes = 0
+        for row in groups:
+            camera_id = str(row["camera_id"])
+            source = str(row["source"])
+            key = (camera_id, source)
+            retention_days = retention_days_by_group[key]
+            group_protected_expired_files, group_protected_expired_bytes = protected.get(key, (0, 0))
+            group_expired_files, group_expired_bytes = expired.get(key, (0, 0))
+            eligible_expired_files = group_expired_files - group_protected_expired_files
+            eligible_expired_bytes = group_expired_bytes - group_protected_expired_bytes
+            group_bytes = int(row["bytes"] or 0)
+            oldest = _optional_float(row["oldest"])
+            newest = _optional_float(row["newest"])
+            totals["file_count"] = int(totals["file_count"] or 0) + int(
+                row["file_count"] or 0
+            )
+            totals["bytes"] = int(totals["bytes"] or 0) + group_bytes
+            totals["oldest"] = (
+                oldest
+                if totals["oldest"] is None
+                else min(float(totals["oldest"]), oldest or float(totals["oldest"]))
+            )
+            totals["newest"] = (
+                newest
+                if totals["newest"] is None
+                else max(float(totals["newest"]), newest or float(totals["newest"]))
+            )
+            span = max(1.0, (newest or now) - (oldest or now))
+            bytes_per_day = group_bytes / span * SECONDS_PER_DAY
+            item = {
+                "camera_id": camera_id,
+                "source": source,
+                "file_count": int(row["file_count"] or 0),
+                "bytes": group_bytes,
+                "bytes_per_day": round(bytes_per_day),
+                "retention_days": retention_days,
+                "projected_bytes": round(bytes_per_day * retention_days),
+                "expired_files": eligible_expired_files,
+                "expired_bytes": eligible_expired_bytes,
+                "protected_expired_files": group_protected_expired_files,
+                "protected_expired_bytes": group_protected_expired_bytes,
             }
-            per_camera: list[dict[str, Any]] = []
-            expired_count = 0
-            expired_bytes = 0
-            protected_expired_count = 0
-            protected_expired_bytes = 0
-            for row in groups:
-                camera_id = str(row["camera_id"])
-                source = "main" if str(row["source"]) == "main" else "live"
-                retention_days = retention_days_by_group[(camera_id, source)]
-                group_protected_expired_files = int(row["protected_file_count"] or 0)
-                group_protected_expired_bytes = int(row["protected_bytes"] or 0)
-                eligible_expired_files = int(row["expired_file_count"] or 0)
-                eligible_expired_bytes = int(row["expired_bytes"] or 0)
-                group_bytes = int(row["bytes"] or 0)
-                oldest = _optional_float(row["oldest"])
-                newest = _optional_float(row["newest"])
-                totals["file_count"] = int(totals["file_count"] or 0) + int(
-                    row["file_count"] or 0
-                )
-                totals["bytes"] = int(totals["bytes"] or 0) + group_bytes
-                totals["oldest"] = (
-                    oldest
-                    if totals["oldest"] is None
-                    else min(float(totals["oldest"]), oldest or float(totals["oldest"]))
-                )
-                totals["newest"] = (
-                    newest
-                    if totals["newest"] is None
-                    else max(float(totals["newest"]), newest or float(totals["newest"]))
-                )
-                span = max(1.0, (newest or now) - (oldest or now))
-                bytes_per_day = group_bytes / span * SECONDS_PER_DAY
-                item = {
-                    "camera_id": camera_id,
-                    "source": source,
-                    "file_count": int(row["file_count"] or 0),
-                    "bytes": group_bytes,
-                    "bytes_per_day": round(bytes_per_day),
-                    "retention_days": retention_days,
-                    "projected_bytes": round(bytes_per_day * retention_days),
-                    "expired_files": eligible_expired_files,
-                    "expired_bytes": eligible_expired_bytes,
-                    "protected_expired_files": group_protected_expired_files,
-                    "protected_expired_bytes": group_protected_expired_bytes,
-                }
-                expired_count += item["expired_files"]
-                expired_bytes += item["expired_bytes"]
-                protected_expired_count += item["protected_expired_files"]
-                protected_expired_bytes += item["protected_expired_bytes"]
-                per_camera.append(item)
+            expired_count += item["expired_files"]
+            expired_bytes += item["expired_bytes"]
+            protected_expired_count += item["protected_expired_files"]
+            protected_expired_bytes += item["protected_expired_bytes"]
+            per_camera.append(item)
 
         indexed_bytes = int(totals["bytes"] or 0)
         storage_limit_bytes = round(config.storage_limit_tb * TIB)
@@ -585,6 +907,184 @@ class RecordingRetentionService:
         finally:
             self._run_lock.release()
 
+    def _deletion_done(self, deadline: float, result: dict[str, Any]) -> bool:
+        if self._stop.is_set():
+            result["cancelled"] = True
+        elif time.monotonic() >= deadline:
+            result["batch_saturated"] = True
+        return bool(result["cancelled"] or result["batch_saturated"])
+
+    def _defer_deletion(self, path: str, result: dict[str, Any]) -> None:
+        # A reader of the oldest file must not consume the pressure budget
+        # on every pass. This is just a skip, never authority to remove it.
+        result["protected_files"] += 1
+        result["selected_files"] -= 1
+        self._deferred_timings.add(path)
+
+    def _probe_deletions(
+        self, candidates: list[sqlite3.Row], deadline: float, result: dict[str, Any],
+    ) -> Iterator[tuple[sqlite3.Row, Path, str]]:
+        """Resolve names and sample volume health before taking ownership."""
+        for offset in range(0, len(candidates), _PROTECTION_PAGE_SIZE):
+            if self._deletion_done(deadline, result):
+                return
+            page = candidates[offset:offset + _PROTECTION_PAGE_SIZE]
+            unsettled = self.unsettled_timings_provider(page) if self.unsettled_timings_provider else {}
+            for row in page:
+                if self._deletion_done(deadline, result):
+                    return
+                raw_path = str(row["path"])
+                if raw_path in unsettled:
+                    self._defer_deletion(unsettled[raw_path], result)
+                    continue
+                try:
+                    path = self._safe_recording_path(raw_path)
+                except ValueError:
+                    result["failed_files"] += 1
+                    LOGGER.error("Retention rejected recording path outside storage: %s", raw_path)
+                    continue
+                if (self.unsettled_timings_provider is not None and str(path) != raw_path
+                        and _GENERATED_SUFFIX.search(path.name)):
+                    # The index page checked the published path, never a
+                    # symlink's target under another generation or volume.
+                    self._defer_deletion(raw_path, result)
+                    continue
+                verdict = self._deletion_verdict(path)
+                if verdict not in {"present", "confirmed_absent"}:
+                    result["failed_files"] += 1
+                    self._record_delete_failure(raw_path)
+                    LOGGER.warning(
+                        "Retention skipped %s because its storage location cannot confirm the file is present",
+                        path,
+                    )
+                    continue
+                yield row, path, verdict
+
+    def _delete_chunk(
+        self,
+        chunk: list[tuple[sqlite3.Row, Path, str]],
+        deadline: float,
+        result: dict[str, Any],
+        empty_directory_candidates: set[Path],
+    ) -> None:
+        """Keep exclusive ownership until conditional index cleanup commits."""
+        if self._deletion_done(deadline, result):
+            return
+        keys = {str(path) for _, path, _ in chunk}
+        with ExitStack() as owners:
+            if self.recording_locks is not None:
+                lease, held = self.recording_locks.exclusive_available(keys)
+                if lease is None:
+                    held = set()
+                else:
+                    owners.callback(lease.close)
+            else:
+                held = keys
+            requested: set[str] = set()
+            for row, path, _ in chunk:
+                if str(path) in held:
+                    requested.update((str(row["path"]), str(path)))
+                else:
+                    self._defer_deletion(str(row["path"]), result)
+            if self._deletion_done(deadline, result) or not requested:
+                return
+            # A producer may have committed while we were probing the volume.
+            # Never share the selection snapshot or its fallback across locks.
+            lookup = self.protected_subset_provider
+            protected = lookup(requested.copy()) if lookup is not None else None
+            fallback = protected is None
+            if protected is None:
+                if self._deletion_done(deadline, result):
+                    return
+                protected = self._normalized_protected_paths().intersection(requested)
+            if self._deletion_done(deadline, result):
+                return
+            removed: list[tuple[Any, ...]] = []
+            try:
+                with self.connection_factory() as connection:
+                    for row, path, verdict in chunk:
+                        raw_path = str(row["path"])
+                        if str(path) not in held:
+                            continue
+                        if self._deletion_done(deadline, result):
+                            break
+                        if raw_path in protected or str(path) in protected:
+                            self._defer_deletion(raw_path, result)
+                            continue
+                        identity = tuple(row[column] for column in _IDENTITY_COLUMNS)
+                        # Autocommit reads, one primary-key lookup just before
+                        # unlink. A different row now owns a reused path.
+                        if not connection.execute(
+                            "SELECT 1 FROM recordings WHERE " + _SAME_RECORDING, identity,
+                        ).fetchone():
+                            self._defer_deletion(raw_path, result)
+                            continue
+                        if self._deletion_done(deadline, result):
+                            break
+                        if self._delete_recording(row, path, verdict, result, empty_directory_candidates):
+                            removed.append(identity)
+            finally:
+                # Even when a later callback fails, commit completed removals
+                # before releasing the lease. The writer never does media I/O.
+                if removed:
+                    with self.connection_factory() as writer:
+                        writer.executemany("DELETE FROM recordings WHERE " + _SAME_RECORDING, removed)
+            # A legacy spelling can force a full history scan. Limit that
+            # cost to one guarded chunk per pass. Never reuse its snapshot.
+            if fallback and self.recording_locks is not None and len(chunk) == _DELETION_CHUNK_SIZE:
+                result["batch_saturated"] = True
+
+    def _delete_recording(
+        self,
+        row: sqlite3.Row,
+        path: Path,
+        verdict: str,
+        result: dict[str, Any],
+        empty_directory_candidates: set[Path],
+    ) -> bool:
+        """Return whether to conditionally remove this exact index row."""
+        raw_path = str(row["path"])
+        try:
+            if verdict == "confirmed_absent":
+                # The file could have reappeared between the first probe
+                # and acquiring the lock. Never unlink a newly present file.
+                if self._deletion_verdict(path) != "confirmed_absent":
+                    self._defer_deletion(raw_path, result)
+                    return False
+                result["missing_files"] += 1
+            else:
+                if self.delete_recording_provider is not None:
+                    if not self.delete_recording_provider(path):
+                        self._defer_deletion(raw_path, result)
+                        return False
+                else:
+                    path.unlink()
+                result["deleted_files"] += 1
+                result["deleted_bytes"] += int(row["size_bytes"] or 0)
+                location_id = str(row["location_id"] or "default")
+                deleted_by_location = result["recording_deleted_bytes_by_location"]
+                deleted_by_location[location_id] = (
+                    int(deleted_by_location.get(location_id) or 0)
+                    + int(row["size_bytes"] or 0)
+                )
+                empty_directory_candidates.add(path.parent)
+        except FileNotFoundError:
+            # An unmount between the earlier verdict and unlink must not
+            # drop the index row.
+            if self._deletion_verdict(path) != "confirmed_absent":
+                result["failed_files"] += 1
+                self._record_delete_failure(raw_path)
+                LOGGER.warning("Retention kept index row for %s because its storage location is offline", path)
+                return False
+            result["missing_files"] += 1
+        except OSError as error:
+            result["failed_files"] += 1
+            self._record_delete_failure(raw_path)
+            LOGGER.warning("Retention could not delete %s: %s", path, error)
+            return False
+        self._clear_delete_failure(raw_path)
+        return True
+
     def _apply_plan(
         self,
         plan: Mapping[str, Any],
@@ -618,93 +1118,36 @@ class RecordingRetentionService:
             "remaining_planned_bytes": max(0, int(planned_reclaim_bytes)),
         }
         if apply:
-            candidates = self._candidates(
-                plan,
-                now_epoch=now_epoch,
-                quota_reclaim_bytes=quota_reclaim_bytes,
-                free_reclaim_by_location=free_reclaim_by_location,
-            )
+            try:
+                candidates = self._candidates(
+                    plan,
+                    now_epoch=now_epoch,
+                    quota_reclaim_bytes=quota_reclaim_bytes,
+                    free_reclaim_by_location=free_reclaim_by_location,
+                )
+            finally:
+                # Forget the previous skips even on an empty or interrupted
+                # selection. Every retry still needs fresh positive evidence.
+                previous = self._deferred_timings
+                self._deferred_timings = set()
+            result["cancelled"] = self._stop.is_set()
             # Selection on a large index (including legacy storage-path checks)
             # can exceed the deletion budget. Start that budget only once work
             # is ready, or every pass can expire before removing its first file.
             batch_deadline = time.monotonic() + RETENTION_BATCH_TIME_BUDGET_SECONDS
             result["selected_files"] = len(candidates)
-            removed_paths: list[str] = []
             empty_directory_candidates: set[Path] = set()
-            for row in candidates:
-                if self._stop.is_set():
-                    result["cancelled"] = True
+            probes = self._probe_deletions(candidates, batch_deadline, result)
+            while chunk := list(islice(probes, _DELETION_CHUNK_SIZE)):
+                self._delete_chunk(chunk, batch_deadline, result, empty_directory_candidates)
+                if result["cancelled"] or result["batch_saturated"]:
                     break
-                if time.monotonic() >= batch_deadline:
-                    result["batch_saturated"] = True
-                    break
-                raw_path = str(row["path"])
-                try:
-                    path = self._safe_recording_path(raw_path)
-                except ValueError:
-                    result["failed_files"] += 1
-                    LOGGER.error("Retention rejected recording path outside storage: %s", raw_path)
-                    continue
-                verdict = self._deletion_verdict(path)
-                if verdict not in {"present", "confirmed_absent"}:
-                    result["failed_files"] += 1
-                    self._record_delete_failure(raw_path)
-                    LOGGER.warning(
-                        "Retention skipped %s because its storage location cannot confirm the file is present",
-                        path,
-                    )
-                    continue
-                if verdict == "confirmed_absent":
-                    result["missing_files"] += 1
-                    removed_paths.append(raw_path)
-                    self._clear_delete_failure(raw_path)
-                    continue
-                try:
-                    if self.delete_recording_provider is not None:
-                        if not self.delete_recording_provider(path):
-                            result["protected_files"] += 1
-                            continue
-                    else:
-                        path.unlink()
-                    result["deleted_files"] += 1
-                    result["deleted_bytes"] += int(row["size_bytes"] or 0)
-                    location_id = str(row["location_id"] or "default")
-                    deleted_by_location = result["recording_deleted_bytes_by_location"]
-                    deleted_by_location[location_id] = (
-                        int(deleted_by_location.get(location_id) or 0)
-                        + int(row["size_bytes"] or 0)
-                    )
-                    empty_directory_candidates.add(path.parent)
-                    removed_paths.append(raw_path)
-                    self._clear_delete_failure(raw_path)
-                except FileNotFoundError:
-                    # Re-check the volume immediately. An unmount between the
-                    # earlier verdict and unlink must not drop the index row.
-                    if self._deletion_verdict(path) != "confirmed_absent":
-                        result["failed_files"] += 1
-                        self._record_delete_failure(raw_path)
-                        LOGGER.warning(
-                            "Retention kept index row for %s because its storage location is offline",
-                            path,
-                        )
-                    else:
-                        result["missing_files"] += 1
-                        removed_paths.append(raw_path)
-                        self._clear_delete_failure(raw_path)
-                except OSError as error:
-                    result["failed_files"] += 1
-                    self._record_delete_failure(raw_path)
-                    LOGGER.warning("Retention could not delete %s: %s", path, error)
-            if removed_paths:
-                for offset in range(0, len(removed_paths), 100):
-                    with self.connection_factory() as connection:
-                        connection.executemany(
-                            "DELETE FROM recordings WHERE path = ?",
-                            (
-                                (path,)
-                                for path in removed_paths[offset : offset + 100]
-                            ),
-                        )
+            # A stuck journal must not consume the oldest slot or the entire
+            # pressure budget every time. Accumulate skips until a clean pass,
+            # bounded by one maximum-size batch of paths and generation IDs.
+            if (self._deferred_timings and not result["cancelled"]
+                    and len(previous) + len(self._deferred_timings) <= 10_000):
+                self._deferred_timings.update(previous)
             self._remove_empty_directories(empty_directory_candidates)
             result["recording_deleted_files"] = int(result["deleted_files"])
             result["recording_deleted_bytes"] = int(result["deleted_bytes"])
@@ -760,10 +1203,44 @@ class RecordingRetentionService:
         result["finished_at"] = _iso_time(time.time())
         return result
 
-    def _loop(self) -> None:
-        wait_seconds = float(RETENTION_INITIAL_DELAY_SECONDS)
+    def _wait_for_first_plan(self) -> None:
+        """Give cameras priority over the first automatic scan on healthy volumes."""
+        deadline = time.monotonic() + RETENTION_ADMISSION_DEADLINE_SECONDS
+        delay = float(RETENTION_INITIAL_DELAY_SECONDS)
         while not self._stop.is_set():
-            self._wait_for_cycle(wait_seconds)
+            # Manual requests, configuration changes and pressure must wake
+            # this worker immediately, including during the initial delay.
+            if self._wake.wait(delay):
+                self._wake.clear()
+                return
+            if (self._stop.is_set() or self._initial_plan_ready is None
+                    or not self.config.enabled or not self.config.automatic_cleanup
+                    or time.monotonic() >= deadline):
+                return
+            try:
+                if self._initial_plan_ready():
+                    return
+                locations = self._location_usage()
+                if not locations or any(
+                    item["state"] != "online" or item["total_bytes"] <= 0
+                    or self._location_below_minimum(item) for item in locations
+                ):
+                    return
+            except Exception:
+                LOGGER.warning("Could not confirm startup capacity and admission, proceeding with retention",
+                               exc_info=True)
+                return
+            delay = min(RETENTION_RETRY_SECONDS, deadline - time.monotonic())
+            if delay <= 0:
+                return
+
+    def _loop(self) -> None:
+        wait_seconds = None
+        while not self._stop.is_set():
+            if wait_seconds is None:
+                self._wait_for_first_plan()
+            else:
+                self._wait_for_cycle(wait_seconds)
             if self._stop.is_set():
                 return
             with self._state_lock:
@@ -993,19 +1470,16 @@ class RecordingRetentionService:
         finally:
             self._run_lock.release()
 
-    def _storage_below_minimum(self) -> bool:
-        return any(
-            int(item["total_bytes"]) > 0
-            and (
-                item["state"] in {"low_space", "full"}
-                or item["free_percent"]
-                <= max(
-                    float(self.config.minimum_free_percent),
-                    float(item.get("reserve_percent") or 0.0),
-                )
+    def _location_below_minimum(self, item: Mapping[str, Any]) -> bool:
+        return int(item["total_bytes"]) > 0 and (
+            item["state"] in {"low_space", "full"}
+            or item["free_percent"] <= max(
+                float(self.config.minimum_free_percent), float(item.get("reserve_percent") or 0.0)
             )
-            for item in self._location_usage()
         )
+
+    def _storage_below_minimum(self) -> bool:
+        return any(self._location_below_minimum(item) for item in self._location_usage())
 
     def _set_reclaim_budgets(self, plan: Mapping[str, Any]) -> None:
         reclaim = plan.get("reclaim") or {}
@@ -1138,61 +1612,198 @@ class RecordingRetentionService:
             deterministic=True,
         )
 
-    @staticmethod
-    def _merge_oldest_rows(
-        row_groups: list[list[sqlite3.Row]],
-    ) -> Iterator[sqlite3.Row]:
-        return heapq.merge(
-            *row_groups,
-            key=lambda row: float(row["start_epoch"] or 0),
-        )
+    def _selection_protection(self) -> Callable[[set[str]], set[str]]:
+        """Share a fallback snapshot across pages, never across the final check."""
+        lookup = self.protected_subset_provider
+        if lookup is None:
+            return self._normalized_protected_paths().intersection
+        protected: set[str] | None = None
 
+        def excluded(paths: set[str]) -> set[str]:
+            nonlocal protected
+            if protected is None:
+                # A provider can filter its input in place before declining.
+                subset = lookup(paths.copy())
+                if subset is not None:
+                    return subset
+                if self._stop.is_set():
+                    return paths
+                protected = self._normalized_protected_paths()
+            return protected.intersection(paths)
+
+        return excluded
+
+    def _eligible_rows(
+        self,
+        reads: _SelectionReads,
+        streams: Sequence[Iterator[sqlite3.Row]],
+        limit_per_group: int,
+        excluded: Callable[[set[str]], set[str]],
+    ) -> Generator[sqlite3.Row, None, None]:
+        remaining = [limit_per_group] * len(streams)
+
+        def tagged(group: int, rows: Iterator[sqlite3.Row]) -> Iterator[tuple[int, sqlite3.Row]]:
+            for row in rows:
+                if not remaining[group]:
+                    return
+                yield group, row
+
+        # Merge raw rows first. Asking each stream for its first eligible row
+        # could scan an entire protected stream newer than the whole batch.
+        heads = [tagged(group, rows) for group, rows in enumerate(streams)]
+        page_size = _PROTECTION_PAGE_SIZE
+        with closing(heapq.merge(*heads, key=lambda item: float(item[1]["start_epoch"] or 0))) as merged:
+            exhausted = False
+            while not exhausted and not self._stop.is_set():
+                with self.connection_factory() as connection:
+                    if not connection.in_transaction:
+                        connection.execute("BEGIN")
+                    reads.pages += 1
+                    reads.connection = connection
+                    try:
+                        page = list(islice(merged, page_size))
+                    finally:
+                        reads.connection = None
+                exhausted = len(page) < page_size
+                if not page or self._stop.is_set():
+                    return
+                if self._deferred_timings:
+                    # Apply timing vetoes after merging. Filtering a cursor
+                    # first can drain a newer generation just to find its head.
+                    page = [
+                        (group, row) for group, row in page
+                        if row["path"] not in self._deferred_timings
+                        and self._timing_generation(row["path"]) not in self._deferred_timings
+                    ]
+                    if not page:
+                        page_size = min(page_size * 2, _MAX_PROTECTION_PAGE_SIZE)
+                        continue
+                protected = excluded({row["path"] for _, row in page})
+                if self._stop.is_set():
+                    return
+                # A long protected prefix otherwise opens a main database
+                # connection per small page. Bound read-ahead and stop latency.
+                if all(row["path"] in protected for _, row in page):
+                    page_size = min(page_size * 2, _MAX_PROTECTION_PAGE_SIZE)
+                    continue
+                page_size = _PROTECTION_PAGE_SIZE
+                for group, row in page:
+                    # Count eligible rows before retry filtering, as in the
+                    # original per-stream limit. A page can span this limit.
+                    if remaining[group] and row["path"] not in protected:
+                        remaining[group] -= 1
+                        yield row
+
+    @staticmethod
+    def _timing_generation(path: str) -> str:
+        match = _GENERATED_SUFFIX.search(path)
+        return match.group(1) if match else path
+
+    def _oldest_member_rows(
+        self,
+        bounds: tuple[int, int],
+        reads: _SelectionReads,
+        camera: str,
+        source: str,
+        cutoff: float,
+        location: str | None,
+    ) -> Iterator[sqlite3.Row]:
+        """Release the index snapshot before merging or checking references."""
+        index = "recordings_location_retention" if location is not None else "recordings_range"
+        clause = "AND location_id = ?" if location is not None else ""
+        params = (camera, source, cutoff, cutoff, *bounds)
+        if location is not None:
+            params += (location,)
+        prefix = _OrderedPrefix(
+            f"FROM recordings INDEXED BY {index} "
+            "WHERE camera_id = ? AND source = ? AND start_epoch < ? AND end_epoch < ? "
+            f"AND rowid BETWEEN ? AND ? {clause} ", params,
+        )
+        reads.prefixes.append(prefix)
+        # A moved row may reappear later. Bound even an all-protected scan
+        # by the original rowid span without counting the entire archive.
+        available = bounds[1] - bounds[0] + 1
+        fetched = 0
+        after: tuple[float, float, int] | None = None
+        while fetched < available and not self._stop.is_set():
+            # Start small for younger streams, then grow during long prefixes.
+            size = min(max(8, fetched), _PROTECTION_PAGE_SIZE, available - fetched)
+            seek = "AND (start_epoch, end_epoch, rowid) > (?, ?, ?)" if after else ""
+            assert reads.connection is not None
+            page = reads.connection.execute(
+                f"""
+                SELECT {", ".join(_IDENTITY_COLUMNS)}
+                {prefix.query} {seek}
+                ORDER BY start_epoch, end_epoch, rowid LIMIT ?
+                """,
+                (*params, *(after or ()), size),
+            ).fetchall()
+            prefix.record(page, size)
+            yield from page
+            if len(page) < size:
+                return
+            fetched += len(page)
+            last = page[-1]
+            after = last["start_epoch"], last["end_epoch"], last["rowid"]
+
+    @contextmanager
     def _oldest_group_rows(
         self,
-        connection: sqlite3.Connection,
+        bounds: tuple[int, int],
         groups: Sequence[Mapping[str, Any]],
         *,
+        excluded: Callable[[set[str]], set[str]],
         protected_cutoff: float,
         limit_per_group: int,
         age_limited: bool,
         now_epoch: float,
         location_ids: Sequence[str] = (),
-    ) -> list[list[sqlite3.Row]]:
-        row_groups: list[list[sqlite3.Row]] = []
-        location_clause = ""
-        location_parameters: tuple[object, ...] = ()
-        if location_ids:
-            placeholders = ",".join("?" for _ in location_ids)
-            location_clause = f" AND location_id IN ({placeholders})"
-            location_parameters = tuple(location_ids)
-        index_name = "recordings_range"
-        for group in groups:
-            cutoff = protected_cutoff
-            if age_limited:
-                cutoff = min(
-                    cutoff,
-                    now_epoch
-                    - int(group["retention_days"]) * SECONDS_PER_DAY,
+    ) -> Iterator[Iterator[sqlite3.Row]]:
+        """Merge oldest-first streams, seeking only the requested pressure locations."""
+        # An IN over several volumes can sort the whole backlog. Use one
+        # ordered seek per member, merging before the shared per-stream limit.
+        reads = _SelectionReads()
+        with ExitStack() as stack:
+            streams: list[Iterator[sqlite3.Row]] = []
+            for group in groups:
+                if self._stop.is_set():
+                    break
+                cutoff = protected_cutoff
+                if age_limited:
+                    cutoff = min(
+                        cutoff,
+                        now_epoch - int(group["retention_days"]) * SECONDS_PER_DAY,
+                    )
+                members = []
+                for location in location_ids or (None,):
+                    rows = self._oldest_member_rows(
+                        bounds, reads, group["camera_id"], group["source"], cutoff, location,
+                    )
+                    members.append(stack.enter_context(closing(rows)))
+                ordered = heapq.merge(
+                    *members, key=lambda row: (row["start_epoch"], row["end_epoch"], row["rowid"]),
                 )
-            rows = connection.execute(
-                f"""
-                SELECT path, size_bytes, start_epoch, location_id FROM recordings
-                INDEXED BY {index_name}
-                WHERE camera_id = ? AND source = ? AND end_epoch < ?
-                  AND survng_path_protected(path) = 0{location_clause}
-                ORDER BY start_epoch ASC LIMIT ?
-                """,
-                (
-                    group["camera_id"],
-                    group["source"],
-                    cutoff,
-                    *location_parameters,
-                    limit_per_group,
-                ),
-            ).fetchall()
-            if rows:
-                row_groups.append(rows)
-        return row_groups
+                streams.append(stack.enter_context(closing(ordered)))
+            with closing(self._eligible_rows(reads, streams, limit_per_group, excluded)) as rows:
+                yield rows
+        if self._stop.is_set() or reads.pages <= 1:
+            return
+        # A correction can move an unseen older clip behind a page cursor,
+        # or move a seen clip forward and consume the tail of the batch.
+        with self.connection_factory() as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            for prefix in reads.prefixes:
+                if self._stop.is_set():
+                    return
+                if not prefix.matches(connection, self._stop.is_set):
+                    break
+            else:
+                return
+        # A successful read can report a changed order. Retry outside the
+        # transaction so a normal correction is not a database failure.
+        if not self._stop.is_set():
+            raise _SelectionChanged
 
     @staticmethod
     def _per_camera_storage(
@@ -1232,6 +1843,23 @@ class RecordingRetentionService:
             item["snapshot_files"] += int(row.get("file_count") or 0)
         return [by_camera[camera_id] for camera_id in sorted(by_camera)]
 
+    def _has_expired_recordings(
+        self, groups: Sequence[Mapping[str, Any]], now_epoch: float,
+    ) -> bool:
+        """Probe the current index before loading incident history for an age-only batch."""
+        with self.connection_factory() as connection:
+            for group in groups:
+                if self._stop.is_set():
+                    return False
+                cutoff = now_epoch - int(group["retention_days"]) * SECONDS_PER_DAY
+                if connection.execute(
+                    "SELECT 1 FROM recordings WHERE camera_id = ? AND source = ? "
+                    "AND start_epoch < ? AND end_epoch < ? LIMIT 1",
+                    (group["camera_id"], group["source"], cutoff, cutoff),
+                ).fetchone():
+                    return True
+        return False
+
     def _candidates(
         self,
         plan: Mapping[str, Any],
@@ -1240,33 +1868,71 @@ class RecordingRetentionService:
         quota_reclaim_bytes: int,
         free_reclaim_by_location: Mapping[str, int],
     ) -> list[sqlite3.Row]:
-        limit = max(
-            1,
-            int(plan.get("policy", {}).get("cleanup_batch_files") or 100),
-        )
-        protected_cutoff = now_epoch - RECENT_RECORDING_PROTECTION_SECONDS
-        protected_paths = self._normalized_protected_paths()
+        if self._stop.is_set():
+            return []
         groups = plan.get("per_camera", [])
-        candidates: dict[str, sqlite3.Row] = {}
+        # Only probe for an idle age-only pass. A stale daily plan can suggest
+        # work but cannot rule it out, and pressure can select unexpired files.
+        if (
+            not quota_reclaim_bytes
+            and not any(free_reclaim_by_location.values())
+            and not any(g.get("expired_files") or g.get("protected_expired_files") for g in groups)
+            and not self._has_expired_recordings(groups, now_epoch)
+        ):
+            return []
         with self.connection_factory() as connection:
-            self._register_protection_function(connection, protected_paths)
+            # Two independent seeks. Leave backfilled rows for the next pass.
+            first, last = connection.execute(
+                "SELECT (SELECT min(rowid) FROM recordings), (SELECT max(rowid) FROM recordings)"
+            ).fetchone()
+        if first is None:
+            return []
+        for _ in range(2):
+            try:
+                return self._select_candidates(
+                    plan, bounds=(first, last), now_epoch=now_epoch, quota_reclaim_bytes=quota_reclaim_bytes,
+                    free_reclaim_by_location=free_reclaim_by_location,
+                )
+            except _SelectionChanged:
+                # Rebuild from scratch once. During sustained retiming,
+                # defer cleanup rather than dropping a possibly newer clip.
+                continue
+        LOGGER.debug("Recording order changed during both retention selection attempts")
+        return []
+
+    def _select_candidates(
+        self,
+        plan: Mapping[str, Any],
+        *,
+        bounds: tuple[int, int],
+        now_epoch: float,
+        quota_reclaim_bytes: int,
+        free_reclaim_by_location: Mapping[str, int],
+    ) -> list[sqlite3.Row]:
+        groups = plan.get("per_camera", [])
+        limit = max(1, int(plan.get("policy", {}).get("cleanup_batch_files") or 100))
+        protected_cutoff = now_epoch - RECENT_RECORDING_PROTECTION_SECONDS
+        excluded = self._selection_protection()
+        candidates: dict[str, sqlite3.Row] = {}
+        if not self._stop.is_set():
             expiring_groups = list(groups)
             if expiring_groups:
-                row_groups = self._oldest_group_rows(
-                    connection,
+                with self._oldest_group_rows(
+                    bounds,
                     expiring_groups,
+                    excluded=excluded,
                     protected_cutoff=protected_cutoff,
                     limit_per_group=limit * 4,
                     age_limited=True,
                     now_epoch=now_epoch,
-                )
-                for row in self._merge_oldest_rows(row_groups):
-                    path_key = str(row["path"])
-                    if not self._candidate_retry_ready(path_key):
-                        continue
-                    candidates[path_key] = row
-                    if len(candidates) >= limit:
-                        break
+                ) as rows:
+                    for row in rows:
+                        path_key = str(row["path"])
+                        if not self._candidate_retry_ready(path_key):
+                            continue
+                        candidates[path_key] = row
+                        if len(candidates) >= limit:
+                            break
             quota_remaining = max(0, int(quota_reclaim_bytes or 0))
             location_budgets = {
                 str(key): max(0, int(value or 0))
@@ -1296,54 +1962,69 @@ class RecordingRetentionService:
                 )
                 if budget <= already_selected:
                     continue
-                row_groups = self._oldest_group_rows(
-                    connection,
+                with self._oldest_group_rows(
+                    bounds,
                     expiring_groups,
+                    excluded=excluded,
                     protected_cutoff=protected_cutoff,
                     limit_per_group=limit * 2,
                     age_limited=False,
                     now_epoch=now_epoch,
                     location_ids=tuple(dict.fromkeys(member_ids)),
-                )
-                for row in self._merge_oldest_rows(row_groups):
-                    path_key = str(row["path"])
-                    row_location = str(row["location_id"] or "default")
-                    if (
-                        path_key not in candidates
-                        and self._candidate_retry_ready(path_key)
-                    ):
-                        candidates[path_key] = row
-                        row_bytes = int(row["size_bytes"] or 0)
-                        selected_bytes += row_bytes
-                        selected_by_location[row_location] = (
-                            selected_by_location.get(row_location, 0) + row_bytes
+                ) as rows:
+                    for row in rows:
+                        path_key = str(row["path"])
+                        row_location = str(row["location_id"] or "default")
+                        if (
+                            path_key not in candidates
+                            and self._candidate_retry_ready(path_key)
+                        ):
+                            candidates[path_key] = row
+                            row_bytes = int(row["size_bytes"] or 0)
+                            selected_bytes += row_bytes
+                            selected_by_location[row_location] = (
+                                selected_by_location.get(row_location, 0) + row_bytes
+                            )
+                        group_selected = sum(
+                            selected_by_location.get(member_id, 0)
+                            for member_id in member_ids
                         )
-                    group_selected = sum(
-                        selected_by_location.get(member_id, 0)
-                        for member_id in member_ids
-                    )
-                    if len(candidates) >= limit or group_selected >= budget:
-                        break
+                        if len(candidates) >= limit or group_selected >= budget:
+                            break
             if quota_remaining > selected_bytes and len(candidates) < limit:
-                row_groups = self._oldest_group_rows(
-                    connection,
+                with self._oldest_group_rows(
+                    bounds,
                     expiring_groups,
+                    excluded=excluded,
                     protected_cutoff=protected_cutoff,
                     limit_per_group=limit * 2,
                     age_limited=False,
                     now_epoch=now_epoch,
-                )
-                for row in self._merge_oldest_rows(row_groups):
-                    path_key = str(row["path"])
-                    if (
-                        path_key not in candidates
-                        and self._candidate_retry_ready(path_key)
-                    ):
-                        candidates[path_key] = row
-                        selected_bytes += int(row["size_bytes"] or 0)
-                    if len(candidates) >= limit or selected_bytes >= quota_remaining:
-                        break
-        return sorted(candidates.values(), key=lambda row: float(row["start_epoch"] or 0))[:limit]
+                ) as rows:
+                    for row in rows:
+                        path_key = str(row["path"])
+                        if (
+                            path_key not in candidates
+                            and self._candidate_retry_ready(path_key)
+                        ):
+                            candidates[path_key] = row
+                            selected_bytes += int(row["size_bytes"] or 0)
+                        if len(candidates) >= limit or selected_bytes >= quota_remaining:
+                            break
+        if not candidates or self._stop.is_set():
+            return []
+        # Page reads can see different commits. Recheck the entire bounded
+        # batch against one incident snapshot after releasing the index reader.
+        # Don't refill from unchecked rows. Playback is checked again at unlink.
+        del excluded  # Release any large cached fallback before reading again.
+        recheck = self._selection_protection()
+        protected = recheck(set(candidates))
+        if self._stop.is_set():
+            return []
+        return sorted(
+            (row for path, row in candidates.items() if path not in protected),
+            key=lambda row: float(row["start_epoch"] or 0),
+        )[:limit]
 
     def _deletion_verdict(self, path: Path) -> str:
         if self.volume_verdict is not None:

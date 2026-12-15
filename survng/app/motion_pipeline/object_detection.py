@@ -29,7 +29,7 @@ from ..recorded_decoder import (
     recorded_decode_plans,
     run_decoder,
 )
-from ..recording_media import mp4_video_dimensions
+from ..recording_media import mp4_video_dimensions, recording_video_lead
 from ..zones import apply_depth_zone_filters, apply_detection_zones
 from .context import Frame
 from .recorded_decode_budget import RecordedDecodeBudget, refinement_frame_count
@@ -1360,7 +1360,8 @@ class RecordedMotionObjectDetector:
                     start_epoch = row.get("start_epoch")
                     if start_epoch is None:
                         continue
-                    frame_offset = max(0.0, target_epoch - float(start_epoch))
+                    # Clamp holes to the first video frame, then seek on the file clock.
+                    frame_offset = recording_video_lead(row) + max(0.0, target_epoch - float(start_epoch))
                     pending_by_path.setdefault(Path(str(row["path"])), []).append(
                         (sample_offset, frame_offset, row)
                     )
@@ -1443,7 +1444,7 @@ class RecordedMotionObjectDetector:
                             )
                             row_start = float(row.get("start_epoch") or 0.0)
                             actual_offset = (
-                                row_start + decoded.actual_offset - event_epoch
+                                row_start + (decoded.actual_offset - recording_video_lead(row)) - event_epoch
                             )
                             sample = _RecordedDetectionSample(
                                 offset=actual_offset,

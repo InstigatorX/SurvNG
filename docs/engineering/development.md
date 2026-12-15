@@ -26,6 +26,115 @@ deliberately long campaign. Runs are serialized with a lock file
 | `recording` | Recorder lifecycle, retention and recording route leases |
 | `media` | Fragmented MP4 remuxing with local FFmpeg and ffprobe |
 
+## SQLite schema changes
+
+Each first-party database adopts the v2.1 baseline independently when its
+store initializes. Existing data stays in place. The store checks the file
+before writing, runs its existing v2.1 schema setup, then validates the
+required columns and records version 1. A fresh file follows the same path.
+The main store also completes both classifier hint columns at version 2.
+Version 5 adds `recording_attachment_issues` to the main store. Each incident or
+observation retains at most one refused recording link. Deleting the owner
+removes that entry. The migration leaves existing evidence unchanged.
+
+Main version 6 adds revision markers for blocks of semantic embeddings.
+The optional semantic index installs the change triggers when it opens.
+Recording index version 2 records changes to the days in which segments
+end. Both steps start with empty marker tables. No historical scan runs
+inside the migration. A planner can reuse a day's file count and byte sum
+only after validating its marker on the snapshot used for expiry. Reference
+checks and media ownership stay independent of those counts.
+
+Stop all older writers before upgrading. All local managers must use the same
+persistent `.recording-ownership.lock` alongside volume identity metadata
+(or the storage root for standalone stores). Keep that file in place. Linux
+uses nonblocking open-file-description locks on supported 64-bit hosts.
+Other POSIX builds use a coarser file lock. Never mix the two implementations
+or share media with a writer outside this protocol.
+
+Older binaries reject newer versions, including main version 6 and recording
+index version 2. Before rollout, drain recording journals and
+verify a recoverable, consistent backup of the databases, sidecars, identities
+and matching media. A downgrade requires restoring that set while stopped.
+The legacy speech and telemetry metadata counters stay at 4.
+
+Concurrent local openers serialize schema setup using an advisory lock
+on a persistent, empty `.<database filename>.schema.lock` file alongside
+the database. Keep that file in place while SurvNG runs. Closing the
+handle releases the lock, including on process exit.
+
+For a new change, append a `Migration` to the owning tuple in
+[`schema_migrations.py`](../../survng/app/schema_migrations.py). The tuple
+position gives its version. Keep released steps immutable. Use `additions`
+for missing columns and `sql` for individual statements. Leave transaction
+control to the runner. Keep restart recovery and large resumable backfills
+separate. Update the consumer and add a populated previous-version fixture,
+a failure-and-retry test and a clean-install test in
+[`test_schema_migrations.py`](../../tests/test_schema_migrations.py).
+
+Each step holds a SQLite writer reservation, rechecks the history and commits
+its changes, SHA-256 receipt and `PRAGMA user_version` together. Inspect
+`SELECT * FROM schema_migrations ORDER BY version` for receipt details.
+An incompatible or damaged history stops that store's initialization.
+The receipts cover the migration definitions. They do not verify user data.
+
+Before upgrading, stop writers and take a consistent backup of both database
+directories and related media. Avoid mixed-version writers. For a downgrade,
+restore the matching backup with the application stopped. Never decrement
+a version marker or delete the history to force a downgrade. Older binaries
+that predate the framework cannot enforce this check.
+
+## Recorder rollback
+
+Before switching to a build that predates recorder clock calibration,
+stop recording cleanly with the current build and let final indexing drain.
+Check every recording volume for pending `.survng-*` generation directories
+and the recording index for pending `final-index:*` metadata keys. If any
+remain, keep the matching build and storage available to complete recovery.
+Never delete the lease, CSV or pending timing markers to bypass recovery.
+Older builds cannot reconstruct calibrated names from a generation's initial
+timestamp alone.
+
+For an interrupted process, `tail-queued` marks a checkpointed tail.
+The index worker drains `timing-batch` and moves failures back to
+`timing-inbox` alongside new work. Markers survive a process restart.
+Power loss and storage failure still require a recoverable backup.
+
+Startup, the watchdog and publisher exit defer timing corrections to
+index maintenance. Each pass attempts up to 16 corrections per generation
+and starts no further work in that batch after 250 ms. An individual
+storage or database operation can take longer. Recovery rotates through
+one pending camera stream per pass. Several abandoned generations for
+that stream each get a batch, so total pass time can grow with their count.
+
+A standalone `Recorder` without index maintenance checkpoints its tail on
+`stop()` but can leave corrections pending. Run the matching indexer with
+the affected cameras configured, even if recording is disabled, and verify
+the pending directories and metadata keys have cleared before rollback.
+
+Retention checks generated files in pages of 128 after selection. It
+protects the live writer’s last two cuts and any cuts from the earliest
+pending correction onward. A retired generation remains protected until
+its staging directory is gone on a verified volume. Final probes and
+changes to indexed times can also defer removal. These checks assume
+the original recorder layout and one owner of each generation. An alias
+that resolves to a different generated path is protected.
+
+If a journal cannot drain, retention defers that generation. A pending
+final probe or a change to one indexed time range only defers that file.
+Retention remembers up to 10,000 paths and generation IDs in total and
+retries them after a pass with no new timing conflicts. A manual pass
+can finish without deleting anything. Other eligible files get a turn
+on subsequent passes. A stale directory, even an empty one missing its
+lease, may require operator investigation. Verify the original volume
+and recovery evidence before any repair. Do not delete a directory to
+force cleanup.
+
+Back up the recording index with the matching media. Published filenames
+stay stable for open readers. A closed cut's corrected start is persisted
+in the index and cannot be reconstructed from a filename alone after
+the generation journal has been released.
+
 ## Recording playback soak test
 
 Install the Playwright browser once, then scrub a day that has enough

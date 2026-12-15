@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from .durable_payload import durable_json_dumps
+from .schema_bootstrap import schema_bootstrap
+from .schema_migrations import migrate_schema, preflight_schema
 
 LOGGER = logging.getLogger(__name__)
 
@@ -290,8 +292,11 @@ class EmaRouteCandidateCache:
         try:
             connection = self._connect(timeout=0.025)
             try:
-                connection.execute("pragma journal_mode = wal")
-                self._initialize(connection)
+                with schema_bootstrap(self.path, timeout=3.0):
+                    preflight_schema(connection, "ema")
+                    connection.execute("pragma journal_mode = wal")
+                    self._initialize(connection)
+                    migrate_schema(connection, "ema")
                 with self._condition:
                     self._status["alive"] = True
                     self._ready.set()

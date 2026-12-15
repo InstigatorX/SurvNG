@@ -40,6 +40,17 @@ Incident snapshots are deleted only by age, never for space.
 - Event clips, People-page face pictures, motion-audit images and databases.
 - Files outside the configured recording and snapshot directories.
 
+Before removing a segment, cleanup reserves it and checks the latest incident
+references and recording index entry again. A reader or writer that already
+holds the segment makes cleanup skip it. Playlists omit busy segments. Retry
+an export if it cannot reserve every source segment.
+
+If cleanup wins first, the incident is still saved. An unavailable recording
+is recorded as a failed attachment and any earlier verified link stays in
+place. A repeat offer of the same uniquely named segment can resolve a
+temporary refusal. SurvNG cannot verify an external replacement that reuses
+the same filename.
+
 Exports are expired by the export subsystem. Motion-audit images are removed with their audit rows by database cleanup.
 
 ## Planning and cleanup
@@ -54,6 +65,10 @@ The planner reads the local SQLite recording and event indexes; it does not walk
 | Retry when pressure exists but nothing is eligible | Backs off from 1 to 15 minutes |
 
 A media location going below its cleanup trigger also wakes the worker, but never turns on automatic deletion. Signals from many cameras coalesce into one run.
+
+Candidate selection reads each stream in start-time order using the `recordings_range` index. Both the segment start and end must be strictly before the cutoff. The worker merges the oldest available segments across streams and stops reading when the batch is full or its capacity target is met. It can still examine additional rows to skip protected files, retry delays, and files on other volumes.
+
+When investigating a slow cleanup, distinguish the full projection (`plan`) from the per-batch selection (`_candidates`) in the recording index slow-call report. Compare equivalent age, quota and free-space workloads. The deletion time budget begins after selection. To check the amount of SQLite work on a disposable fixture, run `scripts/run-tests.sh -q tests/test_recording_retention.py -k candidates_stop_after_global_batch`.
 
 Cleanup deletes a batch (at most `cleanup_batch_files` files, or 10 seconds of work), removes deleted or already-missing paths from the index, removes empty date directories, and waits 10 seconds before the next batch while a backlog remains. A restart is not blocked: shutdown stops between files and commits index updates for files already handled. Storage or database errors stop the cycle and are reported in Admin instead of retrying without bound.
 

@@ -207,6 +207,7 @@ class ApplicationRuntimeMonitor:
         telemetry_store: TelemetryStore | None = None,
         state_events: StateEventBroker,
         camera_statuses: Callable[[], list[dict[str, Any]]],
+        reap_detection_stops: Callable[[], None] | None = None,
         storage_status: Callable[[], dict[str, Any]] | None = None,
         camera_startup_status: Callable[[], dict[str, Any]] | None = None,
         sample_interval_seconds: float = 60.0,
@@ -223,6 +224,7 @@ class ApplicationRuntimeMonitor:
         )
         self._state_events = state_events
         self._camera_statuses = camera_statuses
+        self._reap_detection_stops = reap_detection_stops
         self._storage_status = storage_status or (lambda: {})
         self._camera_startup_status = camera_startup_status or (lambda: {"complete": True})
         self._sample_interval_seconds = max(0.01, float(sample_interval_seconds))
@@ -282,19 +284,18 @@ class ApplicationRuntimeMonitor:
     ) -> dict[str, Any]:
         """Return current isolated-inference worker memory without shelling out.
 
-        Callers that already read the detector or semantic-search status pass
-        it in; semantic status can count a large embeddings table.
+        Reuse supplied status snapshots. Periodic memory sampling only needs
+        the ready worker PID and must not count the embeddings table.
         """
         detector = detector_status or self._detector_status()
         workers = dict(detector.get("workers") or {})
-        semantic = (
-            semantic_status
-            if semantic_status is not None
-            else self._inference.semantic_search.status()
-        )
+        if semantic_status is None:
+            semantic_pid = self._inference.semantic_search.ready_worker_pid()
+        else:
+            semantic_pid = semantic_status.get("worker_pid") if semantic_status.get("state") == "ready" else None
         workers["semantic"] = {
-            "worker_pid": semantic.get("worker_pid"),
-            "worker_alive": semantic.get("state") == "ready",
+            "worker_pid": semantic_pid,
+            "worker_alive": semantic_pid is not None,
         }
         result: dict[str, dict[str, Any]] = {}
         total_rss = 0
@@ -339,6 +340,8 @@ class ApplicationRuntimeMonitor:
         telemetry_sample_at = 0.0
         while not self._stop.is_set():
             try:
+                if self._reap_detection_stops is not None:
+                    self._reap_detection_stops()
                 statuses = self._camera_statuses()
                 for status in statuses:
                     camera_id = str(status.get("id") or "")

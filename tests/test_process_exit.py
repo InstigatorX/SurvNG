@@ -41,10 +41,15 @@ def test_without_a_managed_server_the_process_keeps_running() -> None:
 
 def test_managed_server_attached_follows_attach_and_detach() -> None:
     assert process_exit.managed_server_attached() is False
-    process_exit.attach_server(SimpleNamespace(should_exit=False))
+    server = SimpleNamespace(should_exit=False)
+    process_exit.attach_server(server)
     assert process_exit.managed_server_attached() is True
+    assert process_exit.server_draining() is False
+    server.should_exit = True
+    assert process_exit.server_draining() is True
     process_exit.detach_server()
     assert process_exit.managed_server_attached() is False
+    assert process_exit.server_draining() is False
 
 
 def test_an_administrator_restart_is_logged_as_a_restart(caplog: pytest.LogCaptureFixture) -> None:

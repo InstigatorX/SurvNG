@@ -27,6 +27,7 @@ import cv2
 from .config import SemanticSearchConfig
 from .event_store.incident_priority import LEVELS as PRIORITY_LEVELS
 from .incident_utils import event_snapshot_path
+from . import semantic_changes as changes
 from .semantic_attributes import (
     DEFAULT_PERSON_ATTRIBUTES,
     AttributeBank,
@@ -42,6 +43,8 @@ from .semantic_attributes import (
 )
 from .main_database import connect_main_database, create_index_logged
 from .media_storage import MediaStorageRegistry
+from .schema_bootstrap import schema_bootstrap
+from .schema_migrations import MEDIA_FAILURE_REVISION, MEDIA_FAILURE_TABLE, SchemaMigrationError, preflight_schema
 from .openclip_tokenizer import OpenClipBpeTokenizer
 
 LOGGER = logging.getLogger("uvicorn.error")
@@ -186,6 +189,9 @@ class _SemanticVectorCache:
     overrides: dict[int, tuple[np.ndarray, float]] = field(default_factory=dict)
     dirty_event_ids: set[int] = field(default_factory=set)
     force_rebuild: bool = False
+    build_reason: str = ""
+    build_ms: dict[str, float] = field(default_factory=dict)
+    revisions: changes.Revisions | None = None
 
     @property
     def bytes(self) -> int:
@@ -347,6 +353,8 @@ class SemanticEncoder(Protocol):
 
 
 class SemanticTokenizer(Protocol):
+    vocabulary_digest: str
+
     def __call__(self, texts: Sequence[str]) -> dict[str, np.ndarray]: ...
 
 
@@ -355,6 +363,7 @@ class OpenClipTokenizerAdapter:
 
     def __init__(self, path: Path, max_length: int) -> None:
         self._tokenizer = OpenClipBpeTokenizer(path, context_length=max_length)
+        self.vocabulary_digest = self._tokenizer.vocabulary_digest
 
     def __call__(self, texts: Sequence[str]) -> dict[str, np.ndarray]:
         return {"input_ids": np.asarray(self._tokenizer(list(texts)), dtype=np.int64)}
@@ -406,6 +415,9 @@ class SemanticIndex:
     VECTOR_CACHE_MAX_AGE_SECONDS = 6 * 60 * 60.0
     VECTOR_CACHE_RETRY_SECONDS = 5 * 60.0
     VECTOR_LOAD_BATCH_ROWS = 2_000
+    WARM_SINGLE_SNAPSHOT_ROWS = 512
+    WARM_INDEX_PAGE_ROWS = 4_096
+    WARM_CATCHUP_PASSES = 3
     # float16 rows converted to float32 per block for scoring: numpy has no
     # fast float16 matrix product, and a block stays in the CPU cache.
     VECTOR_SCORE_BLOCK_ROWS = 8_192
@@ -440,12 +452,19 @@ class SemanticIndex:
         self,
         database_path: Path,
         database_write_lock: threading.RLock | None = None,
+        *,
+        initial_warm_ready: Callable[[], bool] | None = None,
     ) -> None:
         self.database_path = Path(database_path)
+        self._initial_warm_ready = initial_warm_ready
+        self._deferring_warm = False
         self._lock = threading.Lock()
         self._database_write_lock = database_write_lock or threading.RLock()
         self._cache_lock = threading.RLock()
         self._vector_cache: _SemanticVectorCache | None = None
+        self._warming = False
+        self._pending_warm: str | None = None
+        self._cache_build_counts: dict[str, int] = {}
         self._vector_cache_disabled_until = 0.0
         # The window that failed to load; a quarantine holds off only it.
         self._vector_cache_disabled_window = 0
@@ -464,6 +483,8 @@ class SemanticIndex:
             tuple[str, str] | None, tuple[float, int, dict[str, int]]
         ] = {}
         self._write_listeners: list[Callable[[SemanticModelIdentity | None, frozenset[int]], None]] = []
+        self._crop_delete_lock = threading.Lock()
+        self._pending_crop_deletes = 0
         self._init_db()
 
     def add_write_listener(
@@ -503,7 +524,10 @@ class SemanticIndex:
         return connection
 
     def _init_db(self) -> None:
-        with self._connect() as connection:
+        with schema_bootstrap(self.database_path), self._connect() as connection:
+            version = preflight_schema(connection, "main", projection=True)
+            if 0 < version < 4:
+                raise SchemaMigrationError("open the event store to upgrade semantic retries first")
             connection.execute("pragma journal_mode = wal")
             connection.execute("pragma synchronous = normal")
             connection.execute(
@@ -551,8 +575,7 @@ class SemanticIndex:
                 on semantic_embeddings(event_id)
                 """
             )
-            # coverage() runs on every status read (telemetry, runtime
-            # monitor, status API). Covering the generation's event_id keeps
+            # coverage() runs on full status reads. Covering the generation's event_id keeps
             # count(distinct event_id) on index pages instead of reading every
             # embedding row (each carries a multi-KB vector blob).
             create_index_logged(
@@ -613,18 +636,12 @@ class SemanticIndex:
                     primary key (model_fingerprint, preprocessing_fingerprint)
                 )
             """)
-            connection.execute("""
-                create table if not exists semantic_media_failures (
-                    event_id integer not null references events(id) on delete cascade,
-                    model_fingerprint text not null,
-                    preprocessing_fingerprint text not null,
-                    failure_count integer not null default 0,
-                    last_error text not null default '',
-                    last_attempt_at real not null,
-                    next_attempt_at real not null,
-                    primary key(event_id,model_fingerprint,preprocessing_fingerprint)
-                )
-            """)
+            # Offline tools can use a bare events table without adopting the
+            # main database. Only the event store can migrate a versioned file.
+            if not version:
+                connection.execute(MEDIA_FAILURE_TABLE)
+                MEDIA_FAILURE_REVISION.apply(connection, "main")
+            self._tracked_vectors = changes.install_stamps(connection)
 
     def upsert(
         self,
@@ -753,8 +770,10 @@ class SemanticIndex:
                      int(expected_event.get("evidence_revision") or 0), str(expected_event.get("snapshot_path") or ""),
                      receipt["plan_key"], json.dumps(receipt)),
                 )
-        self._record_cache_mutation(identity, mutation_event_ids)
         if prepared or reconcile_sources:
+            # A receipt alone changes no vectors. Publishing a new signature
+            # for it could hide another connection's insert behind this write.
+            self._record_cache_mutation(identity, mutation_event_ids)
             self._notify_write_listeners(identity, mutation_event_ids)
         return len(prepared)
 
@@ -776,14 +795,11 @@ class SemanticIndex:
     ) -> tuple[int, int]:
         """Row count and newest id: a delete or insert by any connection.
 
-        Both come from the generation index. A rewrite in place keeps its id,
-        so this does not see it. This process publishes its own rewrites to
-        the cache with their events. The other writer,
-        scripts/build-semantic-index.py, rewrites the active generation only
-        when pointed at the active model, and then with the same vectors and
-        times; the rebuild every VECTOR_CACHE_MAX_AGE_SECONDS covers it.
-        Reading the newest write time as well took seconds on a large install,
-        since it is stored after each row's vector.
+        Both come from the generation index. Rewrites in place keep their
+        ids. Local writes publish their affected events after commit. A
+        migrated main store also validates changed blocks before scoring,
+        including rewrites from other processes. Standalone tools without
+        the main schema retain the periodic full reload as a backstop.
         """
         row = connection.execute(
             """
@@ -804,7 +820,7 @@ class SemanticIndex:
 
     def _record_cache_mutation(
         self,
-        identity: SemanticModelIdentity | None,
+        identity: SemanticModelIdentity,
         event_ids: Iterable[int] = (),
         *,
         force_rebuild: bool = False,
@@ -819,15 +835,21 @@ class SemanticIndex:
         """
         with self._cache_lock:
             cache = self._vector_cache
-            if cache is None or (identity is not None and cache.generation != identity.generation):
+            if cache is None or cache.generation != identity.generation:
                 return
-        if identity is None:
-            with self._cache_lock:
-                if self._vector_cache is cache:
-                    cache.force_rebuild = True
-            return
-        # The signature is one statement that can take a while on a large
-        # install; a stop must not wait for it. The write itself is committed.
+            # A forced load replaces the entire cache from a new snapshot.
+            # Its signature and dirty set will never be used for a refresh.
+            if force_rebuild or cache.force_rebuild:
+                cache.force_rebuild = True
+                return
+            dirty = {int(event_id) for event_id in event_ids if int(event_id) > 0}
+            if self._tracked_vectors and cache.revisions is not None:
+                # The next reader already checks its own signature and all
+                # changed blocks. A count per committed write adds no proof.
+                cache.dirty_event_ids.update(dirty)
+                return
+        # Standalone stores need the post-commit signature. A stop must not
+        # wait for this potentially long statement.
         should_stop: Callable[[], bool] | None = getattr(self._thread_stop, "check", None)
         try:
             with self._connect() as connection:
@@ -849,10 +871,75 @@ class SemanticIndex:
             if self._vector_cache is not cache:
                 return
             cache.expected_signature = signature
-            cache.dirty_event_ids.update(
-                int(event_id) for event_id in event_ids if int(event_id) > 0
+            cache.dirty_event_ids.update(dirty)
+
+    @staticmethod
+    def _cache_horizon(window_days: int) -> str:
+        return (
+            datetime.fromtimestamp(time.time() - window_days * 86_400.0, timezone.utc)
+            .strftime("%Y-%m-%dT%H:%M:%S+00:00")
+            if window_days > 0 else ""
+        )
+
+    def _cache_row_bytes(self, identity: SemanticModelIdentity) -> int:
+        return (
+            identity.dimensions * np.dtype(np.float16).itemsize
+            + np.dtype(np.int64).itemsize + np.dtype(np.float64).itemsize
+            + self.VECTOR_CACHE_ROW_INDEX_BYTES
+        )
+
+    def _check_cache_budget(self, identity: SemanticModelIdentity, window_days: int, rows: int) -> None:
+        if rows * self._cache_row_bytes(identity) > self.VECTOR_CACHE_MAX_BYTES:
+            raise MemoryError(
+                f"the last {window_days} days of semantic vectors exceed the exact vector "
+                "cache memory budget; lower semantic_search.search_cache_days"
+                if window_days else
+                "semantic generation exceeds the exact vector cache memory budget"
             )
-            cache.force_rebuild = cache.force_rebuild or force_rebuild
+
+    @staticmethod
+    def _vector_batch(
+        connection: sqlite3.Connection, ids: Sequence[int], generation: str, parameters: tuple[Any, ...],
+    ) -> list[sqlite3.Row]:
+        # Seek by rowid in increasing order, skipping unrelated generations
+        # and history even across large ID gaps. No sort of BLOBs.
+        first, last = int(ids[0]), int(ids[-1])
+        keys: tuple[int, ...]
+        if last - first + 1 == len(ids):
+            selection = "id between ? and ?"
+            keys = (first, last)
+        else:
+            selection = f"id in ({','.join('?' * len(ids))})"
+            keys = tuple(map(int, ids))
+        return connection.execute(
+            "select id, captured_at, embedding_size, embedding_blob "
+            f"from semantic_embeddings not indexed where {selection} and {generation} order by id",
+            (*keys, *parameters),
+        ).fetchall()
+
+    @staticmethod
+    def _decode_vectors(
+        batch: list[sqlite3.Row], dimensions: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        rows = [
+            row for row in batch
+            if int(row[2] or 0) == dimensions
+            and isinstance(row[3], bytes)
+            and len(row[3]) == dimensions * 2
+        ]
+        vectors = np.frombuffer(
+            b"".join(row[3] for row in rows), dtype=np.float16,
+        ).reshape(len(rows), dimensions)
+        usable = np.isfinite(vectors).all(axis=1)
+        if not usable.all():
+            rows = [row for row, keep in zip(rows, usable, strict=True) if keep]
+            vectors = vectors[usable]
+        ids = np.fromiter((row[0] for row in rows), dtype=np.int64, count=len(rows))
+        captured = np.fromiter(
+            (np.nan if epoch is None else epoch for epoch in (_utc_epoch(row[1]) for row in rows)),
+            dtype=np.float64, count=len(rows),
+        )
+        return ids, vectors, captured
 
     def _build_vector_cache_locked(
         self,
@@ -860,14 +947,12 @@ class SemanticIndex:
         identity: SemanticModelIdentity,
         signature: tuple[int, int],
         window_days: int | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> _SemanticVectorCache:
+        started = time.perf_counter()
         if window_days is None:
             window_days = self._cache_window_days
-        horizon = (
-            datetime.fromtimestamp(time.time() - window_days * 86_400.0, timezone.utc)
-            .strftime("%Y-%m-%dT%H:%M:%S+00:00")
-            if window_days > 0 else ""
-        )
+        horizon = self._cache_horizon(window_days)
         generation = (
             "model_fingerprint = ? and preprocessing_fingerprint = ?"
             + (" and captured_at >= ?" if horizon else "")
@@ -876,35 +961,18 @@ class SemanticIndex:
             identity.model_fingerprint, identity.preprocessing_fingerprint,
             *((horizon,) if horizon else ()),
         )
-        row_bytes = (
-            identity.dimensions * np.dtype(np.float16).itemsize
-            + np.dtype(np.int64).itemsize + np.dtype(np.float64).itemsize
-            + self.VECTOR_CACHE_ROW_INDEX_BYTES
-        )
-
-        def check_budget(rows: int) -> None:
-            if rows * row_bytes > self.VECTOR_CACHE_MAX_BYTES:
-                raise MemoryError(
-                    f"the last {window_days} days of semantic vectors exceed the exact vector "
-                    "cache memory budget; lower semantic_search.search_cache_days"
-                    if horizon else
-                    "semantic generation exceeds the exact vector cache memory budget"
-                )
-
         # Checked before any row reaches Python, since an install over the
         # budget tries again every VECTOR_CACHE_RETRY_SECONDS. The generation's
         # count is known; a window is counted only when the generation is over.
-        if horizon and signature[0] * row_bytes > self.VECTOR_CACHE_MAX_BYTES:
+        if horizon and signature[0] * self._cache_row_bytes(identity) > self.VECTOR_CACHE_MAX_BYTES:
             row = connection.execute(
                 f"select count(*) from semantic_embeddings where {generation}", parameters,
             ).fetchone()
-            check_budget(int(row[0] if row else 0))
+            self._check_cache_budget(identity, window_days, int(row[0] if row else 0))
         else:
-            check_budget(signature[0])
-        # Ids first, from the generation index alone (a fraction of a second
-        # on a live install). Sorting them here keeps the cache in id order
-        # without an ORDER BY over the vectors: that made SQLite sort every
-        # vector before returning the first, seconds on a live install.
+            self._check_cache_budget(identity, window_days, signature[0])
+        # Sort only the IDs from the covering generation index. The BLOBs
+        # live in the table, where neighboring IDs tend to share pages.
         row_ids = np.fromiter(
             (int(row[0]) for row in connection.execute(
                 f"select id from semantic_embeddings where {generation}", parameters,
@@ -913,54 +981,29 @@ class SemanticIndex:
         )
         row_ids.sort()
         row_count = len(row_ids)
-        check_budget(row_count)
+        self._check_cache_budget(identity, window_days, row_count)
+        ids_loaded = time.perf_counter()
         vectors = np.empty((row_count, identity.dimensions), dtype=np.float16)
         captured = np.empty(row_count, dtype=np.float64)
         loaded = np.zeros(row_count, dtype=bool)
-        expected_bytes = identity.dimensions * np.dtype(np.float16).itemsize
-        # Each row goes straight to its id's slot: no sorted copy of the
-        # vectors. Decoding a batch at a time keeps the per-row Python work,
-        # which holds the GIL and stalls the process's database writers, small.
-        cursor = connection.execute(
-            f"select id, captured_at, embedding_size, embedding_blob "
-            f"from semantic_embeddings where {generation}",
-            parameters,
-        ) if row_count else None
-        while cursor is not None:
-            batch = cursor.fetchmany(self.VECTOR_LOAD_BATCH_ROWS)
-            if not batch:
-                break
-            rows = [
-                row for row in batch
-                if int(row["embedding_size"] or 0) == identity.dimensions
-                and isinstance(row["embedding_blob"], bytes)
-                and len(row["embedding_blob"]) == expected_bytes
-            ]
-            if not rows:
-                continue
-            batch_ids = np.fromiter((int(row["id"]) for row in rows), dtype=np.int64, count=len(rows))
-            batch_vectors = np.frombuffer(
-                b"".join(row["embedding_blob"] for row in rows), dtype=np.float16,
-            ).reshape(len(rows), identity.dimensions)
-            # Both reads share the callers' read transaction. Without one, a
-            # row written between them has no slot and is left out, like one
-            # written after the load; its write reaches the cache as theirs do.
-            slots = np.minimum(np.searchsorted(row_ids, batch_ids), row_count - 1)
-            usable = (row_ids[slots] == batch_ids) & np.isfinite(batch_vectors).all(axis=1)
-            if not usable.any():
-                continue
-            targets = slots[usable]
-            vectors[targets] = batch_vectors[usable]
-            captured[targets] = np.fromiter(
-                (
-                    np.nan if epoch is None else epoch
-                    for epoch in (
-                        _utc_epoch(row["captured_at"])
-                        for row, keep in zip(rows, usable, strict=True) if keep
-                    )
-                ),
-                dtype=np.float64, count=len(targets),
+        # Stay within SQLite's older 999-parameter limit, including filters.
+        fetch_seconds = 0.0
+        batch_rows = min(self.VECTOR_LOAD_BATCH_ROWS, 900)
+        for offset in range(0, row_count, batch_rows):
+            # Short statements may finish before SQLite's progress callback.
+            if should_stop is not None and should_stop():
+                raise sqlite3.OperationalError("interrupted")
+            ids = row_ids[offset:offset + batch_rows]
+            fetching = time.perf_counter()
+            batch = self._vector_batch(connection, ids, generation, parameters)
+            fetch_seconds += time.perf_counter() - fetching
+            valid, batch_vectors, epochs = self._decode_vectors(batch, identity.dimensions)
+            targets = (
+                slice(offset, offset + len(ids)) if len(valid) == len(ids)
+                else offset + np.searchsorted(ids, valid)
             )
+            vectors[targets] = batch_vectors
+            captured[targets] = epochs
             loaded[targets] = True
         if not loaded.all():
             # Unusable rows (and, outside a transaction, rows deleted since
@@ -977,12 +1020,20 @@ class SemanticIndex:
             captured=captured,
             positions=positions,
             signature=signature,
+            revisions=changes.revisions(connection) if self._tracked_vectors else None,
             expected_signature=signature,
             built_monotonic=time.monotonic(),
             horizon=horizon,
             window_days=window_days,
             older_rows=max(0, signature[0] - row_count) if horizon else 0,
+            build_ms={
+                "ids_ms": round((ids_loaded - started) * 1000, 3),
+                "vector_fetch_ms": round(fetch_seconds * 1000, 3),
+                "materialize_ms": round((time.perf_counter() - ids_loaded - fetch_seconds) * 1000, 3),
+            },
         )
+        if should_stop is not None and should_stop():
+            raise sqlite3.OperationalError("interrupted")
         self._vector_cache = cache
         self._vector_cache_error = ""
         return cache
@@ -992,7 +1043,15 @@ class SemanticIndex:
         connection: sqlite3.Connection,
         cache: _SemanticVectorCache,
         identity: SemanticModelIdentity,
-    ) -> None:
+    ) -> bool:
+        """Refresh local writes and check that they explain signature growth.
+
+        Another connection can insert rows before this snapshot. Count every
+        new id, including rows outside the window or unusable for scoring,
+        before trusting the signature.
+        """
+        previous_count, previous_max = cache.signature
+        new_rows = 0
         event_ids = sorted(cache.dirty_event_ids)
         cache.dirty_event_ids.clear()
         for offset in range(0, len(event_ids), 250):
@@ -1006,6 +1065,8 @@ class SemanticIndex:
             ).fetchall()
             for row in rows:
                 row_id = int(row["id"])
+                if row_id > previous_max:
+                    new_rows += 1
                 size = int(row["embedding_size"] or 0)
                 raw = row["embedding_blob"]
                 vector = (
@@ -1035,6 +1096,67 @@ class SemanticIndex:
                 cache.overrides[row_id] = (
                     vector, float("nan") if epoch is None else epoch,
                 )
+        count, newest = cache.expected_signature
+        if count > previous_count + new_rows:
+            return False
+        if newest - previous_max <= new_rows:
+            # No gap between refreshed ids for an external insert to occupy.
+            return True
+        if not new_rows:
+            return False
+        # An external delete and insert can cancel out in the count, with a
+        # local insert accounting for the newest id. Gaps can also be harmless
+        # (upserts or other generations). Check just the new rowid range in
+        # this snapshot, bounding work even across a long gap between loads.
+        checked, matching = connection.execute(
+            "select count(*), sum(model_fingerprint=? and preprocessing_fingerprint=?) "
+            "from (select model_fingerprint, preprocessing_fingerprint "
+            "from semantic_embeddings not indexed where id > ? and id <= ? limit ?)",
+            (identity.model_fingerprint, identity.preprocessing_fingerprint,
+             previous_max, newest, self.VECTOR_CACHE_MAX_DELTA_ROWS + 1),
+        ).fetchone()
+        return checked <= self.VECTOR_CACHE_MAX_DELTA_ROWS and matching == new_rows
+
+    @staticmethod
+    def _block_slice(row_ids: np.ndarray, block: int) -> slice:
+        first = block << changes.BLOCK_SHIFT
+        last = first + changes.BLOCK_ROWS - 1
+        return slice(np.searchsorted(row_ids, first), np.searchsorted(row_ids, last, side="right"))
+
+    def _validate_cache_blocks_locked(
+        self, connection: sqlite3.Connection, cache: _SemanticVectorCache, identity: SemanticModelIdentity,
+    ) -> bool:
+        """Check even same-count, same-id external rewrites in this search's snapshot.
+
+        A local delta can share a block with unreported external changes. Never
+        acknowledge its new stamp without comparing the rest of that block.
+        """
+        if cache.revisions is None:
+            return True
+        current = changes.revisions(connection)
+        dirty = cache.revisions.changed(current)
+        if len(dirty) * changes.BLOCK_ROWS > self.VECTOR_CACHE_MAX_DELTA_ROWS:
+            return False
+        for block in dirty:
+            generation = (identity.model_fingerprint, identity.preprocessing_fingerprint)
+            _, batch = changes.reload_block(connection, generation, cache.horizon, block)
+            ids, vectors, epochs = self._decode_vectors(batch, identity.dimensions)
+            expected = set(cache.row_ids[self._block_slice(cache.row_ids, block)])
+            expected.update(key for key in cache.overrides if key >> changes.BLOCK_SHIFT == block)
+            if expected != set(ids):
+                return False
+            for row_id, vector, epoch in zip(ids, vectors, epochs, strict=True):
+                if row_id in cache.overrides:
+                    cached, captured = cache.overrides[row_id]
+                else:
+                    position = cache.positions[row_id]
+                    cached, captured = cache.vectors[position], cache.captured[position]
+                if not np.array_equal(vector, cached) or not (
+                    epoch == captured or (np.isnan(epoch) and np.isnan(captured))
+                ):
+                    return False
+        cache.revisions = current
+        return True
 
     def _quarantined(self, now: float, window_days: int) -> bool:
         """Whether a recent failure to load this window holds off loading it."""
@@ -1056,43 +1178,96 @@ class SemanticIndex:
         # The next load compares the cache's window with this one.
         self._cache_window_days = days
 
+    def _rebuild_reason_locked(
+        self, connection: sqlite3.Connection, identity: SemanticModelIdentity, window_days: int,
+        signature: tuple[int, int] | None,
+    ) -> str:
+        """Check the loaded cache and apply a bounded live delta when possible.
+
+        A large background warm uses transactional block validation instead
+        of holding a reader for the generation-wide count. An unchanged cache
+        keeps its previous signature. A tracked delta uses the signature of
+        the same snapshot that validates its events and changed blocks.
+        """
+        cache = self._vector_cache
+        if cache is None:
+            return "signature" if self._pending_warm == identity.generation else "cold"
+        if cache.generation != identity.generation or cache.dimensions != identity.dimensions:
+            return "generation"
+        if cache.force_rebuild:
+            return "forced"
+        if cache.window_days != window_days:
+            return "window"
+        if signature is not None and signature != cache.expected_signature:
+            if not (self._tracked_vectors and cache.revisions is not None and cache.dirty_event_ids):
+                return "signature"
+            cache.expected_signature = signature
+        if time.monotonic() - cache.built_monotonic >= self.VECTOR_CACHE_MAX_AGE_SECONDS:
+            return "age"
+        if max(len(cache.dirty_event_ids), len(cache.overrides)) > self.VECTOR_CACHE_MAX_DELTA_ROWS:
+            return "delta_limit"
+        if signature is None:
+            # Even a local write can change totals outside the cache window.
+            # Without an exact count, let the paged build recount changes.
+            return "" if cache.revisions == changes.revisions(connection) else "signature"
+        refreshed = not cache.dirty_event_ids or self._refresh_cache_events_locked(connection, cache, identity)
+        if cache.force_rebuild:
+            return "unusable_vector"
+        if len(cache.overrides) > self.VECTOR_CACHE_MAX_DELTA_ROWS:
+            return "delta_limit"
+        if not refreshed or not self._validate_cache_blocks_locked(connection, cache, identity):
+            return "signature"
+        cache.signature = cache.expected_signature
+        return ""
+
     def _vector_cache_locked(
         self,
         connection: sqlite3.Connection,
         identity: SemanticModelIdentity,
         *,
         should_stop: Callable[[], bool] | None = None,
+        small_warm: bool = False,
     ) -> _SemanticVectorCache | None:
-        now = time.monotonic()
-        # The window this load is for; it can change during the load.
+        # A foreground search racing a warm scores its own snapshot
+        # directly. It must neither wait for nor duplicate the private build.
         window_days = self._cache_window_days
-        if self._quarantined(now, window_days):
+        if self._warming or self._quarantined(time.monotonic(), window_days):
             return None
-        signature = self._generation_signature(connection, identity)
-        cache = self._vector_cache
-        rebuild = bool(
-            cache is None
-            or cache.generation != identity.generation
-            or cache.dimensions != identity.dimensions
-            or cache.force_rebuild
-            or cache.window_days != window_days
-            or signature != cache.expected_signature
-            or now - cache.built_monotonic >= self.VECTOR_CACHE_MAX_AGE_SECONDS
-        )
+        started = time.perf_counter()
         try:
-            if not rebuild:
-                if cache.dirty_event_ids:
-                    self._refresh_cache_events_locked(connection, cache, identity)
-                cache.signature = signature
-                cache.expected_signature = signature
-                rebuild = cache.force_rebuild or len(cache.overrides) > self.VECTOR_CACHE_MAX_DELTA_ROWS
-            if rebuild:
+            cache = self._vector_cache
+            # Another search may have retired the matrix between our
+            # pre-warm check and acquiring the lock. Score this snapshot
+            # directly instead of rebuilding the full generation under it.
+            if not small_warm and cache is None and self._pending_warm == identity.generation:
+                return None
+            if (
+                not small_warm and self._tracked_vectors and cache is not None and cache.generation == identity.generation
+                and cache.revisions is not None and cache.signature[0] > self.WARM_SINGLE_SNAPSHOT_ROWS
+            ):
+                # Stamps cover all generations. A burst of unrelated writes
+                # must not force a full locked rebuild for a foreground search.
+                dirty = cache.revisions.changed(changes.revisions(connection))
+                if len(dirty) * changes.BLOCK_ROWS > self.VECTOR_CACHE_MAX_DELTA_ROWS:
+                    # The backfill thread can have exited. Drop the stale
+                    # matrix now and recover before the next search snapshot.
+                    self._vector_cache = None
+                    self._pending_warm = identity.generation
+                    return None
+            signature = self._generation_signature(connection, identity)
+            signature_ms = (time.perf_counter() - started) * 1000
+            reason = self._rebuild_reason_locked(connection, identity, window_days, signature)
+            if reason:
                 # Let go of the old arrays first, so a rebuild does not hold
                 # two caches at once (searches already scoring keep their
                 # own view). A failed build leaves no cache either way.
                 cache = None
                 self._vector_cache = None
-                cache = self._build_vector_cache_locked(connection, identity, signature, window_days)
+                cache = self._build_vector_cache_locked(connection, identity, signature, window_days, should_stop)
+                cache.build_reason = reason
+                self._pending_warm = None
+                cache.build_ms["signature_ms"] = round(signature_ms, 3)
+                self._cache_build_counts[reason] = self._cache_build_counts.get(reason, 0) + 1
         except (MemoryError, sqlite3.Error) as exc:
             if (
                 isinstance(exc, sqlite3.OperationalError)
@@ -1105,23 +1280,65 @@ class SemanticIndex:
                 if self._vector_cache is not None:
                     self._vector_cache.force_rebuild = True
                 raise
-            message = str(exc)
-            repeat = message == self._vector_cache_error
-            self._vector_cache = None
-            self._vector_cache_error = message
-            # Recorded with its window: a window changed during the load is
-            # loaded next time, not held off by this failure.
-            self._vector_cache_disabled_window = window_days
-            self._vector_cache_disabled_until = now + self.VECTOR_CACHE_RETRY_SECONDS
-            # The quarantine supervisor retries this on a fixed interval. The
-            # budget decision does not change until the generation shrinks.
-            if not repeat:
-                LOGGER.warning(
-                    "semantic exact vector cache unavailable; scoring vectors from the database: %s",
-                    exc,
-                )
+            self._disable_cache_locked(exc, window_days)
             return None
         return cache
+
+    def _disable_cache_locked(self, exc: Exception, window_days: int) -> None:
+        message = str(exc)
+        repeat = message == self._vector_cache_error
+        self._vector_cache = None
+        self._vector_cache_error = message
+        # A changed window may fit the budget and can retry immediately.
+        self._vector_cache_disabled_window = window_days
+        self._vector_cache_disabled_until = time.monotonic() + self.VECTOR_CACHE_RETRY_SECONDS
+        if not repeat:
+            LOGGER.warning(
+                "semantic exact vector cache unavailable; scoring vectors from the database: %s",
+                exc,
+            )
+
+    @contextlib.contextmanager
+    def _warm_read(self, should_stop: Callable[[], bool] | None) -> Iterator[sqlite3.Connection]:
+        # Closing a main connection ends and measures one real transaction.
+        # The segmented path releases it before decoding or reading another chunk.
+        if should_stop is not None and should_stop():
+            raise sqlite3.OperationalError("interrupted")
+        with self._connect() as connection:
+            if should_stop is not None:
+                connection.set_progress_handler(lambda: int(should_stop()), 10_000)
+            try:
+                connection.execute("begin")
+                yield connection
+            finally:
+                if should_stop is not None:
+                    connection.set_progress_handler(None, 0)
+
+    @property
+    def initial_warm_pending(self) -> bool:
+        return self._initial_warm_ready is not None
+
+    def warm_after_backfill(self, identity: SemanticModelIdentity, stop: threading.Event) -> None:
+        ready = self._initial_warm_ready
+        if ready is None:
+            self.warm_search_cache(identity, should_stop=stop.is_set)
+            return
+        # Wait outside the cache lock and without holding a reader. Live
+        # indexing continues, and searches can still score their own snapshot.
+        self._deferring_warm = True
+        try:
+            while not ready():
+                if stop.wait(1.0):
+                    return
+            if stop.is_set():
+                return
+            started = time.monotonic()
+            self.warm_search_cache(identity, should_stop=stop.is_set)
+            if not stop.is_set():
+                self._initial_warm_ready = None
+                LOGGER.info("Initial semantic cache pass finished in %.3fs", time.monotonic() - started)
+        finally:
+            self._deferring_warm = False
 
     def warm_search_cache(
         self,
@@ -1129,26 +1346,199 @@ class SemanticIndex:
         *,
         should_stop: Callable[[], bool] | None = None,
     ) -> None:
-        """Load the active generation's cached window without delaying application startup.
-
-        ``should_stop`` aborts the load between SQLite steps. The generation
-        signature alone can take a while on a large install, and shutdown
-        allows the backfill thread only a few seconds to stop.
-        """
-        with self._cache_lock, self._connect() as connection:
-            if should_stop is not None:
-                if should_stop():
+        """Warm large generations privately. Small loads still take one snapshot."""
+        started = time.perf_counter()
+        generation = (identity.model_fingerprint, identity.preprocessing_fingerprint)
+        incremental = False
+        try:
+            with self._cache_lock:
+                window = self._cache_window_days
+                if self._warming or self._quarantined(time.monotonic(), window):
                     return
-                connection.set_progress_handler(lambda: int(should_stop()), 10_000)
-            try:
-                connection.execute("begin")
-                self._vector_cache_locked(connection, identity, should_stop=should_stop)
-            except sqlite3.OperationalError:
-                if should_stop is None or not should_stop():
-                    raise
-            finally:
-                if should_stop is not None:
-                    connection.set_progress_handler(None, 0)
+                with self._warm_read(should_stop) as connection:
+                    if (
+                        not self._tracked_vectors or not connection.execute(
+                            "select 1 from semantic_embeddings where model_fingerprint=? "
+                            "and preprocessing_fingerprint=? limit 1 offset ?",
+                            (*generation, self.WARM_SINGLE_SNAPSHOT_ROWS),
+                        ).fetchone()
+                    ):
+                        self._vector_cache_locked(connection, identity, should_stop=should_stop, small_warm=True)
+                        return
+                    self._warming = incremental = True
+                    reason = self._rebuild_reason_locked(connection, identity, window, None)
+                    if not reason:
+                        return
+                    # Release old arrays before allocating any private blocks.
+                    self._vector_cache = None
+                    baseline = changes.revisions(connection)
+                    # A global rowid maximum is a primary-key seek. New rows
+                    # (even inserts with older capture dates) join at catch-up.
+                    maximum_id = connection.execute(
+                        "select max(id) from semantic_embeddings not indexed"
+                    ).fetchone()[0]
+            self._warm_incremental(identity, window, baseline, maximum_id, reason, started, should_stop)
+        except (MemoryError, sqlite3.Error) as exc:
+            if isinstance(exc, sqlite3.OperationalError) and should_stop is not None and should_stop():
+                # A stopped in-place refresh may already have consumed dirty events.
+                if incremental:
+                    with self._cache_lock:
+                        if self._vector_cache is not None:
+                            self._vector_cache.force_rebuild = True
+                return
+            if not incremental:
+                raise
+            with self._cache_lock:
+                self._disable_cache_locked(exc, window)
+        finally:
+            if incremental:
+                with self._cache_lock:
+                    self._warming = False
+
+    @staticmethod
+    def _pack_blocks(
+        parts: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]], dimensions: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        # Copy one block at a time and drop the source immediately.
+        # Scoring keeps one compact, immutable, rowid-ordered matrix.
+        count = sum(len(part[0]) for part in parts.values())
+        row_ids = np.empty(count, dtype=np.int64)
+        vectors = np.empty((count, dimensions), dtype=np.float16)
+        captured = np.empty(count, dtype=np.float64)
+        offset = 0
+        for key in sorted(parts):
+            ids_part, vectors_part, epochs_part = parts.pop(key)
+            end = offset + len(ids_part)
+            row_ids[offset:end] = ids_part
+            vectors[offset:end] = vectors_part
+            captured[offset:end] = epochs_part
+            offset = end
+        return row_ids, vectors, captured
+
+    def _warm_incremental(
+        self, identity: SemanticModelIdentity, window: int, baseline: changes.Revisions,
+        maximum_id: int, reason: str, started: float, should_stop: Callable[[], bool] | None,
+    ) -> None:
+        """Converge on one exact snapshot without pinning it for the whole warm.
+
+        The generation index paginates in a total order. Every row unchanged
+        since baseline occurs once, even if other rows move. Any block which
+        changed (including a newly inserted or now empty block) is replaced
+        wholesale. The same argument applies to changes during those retries.
+        """
+        generation = (identity.model_fingerprint, identity.preprocessing_fingerprint)
+        horizon = self._cache_horizon(window)
+        index_started = time.perf_counter()
+        signature_seconds = index_started - started
+        blocks: dict[int, changes.VectorBlock] = {}
+        cursor: tuple[str, int] | None = None
+        selected = 0
+        while True:
+            if window != self._cache_window_days:
+                return
+            with self._warm_read(should_stop) as connection:
+                page = changes.generation_page(
+                    connection, generation, horizon, maximum_id, cursor, self.WARM_INDEX_PAGE_ROWS,
+                )
+            for row_id, _captured, in_window in page:
+                key = row_id >> changes.BLOCK_SHIFT
+                if key not in blocks:
+                    blocks[key] = changes.VectorBlock()
+                blocks[key].add(row_id, in_window)
+                selected += in_window
+            self._check_cache_budget(identity, window, selected)
+            if len(page) < self.WARM_INDEX_PAGE_ROWS:
+                break
+            cursor = (page[-1][1], page[-1][0])
+        ids_seconds = time.perf_counter() - index_started
+
+        predicate = "model_fingerprint=? and preprocessing_fingerprint=? and captured_at >= ?"
+        parts: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        fetch_seconds = 0.0
+        for key in sorted(blocks):
+            if window != self._cache_window_days:
+                return
+            ids = blocks[key].selected
+            if not ids:
+                continue
+            # A moved row can have been seen twice during pagination.
+            # Deduplicate here, then replace the entire dirty block below.
+            fetching = time.perf_counter()
+            with self._warm_read(should_stop) as connection:
+                batch = self._vector_batch(connection, sorted(set(ids)), predicate, (*generation, horizon))
+            fetch_seconds += time.perf_counter() - fetching
+            parts[key] = self._decode_vectors(batch, identity.dimensions)
+
+        # Keep independent blocks until a clean comparison. Retrying from
+        # slices of a packed array would retain it throughout the next pack.
+        for attempt in range(self.WARM_CATCHUP_PASSES + 1):
+            if window != self._cache_window_days:
+                return
+            checking = time.perf_counter()
+            with self._warm_read(should_stop) as connection:
+                current = changes.revisions(connection)
+            signature_seconds += time.perf_counter() - checking
+            dirty = baseline.changed(current)
+            if not dirty:
+                break
+            if attempt == self.WARM_CATCHUP_PASSES:
+                raise sqlite3.OperationalError("semantic cache changed throughout bounded warmup")
+            baseline = current
+            for key in sorted(dirty):
+                fetching = time.perf_counter()
+                with self._warm_read(should_stop) as connection:
+                    metadata, batch = changes.reload_block(connection, generation, horizon, key)
+                fetch_seconds += time.perf_counter() - fetching
+                if key in blocks:
+                    selected -= len(blocks[key].selected)
+                selected += len(metadata.selected)
+                self._check_cache_budget(identity, window, selected)
+                blocks[key] = metadata
+                parts[key] = self._decode_vectors(batch, identity.dimensions)
+
+        if window != self._cache_window_days or (should_stop is not None and should_stop()):
+            return
+        signature = (
+            sum(block.count for block in blocks.values()),
+            max((block.maximum for block in blocks.values() if block.count), default=0),
+        )
+        row_ids, vectors, captured = self._pack_blocks(parts, identity.dimensions)
+        positions = dict(zip(row_ids.tolist(), range(len(row_ids))))
+        # Acquire the cache lock BEFORE taking the publication snapshot.
+        # Local writes commit before marking a cache dirty under this
+        # lock. External changes are checked again in every search.
+        with self._cache_lock:
+            if window != self._cache_window_days:
+                return
+            checking = time.perf_counter()
+            with self._warm_read(should_stop) as connection:
+                final = changes.revisions(connection)
+            signature_seconds += time.perf_counter() - checking
+            if baseline.changed(final):
+                # A late change may require an entirely different matrix
+                # shape. Discard this private build and score exactly in SQL.
+                raise sqlite3.OperationalError("semantic cache changed while packing vectors")
+            if window != self._cache_window_days or (should_stop is not None and should_stop()):
+                return
+            elapsed = time.perf_counter() - started
+            materialize = elapsed - ids_seconds - fetch_seconds - signature_seconds
+            self._vector_cache = _SemanticVectorCache(
+                generation=identity.generation, dimensions=identity.dimensions,
+                row_ids=row_ids, vectors=vectors, captured=captured, positions=positions,
+                signature=signature, expected_signature=signature, revisions=final,
+                built_monotonic=time.monotonic(), horizon=horizon, window_days=window,
+                older_rows=signature[0] - selected, build_reason=reason,
+                build_ms={
+                    "signature_ms": round(signature_seconds * 1000, 3),
+                    "ids_ms": round(ids_seconds * 1000, 3),
+                    "vector_fetch_ms": round(fetch_seconds * 1000, 3),
+                    "materialize_ms": round(materialize * 1000, 3),
+                    "elapsed_ms": round(elapsed * 1000, 3),
+                },
+            )
+            self._cache_build_counts[reason] = self._cache_build_counts.get(reason, 0) + 1
+            self._pending_warm = None
+            self._vector_cache_error = ""
 
     def search_cache_status(
         self, identity: SemanticModelIdentity | None = None
@@ -1176,6 +1566,10 @@ class SemanticIndex:
                 "rows": len(ready.row_ids) if ready is not None else 0,
                 "delta_rows": len(ready.overrides) if ready is not None else 0,
                 "bytes": ready.bytes if ready is not None else 0,
+                "build_counts": dict(self._cache_build_counts),
+                "last_build": (
+                    {"reason": ready.build_reason, **ready.build_ms} if ready is not None else None
+                ),
                 "error": self._vector_cache_error,
                 "candidate_cap": None,
                 # Searches from ``horizon`` on are scored in memory; earlier
@@ -1293,7 +1687,7 @@ class SemanticIndex:
         # cache. Only when the loaded cache is for the current window, else
         # the search would never load a changed one.
         current = self._vector_cache
-        skip_cache = bool(
+        skip_cache = (current is None and self._deferring_warm) or bool(
             end_at and current is not None and current.horizon
             and current.generation == identity.generation
             and not current.force_rebuild
@@ -1302,6 +1696,10 @@ class SemanticIndex:
         )
         # Not kept: a rebuild during a long database read must free the old arrays.
         del current
+        if not skip_cache and self._pending_warm == identity.generation:
+            # warm_search_cache serializes publication and coalesces concurrent
+            # requests. Never hold the scoring snapshot during segmented reads.
+            self.warm_search_cache(identity, should_stop=getattr(self._thread_stop, "check", None))
         with self._connect() as connection, contextlib.ExitStack() as cache_held:
             # Hold the cache lock from before the snapshot's first read, so the
             # cache is never refreshed from a snapshot older than writes it has
@@ -1994,8 +2392,7 @@ class SemanticIndex:
         if source.generation == target.generation:
             return 0
         with self._lock, self._connect() as connection:
-            before = connection.total_changes
-            connection.execute(
+            inserted = connection.execute(
                 """
                 insert into semantic_embeddings (
                     event_id, camera_id, captured_at, source_kind, source_key,
@@ -2023,7 +2420,8 @@ class SemanticIndex:
                     source.preprocessing_fingerprint,
                 ),
             )
-            written = connection.total_changes - before
+            # total_changes also counts change-stamp triggers.
+            written = inserted.rowcount
         if written:
             self._record_cache_mutation(target, force_rebuild=True)
         return written
@@ -2107,6 +2505,26 @@ class SemanticIndex:
             self._notify_write_listeners(identity, ())
         return deleted
 
+    @contextlib.contextmanager
+    def _pending_crop_delete(self) -> Iterator[None]:
+        """Mark a deletion before commit until listeners have been notified.
+
+        Never hold the counter lock over a commit, cache work or callbacks.
+        Writers can overlap here once the first transaction releases its lock.
+        """
+        with self._crop_delete_lock:
+            self._pending_crop_deletes += 1
+        try:
+            yield
+        finally:
+            with self._crop_delete_lock:
+                self._pending_crop_deletes -= 1
+
+    def crop_delete_pending(self) -> bool:
+        """A per-event deletion could be visible before its classifier wake."""
+        with self._crop_delete_lock:
+            return self._pending_crop_deletes > 0
+
     def delete_event(
         self,
         event_id: int,
@@ -2121,24 +2539,38 @@ class SemanticIndex:
         the event has no scene media left, so a retired observation cannot
         stay searchable.
         """
-        with self._lock, self._connect() as connection:
-            if expected_event is not None:
+        with contextlib.ExitStack() as pending:
+            with self._lock, self._connect() as connection:
                 connection.execute("begin immediate")
-                if not self._event_matches(connection, expected_event):
+                if expected_event is not None and not self._event_matches(connection, expected_event):
                     return 0
-            # An unguarded delete removes every generation. A guarded delete
-            # keeps scene rows unless the caller has already seen that none remain.
-            observation_clause = "" if expected_event is None or include_observations else " and observation_id=''"
-            cursor = connection.execute(
-                "delete from semantic_embeddings where event_id = ?" + observation_clause,
-                (int(event_id),),
-            )
-            connection.execute("delete from semantic_projection_receipts where event_id=?", (int(event_id),))
-        deleted = max(0, int(cursor.rowcount or 0))
-        if deleted:
-            self._record_cache_mutation(None, force_rebuild=True)
-            self._notify_write_listeners(None, {int(event_id)})
-        return deleted
+                # An unguarded delete removes every generation. A guarded delete
+                # keeps scene rows unless the caller has already seen that none remain.
+                predicate = "where event_id = ?"
+                if expected_event is not None and not include_observations:
+                    predicate += " and observation_id=''"
+                # Read only generation keys, under the same write transaction as
+                # the delete. The loaded generation may switch before we commit.
+                generations = {
+                    f"{model}:{preprocessing}" for model, preprocessing in connection.execute(
+                        "select distinct model_fingerprint, preprocessing_fingerprint "
+                        "from semantic_embeddings " + predicate, (int(event_id),),
+                    )
+                }
+                cursor = connection.execute(
+                    "delete from semantic_embeddings " + predicate,
+                    (int(event_id),),
+                )
+                connection.execute("delete from semantic_projection_receipts where event_id=?", (int(event_id),))
+                if cursor.rowcount > 0:
+                    pending.enter_context(self._pending_crop_delete())
+            deleted = max(0, int(cursor.rowcount or 0))
+            if deleted:
+                with self._cache_lock:
+                    if self._vector_cache is not None and self._vector_cache.generation in generations:
+                        self._vector_cache.force_rebuild = True
+                self._notify_write_listeners(None, {int(event_id)})
+            return deleted
 
     def indexed_observation_keys(self, event_id: int, identity: SemanticModelIdentity) -> set[tuple[str, str]]:
         """Observation/image pairs already stored for this event and model generation."""
@@ -2159,27 +2591,30 @@ class SemanticIndex:
     ) -> int:
         """Delete retired observation vectors under the event revision guard."""
         event_id = int(event.get("id") or 0)
-        with self._lock, self._connect() as connection:
-            connection.execute("begin immediate")
-            if not self._event_matches(connection, event):
-                return 0
-            rows = connection.execute(
-                "select id,observation_id,image_path from semantic_embeddings "
-                "where event_id=? and model_fingerprint=? and preprocessing_fingerprint=? "
-                "and observation_id!=''",
-                (event_id, identity.model_fingerprint, identity.preprocessing_fingerprint),
-            ).fetchall()
-            retired = [
-                int(row["id"]) for row in rows
-                if (str(row["observation_id"]), str(row["image_path"])) not in desired
-            ]
-            connection.executemany(
-                "delete from semantic_embeddings where id=?", ((row_id,) for row_id in retired),
-            )
-        if retired:
-            self._record_cache_mutation(identity, [event_id])
-            self._notify_write_listeners(identity, {event_id})
-        return len(retired)
+        with contextlib.ExitStack() as pending:
+            with self._lock, self._connect() as connection:
+                connection.execute("begin immediate")
+                if not self._event_matches(connection, event):
+                    return 0
+                rows = connection.execute(
+                    "select id,observation_id,image_path from semantic_embeddings "
+                    "where event_id=? and model_fingerprint=? and preprocessing_fingerprint=? "
+                    "and observation_id!=''",
+                    (event_id, identity.model_fingerprint, identity.preprocessing_fingerprint),
+                ).fetchall()
+                retired = [
+                    int(row["id"]) for row in rows
+                    if (str(row["observation_id"]), str(row["image_path"])) not in desired
+                ]
+                connection.executemany(
+                    "delete from semantic_embeddings where id=?", ((row_id,) for row_id in retired),
+                )
+                if retired:
+                    pending.enter_context(self._pending_crop_delete())
+            if retired:
+                self._record_cache_mutation(identity, [event_id])
+                self._notify_write_listeners(identity, {event_id})
+            return len(retired)
 
     def indexed_event_ids(self) -> set[int]:
         """Return event IDs with any semantic evidence, across model generations."""
@@ -2369,6 +2804,7 @@ class SemanticIndex:
 
     def record_media_failure(
         self, identity: SemanticModelIdentity, event_id: int, error: BaseException,
+        *, event: dict[str, Any] | None = None,
     ) -> bool:
         now = time.time()
         with self._lock, self._connect() as connection:
@@ -2376,15 +2812,16 @@ class SemanticIndex:
                 """
                 insert into semantic_media_failures(
                     event_id,model_fingerprint,preprocessing_fingerprint,
-                    failure_count,last_error,last_attempt_at,next_attempt_at
-                ) values(?,?,?,?,?,?,?)
+                    failure_count,last_error,last_attempt_at,next_attempt_at,evidence_key
+                ) values(?,?,?,?,?,?,?,?)
                 on conflict(event_id,model_fingerprint,preprocessing_fingerprint)
-                do update set failure_count=failure_count+1,
+                do update set failure_count=failure_count+1, evidence_key=excluded.evidence_key,
                     last_error=excluded.last_error,last_attempt_at=excluded.last_attempt_at,
                     next_attempt_at=excluded.next_attempt_at
                 """,
                 (int(event_id), identity.model_fingerprint, identity.preprocessing_fingerprint,
-                 1, str(error)[:500], now, now + SEMANTIC_MEDIA_QUARANTINE_RETRY_SECONDS),
+                 1, str(error)[:500], now, now + SEMANTIC_MEDIA_QUARANTINE_RETRY_SECONDS,
+                 _media_failure_key(event) if event is not None else ""),
             )
             count = connection.execute(
                 "select failure_count from semantic_media_failures where event_id=? "
@@ -2392,6 +2829,23 @@ class SemanticIndex:
                 (int(event_id), identity.model_fingerprint, identity.preprocessing_fingerprint),
             ).fetchone()[0]
         return int(count) >= SEMANTIC_MEDIA_QUARANTINE_ATTEMPTS
+
+    def media_retry_at(self, identity: SemanticModelIdentity, event: dict[str, Any]) -> float | None:
+        """Share the supervisor deadline with all producers of the same evidence."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "select evidence_key,next_attempt_at,failure_count from semantic_media_failures where event_id=? "
+                "and model_fingerprint=? and preprocessing_fingerprint=?",
+                (int(event["id"]), identity.model_fingerprint, identity.preprocessing_fingerprint),
+            ).fetchone()
+        if row is None:
+            return None
+        # A prior build lacked a revision key. Recheck changed or unknown
+        # evidence immediately, but preserve the historical retry count. A
+        # failed recheck still needs a supervisor even without an outbox row.
+        if not row[0] or row[0] != _media_failure_key(event) or row[2] < SEMANTIC_MEDIA_QUARANTINE_ATTEMPTS:
+            return 0.0
+        return float(row[1])
 
     def clear_media_failure(self, identity: SemanticModelIdentity, event_id: int) -> None:
         with self._lock, self._connect() as connection:
@@ -2751,6 +3205,10 @@ class DisabledSemanticSearch:
     def worker_pid(self) -> int | None:
         return getattr(getattr(self, "encoder", None), "worker_pid", None)
 
+    def ready_worker_pid(self) -> int | None:
+        """Report a ready worker for memory sampling without querying the index."""
+        return None
+
     def status(self) -> dict[str, Any]:
         return {
             "enabled": False,
@@ -2972,6 +3430,7 @@ class OpenVinoManifestEncoder:
         self._image_model = core.compile_model(str(image_model), device, compile_config)
         self._text_model = core.compile_model(str(text_model), device, compile_config)
         self._tokenizer = _semantic_tokenizer(self.model_dir, text_spec)
+        self.vocabulary_digest = self._tokenizer.vocabulary_digest
         self._image_spec = image_spec
         self._text_spec = text_spec
         self._identity = identity or _semantic_model_identity(self.model_dir, manifest)
@@ -3054,7 +3513,13 @@ class OpenVinoManifestEncoder:
         return normalized_matrix(self._output(self._image_model, result, str(spec.get("output") or "")))
 
     def encode_text(self, texts: Sequence[str]) -> np.ndarray:
-        return self.encode_tokens(self._tokenizer(list(texts)))
+        try:
+            tokens = self._tokenizer(list(texts))
+        except Exception as exc:
+            # A tokenizer exception can include the query. Only report the
+            # failure type across the worker boundary.
+            raise SemanticInferenceError(f"semantic tokenization failed ({type(exc).__name__})") from exc
+        return self.encode_tokens(tokens)
 
     def encode_tokens(self, tokens: Mapping[str, np.ndarray]) -> np.ndarray:
         inputs = _semantic_text_inputs(self._text_spec, tokens, self._text_model)
@@ -3082,7 +3547,10 @@ def _semantic_encoder_worker_main(
         encoder = OpenVinoManifestEncoder(
             Path(model_dir), manifest, device, identity=identity
         )
-        connection.send({"type": "ready", "pid": multiprocessing.current_process().pid})
+        connection.send({
+            "type": "ready", "pid": multiprocessing.current_process().pid,
+            "vocabulary_digest": encoder.vocabulary_digest,
+        })
         while True:
             request = connection.recv()
             request_id = int(request.get("id") or 0)
@@ -3102,10 +3570,8 @@ def _semantic_encoder_worker_main(
                         batch = np.asarray(raw_batch, dtype=np.float32)
                     result = encoder.encode_prepared_images(batch)
                 elif operation == "text":
-                    result = encoder.encode_tokens({
-                        str(name): np.asarray(value, dtype=np.int64)
-                        for name, value in dict(request["inputs"]).items()
-                    })
+                    # Drop the prompts before blocking on the next request.
+                    result = encoder.encode_text(request.pop("texts"))
                 else:
                     raise ValueError(f"unknown semantic inference operation: {operation}")
                 connection.send({"id": request_id, "type": "result", "value": result})
@@ -3138,8 +3604,10 @@ class IsolatedOpenVinoManifestEncoder:
         self.manifest = dict(manifest)
         self.device = str(device)
         self._image_spec = dict(manifest.get("image") or {})
-        self._text_spec = dict(manifest.get("text") or {})
-        self._tokenizer = _semantic_tokenizer(self.model_dir, self._text_spec)
+        # The worker owns the tokenizer. Loading a second vocabulary here
+        # holds the GIL long enough to stall the server during startup.
+        self._vocabulary_digest: str | None = None
+        self._vocabulary_error = ""
         self._identity = identity or _semantic_model_identity(self.model_dir, manifest)
         self._context = multiprocessing.get_context("spawn")
         self._connection: Any = None
@@ -3189,6 +3657,16 @@ class IsolatedOpenVinoManifestEncoder:
                 raise RuntimeError(
                     str(message.get("error") or "semantic inference worker failed to start")
                 )
+            # A retry must use the exact tokenizer bytes loaded by the
+            # original worker, even if the package was replaced in place.
+            digest = message.get("vocabulary_digest")
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                self._vocabulary_error = "semantic worker did not identify its vocabulary"
+            elif self._vocabulary_digest is not None and digest != self._vocabulary_digest:
+                self._vocabulary_error = "semantic worker vocabulary changed, reload Smart Search"
+            if self._vocabulary_error:
+                raise SemanticInferenceError(self._vocabulary_error)
+            self._vocabulary_digest = digest
         except BaseException:
             parent.close()
             try:
@@ -3199,6 +3677,13 @@ class IsolatedOpenVinoManifestEncoder:
                 if process.is_alive():
                     process.terminate()
                 process.join(timeout=3.0)
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=2.0)
+                if process.is_alive():
+                    self._closed = True
+                    self._process = process
+                    raise SemanticInferenceError("rejected semantic inference worker did not stop")
             raise
         self._connection = parent
         self._process = process
@@ -3240,6 +3725,9 @@ class IsolatedOpenVinoManifestEncoder:
         with self._lock:
             if self._closed:
                 raise RuntimeError("semantic inference worker is closed")
+            if self._vocabulary_error:
+                # Do not recompile both towers for every queued event.
+                raise SemanticInferenceError(self._vocabulary_error)
             for attempt in range(2):
                 try:
                     if self._closed:
@@ -3277,7 +3765,7 @@ class IsolatedOpenVinoManifestEncoder:
         return self._request("images", "batch", batch)
 
     def encode_text(self, texts: Sequence[str]) -> np.ndarray:
-        return self._request("text", "inputs", self._tokenizer(list(texts)))
+        return self._request("text", "texts", [str(text) for text in texts])
 
     def close(self) -> None:
         self.abort()
@@ -3306,6 +3794,15 @@ def _semantic_revision_value(value: object) -> int:
         return int(value or 0)
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def _media_failure_key(event: Mapping[str, Any]) -> str:
+    # The revision counters include object changes. Avoid hashing the raw
+    # object representation, which differs between history and live reads.
+    key = (_semantic_revision_value(event.get("evidence_revision")),
+           _semantic_revision_value(event.get("scene_media_revision")),
+           str(event.get("snapshot_path") or ""))
+    return hashlib.sha256(json.dumps(key).encode()).hexdigest()
 
 
 def _semantic_evidence_identity(event: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -3796,9 +4293,7 @@ class SemanticSearchService(DisabledSemanticSearch):
                     self._set_backfill_running(False)
                 encoder = self.encoder
                 if encoder is not None:
-                    self.index.warm_search_cache(
-                        encoder.identity, should_stop=self._stop.is_set,
-                    )
+                    self.index.warm_after_backfill(encoder.identity, self._stop)
                 if encoder is None or not self.index.has_media_failures(encoder.identity):
                     return
                 if self._stop.wait(SEMANTIC_MEDIA_QUARANTINE_RETRY_SECONDS):
@@ -3827,14 +4322,23 @@ class SemanticSearchService(DisabledSemanticSearch):
                 if event is None:
                     self.index.clear_media_failure(encoder.identity, event_id)
                     continue
-                queued = self._revision_event(event, refresh=True)
-                revision = queued.get("_semantic_revision")
-                if isinstance(revision, _SemanticEventRevision):
+                with self._event_revision_lock:
+                    queued = self._revision_event(event, refresh=True)
+                    revision = queued["_semantic_revision"]
+                    if revision.pending:
+                        continue
+                    deadline = self.index.media_retry_at(encoder.identity, queued)
+                    if deadline is not None and time.time() < deadline:
+                        continue
                     revision.historical = True
-                self.index_event(queued)
-            except SemanticMediaUnavailable as exc:
-                self.index.record_media_failure(encoder.identity, event_id, exc)
-                continue
+                    revision.pending = True
+                try:
+                    self.index_event(queued)
+                except SemanticMediaUnavailable as exc:
+                    self.index.record_media_failure(encoder.identity, event_id, exc, event=queued)
+                    continue
+                finally:
+                    revision.pending = False
             except Exception as exc:
                 if _quarantine_failure_is_systemic(exc):
                     raise
@@ -4016,24 +4520,30 @@ class SemanticSearchService(DisabledSemanticSearch):
                 if not self._history_queue_has_capacity():
                     self._stop.wait(0.1)
                     continue
-                queued = self._revision_event(event)
-                revision = queued.get("_semantic_revision")
-                if isinstance(revision, _SemanticEventRevision):
+                with self._event_revision_lock:
+                    # A compact history row can lack the scene revision.
+                    # Resolve it after waiting for space and share in-flight
+                    # work with live submissions before advancing the cursor.
+                    queued = self._revision_event(event)
+                    revision = queued["_semantic_revision"]
+                    if revision.pending:
+                        revision.historical = True
+                        tokens.append(revision)
+                        break
+                    if self.encoder:
+                        deadline = self.index.media_retry_at(self.encoder.identity, queued)
+                        if deadline is not None and time.time() < deadline:
+                            break
                     revision.outcome = ""
                     revision.historical = True
                     revision.pending = True
-                try:
-                    self._queue.put(
-                        (1, next(self._queue_sequence), queued),
-                        timeout=0.5,
-                    )
-                except queue.Full:
-                    if isinstance(revision, _SemanticEventRevision):
+                    try:
+                        self._queue.put_nowait((1, next(self._queue_sequence), queued))
+                    except queue.Full:
                         revision.pending = False
-                    continue
-                if isinstance(revision, _SemanticEventRevision):
+                        continue
                     tokens.append(revision)
-                break
+                    break
             else:
                 return None
         return tokens
@@ -4098,11 +4608,17 @@ class SemanticSearchService(DisabledSemanticSearch):
         revision = event["_semantic_revision"]
         if revision.pending:
             return True
+        deadline = self.index.media_retry_at(self.encoder.identity, event)
+        if deadline is not None:
+            if time.time() < deadline:
+                return False
+            revision.historical = True
         try:
-            self._queue.put_nowait((0, next(self._queue_sequence), dict(event)))
             revision.pending = True
+            self._queue.put_nowait((0, next(self._queue_sequence), dict(event)))
             return True
         except queue.Full:
+            revision.pending = False
             self._error = "index queue is full"
             return False
 
@@ -4180,7 +4696,7 @@ class SemanticSearchService(DisabledSemanticSearch):
                         and isinstance(exc, SemanticMediaUnavailable)
                         and self.encoder is not None
                         and self.index.record_media_failure(
-                            self.encoder.identity, int(event.get("id") or 0), exc,
+                            self.encoder.identity, int(event.get("id") or 0), exc, event=event,
                         )
                     )
                     revision.outcome = "quarantined" if quarantined else "failed"
@@ -4770,6 +5286,10 @@ class SemanticSearchService(DisabledSemanticSearch):
         if self.config.implementation == "ollama":
             return "ollama"
         return target_device
+
+    def ready_worker_pid(self) -> int | None:
+        with self._lifecycle_lock:
+            return self.worker_pid if self._state == "ready" else None
 
     def status(self) -> dict[str, Any]:
         with self._lifecycle_lock:

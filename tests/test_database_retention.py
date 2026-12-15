@@ -192,6 +192,172 @@ def test_prunes_only_unreferenced_rows_in_dependency_order(store: EventStore) ->
     assert all(step["deleted"] == 0 for step in again["steps"].values())
 
 
+def _measure_dry_run(store, monkeypatch):
+    from survng.app.main_database import MainDatabaseConnection
+
+    # Measure the bound queries. One page uses one connection, even when
+    # spanning two index ranges. Count all statements on that page.
+    work = {"acquired_samples": [], "acquired_observations": [], "motion_audits": []}
+    execute = MainDatabaseConnection.execute
+    measured = None
+
+    def measure(conn, sql, *args):
+        nonlocal measured
+        for table, counts in work.items():
+            if conn is not measured and f"from {table} " in sql and "order by" in sql:
+                measured = conn
+                counts.append(0)
+
+                def progress():
+                    counts[-1] += 100
+                    return 0
+
+                conn.set_progress_handler(progress, 100)
+                break
+        return execute(conn, sql, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MainDatabaseConnection, "execute", measure)
+        result = _retention(store, dry_run=True).run_once()
+    return result, work
+
+
+def test_dry_run_seeks_past_earlier_pages(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    page_size, pages = 64, 32
+    monkeypatch.setattr("survng.app.database_retention.SCAN_ROWS", page_size)
+    # Triples of identical timestamps straddle page boundaries.
+    rows = [(str(i), NOW - 40 * DAY + i // 3) for i in range(page_size * pages)]
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_samples values (?, 'gate', ?, 'live_discovery', "
+            "'complete', '{}', '', '', 0)", rows,
+        )
+        conn.executemany(
+            "insert into acquired_observations values (?, 'gate', ?, '{}', '', '')", rows,
+        )
+        conn.executemany(
+            "insert into motion_audits (camera_id, created_at, mode, sensitivity, score, "
+            "threshold, reason) values ('gate', ?, 'm', 'normal', 0, 0, 'clear')",
+            [(_iso(epoch),) for _, epoch in rows],
+        )
+
+    result, work = _measure_dry_run(store, monkeypatch)
+    for table, counts in work.items():
+        assert result["steps"][table] == {"eligible": len(rows), "deleted": 0}
+        assert len(counts) == pages + 1  # Includes the final empty page.
+        # Depending on the index order, a rescan can make either
+        # the earliest or the latest page more expensive.
+        full = counts[:-1]
+        assert 0 < min(full) and max(full) <= 2 * min(full), (table, counts)
+
+    # Resume using the last key even when the preceding page was deleted.
+    applied = _retention(store).run_once()
+    for table in work:
+        assert applied["steps"][table] == {"eligible": len(rows), "deleted": len(rows)}
+        assert not _ids(store, table)
+
+
+def test_motion_audit_cursor_seeks_within_one_large_timestamp(tmp_path, monkeypatch):
+    # Keep the original 5,000-row cursor stress test independent of the
+    # tighter production reader cap exercised below.
+    monkeypatch.setattr("survng.app.database_retention.MOTION_AUDIT_SCAN_ROWS", 5000)
+    store = EventStore(tmp_path)
+    event_id = store.add_event("gate", "motion")["id"]
+    created = _iso(NOW - 40 * DAY)
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into motion_audits (camera_id, created_at, mode, sensitivity, score, "
+            "threshold, reason, related_event_id) values (?, ?, 'm', 'normal', 0, 0, 'clear', ?)",
+            (("gate" if n % 2 else "yard", created, event_id if n == 40 else None)
+             for n in range(20_335)),
+        )
+    for analyze in (False, True):
+        if analyze:
+            with store._connect() as conn:
+                conn.execute("analyze motion_audits")
+        result, work = _measure_dry_run(store, monkeypatch)
+        assert result["steps"]["motion_audits"] == {"eligible": 20_334, "deleted": 0}
+        counts = work["motion_audits"]
+        assert len(counts) == 6
+        full, tail, empty = counts[:4], counts[4], counts[5]
+        # Four 5,000-row pages, 335 remaining audits, then exhaustion.
+        # A timestamp-only seek revisits 20,000 rows on both final probes.
+        assert 0 < min(full) and max(full) < 2 * min(full), counts
+        assert tail < min(full) // 5 and empty < 5000, counts
+    applied = _retention(store).run_once()
+    assert applied["steps"]["motion_audits"] == {"eligible": 20_334, "deleted": 20_334}
+    assert _ids(store, "motion_audits") == {41}
+
+
+@pytest.mark.parametrize("analyze", [False, True])
+def test_motion_audit_pages_bound_work_across_retained_runs(tmp_path, monkeypatch, analyze):
+    store = EventStore(tmp_path)
+    linked = store.add_event("gate", "motion")["id"]
+    old, later, cutoff = (_iso(NOW - days * DAY) for days in (41, 40, 30))
+    # Sparse candidates in a large tie, followed by a fully retained tail.
+    # Include nonpositive IDs at a valid timestamp and an exact cutoff.
+    eligible = {-13, 0, 17, 8012}
+    rows = [
+        (i, old if i <= 8000 else later, None if i in eligible else linked)
+        for i in range(-8000, 16_000)
+    ]
+    rows.append((16_000, cutoff, None))
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into motion_audits (id, created_at, related_event_id, camera_id, mode, "
+            "sensitivity, score, threshold, reason) values (?, ?, ?, 'gate', 'm', 'normal', 0, 0, 'clear')",
+            rows,
+        )
+        if analyze:
+            conn.execute("analyze motion_audits")
+
+    result, work = _measure_dry_run(store, monkeypatch)
+    assert result["steps"]["motion_audits"] == {"eligible": len(eligible), "deleted": 0}
+    # A limit on matching rows alone leaves this as one 24,000-row scan.
+    # Count VM instructions within each reader, including both index ranges.
+    assert 0 < max(work["motion_audits"]) < 25_000, work["motion_audits"]
+
+    applied = _retention(store).run_once()
+    assert applied["steps"]["motion_audits"] == {"eligible": len(eligible), "deleted": len(eligible)}
+    assert _ids(store, "motion_audits") == set(range(-8000, 16_001)) - eligible
+
+
+def test_motion_audit_sparse_pages_keep_delete_batches_and_recheck_links(tmp_path, monkeypatch):
+    from survng.app import database_retention
+
+    monkeypatch.setattr(database_retention, "SCAN_ROWS", 12)
+    monkeypatch.setattr(database_retention, "BATCH_ROWS", 4)
+    store = EventStore(tmp_path)
+    linked = store.add_event("gate", "motion")["id"]
+    created = _iso(NOW - 40 * DAY)
+    eligible = set(range(1, 100, 11))
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into motion_audits (id, created_at, related_event_id, camera_id, mode, "
+            "sensitivity, score, threshold, reason) values (?, ?, ?, 'gate', 'm', 'normal', 0, 0, 'clear')",
+            ((i, created, None if i in eligible else linked) for i in range(1, 100)),
+        )
+
+    retention = _retention(store)
+    batches = []
+    write = retention._write
+
+    def attach_before_write(step, operation):
+        before = step["deleted"]
+        if not batches:
+            with store._connect() as conn:
+                conn.execute("update motion_audits set event_id=? where id=1", (linked,))
+        write(step, operation)
+        batches.append(step["deleted"] - before)
+
+    monkeypatch.setattr(retention, "_write", attach_before_write)
+    result = retention.run_once()
+    assert result["steps"]["motion_audits"] == {"eligible": 9, "deleted": 8}
+    assert batches == [3, 4, 1]
+    assert _ids(store, "motion_audits") == (set(range(1, 100)) - eligible) | {1}
+
+
 def test_status_reports_policy_and_last_run(store: EventStore) -> None:
     retention = _retention(store, dry_run=True)
     assert retention.status()["last_run"] is None
@@ -602,6 +768,96 @@ def test_named_file_is_released_without_volume_checks(tmp_path: Path) -> None:
     assert _queued_motion_work(store) == (0, 0)
 
 
+def test_image_path_owner_lookup_seeks_within_untagged_embeddings(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    with store._connect() as db:
+        db.execute("create table semantic_embeddings(observation_id text, image_path text)")
+        db.execute(
+            "create index idx_semantic_observation on semantic_embeddings(observation_id, image_path)"
+        )
+        db.executemany(
+            "insert into semantic_embeddings values ('', ?)",
+            ((f"other-{i}",) for i in range(12_000)),
+        )
+        db.executemany(
+            "insert into semantic_embeddings values (?, ?)",
+            (("", "cover"), ("obs", "linked"), (None, "legacy"), ("obs", "linked")),
+        )
+
+    steps = 0
+    original = store._connect
+
+    def progress():
+        nonlocal steps
+        steps += 100
+
+    def counted():
+        db = original()
+        db.set_progress_handler(progress, 100)
+        return db
+
+    monkeypatch.setattr(store, "_connect", counted)
+    values = {"cover", "linked", "legacy", "orphan"}
+    assert _retention(store)._named_image_paths(values) == values - {"orphan"}
+    # Scanning the whole observation index takes over 100,000 VM steps.
+    assert 0 < steps < 15_000
+    with original() as db:
+        db.execute("drop index idx_semantic_observation")
+        db.execute("alter table semantic_embeddings drop column observation_id")
+    assert _retention(store)._named_image_paths(values) == values - {"orphan"}
+
+
+def test_image_reference_moving_between_owners_survives_the_final_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion")["id"]
+    raw = "motion_samples/gate/moving.jpg"
+    target = tmp_path / raw
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"jpg")
+    _queue_motion_work(store, raw)
+    with sqlite3.connect(store.db_path) as db:
+        assert db.execute("pragma journal_mode").fetchone()[0] == "wal"
+        db.execute("create table if not exists incident_observations (snapshot_path text)")
+    retention = _retention(store)
+    original_verdict = retention._motion_verdict
+    original_connect = store._connect
+    changes = []
+
+    def adopt(path):
+        if not changes:
+            with sqlite3.connect(store.db_path) as writer:
+                writer.execute("insert into incident_observations values (?)", (raw,))
+            changes.append("adopted")
+        return original_verdict(path)
+
+    def move(sql):
+        if changes != ["adopted"] or "from incident_observations " not in sql.lower():
+            return
+        # The reader has already visited events. Move the reference in one
+        # WAL commit so there is never a point at which the file is unowned.
+        with sqlite3.connect(store.db_path) as writer:
+            writer.execute("update events set snapshot_path=? where id=?", (raw, event))
+            writer.execute("delete from incident_observations where snapshot_path=?", (raw,))
+        changes.append("moved")
+
+    def traced():
+        db = original_connect()
+        db.set_trace_callback(move)
+        return db
+
+    monkeypatch.setattr(store, "_connect", traced)
+    monkeypatch.setattr(retention, "_motion_verdict", adopt)
+    result = retention.run_once()
+    assert changes == ["adopted", "moved"]
+    with original_connect() as reader:
+        assert reader.execute("select snapshot_path from events where id=?", (event,)).fetchone()[0] == raw
+    assert target.exists()
+    assert result["motion_sample_files_deleted"] == 0
+    assert _queued_motion_work(store) == (0, 0)
+
+
 def test_file_named_during_the_volume_checks_is_kept(tmp_path: Path) -> None:
     store = EventStore(tmp_path)
     samples = tmp_path / "motion_samples" / "gate"
@@ -816,3 +1072,94 @@ def test_sample_batch_reports_recheck_iteration_and_delete_times(store, monkeypa
     for field in ("delete_measurements_ms", "delete_sample_observations_ms", "delete_samples_ms"):
         assert sample[f"last_{field}"] > 0
     assert "sample_recheck_ms=" in caplog.text
+
+
+def test_protected_acquisition_pages_skip_later_reference_probes(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    ids = [f"s{i:04d}" for i in range(1001)]
+    old = NOW - 40 * DAY
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_samples values (?, 'retired', ?, 'live_discovery', "
+            "'complete', '{}', '', '', 0)", [(key, old) for key in ids],
+        )
+        conn.executemany(
+            "insert into acquired_observations values (?, 'retired', ?, '{}', '', '')",
+            [(key, old) for key in ids],
+        )
+        conn.executemany(
+            "insert into acquired_sample_observations values (?, ?)", [(key, key) for key in ids],
+        )
+        conn.execute(
+            "insert into scene_activity_decisions values "
+            "('kept', 'retired', ?, 'supported', ?, 'ok', '1', '{}', ?)",
+            (json.dumps(ids), old, old),
+        )
+    kept, protected_work = _measure_dry_run(store, monkeypatch)
+    with store._connect() as conn:
+        conn.execute("delete from scene_activity_decisions where id='kept'")
+        conn.execute("delete from acquired_sample_observations")
+    due, unlinked_work = _measure_dry_run(store, monkeypatch)
+    for table in ("acquired_samples", "acquired_observations"):
+        assert kept["steps"][table]["eligible"] == 0
+        assert due["steps"][table]["eligible"] == len(ids)
+        # Read at most 1000 rows at once, including fully retained pages.
+        assert len(protected_work[table]) == len(unlinked_work[table]) == 3
+        # Use the same page, cursor and indexes for both measurements. A
+        # protected row should avoid the remaining dependency lookups.
+        assert protected_work[table][0] < 0.9 * unlinked_work[table][0]
+
+
+def test_sample_batches_bound_writer_work_and_recheck_new_links(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    ids = [f"s{i:04d}" for i in range(500)]
+    old = NOW - 40 * DAY
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_samples values (?, 'retired', ?, 'live_discovery', "
+            "'complete', '{}', '', '', 0)", [(key, old) for key in ids],
+        )
+    retention = _retention(store)
+    write = retention._write
+    sizes = []
+
+    def interleave(step, operation):
+        # A new link after the page scan must survive the in-transaction check.
+        if not sizes:
+            with store._connect() as conn:
+                conn.execute("insert into acquired_sample_events values (?, 1)", (ids[-1],))
+        before = step["deleted"]
+        write(step, operation)
+        sizes.append(step["deleted"] - before)
+
+    monkeypatch.setattr(retention, "_write", interleave)
+    result = retention.run_once()
+    assert result["steps"]["acquired_samples"] == {"eligible": 500, "deleted": 499}
+    assert _ids(store, "acquired_samples") == {ids[-1]}
+    assert max(sizes) <= 250
+
+
+def test_acquisition_cursors_include_retired_cameras_and_preserve_cutoffs(tmp_path):
+    store = EventStore(tmp_path)
+    samples = [
+        ("retired-old", "previous", 31, "recorded", "failed"),
+        ("activity-boundary", "previous", 30, "recorded", "complete"),
+        ("empty-old", "", 2, "live_discovery", "complete"),
+        ("empty-boundary", "", 1, "live_discovery", "complete"),
+        ("recent-failed", "another", 2, "live_discovery", "failed"),
+        ("recent-recorded", "another", 2, "recorded", "complete"),
+    ]
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into acquired_samples values (?, ?, ?, ?, ?, '{}', '', '', 0)",
+            [(key, cam, NOW - age * DAY, source, status) for key, cam, age, source, status in samples],
+        )
+        conn.executemany(
+            "insert into acquired_observations values (?, ?, ?, '{}', '', '')",
+            [("old", "removed", NOW - 31 * DAY), ("boundary", "previous", NOW - 30 * DAY)],
+        )
+    _retention(store).run_once()
+    assert _ids(store, "acquired_samples") == {
+        "activity-boundary", "empty-boundary", "recent-failed", "recent-recorded",
+    }
+    assert _ids(store, "acquired_observations") == {"boundary"}

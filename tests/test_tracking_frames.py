@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 import tempfile
 import threading
 from pathlib import Path
@@ -8,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
+import pytest
 
 from survng.app.config import CameraConfig
 from survng.app.tracking_frames import CameraFrameTimeline
@@ -130,6 +133,52 @@ def test_recorded_catchup_uses_requested_window_as_post_seek_pts_origin() -> Non
 
     assert sampled.call_args.kwargs["start_epoch"] == 106.0
     assert sampled.call_args.kwargs["start_offset_seconds"] == 6.0
+
+
+def test_first_cut_tracking_and_cover_keep_the_requested_epoch(tmp_path: Path) -> None:
+    path = tmp_path / f"19700101-000140.000000+0000-{'a' * 32}-000000000.mp4"
+    path.touch()
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 101.5, "end_epoch": 105.5},
+    ]
+    service = _service(recorder=recorder)
+    with patch("survng.app.tracking_frames.sampled_video_frames", return_value=iter([])) as sampled:
+        list(service.read_recorded_frames(102.0, 103.0, 2.0, 640))
+        list(service.recorded_frames(102.0, 103.0, 2.0, 640))
+        service.recorded_frame_at(102.0, 640)
+    assert sampled.call_count == 3
+    for call in sampled.call_args_list:
+        assert call.kwargs["start_epoch"] == 102.0
+        assert call.kwargs["start_offset_seconds"] == 2.0
+
+
+def test_first_cut_delayed_video_round_trips_exact_frame(tmp_path: Path) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg unavailable")
+    path = tmp_path / f"19700101-000140.000000+0000-{'a' * 32}-000000000.mp4"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=20:duration=2",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+        "-vf", "setpts=PTS+1/TB", "-fps_mode", "passthrough",
+        "-c:v", "libx264", "-threads", "1", "-bf", "0", "-c:a", "aac", str(path),
+    ], check=True, capture_output=True, timeout=15)
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 101.0, "end_epoch": 103.0},
+    ]
+    service = _service(recorder=recorder)
+    recorder.ffmpeg_path = ffmpeg
+    # This short window would contain only audio without the file-clock shift.
+    frames = list(service.read_recorded_frames(101.25, 101.75, 4.0, 160))
+    assert frames
+    sample = frames[0]
+    assert sample.reference.exact
+    assert 1.25 <= sample.reference.pts_seconds < 1.75
+    assert sample.captured_at == pytest.approx(100 + sample.reference.pts_seconds)
+    exact = service.recorded_frame_at(sample.captured_at, 160, sample.reference)
+    assert np.array_equal(exact, sample.frame)
 
 
 def test_stopped_service_does_not_request_new_capture_frames() -> None:

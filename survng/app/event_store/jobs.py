@@ -14,8 +14,11 @@ from ..main_database import (
     create_index_logged,
     mark_startup_recovered,
     stamp_startup_recovery,
+    startup_event_links_intact,
+    startup_recovery_guard,
     startup_recovery_pending,
 )
+from ..schema_migrations import migrate_schema, preflight_owner_schema, preflight_schema
 
 LOGGER = logging.getLogger(__name__)
 
@@ -92,11 +95,11 @@ _RETIRED_FACE_METADATA_KEYS = (
     "face_storage_root",
 )
 _ORPHAN_REPAIRS = (
-    ("motion_audits", "motion_audits_event_nulled",
+    ("motion_audits_event_nulled",
      "update motion_audits set event_id = null where rowid between ? and ? "
      "and event_id is not null "
      "and not exists (select 1 from events where events.id = motion_audits.event_id)"),
-    ("motion_audits", "motion_audits_related_nulled",
+    ("motion_audits_related_nulled",
      "update motion_audits set related_event_id = null where rowid between ? and ? "
      "and related_event_id is not null "
      "and not exists (select 1 from events where events.id = motion_audits.related_event_id)"),
@@ -226,6 +229,7 @@ class EventStoreJobsMixin:
     def _init_jobs_db(self) -> None:
         """Initialize the small local security-work ledger independently."""
         with self._connect_jobs() as conn:
+            preflight_schema(conn, "jobs")
             conn.execute("pragma journal_mode = wal")
             conn.execute("pragma synchronous = full")
             conn.execute(
@@ -293,10 +297,12 @@ class EventStoreJobsMixin:
                 )
                 """
             )
+            migrate_schema(conn, "jobs")
 
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
+            preflight_owner_schema(conn, "main")
             conn.execute("pragma journal_mode = wal")
             conn.execute("pragma synchronous = normal")
             conn.execute(
@@ -566,6 +572,7 @@ class EventStoreJobsMixin:
             # and repeating them there held the write lock for seconds.
             recover = startup_recovery_pending(conn, "event_store", self.db_path)
             if recover:
+                check_file = startup_recovery_guard("event_store", self.db_path)
                 try:
                     backfill_after_id = int(
                         self._metadata_value(conn, "motion_audit_backfill_event_id") or 0
@@ -584,6 +591,7 @@ class EventStoreJobsMixin:
                     )
         if not recover:
             return
+        check_file()
         repaired = self._repair_orphan_event_references_in_batches()
         if any(repaired.values()):
             LOGGER.info(
@@ -591,6 +599,7 @@ class EventStoreJobsMixin:
                 ", ".join(f"{key}={value}" for key, value in repaired.items() if value),
             )
         with self._lock, self._connect() as conn:
+            check_file()
             stamp_startup_recovery(conn, "event_store")
         mark_startup_recovered("event_store", self.db_path)
 
@@ -604,27 +613,46 @@ class EventStoreJobsMixin:
         survive. Each rowid window is its own short transaction, so the
         whole-table scan never holds the write lock for long.
         """
-        counts = {key: 0 for _table, key, _sql in _ORPHAN_REPAIRS}
+        counts = {key: 0 for key, _sql in _ORPHAN_REPAIRS}
         with self._connect() as conn:
-            tables = {
-                str(row[0])
-                for row in conn.execute("select name from sqlite_master where type = 'table'")
-            }
-            bounds = {
-                table: conn.execute(f"select min(rowid), max(rowid) from {table}").fetchone()
-                for table in {table for table, _key, _sql in _ORPHAN_REPAIRS}
-                if table in tables
-            }
-        for table, key, sql in _ORPHAN_REPAIRS:
-            low, high = bounds.get(table, (None, None))
-            if low is None:
-                continue
-            start = int(low)
-            while start <= int(high):
-                stop = start + ORPHAN_REPAIR_BATCH_ROWS - 1
+            if not conn.execute(
+                "select 1 from sqlite_master where type='table' and name='motion_audits'"
+            ).fetchone():
+                return counts
+            if not conn.execute(
+                "select 1 from motion_audits where event_id is not null union all "
+                "select 1 from motion_audits where related_event_id is not null limit 1"
+            ).fetchone():
+                return counts
+        if startup_event_links_intact(self._connect, self.db_path, "event_store"):
+            return counts
+        with self._connect() as conn:
+            # A healthy restart needs only the two partial audit indexes and
+            # a narrow events index (the integer primary key is its rowid).
+            # EXCEPT avoids a seek into each wide parent row. This read can
+            # skip repair, but never authorizes an update without a recheck.
+            if not conn.execute(
+                "select event_id from motion_audits where event_id is not null "
+                "union select related_event_id from motion_audits where related_event_id is not null "
+                "except select id from events limit 1"
+            ).fetchone():
+                return counts
+            # Separate endpoint seeks avoid a full min/max aggregate scan.
+            low, high = conn.execute(
+                "select (select rowid from motion_audits order by rowid limit 1), "
+                "(select rowid from motion_audits order by rowid desc limit 1)"
+            ).fetchone()
+        for key, sql in _ORPHAN_REPAIRS:
+            start = low
+            while start is not None and start <= high:
+                stop = min(high, start + ORPHAN_REPAIR_BATCH_ROWS - 1)
                 with self._lock, self._connect() as conn:
                     counts[key] += max(0, int(conn.execute(sql, (start, stop)).rowcount))
-                start = stop + 1
+                    # Sparse legacy ids can span billions of empty windows.
+                    following = conn.execute(
+                        "select rowid from motion_audits where rowid>? order by rowid limit 1", (stop,)
+                    ).fetchone()
+                    start = following[0] if following is not None else None
         return counts
 
     def enqueue_detection_job(

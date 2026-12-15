@@ -434,11 +434,11 @@ class CameraWorkerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             worker = make_worker(camera, Path(temp_dir))
             worker.runtime_state.detection_enabled = False
-            worker.lifecycle.start = Mock()
+            worker.capture.start = Mock(return_value=True)
             worker._spawn_startup_spatial_alignment = Mock()
             worker.motion_incidents.start_drain = Mock(return_value=True)
             worker.start()
-            worker.lifecycle.start.assert_called_once_with()
+            worker.capture.start.assert_called_once_with()
             worker._spawn_startup_spatial_alignment.assert_not_called()
             worker.motion_incidents.start_drain.assert_called_once()
 
@@ -453,20 +453,19 @@ class CameraWorkerTest(unittest.TestCase):
             worker = make_worker(camera, Path(temp_dir))
             worker.runtime_state.phase = CameraLifecyclePhase.RUNNING
             order: list[str] = []
-            worker.lifecycle.set_detection_enabled = Mock(
-                side_effect=lambda _enabled: order.append("lifecycle")
+            worker.motion_runtime.wait_stopped = Mock(
+                side_effect=lambda **kwargs: order.append("joined") or True
             )
             worker.motion_incidents.start_drain = Mock(
-                side_effect=lambda cutoff: order.append("drain")
+                side_effect=lambda cutoff: order.append("drain") or True
             )
             before = time.time()
             worker.set_detection_enabled(False)
-            self.assertEqual(order, ["lifecycle", "drain"])
+            self.assertEqual(order, ["joined", "drain"])
             self.assertGreaterEqual(worker.motion_incidents.start_drain.call_args.args[0], before)
             # Turning off an already-off camera does not move the cutoff.
-            worker.runtime_state.detection_enabled = False
             worker.set_detection_enabled(False)
-            self.assertEqual(order, ["lifecycle", "drain", "lifecycle"])
+            self.assertEqual(order, ["joined", "drain"])
 
     def test_detection_enable_requests_fov_calibration(self) -> None:
         camera = CameraConfig(
@@ -632,6 +631,21 @@ class CameraWorkerTest(unittest.TestCase):
         self.assertEqual(alignment.status(trusted)["reference_source"], "recording")
         self.assertEqual(trusted.get("reference_width"), 8)
         self.assertEqual(trusted.get("reference_height"), 8)
+
+    def test_first_cut_alignment_seeks_the_middle_of_video_after_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            worker = make_worker(CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"), root)
+            first = root / f"19700101-000140.000000+0000-{'a' * 32}-000000000.mp4"
+            next_cut = root / first.name.replace("000000000.mp4", "000000001.mp4")
+            first.touch()
+            next_cut.touch()
+            rows = [
+                {"path": str(path), "start_epoch": 101.5, "duration_seconds": 4.0}
+                for path in (first, next_cut)
+            ]
+            with patch.object(worker.motion_object_detector.recorder, "recording_rows", return_value=rows):
+                self.assertEqual(worker._stable_recording_candidates(), [(next_cut, 2.0), (first, 3.5)])
 
     def test_startup_spatial_alignment_uses_recording_still(self) -> None:
         camera = CameraConfig(
@@ -1019,7 +1033,10 @@ class CameraWorkerTest(unittest.TestCase):
                 try:
                     self.assertTrue(worker.motion_analysis.running())
                     worker.lifecycle.set_detection_enabled(False)
-                    self.assertEqual(worker.motion_runtime.active_workers(), [])
+                    # The saved-evidence owner remains available while live
+                    # detection and frame admission are disabled.
+                    self.assertEqual(worker.motion_runtime.active_workers(), ["motion refinement"])
+                    self.assertFalse(worker.motion_incidents._refinement_worker_accepting())
                     self.assertFalse(worker._stop.is_set())
                     with (
                         patch.object(worker.motion_runtime, "submit_frame") as submit,
@@ -1031,6 +1048,12 @@ class CameraWorkerTest(unittest.TestCase):
                         remember.assert_not_called()
                         align.assert_not_called()
                     self.assertFalse(worker.motion_analysis.frames)
+                    with patch.object(worker.onvif, "start", side_effect=RuntimeError("subscription failed")):
+                        with self.assertRaisesRegex(RuntimeError, "subscription failed"):
+                            worker.lifecycle.set_detection_enabled(True)
+                    self.assertEqual(worker.motion_runtime.active_workers(), ["motion refinement"])
+                    self.assertFalse(worker.motion_incidents._refinement_worker_accepting())
+                    self.assertFalse(worker.runtime_state.detection_enabled)
                     worker.lifecycle.set_detection_enabled(True)
                     self.assertTrue(worker.motion_analysis.running())
                     worker._capture_frame(frame)
@@ -1040,7 +1063,8 @@ class CameraWorkerTest(unittest.TestCase):
                     self.assertTrue(worker.motion_analysis.frames)
                     capture_start.assert_called_once_with()
                 finally:
-                    worker.lifecycle.set_detection_enabled(False)
+                    worker.stop()
+                    self.assertEqual(worker.motion_runtime.active_workers(), [])
 
     def test_capture_observer_preserves_timestamp_for_motion_and_tracking(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")

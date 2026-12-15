@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..main_database import ClosingDatabaseConnection
+from ..schema_bootstrap import schema_bootstrap
+from ..schema_migrations import migrate_schema, preflight_schema
 
 LOGGER = logging.getLogger("uvicorn.error")
 
@@ -58,13 +60,14 @@ class SpeechStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=2.0, factory=ClosingDatabaseConnection)
         conn.row_factory = sqlite3.Row
-        conn.execute("pragma journal_mode=wal")
         conn.execute("pragma synchronous=normal")
         conn.execute("pragma busy_timeout=2000")
         return conn
 
     def _initialize(self) -> None:
-        with self._lock, self._connect() as conn:
+        with schema_bootstrap(self.path), self._lock, self._connect() as conn:
+            preflight_schema(conn, "speech")
+            conn.execute("pragma journal_mode=wal")
             conn.executescript(
                 """
                 create table if not exists speech_metadata (
@@ -130,6 +133,8 @@ class SpeechStore:
                 "insert or replace into speech_metadata (key, value) values ('schema_version', ?)",
                 (str(self.SCHEMA_VERSION),),
             )
+            conn.commit()
+            migrate_schema(conn, "speech")
             try:
                 conn.executescript(
                     """

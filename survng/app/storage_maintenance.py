@@ -596,7 +596,10 @@ class StorageReconciler:
             if dry_run:
                 continue
             try:
-                path.unlink(missing_ok=True)
+                if self.media_storage is not None:
+                    self.media_storage.volume_gate().unlink(path, missing_ok=True)
+                else:
+                    path.unlink(missing_ok=True)
             except OSError:
                 skipped += 1
                 continue

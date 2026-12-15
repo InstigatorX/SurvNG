@@ -105,10 +105,15 @@ class StorageReconcilerTest(unittest.TestCase):
 
             missing_snapshot = storage / "snapshots" / "gate" / "deleted.jpg"
             missing_recording = storage / "recordings" / "gate" / "main" / "deleted.mp4"
+            # Simulate loss after a valid attachment. New admissions refuse
+            # a file that is already missing, so it must exist at commit.
+            missing_recording.parent.mkdir(parents=True, exist_ok=True)
+            missing_recording.write_bytes(b"recording")
             event_id = events.add_event(
                 "gate", "object", snapshot_path=str(missing_snapshot),
                 recording_path=str(missing_recording),
             )["id"]
+            missing_recording.unlink()
             events.add_event("gate", "object", snapshot_path=str(known_snapshot))
             with sqlite3.connect(events.db_path) as connection:
                 connection.execute(

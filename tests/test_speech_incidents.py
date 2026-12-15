@@ -371,6 +371,57 @@ def test_retention_keeps_attached_transcripts_when_recordings_cannot_be_read(tmp
     assert speech.get(attached)["text"] == "keep me"
 
 
+def test_sparse_speech_retention_requires_explicit_recording_provider(tmp_path) -> None:
+    speech = SpeechStore(tmp_path)
+    attached = _speech(speech, "gate", 101, 103, text="keep me")
+    with pytest.raises(TypeError, match="recording_ranges"):
+        apply_speech_retention(speech, cutoff=200, episode_windows=lambda *_: [(100, 110)])
+    assert speech.get(attached)["text"] == "keep me"
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_sparse_speech_retention_only_requests_attached_windows(tmp_path, unavailable) -> None:
+    from survng.app.config import AppConfig
+    from survng.app.manager import AppManager
+
+    speech = SpeechStore(tmp_path)
+    unattached = _speech(speech, "gate", 10, 12)
+    other = _speech(speech, "yard", 100, 102)
+    edge = _speech(speech, "gate", 101, 103, text="touches the end")
+    missing = _speech(speech, "gate", 201, 203, text="missing")
+    chunks = []
+    for start in (300, 400):
+        chunks.append(speech.insert_segment(
+            camera_id="gate", started_at=start, ended_at=start + 30, peak_probability=0,
+            status="queued", conversation_id=str(start), chunk_index=0, final=True,
+        ))
+
+    manager = AppManager.__new__(AppManager)
+    manager.database_dir = tmp_path
+    manager.mqtt = Mock()
+    manager.events = Mock()
+    manager.events.scene_episode_windows_overlapping.side_effect = lambda camera, *_: (
+        [(100, 110), (200, 210), (300, 301), (400, 430)] if camera == "gate" else []
+    )
+    manager.recorder = Mock()
+    lookup = manager.recorder.recording_ranges_for_windows
+    lookup.return_value = [(95, 101), (400, 420), (420, 430)]
+    if unavailable:
+        lookup.side_effect = sqlite3.OperationalError("read failed")
+    lifecycle = manager._build_speech(AppConfig.model_validate({"cameras": []}))
+    lifecycle.store = speech
+    lifecycle._apply_retention()
+    # Only fully attached conversation chunks need a recording check. Keep
+    # clipping against the original batch, including the unattached row.
+    lookup.assert_called_once_with("gate", 5, 435, [(101, 103), (201, 203), (400, 430)])
+    manager.recorder.recording_availability_between.assert_not_called()
+    assert speech.get(unattached) is None and speech.get(other) is None
+    assert speech.get(edge)["text"] == "touches the end"
+    assert speech.get(missing)["content_expired"] == (not unavailable)
+    assert speech.get(chunks[0])["content_expired"]
+    assert not speech.get(chunks[1])["content_expired"]
+
+
 def test_existing_speech_database_is_migrated(tmp_path) -> None:
     with sqlite3.connect(tmp_path / "speech.sqlite3") as conn:
         conn.execute(

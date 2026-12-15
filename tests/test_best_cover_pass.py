@@ -391,6 +391,21 @@ def test_disabled_or_open_episode_does_no_work(tmp_path):
     assert detector.calls == 0
 
 
+def test_first_cut_cover_search_seeks_file_time_without_moving_the_target(tmp_path, monkeypatch):
+    path = tmp_path / f"19700101-000140.000000+0000-{'a' * 32}-000000000.mp4"
+    path.touch()
+    recorder = Mock(ffmpeg_path="ffmpeg")
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 101.5, "end_epoch": 105.5},
+    ]
+    sampled = Mock(return_value=iter([]))
+    monkeypatch.setattr(best_cover_module, "sampled_video_frames", sampled)
+    frames = RecordedBestCoverFrames(camera_id="gate", recorder=lambda: recorder, main_frame_at=Mock())
+    list(frames.search(102.0, 103.0, interval=1.0, cap=1, coverage=SearchCoverage()))
+    assert sampled.call_args.kwargs["start_epoch"] == 102.5
+    assert sampled.call_args.kwargs["start_offset_seconds"] == 2.5
+
+
 def test_recorded_frames_spread_over_whole_window_prefer_substream_and_count_gaps(tmp_path, monkeypatch):
     for name in ("live.mp4", "main.mp4", "broken.mp4"):
         (tmp_path / name).write_bytes(b"")

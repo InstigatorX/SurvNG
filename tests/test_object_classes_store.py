@@ -415,6 +415,79 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.index.delete_event(event["id"])
         self.assertEqual(self.store.orphaned_object_crop_results(), [(observations[0], self.delivery)])
 
+    def test_crop_orphan_pages_match_exact_generation_kind_and_result_order(self):
+        event = self.add()
+        other = self.store.create_object_classifier({
+            "key": "trucks", "name": "Trucks", "labels": ["car"], "classes": [{"key": "dhl", "label": "DHL"}]})
+        for oid in ("z", "x", "a", "m", "q"):
+            self.result(oid, OTHER)
+        self.result("x", OTHER, other)
+        model, prep = SIGLIP2_GENERATION
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update object_crop_classes set rowid=-7 where observation_id='z'")
+            conn.executemany(
+                "insert into semantic_embeddings(event_id,camera_id,captured_at,source_kind,source_key,"
+                "implementation,model_fingerprint,preprocessing_fingerprint,embedding_size,embedding_blob,"
+                "created_at,observation_id) values (?, 'gate', 'time', ?, ?, 'test', ?, ?, 2, x'00', 'time', ?)",
+                [(event["id"], kind, str(n), m, p, oid) for n, (oid, kind, m, p) in enumerate([
+                    ("z", "scene", model, prep), ("z", "object_crop", "old", prep),
+                    ("x", "object_crop", model, "other"), ("m", "object_crop", model, prep),
+                    ("m", "object_crop", model, prep), ("q", "object_crop", model, prep),
+                ])])
+        expected = [("z", self.delivery), ("x", self.delivery), ("a", self.delivery), ("x", other)]
+        self.assertEqual(self.store.orphaned_object_crop_results(0), [])
+        self.assertEqual(self.store.orphaned_object_crop_results(2), expected[:2])
+        self.assertEqual(self.store.orphaned_object_crop_results(-1), expected)
+        first, cursor = self.store.orphaned_object_crop_page(None, limit=2)
+        self.assertIsNotNone(cursor)
+        self.result("later", OTHER)
+        second, cursor = self.store.orphaned_object_crop_page(cursor, limit=2)
+        self.assertIsNotNone(cursor)
+        last, cursor = self.store.orphaned_object_crop_page(cursor, limit=2)
+        self.assertIsNone(cursor)
+        self.assertEqual(first + second + last, expected)
+        self.assertEqual(self.store.orphaned_object_crop_results(), expected + [("later", self.delivery)])
+        with self.assertRaises(ValueError):
+            self.store.orphaned_object_crop_page(None, limit=0)
+
+    def test_crop_orphan_page_limits_sql_work_even_when_every_result_is_live(self):
+        event = self.add()
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.executemany(
+                "insert into semantic_embeddings(event_id,camera_id,captured_at,source_kind,source_key,"
+                "implementation,model_fingerprint,preprocessing_fingerprint,embedding_size,embedding_blob,"
+                "created_at,observation_id) values (?, 'gate', 'time', 'object_crop', ?, 'test', 'm', 'p', "
+                "2, x'00', 'time', ?)", [(event["id"], str(n), str(n)) for n in range(400)])
+            conn.execute(
+                "insert into object_crop_classes(observation_id,classifier_id,class_key,embedding_created_at,"
+                "model_fingerprint,preprocessing_fingerprint,classifier_revision,scored_at) "
+                "select observation_id, ?, '', 'time', 'm', 'p', 0, 'time' from semantic_embeddings", (self.delivery,))
+        ticks = 0
+        original = self.store._connect
+
+        def count():
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        def measured():
+            conn = original()
+            # SQLite lazily loads all table and index definitions on the first
+            # query. Exclude that fixed cost on both connections so unrelated
+            # schema growth doesn't swamp the work of a four-result page.
+            conn.execute("select 1 from sqlite_schema limit 0").fetchall()
+            conn.set_progress_handler(count, 100)
+            return conn
+
+        self.store._connect = measured
+        self.assertEqual(self.store.orphaned_object_crop_results(4), [])
+        full_ticks = ticks
+        ticks = 0
+        orphans, cursor = self.store.orphaned_object_crop_page(None, limit=4)
+        self.assertEqual(orphans, [])
+        self.assertIsNotNone(cursor)
+        self.assertLess(ticks, full_ticks / 10)
+
     def test_classifier_delete_removes_its_rows(self):
         event = self.add()
         observation = self.observations(event)[0]

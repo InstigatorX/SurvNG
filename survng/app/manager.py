@@ -98,6 +98,11 @@ FACE_IDENTITY_LIVE_SECONDS = 30 * 60.0
 FACE_CAPTURE_IDENTITY_OFFSET = 1_000_000_000
 # A name sync that could not record anything waits this long to try again.
 IDENTITY_SYNC_RETRY_SECONDS = 60.0
+# Give the first recording pass priority. Even sustained storage pressure,
+# a stuck optional service or a large backfill must not starve later work.
+STARTUP_RETENTION_WAIT_SECONDS = 120.0
+STARTUP_SPEECH_WAIT_SECONDS = 30.0
+STARTUP_CACHE_WAIT_SECONDS = 60.0
 
 
 def _route_provenance_from_event(
@@ -280,6 +285,10 @@ class AppManager:
         self.image_cache = LocalImageCache(self.database_dir / "image-cache")
         self.image_writer = DurableImageWriter(config.image_storage)
         self.media_storage = MediaStorageRegistry(self.storage_dir, config.media_storage)
+        self.media_storage.configure_volume_identity(
+            database_dir=self.database_dir,
+            recording_index_dir=Path(config.recording_index_dir) if config.recording_index_dir else self.storage_dir,
+        )
         self.events = EventStore(
             self.storage_dir,
             database_dir=self.database_dir,
@@ -296,16 +305,19 @@ class AppManager:
             self.events.db_path, self.database_write_lock
         )
         self.semantic_index = SemanticIndex(
-            self.events.db_path, self.database_write_lock
+            self.events.db_path, self.database_write_lock,
+            initial_warm_ready=self._startup_cache_ready,
         )
         self.recording = RecordingLifecycle(
             config=config,
             storage_dir=self.storage_dir,
             protected_recording_paths=self.events.protected_recording_paths,
+            protected_recording_subset=self.events.protected_recording_subset,
             snapshot_retention_plan=self.events.snapshot_retention_plan,
             apply_snapshot_retention=self.events.apply_snapshot_retention,
             migrate_snapshot_sizes=self.events.migrate_snapshot_sizes,
             media_storage=self.media_storage,
+            initial_plan_ready=self._startup_cameras_ready,
         )
         # Compatibility handle for media APIs and camera dependencies. Shared
         # lifecycle/reconfiguration ownership lives in ``self.recording``.
@@ -414,6 +426,7 @@ class AppManager:
             storage_dir=self.storage_dir,
             media_storage=self.media_storage,
             on_changes=self._object_class_changes,
+            initial_prune_ready=self._startup_prune_ready,
         )
         self.database_retention = DatabaseRetention(
             self.events, lambda: self.config.database_retention,
@@ -455,6 +468,7 @@ class AppManager:
         self._started = False
         self._closed = False
         self._startup_services_ready = False
+        self._startup_read_deadline = 0.0
         self._startup_timings: dict[str, float] = {}
         camera_startup = CameraStartupCoordinator(
             max_concurrency=CAMERA_STARTUP_MAX_CONCURRENCY,
@@ -511,6 +525,7 @@ class AppManager:
             telemetry_store=self.telemetry,
             state_events=self.state_events,
             camera_statuses=self.statuses,
+            reap_detection_stops=self._reap_detection_stops,
             storage_status=self.recorder.retention_status,
             camera_startup_status=self.camera_fleet.status,
         )
@@ -804,6 +819,19 @@ class AppManager:
             seen.add(camera.id)
             yield camera
 
+    def _reap_detection_stops(self) -> None:
+        # Skip this poll during replacement or shutdown. In particular, the
+        # shutdown owner can be waiting for this monitor thread to exit.
+        if not self._lifecycle_lock.acquire(blocking=False):
+            return
+        try:
+            if self._stopping or self._closed:
+                return
+            for worker in self.workers.values():
+                worker.lifecycle.reap_detection_stop()
+        finally:
+            self._lifecycle_lock.release()
+
     def recording_enabled(self, camera_id: str) -> bool:
         return self.camera_controls.recording_enabled(camera_id)
 
@@ -840,6 +868,7 @@ class AppManager:
             self._stopping = False
             self._startup_services_ready = False
             startup_started = time.monotonic()
+            self._startup_read_deadline = startup_started + STARTUP_RETENTION_WAIT_SECONDS
             phase_started = startup_started
             try:
                 self.ema_route_candidates.start()
@@ -925,6 +954,25 @@ class AppManager:
                 self._started = False
                 raise
 
+    def _startup_cameras_ready(self) -> bool:
+        return self._startup_services_ready and not self._stopping and self.wait_for_camera_startup(0)
+
+    def _startup_retention_ready(self) -> bool:
+        # These probes run on the existing background workers. Never wait
+        # on the manager lifecycle lock while shutdown may be joining them.
+        return time.monotonic() >= self._startup_read_deadline or (
+            self._startup_cameras_ready() and self.recorder.retention_status()["state"] == "idle"
+        )
+
+    def _startup_cache_ready(self) -> bool:
+        return time.monotonic() >= self._startup_read_deadline + STARTUP_SPEECH_WAIT_SECONDS or (
+            self._startup_retention_ready() and not self.speech.initial_retention_pending
+        )
+
+    def _startup_prune_ready(self) -> bool:
+        deadline = self._startup_read_deadline + STARTUP_SPEECH_WAIT_SECONDS + STARTUP_CACHE_WAIT_SECONDS
+        return time.monotonic() >= deadline or not self.semantic_index.initial_warm_pending
+
     def _build_speech(self, config: AppConfig) -> SpeechLifecycle:
         return SpeechLifecycle(
             config,
@@ -933,8 +981,9 @@ class AppManager:
             audio_available=self._speech_audio_available,
             publish=self.mqtt.publish,
             episode_windows=lambda camera_id, start, end: self.events.scene_episode_windows_overlapping(camera_id, start, end),
-            recording_ranges=self._speech_recording_ranges,
+            recording_windows=self._speech_recording_ranges,
             request_incident_check=self._speech_incident_check,
+            initial_retention_ready=self._startup_retention_ready,
         )
 
     def reconfigure_speech(self, config: AppConfig) -> None:
@@ -992,7 +1041,11 @@ class AppManager:
             return False
         return bool(handle(datetime.fromtimestamp(started_at, timezone.utc)))
 
-    def _speech_recording_ranges(self, camera_id: str, start: float, end: float) -> list[tuple[float, float]]:
+    def _speech_recording_ranges(
+        self, camera_id: str, start: float, end: float, windows: list[tuple[float, float]] | None = None,
+    ) -> list[tuple[float, float]]:
+        if windows is not None:
+            return self.recorder.recording_ranges_for_windows(camera_id, start, end, windows)
         ranges: list[tuple[float, float]] = []
         for source in ("main", "live"):
             availability = self.recorder.recording_availability_between(
@@ -1080,12 +1133,11 @@ class AppManager:
 
     def stop_all_with_runtime_preferences(self) -> dict[str, dict[str, bool]]:
         with self._lifecycle_lock:
-            preferences = self.runtime_preferences()
             if self._closed:
-                return preferences
+                return self.runtime_preferences()
             self._stopping = True
             try:
-                self._shutdown_components()
+                preferences = self._shutdown_components()
             except ManagerShutdownIncompleteError:
                 # Keep the manager retryable and, critically, keep shared
                 # inference/recording dependencies alive beneath residual
@@ -1108,7 +1160,7 @@ class AppManager:
                 return
             self.camera_fleet.quiesce_onvif()
 
-    def _shutdown_components(self) -> None:
+    def _shutdown_components(self) -> dict[str, dict[str, bool]]:
         errors: list[tuple[str, Exception]] = []
 
         retry_timer = getattr(self, "_restored_watch_retry_timer", None)
@@ -1128,7 +1180,7 @@ class AppManager:
             # Retain this generation and its dependencies if an owned worker
             # cannot be drained; a replacement must not share its identity.
             self.homekit.close()
-        self.camera_controls.quiesce()
+        preferences = self.camera_controls.quiesce()
         self.ema_route_candidates.close_admission()
         media_sessions = getattr(self, "media_sessions", None)
         if media_sessions is not None:
@@ -1206,7 +1258,7 @@ class AppManager:
             raise RuntimeError(
                 f"one or more shutdown steps failed: {labels}"
             ) from None
-
+        return preferences
 
     def camera(self, camera_id: str):
         return self.camera_fleet.camera(camera_id)
@@ -1496,7 +1548,7 @@ class AppManager:
     ) -> None:
         """Apply EMA policy live and replace only structurally affected cameras."""
         cameras = {camera.id: camera for camera in config.cameras}
-        with self._lifecycle_lock:
+        with self._lifecycle_lock, self.camera_controls.serialize_reconfiguration():
             if self._stopping or self._closed:
                 raise RuntimeError("application manager is stopping")
             if getattr(self, "_motion_reconfiguration_fenced", False):
@@ -1659,7 +1711,7 @@ class AppManager:
 
     def reconfigure_object_tracking(self, config: DetectorConfig) -> None:
         """Replace tracking sessions without restarting camera-owned services."""
-        with self._lifecycle_lock:
+        with self._lifecycle_lock, self.camera_controls.serialize_reconfiguration():
             if self._stopping or self._closed:
                 raise RuntimeError("application manager is stopping")
             self.inference.reconfigure_tracking(config)
@@ -1675,7 +1727,7 @@ class AppManager:
         refresh_tracking: bool = False,
     ) -> None:
         """Restart selected inference roles without restarting camera workers."""
-        with self._lifecycle_lock:
+        with self._lifecycle_lock, self.camera_controls.serialize_reconfiguration():
             if self._stopping or self._closed:
                 raise RuntimeError("application manager is stopping")
             self.inference.reconfigure_roles(
