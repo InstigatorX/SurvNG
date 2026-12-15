@@ -543,3 +543,87 @@ def test_broken_recording_symlink_preserves_incident(tmp_path: Path) -> None:
     assert event["created"] and not event["recording_path"]
     with store._connect() as conn:
         assert conn.execute("select reason from recording_attachment_issues").fetchone()[0] == "unavailable"
+
+
+_DETECTION = {"label": "person", "confidence": 0.9, "box": {"x1": 1, "y1": 1, "x2": 20, "y2": 25}}
+
+
+def _linked_event(tmp_path: Path):
+    import json
+
+    store = EventStore(tmp_path)
+    clip = tmp_path / "recordings" / "gate.mp4"
+    clip.parent.mkdir()
+    clip.write_bytes(b"video")
+    snapshot = tmp_path / "snapshots" / "gate.jpg"
+    snapshot.parent.mkdir()
+    snapshot.write_bytes(b"image")
+    event = store.add_event(
+        "gate", "motion", snapshot_path=str(snapshot), recording_path=str(clip),
+        created_at="2026-01-01T00:00:00+00:00",
+    )
+    assert event["recording_path"] == "recordings/gate.mp4"
+    return store, event, json.dumps([_DETECTION])
+
+
+def test_unreserved_projection_keeps_the_incident_link_on_acquired_observations(tmp_path: Path) -> None:
+    store, event, detections = _linked_event(tmp_path)
+    # This writer takes no reservation. The incident's own durable link
+    # must reach the acquisition ledger as it reaches the scene projection.
+    assert store.replace_detected_objects(
+        event["id"], detections, expected_snapshot_path=event["snapshot_path"],
+    ) is not None
+    with store._connect() as conn:
+        assert [row[0] for row in conn.execute("select recording_path from acquired_observations")] == [
+            "recordings/gate.mp4",
+        ]
+        assert [row[0] for row in conn.execute("select recording_path from scene_observations")] == [
+            "recordings/gate.mp4",
+        ]
+        assert not conn.execute("select 1 from recording_attachment_issues").fetchone()
+
+
+def test_unreserved_projection_does_not_inherit_another_recording(tmp_path: Path) -> None:
+    import json
+
+    store, event, _ = _linked_event(tmp_path)
+    other = tmp_path / "recordings" / "other.mp4"
+    other.write_bytes(b"video")
+    assert store.replace_detected_objects(
+        event["id"], json.dumps([{**_DETECTION, "recording_path": str(other)}]),
+        expected_snapshot_path=event["snapshot_path"],
+    ) is not None
+    with store._connect() as conn:
+        assert conn.execute("select recording_path from acquired_observations").fetchone()[0] == ""
+        assert tuple(conn.execute(
+            "select attempted_path, reason from recording_attachment_issues where acquired_id is not null"
+        ).fetchone()) == ("recordings/other.mp4", "unverified")
+
+
+def test_next_projection_restores_a_link_refused_as_unverified(tmp_path: Path) -> None:
+    store, event, detections = _linked_event(tmp_path)
+    store.replace_detected_objects(event["id"], detections, expected_snapshot_path=event["snapshot_path"])
+    with store._connect() as conn:
+        # The state left behind before acquisitions inherited the link.
+        observation = conn.execute("select id from acquired_observations").fetchone()[0]
+        conn.execute("update acquired_observations set recording_path=''")
+        conn.execute(
+            "insert into recording_attachment_issues(acquired_id, attempted_path, reason) "
+            "values(?, 'recordings/gate.mp4', 'unverified')", (observation,),
+        )
+        conn.execute(
+            "insert into acquired_observations values('foreign', 'gate', 1, '{}', '', '')"
+        )
+        conn.execute(
+            "insert into recording_attachment_issues(acquired_id, attempted_path, reason) "
+            "values('foreign', 'recordings/elsewhere.mp4', 'unverified')"
+        )
+    current = store.get(event["id"])
+    assert store.update_objects(event["id"], current["objects_json"]) is not None
+    with store._connect() as conn:
+        assert conn.execute(
+            "select recording_path from acquired_observations where id=?", (observation,),
+        ).fetchone()[0] == "recordings/gate.mp4"
+        assert [tuple(row) for row in conn.execute(
+            "select acquired_id, attempted_path from recording_attachment_issues"
+        )] == [("foreign", "recordings/elsewhere.mp4")]

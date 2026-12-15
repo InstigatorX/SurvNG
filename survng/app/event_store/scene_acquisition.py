@@ -286,7 +286,10 @@ class EventStoreSceneAcquisitionMixin:
 
     def _acquire_scene_sample(self, conn, *, sample_id, camera_id, captured_epoch, source, status,
                               observations, metadata=None, snapshot_path="", recording_path="",
-                              request_confirmation=None):
+                              request_confirmation=None, recording_event_id=None):
+        # recording_event_id names the incident this sample is projected
+        # from. Its observations may keep that incident's own durable link
+        # without a fresh reservation, exactly as its scene observations do.
         if not sample_id or not camera_id or not source or status not in {"complete", "failed"}:
             raise ValueError("sample identity, camera, source and valid status required")
         captured_epoch = _epoch(captured_epoch)
@@ -309,6 +312,15 @@ class EventStoreSceneAcquisitionMixin:
                 for key in existing["observation_ids"]:
                     if self._recordings.retry(conn, "acquired_id", key):
                         refresh = True
+            if self._recordings and recording_event_id is not None:
+                # An earlier projection of this incident may have refused
+                # its own verified link. The loaded rows already show which.
+                unlinked = [item["id"] for item in existing["observations"] if not item["recording_path"]]
+                inherited = self._observation_recording(recording_path) if unlinked else ""
+                if inherited and not self._recordings.reason(conn, inherited, event_id=recording_event_id):
+                    for key in unlinked:
+                        if self._recordings.restore(conn, "acquired_id", key, inherited):
+                            refresh = True
             if request_confirmation:
                 self._enqueue_scene_candidate(conn, camera_id, seed_sample_id=sample_id, **request_confirmation)
             if refresh:
@@ -341,13 +353,15 @@ class EventStoreSceneAcquisitionMixin:
                 image = self._acquired_media_path(conn, item.pop("snapshot_path", ""))
                 movie = self._observation_recording(item.pop("recording_path", "") or recording)
             with _acquisition_phase(conn, "observations"):
-                reason = self._recordings.reason(conn, movie) if self._recordings else ""
+                reason = (self._recordings.reason(conn, movie, event_id=recording_event_id)
+                          if self._recordings else "")
                 created = conn.execute("insert or ignore into acquired_observations values(?,?,?,?,?,?)",
                                        (observation_id,camera_id,at,_json(item),image,"" if reason else movie))
                 if created.rowcount and reason:
                     self._recordings.record_issue(conn, "acquired_id", observation_id, movie, reason)
                 elif not created.rowcount and self._recordings and movie and not reason:
-                    self._recordings.retry(conn, "acquired_id", observation_id)
+                    if not self._recordings.retry(conn, "acquired_id", observation_id):
+                        self._recordings.restore(conn, "acquired_id", observation_id, movie)
             # Later media can fill the snapshot on the first retained detection.
             if image:
                 with _acquisition_phase(conn, "media"):

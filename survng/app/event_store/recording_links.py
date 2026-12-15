@@ -20,6 +20,9 @@ from ..volume_identity import VolumeGate
 
 
 _PUBLISHED = re.compile(r"\d{8}-\d{6}\.\d{6}[+-]\d{4}-[0-9a-f]{32}-\d{9,10}\.mp4")
+_OWNER_TABLES = {
+    "event_id": "events", "scene_id": "scene_observations", "acquired_id": "acquired_observations",
+}
 
 
 def _recording_values(payload: Any) -> Iterator[str]:
@@ -141,7 +144,7 @@ class RecordingLinks:
     ) -> bool:
         # Only a fresh verified offer for the same immutable publisher generation
         # may heal a temporary refusal. Never guess from a recycled legacy name.
-        table = {"event_id": "events", "scene_id": "scene_observations", "acquired_id": "acquired_observations"}[owner]
+        table = _OWNER_TABLES[owner]
         pending = conn.execute(
             f"SELECT attempted_path FROM recording_attachment_issues WHERE {owner}=? "
             "AND reason IN ('busy','unavailable','unknown')", (row_id,),
@@ -156,6 +159,26 @@ class RecordingLinks:
             return False
         if conn.execute(
             f"UPDATE {table} SET recording_path=? WHERE id=? AND recording_path=''", (path, row_id),
+        ).rowcount:
+            self.record_issue(conn, owner, row_id, path, "")
+            return True
+        return False
+
+    def restore(self, conn: sqlite3.Connection, owner: str, row_id: str | int, path: str) -> bool:
+        """Reattach the exact link an earlier projection refused as unverified.
+
+        The caller has just accepted this path for the same owner, either
+        through a fresh reservation or as its parent event's durable link.
+        Only the recorded attempt is restored. Other refusals keep their rules.
+        """
+        if not path or not conn.execute(
+            f"SELECT 1 FROM recording_attachment_issues WHERE {owner}=? "
+            "AND attempted_path=? AND reason='unverified'", (row_id, path),
+        ).fetchone():
+            return False
+        if conn.execute(
+            f"UPDATE {_OWNER_TABLES[owner]} SET recording_path=? WHERE id=? AND recording_path=''",
+            (path, row_id),
         ).rowcount:
             self.record_issue(conn, owner, row_id, path, "")
             return True
