@@ -754,6 +754,228 @@ def test_first_cut_validation_measures_rediscovered_file_without_final_key(cut_p
     q.metadata.assert_called_once_with(q.path, fresh=True)
 
 
+def _mixed_video_clock():
+    # Reconstruct the observed clock bounds and composition-offset histogram.
+    # The intervening DTS deltas are synthetic, not a saved camera stream.
+    offsets = [0] + [6000] * 66 + [5999] * 42 + [3001] * 31 + [5759] + [3000] * 78
+    packets = []
+    for i, offset in enumerate(offsets):
+        dts = 977749 * i // 218
+        pts = dts + offset
+        duration = 977749 * (i + 1) // 218 - dts if i < 218 else 3000
+        packets.append(dict(pts=pts, pts_time=str(pts / 90000), dts=dts, duration=duration, flags="K" if not i else "_"))
+    return {"format": {"duration": "10.944000", "start_time": "0"},
+            "streams": [{"time_base": "1/90000"}], "packets": packets}
+
+
+def test_first_cut_uses_complete_presentation_coverage(cut_probe):
+    import json
+
+    q = cut_probe
+    clock = _mixed_video_clock()
+    assert len(clock["packets"]) == 219
+    assert sum(p["duration"] for p in clock["packets"]) == 980749
+    q.probe.return_value.stdout = json.dumps(clock)
+    q.metadata.return_value = ("verified", 980749 / 90000)
+    q.publisher.drain_timings()
+    q.recorder._resume_final_index()
+    assert not q.pending()
+    duration = 983749 / 90000
+
+    def check():
+        row = dict(q.saved())
+        assert row["validated"] and row["playable"]
+        assert row["start_epoch"] == q.origin
+        assert row["duration_seconds"] == row["playback_duration_seconds"] == pytest.approx(duration, abs=1e-6)
+        assert row["end_epoch"] == q.origin + duration
+        assert q.recorder.recording_at("gate", q.origin + 10.92)["path"] == str(q.path)
+        q.recorder.resolve_recording_playback_metadata([row])
+        assert row["duration_seconds"] == pytest.approx(duration, abs=1e-6)
+
+    check()
+    q.recorder.schedule_revalidation(q.path, "retry")
+    assert not q.saved()["playable"]
+    q.recorder._validate_index_batch()
+    check()
+    # Failure after the corrected result must not demote it to decode length.
+    q.recorder.schedule_revalidation(q.path, "retry")
+    q.probe.return_value = q.result(flags="KD", lead=0)
+    q.recorder._validate_index_batch()
+    row = q.saved()
+    assert not row["playable"]
+    assert row["duration_seconds"] == row["playback_duration_seconds"] == pytest.approx(duration, abs=1e-6)
+
+
+@pytest.mark.parametrize("middle_pts,expected", [(1500, .4), (5800, .3)])
+def test_first_cut_presentation_maximum_can_precede_last_packet(cut_probe, middle_pts, expected):
+    import json
+
+    q = cut_probe
+    # Nonzero file origin, 0.2 s audio lead. Decode order is I, P, B.
+    # A PTS jump of several seconds inside the audio tail is not coverage.
+    q.probe.return_value.stdout = json.dumps({
+        "format": {"duration": "5", "start_time": "1"},
+        "streams": [{"time_base": "1/1000"}],
+        "packets": [
+            dict(pts=1200, pts_time="1.2", dts=1100, duration=100, flags="K"),
+            dict(pts=middle_pts, dts=1200, duration=100, flags="_"),
+            dict(pts=1300, dts=1300, duration=100, flags="_"),
+        ],
+    })
+    q.metadata.return_value = ("verified", .3)
+    q.recorder.queue_recording_validation(q.raw)
+    q.recorder._validate_index_batch()
+    row = q.saved()
+    assert row["start_epoch"] == q.origin + .2
+    assert row["duration_seconds"] == row["playback_duration_seconds"] == expected
+    assert row["end_epoch"] == row["start_epoch"] + expected
+
+
+@pytest.mark.parametrize("count,missing_ticks,extend", [(4096, 0, True), (4096, 1, False), (4097, 0, False)])
+def test_first_cut_packet_end_requires_exact_header_and_complete_scan(cut_probe, count, missing_ticks, extend):
+    import json
+
+    q = cut_probe
+    scale = 2_000_000
+    packets = [dict(pts=i * 2000 + (2000 if i else 0), dts=i * 2000, duration=2000, flags="_")
+               for i in range(count)]
+    packets[0].update(pts_time="0", flags="K")
+    q.probe.return_value.stdout = json.dumps({
+        "format": {"duration": "5", "start_time": "0"},
+        "streams": [{"time_base": f"1/{scale}"}],
+        "packets": packets,
+    })
+    # A single missing tick here is less than one microsecond. The extra
+    # sentinel packet also prevents treating a capped prefix as a full scan.
+    header = (count * 2000 + missing_ticks) / scale
+    q.metadata.return_value = ("verified", header)
+    q.publisher.drain_timings()
+    q.recorder._resume_final_index()
+    row = q.saved()
+    expected = (count + 1) * 2000 / scale if extend else header
+    assert row["duration_seconds"] == row["playback_duration_seconds"] == expected
+
+
+@pytest.mark.parametrize("fault", ["missing", "partial", "reset", "invalid_scale", "outlier", "discard", "negative"])
+def test_first_cut_unsupported_clocks_keep_header_duration(cut_probe, fault):
+    import json
+
+    q = cut_probe
+    clock = _mixed_video_clock()
+    packets = clock["packets"]
+    if fault == "missing":
+        del packets[-1]["duration"]
+    elif fault == "partial":
+        packets.pop()
+    elif fault == "reset":
+        packets[1]["dts"] = 0
+    elif fault == "invalid_scale":
+        clock["streams"][0]["time_base"] = "1/0"
+    elif fault == "outlier":
+        packets[-1]["pts"] += 90000
+    elif fault == "discard":
+        packets[-1]["flags"] = "D"
+    elif fault == "negative":
+        packets[1]["pts"] = -1
+    q.probe.return_value.stdout = json.dumps(clock)
+    q.metadata.return_value = ("verified", 980749 / 90000)
+    q.publisher.drain_timings()
+    q.recorder._resume_final_index()
+    row = q.saved()
+    assert row["validated"] and row["playable"]
+    assert row["duration_seconds"] == row["playback_duration_seconds"] == 980749 / 90000
+
+
+def test_first_cut_packet_probe_is_bounded(cut_probe):
+    q = cut_probe
+    q.publisher.drain_timings()
+    q.recorder._resume_final_index()
+    q.probe.assert_called_once()
+    args = q.probe.call_args.args[0]
+    limit = args[args.index("-read_intervals") + 1]
+    assert limit.startswith("%+#") and 219 < int(limit[3:]) <= 8193
+    fields = args[args.index("-show_entries") + 1]
+    assert "dts" in fields and "time_base" in fields and "duration" in fields.split("packet=")[1].split(":")[0]
+    assert q.probe.call_args.kwargs["timeout"] <= 8
+    q.recorder._probe_recording(q.publisher.published_paths[1])
+    args = q.probe.call_args.args[0]
+    assert args[args.index("-read_intervals") + 1] == "%+#1"
+
+
+@pytest.mark.parametrize("cut_probe", ["delayed_link"], indirect=True)
+def test_first_cut_stalled_writer_is_not_a_closed_packet_source(cut_probe):
+    from collections import deque
+
+    q = cut_probe
+    process = Mock()
+    process.poll.return_value = None
+    q.recorder.processes["gate", "main"] = (process, threading.Event(), q.publisher)
+    q.recorder.queue_recording_validation(q.raw)
+    other = q.path.with_name("20250101-000005.mp4")
+    other.write_bytes(b"fixture")
+    rows = q.recorder._recording_rows_for_files("gate", "main", [other], writer_closed=True)
+    q.recorder._store_recording_rows("gate", "main", rows)
+    q.recorder.queue_recording_validation(rows)
+    # Stable size/mtime alone cannot distinguish a stalled stream. Withhold
+    # the close marker until the first validation pass has returned.
+    with patch.object(q.publisher, "closed_starts", deque()):
+        q.recorder._validate_index_batch(limit=1)
+        q.probe.assert_not_called()
+        assert not q.saved()["validated"]
+        # A pending first cut rotates behind other work even at a limit of one.
+        assert q.recorder._validate_index_batch(limit=1) == 1
+        assert q.probe.call_args.args[0][-1] == str(other)
+    q.recorder._validate_index_batch(limit=1)
+    assert q.saved()["validated"] and q.saved()["playable"]
+
+
+@pytest.mark.parametrize("already_suspended", [False, True])
+def test_first_cut_validation_suspension_during_probe_rejects_stale_result(cut_probe, already_suspended):
+    q = cut_probe
+    process = Mock()
+    process.poll.return_value = None
+    key = ("gate", "main")
+    q.recorder.processes[key] = (process, threading.Event(), q.publisher)
+    q.recorder._fragmented_keys.add(key)
+    if already_suspended:
+        q.recorder.schedule_revalidation(q.path, "retry")
+    else:
+        q.recorder.queue_recording_validation(q.raw)
+
+    def suspend_during_probe(*args, **kwargs):
+        q.recorder.schedule_revalidation(q.path, "retry")
+        return q.result()
+
+    q.probe.side_effect = suspend_during_probe
+    assert q.recorder._validate_index_batch() == 0
+    row = q.saved()
+    assert not q.pending() and not row["playable"] and not row["validated"] and row["health_error"] == "retry"
+    assert q.recorder._first_cut_results[key] == (q.path, q.origin, 0)
+    q.probe.side_effect = None
+    q.probe.return_value = q.result(lead=.2)
+    assert q.recorder._validate_index_batch() == 1
+    assert q.saved()["start_epoch"] == q.origin + .2 and q.saved()["playable"]
+    assert q.recorder._first_cut_results[key] == (q.path, q.origin + .2, 3)
+
+
+def test_first_cut_validation_releases_probe_on_exception(cut_probe):
+    q = cut_probe
+    q.recorder.queue_recording_validation(q.raw)
+
+    def overlapping_validation(*args, **kwargs):
+        q.metadata.side_effect = None
+        q.recorder.queue_recording_validation(q.raw)
+        assert q.recorder._validate_index_batch(limit=1) == 0
+        raise OSError("read interrupted")
+
+    q.metadata.side_effect = overlapping_validation
+    with pytest.raises(OSError, match="read interrupted"):
+        q.recorder._validate_index_batch(limit=1)
+    # The overlapping request stays queued, and can now own its own probe.
+    assert q.recorder._validate_index_batch(limit=1) == 1
+    assert q.saved()["validated"] and q.saved()["playable"]
+
+
 @pytest.mark.parametrize("race", ["changed", "deleted", "final_pending"])
 def test_first_cut_validation_does_not_republish_stale_identity(cut_probe, race):
     q = cut_probe

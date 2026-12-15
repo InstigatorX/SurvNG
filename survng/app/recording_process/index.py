@@ -55,10 +55,57 @@ OPEN_SEGMENT_OVERRUN_SECONDS = 5.0
 # for a late segment open. A real outage this short cannot be told apart.
 RECORDING_INDEX_HOLE_SECONDS = 1.5
 _GENERATED_STEM = re.compile(r"[0-9]{8}-[0-9]{6}\.[0-9]{6}[+-][0-9]{4}-[0-9a-f]{32}-[0-9]{9,10}")
+# A bounded first-cut packet read, plus one sentinel to detect truncation.
+_FIRST_CUT_PACKET_LIMIT = 4096
 RECORDING_PATH_REBASE_BATCH_SIZE = 1000
 # Limit the end-time seek and its small sort to the recent edge. Historical
 # windows may have more data after them than before them.
 GRID_RECENT_SECONDS = 3600.0
+
+
+def _first_cut_packet_spans(payload: dict, lead: float, duration: float) -> tuple[float, float] | None:
+    """Return decode and presentation lengths only for a complete, reordered video.
+
+    stts and fragmented trun durations advance the decode clock. A composition
+    offset can put the last displayed sample beyond that sum, and that sample
+    need not be the last packet in decode order. Keep the header measurement
+    when the packet clock is unavailable or cannot be verified.
+    """
+    packets = payload["packets"]
+    if len(packets) > _FIRST_CUT_PACKET_LIMIT:
+        return None
+    try:
+        numerator, scale = map(int, payload["streams"][0]["time_base"].split("/"))
+        if numerator != 1 or not 0 < scale < 2**32:
+            return None
+        first_pts = packets[0]["pts"]
+        first_dts = next_dts = packets[0]["dts"]
+        latest_pts = last_end = first_pts
+        for packet in packets:
+            pts, dts, ticks = packet["pts"], packet["dts"], packet["duration"]
+            if (type(pts) is not int or type(dts) is not int or type(ticks) is not int
+                    or ticks <= 0 or dts != next_dts or pts < first_pts
+                    or "D" in packet["flags"] or "C" in packet["flags"]):
+                return None
+            next_dts += ticks
+            latest_pts = max(latest_pts, pts)
+            last_end = max(last_end, pts + ticks)
+        if abs(first_pts / scale - float(packets[0]["pts_time"])) > 1e-6:
+            return None
+        # A sample beginning on the decode boundary can extend the picture
+        # through its duration. Never bridge a jump into a long audio tail.
+        decode_ticks = next_dts - first_dts
+        if latest_pts - first_pts > decode_ticks:
+            return None
+        decode = decode_ticks / scale
+        presentation = (last_end - first_pts) / scale
+    except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError):
+        return None
+    # Only recover a missing presentation tail. Never shorten the measured
+    # video or infer a tail from the container, which can include audio.
+    if presentation <= decode or lead + presentation > duration + .001:
+        return None
+    return decode, presentation
 
 
 class PlaybackLeases:
@@ -139,6 +186,9 @@ class RecordingIndexMixin:
         self._first_cut_results: dict[RecorderKey, tuple[Path, float, float]] = {}
         self._missing_first_headers: dict[Path, tuple[int, int, int, int]] = {}
         self._first_cut_writes = threading.Lock()
+        # At most one ordinary probe per path. Suspension revokes its right
+        # to publish even when the same validation error repeats.
+        self._first_cut_validations: dict[Path, bool] = {}
         with schema_bootstrap(self.index_path), self._index_connection() as connection:
             preflight_schema(connection, "recordings")
             fresh = connection.execute(
@@ -987,6 +1037,26 @@ class RecordingIndexMixin:
                            WHERE key=? AND rowid=?""", (key, job),
                     )
 
+    def _validate_first_cut(self, camera_id: str, source: str, path: Path, rowid: int) -> bool:
+        # A stalled first cut can pass the age and stable-mtime tests.
+        # Ordinary validation lacks the final job's proof of closure.
+        with self._lock:
+            item = self.processes.get((camera_id, source))
+            published = getattr(item[2], "published_paths", None) if item else None
+            if isinstance(published, deque) and list(published)[-1:] == [path] and item[0].poll() is None:
+                closed = getattr(item[2], "closed_starts", None)
+                if not isinstance(closed, deque) or not any(name == path for name, _ in list(closed)):
+                    return False
+        with self._first_cut_writes:
+            if path in self._first_cut_validations:
+                return False
+            self._first_cut_validations[path] = True
+        try:
+            return self._index_closed_recording(camera_id, source, path, validation_rowid=rowid)
+        finally:
+            with self._first_cut_writes:
+                del self._first_cut_validations[path]
+
     def _index_closed_recording(
         self, camera_id: str, source: str, path: Path, final_job: int | None = None, *, validation_rowid: int | None = None,
     ) -> bool:
@@ -1046,6 +1116,11 @@ class RecordingIndexMixin:
                     # keyframe can follow audio, and the container duration
                     # can include an audio tail. Never fill to the next name.
                     row["start_epoch"] = origin + timing["lead"]
+                    # Both spans are integer ticks divided by the track scale.
+                    # Even a sub-microsecond difference can be a missing tick.
+                    if (video_seconds == timing.get("decode")
+                            and timing["presentation"] <= max(60.0, 3 * self.segment_seconds)):
+                        video_seconds = timing["presentation"]
                     row["playback_duration_seconds"] = video_seconds
                     first_video = True
                 duration = video_seconds
@@ -1061,7 +1136,9 @@ class RecordingIndexMixin:
                     camera_id, source, rows, closed_timing=first_video, final_job=final_job,
                 ):
                     return False
-            elif not self._update_first_cut_validation(camera_id, source, row, validation_rowid):
+            elif not self._first_cut_validations.get(path) or not self._update_first_cut_validation(
+                camera_id, source, row, validation_rowid,
+            ):
                 return False
             self._cache_first_cut(path, row["start_epoch"], row["duration_seconds"] if first_video else 0.0)
         return True
@@ -2124,9 +2201,7 @@ class RecordingIndexMixin:
                         """, (path_value,),
                     ).fetchone()
                 if pending is not None:
-                    if not pending[3] and self._index_closed_recording(
-                        pending[1], pending[2], path, validation_rowid=pending[0],
-                    ):
+                    if not pending[3] and self._validate_first_cut(pending[1], pending[2], path, pending[0]):
                         validated += 1
                     else:
                         # Suspension may follow the final worker's commit
@@ -2186,11 +2261,15 @@ class RecordingIndexMixin:
         self, path: Path, *, first_video: dict[str, float] | None = None,
     ) -> tuple[float | None, str]:
         ffprobe = str(Path(self.ffmpeg_path).with_name("ffprobe")) if Path(self.ffmpeg_path).name == "ffmpeg" else "ffprobe"
+        count = 1 if first_video is None else _FIRST_CUT_PACKET_LIMIT + 1
+        entries = "format=duration,start_time:packet=flags,pts_time"
+        if first_video is not None:
+            entries += ",pts,dts,duration:stream=time_base"
         try:
             result = subprocess.run(
                 [
-                    ffprobe, "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
-                    "-show_entries", "format=duration,start_time:packet=flags,pts_time", "-of", "json", str(path),
+                    ffprobe, "-v", "error", "-select_streams", "v:0", "-read_intervals", f"%+#{count}",
+                    "-show_entries", entries, "-of", "json", str(path),
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -2219,6 +2298,9 @@ class RecordingIndexMixin:
             if "D" in flags or not -0.000001 <= lead < duration:
                 return None, "invalid first video presentation time"
             first_video["lead"] = max(0.0, lead)
+            spans = _first_cut_packet_spans(payload, first_video["lead"], duration)
+            if spans is not None:
+                first_video["decode"], first_video["presentation"] = spans
         return duration, ""
 
     def schedule_revalidation(self, path: Path, error: str) -> None:
@@ -2240,6 +2322,8 @@ class RecordingIndexMixin:
                            WHERE key=?""", ("final-index:" + path_value,),
                     )
             if origin is not None:
+                if path in self._first_cut_validations:
+                    self._first_cut_validations[path] = False
                 self._cache_first_cut(path, origin, 0.0)
         with self._validation_lock:
             if path_value not in self._validation_pending_set:
