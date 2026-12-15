@@ -17,12 +17,12 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import BinaryIO, Callable, Iterator
+from typing import BinaryIO, Callable, Iterator, Sequence
 
 from .main_database import closing_connection_factory
 from .schema_bootstrap import schema_bootstrap
 from .schema_migrations import migrate_schema, preflight_schema
-from .recording_media import concatenated_clip_timing
+from .recording_media import concatenated_clip_timing, recording_concat_input_args, recording_concat_timing
 from .recorder import Recorder
 from .media_storage import MediaStorageRegistry
 from .media_sessions import (
@@ -995,7 +995,8 @@ class MediaExportManager:
                 f"fps={target_fps:.6f},settb=AVTB,setpts=N/({target_fps:.6f}*TB)"
             )
             commands = self._recording_commands(
-                backend, concat, output, filters, local_start, duration, include_audio
+                backend, concat, output, filters, local_start, duration, include_audio,
+                timing_args=recording_concat_input_args(group),
             )
             last_error = "recording export failed"
             encoded = False
@@ -1070,10 +1071,12 @@ class MediaExportManager:
         local_start: float,
         duration: float,
         include_audio: bool,
+        *,
+        timing_args: Sequence[str] = (),
     ) -> list[tuple[str, list[str]]]:
         device_args: list[str] = []
         input_args = [
-            "-f", "concat", "-safe", "0", "-i", str(concat),
+            *timing_args, "-f", "concat", "-safe", "0", "-i", str(concat),
             "-ss", f"{local_start:.6f}", "-t", f"{duration:.6f}",
             "-map", "0:v:0",
         ]
@@ -1212,7 +1215,9 @@ class MediaExportManager:
             f"{scale_filter},settb=AVTB,setpts=N/({output_fps}*TB)"
         )
         backend = self._hardware_backend()
-        commands = self._timelapse_commands(backend, concat, output, filters, output_fps)
+        commands = self._timelapse_commands(
+            backend, concat, output, filters, output_fps, timing_args=recording_concat_input_args(rows),
+        )
         last_error = "timelapse generation failed"
         for backend_name, command in commands:
             output.unlink(missing_ok=True)
@@ -1246,10 +1251,11 @@ class MediaExportManager:
         output: Path,
         filters: str,
         output_fps: int,
+        *,
+        timing_args: Sequence[str] = (),
     ) -> list[tuple[str, list[str]]]:
         input_args = [
-            self._ffmpeg_path(), "-hide_banner", "-loglevel", "warning",
-            "-f", "concat", "-safe", "0", "-i", str(concat),
+            *timing_args, "-f", "concat", "-safe", "0", "-i", str(concat),
             "-map", "0:v:0", "-an",
         ]
         suffix = ["-movflags", "+faststart", "-y", str(output)]
@@ -1259,8 +1265,7 @@ class MediaExportManager:
             device_args = ["-qsv_device", device] if device else []
             commands.append(("qsv", [
                 self._ffmpeg_path(), "-hide_banner", "-loglevel", "warning", *device_args,
-                "-f", "concat", "-safe", "0", "-i", str(concat), "-map", "0:v:0", "-an",
-                "-vf", filters, "-r", str(output_fps), "-fps_mode", "cfr",
+                *input_args, "-vf", filters, "-r", str(output_fps), "-fps_mode", "cfr",
                 "-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23",
                 "-pix_fmt", "nv12", *suffix,
             ]))
@@ -1268,11 +1273,11 @@ class MediaExportManager:
             device = self._hardware_device("vaapi") or "/dev/dri/renderD128"
             commands.append(("vaapi", [
                 self._ffmpeg_path(), "-hide_banner", "-loglevel", "warning", "-vaapi_device", device,
-                "-f", "concat", "-safe", "0", "-i", str(concat), "-map", "0:v:0", "-an",
-                "-vf", f"{filters},format=nv12,hwupload", "-r", str(output_fps), "-fps_mode", "cfr",
+                *input_args, "-vf", f"{filters},format=nv12,hwupload", "-r", str(output_fps), "-fps_mode", "cfr",
                 "-c:v", "h264_vaapi", "-qp", "23", *suffix,
             ]))
         commands.append(("cpu", [
+            self._ffmpeg_path(), "-hide_banner", "-loglevel", "warning",
             *input_args, "-vf", filters, "-r", str(output_fps), "-fps_mode", "cfr",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-pix_fmt", "yuv420p", *suffix,
@@ -1407,6 +1412,9 @@ class MediaExportManager:
                     raise RuntimeError("recording path is invalid")
                 escaped = value.replace("\\", "\\\\").replace("'", "'\\''")
                 handle.write(f"file '{escaped}'\n")
+                # Clip offsets are measured on the indexed video timeline.
+                # An initial audio lead must not displace the next cut.
+                handle.write(recording_concat_timing(row))
         return path
 
     @staticmethod
