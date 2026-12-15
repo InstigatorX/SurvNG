@@ -75,6 +75,86 @@ class SceneIncidentTest(unittest.TestCase):
         self.assertEqual(self.store._scene_notification_cache_bytes, 0)
         self.assertFalse(self.store._scene_notification_cache)
 
+    def test_notification_snapshot_avoids_discarded_gallery_reads(self):
+        event = self.add(objects=[person(), person(50)])
+        detail = self.store.scene_incident(event_id=event["id"])
+        self.assertIn("evidence_images", detail)
+        with patch.object(self.store, "_scene_gallery_payload", wraps=self.store._scene_gallery_payload) as gallery:
+            payload, = self.store.list_scene_incident_notifications()
+            gallery.assert_not_called()
+        detail.pop("evidence_images")
+        detail.pop("priority_candidates")
+        self.assertEqual(payload, detail)
+
+    def test_notification_snapshot_reads_signature_and_roster_together(self):
+        event = self.add()
+        before = self.store.scene_incident(event_id=event["id"])["events"][0]["scene_media_revision"]
+        original = self.store._scene_payload
+
+        def advance_media(*args, **kwargs):
+            # Commit a media change after signature lookup but before the
+            # roster is materialized. Both reads must share a snapshot.
+            with self.store._connect() as writer:
+                writer.execute("update events set scene_media_revision=scene_media_revision+1 where id=?",
+                               (event["id"],))
+            return original(*args, **kwargs)
+
+        with patch.object(self.store, "_scene_payload", side_effect=advance_media):
+            old, = self.store.list_scene_incident_notifications()
+        self.assertEqual(old["events"][0]["scene_media_revision"], before)
+        new, = self.store.list_scene_incident_notifications()
+        self.assertEqual(new["events"][0]["scene_media_revision"], before + 1)
+
+    def test_notification_snapshot_bounds_each_read_without_losing_order(self):
+        events = [self.add(seconds=i, camera=f"camera-{i}") for i in range(18)]
+        connect = self.store._connect
+        reads = []
+
+        def tracked():
+            conn = connect()
+            statements = []
+            reads.append(statements)
+            conn.set_trace_callback(lambda sql: statements.append(sql.lower()))
+            return conn
+
+        with patch.object(self.store, "_connect", side_effect=tracked):
+            payloads = self.store.list_scene_incident_notifications(limit=17)
+        self.assertEqual([p["event_ids"] for p in payloads], [[e["id"]] for e in events[:0:-1]])
+        signatures = [sum("sum(e.evidence_revision)" in sql for sql in statements) for statements in reads]
+        self.assertEqual(sum(signatures), len(payloads))
+        self.assertLessEqual(max(signatures), 8)
+
+    def test_notification_snapshot_coalesces_merge_between_batches(self):
+        self._verify_notification_merge(retain_newest=True)
+
+    def test_notification_snapshot_coalesces_already_emitted_merge_source(self):
+        self._verify_notification_merge(retain_newest=False)
+
+    def _verify_notification_merge(self, *, retain_newest):
+        first = self.add()
+        second = self.add(seconds=30, camera="gate")
+        older = self.store.scene_incident(event_id=first["id"])
+        newer = self.store.scene_incident(event_id=second["id"])
+        target, source = (newer, older) if retain_newest else (older, newer)
+        original = self.store._scene_payload
+        merged = []
+
+        def merge_after_first_read(*args, **kwargs):
+            payload = original(*args, **kwargs)
+            if not merged:
+                merged.append(True)
+                self.store.correct_scene_incident(target["id"], target["revision"], {
+                    "operation": "merge", "incident_ids": [source["id"]],
+                    "expected_revisions": {source["id"]: source["revision"]},
+                })
+            return payload
+
+        with patch("survng.app.event_store.scenes._NOTIFICATION_READ_BATCH", 1), \
+                patch.object(self.store, "_scene_payload", side_effect=merge_after_first_read):
+            result = self.store.list_scene_incident_notifications()
+        self.assertEqual([item["id"] for item in result], [target["id"]])
+        self.assertEqual(set(result[0]["event_ids"]), {first["id"], second["id"]})
+
     def test_80913_two_people_in_roster_and_alert_separate(self):
         event=self.add(objects=[person(confidence=.941,incident_eligible=True),person(50,incident_eligible=False,incident_ineligible_reasons=["outside_incident_zone"])])
         incident=self.store.scene_incident(event_id=event["id"])
@@ -314,6 +394,9 @@ class SceneIncidentTest(unittest.TestCase):
         self.assertEqual(incident["snapshot_url"], f"/api/incidents/observations/{observation_id}/snapshot")
         self.assertEqual(incident["objects"][0]["detection_frame_width"], 640)
         self.assertTrue(incident["objects"][0]["snapshot_visible"])
+        self.assertNotIn("image", incident["objects"][0])
+        self.assertIsNot(incident["objects"][0]["box"],
+                         incident["scene_objects"][0]["observations"][0]["box"])
         self.assertIsNone(incident["object_tracking"])
         with self.store._connect() as conn:
             stored_path = conn.execute("select snapshot_path from events where id=?", (event["id"],)).fetchone()[0]

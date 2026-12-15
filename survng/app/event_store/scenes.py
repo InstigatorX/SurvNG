@@ -48,6 +48,7 @@ MAX_SCENE_EPISODE_SECONDS = 900.0
 CONTEXT_SPAN_SECONDS = 900
 LONG_CONTEXT_EPISODE = f"last_activity_epoch - start_epoch > {CONTEXT_SPAN_SECONDS}"
 SCENE_NOTIFICATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_NOTIFICATION_READ_BATCH = 4
 
 
 # Card cover choices kept in memory, one per incident listed recently.
@@ -185,15 +186,14 @@ def _scene_pixels(item):
     )
 
 
-def _scene_observation_cover(representative, observations, *, recorded_pixels=None):
+def _scene_observation_cover(representative, observations, *, recorded_pixels=None, decoded=None):
     """Return the canonical retained-observation cover, if it outranks the event."""
     if representative is None:
         return None
-    available = [
-        (row, json.loads(row["payload_json"]))
-        for row in observations
-        if row["snapshot_path"] and _display_confidence(json.loads(row["payload_json"]))
-    ]
+    if decoded is None:
+        decoded = [json.loads(row["payload_json"]) for row in observations]
+    available = [(row, item) for row, item in zip(observations, decoded, strict=True)
+                 if row["snapshot_path"] and _display_confidence(item)]
     if not available:
         return None
     # What a viewer sees on the event's own picture: detections that are on
@@ -204,7 +204,6 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
     ]
     current_pixels = max((_scene_pixels(item) for item in shown), default=0)
     if recorded_pixels is None:
-        decoded = [json.loads(row["payload_json"]) for row in observations]
         recorded_pixels = max(
             (
                 _scene_pixels(item)
@@ -238,7 +237,7 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
     return {
         "row": cover,
         "objects": [
-            {**item, "snapshot_visible": True}
+            {**deepcopy(item), "snapshot_visible": True}
             for row, item in available
             if row["snapshot_path"] == cover["snapshot_path"]
         ],
@@ -1151,6 +1150,11 @@ class EventStoreSceneMixin:
         # leave explicit read transactions (outbox replay) on their own snapshot.
         if conn.in_transaction:
             return self._build_scene_notification_payload(conn, incident_id)
+        with self._scene_notification_cache_lock:
+            return self._cached_scene_notification(conn, incident_id)
+
+    def _cached_scene_notification(self, conn, incident_id):
+        """Caller holds the cache lock and owns a committed read."""
         incident_id = self._scene_resolve(conn, incident_id)
         # Gallery media can advance an event without changing scene membership.
         # Include every member's monotonic evidence/media counters in the key.
@@ -1161,36 +1165,35 @@ class EventStoreSceneMixin:
             "left join scene_event_membership m on m.episode_id=p.id "
             "left join events e on e.id=m.event_id where i.id=? group by i.id"
         )
-        with self._scene_notification_cache_lock:
-            row = conn.execute(signature_sql, (incident_id,)).fetchone()
-            if row is None:
-                return None
-            signature = tuple(row)
-            cached = self._scene_notification_cache.get(incident_id)
-            if cached is not None and cached[0] == signature:
-                self._scene_notification_cache.move_to_end(incident_id)
-                return deepcopy(cached[1])
-            payload = self._build_scene_notification_payload(conn, incident_id)
-            current = conn.execute(signature_sql, (incident_id,)).fetchone()
-            if payload is not None and current is not None and signature == tuple(current) and signature[0] == payload["revision"]:
-                size = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-                previous = self._scene_notification_cache.pop(incident_id, None)
-                if previous is not None:
-                    self._scene_notification_cache_bytes -= previous[2]
-                if size <= SCENE_NOTIFICATION_CACHE_MAX_BYTES:
-                    self._scene_notification_cache[incident_id] = (signature, deepcopy(payload), size)
-                    self._scene_notification_cache_bytes += size
-                while (len(self._scene_notification_cache) > 256
-                       or self._scene_notification_cache_bytes > SCENE_NOTIFICATION_CACHE_MAX_BYTES):
-                    _, evicted = self._scene_notification_cache.popitem(last=False)
-                    self._scene_notification_cache_bytes -= evicted[2]
-            return payload
-
+        row = conn.execute(signature_sql, (incident_id,)).fetchone()
+        if row is None:
+            return None
+        signature = tuple(row)
+        cached = self._scene_notification_cache.get(incident_id)
+        if cached is not None and cached[0] == signature:
+            self._scene_notification_cache.move_to_end(incident_id)
+            return deepcopy(cached[1])
+        payload = self._build_scene_notification_payload(conn, incident_id)
+        # The list reader owns a fresh read transaction. Its signature
+        # and every part of the payload see the same committed revision.
+        current = row if conn.in_transaction else conn.execute(signature_sql, (incident_id,)).fetchone()
+        if payload is not None and current is not None and signature == tuple(current) and signature[0] == payload["revision"]:
+            size = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+            previous = self._scene_notification_cache.pop(incident_id, None)
+            if previous is not None:
+                self._scene_notification_cache_bytes -= previous[2]
+            if size <= SCENE_NOTIFICATION_CACHE_MAX_BYTES:
+                self._scene_notification_cache[incident_id] = (signature, deepcopy(payload), size)
+                self._scene_notification_cache_bytes += size
+            while (len(self._scene_notification_cache) > 256
+                   or self._scene_notification_cache_bytes > SCENE_NOTIFICATION_CACHE_MAX_BYTES):
+                _, evicted = self._scene_notification_cache.popitem(last=False)
+                self._scene_notification_cache_bytes -= evicted[2]
+        return payload
     def _build_scene_notification_payload(self, conn, incident_id):
-        payload = self._scene_payload(conn, incident_id)
+        payload = self._scene_payload(conn, incident_id, include_gallery=False)
         if payload is None:
             return None
-        payload.pop("evidence_images", None)
         payload.pop("priority_candidates", None)
         # Notifications carry the entire roster, with representative
         # evidence per object. The canonical detail owns per-frame history.
@@ -1213,7 +1216,7 @@ class EventStoreSceneMixin:
             "notifications_enabled": bool(a["notifications_enabled"]),
         } for a in alerts]
 
-    def _scene_payload(self, conn, incident_id):
+    def _scene_payload(self, conn, incident_id, *, include_gallery=True):
         from ..incident_presenter import _event_row, _incident_row
         incident_id = self._scene_resolve(conn,incident_id)
         incident = conn.execute(
@@ -1237,10 +1240,17 @@ class EventStoreSceneMixin:
                                     "case when o.snapshot_path!='' then " + _INCIDENT_SUBJECT_SQL + " end as cover_subject "
                                     "from scene_observations o join scene_objects s on s.id=o.object_id "
                                     "join scene_episodes p on p.id=o.episode_id where p.incident_id=? order by o.captured_epoch,o.id",(incident_id,)).fetchall()
-        observations = [row for row in observations if _display_confidence(json.loads(row["payload_json"]))]
+        visible, decoded = [], []
         grouped = {}
         for row in observations:
-            item = json.loads(row["payload_json"])
+            raw = json.loads(row["payload_json"])
+            if not _display_confidence(raw):
+                continue
+            visible.append(row)
+            decoded.append(raw)
+            # Cover selection needs the original observation, without the
+            # roster's presentation fields or synthesized image metadata.
+            item = raw.copy()
             item.update(id=row["id"],event_id=row["event_id"],camera_id=row["camera_id"],captured_at=_iso(row["captured_epoch"]),
                         object_index=row["object_index"],snapshot_available=bool(row["snapshot_path"]),recording_available=bool(row["recording_path"]))
             if not item.get("image"):
@@ -1256,6 +1266,7 @@ class EventStoreSceneMixin:
                 subject.update(confidence=float(item["confidence"]),source_event_id=row["event_id"],object_index=row["object_index"])
             if row["label_override"] or item.get("historical_track_confirmed") or (item.get("confidence_provenance") != "track_summary" and float(item.get("confidence") or 0)>=float(item.get("scene_confirmation_threshold", .45)) and int(item.get("temporal_observations") or item.get("track_observations") or 1)>=2):
                 subject["certainty"] = "observed"
+        observations = visible
         episode_by_observation = {row["id"]: row["episode_id"] for row in observations}
         for subject in grouped.values():
             subject["observation_count"]=len(subject["observations"])
@@ -1350,13 +1361,13 @@ class EventStoreSceneMixin:
             payload["summary"] = "Activity was not established from these observations."
         # Media quality is independent of alert admission. Retain the exact
         # detector images and expose a larger analyzed image as separate evidence.
-        available = [(row,json.loads(row["payload_json"])) for row in observations if row["snapshot_path"]]
+        available = [(row, item) for row, item in zip(observations, decoded, strict=True) if row["snapshot_path"]]
         if available:
             representative = next(
                 (row for row in rows if int(row["id"]) == int(payload.get("representative_event_id") or 0)),
                 rows[-1],
             )
-            selected = _scene_observation_cover(representative, observations)
+            selected = _scene_observation_cover(representative, observations, decoded=decoded)
             if selected is not None:
                 cover = selected["row"]
                 cover_event = next(row for row in rows if row["id"] == cover["event_id"])
@@ -1391,7 +1402,8 @@ class EventStoreSceneMixin:
                 decision["live_superseded_objects"] = [
                     item for item in decision["live_superseded_objects"]
                     if item.get("observation_id") in visible_ids]
-        payload["evidence_images"] = self._scene_gallery_payload(conn, incident_id)
+        if include_gallery:
+            payload["evidence_images"] = self._scene_gallery_payload(conn, incident_id)
         return payload
 
     def scene_episode_for_event(self, event_id, episode_id):
@@ -1806,8 +1818,33 @@ class EventStoreSceneMixin:
         with self._connect() as conn:
             ids=conn.execute("select i.id from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ?",
                              (*args,max(1,min(int(limit),1000)))).fetchall()
-            payloads=(self._scene_notification_payload(conn,row[0]) for row in ids)
-            return [payload for payload in payloads if payload is not None]
+        # Preserve the original list's ordering while releasing the WAL
+        # reader between small batches. An incident can change or disappear
+        # after enumeration. Never split a single incident across snapshots.
+        by_id = {}
+        event_owners = {}
+        for offset in range(0, len(ids), _NOTIFICATION_READ_BATCH):
+            # Do not pin a WAL snapshot while queued behind another list reader.
+            with self._scene_notification_cache_lock, self._connect() as conn:
+                conn.execute("begin")
+                for row in ids[offset:offset + _NOTIFICATION_READ_BATCH]:
+                    payload = self._cached_scene_notification(conn, row[0])
+                    if payload is not None:
+                        # A merge between pages can resolve two IDs to the
+                        # same incident. Refresh it in its original position.
+                        canonical = payload["id"]
+                        # The merge may also have retired an earlier ID
+                        # *after* we read it. Only remove a confirmed alias
+                        # when we have the new payload carrying its events.
+                        prior = {event_owners.get(event_id) for event_id in payload["event_ids"]}
+                        for previous in prior:
+                            if (previous and previous != canonical and previous in by_id
+                                    and self._scene_resolve(conn, previous) == canonical):
+                                del by_id[previous]
+                        by_id[canonical] = payload
+                        for event_id in payload["event_ids"]:
+                            event_owners[event_id] = canonical
+        return list(by_id.values())
 
     def _card_cover_choice(self, members, present, choose):
         """Which event represents an incident on its card, and each event's capture time.
