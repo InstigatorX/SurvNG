@@ -12,7 +12,6 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Iterable
-from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -56,6 +55,15 @@ OPEN_SEGMENT_OVERRUN_SECONDS = 5.0
 # for a late segment open. A real outage this short cannot be told apart.
 RECORDING_INDEX_HOLE_SECONDS = 1.5
 _GENERATED_STEM = re.compile(r"[0-9]{8}-[0-9]{6}\.[0-9]{6}[+-][0-9]{4}-[0-9a-f]{32}-[0-9]{9,10}")
+# A validation can outlive its indexed identity or a newer playback read.
+# Match nullable values exactly when committing a verdict or removal.
+_VALIDATION_COLUMNS = (
+    "rowid", "path", "camera_id", "source", "location_id", "size_bytes", "modified_at",
+    "start_epoch", "duration_seconds", "end_epoch", "playable", "health_error", "validated",
+    "stream_fingerprint", "fingerprint_checked", "playback_duration_seconds",
+)
+_VALIDATION_MATCH = " AND ".join(f"{column} IS ?" for column in _VALIDATION_COLUMNS)
+_NO_FINAL_JOB = "NOT EXISTS (SELECT 1 FROM recording_index_metadata WHERE key='final-index:' || recordings.path)"
 # A bounded closed-cut packet read, plus one sentinel to detect truncation.
 _CLOSED_CUT_PACKET_LIMIT = 4096
 _CLOSED_HEADER_RETRIES = 4096
@@ -1099,6 +1107,9 @@ class RecordingIndexMixin:
             except Exception:
                 self._log_index_exception("final-index", "Final recording index refresh failed")
                 complete = False
+            if not complete and self._index_stop.is_set():
+                # No retry rotation on shutdown. Leave the job intact.
+                break
             with self._index_connection() as connection:
                 # A playback suspension may have renewed this job after the
                 # probe committed. Acknowledge only the work we picked up.
@@ -1111,6 +1122,45 @@ class RecordingIndexMixin:
                            WHERE key=? AND rowid=?""", (key, job),
                     )
 
+    def _validate_queued_path(self, path: Path) -> bool:
+        # Claim before the first media read. A repeated suspension may leave
+        # every indexed field identical and still revoke this probe.
+        with self._closed_cut_writes:
+            if path in self._closed_cut_validations:
+                return False
+            self._closed_cut_validations[path] = True
+        try:
+            with self._index_connection() as connection:
+                indexed = connection.execute(
+                    f"SELECT {','.join(_VALIDATION_COLUMNS)} FROM recordings "
+                    f"WHERE path=? AND validated=0 AND {_NO_FINAL_JOB}", (str(path),),
+                ).fetchone()
+            if indexed is None:
+                return False
+            verdict = self._file_verdict(path)
+            if verdict == "confirmed_absent":
+                if self._file_verdict(path) != "confirmed_absent":
+                    return False
+                with self._closed_cut_writes:
+                    if not self._closed_cut_validations.get(path) or self._index_stop.is_set():
+                        return False
+                    with self._index_connection() as connection:
+                        connection.execute(
+                            f"DELETE FROM recordings WHERE {_VALIDATION_MATCH} AND {_NO_FINAL_JOB}",
+                            tuple(indexed),
+                        )
+                return False
+            if verdict != "present":
+                return False
+            if _GENERATED_STEM.fullmatch(path.stem):
+                if not self._recording_file_is_stable(path):
+                    return False
+                return self._validate_generated_cut(indexed["camera_id"], indexed["source"], path, indexed["rowid"])
+            return self._validate_legacy_cut(path, indexed)
+        finally:
+            with self._closed_cut_writes:
+                del self._closed_cut_validations[path]
+
     def _validate_generated_cut(self, camera_id: str, source: str, path: Path, rowid: int) -> bool:
         # A stalled cut can pass the age and stable-mtime tests.
         # Ordinary validation lacks the final job's proof of closure.
@@ -1121,21 +1171,60 @@ class RecordingIndexMixin:
                 closed = getattr(item[2], "closed_starts", None)
                 if not isinstance(closed, deque) or not any(name == path for name, _ in list(closed)):
                     return False
-        with self._closed_cut_writes:
-            if path in self._closed_cut_validations:
-                return False
-            self._closed_cut_validations[path] = True
+        return self._index_closed_recording(camera_id, source, path, validation_rowid=rowid)
+
+    def _validate_legacy_cut(self, path: Path, indexed: sqlite3.Row) -> bool:
         try:
-            return self._index_closed_recording(camera_id, source, path, validation_rowid=rowid)
-        finally:
-            with self._closed_cut_writes:
-                del self._closed_cut_validations[path]
+            before = path.stat()
+        except OSError:
+            return False
+        if not self._recording_file_is_stable(path):
+            return False
+        duration, error = self._probe_recording(path)
+        if error.startswith("probe failed: temporary") or self._index_stop.is_set():
+            return False
+        fingerprint, playback = "", None
+        if duration is None:
+            error = error or "recording validation failed"
+        else:
+            fingerprint, playback = mp4_playback_metadata(path, fresh=True)
+            if playback is not None and (not math.isfinite(playback) or playback <= 0):
+                playback = None
+        if self._file_verdict(path) != "present":
+            return False
+        try:
+            after = path.stat()
+        except OSError:
+            return False
+        if (not os.path.samestat(before, after)
+                or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            return False
+        # The file may have finished growing before this attempt. Adopt its
+        # stable identity, validation and playback metadata in a single write.
+        with self._closed_cut_writes:
+            if not self._closed_cut_validations.get(path) or self._index_stop.is_set():
+                return False
+            with self._index_connection() as connection:
+                return bool(connection.execute(
+                    f"""UPDATE recordings SET size_bytes=?, modified_at=?,
+                        duration_seconds=coalesce(?,duration_seconds), end_epoch=coalesce(start_epoch+?,end_epoch),
+                        playable=?, health_error=?, validated=1, stream_fingerprint=?,
+                        fingerprint_checked=?, playback_duration_seconds=?
+                        WHERE {_VALIDATION_MATCH} AND {_NO_FINAL_JOB}""",
+                    (after.st_size, after.st_mtime, duration, duration, not error, error,
+                     fingerprint, duration is not None, playback, *indexed),
+                ).rowcount)
 
     def _index_closed_recording(
         self, camera_id: str, source: str, path: Path, final_job: int | None = None, *, validation_rowid: int | None = None,
     ) -> bool:
         verdict = self._file_verdict(path)
         if verdict != "present":
+            if validation_rowid is not None:
+                # This queued check already saw the file. Retry conflicting
+                # observations through its guarded double-absence check.
+                return False
             if verdict == "confirmed_absent":
                 with self._lock:
                     self._missing_closed_headers.pop(path, None)
@@ -1147,19 +1236,24 @@ class RecordingIndexMixin:
         origin = first_cut_epoch(path)
         later = origin is None and _GENERATED_STEM.fullmatch(path.stem) is not None
         previous = None
-        if (origin is not None or later) and final_job is not None:
+        prior_legacy = None
+        if final_job is not None:
             # Discovery can make a provisional row before trailer completion.
             # Allow that identity to be superseded, but never an intervening
             # replacement or delete while reading packet data.
+            fields = "rowid,size_bytes,modified_at" if origin is not None or later else ",".join(_VALIDATION_COLUMNS)
             with self._index_connection() as connection:
-                previous = tuple(connection.execute(
-                    "SELECT rowid, size_bytes, modified_at FROM recordings WHERE path=?", (str(path),),
-                ).fetchone() or ())
+                prior = connection.execute(
+                    f"SELECT {fields} FROM recordings WHERE path=?", (str(path),),
+                ).fetchone()
+            previous = tuple(prior or ())
+            if origin is None and not later:
+                prior_legacy = prior
         timing: dict[str, float] = {}
         limit = max(60.0, 3 * self.segment_seconds)
         retried_header = False
+        fingerprint, video_seconds = mp4_playback_metadata(path, fresh=True)
         if origin is not None or later:
-            fingerprint, video_seconds = mp4_playback_metadata(path, fresh=True)
             if video_seconds is None or not 0 < video_seconds <= limit:
                 # A rotating backlog larger than the retry cache must not
                 # evict every first attempt before its second turn. If all
@@ -1172,8 +1266,6 @@ class RecordingIndexMixin:
                     )
                 if retried_header:
                     fingerprint, video_seconds = mp4_playback_metadata(path, fresh=True)
-        else:
-            fingerprint, video_seconds = mp4_playback_metadata(path)
         overrun = later and video_seconds is not None and video_seconds > self.segment_seconds + 0.1
         if origin is not None:
             duration, error = self._probe_recording(path, first_video=timing)
@@ -1181,12 +1273,13 @@ class RecordingIndexMixin:
             duration, error = self._probe_recording(path, first_video=timing, ordered=True)
         else:
             duration, error = self._probe_recording(path)
-        if error.startswith("probe failed: temporary"):
+        if error.startswith("probe failed: temporary") or self._index_stop.is_set():
             return False
         after = path.stat()
         if (
             self._file_verdict(path) != "present"
             or not os.path.samestat(before, after)
+            or (origin is None and not later and before.st_ctime_ns != after.st_ctime_ns)
             or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
             or (rows[0]["size_bytes"], rows[0]["modified_at"]) != (after.st_size, after.st_mtime)
         ):
@@ -1230,7 +1323,7 @@ class RecordingIndexMixin:
                            FROM recordings WHERE path=?""", (str(path),),
                     ).fetchone()
                 if current is None:
-                    if previous or validation_rowid is not None:
+                    if previous or validation_rowid is not None or self._index_stop.is_set():
                         return False
                     # A tail checkpoint may still owe an ordinary discovery.
                     return bool(self._store_recording_rows(
@@ -1266,16 +1359,26 @@ class RecordingIndexMixin:
                     if video_seconds == timing.get("decode") and timing["presentation"] <= limit:
                         video_seconds = timing["presentation"]
                     first_video = True
-                if later or first_video:
+                if later or first_video or final_job is not None:
                     row["playback_duration_seconds"] = video_seconds
                 duration = video_seconds
             row.update(duration_seconds=duration, end_epoch=row["start_epoch"] + duration)
-        if origin is None and not later:
+        if origin is None and not later and final_job is None:
             self._store_recording_rows(camera_id, source, rows)
             return True
+        if (prior_legacy is not None and row.get("playback_duration_seconds") is None
+                and prior_legacy["playback_duration_seconds"] is not None
+                and (prior_legacy["size_bytes"], prior_legacy["modified_at"]) == (after.st_size, after.st_mtime)):
+            # An inconclusive header must not separate the playback span
+            # from the fingerprint obtained in the same successful read.
+            row.update(stream_fingerprint=prior_legacy["stream_fingerprint"],
+                       fingerprint_checked=prior_legacy["fingerprint_checked"],
+                       playback_duration_seconds=prior_legacy["playback_duration_seconds"])
         # Serialize commit and publication with playback suspension. No
         # media probes or recorder lock while waiting for a database writer.
         with self._closed_cut_writes:
+            if self._index_stop.is_set():
+                return False
             if validation_rowid is None:
                 if not self._store_recording_rows(
                     camera_id, source, rows, closed_timing=first_video, final_job=final_job, previous=previous,
@@ -1287,7 +1390,7 @@ class RecordingIndexMixin:
                 return False
             if origin is not None:
                 self._cache_closed_cut(path, row["start_epoch"], row["duration_seconds"] if first_video else 0.0)
-            else:
+            elif later:
                 # Ordinary playable cuts retain the legacy fragment lookup.
                 span = row["duration_seconds"] if overrun else None
                 self._cache_closed_cut(path, row["start_epoch"], span if row["playable"] else 0.0)
@@ -1608,16 +1711,21 @@ class RecordingIndexMixin:
         fields = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
         inputs = f"VALUES ({fields})"
         job = ()
+        final_generated = False
         if final_job is not None:
             # The probe can outlive its job. Guard both INSERT and UPDATE
             # against a suspension during media reads, in the write itself.
             assert len(rows) == 1
+            final_generated = bool(_GENERATED_STEM.fullmatch(Path(rows[0]["path"]).stem))
             inputs = f"SELECT {fields} FROM recording_index_metadata WHERE rowid=? AND key=?"
             job = (final_job, "final-index:" + rows[0]["path"])
             if previous is not None:
                 if previous:
+                    # Generated cuts merge concurrent CSV corrections. Legacy
+                    # files instead require the full pre-probe snapshot.
+                    match = "rowid=? AND size_bytes=? AND modified_at=?" if final_generated else _VALIDATION_MATCH
                     inputs += (" AND EXISTS (SELECT 1 FROM recordings WHERE path=? AND camera_id=? AND source=?"
-                               " AND rowid=? AND size_bytes=? AND modified_at=?)")
+                               f" AND {match})")
                     job += (rows[0]["path"], camera_id, source, *previous)
                 else:
                     inputs += " AND NOT EXISTS (SELECT 1 FROM recordings WHERE path=?)"
@@ -1651,7 +1759,7 @@ class RecordingIndexMixin:
             # correction, including while that measurement is suspended.
             measured += " AND recordings.playback_duration_seconds = recordings.duration_seconds"
         span = "excluded.duration_seconds"
-        if final_job is not None and rows[0].get("playback_duration_seconds") is None:
+        if final_generated and rows[0].get("playback_duration_seconds") is None:
             # The correction can also win the race to this write. Clamp
             # both duration and end against its span in the same statement.
             span = "min(recordings.duration_seconds,excluded.duration_seconds)"
@@ -2186,8 +2294,8 @@ class RecordingIndexMixin:
                 ):
                     if dirty:
                         changed.add(path)
-                    # Only generated cuts have a validation worker fenced
-                    # against concurrent replacement and suspension.
+                    # Recovery is limited to generated cuts. Legacy files
+                    # still require an explicit request or historical repair.
                     if suspended and _GENERATED_STEM.fullmatch(Path(path).stem):
                         pending.append((path, size, modified))
         return [row for row in rows if row["path"] in changed]
@@ -2475,93 +2583,56 @@ class RecordingIndexMixin:
         discover_unqueued: bool = False,
     ) -> int:
         batch_limit = max(1, limit)
-        paths: list[str] = []
+        remaining: deque[str] = deque()
         with self._validation_lock:
-            while self._validation_pending and len(paths) < batch_limit:
+            while self._validation_pending and len(remaining) < batch_limit:
                 path = self._validation_pending.popleft()
                 self._validation_pending_set.discard(path)
-                paths.append(path)
-        if discover_unqueued and len(paths) < batch_limit:
-            with self._index_connection() as connection:
-                paths.extend(
-                    str(row[0])
-                    for row in connection.execute(
-                        """
-                        SELECT path FROM recordings
-                        WHERE validated = 0
-                        ORDER BY start_epoch DESC LIMIT ?
-                        """,
-                        (batch_limit - len(paths),),
-                    )
-                    if str(row[0]) not in paths
-                )
+                remaining.append(path)
         validated = 0
-        for path_value in paths:
-            if self._index_stop.is_set():
-                break
-            path = Path(path_value)
-            verdict = self._file_verdict(path)
-            if verdict == "confirmed_absent":
-                self._delete_index_paths([path_value])
-                continue
-            if verdict != "present":
-                with self._validation_lock:
-                    if path_value not in self._validation_pending_set:
-                        self._validation_pending.append(path_value)
-                        self._validation_pending_set.add(path_value)
-                continue
-            if not self._recording_file_is_stable(path):
-                # Keep the row unvalidated. The maintenance loop will retry it
-                # after FFmpeg has closed the file and written the MP4 trailer.
-                with self._validation_lock:
-                    if path_value not in self._validation_pending_set:
-                        self._validation_pending.append(path_value)
-                        self._validation_pending_set.add(path_value)
-                continue
-            if _GENERATED_STEM.fullmatch(path.stem):
-                # A validation queued before finalization may now be stale.
-                # Leave pending jobs to their durable owner. Otherwise use
-                # exactly the same video PTS, header and identity checks.
+        active = None
+        try:
+            if discover_unqueued and len(remaining) < batch_limit:
                 with self._index_connection() as connection:
-                    pending = connection.execute(
-                        """SELECT rowid, camera_id, source,
-                                  EXISTS (SELECT 1 FROM recording_index_metadata WHERE key='final-index:' || recordings.path)
-                           FROM recordings WHERE path=? AND validated=0
-                        """, (path_value,),
-                    ).fetchone()
-                if pending is not None:
-                    if not pending[3] and self._validate_generated_cut(pending[1], pending[2], path, pending[0]):
-                        validated += 1
-                    else:
-                        # Suspension may follow the final worker's commit
-                        # while its key still awaits acknowledgement.
-                        self.queue_recording_validation([{"path": path_value}])
-                continue
-            duration, error = self._probe_recording(path)
-            with self._index_connection() as connection:
-                if duration is not None:
-                    connection.execute(
-                        """
-                        UPDATE recordings
-                        SET duration_seconds = ?, end_epoch = start_epoch + ?, playable = ?, health_error = ?,
-                            validated = 1, stream_fingerprint = ?, fingerprint_checked = 1
-                        WHERE path = ?
-                        """,
-                        (
-                            duration, duration, 0 if error else 1, error,
-                            mp4_stream_fingerprint(path), str(path),
-                        ),
+                    remaining.extend(
+                        str(row[0])
+                        for row in connection.execute(
+                            """
+                            SELECT path FROM recordings
+                            WHERE validated = 0
+                            ORDER BY start_epoch DESC LIMIT ?
+                            """,
+                            (batch_limit - len(remaining),),
+                        )
+                        if str(row[0]) not in remaining
                     )
+            while remaining and not self._index_stop.is_set():
+                active = remaining.popleft()
+                if self._validate_queued_path(Path(active)):
+                    validated += 1
+                elif self._index_stop.is_set():
+                    remaining.appendleft(active)
+                    active = None
+                    break
                 else:
-                    connection.execute(
-                        "UPDATE recordings SET playable = 0, health_error = ?, validated = 1 WHERE path = ?",
-                        (error or "recording validation failed", str(path)),
-                    )
-            with self._index_connection() as connection:
-                indexed = connection.execute("SELECT * FROM recordings WHERE path = ?", (str(path),)).fetchone()
-            if indexed is not None and duration is not None and not error:
-                self.resolve_recording_playback_metadata([dict(indexed)])
-            validated += 1
+                    # A pending final job, unavailable volume or changed
+                    # identity rotates behind other work. Recheck eligibility
+                    # so a deleted row or completed verdict leaves the queue.
+                    self.queue_recording_validation([{"path": active}])
+                active = None
+        finally:
+            # Restore unattempted paths ahead of the original queue suffix.
+            # Only the path that raised goes to the global tail. Rotating
+            # within a batch can repeatedly hide healthy paths between faults.
+            if remaining or active is not None:
+                with self._validation_lock:
+                    for path in reversed(remaining):
+                        if path not in self._validation_pending_set:
+                            self._validation_pending.appendleft(path)
+                            self._validation_pending_set.add(path)
+                    if active is not None and active not in self._validation_pending_set:
+                        self._validation_pending.append(active)
+                        self._validation_pending_set.add(active)
         return validated
 
     def maintain_historical_metadata(self, limit: int = 20) -> dict[str, int]:
@@ -2636,21 +2707,20 @@ class RecordingIndexMixin:
         path_value = str(path)
         origin = first_cut_epoch(path)
         generated = _GENERATED_STEM.fullmatch(path.stem)
-        with self._closed_cut_writes if generated else nullcontext():
+        with self._closed_cut_writes:
             with self._index_connection() as connection:
                 connection.execute(
                     "UPDATE recordings SET playable = 0, health_error = ?, validated = 0 WHERE path = ?",
                     (str(error)[-500:], path_value),
                 )
-                if generated:
-                    # Move an in-flight final probe to the back of the queue
-                    # atomically with suspension. Allocate its new rowid while
-                    # the old one still exists, even for a single pending job.
-                    connection.execute(
-                        """UPDATE recording_index_metadata
-                           SET rowid=(SELECT max(rowid)+1 FROM recording_index_metadata)
-                           WHERE key=?""", ("final-index:" + path_value,),
-                    )
+                # Move an in-flight final probe to the back of the queue
+                # atomically with suspension. Allocate its new rowid while
+                # the old one still exists, even for a single pending job.
+                connection.execute(
+                    """UPDATE recording_index_metadata
+                       SET rowid=(SELECT max(rowid)+1 FROM recording_index_metadata)
+                       WHERE key=?""", ("final-index:" + path_value,),
+                )
             if path in self._closed_cut_validations:
                 self._closed_cut_validations[path] = False
             if generated:

@@ -944,6 +944,37 @@ def test_long_cut_missing_header_retries_and_keeps_an_unindexed_tail(long_cut):
     assert q.saved()["end_epoch"] == q.start + 10
 
 
+def test_long_cut_validation_stop_preserves_unindexed_fallback_job(long_cut):
+    q = long_cut
+    q.close()
+    with q.recorder._index_connection() as db:
+        db.execute("DELETE FROM recordings WHERE path=?", (str(q.path),))
+    key = "final-index:" + str(q.path)
+
+    def job():
+        with q.recorder._index_connection() as db:
+            return db.execute("SELECT rowid FROM recording_index_metadata WHERE key=?", (key,)).fetchone()
+
+    prior = job()
+    assert prior is not None
+
+    def stop(*args, **kwargs):
+        q.recorder._index_stop.set()
+        return q.result("lead")
+
+    q.probe.side_effect = stop
+    q.recorder._resume_final_index(recover=False)
+    q.probe.assert_called_once()
+    with q.recorder._index_connection() as db:
+        assert db.execute("SELECT 1 FROM recordings WHERE path=?", (str(q.path),)).fetchone() is None
+    assert job() == prior
+    q.recorder._index_stop.clear()
+    q.probe.side_effect = None
+    q.recorder._resume_final_index(recover=False)
+    assert not q.pending() and q.saved()["validated"] and q.saved()["playable"]
+    assert q.saved()["end_epoch"] == q.start + 11.992
+
+
 @pytest.mark.parametrize("owner", ["final", "validation"])
 @pytest.mark.parametrize("fault", ["lead", "truncated", "missing_header"])
 def test_long_cut_suspended_probe_requires_a_recorded_verdict(long_cut, owner, fault):
@@ -1478,6 +1509,39 @@ def test_first_cut_validation_releases_probe_on_exception(cut_probe):
     assert q.saved()["validated"] and q.saved()["playable"]
 
 
+@pytest.mark.parametrize("race", ["repeat", "terminal", "replacement", "final", "none"])
+def test_first_cut_validation_confirmed_absence_respects_newer_owner(cut_probe, race):
+    q = cut_probe
+    q.recorder.schedule_revalidation(q.path, "retry")
+    observed = []
+
+    def absent(path):
+        assert Path(path) == q.path
+        if observed:
+            if race == "repeat":
+                q.recorder.schedule_revalidation(q.path, "retry")
+            elif race == "final":
+                q.recorder._checkpoint_closed_recordings([("gate", "main", [q.path])])
+            elif race in {"terminal", "replacement"}:
+                with q.recorder._index_connection() as db:
+                    db.execute({
+                        "terminal": "UPDATE recordings SET validated=1",
+                        "replacement": "UPDATE recordings SET size_bytes=size_bytes+1",
+                    }[race])
+        observed.append(dict(q.saved()))
+        return "confirmed_absent"
+
+    with patch.object(q.recorder, "_file_verdict", side_effect=absent):
+        assert q.recorder._validate_index_batch(limit=1) == 0
+    assert len(observed) == 2 and not q.probe.called
+    if race == "none":
+        assert q.saved() is None
+    else:
+        row = q.saved()
+        assert row is not None and dict(row) == observed[1]
+    assert bool(q.recorder._validation_pending) == (race not in {"terminal", "none"})
+
+
 @pytest.mark.parametrize("race", ["changed", "deleted", "final_pending"])
 def test_first_cut_validation_does_not_republish_stale_identity(cut_probe, race):
     q = cut_probe
@@ -1502,6 +1566,26 @@ def test_first_cut_validation_does_not_republish_stale_identity(cut_probe, race)
     else:
         assert not q.saved()["validated"]
         assert q.pending() == (race == "final_pending")
+
+
+@pytest.mark.parametrize("retry", ["confirmed_absent", "present"])
+def test_first_cut_validation_disputed_presence_retains_queued_request(cut_probe, retry):
+    q = cut_probe
+    q.recorder.schedule_revalidation(q.path, "retry")
+    before = dict(q.saved())
+    with patch.object(q.recorder, "_file_verdict", side_effect=["present", "confirmed_absent"]) as verdict:
+        count = q.recorder._validate_index_batch(limit=1)
+    assert verdict.call_count == 2 and not q.probe.called
+    assert count == 0 and dict(q.saved()) == before
+    assert list(q.recorder._validation_pending) == [str(q.path)]
+    if retry == "confirmed_absent":
+        with patch.object(q.recorder, "_file_verdict", side_effect=[retry, retry]) as verdict:
+            assert q.recorder._validate_index_batch(limit=1) == 0
+        assert verdict.call_count == 2 and q.saved() is None
+    else:
+        assert q.recorder._validate_index_batch(limit=1) == 1
+        assert q.saved()["validated"] and q.saved()["playable"]
+    assert not q.recorder._validation_pending
 
 
 def test_first_cut_validation_preserves_measurement_during_retry(cut_probe):
@@ -2486,6 +2570,330 @@ def test_periodic_discovery_does_not_auto_retry_legacy_suspensions(tmp_path, cha
         row = db.execute("SELECT * FROM recordings WHERE path=?", (str(path),)).fetchone()
     assert not row["playable"] and not row["validated"] and row["health_error"] == "explicit check required"
     assert row["size_bytes"] == path.stat().st_size
+
+
+@pytest.fixture
+def legacy_probe(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    path = recorder._camera_dir("gate", "main") / "20250101-100000.mp4"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"legacy video" * 500)
+    raw = recorder._recording_rows_for_files("gate", "main", [path])
+    recorder._store_recording_rows("gate", "main", raw)
+
+    def saved():
+        with recorder._index_connection() as db:
+            row = db.execute("SELECT rowid,* FROM recordings WHERE path=?", (str(path),)).fetchone()
+        return None if row is None else dict(row)
+
+    with (
+        patch.object(recorder, "_recording_file_is_stable", return_value=True),
+        patch.object(recorder, "_probe_recording", return_value=(9.5, "")) as probe,
+        patch("survng.app.recording_process.index.mp4_playback_metadata", return_value=("fresh", 8.75)) as header,
+        patch("survng.app.recording_process.index.mp4_stream_fingerprint", return_value="fresh") as fingerprint,
+    ):
+        yield SimpleNamespace(recorder=recorder, path=path, raw=raw, saved=saved,
+                              probe=probe, header=header, fingerprint=fingerprint)
+
+
+@pytest.mark.parametrize("race", [
+    "suspend", "repeat", "terminal", "final", "deleted", "new_rowid", "new_index", "new_file", "growth", "metadata",
+    "rewrite",
+])
+def test_legacy_validation_cannot_publish_a_displaced_probe(legacy_probe, race):
+    q = legacy_probe
+    q.recorder.schedule_revalidation(q.path, "retry")
+    expected = []
+
+    def intervene(path):
+        if race in {"suspend", "repeat"}:
+            q.recorder.schedule_revalidation(path, "retry" if race == "repeat" else "new suspension")
+        elif race == "final":
+            q.recorder._checkpoint_closed_recordings([("gate", "main", [path])])
+        elif race == "new_file":
+            replacement = path.with_suffix(".new")
+            replacement.write_bytes(path.read_bytes())
+            os.utime(replacement, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))
+            replacement.replace(path)
+        elif race == "growth":
+            with path.open("ab") as stream:
+                stream.write(b"more")
+        elif race == "rewrite":
+            before = path.stat()
+            path.write_bytes(b"x" * before.st_size)
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            if path.stat().st_ctime_ns == before.st_ctime_ns:
+                pytest.skip("filesystem did not expose a changed inode timestamp")
+        else:
+            with q.recorder._index_connection() as db:
+                db.execute({
+                    "terminal": "UPDATE recordings SET validated=1,health_error='confirmed invalid'",
+                    "deleted": "DELETE FROM recordings",
+                    "new_rowid": "UPDATE recordings SET rowid=rowid+1",
+                    "new_index": "UPDATE recordings SET size_bytes=size_bytes+1",
+                    "metadata": "UPDATE recordings SET fingerprint_checked=1,stream_fingerprint='newer',"
+                                "playback_duration_seconds=8.25",
+                }[race])
+        expected.append(q.saved())
+        return 9.5, ""
+
+    q.probe.side_effect = intervene
+    count = q.recorder._validate_index_batch(limit=1)
+    assert expected == [q.saved()] and count == 0
+    pending = str(q.path) in q.recorder._validation_pending_set
+    assert pending == (race not in {"terminal", "deleted"})
+    if race in {"repeat", "suspend"}:
+        q.probe.side_effect = None
+        assert q.recorder._validate_index_batch(limit=1) == 1
+        assert q.saved()["playable"] and q.saved()["validated"]
+        assert not q.recorder._validation_pending
+
+
+def test_legacy_validation_historical_suspension_during_header_read(legacy_probe):
+    q = legacy_probe
+    before = q.saved()
+
+    def suspend(path, **kwargs):
+        q.recorder.schedule_revalidation(path, "late suspension")
+        return "stale", 8.75
+
+    q.header.side_effect = suspend
+    count = q.recorder._validate_index_batch(limit=1, discover_unqueued=True)
+    q.header.assert_called_once()
+    assert q.saved() == dict(before, playable=0, validated=0, health_error="late suspension")
+    assert count == 0 and list(q.recorder._validation_pending) == [str(q.path)]
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_legacy_validation_publishes_fresh_metadata_without_holding_index(legacy_probe, old):
+    from contextlib import contextmanager
+
+    q = legacy_probe
+    connect = q.recorder._index_connection
+    if old:
+        with connect() as db:
+            db.execute("UPDATE recordings SET fingerprint_checked=1,stream_fingerprint='old',playback_duration_seconds=1")
+    q.recorder.schedule_revalidation(q.path, "retry")
+    inside = False
+    observations = []
+
+    @contextmanager
+    def measured():
+        nonlocal inside
+        with connect() as db:
+            inside = True
+            try:
+                yield db
+            finally:
+                inside = False
+
+    def media_read(*args, **kwargs):
+        observations.append((inside, q.recorder._closed_cut_writes.locked()))
+        return ("fresh", 8.75)
+
+    q.header.side_effect = media_read
+    q.fingerprint.side_effect = lambda path: media_read(path)[0]
+    with patch.object(q.recorder, "_index_connection", side_effect=measured):
+        assert q.recorder._validate_index_batch(limit=1) == 1
+    row = q.saved()
+    assert row["validated"] and row["playable"] and not row["health_error"]
+    assert row["duration_seconds"] == 9.5 and row["end_epoch"] == row["start_epoch"] + 9.5
+    assert row["stream_fingerprint"] == "fresh" and row["playback_duration_seconds"] == 8.75
+    assert observations and all(observation == (False, False) for observation in observations)
+
+
+@pytest.mark.parametrize("state", ["unknown", "confirmed_absent", "ambiguous", "late_unknown", "temporary"])
+def test_legacy_validation_defers_uncertain_storage_and_temporary_probes(legacy_probe, state):
+    q = legacy_probe
+    q.recorder.schedule_revalidation(q.path, "retry")
+    before = q.saved()
+    verdicts = {
+        "unknown": ["unknown"],
+        "confirmed_absent": ["confirmed_absent", "confirmed_absent"],
+        "ambiguous": ["confirmed_absent", "unknown"],
+        "late_unknown": ["present", "unknown"],
+        "temporary": ["present", "present"],
+    }[state]
+    if state == "temporary":
+        q.probe.return_value = None, "probe failed: temporary timeout"
+    with patch.object(q.recorder, "_file_verdict", side_effect=verdicts):
+        assert q.recorder._validate_index_batch(limit=1) == 0
+    if state == "confirmed_absent":
+        assert q.saved() is None and not q.recorder._validation_pending
+    else:
+        assert q.saved() == before and list(q.recorder._validation_pending) == [str(q.path)]
+
+
+@pytest.mark.parametrize("duration", [None, 9.5])
+def test_legacy_validation_commits_terminal_failure_once(legacy_probe, duration):
+    q = legacy_probe
+    q.recorder.schedule_revalidation(q.path, "retry")
+    q.probe.return_value = duration, "invalid media"
+    assert q.recorder._validate_index_batch(limit=1) == 1
+    assert q.saved()["validated"] and not q.saved()["playable"] and q.saved()["health_error"] == "invalid media"
+    assert q.recorder._validate_index_batch(limit=1, discover_unqueued=True) == 0
+    q.probe.assert_called_once()
+
+
+@pytest.mark.parametrize("phase", ["probe", "ack"])
+def test_legacy_validation_final_worker_cannot_acknowledge_a_new_suspension(legacy_probe, phase):
+    q = legacy_probe
+    # Stop a legacy direct writer with no publisher journal. Its tail is
+    # checkpointed now for the maintenance worker to probe after restart.
+    process = Mock()
+    process.poll.return_value = 0
+    q.recorder._index_stop.set()
+    with patch.object(q.recorder, "_recent_hour_recording_files", return_value=[q.path]):
+        q.recorder._queue_final_index(("gate", "main"), (process, threading.Event(), threading.Thread()))
+        q.recorder._drain_final_index()
+    q.recorder._index_stop.clear()
+
+    def pending():
+        with q.recorder._index_connection() as db:
+            return db.execute("SELECT rowid FROM recording_index_metadata WHERE key=?",
+                              ("final-index:" + str(q.path),)).fetchone()
+
+    assert pending() and not q.probe.called
+    close = q.recorder._index_closed_recording
+
+    def close_and_suspend(*args):
+        if phase == "probe":
+            def suspend(path):
+                q.recorder.schedule_revalidation(path, "retry")
+                return 9.5, ""
+            q.probe.side_effect = suspend
+        complete = close(*args)
+        if phase == "ack":
+            assert complete
+            q.recorder.schedule_revalidation(q.path, "retry")
+        return complete
+
+    with patch.object(q.recorder, "_index_closed_recording", side_effect=close_and_suspend):
+        q.recorder._resume_final_index(recover=False)
+    assert pending() and not q.saved()["playable"] and q.saved()["health_error"] == "retry"
+    q.probe.side_effect = None
+    q.recorder._resume_final_index(recover=False)
+    assert not pending() and q.saved()["validated"] and q.saved()["playable"]
+    assert q.recorder._validate_index_batch(limit=1) == 0 and q.probe.call_count == 2
+
+
+def test_legacy_validation_final_worker_preserves_newer_metadata_pair(legacy_probe):
+    q = legacy_probe
+    q.recorder._checkpoint_closed_recordings([("gate", "main", [q.path])])
+    q.header.return_value = "", None
+
+    def update_metadata(path):
+        assert q.header.called
+        with q.recorder._index_connection() as db:
+            db.execute("UPDATE recordings SET fingerprint_checked=1,stream_fingerprint='newer',"
+                       "playback_duration_seconds=8.25")
+        return 9.5, ""
+
+    q.probe.side_effect = update_metadata
+    q.recorder._resume_final_index(recover=False)
+    q.probe.assert_called_once()
+    q.probe.side_effect = None
+    # A deferred retry with another inconclusive header must also keep the pair.
+    q.recorder._resume_final_index(recover=False)
+    row = q.saved()
+    assert row["validated"] and row["playable"] and row["fingerprint_checked"]
+    assert (row["stream_fingerprint"], row["playback_duration_seconds"]) == ("newer", 8.25)
+
+
+@pytest.mark.parametrize("failures", [1, 3])
+def test_legacy_validation_rotates_persistent_faults_behind_healthy_work(legacy_probe, failures):
+    q = legacy_probe
+    extra = [q.path.with_name(f"20250101-1000{i}0.mp4") for i in range(1, failures + 1)]
+    for path in extra:
+        path.write_bytes(b"next")
+    rows = q.recorder._recording_rows_for_files("gate", "main", extra)
+    q.recorder._store_recording_rows("gate", "main", rows)
+    paths = [q.path, *extra]
+    q.recorder.queue_recording_validation([{"path": str(path)} for path in paths])
+
+    def probe(path):
+        if path != paths[-1]:
+            raise OSError("persistent fault")
+        return 9.5, ""
+
+    q.probe.side_effect = probe
+    for _ in range(failures):
+        with pytest.raises(OSError, match="persistent fault"):
+            q.recorder._validate_index_batch(limit=len(paths))
+    assert q.recorder._validate_index_batch(limit=1) == 1
+    assert [call.args[0] for call in q.probe.call_args_list] == paths
+    assert list(q.recorder._validation_pending) == [str(path) for path in paths[:-1]]
+
+
+def test_legacy_validation_historical_lookup_failure_keeps_requested_work(legacy_probe):
+    q = legacy_probe
+    second = q.path.with_name("20250101-100010.mp4")
+    second.write_bytes(b"next")
+    rows = q.recorder._recording_rows_for_files("gate", "main", [second])
+    q.recorder._store_recording_rows("gate", "main", rows)
+    q.recorder.queue_recording_validation(q.raw + rows)
+    with (
+        patch.object(q.recorder, "_index_connection", side_effect=OSError("index unavailable")),
+        pytest.raises(OSError, match="index unavailable"),
+    ):
+        q.recorder._validate_index_batch(limit=3, discover_unqueued=True)
+    assert list(q.recorder._validation_pending) == [str(q.path), str(second)]
+    assert q.recorder._validate_index_batch(limit=2) == 2
+
+
+@pytest.mark.parametrize("limit", [2, 20])
+def test_legacy_validation_exception_rotates_across_batch_boundary(legacy_probe, limit):
+    q = legacy_probe
+    extra = [q.path.with_name(f"20250101-1000{i:02d}.mp4") for i in range(1, limit + 1)]
+    for path in extra:
+        path.write_bytes(b"next")
+    rows = q.recorder._recording_rows_for_files("gate", "main", extra)
+    q.recorder._store_recording_rows("gate", "main", rows)
+    paths = [q.path, *extra]
+    q.recorder.queue_recording_validation([{"path": str(path)} for path in paths])
+
+    def probe(path):
+        if path in (paths[0], paths[-1]):
+            raise OSError("persistent fault")
+        return 9.5, ""
+
+    q.probe.side_effect = probe
+    for _ in range(2):
+        with pytest.raises(OSError, match="persistent fault"):
+            q.recorder._validate_index_batch(limit=limit)
+    assert [call.args[0] for call in q.probe.call_args_list] == paths
+    assert list(q.recorder._validation_pending) == [str(paths[0]), str(paths[-1])]
+
+
+@pytest.mark.parametrize("interrupt", ["stop", "exception"])
+def test_legacy_validation_keeps_interrupted_probe_and_batch_tail(legacy_probe, interrupt):
+    q = legacy_probe
+    second = q.path.with_name("20250101-100010.mp4")
+    second.write_bytes(b"next")
+    rows = q.recorder._recording_rows_for_files("gate", "main", [second])
+    q.recorder._store_recording_rows("gate", "main", rows)
+    q.recorder.queue_recording_validation(q.raw + rows)
+    before = q.saved()
+
+    def pause(path):
+        if interrupt == "exception":
+            raise OSError("interrupted")
+        q.recorder._index_stop.set()
+        return 9.5, ""
+
+    q.probe.side_effect = pause
+    if interrupt == "exception":
+        with pytest.raises(OSError, match="interrupted"):
+            q.recorder._validate_index_batch(limit=2)
+    else:
+        assert q.recorder._validate_index_batch(limit=2) == 0
+    assert q.saved() == before
+    expected = [str(q.path), str(second)]
+    assert list(q.recorder._validation_pending) == (expected[::-1] if interrupt == "exception" else expected)
+    q.recorder._index_stop.clear()
+    q.probe.side_effect = None
+    assert q.recorder._validate_index_batch(limit=2) == 2
+    assert not q.recorder._validation_pending
 
 
 def _staged_timing_backlog(tmp_path, count):
