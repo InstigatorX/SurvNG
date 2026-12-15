@@ -2538,10 +2538,32 @@ class SemanticCacheWindowTest(unittest.TestCase):
             )
         with patch.object(self.index, "_build_vector_cache_locked") as single:
             self.assertEqual(self._ranked(), expected)
-            self.index.warm_search_cache(self.identity)
+            self.assertEqual(self.index.search_cache_status()["state"], "cold")
+            # The backfill thread can have exited already. The next
+            # ordinary search must be able to recover without a manual warm.
+            self.assertEqual(self._ranked(), expected)
             single.assert_not_called()
+        self.assertEqual(self.index.search_cache_status()["state"], "ready")
         self.assertEqual(self.index.search_cache_status()["last_build"]["reason"], "signature")
         self.assertEqual(self._ranked(), expected)
+
+    def test_large_cache_can_be_warmed_after_shrinking_to_one_row(self) -> None:
+        self._enable_stamps()
+        with sqlite3.connect(self.database_path) as other:
+            other.executemany(
+                "insert into semantic_embeddings("
+                "id,event_id,camera_id,captured_at,source_kind,source_key,implementation,"
+                "model_fingerprint,preprocessing_fingerprint,embedding_size,embedding_blob,created_at) "
+                "select ?,event_id,camera_id,captured_at,source_kind,?,implementation,"
+                "model_fingerprint,preprocessing_fingerprint,embedding_size,embedding_blob,created_at "
+                "from semantic_embeddings where id=512",
+                [(i * 512, f"source-{i}") for i in range(10, 19)],
+            )
+        self.index.warm_search_cache(self.identity)
+        with sqlite3.connect(self.database_path) as other:
+            other.execute("delete from semantic_embeddings where id!=512")
+        self.index.warm_search_cache(self.identity)
+        self._assert_cache_holds(self.index._vector_cache, [512])
 
     def test_older_inserts_cannot_keep_the_generation_scan_open(self) -> None:
         self._enable_stamps()

@@ -456,6 +456,7 @@ class SemanticIndex:
         self._cache_lock = threading.RLock()
         self._vector_cache: _SemanticVectorCache | None = None
         self._warming = False
+        self._pending_warm: str | None = None
         self._cache_build_counts: dict[str, int] = {}
         self._vector_cache_disabled_until = 0.0
         # The window that failed to load; a quarantine holds off only it.
@@ -1178,7 +1179,7 @@ class SemanticIndex:
         """
         cache = self._vector_cache
         if cache is None:
-            return "cold"
+            return "signature" if self._pending_warm == identity.generation else "cold"
         if cache.generation != identity.generation or cache.dimensions != identity.dimensions:
             return "generation"
         if cache.force_rebuild:
@@ -1211,6 +1212,7 @@ class SemanticIndex:
         identity: SemanticModelIdentity,
         *,
         should_stop: Callable[[], bool] | None = None,
+        small_warm: bool = False,
     ) -> _SemanticVectorCache | None:
         # A foreground search racing a warm scores its own snapshot
         # directly. It must neither wait for nor duplicate the private build.
@@ -1221,13 +1223,17 @@ class SemanticIndex:
         try:
             cache = self._vector_cache
             if (
-                self._tracked_vectors and cache is not None and cache.generation == identity.generation
+                not small_warm and self._tracked_vectors and cache is not None and cache.generation == identity.generation
                 and cache.revisions is not None and cache.signature[0] > self.WARM_SINGLE_SNAPSHOT_ROWS
             ):
                 # Stamps cover all generations. A burst of unrelated writes
                 # must not force a full locked rebuild for a foreground search.
                 dirty = cache.revisions.changed(changes.revisions(connection))
                 if len(dirty) * changes.BLOCK_ROWS > self.VECTOR_CACHE_MAX_DELTA_ROWS:
+                    # The backfill thread can have exited. Drop the stale
+                    # matrix now and recover before the next search snapshot.
+                    self._vector_cache = None
+                    self._pending_warm = identity.generation
                     return None
             signature = self._generation_signature(connection, identity)
             signature_ms = (time.perf_counter() - started) * 1000
@@ -1240,6 +1246,7 @@ class SemanticIndex:
                 self._vector_cache = None
                 cache = self._build_vector_cache_locked(connection, identity, signature, window_days, should_stop)
                 cache.build_reason = reason
+                self._pending_warm = None
                 cache.build_ms["signature_ms"] = round(signature_ms, 3)
                 self._cache_build_counts[reason] = self._cache_build_counts.get(reason, 0) + 1
         except (MemoryError, sqlite3.Error) as exc:
@@ -1311,7 +1318,7 @@ class SemanticIndex:
                             (*generation, self.WARM_SINGLE_SNAPSHOT_ROWS),
                         ).fetchone()
                     ):
-                        self._vector_cache_locked(connection, identity, should_stop=should_stop)
+                        self._vector_cache_locked(connection, identity, should_stop=should_stop, small_warm=True)
                         return
                     self._warming = incremental = True
                     reason = self._rebuild_reason_locked(connection, identity, window, None)
@@ -1485,6 +1492,7 @@ class SemanticIndex:
                 },
             )
             self._cache_build_counts[reason] = self._cache_build_counts.get(reason, 0) + 1
+            self._pending_warm = None
             self._vector_cache_error = ""
 
     def search_cache_status(
@@ -1643,6 +1651,10 @@ class SemanticIndex:
         )
         # Not kept: a rebuild during a long database read must free the old arrays.
         del current
+        if not skip_cache and self._pending_warm == identity.generation:
+            # warm_search_cache serializes publication and coalesces concurrent
+            # requests. Never hold the scoring snapshot during segmented reads.
+            self.warm_search_cache(identity, should_stop=getattr(self._thread_stop, "check", None))
         with self._connect() as connection, contextlib.ExitStack() as cache_held:
             # Hold the cache lock from before the snapshot's first read, so the
             # cache is never refreshed from a snapshot older than writes it has
