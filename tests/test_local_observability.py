@@ -171,6 +171,10 @@ def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
         "accepting": True,
         "security_active": 1,
         "optional_active": 0,
+        "optional_object_queue": {
+            "waiting": 1, "queued": 23, "expired": 2, "overflow": 3,
+            "cancelled": 4, "fenced": 5, "priority_deferred": 6, "error": secret,
+        },
         "private": secret,
         "classes": {
             "tracking": {
@@ -212,6 +216,10 @@ def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
 
     assert detector["device_gate"]["accepting"] is True
     assert detector["device_gate"]["security_active"] == 1
+    assert detector["device_gate"]["optional_object_queue"] == {
+        "waiting": 1, "queued": 23, "expired": 2, "overflow": 3,
+        "cancelled": 4, "fenced": 5, "priority_deferred": 6,
+    }
     assert detector["device_gate"]["classes"] == {
         "tracking": {
             "admitted": 40,

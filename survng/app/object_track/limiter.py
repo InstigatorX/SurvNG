@@ -28,35 +28,41 @@ class AdaptiveTrackingLimiter:
         self._burst_admissions = 0
         self._burst_denials = 0
 
-    def _limit(self) -> int:
-        if not self.burst_enabled or self.burst_limit <= self.baseline:
-            return self.baseline
-        healthy = False
+    def _burst_healthy(self) -> bool:
         try:
-            healthy = self.burst_guard is None or bool(self.burst_guard())
+            return self.burst_guard is None or bool(self.burst_guard())
         except Exception:
             LOGGER.exception("tracking burst capacity guard failed")
-        if not healthy:
-            self._burst_denials += 1
-            return self.baseline
-        return self.burst_limit
+            return False
 
     def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
-        with self._condition:
-            while True:
-                limit = self._limit()
-                if self._active < limit:
+        healthy: bool | None = None
+        while True:
+            with self._condition:
+                if self._active < self.baseline:
                     self._active += 1
-                    if self._active > self.baseline:
-                        self._burst_admissions += 1
                     return True
-                if not blocking:
-                    return False
-                remaining = None if deadline is None else deadline - time.monotonic()
-                if remaining is not None and remaining <= 0:
-                    return False
-                self._condition.wait(timeout=remaining)
+                burst_available = self.burst_enabled and self._active < self.burst_limit
+                if burst_available and healthy:
+                    self._active += 1
+                    self._burst_admissions += 1
+                    return True
+                if not burst_available or healthy is False:
+                    if burst_available:
+                        self._burst_denials += 1
+                    if not blocking:
+                        return False
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        return False
+                    if not self._condition.wait(timeout=remaining):
+                        return False
+                    healthy = None
+                    continue
+            # A release or competing acquisition may change capacity while
+            # health is sampled. Recheck both limits before using this result.
+            healthy = self._burst_healthy()
 
     def release(self) -> None:
         with self._condition:

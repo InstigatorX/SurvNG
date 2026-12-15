@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 
 from survng.app.config import CameraConfig, ObjectTrackingConfig
 from survng.app.object_tracking import ObjectTrackingSession
@@ -528,3 +529,213 @@ def test_recorded_window_reports_boundary_even_without_detected_objects():
     assert updates[-1]["state"] == "interrupted"
     assert updates[-1]["completion_reason"] == "recorder_epoch_changed"
     assert updates[-1]["analyzed_through"] is None
+
+
+def test_activity_baseline_is_prepared_once_and_survives_capture_buffer_reuse():
+    from survng.app.scene_activity_evidence import frame_is_monochrome
+
+    def provider(start, end, seed, frame):
+        # One mutable buffer for the whole stream. The baseline advances from
+        # t=1 to t=11 before this local change is seen at t=12.
+        if start >= 12:
+            frame[10:80, 10:40] = 230
+        return [(seed + start, frame)]
+
+    with patch(
+        "survng.app.scene_activity_evidence.frame_is_monochrome", wraps=frame_is_monochrome,
+    ) as measured:
+        updates, _, seed = run_session(provider, fps=1, seconds=12, cap=1)
+    witnesses = [witness for update in updates for sample in update["scene_samples"]
+                 for witness in sample["metadata"]["activity_witnesses"]]
+    assert [(item["from_epoch"], item["to_epoch"]) for item in witnesses] == [(seed + 11, seed + 12)]
+    assert measured.call_count == updates[-1]["frames_processed"] == 12
+
+
+def test_tracking_comparisons_preserve_native_size_and_separate_sources():
+    from pathlib import Path
+    from survng.app.video_frames import DecodedVideoFrame, VideoFrameReference
+
+    def provider(start, end, seed, frame):
+        # Both sizes produce the same 320x320 thumbnail.
+        width = 400 if start == 1 else 800
+        image = np.zeros((width, width, 3), np.uint8)
+        if start in (2, 4):
+            image[10:80, 10:40] = 230
+        if start < 3:
+            return [(seed + start, image)]
+        ref = VideoFrameReference(Path("main.mp4"), start, int(start), start, 1, 1, seed + start)
+        return [DecodedVideoFrame(seed + start, image, ref)]
+
+    updates, _, seed = run_session(provider, fps=1, seconds=4, cap=1)
+    current = [update["scene_samples"][-1] for update in updates if update["scene_samples"]]
+    assert [item["metadata"]["frame_width"] for item in current] == [400, 800, 800, 800]
+    assert [item["metadata"]["source"] for item in current] == ["tracking"] * 2 + ["recorded_main"] * 2
+    assert all(not item["metadata"]["activity_witnesses"] for item in current[:3])
+    [witness] = current[-1]["metadata"]["activity_witnesses"]
+    assert witness["from_epoch"] == seed + 3
+    assert witness["to_epoch"] == seed + 4
+    assert witness["from_sample_id"] == current[2]["id"]
+    assert current[2]["metadata"]["frame_timestamp_exact"]
+
+
+def test_tracking_uses_one_summary_snapshot_per_persisted_frame():
+    from survng.app.object_track.sparse_identity import SparseIdentityObjectTracker
+
+    original = SparseIdentityObjectTracker.summaries
+    with patch.object(SparseIdentityObjectTracker, "summaries", autospec=True, side_effect=original) as snapshots:
+        updates, _, seed = run_session(frames_at([1, 2, 3]), fps=1, seconds=3)
+    assert updates[-1]["frames_processed"] == 3
+    assert updates[-1]["tracks"][0]["observations"] == 4
+    # Check the interior frame, distinct from seed and finalization.
+    assert sum(call.args[1] == seed + 2 for call in snapshots.call_args_list) == 1
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_expired_or_superseded_session_drops_pending_frame_before_dispatch(live):
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+    from survng.app.config import DetectorConfig
+    from survng.app.inference import InferenceSupervisor
+
+    for cancellation in ("stop", "deadline"):
+        supervisor = InferenceSupervisor(DetectorConfig(enabled=False, object_worker_count=2))
+        worker = supervisor._object_workers[1]
+        worker.request = Mock(return_value=[detection()])
+        supervisor._optional_object_workers.add(worker)
+        session_ref = []
+
+        def remember(session, _payload):
+            session_ref[:] = [session]
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(
+                run_session, frames_at([] if live else [0.5]),
+                detector=supervisor, on_update=remember,
+                live_provider=(lambda seed, frame: (frame, seed + 0.5, 1)) if live else None,
+            )
+            deadline = time.monotonic() + 1
+            while not supervisor.workload_status()["optional_object_queue"]["waiting"]:
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+            if cancellation == "stop":
+                session_ref[0].request_stop()
+            else:
+                session_ref[0]._deadline = time.monotonic() - 1
+            with supervisor._device_condition:
+                supervisor._optional_object_workers.remove(worker)
+                supervisor._device_condition.notify_all()
+            updates, _, seed = job.result(timeout=2)
+        supervisor.stop()
+        worker.request.assert_not_called()
+        assert updates[-1]["state"] == "interrupted"
+        assert updates[-1]["frames_processed"] == 0
+        assert datetime.fromisoformat(updates[-1]["analyzed_through"]).timestamp() == seed
+        assert updates[-1]["completion_reason"] == (
+            "session_stopped" if cancellation == "stop" else "processing_budget_exhausted"
+        )
+
+
+@pytest.mark.parametrize("interrupt", ["stop", "deadline"])
+def test_tracking_drains_inflight_reply_and_preserves_work_completed_at_deadline(interrupt):
+    from unittest.mock import Mock
+    from survng.app.config import DetectorConfig
+    from survng.app.inference import InferenceSupervisor
+
+    supervisor = InferenceSupervisor(DetectorConfig(enabled=False, object_worker_count=2))
+    worker = supervisor._object_workers[1]
+    session_ref = []
+
+    def remember(session, _payload):
+        session_ref[:] = [session]
+
+    def poll(_timeout):
+        if interrupt == "stop":
+            session_ref[0].request_stop()
+        else:
+            session_ref[0]._deadline = time.monotonic() - 1
+        return True
+
+    connection = Mock()
+    connection.poll.side_effect = poll
+    connection.recv.side_effect = lambda: {
+        "id": connection.send.call_args.args[0]["id"], "ok": True, "result": [detection()],
+    }
+    try:
+        with (
+            patch.object(worker, "_connection", connection),
+            patch.object(worker, "_ensure_worker_locked", return_value=True),
+            patch.object(worker, "_write_frame_locked", return_value={}),
+        ):
+            updates, _, seed = run_session(frames_at([0.5, 1]), detector=supervisor, on_update=remember)
+        connection.send.assert_called_once()
+        connection.recv.assert_called_once()
+        assert worker.pending_requests() == 0
+        assert supervisor.workload_status()["optional_active"] == 0
+        result = updates[-1]
+        assert result["state"] == "interrupted"
+        assert result["frames_processed"] == int(interrupt == "deadline")
+        assert datetime.fromisoformat(result["analyzed_through"]).timestamp() == (
+            seed if interrupt == "stop" else seed + 0.5
+        )
+        assert result["completion_reason"] == (
+            "session_stopped" if interrupt == "stop" else "processing_budget_exhausted"
+        )
+    finally:
+        supervisor.stop()
+
+
+def test_stopping_during_tracked_cover_admission_cancels_verification():
+    from unittest.mock import Mock
+    from survng.app.evidence_work import check_evidence_cancellation
+
+    def verify(*args, **kwargs):
+        session.request_stop()
+        check_evidence_cancellation()
+        dispatched.append(True)
+        return [detection()]
+
+    dispatched = []
+    session = ObjectTrackingSession(
+        camera=CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main"),
+        config=ObjectTrackingConfig(), detector=SimpleNamespace(detect=verify),
+        frame_provider=lambda: None, update_event=Mock(), publisher=None,
+        limiter=threading.BoundedSemaphore(1), snapshot_writer=Mock(), cover_promoter=Mock(),
+        cover_frame_provider=lambda *_: np.full((100, 100, 3), 127, dtype=np.uint8),
+    )
+    session._frame_width = session._frame_height = 100
+    session._cover_baseline = SimpleNamespace(
+        captured_at=100, fully_framed=False, subject_area_ratio=0.01, quality_score=0.5,
+    )
+    session._cover_candidate = SimpleNamespace(
+        captured_at=102, subject_area_ratio=0.3, edge_clearance_ratio=0.1,
+        quality_score=0.7, frame_reference=SimpleNamespace(exact=True),
+        tracked_objects=[dict(detection(), track_id=1)], primary_track_id=1,
+    )
+    session._promote_cover_candidate(1)
+    assert not dispatched
+    assert session._cover_promotion["cover_promotion_result"] == "cancelled"
+    session.cover_promoter.assert_not_called()
+
+
+def test_inference_wait_combines_cancellation_without_changing_outer_priority():
+    from survng.app.evidence_work import (
+        cancellable_evidence_work,
+        cancellable_inference_wait,
+        evidence_cancelled,
+        inference_source,
+        optional_evidence_work_active,
+    )
+
+    session_stopped, outer_stop = threading.Event(), threading.Event()
+    with cancellable_evidence_work(outer_stop.is_set, source="outer"):
+        with cancellable_inference_wait(session_stopped.is_set):
+            assert optional_evidence_work_active()
+            assert inference_source() == "outer"
+            assert not evidence_cancelled()
+            outer_stop.set()
+            assert evidence_cancelled()
+            outer_stop.clear()
+            session_stopped.set()
+            assert evidence_cancelled()
+            # A just-completed dispatch must leave the scope successfully.
+        assert not evidence_cancelled()
