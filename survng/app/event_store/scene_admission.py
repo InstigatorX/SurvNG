@@ -165,7 +165,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 source=source, status=batch.get("status", "complete"),
                 observations=[] if batch.get("status") == "failed" else observations,
                 metadata={"legacy_event_id": row["id"], "analysis_unknown": source in {"legacy", "event_notice"}, **metadata},
-                recording_path=row.get("recording_path") or "",
+                recording_path=row.get("recording_path") or "", recording_event_id=row["id"],
             )
             self._link_scene_acquisition(conn, sample_id=sample_id, event_id=row["id"])
             samples.append(sample)
@@ -183,7 +183,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                     conn, sample_id=variant_id, camera_id=row["camera_id"], captured_epoch=captured,
                     source=source, status="complete", observations=additional,
                     metadata={"source":source,"analysis_of_sample_id":sample_id},
-                    recording_path=row.get("recording_path") or "",
+                    recording_path=row.get("recording_path") or "", recording_event_id=row["id"],
                 )
                 self._link_scene_acquisition(conn, sample_id=variant_id, event_id=row["id"])
                 samples.append(variant)

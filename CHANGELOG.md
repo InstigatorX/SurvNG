@@ -9,6 +9,10 @@
   and panorama cameras already allowed. Panning stops at the picture's edges.
   The zoom is off while AI, track or depth overlays are shown so their boxes
   line up.
+- Refining an incident's detections or cover no longer drops the recording
+  link from its acquired evidence. A link dropped this way is restored when
+  that incident is next updated. Incidents that are never updated again keep
+  the gap.
 
 ## SurvNG v3.0
 
