@@ -231,3 +231,41 @@ jobs:
         run: npm --prefix frontend run build
       - name: Run frontend browser tests
         run: node frontend/tests/run-tests.mjs browser --offline
+
+  homekit-worker:
+    # Builds the HomeKit worker the way an install does (pinned HAP-NodeJS
+    # source, locked packages, Node 24) and runs its tests, including the ones
+    # that encode and decode real media with FFmpeg.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: homekit-worker/package-lock.json
+      # The frontend-browser job saves this cache; this job only reads it.
+      - name: Restore FFmpeg package cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/apt-archives
+          key: apt-ffmpeg-ubuntu-24.04-${{ github.run_id }}
+          restore-keys: apt-ffmpeg-ubuntu-24.04-
+      - name: Install FFmpeg
+        run: |
+          mkdir -p ~/apt-archives/partial
+          # See the frontend-browser job for why these sources are removed.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* /etc/apt/sources.list.d/azure-cli.*
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends -o Dir::Cache::Archives="$HOME/apt-archives" ffmpeg
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
+      - name: Build the HomeKit worker
+        run: python homekit-worker/scripts/bootstrap.py
+      - name: Run HomeKit worker tests
+        env:
+          HKSV_MEDIA_TESTS: "1"
+        run: npm --prefix homekit-worker/.releases/current test
