@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
 from collections.abc import Iterable
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ import numpy as np
 
 from ..schema_bootstrap import schema_bootstrap
 from ..schema_migrations import migrate_schema, preflight_owner_schema
+from . import crop_files, crop_schema
 from .groups import drop_empty_groups, ensure_group_schema, recompute_group
 from .pipeline import CapturedFace, CaptureResult
 
@@ -129,23 +132,46 @@ class FaceCaptureStore:
     DATABASE_NAME = "face-captures.sqlite3"
 
     def __init__(self, database_dir: Path) -> None:
-        self.path = Path(database_dir) / self.DATABASE_NAME
-        self.crop_dir = Path(database_dir) / "face-captures"
+        self.path = Path(database_dir).resolve() / self.DATABASE_NAME
+        self.crop_dir = self.path.parent / "face-captures"
         self._lock = threading.Lock()
+        self._last_cleanup_warning: float | None = None
         # The reset counter last seen (see take_dependents_reset).
         self._resets_seen: int | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with schema_bootstrap(self.path), self._connect() as connection:
+        with schema_bootstrap(self.path), self._connect(create=True) as connection:
             preflight_owner_schema(connection, "face")
             connection.execute("pragma journal_mode = wal")
             connection.executescript(SCHEMA)
             ensure_group_schema(connection)
             migrate_schema(connection, "face")
+            for statement in crop_schema.CREATE_INDEXES:
+                connection.execute(statement)
+        self.retry_crop_deletions()
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=10.0, factory=ClosingConnection)
+    def _connect(self, *, create: bool = False) -> sqlite3.Connection:
+        mode = "rwc" if create else "rw"
+        connection = sqlite3.connect(self.path.as_uri() + "?mode=" + mode, uri=True, timeout=10.0,
+                                     factory=ClosingConnection)
         connection.row_factory = sqlite3.Row
         return connection
+
+    def retry_crop_deletions(self, *, fresh_only: bool = False) -> int:
+        """Retry committed cleanup independently of capture and identity hand-off."""
+        try:
+            with self._lock, self._connect() as connection:
+                removed, deferred = crop_files.retry(connection, self.crop_dir, fresh_only=fresh_only)
+        except (OSError, sqlite3.Error) as error:
+            removed, warning = 0, type(error).__name__
+        else:
+            if not deferred:
+                return removed
+            warning = f"{deferred} file(s) busy, unavailable or unverified"
+        now = time.monotonic()
+        if self._last_cleanup_warning is None or now - self._last_cleanup_warning >= 300:
+            LOGGER.warning("Face crop cleanup deferred (%s)", warning)
+            self._last_cleanup_warning = now
+        return removed
 
     def attempts(self, event_ids: Iterable[int]) -> dict[int, tuple[str, int, int]]:
         """event id -> (state, attempts, capture version) for events seen before."""
@@ -191,45 +217,43 @@ class FaceCaptureStore:
         ``covered_by``: the visit's events whose decoded moments this capture skipped.
         """
         now = datetime.now(timezone.utc).isoformat()
-        written: list[tuple[CapturedFace, str]] = []
+        written: list[tuple[CapturedFace, str, str]] = []
         day = datetime.fromtimestamp(event_epoch, timezone.utc).strftime("%Y-%m-%d")
-        folder = self.crop_dir / camera_id / day
-        # Names unique to this capture: a rerun never overwrites the crops the
-        # event's current rows point at, so a failed rerun leaves them intact.
-        stamp = time.time_ns()
-        attempted: list[Path] = []
+        directory = crop_files.folder(self.crop_dir, camera_id, day, create=True) if result.faces else nullcontext()
         try:
-            for index, face in enumerate(result.faces):
-                folder.mkdir(parents=True, exist_ok=True)
-                path = folder / f"{event_id}-{stamp}-{index}.jpg"
-                attempted.append(path)
-                if not cv2.imwrite(str(path), face.crop, [cv2.IMWRITE_JPEG_QUALITY, CROP_JPEG_QUALITY]):
-                    raise OSError(f"could not write {path}")
-                written.append((face, str(path)))
-            old = self._replace_faces(
-                event_id=event_id, camera_id=camera_id, event_epoch=event_epoch, result=result,
-                embedding_model=embedding_model, seconds=seconds, written=written, now=now,
-                covered_by=sorted({int(i) for i in covered_by if int(i) != int(event_id)}),
-            )
-        except BaseException:
-            # Any failure (a cv2.error on a bad crop too): no row points at
-            # these crops, so nothing would ever remove them otherwise.
-            for path in attempted:
-                path.unlink(missing_ok=True)
+            # Keep the same WAL connection through staging and publication so
+            # closing the last writer cannot checkpoint between the two.
+            with self._connect() as connection:
+                with directory as folder:
+                    if folder is not None:
+                        for face in result.faces:
+                            ok, jpeg = cv2.imencode(".jpg", face.crop, [cv2.IMWRITE_JPEG_QUALITY, CROP_JPEG_QUALITY])
+                            if not ok:
+                                raise OSError("could not encode face crop")
+                            path, witness = crop_files.stage(connection, folder, event_id, jpeg.tobytes())
+                            written.append((face, path, witness))
+                        os.fsync(folder.fd)
+                    retired = self._replace_faces(
+                        connection=connection, folder=folder, event_id=event_id, camera_id=camera_id,
+                        event_epoch=event_epoch, result=result, embedding_model=embedding_model,
+                        seconds=seconds, written=written, now=now,
+                        covered_by=sorted({int(i) for i in covered_by if int(i) != int(event_id)}),
+                    )
+                if retired:
+                    self.retry_crop_deletions(fresh_only=True)
+        except Exception:
+            self.retry_crop_deletions()
             raise
-        kept = {path for _, path in written}
-        for path in old:
-            if path not in kept:
-                Path(path).unlink(missing_ok=True)
         return len(written)
 
     def _replace_faces(
-        self, *, event_id, camera_id, event_epoch, result, embedding_model, seconds, written, now, covered_by=(),
-    ) -> list[str]:
-        """Swap the event's rows for ``written`` in one transaction; the replaced crop paths."""
-        with self._lock, self._connect() as connection:
-            old = [row[0] for row in connection.execute(
-                "select crop_path from face_captures where event_id = ?", (event_id,))]
+        self, *, connection, folder, event_id, camera_id, event_epoch, result, embedding_model, seconds,
+        written, now, covered_by=(),
+    ) -> int:
+        """Swap the event's faces and transfer crop ownership in one transaction."""
+        with self._lock:
+            connection.execute("begin immediate")
+            retired = crop_files.retire(connection, [event_id])
             old_groups = _groups_of(connection, "event_id = ?", (event_id,))
             connection.execute("delete from face_captures where event_id = ?", (event_id,))
             for group_id in old_groups:
@@ -239,19 +263,21 @@ class FaceCaptureStore:
             connection.executemany(
                 "insert into face_captures (event_id, camera_id, track, offset_seconds, captured_epoch, box_json,"
                 " landmarks_json, detector, confidence, norm, embedding, embedding_model, crop_path,"
-                " capture_version, created_at, frame_width, frame_height)"
-                " values (?, ?, ?, ?, ?, ?, ?, 'yunet', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " capture_version, created_at, frame_width, frame_height, crop_witness)"
+                " values (?, ?, ?, ?, ?, ?, ?, 'yunet', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
                         event_id, camera_id, face.track, face.offset, event_epoch + face.offset,
                         json.dumps(list(face.box)), json.dumps(face.landmarks), face.confidence, face.norm,
                         np.asarray(face.embedding, dtype=np.float32).tobytes(), embedding_model, path,
                         CAPTURE_VERSION, now,
-                        *(face.frame_size or (None, None)),
+                        *(face.frame_size or (None, None)), witness,
                     )
-                    for face, path in written
+                    for face, path, witness in written
                 ],
             )
+            for _, path, witness in written:
+                crop_files.publish(connection, folder, path, witness)
             previous = sorted(round(float(row[0]), 3) for row in connection.execute(
                 "select epoch from face_capture_moments where event_id = ?", (event_id,)))
             current = sorted(round(event_epoch + float(moment), 3) for moment in result.decoded_moments)
@@ -280,7 +306,8 @@ class FaceCaptureStore:
                 connection, event_id=event_id, camera_id=camera_id, event_epoch=event_epoch, state="done",
                 faces=len(written), result=result, seconds=seconds, error="; ".join(result.errors)[:500], now=now,
             )
-        return old
+            connection.commit()
+            return retired
 
     def record_failure(self, *, event_id: int, camera_id: str, event_epoch: float, error: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
@@ -370,8 +397,8 @@ class FaceCaptureStore:
             chunk = ids[start:start + 500]
             marks = ",".join("?" * len(chunk))
             with self._lock, self._connect() as connection:
-                paths = [row[0] for row in connection.execute(
-                    f"select crop_path from face_captures where event_id in ({marks})", chunk)]
+                connection.execute("begin immediate")
+                crop_files.retire(connection, chunk)
                 old_groups = _groups_of(connection, f"event_id in ({marks})", tuple(chunk))
                 connection.execute(f"delete from face_captures where event_id in ({marks})", chunk)
                 for group_id in old_groups:
@@ -392,8 +419,7 @@ class FaceCaptureStore:
                     (*chunk, *chunk))
                 removed += connection.execute(
                     f"delete from face_capture_events where event_id in ({marks})", chunk).rowcount
-            for path in paths:
-                Path(path).unlink(missing_ok=True)
+        self.retry_crop_deletions(fresh_only=True)
         return removed
 
     def decoded_moments(
@@ -411,7 +437,7 @@ class FaceCaptureStore:
 
     def faces(self, event_id: int) -> list[dict[str, Any]]:
         with self._connect() as connection:
-            return [dict(row) for row in connection.execute(
+            return [{k: row[k] for k in row.keys() if k != "crop_witness"} for row in connection.execute(
                 "select * from face_captures where event_id = ? order by track, offset_seconds", (event_id,))]
 
     # Seeds: capturing a range of past events on request -------------------
