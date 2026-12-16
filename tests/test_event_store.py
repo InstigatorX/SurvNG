@@ -2437,6 +2437,55 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(summary["visual_backup_objects"], 0)
             self.assertEqual(summary["borderline_rescued"], 1)
 
+    def test_motion_effectiveness_preserves_mixed_legacy_and_projected_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            rows = [
+                # A scalar entry makes this a legacy list. Only the first dict
+                # qualification wins, with the last value of each repeated key.
+                '[null,12,{"status":"motion_qualification","motion_qualification":"ignore"},'
+                '{"status":"motion_qualification","motion_qualification":{"mode":"old","mode":"cam",'
+                '"suppression_verification_candidate":"false"}},'
+                '{"status":"motion_qualification","motion_qualification":{"mode":"later"}},'
+                '{"label":{"key":0},"incident_eligible":0}]',
+                # Nonstandard numbers and escaped names retain the Python decoder's semantics.
+                '[{"status":"motion_qualification","motion_qualification":{"mode":"cam"}},{"label":NaN}]',
+                r'[{"status":"motion_qualification","motion_qualification":{"m\u006fde":"cam"}},'
+                r'{"label":"\u0000","incident_eligible":null}]',
+                '[{"status":"motion_qualification","motion_qualification":{"mode":"cam"}},{"label":[]}]',
+                '[{"status":"motion_qualification","motion_qualification":{"mode":"invalid"}}]\x00',
+            ]
+            with store._connect() as db:
+                db.executemany(
+                    "insert into events(camera_id,kind,created_at,objects_json) values ('gate','motion','2099',?)",
+                    [(raw,) for raw in rows],
+                )
+                db.executemany(
+                    "insert into motion_audits(camera_id,created_at,mode,sensitivity,score,threshold,reason,"
+                    "features_json) values ('gate','2099','cam','balanced',0,0,'',?)",
+                    [
+                        ('{"depth_attribution":{"evaluated_count":18},"depth_attribution":{"evaluated_count":"3"},'
+                         '"suppression_verification":true,"suppression_verification":false}',),
+                        ('{"depth_attribution":{"stable_geometry_count":9007199254740993,'
+                         '"alignment_reliable_count":2.75}}',),
+                        ('{"suppression_verification":true}\x00',),
+                        ('{"suppression_verification":-Infinity}',),
+                    ],
+                )
+
+            report = store.motion_effectiveness()["by_camera"]
+            self.assertEqual(store.motion_effectiveness(camera_id="gate")["by_camera"], report)
+            self.assertEqual(set(report["gate"]), {"cam"})
+            summary = report["gate"]["cam"]
+            self.assertEqual(summary["allowed_events"], 4)
+            self.assertEqual(summary["object_events"], 3)
+            self.assertEqual(summary["visual_filtered"], 4)
+            self.assertEqual(summary["suppression_verification_checks"], 2)
+            self.assertEqual(summary["depth_shadow"]["decisions"], 2)
+            self.assertEqual(summary["depth_shadow"]["objects_evaluated"], 3)
+            self.assertEqual(summary["depth_shadow"]["stable_geometry"], 9007199254740993)
+            self.assertEqual(summary["depth_shadow"]["alignment_reliable"], 2)
+
     def test_motion_effectiveness_preserves_top_level_audit_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))

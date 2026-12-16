@@ -8,7 +8,40 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import TypedDict
+
 from ..incident_utils import portable_media_path
+
+
+class _ReportObject(TypedDict, total=False):
+    status: Any
+    motion_qualification: Any
+    label: Any
+    incident_eligible: Any
+
+
+class _ReportFeatures(TypedDict, total=False):
+    depth_attribution: Any
+    suppression_verification: Any
+
+
+_REPORT_OBJECTS = TypeAdapter(list[_ReportObject])
+_REPORT_FEATURES = TypeAdapter(_ReportFeatures)
+
+
+def _report_json(raw: str, projection: TypeAdapter[Any]) -> Any:
+    """Materialize only the top-level fields needed by the motion report."""
+    # Keep the original Python truthiness and identity checks. In particular,
+    # an empty qualification and an unknown-only qualification are distinct.
+    # Leave escaped spellings, NULs and nonstandard numbers to the original
+    # parser, along with legacy arrays containing non-object entries.
+    if "\\u" not in raw and "\x00" not in raw and "NaN" not in raw and "Infinity" not in raw:
+        try:
+            return projection.validate_json(raw, strict=True)
+        except ValidationError:
+            pass
+    return json.loads(raw)
 
 
 def _motion_qualification(objects: Any) -> dict[str, Any] | None:
@@ -39,7 +72,7 @@ def _report_features(raw: str, *, check_suppression: bool) -> dict[str, Any]:
     ):
         return {}
     try:
-        features = json.loads(raw)
+        features = _report_json(raw, _REPORT_FEATURES)
     except json.JSONDecodeError:
         return {}
     return features if isinstance(features, dict) else {}
@@ -735,7 +768,7 @@ class EventStoreMotionIntelligenceMixin:
 
         def add_event(row: sqlite3.Row) -> None:
             try:
-                objects = json.loads(str(row["objects_json"] or "[]"))
+                objects = _report_json(str(row["objects_json"] or "[]"), _REPORT_OBJECTS)
             except (json.JSONDecodeError, TypeError):
                 return
             qualification = _motion_qualification(objects)
