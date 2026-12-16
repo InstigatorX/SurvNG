@@ -118,6 +118,15 @@ def servable(root: Path, path: Path) -> bool:
         return False
 
 
+def _require_claim(conn: sqlite3.Connection, path: str, witness: str, attempts: int) -> None:
+    # Restored triggers and column conflict policies can silently ignore or
+    # alter an insert. A matching pre-existing claim can also change zero rows.
+    row = conn.execute(
+        "select witness,attempts from face_crop_deletions where crop_path collate binary=?", (path,)).fetchone()
+    if row is None or tuple(row) != (witness, attempts):
+        raise sqlite3.IntegrityError("missing or altered face crop cleanup claim")
+
+
 def stage(conn: sqlite3.Connection, directory: Folder, event_id: int, data: bytes) -> tuple[str, str]:
     """Reserve an empty inode, commit its cleanup claim, then write any image bytes."""
     name = f"{int(event_id)}-{uuid.uuid4().hex}.jpg"
@@ -134,6 +143,7 @@ def stage(conn: sqlite3.Connection, directory: Folder, event_id: int, data: byte
             content, _digest(path, empty.st_dev, empty.st_ino, len(data)),
         ))
         conn.execute("insert into face_crop_deletions(crop_path,witness,attempts) values(?,?,0)", (path, reservation))
+        _require_claim(conn, path, reservation, 0)
         conn.commit()
         with os.fdopen(fd, "wb", closefd=False) as output:
             output.write(data)
@@ -162,20 +172,28 @@ def publish(conn: sqlite3.Connection, directory: Folder, path: str, witness: str
     claim = _Witness(*witness.split(":"))
     if directory.identity != claim.folder or not _unchanged(directory, Path(path).name, claim.original):
         raise OSError("face crop changed before commit")
-    if conn.execute("delete from face_crop_deletions where crop_path=?", (path,)).rowcount != 1:
+    if conn.execute("delete from face_crop_deletions where crop_path collate binary=?", (path,)).rowcount != 1:
         raise sqlite3.IntegrityError("lost face crop reservation")
 
 
 def retire(conn: sqlite3.Connection, events: list[int]) -> int:
+    """Delete the selected references only once every original crop has a claim."""
     marks = ",".join("?" * len(events))
     # A negative attempt count holds unverified legacy names out of the
     # automatic queue. Never infer permission from a path alone.
-    return conn.execute(
-        "insert into face_crop_deletions(crop_path,witness,attempts) "
+    claims = conn.execute(
         "select crop_path,crop_witness,case when crop_witness='' then -1 else 0 end "
-        f"from face_captures where event_id in ({marks}) "
-        "on conflict(crop_path) do update set attempts=0 where attempts>0", events,
-    ).rowcount
+        f"from face_captures where event_id in ({marks})", events,
+    ).fetchall()
+    conn.executemany(
+        "insert into face_crop_deletions(crop_path,witness,attempts) values(?,?,?) "
+        "on conflict(crop_path collate binary) do update set attempts=0 where attempts>0", claims,
+    )
+    for claim in claims:
+        _require_claim(conn, *claim)
+    if conn.execute(f"delete from face_captures where event_id in ({marks})", events).rowcount != len(claims):
+        raise sqlite3.IntegrityError("incomplete face crop retirement")
+    return len(claims)
 
 
 def _leaf(parent: int, name: str) -> os.stat_result | None:
@@ -290,8 +308,11 @@ def retry(conn: sqlite3.Connection, root: Path, *, fresh_only: bool = False) -> 
                 # Keep the durable claim. The caller rate-limits warnings.
                 done = False
             if done:
-                conn.execute("delete from face_crop_deletions where crop_path=?", (path,))
+                change = conn.execute("delete from face_crop_deletions where crop_path collate binary=?", (path,))
                 removed += 1
             else:
-                conn.execute("update face_crop_deletions set attempts=attempts+1 where crop_path=?", (path,))
+                change = conn.execute(
+                    "update face_crop_deletions set attempts=attempts+1 where crop_path collate binary=?", (path,))
+            if change.rowcount != 1:
+                raise sqlite3.IntegrityError("incomplete face crop cleanup update")
     return removed, len(rows) - removed

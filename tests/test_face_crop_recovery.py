@@ -356,6 +356,78 @@ def test_failed_retirement_leaves_metadata_and_file_together(tmp_path):
     assert store.faces(1)[0]["crop_path"] == str(old) and old.is_file()
 
 
+@pytest.mark.parametrize("action", ["forget", "capture"])
+@pytest.mark.parametrize("trigger", [
+    "before insert on face_crop_deletions begin select raise(ignore); end",
+    "after insert on face_crop_deletions begin update face_crop_deletions set witness='other'; end",
+    "after insert on face_crop_deletions begin update face_crop_deletions set attempts=-1; end",
+])
+def test_restored_journal_must_accept_the_exact_claim_before_ownership_changes(tmp_path, action, trigger):
+    store = FaceCaptureStore(tmp_path)
+    old = _capture(store, 1)
+    with store._connect() as connection:
+        connection.execute("create trigger restored " + trigger)
+    restored = FaceCaptureStore(tmp_path)
+    with pytest.raises(sqlite3.IntegrityError):
+        if action == "forget":
+            restored.forget_events([1])
+        else:
+            _capture(restored, 1)
+    assert restored.faces(1)[0]["crop_path"] == str(old) and not _pending(restored)
+    assert [p for p in old.parent.glob("*.jpg") if p.stat().st_size] == [old]
+
+
+@pytest.mark.parametrize("operation", ["insert", "delete"])
+def test_ignored_capture_change_preserves_previous_event_and_image(tmp_path, operation):
+    store = FaceCaptureStore(tmp_path)
+    old = _capture(store, 1)
+    with store._connect() as connection:
+        connection.execute(f"create trigger restored before {operation} on face_captures begin select raise(ignore); end")
+    restored = FaceCaptureStore(tmp_path)
+    with pytest.raises(sqlite3.IntegrityError):
+        if operation == "insert":
+            _capture(restored, 1)
+        else:
+            restored.forget_events([1])
+    assert restored.faces(1)[0]["crop_path"] == str(old) and restored.captured_event_ids() == [1]
+    assert list(old.parent.glob("*.jpg")) == [old] and not _pending(restored)
+
+
+def test_matching_conflict_is_valid_but_a_missing_peer_rolls_back_the_whole_batch(tmp_path):
+    store = FaceCaptureStore(tmp_path)
+    first, second = _capture(store, 1), _capture(store, 2)
+    with store._connect() as connection:
+        connection.execute("alter table face_crop_deletions add column obsolete text")
+        connection.execute("insert into face_crop_deletions(crop_path,witness) "
+                           "select crop_path,crop_witness from face_captures where event_id=1")
+        connection.execute("create trigger restored before insert on face_crop_deletions begin select raise(ignore); end")
+    with pytest.raises(sqlite3.IntegrityError):
+        store.forget_events([1, 2])
+    assert first.is_file() and second.is_file() and len(store.captured_event_ids()) == 2
+    with store._connect() as connection:
+        connection.execute("drop trigger restored")
+    assert store.forget_events([1, 2]) == 2
+    assert not _pending(store) and not first.exists() and not second.exists()
+
+
+@pytest.mark.parametrize("collation", ["BINARY", "binary"])
+def test_claim_keys_stay_binary_on_a_restored_nocase_column(tmp_path, monkeypatch, collation):
+    store = FaceCaptureStore(tmp_path)
+    target = _capture(store, 1)
+    held = str(target.with_suffix(".JPG"))
+    with store._connect() as connection:
+        connection.executescript(
+            "drop table face_crop_deletions;"
+            "create table face_crop_deletions(crop_path text collate nocase not null,witness text not null,"
+            f"attempts integer not null default 0,primary key(crop_path collate {collation}))")
+        connection.execute("insert into face_crop_deletions values(?,'',-1)", (held,))
+    restored = FaceCaptureStore(tmp_path)
+    _retire_without_unlink(restored, monkeypatch, 1)
+    assert _pending(restored) == {str(target): 1, held: -1}
+    assert restored.retry_crop_deletions() == 1 and not target.exists()
+    assert _pending(restored) == {held: -1}
+
+
 def test_blocked_queue_entry_does_not_starve_a_later_page(tmp_path, monkeypatch):
     from survng.app.face_capture import crop_files
 

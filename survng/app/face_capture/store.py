@@ -250,9 +250,8 @@ class FaceCaptureStore:
         """Swap the event's faces and transfer crop ownership in one transaction."""
         with self._lock:
             connection.execute("begin immediate")
-            retired = crop_files.retire(connection, [event_id])
             old_groups = _groups_of(connection, "event_id = ?", (event_id,))
-            connection.execute("delete from face_captures where event_id = ?", (event_id,))
+            retired = crop_files.retire(connection, [event_id])
             for group_id in old_groups:
                 # Kept when emptied, name and all, so the replacement faces
                 # can rejoin it; grouping drops it if they do not.
@@ -273,6 +272,13 @@ class FaceCaptureStore:
                     for face, path, witness in written
                 ],
             )
+            # Confirm the new references actually took ownership before
+            # releasing reservations, even on a restored schema with IGNORE.
+            captures = connection.execute(
+                "select crop_path,crop_witness from face_captures where event_id=?", (event_id,)).fetchall()
+            expected = {(path, witness) for _, path, witness in written}
+            if len(captures) != len(written) or {tuple(row) for row in captures} != expected:
+                raise sqlite3.IntegrityError("incomplete face crop publication")
             for _, path, witness in written:
                 crop_files.publish(connection, folder, path, witness)
             previous = sorted(round(float(row[0]), 3) for row in connection.execute(
@@ -395,9 +401,8 @@ class FaceCaptureStore:
             marks = ",".join("?" * len(chunk))
             with self._lock, self._connect() as connection:
                 connection.execute("begin immediate")
-                crop_files.retire(connection, chunk)
                 old_groups = _groups_of(connection, f"event_id in ({marks})", tuple(chunk))
-                connection.execute(f"delete from face_captures where event_id in ({marks})", chunk)
+                crop_files.retire(connection, chunk)
                 for group_id in old_groups:
                     recompute_group(connection, group_id, drop_empty=False)
                 drop_empty_groups(connection)  # and the names only those groups had
