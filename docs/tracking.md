@@ -2,6 +2,10 @@
 
 This page covers object tracking and appearance matching (ReID) under **Admin → Detection → Tracking & ReID**. It supports the [Motion & detection](guide/motion-detection.md) guide page. Keys are under `detector.tracking` unless shown otherwise.
 
+## Incident continuity
+
+Each qualifying detection restarts the camera’s 45-second inactivity window. A confirmed sequence that began within that window can connect incidents even if confirmation arrived later. The earlier link remains valid and the newer link redirects to it. Recording padding, background observations and appearance matches alone cannot extend the window. Manual splits stay in place.
+
 ## What tracking does
 
 Tracking follows each object through an incident after recorded confirmation. It improves cover selection, review overlays and track paths, and fills up to four extra evidence images with distinct views. It does not decide whether an incident is kept. It starts only after recorded refinement has finished (or could not run), and it uses a reserved share of detector capacity so live incident checks are not queued behind it.

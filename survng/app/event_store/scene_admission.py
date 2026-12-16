@@ -10,7 +10,7 @@ import time
 
 from .incident_priority import IncidentPriorityEvidenceMixin, record_priority
 from .scenes import (
-    CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, SCENE_PROFILE_FIELDS,
+    CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, MAX_SCENE_EPISODE_SECONDS, SCENE_PROFILE_FIELDS,
     _display_confidence, _epoch, _json, _objects, timed_scene_phase,
 )
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
@@ -52,6 +52,45 @@ def _context_episodes(conn, camera_id, captured, *, include_locked):
             "earliest": captured - DEFAULT_INCIDENT_GAP_SECONDS - CONTEXT_SPAN_SECONDS - 1,
         },
     )
+
+
+def _overlapping_activity(conn, episode, decision):
+    """Compare confirmed sample windows, even when the later event was admitted first.
+
+    A qualifying sequence can start during the previous quiet interval and finish
+    after it. Recording padding and context projections never supply these times.
+    """
+    end = decision["activity_epoch"]
+    if end is None or episode["boundary_locked"]:
+        return None
+    start = decision["evidence"].get("start_epoch") or end
+    gap = DEFAULT_INCIDENT_GAP_SECONDS
+    rows = conn.execute("""
+        select distinct p.incident_id
+        from scene_episodes p
+        join scene_incidents i on i.id=p.incident_id
+        join scene_event_membership m on m.episode_id=p.id
+        join scene_event_establishment e on e.event_id=m.event_id
+        join scene_activity_decisions d on d.id=e.decision_id
+        where p.camera_id=:camera and p.incident_id!=:current
+          and p.start_epoch between :earliest and :latest and p.last_activity_epoch>=:minimum
+          and i.state in ('active','complete') and i.historical=0
+          and d.verdict='supported' and d.activity_epoch>=:minimum
+          and coalesce(json_extract(d.evidence_json,'$.start_epoch'),d.activity_epoch)<=:latest
+          and not exists (select 1 from scene_provisional_establishments v
+                          where v.decision_id in (:decision,d.id))
+          and p.boundary_locked=0
+        limit 2
+    """, {"camera": episode["camera_id"], "current": episode["incident_id"], "decision": decision["id"],
+          "earliest": start - gap - MAX_SCENE_EPISODE_SECONDS, "latest": end + gap, "minimum": start - gap}).fetchall()
+    if len(rows) != 1:
+        return None
+    # Refinement can extend the older incident past the newer one's last activity.
+    # Use the incident start across all its episodes, with a stable tie-break.
+    return tuple(row[0] for row in conn.execute(
+        "select id from scene_incidents where id in (?,?) order by start_epoch, id",
+        (episode["incident_id"], rows[0]["incident_id"]),
+    ))
 
 
 def _identity(value):
@@ -406,6 +445,25 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             )
         newer_activity = assessment["status"] == "supported" and (
             decision is None or decision["verdict"] != "supported" or (assessment.get("activity_epoch") or 0) > (decision.get("activity_epoch") or 0))
+        # A neighboring incident may arrive after this refinement. Preserve both
+        # ends of overlapping confirmed sequences, keeping the latest activity's
+        # supporting observations and the samples that establish the wider span.
+        decision_samples = sample_ids
+        earlier_start = False
+        if (activity and not historical and decision and decision["verdict"] == "supported"
+                and assessment["status"] == "supported"
+                and not self._held_provisional(decision) and not assessment.get("provisional")):
+            old_start = decision["evidence"].get("start_epoch") or decision["activity_epoch"]
+            new_start = assessment.get("start_epoch") or assessment["activity_epoch"]
+            earlier_start = new_start < old_start
+            if earlier_start and old_start <= assessment["activity_epoch"] <= decision["activity_epoch"]:
+                if assessment["activity_epoch"] < decision["activity_epoch"]:
+                    assessment = dict(decision["evidence"], start_epoch=new_start)
+                newer_activity = True
+                decision_samples = sorted(set(sample_ids + decision["sample_ids"]))
+            elif newer_activity and old_start < new_start <= decision["activity_epoch"]:
+                assessment = dict(assessment, start_epoch=old_start)
+                decision_samples = sorted(set(sample_ids + decision["sample_ids"]))
         # A provisional decision still waiting for a clearer look, and one a
         # clearer look already withdrew. The same shaky look again does not
         # bring a withdrawn decision back: only support beyond its hold does.
@@ -450,9 +508,9 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             and assessment["status"] in {"supported", "unsupported"}
         )
         if decision is None or ((newer_activity or speech_finished) and activity and not historical):
-            decision_id = "activity-event-" + _identity([row["id"], assessment, sample_ids])
+            decision_id = "activity-event-" + _identity([row["id"], assessment, decision_samples])
             decision = self._record_scene_activity_decision(
-                conn, decision_id=decision_id, sample_ids=sample_ids, verdict=assessment["status"],
+                conn, decision_id=decision_id, sample_ids=decision_samples, verdict=assessment["status"],
                 activity_epoch=assessment.get("activity_epoch"), reason=assessment["reason"],
                 policy_version=assessment.get("policy_version", 1), evidence=assessment,
             )
@@ -576,6 +634,34 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         revision = conn.execute("select revision from scene_incidents where id=?", (incident_id,)).fetchone()[0]
         if priority_changed or zone_alerts_added or revision != previous_revision:
             self._scene_changed(conn, incident_id, notify=notify and supported)
+        if supported and activity and not historical and not retrospective:
+            if prior is None or held is not None:
+                return self._reconcile_activity_overlap(conn, episode, decision, row["id"], time.time(), notify)
+            # Refinement may reveal an earlier start without advancing the
+            # activity clock. Check that sequence without replacing the latest decision.
+            if earlier_start:
+                earlier = dict(decision, evidence=assessment, activity_epoch=assessment["activity_epoch"])
+                return self._reconcile_activity_overlap(conn, episode, earlier, row["id"], time.time(), notify)
+        return incident_id
+
+    def _reconcile_activity_overlap(self, conn, episode, decision, event_id, now, notify):
+        pair = _overlapping_activity(conn, episode, decision)
+        if not pair:
+            return episode["incident_id"]
+        incident_id, source = pair
+        self._connect_scene_incidents(conn, incident_id, source)
+        # Keep the episodes and their existing clocks. Late processing must
+        # never grant another 45 seconds to activity that already expired.
+        conn.execute("""
+            update scene_incidents set state=case when exists (
+                select 1 from scene_episodes where incident_id=? and last_activity_epoch>?
+            ) then 'active' else 'complete' end where id=?
+        """, (incident_id, now - DEFAULT_INCIDENT_GAP_SECONDS, incident_id))
+        conn.execute("insert into scene_corrections(incident_id,revision,payload_json,created_at) values(?,0,?,?)",
+                     (incident_id, _json({"operation": "activity_overlap", "source_incident_id": source,
+                                          "event_id": event_id}), now))
+        self._scene_recalculate(conn, incident_id)
+        self._scene_changed(conn, incident_id, notify=notify)
         return incident_id
 
     def project_pending_scene_context(self) -> int:
@@ -732,12 +818,13 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             if decision is None:
                 conn.execute("delete from scene_provisional_establishments where decision_id=?", (decision_id,))
                 continue
-            self._confirm_provisional(conn, decision, resolved_by="deadline")
-            incident = conn.execute(
-                "select p.incident_id from scene_event_membership m join scene_episodes p on p.id=m.episode_id "
+            decision = self._confirm_provisional(conn, decision, resolved_by="deadline")
+            episode = conn.execute(
+                "select p.* from scene_event_membership m join scene_episodes p on p.id=m.episode_id "
                 "where m.event_id=?", (event_id,)).fetchone()
-            if incident is not None:
-                self._scene_changed(conn, incident[0], notify=True)
+            if episode is not None:
+                self._scene_changed(conn, episode["incident_id"], notify=True)
+                self._reconcile_activity_overlap(conn, episode, decision, event_id, now, notify=True)
         return len(rows)
 
     @staticmethod

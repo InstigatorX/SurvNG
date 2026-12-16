@@ -507,6 +507,135 @@ def commit(store, camera, at, frames, zones, *, label="person", track="subject",
     return event, samples
 
 
+@pytest.mark.parametrize("case", ["gate", "locked", "context", "outside", "reverse"])
+def test_delayed_activity_overlaps_quiet_window(tmp_path, case):
+    store = EventStore(tmp_path)
+
+    def motion(at, y=80):
+        event, _ = commit(store, "gate", at, [[("car", box(x, y))] for x in (20, 50)], restricting())
+        return store.scene_incident(event_id=event["id"])
+
+    # First activity ends at 1001. The next trigger misses the deadline by 1.02s.
+    if case == "reverse":
+        late = motion(1045.5)
+        first = motion(1000)
+        assert store.scene_incident_version(late["incident_id"])["id"] == first["incident_id"]
+        return
+    first = motion(1000)
+    second = motion(1047.02)
+    older, newer = first["incident_id"], second["incident_id"]
+    assert older != newer
+    if case == "locked":
+        with store._connect() as conn:
+            conn.execute("update scene_episodes set boundary_locked=1 where incident_id=?", (older,))
+    # A delayed sequence begins before expiry and qualifies after it.
+    motion(1046.1 if case == "outside" else 1045.5, 40 if case == "context" else 80)
+    assert store.scene_incident_version(newer)["id"] == (older if case == "gate" else newer)
+    with store._connect() as conn:
+        assert conn.execute("select max(last_activity_epoch) from scene_episodes").fetchone()[0] == pytest.approx(1048.02)
+    if case == "gate":
+        assert motion(1092)["incident_id"] == older
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("positions", [(20, 35, 50), (20, 35, 50, 65)])
+def test_earlier_frames_connect_without_advancing_activity(tmp_path, reverse, positions):
+    store = EventStore(tmp_path)
+    frames = [[("car", box(x, 80))] for x in (20, 50)]
+    if not reverse:
+        first, _ = commit(store, "gate", 1000, frames, restricting())
+    second, _ = commit(store, "gate", 1047.5, frames, restricting())
+    newer = store.scene_incident(event_id=second["id"])["incident_id"]
+    samples = recorded_frames("gate", 1045.5, [[("car", box(x, 80))] for x in positions])
+    store.update_object_tracking(second["id"], {
+        "scene_observations": [o for sample in samples for o in sample["observations"]],
+        "scene_samples": samples, "state": "complete", "frame_width": 160, "frame_height": 100,
+        "establishment_zone_policy": restricting(),
+    })
+    if reverse:
+        store = EventStore(tmp_path)
+        first, _ = commit(store, "gate", 1000, frames, restricting())
+    older = store.scene_incident(event_id=first["id"])["incident_id"]
+    assert older != newer
+    assert store.scene_incident_version(newer)["id"] == older
+    with store._connect() as conn:
+        assert conn.execute("select max(last_activity_epoch) from scene_episodes").fetchone()[0] == 1048.5
+
+
+def test_refinement_past_newer_incident_keeps_original_id(tmp_path):
+    store = EventStore(tmp_path)
+    frames = [[("car", box(x, 80))] for x in (20, 50)]
+    first, _ = commit(store, "gate", 1000, frames, restricting())
+    second, _ = commit(store, "gate", 1046.5, frames, restricting())
+    older, newer = [store.scene_incident(event_id=e["id"])["incident_id"] for e in (first, second)]
+    assert older != newer
+    samples = recorded_frames("gate", 1045.5, [[("car", box(x, 80))] for x in (20, 35, 50, 65)])
+    store.update_object_tracking(first["id"], {
+        "scene_observations": [o for sample in samples for o in sample["observations"]],
+        "scene_samples": samples, "state": "complete", "frame_width": 160, "frame_height": 100,
+        "establishment_zone_policy": restricting(),
+    })
+    for link in (older, newer):
+        assert store.scene_incident_version(link)["id"] == older
+
+
+def test_overlap_after_episode_rollover(tmp_path, monkeypatch):
+    from survng.app.event_store import scenes
+
+    monkeypatch.setattr(scenes, "MAX_SCENE_EPISODE_SECONDS", 60)
+    store = EventStore(tmp_path)
+    frames = [[("car", box(x, 80))] for x in (20, 50)]
+    def motion(at):
+        event, _ = commit(store, "gate", at, frames, restricting())
+        return store.scene_incident(event_id=event["id"])
+
+    older = motion(1000)["incident_id"]
+    motion(1040)
+    assert len(motion(1080)["episodes"]) == 2
+    newer = motion(1127)["incident_id"]
+    assert newer != older
+    assert motion(1125.5)["incident_id"] == older
+    assert store.scene_incident_version(newer)["id"] == older
+
+
+def test_late_overlap_does_not_reopen_expired_incident(tmp_path):
+    store = EventStore(tmp_path)
+    frames = [[("car", box(x, 80))] for x in (20, 50)]
+    later, _ = commit(store, "gate", 1045.5, frames, restricting())
+    store.settle_scene_incidents(1100)
+    earlier, _ = commit(store, "gate", 1000, frames, restricting())
+    result = store.scene_incident(event_id=later["id"])
+    assert result["incident_id"] == store.scene_incident(event_id=earlier["id"])["incident_id"]
+    assert result["state"] == "complete"
+
+
+@pytest.mark.parametrize("confirmation", ["deadline", "later_pass"])
+def test_overlap_rechecked_when_held_activity_is_confirmed(tmp_path, monkeypatch, confirmation):
+    from survng.app.event_store import scene_admission
+    from tests.test_parked_double_check_store import HELD
+
+    store = EventStore(tmp_path)
+    frames = [[("car", box(x, 80))] for x in (20, 50)]
+    first, _ = commit(store, "gate", 1000, frames, restricting())
+    second, _ = commit(store, "gate", 1047, frames, restricting())
+    prior = scene_admission.evaluate_scene_establishment
+    held = dict(HELD, support_epoch=1046.5, deadline_epoch=1055)
+    monkeypatch.setattr(scene_admission, "evaluate_scene_establishment",
+                        lambda *a, **kw: dict(prior(*a, **kw), provisional=held))
+    bridge, samples = commit(store, "gate", 1045.5, frames, restricting())
+    older, newer = [store.scene_incident(event_id=e["id"])["incident_id"] for e in (first, second)]
+    assert older != newer
+    if confirmation == "deadline":
+        store.settle_scene_incidents(1056)
+    else:
+        monkeypatch.setattr(scene_admission, "resolve_provisional_support", lambda *_: "confirm")
+        store.update_object_tracking(bridge["id"], {
+            "scene_observations": [o for sample in samples for o in sample["observations"]],
+            "scene_samples": samples, "state": "complete", "frame_width": 160, "frame_height": 100,
+        })
+    assert store.scene_incident_version(newer)["id"] == older
+
+
 def test_ignore_only_physical_movement_is_retained_without_an_incident(tmp_path):
     store = EventStore(tmp_path)
     zones = restricting()

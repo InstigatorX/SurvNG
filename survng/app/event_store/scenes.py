@@ -2154,6 +2154,15 @@ class EventStoreSceneMixin:
             row=conn.execute("select payload_json from scene_identities where event_id=?",(int(event_id),)).fetchone()
         return list(json.loads(row[0])) if row and row[0] else []
 
+    def _connect_scene_incidents(self, conn, incident_id, source):
+        conn.execute("update scene_episodes set incident_id=? where incident_id=?",(incident_id,source))
+        conn.execute("insert or replace into scene_aliases values(?,?)",(source,incident_id))
+        conn.execute("update scene_aliases set incident_id=? where incident_id=?",(incident_id,source))
+        conn.execute("update scene_incidents set state='merged' where id=?",(source,))
+        self._carry_incident_review(conn,source,incident_id)
+        conn.execute("delete from scene_notification_outbox where incident_id=?",(source,))
+        self._scene_merge_shared_objects(conn,incident_id)
+
     def update_scene_identities(self,event_id,identities,*,routes=()):
         """Attach accepted identity evidence and conservatively connect episodes.
 
@@ -2237,13 +2246,7 @@ class EventStoreSceneMixin:
                 if len(matches)==1:
                     connected = True
                     source=next(iter(matches))
-                    conn.execute("update scene_episodes set incident_id=? where incident_id=?",(incident_id,source))
-                    conn.execute("insert or replace into scene_aliases values(?,?)",(source,incident_id))
-                    conn.execute("update scene_aliases set incident_id=? where incident_id=?",(incident_id,source))
-                    conn.execute("update scene_incidents set state='merged' where id=?",(source,))
-                    self._carry_incident_review(conn,source,incident_id)
-                    conn.execute("delete from scene_notification_outbox where incident_id=?",(source,))
-                    self._scene_merge_shared_objects(conn,incident_id)
+                    self._connect_scene_incidents(conn, incident_id, source)
                     other_event=matches[source]["event_id"]
                     people=[]
                     for anchor in (other_event,event_id):
