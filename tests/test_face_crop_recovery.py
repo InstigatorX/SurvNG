@@ -356,6 +356,47 @@ def test_failed_retirement_leaves_metadata_and_file_together(tmp_path):
     assert store.faces(1)[0]["crop_path"] == str(old) and old.is_file()
 
 
+@pytest.mark.parametrize("action", ["capture", "failure", "forget"])
+def test_event_write_must_take_effect_for_its_crop_transaction_to_commit(tmp_path, action):
+    store = FaceCaptureStore(tmp_path)
+    previous = _capture(store, 1) if action == "forget" else None
+    operation = "delete" if previous else "insert"
+    with store._connect() as connection:
+        connection.execute(
+            f"create trigger restored before {operation} on face_capture_events begin select raise(ignore); end")
+    restored = FaceCaptureStore(tmp_path)
+    with pytest.raises(sqlite3.IntegrityError):
+        if action == "capture":
+            _capture(restored, 1)
+        elif action == "failure":
+            restored.record_failure(event_id=1, camera_id="gate", event_epoch=1.0, error="synthetic")
+        else:
+            restored.forget_events([1])
+    assert not _pending(restored)
+    assert restored.captured_event_ids() == ([1] if previous else [])
+    assert len(restored.faces(1)) == int(previous is not None)
+    assert list(restored.crop_dir.rglob("*.jpg")) == ([previous] if previous else [])
+
+
+@pytest.mark.parametrize("action", ["replace", "forget"])
+def test_retirement_claim_must_survive_the_last_metadata_write(tmp_path, action):
+    store = FaceCaptureStore(tmp_path)
+    original = _capture(store, 1)
+    with store._connect() as connection:
+        connection.execute(
+            "create trigger restored after delete on face_captures begin "
+            "delete from face_crop_deletions where crop_path=old.crop_path; end")
+    restored = FaceCaptureStore(tmp_path)
+    with pytest.raises(sqlite3.IntegrityError):
+        if action == "replace":
+            _capture(restored, 1)
+        else:
+            restored.forget_events([1])
+    assert restored.faces(1)[0]["crop_path"] == str(original)
+    assert restored.captured_event_ids() == [1] and not _pending(restored)
+    assert list(restored.crop_dir.rglob("*.jpg")) == [original]
+
+
 @pytest.mark.parametrize("action", ["forget", "capture"])
 @pytest.mark.parametrize("trigger", [
     "before insert on face_crop_deletions begin select raise(ignore); end",

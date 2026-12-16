@@ -176,7 +176,13 @@ def publish(conn: sqlite3.Connection, directory: Folder, path: str, witness: str
         raise sqlite3.IntegrityError("lost face crop reservation")
 
 
-def retire(conn: sqlite3.Connection, events: list[int]) -> int:
+def verify_claims(conn: sqlite3.Connection, claims: list[sqlite3.Row]) -> None:
+    """Check the same claims before retiring references and after all trigger effects."""
+    for claim in claims:
+        _require_claim(conn, *claim)
+
+
+def retire(conn: sqlite3.Connection, events: list[int]) -> list[sqlite3.Row]:
     """Delete the selected references only once every original crop has a claim."""
     marks = ",".join("?" * len(events))
     # A negative attempt count holds unverified legacy names out of the
@@ -189,11 +195,10 @@ def retire(conn: sqlite3.Connection, events: list[int]) -> int:
         "insert into face_crop_deletions(crop_path,witness,attempts) values(?,?,?) "
         "on conflict(crop_path collate binary) do update set attempts=0 where attempts>0", claims,
     )
-    for claim in claims:
-        _require_claim(conn, *claim)
+    verify_claims(conn, claims)
     if conn.execute(f"delete from face_captures where event_id in ({marks})", events).rowcount != len(claims):
         raise sqlite3.IntegrityError("incomplete face crop retirement")
-    return len(claims)
+    return claims
 
 
 def _leaf(parent: int, name: str) -> os.stat_result | None:
