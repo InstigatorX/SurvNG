@@ -224,7 +224,12 @@ def test_synthetic_coordinated_restore_and_newer_version_boundary(tmp_path):
             domain = history(old)[0][1]
             versions[domain] = history(old)
             assert history(new) == versions[domain]
-            assert preflight_schema(new, domain) == len(MIGRATIONS[domain])
+            expected = len(MIGRATIONS[domain])
+            if domain == "speech" and not new.execute(
+                "select 1 from pragma_module_list where name='fts5'"
+            ).fetchone():
+                expected = 1
+            assert preflight_schema(new, domain) == expected
             assert new.execute("pragma quick_check").fetchall() == [("ok",)]
             assert not new.execute("pragma foreign_key_check").fetchall()
             old.execute("pragma user_version=999")
@@ -304,3 +309,100 @@ def test_equivalent_recording_ddl_preserves_revision_behavior(tmp_path):
         conn.execute("delete from recordings")
         assert stamp and stamp != conn.execute("select revision from recording_total_days where day=0").fetchone()
         assert before == history(conn)
+
+
+
+@pytest.mark.parametrize("definition", [
+    "root text primary key, token text, external integer unique on conflict replace",
+    "root text primary key, token text, external integer, unique(token, external)",
+])
+def test_competing_volume_key_cannot_replace_another_owner(tmp_path, definition):
+    path = tmp_path / "legacy.sqlite3"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"create table volume_identity({definition})")
+        conn.execute("insert into volume_identity values('one','original',0)")
+        conn.commit()
+    with pytest.raises(VolumeStoreUnavailable):
+        VolumeIdentityStore(path)._upsert(tmp_path / "two", "new", external=False)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("select * from volume_identity").fetchall() == [("one", "original", 0)]
+        assert conn.execute("pragma user_version").fetchone() == (0,)
+
+
+def test_binary_recording_index_does_not_override_column_collation(tmp_path):
+    from survng.app.recording_process.index import RecordingIndexMixin
+
+    owner = RecordingIndexMixin()
+    owner.index_path = tmp_path / "recordings.sqlite3"
+    owner.recordings_dir = tmp_path / "recordings"
+    owner._init_recording_index()
+    with closing(sqlite3.connect(owner.index_path)) as conn:
+        schema = conn.execute(
+            "select type,sql from sqlite_schema where tbl_name='recordings' and type in ('table','trigger') "
+            "order by type"
+        ).fetchall()
+        conn.execute("drop table recordings")
+        for kind, sql in schema:
+            if kind == "table":
+                sql = sql.replace("path TEXT PRIMARY KEY", "path TEXT COLLATE NOCASE").rstrip()[:-1]
+                sql += ",unique(path collate binary))"
+            conn.execute(sql)
+        conn.executemany("insert into recordings(path,camera_id,source,name,size_bytes,modified_at,start_epoch,"
+                         "duration_seconds,end_epoch) values (?,'test','main','a',5,1,0,1,1)", [("a",), ("A",)])
+        conn.commit()
+    with pytest.raises(SchemaMigrationError, match="recordings"):
+        owner._init_recording_index()
+    with closing(sqlite3.connect(owner.index_path)) as conn:
+        assert conn.execute("select count(*) from recordings").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("damage", ["missing", "insert", "update", "foreign key", "reordered", "control"])
+def test_restored_decision_links_protect_retained_samples(tmp_path, damage):
+    from survng.app.config import DatabaseRetentionConfig
+    from survng.app.database_retention import DatabaseRetention
+
+    now = 1_800_000_000
+    past = now - 40 * 86400
+    owner = EventStore(tmp_path)
+    with owner._connect() as conn:
+        conn.execute("insert into acquired_samples values ('s','test',?,'recorded','complete','{}','','',?)",
+                     (past, past))
+        conn.execute("""insert into scene_activity_decisions values
+                     ('d','test','["s"]','supported',?,'r','1','{}',?)""", (past, past))
+        if damage in ("missing", "foreign key", "reordered"):
+            conn.execute("drop table scene_decision_samples")
+            if damage == "foreign key":
+                conn.execute("create table scene_decision_samples(decision_id text not null, sample_id text not null, "
+                             "primary key(decision_id,sample_id))")
+            if damage == "reordered":
+                conn.execute("create table scene_decision_samples(sample_id text not null, decision_id text not null "
+                             "references scene_activity_decisions(id) on delete cascade, primary key(decision_id,sample_id))")
+        elif damage != "control":
+            conn.execute(f"drop trigger scene_decision_samples_{damage}")
+            conn.execute(f"create trigger scene_decision_samples_{damage} after {damage} on scene_activity_decisions "
+                         "begin select 1; end")
+        before = history(conn)
+    if damage == "control":
+        reopened = EventStore(tmp_path)
+        DatabaseRetention(reopened, lambda: DatabaseRetentionConfig(dry_run=False), clock=lambda: now,
+                          pause_seconds=0).run_once()
+    else:
+        with pytest.raises(SchemaMigrationError, match="scene_decision_samples"):
+            EventStore(tmp_path)
+    with owner._connect() as conn:
+        assert history(conn) == before
+        assert conn.execute("select id from acquired_samples where id='s'").fetchone()
+        assert conn.execute("select id from scene_activity_decisions where id='d'").fetchone()
+
+
+def test_replacement_constraint_cannot_discard_transcripts(tmp_path):
+    from survng.app.speech.store import SpeechStore
+
+    store = SpeechStore(tmp_path)
+    with store._connect() as conn:
+        conn.execute("create unique index wrong on speech_segments(camera_id)")
+        before = history(conn)
+    with pytest.raises(SchemaMigrationError, match="speech_segments"):
+        SpeechStore(tmp_path)
+    with store._connect() as conn:
+        assert history(conn) == before

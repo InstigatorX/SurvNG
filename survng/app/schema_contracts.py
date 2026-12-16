@@ -64,7 +64,10 @@ _TABLES = {
             "observation_id classifier_id", "observation_id class_key embedding_created_at model_fingerprint "
             "preprocessing_fingerprint scored_at hint_class", "classifier_id classifier_revision", "hint_score",
         ),
-        "scene_activity_decisions": Table("id", "id reason", "", "created_at"),
+        "scene_activity_decisions": Table("id", "id reason sample_ids_json", "", "created_at"),
+        "scene_decision_samples": Table("decision_id sample_id", "decision_id sample_id"),
+        "acquired_samples": Table("id", "id camera_id status snapshot_path recording_path", "", "captured_epoch"),
+        "acquired_sample_observations": Table("sample_id observation_id", "sample_id observation_id"),
         "scene_analysis_jobs": Table("episode_id", "episode_id", "attempts", "end_epoch"),
         "semantic_media_failures": Table(
             "event_id model_fingerprint preprocessing_fingerprint",
@@ -161,27 +164,87 @@ def _validate_table(conn: sqlite3.Connection, table: str, spec: Table, sql: str)
     indexes = conn.execute(f"pragma main.index_list({table})").fetchall()
     rowid = (len(key) == 1 and columns[key[0]][2].upper() == "INTEGER" and
              columns[key[0]][5] == 1 and not any(row[3] == "pk" for row in indexes))
-    if rowid:
-        return
-    unique = {_index_key(conn, row[1], ordered=False) for row in indexes if row[2] and not row[4]}
+    # A second UNIQUE constraint with ON CONFLICT REPLACE can discard an
+    # unrelated owner even when the intended upsert key is present. Named
+    # migration indexes are checked separately, including their predicates.
+    named = {
+        name for group in (*_UNIQUE.values(), _REVIEW)
+        for name, index in group.items() if index.table == table
+    }
+    required = {key}
+    if table == "detection_jobs":
+        required.add(("camera_id", "dedupe_key"))
+    found: set[tuple[str, ...]] = {key} if rowid else set()
+    for index in indexes:
+        if not index[2] or index[1].lower() in named:
+            continue
+        columns_in_key = _index_key(conn, index[1], ordered=False)
+        if index[4] or columns_in_key is None or columns_in_key not in required:
+            raise SchemaMigrationError(f"incompatible {table} unique key")
+        found.add(columns_in_key)
+    if (spec.rowid and not rowid) or required != found:
+        raise SchemaMigrationError(f"incompatible {table} key {spec.key}")
     if table == "recordings":
         # Both validation and the revision triggers bind the implicit rowid.
-        # A second uniqueness constraint can evict an unrelated day on REPLACE.
         without_rowid = conn.execute(
             "select wr from pragma_table_list where schema='main' and name='recordings'"
         ).fetchone()[0]
-        if without_rowid or "rowid" in columns or unique - {key} or any(r[2] and r[4] for r in indexes):
+        if without_rowid or "rowid" in columns:
             raise SchemaMigrationError("incompatible recordings row identity")
-    if spec.rowid or key not in unique:
-        raise SchemaMigrationError(f"incompatible {table} key {spec.key}")
-    if table == "detection_jobs" and ("camera_id", "dedupe_key") not in unique:
-        raise SchemaMigrationError("missing detection_jobs deduplication key")
-    if table == "volume_identity":
-        # A binary index alone cannot prevent WHERE root=? from matching a
-        # second path when the column itself has a different collation.
+    if table in {"recordings", "volume_identity", "media_deletion_claims", "scene_decision_samples",
+                 "scene_activity_decisions", "acquired_samples", "media_exports"}:
+        # An explicit BINARY index can mask a column declared NOCASE. A path
+        # comparison can then remove multiple rows with differently cased names.
         tokens = _tokens(sql)
-        if any(b != "binary" for a, b in zip(tokens, tokens[1:]) if a == "collate"):
-            raise SchemaMigrationError("incompatible volume_identity root collation")
+        if any(b.strip("'") != "binary" for a, b in zip(tokens, tokens[1:]) if a == "collate"):
+            raise SchemaMigrationError(f"incompatible {table} collation")
+
+
+# One source for the actual bootstrap and the retention precondition.
+DECISION_TRIGGERS = (
+    """create trigger if not exists scene_decision_samples_insert
+after insert on scene_activity_decisions when json_valid(new.sample_ids_json)
+begin
+    insert or ignore into scene_decision_samples
+    select new.id,cast(value as text) from json_each(new.sample_ids_json)
+    where value is not null;
+end""",
+    """create trigger if not exists scene_decision_samples_update
+after update of sample_ids_json on scene_activity_decisions
+begin
+    delete from scene_decision_samples where decision_id=new.id;
+    insert or ignore into scene_decision_samples
+    select new.id,cast(value as text)
+    from json_each(case when json_valid(new.sample_ids_json)
+                        then new.sample_ids_json else '[]' end)
+    where value is not null;
+end""",
+)
+
+
+def validate_decision_links(conn: sqlite3.Connection, version: int) -> None:
+    """Retention may delete a referenced sample if any of these objects are lost."""
+    if not version:
+        # A fresh bootstrap can have stopped halfway through its DDL. Only
+        # let it finish missing objects if there are no decisions to protect.
+        exists = conn.execute("select 1 from main.sqlite_schema where type='table' "
+                              "and name='scene_activity_decisions' collate nocase").fetchone()
+        if not exists or not conn.execute("select 1 from main.scene_activity_decisions limit 1").fetchone():
+            return
+    # The triggers write positional values. Validate physical order, nullability
+    # and cascade semantics in addition to the two-column conflict key.
+    columns = [(r[1], r[3]) for r in conn.execute("pragma main.table_info(scene_decision_samples)")]
+    foreign = [tuple(r[2:7]) for r in conn.execute("pragma main.foreign_key_list(scene_decision_samples)")]
+    if (columns != [("decision_id", 1), ("sample_id", 1)]
+            or foreign != [("scene_activity_decisions", "decision_id", "id", "NO ACTION", "CASCADE")]):
+        raise SchemaMigrationError("main: invalid scene_decision_samples layout")
+    objects = dict(conn.execute("select lower(name), sql from main.sqlite_schema where type='trigger' "
+                                "and tbl_name='scene_activity_decisions'"))
+    for ddl in DECISION_TRIGGERS:
+        expected = ddl.replace("create trigger if not exists", "create trigger")
+        name = expected.split()[2]
+        if not equivalent_sql(objects.get(name, ""), expected):
+            raise SchemaMigrationError(f"main: missing or incompatible {name}")
 
 
 def validate_tables(conn: sqlite3.Connection, database: str) -> None:
