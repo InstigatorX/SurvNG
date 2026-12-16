@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Literal
 
-from .main_database import closing_connection_factory
+from .main_database import connect_database
 from .schema_bootstrap import schema_bootstrap
 from .schema_migrations import migrate_schema, preflight_schema
 from .media_storage import MediaStorageRegistry, path_presence
@@ -156,10 +156,7 @@ def _has_media_history(
         path.stat()
     except FileNotFoundError:
         return False
-    with sqlite3.connect(
-        path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2,
-        factory=closing_connection_factory("volume_identity"),
-    ) as conn:
+    with connect_database(path, "volume_identity", mode="ro", timeout=2.0) as conn:
         conn.execute("begin")
         tables = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
         relative = "." if storage_dir.is_relative_to(root) else os.path.relpath(root, storage_dir)
@@ -283,10 +280,7 @@ class VolumeIdentityStore:
                     return
             except FileNotFoundError:
                 return
-            with sqlite3.connect(
-                path.as_uri() + "?mode=ro", uri=True, timeout=5.0,
-                factory=closing_connection_factory("volume_identity"),
-            ) as legacy:
+            with connect_database(path, "volume_identity", mode="ro") as legacy:
                 version = preflight_schema(legacy, "volume_identity")
                 for root in roots:
                     row = legacy.execute(
@@ -407,9 +401,8 @@ class VolumeIdentityStore:
         try:
             if not self._initialized:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(
-                self.path.absolute().as_uri() + ("?mode=rw" if self._initialized else "?mode=rwc"),
-                uri=True, timeout=5.0, factory=closing_connection_factory("volume_identity"),
+            connection = connect_database(
+                self.path, "volume_identity", mode="rw" if self._initialized else "rwc",
             )
         except OSError as error:
             raise VolumeStoreUnavailable(str(error)) from error

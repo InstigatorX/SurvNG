@@ -16,6 +16,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from ..main_database import connect_database
 from ..schema_bootstrap import schema_bootstrap
 from ..schema_migrations import migrate_schema, preflight_owner_schema
 from . import crop_files, crop_schema
@@ -150,11 +151,7 @@ class FaceCaptureStore:
         self.retry_crop_deletions()
 
     def _connect(self, *, create: bool = False) -> sqlite3.Connection:
-        mode = "rwc" if create else "rw"
-        connection = sqlite3.connect(self.path.as_uri() + "?mode=" + mode, uri=True, timeout=10.0,
-                                     factory=ClosingConnection)
-        connection.row_factory = sqlite3.Row
-        return connection
+        return connect_database(self.path, "face", mode="rwc" if create else "rw")
 
     def retry_crop_deletions(self, *, fresh_only: bool = False) -> int:
         """Retry committed cleanup independently of capture and identity hand-off."""

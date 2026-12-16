@@ -58,14 +58,24 @@ bucket holding that rank, capped at the window maximum).
   stall minus the interval. A stall of 1 s or more is logged at most once per
   five minutes. `event_loop.probe_lag_ms` (one 10 ms probe per request) and
   `event_loop.tasks` are unchanged.
-- `databases.domains.<name>`: per SQLite contention domain (`main`, `jobs`,
-  `recording_index`, `telemetry`, `exports`, `face_dataset`; `other` for an
-  unlabelled `ClosingDatabaseConnection`). `transaction_ms` is the duration
-  of each `with connection:` block from enter to commit/rollback and close;
-  `transactions_failed` counts blocks that ended in an exception;
-  `busy_errors` counts those that ended in a SQLite "locked"/"busy"
-  `OperationalError` after SQLite's own busy timeout. Connections used
-  without a `with` block are not timed.
+- `databases.domains.<name>` groups SQLite work by store. The labels are
+  `main`, `jobs`, `recording_index`, `telemetry`, `exports`, `volume_identity`,
+  `face`, `speech`, `ema`, `face_dataset` and `other` for an unlabelled
+  `ClosingDatabaseConnection`. The metrics cover `with connection:` blocks.
+  The EMA writer keeps its connection across batches and closes it at
+  shutdown. Its reader owns a separate, short-lived connection.
+  - `transaction_ms` covers the whole block through commit or rollback and
+    any close. `statements_ms` totals time spent executing SQL, including
+    SQLite busy handling, excluding subsequent row fetching. `commit_ms`
+    measures pending commits at context exit and calls to `commit()`.
+  - `write_lock_wait_ms` measures only contended main writer acquisitions.
+    `write_lock_hold_ms` totals the time the context owned the main writer.
+    Holds overlap SQL execution, commit and work between statements.
+    These phases cannot be summed to recover transaction duration.
+    A window with no observed waits has no wait maximum.
+  - `transactions_failed` counts exceptions escaping the context.
+    `busy_errors` counts those that are locked or busy SQLite operational
+    errors. This includes a rejected attempt to promote a live reader.
 - `databases.main_write_lock`: the process-wide main-database writer lock.
   `acquisitions` and `contended` are counters; `wait_ms` records contended
   acquisitions only (uncontended ones wait ~0); `hold_ms` records every
@@ -74,6 +84,15 @@ bucket holding that rank, capped at the window maximum).
   not instrumented.
 - `databases.metric_failures` and `main_write_lock.metric_failures` count
   metric recording errors; these never affect the transaction or lock.
+
+For main read-modify-write work, start with `BEGIN IMMEDIATE` to reserve
+the writer before reading. A deferred snapshot or an unfinished cursor
+can hold SQLite resources needed by another writer. An attempt to write
+from that state fails immediately if the process writer is already taken.
+Close retained cursors after iteration. Roll back and retry the whole
+operation on a fresh snapshot if retrying is safe. A failed commit can
+leave the transaction open, so the owner retains the writer until the
+transaction ends or the connection closes.
 
 The production soak collector (`scripts/production-soak.py`) records these
 fields in each sample and flags threshold breaches in `--summarize`.

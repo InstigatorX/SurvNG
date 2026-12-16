@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, Sequence
 
-from .main_database import closing_connection_factory
+from .main_database import connect_database
 from .schema_bootstrap import schema_bootstrap
 from .schema_migrations import migrate_schema, preflight_schema
 from .recording_media import concatenated_clip_timing, recording_concat_input_args, recording_concat_timing
@@ -64,14 +64,7 @@ class MediaExportStore:
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(
-            self.path,
-            timeout=10.0,
-            factory=closing_connection_factory("exports"),
-        )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 10000")
-        return connection
+        return connect_database(self.path, "exports")
 
     def _initialize(self) -> None:
         with schema_bootstrap(self.path), self._connect() as connection:

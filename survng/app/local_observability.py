@@ -247,6 +247,7 @@ _SLOW_SITE_RE = re.compile(r"[A-Za-z0-9_./:<> -]{1,160}")
 _SLOW_SITE_FIELDS = (
     "count", "total_ms", "max_ms", "last_ms", "last_at_epoch_seconds",
     "max_write_lock_ms", "last_write_lock_ms",
+    "max_write_lock_wait_ms", "last_write_lock_wait_ms",
     "max_statements_ms", "last_statements_ms",
     "max_statement_calls", "last_statement_calls",
     "max_episode_lookup_calls", "last_episode_lookup_calls",
@@ -338,9 +339,13 @@ def _database_snapshot(
         "domains": {
             name: {
                 **_numeric_fields(value, ("transactions_failed", "busy_errors")),
-                "transaction_ms": _histogram_snapshot(
-                    value.get("transaction_ms") if isinstance(value, dict) else None
-                ),
+                **{
+                    key: _histogram_snapshot(value.get(key) if isinstance(value, dict) else None)
+                    for key in (
+                        "transaction_ms", "statements_ms", "commit_ms",
+                        "write_lock_wait_ms", "write_lock_hold_ms",
+                    )
+                },
             }
             for name, value in list(domains.items())[:MAX_DATABASE_DOMAINS]
             if _motion_identifier(name) is not None

@@ -561,11 +561,9 @@ class EventStore(
 
     def _connect(self) -> MainDatabaseConnection:
         conn = connect_main_database(
-            self.db_path, timeout=10.0, write_lock=self._database_write_lock
+            self.db_path, timeout=10.0, write_lock=self._database_write_lock, enable_foreign_keys=True,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("pragma busy_timeout = 10000")
-        conn.execute("pragma foreign_keys = on")
         return conn
 
     def _portable_recording(self, path: str) -> str:

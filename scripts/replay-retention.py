@@ -159,15 +159,18 @@ def wal(root: Path, count: int, seed: int) -> dict:
             waits = []
 
             class ObservedLock:
-                def acquire(self):
+                def acquire(self, blocking=True):
                     stamp = time.perf_counter()
                     if original.acquire(blocking=False):
                         original.release()
                         ready.set()
                         raise RuntimeError("writer lock was not held")
+                    if not blocking:
+                        return False
                     ready.set()
                     require(original.acquire(timeout=5), "writer lock release timeout")
                     waits.append(elapsed(stamp))
+                    return True
 
                 def release(self):
                     original.release()
