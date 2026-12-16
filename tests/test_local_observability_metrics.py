@@ -179,6 +179,8 @@ def test_runtime_status_reports_database_metrics_without_sensitive_text(tmp_path
     try:
         with connection:
             connection.execute("select 'secret-sql'").fetchone()
+            connection.execute("begin")
+            connection.commit()
             raise sqlite3.OperationalError("database is locked: secret-sql")
     except sqlite3.OperationalError:
         pass
@@ -202,6 +204,11 @@ def test_runtime_status_reports_database_metrics_without_sensitive_text(tmp_path
     assert exports["busy_errors"] >= 1
     assert exports["transactions_failed"] >= 1
     assert exports["transaction_ms"]["count"] >= 1
+    assert exports["statements_ms"]["count"] >= 1
+    assert exports["commit_ms"]["count"] >= 1
+    for field in ("write_lock_wait_ms", "write_lock_hold_ms"):
+        assert exports[field]["count"] == 0
+        assert exports[field]["recent"]["max_ms"] is None
     lock = databases["main_write_lock"]
     assert lock["available"] is True
     assert lock["acquisitions"] == 1

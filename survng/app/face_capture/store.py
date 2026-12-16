@@ -14,6 +14,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from ..main_database import connect_database
 from ..schema_bootstrap import schema_bootstrap
 from ..schema_migrations import migrate_schema, preflight_owner_schema
 from .groups import drop_empty_groups, ensure_group_schema, recompute_group
@@ -143,9 +144,7 @@ class FaceCaptureStore:
             migrate_schema(connection, "face")
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=10.0, factory=ClosingConnection)
-        connection.row_factory = sqlite3.Row
-        return connection
+        return connect_database(self.path, "face")
 
     def attempts(self, event_ids: Iterable[int]) -> dict[int, tuple[str, int, int]]:
         """event id -> (state, attempts, capture version) for events seen before."""

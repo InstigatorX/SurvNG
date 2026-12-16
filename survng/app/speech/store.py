@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from ..main_database import ClosingDatabaseConnection
+from ..main_database import connect_database
 from ..schema_bootstrap import schema_bootstrap
 from ..schema_migrations import migrate_schema, preflight_schema
 
@@ -58,11 +58,7 @@ class SpeechStore:
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=2.0, factory=ClosingDatabaseConnection)
-        conn.row_factory = sqlite3.Row
-        conn.execute("pragma synchronous=normal")
-        conn.execute("pragma busy_timeout=2000")
-        return conn
+        return connect_database(self.path, "speech")
 
     def _initialize(self) -> None:
         with schema_bootstrap(self.path), self._lock, self._connect() as conn:

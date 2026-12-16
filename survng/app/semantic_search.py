@@ -516,11 +516,9 @@ class SemanticIndex:
 
     def _connect(self) -> sqlite3.Connection:
         connection = connect_main_database(
-            self.database_path, timeout=10.0, write_lock=self._database_write_lock
+            self.database_path, timeout=10.0, write_lock=self._database_write_lock, enable_foreign_keys=True,
         )
         connection.row_factory = sqlite3.Row
-        connection.execute("pragma busy_timeout = 10000")
-        connection.execute("pragma foreign_keys = on")
         return connection
 
     def _init_db(self) -> None:
