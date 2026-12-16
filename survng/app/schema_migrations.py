@@ -14,7 +14,9 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from .schema_contracts import SchemaMigrationError, equivalent_sql, missing_indexes, validate_tables
+from .schema_contracts import (
+    SchemaMigrationError, equivalent_sql, missing_indexes, validate_decision_links, validate_tables,
+)
 
 
 @dataclass(frozen=True)
@@ -261,6 +263,10 @@ def _validate_existing_tables(
 _ADOPTED_REQUIREMENTS = {
     ("main", 1): (
         ("media_deletion_claims", "path role claimed_at"),
+        ("scene_activity_decisions", "id sample_ids_json"),
+        ("scene_decision_samples", "decision_id sample_id"),
+        ("acquired_samples", "id camera_id captured_epoch status snapshot_path recording_path"),
+        ("acquired_sample_observations", "sample_id observation_id"),
         ("survng_metadata", "key value"),
     ),
     ("main", 5): (("recording_attachment_issues", "event_id acquired_id scene_id attempted_path reason"),),
@@ -300,6 +306,8 @@ def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: i
         missing.update((table, field) for field in columns - _columns(conn, table))
     validate_tables(conn, database)
     absent = missing_indexes(conn, database, version)
+    if database == "main":
+        validate_decision_links(conn, version)
     if missing:
         repair = _OWNER_REPAIRS.get(database)
         message = f"{database}: missing required columns {sorted(missing)}"
@@ -444,6 +452,8 @@ def _read_history(conn: sqlite3.Connection, database: str, projection: bool) -> 
             _validate_existing_tables(conn, database, tables, legacy)
             validate_tables(conn, database)
             missing_indexes(conn, database, 0)
+            if database == "main":
+                validate_decision_links(conn, 0)
         return 0
     receipt = {"version", "database_name", "name", "checksum", "applied_at", "duration_ms"}
     missing = receipt - _columns(conn, "schema_migrations")
