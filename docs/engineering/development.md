@@ -84,6 +84,27 @@ restore the matching backup with the application stopped. Never decrement
 a version marker or delete the history to force a downgrade. Older binaries
 that predate the framework cannot enforce this check.
 
+### Validating a restored database set
+
+Store owners check the SQLite keys, column affinities and index definitions
+before issuing or trusting receipts. Only the main owner may recreate missing
+classifier and scene review indexes on a stamped store. This can take a
+writer reservation and scan the indexed table. A conflicting object, ambiguous
+volume root or damaged change trigger stops initialization. Preserve that file
+for investigation. Restore from a known consistent set or rehearse a specific
+repair on a private copy. Do not drop constraints to bypass a failed check.
+
+For an actual recovery, stop all writers, drain final recording work and
+identify the exact running revision and configuration. Capture both database
+trees with their sidecars, identities, volume witnesses and matching snapshots
+of all media roots at that stopped point. Verify the set on isolated storage.
+Check each schema history, SQLite integrity, foreign keys, representative media
+hashes, index links, ownership and two full reopens before trusting it. Keep
+the new state separately if the application has accepted writes since capture.
+Rolling the databases back without the corresponding footage can resurrect
+stale deletion claims and lose evidence. If a matching set is unavailable,
+keep the newer state and plan forward recovery with the owner.
+
 ## Recorder rollback
 
 Before switching to a build that predates recorder clock calibration,

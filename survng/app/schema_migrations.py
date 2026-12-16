@@ -14,9 +14,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-
-class SchemaMigrationError(sqlite3.DatabaseError):
-    """The database cannot safely be opened by this build."""
+from .schema_contracts import SchemaMigrationError, equivalent_sql, missing_indexes, validate_tables
 
 
 @dataclass(frozen=True)
@@ -295,11 +293,13 @@ def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: i
             required.setdefault(table, set()).update(fields.split())
         for table, column, _ in step.additions:
             required.setdefault(table, set()).add(column)
-    missing = set()
+    missing: set[tuple[str, str]] = set()
     for table, columns in required.items():
         if not _has_table(conn, table):
             raise SchemaMigrationError(f"{database}: missing table {table}")
         missing.update((table, field) for field in columns - _columns(conn, table))
+    validate_tables(conn, database)
+    absent = missing_indexes(conn, database, version)
     if missing:
         repair = _OWNER_REPAIRS.get(database)
         message = f"{database}: missing required columns {sorted(missing)}"
@@ -315,8 +315,10 @@ def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: i
         ))
         for ddl in RECORDING_DAY_TRIGGERS:
             expected = ddl.replace("create trigger if not exists", "CREATE TRIGGER")
-            if expected not in triggers.values():
+            if not any(equivalent_sql(sql, expected) for sql in triggers.values()):
                 raise SchemaMigrationError("recordings: invalid retention revision triggers")
+    if absent:
+        raise _IncompleteRestore(f"{database}: missing indexes {absent}")
 
 
 def _validate_revision_table(conn: sqlite3.Connection, table: str, key: str) -> None:
@@ -326,7 +328,7 @@ def _validate_revision_table(conn: sqlite3.Connection, table: str, key: str) -> 
         "select sql from main.sqlite_schema where type='table' and name=?", (table,),
     ).fetchone()
     expected = f"create table {table}({key} integer primary key, revision blob not null)"
-    if not row or str(row[0]).lower() != expected or conn.execute(
+    if not row or not equivalent_sql(str(row[0]), expected) or conn.execute(
         f"pragma main.index_list({table})"
     ).fetchone():
         raise SchemaMigrationError(f"incompatible revision table: {table}")
@@ -343,19 +345,16 @@ def preflight_owner_schema(conn: sqlite3.Connection, database: str) -> None:
                 preflight_schema(conn, database)
             except _IncompleteRestore:
                 _OWNER_REPAIRS[database].apply(conn, database)
+                if database == "main" and conn.execute("pragma user_version").fetchone()[0] >= 3:
+                    # Only missing indexes can reach this point. Never replace
+                    # an existing object or alter the original receipts.
+                    for ddl in MIGRATIONS["main"][2].sql:
+                        conn.execute(ddl)
                 preflight_schema(conn, database)
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
-
-
-def repair_classifier_hints(conn: sqlite3.Connection) -> None:
-    """Restore a missing secondary index on an otherwise complete classifier table."""
-    if not conn.execute(
-        "select 1 from sqlite_master where type='index' and name='object_crop_classes_hint'"
-    ).fetchone():
-        conn.execute(_CLASSIFIER_HINTS.sql[0])
 
 
 def _has_table(conn: sqlite3.Connection, table: str) -> bool:
@@ -443,6 +442,8 @@ def _read_history(conn: sqlite3.Connection, database: str, projection: bool) -> 
         # cannot adopt the main store or issue migration receipts.
         if not (projection and database == "main"):
             _validate_existing_tables(conn, database, tables, legacy)
+            validate_tables(conn, database)
+            missing_indexes(conn, database, 0)
         return 0
     receipt = {"version", "database_name", "name", "checksum", "applied_at", "duration_ms"}
     missing = receipt - _columns(conn, "schema_migrations")

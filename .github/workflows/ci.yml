@@ -102,6 +102,7 @@ jobs:
             tests/test_main_database_metrics.py \
             tests/test_main_database.py \
             tests/test_schema_migrations.py \
+            tests/test_schema_physical.py \
             tests/test_schema_bootstrap.py \
             tests/test_slow_lock_sites.py \
             tests/test_snapshot_reference_plan.py \
