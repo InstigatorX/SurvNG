@@ -34,14 +34,12 @@ def _report_json(raw: str, projection: TypeAdapter[Any]) -> Any:
     """Materialize only the top-level fields needed by the motion report."""
     # Keep the original Python truthiness and identity checks. In particular,
     # an empty qualification and an unknown-only qualification are distinct.
-    # Leave escaped spellings, NULs and nonstandard numbers to the original
-    # parser, along with legacy arrays containing non-object entries.
-    if "\\u" not in raw and "\x00" not in raw and "NaN" not in raw and "Infinity" not in raw:
-        try:
-            return projection.validate_json(raw, strict=True)
-        except ValidationError:
-            pass
-    return json.loads(raw)
+    try:
+        return projection.validate_json(raw, strict=True)
+    except ValidationError:
+        # The original decoder also accepts legacy arrays with non-object
+        # entries and leaves malformed JSON to the caller's existing handler.
+        return json.loads(raw)
 
 
 def _motion_qualification(objects: Any) -> dict[str, Any] | None:
