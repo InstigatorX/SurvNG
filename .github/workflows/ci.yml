@@ -21,7 +21,7 @@ jobs:
         run: python scripts/check-requirements-lock.py
       - uses: actions/setup-node@v7.1.0
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Runner diagnostics
@@ -196,6 +196,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
+      # Node.js 22 is the oldest version the install guide accepts for
+      # building the web interface; the other jobs use 24.
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: "22"
