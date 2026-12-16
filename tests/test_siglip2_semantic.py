@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from tokenizers import Padding, Tokenizer
+from tokenizers import Padding, Tokenizer, normalizers
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
@@ -219,20 +219,46 @@ class Siglip2ContractTest(unittest.TestCase):
         self.assertEqual(int(encoded["input_ids"][0, 0]), 2)
         self.assertEqual(int(encoded["input_ids"][0, -1]), 0)
 
+    def test_tokenizer_keeps_the_file_normalizer_and_truncates_to_64(self) -> None:
+        # Like the real file, this one has a normalizer of its own: lowercasing
+        # must run before it, not replace it. Without it "-" is a token (unknown).
+        tokenizer = Tokenizer(WordLevel(
+            {"[PAD]": 0, "[UNK]": 1, "red": 2, "truck": 3},
+            unk_token="[UNK]",
+        ))
+        tokenizer.normalizer = normalizers.Replace("-", " ")
+        tokenizer.pre_tokenizer = Whitespace()
+        tokenizer.padding = Padding(length=SIGLIP2_TEXT_LENGTH, pad_id=0, pad_token="[PAD]")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "tokenizer.json"
+            tokenizer.save(str(path))
+            encoded = Siglip2Tokenizer(path)(["RED-Truck", "red truck " * 50])["input_ids"]
+
+        self.assertEqual(encoded[0].tolist(), [2, 3, *([0] * (SIGLIP2_TEXT_LENGTH - 2))])
+        self.assertEqual(encoded[1].tolist(), [2, 3] * (SIGLIP2_TEXT_LENGTH // 2))
+
     def test_the_pinned_tokenizer_file_keeps_its_token_ids(self) -> None:
-        """Run where the SigLIP 2 package is installed; a tokenizers upgrade must not move ids.
+        """A tokenizers upgrade must not move ids from the pinned tokenizer.json.
 
         The vocabulary digest covers the file, not the library, so a library
         that tokenized differently would only show up as shifted search results.
+        Set SURVNG_SIGLIP2_TOKENIZER to an installed file to require this check;
+        without it the test looks under the repository's models directory and
+        skips when the file is not there.
         """
-        path = Path(os.environ.get("SURVNG_SIGLIP2_TOKENIZER") or (
+        requested = os.environ.get("SURVNG_SIGLIP2_TOKENIZER")
+        path = Path(requested or (
             Path(__file__).resolve().parents[1] / "models" / SIGLIP2_PACKAGE_DIRNAME / "tokenizer.json"
         ))
-        if not path.is_file():
+        if requested:
+            self.assertTrue(path.is_file(), f"SURVNG_SIGLIP2_TOKENIZER is not a file: {path}")
+        elif not path.is_file():
             self.skipTest(f"the SigLIP 2 tokenizer file is not installed at {path}")
         pinned = next(digest for name, digest, _size in SIGLIP2_FILES if name == "tokenizer.json")
         loaded = Siglip2Tokenizer(path)
-        if loaded.vocabulary_digest != pinned:
+        if requested:
+            self.assertEqual(loaded.vocabulary_digest, pinned, f"{path} is not the pinned SigLIP 2 tokenizer file")
+        elif loaded.vocabulary_digest != pinned:
             self.skipTest(f"{path} is not the pinned SigLIP 2 tokenizer file")
 
         encoded = loaded([text for text, _ids in _SIGLIP2_GOLDEN_IDS])["input_ids"]

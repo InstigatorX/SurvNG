@@ -105,7 +105,6 @@ tests/test_semantic_exporter.py
 tests/test_semantic_refresh.py
 tests/test_semantic_routes.py
 tests/test_semantic_tools.py
-tests/test_siglip2_semantic.py
 tests/test_sparse_identity.py
 tests/test_state_events.py
 tests/test_stationary_subjects.py

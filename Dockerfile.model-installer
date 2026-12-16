@@ -8,7 +8,8 @@ ARG SURVNG_GIT_SHA=
 ENV DEBIAN_FRONTEND=noninteractive \
     SURVNG_INSTALLER_IN_CONTAINER=1 \
     SURVNG_MODELS_DIR=/models-out \
-    SURVNG_CONFIG_DIR=/config-out
+    SURVNG_CONFIG_DIR=/config-out \
+    OPENVINO_TELEMETRY_OPTOUT=1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

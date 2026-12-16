@@ -917,7 +917,9 @@ openvino-genai==2026.5.1.0 \
 openvino-telemetry==2026.5.1 \
     --hash=sha256:52524b9c3b483c2fa78c9d542f4a181f26edeef6a07a21d0690a91e4eb7da1aa \
     --hash=sha256:84f5bebf40a70fd442c78fdd7b2c62087cee05594610c538c85917819a6a65cf
-    # via openvino
+    # via
+    #   -r requirements.txt
+    #   openvino
 openvino-tokenizers==2026.5.1.0 \
     --hash=sha256:882d5d4a399a6ab72a8b7c5c0d1afacb4ef59d9d6797e27f86219a628e9947e7 \
     --hash=sha256:b4ecb8cf6f8fd5b54a594491d429b44fa17037494e8b9ef82ad2ed28a94519cf \
