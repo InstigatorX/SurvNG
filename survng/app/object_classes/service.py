@@ -24,7 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import queue
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -55,6 +55,10 @@ from .model import (
 LOGGER = logging.getLogger(__name__)
 
 BATCH_ROWS = 500
+# Scan at most one semantic scoring block of ids per checkpoint. Sparse
+# pages need not commit progress every 500 unrelated vectors. The number
+# of blobs read and scored in a walk remains limited by BATCH_ROWS.
+SCAN_ROWS = 8_192
 REWIND_ROWS = 2_000
 IDLE_SECONDS = 30.0
 # Tags and classifier edits arrive in bursts, and each settled burst re-walks
@@ -80,6 +84,13 @@ def _decode(blob: bytes) -> np.ndarray:
     vector = np.frombuffer(blob, dtype=np.float16).astype(np.float32)
     norm = float(np.linalg.norm(vector))
     return vector / norm if norm else vector
+
+
+def _crop_version(crop: Mapping[str, Any]) -> tuple:
+    # An upsert keeps its rowid. Even the timestamp can collide. Compare
+    # scoring inputs for this pass without retaining the embedding blobs.
+    return (crop["event_id"], crop["observation_id"], crop["created_at"], crop["object_label"],
+            crop["image_path"], crop["bbox_json"], hashlib.sha256(crop["embedding_blob"]).digest())
 
 
 def _min_side(bbox_json: str) -> float:
@@ -131,7 +142,13 @@ class ObjectClassificationService:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
-        self._woken: "queue.Queue[int]" = queue.Queue(MAX_WAKE_EVENTS)
+        self._wake_lock = threading.Lock()
+        self._woken: set[int] = set()
+        # At most one waiting range per policy: only failed active wakes
+        # own live deletes. A disabled worker may have missed a silent purge.
+        self._missed: dict[bool, tuple[int, int]] = {}
+        self._recovering: tuple[int, int, bool] | None = None
+        self._deferred = threading.Event()
         self._overflow = threading.Event()
         self._refresh_at: float | None = 0.0  # monotonic time a refresh is due
         self._refresh_lock = threading.Lock()
@@ -216,18 +233,19 @@ class ObjectClassificationService:
 
     def _on_index_write(self, identity: Any, event_ids: Iterable[int]) -> None:
         event_ids = list(event_ids)
-        if not event_ids:
-            # A whole source of the generation went (crop indexing switched
-            # off): no ids to reconcile, so rewind and prune orphans instead.
-            self._overflow.set()
-        for event_id in event_ids:
-            try:
-                self._woken.put_nowait(int(event_id))
-            except queue.Full:
-                # The tail walk still finds new crops; only in-place rewrites
-                # of these events wait for the next start's rewind.
+        if event_ids:
+            if not self._enabled() or self.state == "waiting_for_smart_search" or (
+                    self.state == "idle" and not self._prepared):
+                # Coalesce while unavailable. Never turn unrelated semantic
+                # indexing into a per-event write backlog while switched off.
+                self._remember_missed(event_ids)
+                return
+            self._requeue(event_ids, identity.vector_key if identity is not None else None)
+        else:
+            # A whole source went away. Rewind and prune silently, without
+            # requesting a rescore of unrelated vectors.
+            with self._wake_lock:
                 self._overflow.set()
-                break
         self._wake.set()
 
     def _run(self) -> None:
@@ -255,7 +273,7 @@ class ObjectClassificationService:
             with self._refresh_lock:
                 if self._refresh_at is not None:
                     timeout = max(0.05, min(timeout, self._refresh_at - time.monotonic()))
-            if self._woken.empty():
+            if not self._has_woken():
                 self._wake.wait(timeout)
             self._wake.clear()
 
@@ -317,8 +335,8 @@ class ObjectClassificationService:
     def run_once(self) -> None:
         if not self._enabled():
             self.state = "disabled"
-            if self._drain_woken():
-                # Their rewrites and deletes go unreconciled: catch up when back on.
+            if self._has_woken():
+                # Retain rewrites and deletes outside the rewind while off.
                 self._caught_up = False
             return
         generation = self.generation
@@ -327,6 +345,7 @@ class ObjectClassificationService:
             return
         if generation != self._generation:
             self._generation = generation
+            self._deferred.set()  # pick up overflow from an earlier worker
             self._caught_up = False
             self.request_refresh(delay=0.0)
         with self._refresh_lock:
@@ -347,7 +366,8 @@ class ObjectClassificationService:
                 return
         if not self._prepared:
             self.state = "idle"
-            if self._drain_woken():
+            if woken := self._drain_woken():
+                self._remember_missed(woken)
                 self._caught_up = False
             return
         was_idle = self.state == "idle" and self._caught_up and not refresh_due
@@ -384,52 +404,140 @@ class ObjectClassificationService:
                 # A continuation alone need not re-read rescore state and the
                 # embedding tail on every page. Always check them on the last.
                 continuation_only = (was_idle and page[1] is not None
-                                     and self._woken.empty() and not self._overflow.is_set())
+                                     and not self._has_woken() and not self._overflow.is_set())
         if not self._caught_up:
-            cursor = self._events.object_classifier_cursor(generation)
-            if cursor is None:
-                # First enable: the archive is classified without publishing.
-                # The walk scores every crop with every classifier as it is
-                # now, so it is their rescore too; an interrupted walk resumes
-                # from its cursor at the next start.
-                for item in self._prepared.values():
-                    self._save_rescore_state(item.spec.id, item.scoring_key, 0, True)
-                # Only what was indexed before the walk began is archive: crops
-                # of live incidents indexed during a long walk still publish.
-                bounds = self._events.semantic_embedding_id_range(generation)
-                if not self._tail_walk(generation, 0, silent=True, silent_until=bounds[1] if bounds else 0):
-                    return
-            elif not self._tail_walk(generation, max(0, cursor - REWIND_ROWS), silent=False):
+            if not self._catch_up(generation):
                 return
             self._caught_up = True
         if not continuation_only:
             if not self._rescore_pending(generation):
                 return  # stopped, switched off, a retrain due, or a catch-up needed: it resumes after
             self._live_work(generation)
+        if page is not None and page[0] and self._has_woken(recovery_only=True):
+            # A later recovery page may own this deletion's live notification.
+            # Ordinary writes after the drain cannot add an orphan to this page.
+            page = None
         if page is not None and not self._finish_prune_page(generation, *page):
             return
         self.state = "idle"
 
+    def _catch_up(self, generation: tuple[str, str]) -> bool:
+        cursor, eligible, archive = self._events.object_classifier_progress(generation)
+        if cursor is None:
+            # First enable also rescores every classifier. Keep its original
+            # silent boundary across a stop, even before the first crop.
+            for item in self._prepared.values():
+                self._save_rescore_state(item.spec.id, item.scoring_key, 0, True)
+            bounds = self._events.semantic_embedding_id_range(generation)
+            archive = bounds[1] if bounds else 0
+            if archive:
+                self._events.set_object_classifier_cursor(generation, 0, archive=archive)
+            return self._tail_walk(generation, 0, silent_until=archive)
+
+        # A formerly ineligible row in the suffix may have been rewritten
+        # while the listener was down. Replay through the frozen end in pages.
+        return self._tail_walk(generation, max(0, eligible - REWIND_ROWS), current=cursor,
+                               eligible=eligible, silent_until=archive)
+
+    def _remember_missed(self, event_ids: Sequence[int], *, live_deletes: bool = False) -> None:
+        # Both a disabled worker and unavailable spill storage need to
+        # reconcile existing results, not just newly eligible vectors.
+        first, last = min(event_ids), max(event_ids)
+        with self._wake_lock:
+            prior = self._missed.get(live_deletes)
+            if prior is not None:
+                first, last = min(first, prior[0]), max(last, prior[1])
+            self._missed[live_deletes] = (first, last)
+
     def _live_work(self, generation: tuple[str, str]) -> None:
         """Woken events and new crops: the work that may publish."""
-        woken = self._drain_woken()
-        if woken:
+        cursor, eligible, archive = self._events.object_classifier_progress(generation)
+        cursor = cursor or 0
+        # Freeze one range so a new wake behind its cursor cannot reset
+        # progress or be lost. Advance only after successful reconciliation.
+        with self._wake_lock:
+            if self._recovering is None and self._missed:
+                live_deletes = True in self._missed
+                self._recovering = (*self._missed.pop(live_deletes), live_deletes)
+                if not live_deletes:
+                    self._prune_requested = True
+                    self._wake.set()
+        recovery = []
+        next_range = None
+        live_deletes = False
+        if self._recovering is not None:
+            first, end, live_deletes = self._recovering
+            recovery = self._events.object_classifier_recovery_page(first, end, limit=BATCH_ROWS)
+            if len(recovery) == BATCH_ROWS and recovery[-1] < end:
+                next_range = (recovery[-1] + 1, end, live_deletes)
+        deferred = []
+        if self._deferred.is_set():
+            # Clear before reading so another commit during the read or
+            # reconciliation cannot lose its signal.
+            self._deferred.clear()
             try:
-                self._reconcile_events(generation, woken)
+                deferred = self._events.object_classifier_wake_page(generation, limit=BATCH_ROWS)
             except Exception:
-                # The pass fails and is retried: its events must still be there.
-                self._requeue(woken)
+                self._deferred.set()
                 raise
-        cursor = self._events.object_classifier_cursor(generation) or 0
-        self._tail_walk(generation, cursor, silent=False)
-
-    def _requeue(self, event_ids: Iterable[int]) -> None:
-        for event_id in event_ids:
+            if len(deferred) == BATCH_ROWS:
+                self._deferred.set()
+        woken = self._drain_woken()
+        seen = {}
+        if woken or deferred or recovery:
+            complete = False
             try:
-                self._woken.put_nowait(int(event_id))
-            except queue.Full:
-                self._overflow.set()
-                return
+                exact = set(woken) | {event_id for event_id, _, _ in deferred}
+                paused = set() if live_deletes else set(recovery) - exact
+                seen = self._reconcile_events(generation, sorted(exact | set(recovery)), cursor, paused)
+                if seen is None:
+                    return
+                if deferred:
+                    self._events.acknowledge_object_classifier_wakes(deferred)
+                complete = True
+            finally:
+                if not complete:
+                    if deferred:
+                        self._deferred.set()
+                    self._requeue(woken, generation)
+        self._recovering = next_range
+        self._tail_walk(generation, cursor, eligible=eligible, silent_until=archive, seen=seen)
+
+    def _requeue(self, event_ids: Iterable[int], generation: tuple[str, str] | None) -> None:
+        excess = []
+        with self._wake_lock:
+            for event_id in event_ids:
+                event_id = int(event_id)
+                if event_id in self._woken:
+                    continue
+                if len(self._woken) >= MAX_WAKE_EVENTS:
+                    excess.append(event_id)
+                else:
+                    self._woken.add(event_id)
+        if not excess:
+            return
+        # A generation rescore cannot recover deleted or relabelled crops.
+        # Preserve exact event ownership outside the wake lock, and only on
+        # real overflow. A failure must not silently look like an empty queue.
+        try:
+            try:
+                self._events.defer_object_classifier_wakes(generation, excess)
+            except sqlite3.OperationalError:
+                self._events.defer_object_classifier_wakes(generation, excess)
+        except Exception as exc:
+            self._remember_missed(excess, live_deletes=True)
+            self._log_error(f"could not persist object classifier overflow: {exc}")
+            raise
+        finally:
+            self._deferred.set()
+            self._wake.set()
+
+    def _has_woken(self, *, recovery_only: bool = False) -> bool:
+        with self._wake_lock:
+            if self._woken and not recovery_only:
+                return True
+            return bool(self._prepared) and (
+                self._deferred.is_set() or bool(self._missed) or self._recovering is not None)
 
     def _keep_walking(self, generation: tuple[str, str]) -> bool:
         """Whether a walk may take its next batch: not stopped, still switched
@@ -437,18 +545,12 @@ class ObjectClassificationService:
         return not self._stop.is_set() and bool(self._enabled()) and self.generation == generation
 
     def _drain_woken(self) -> list[int]:
-        events: set[int] = set()
-        while True:
-            try:
-                events.add(self._woken.get_nowait())
-            except queue.Empty:
-                break
-        if self._overflow.is_set():
-            # Some woken events were dropped: rewind the tail walk once more.
-            # An in-place rewrite of a crop older than the rewind is missed
-            # until a classifier changes or the crop is written again.
-            self._overflow.clear()
-            self._caught_up = False
+        with self._wake_lock:
+            events, self._woken = self._woken, set()
+            if self._overflow.is_set():
+                self._overflow.clear()
+                self._caught_up = False
+                self._wake.set()
         return sorted(events)
 
     # Preparation -----------------------------------------------------------
@@ -603,8 +705,14 @@ class ObjectClassificationService:
             # Raising would fail every pass on the same crop.
             return None
 
-    def _write(self, rows: Sequence[Mapping[str, Any]], removed: Sequence[tuple[str, int]], *, silent: bool) -> None:
-        existing = self._events.object_crop_results(sorted({str(row["observation_id"]) for row in rows}))
+    def _write(
+        self, rows: Sequence[Mapping[str, Any]], removed: Sequence[tuple[str, int]], *,
+        silent: bool, existing: Mapping[tuple[str, int], dict] | None = None,
+    ) -> None:
+        if existing is None:
+            existing = self._events.object_crop_results(
+                sorted({str(row["observation_id"]) for row in rows}),
+                classifier_ids={int(row["classifier_id"]) for row in rows})
         changed = [
             row for row in rows
             if (current := existing.get((row["observation_id"], int(row["classifier_id"])))) is None
@@ -656,41 +764,76 @@ class ObjectClassificationService:
     def _labels(self, prepared: Iterable[_Prepared]) -> set[str]:
         return {label.lower() for item in prepared for label in item.spec.labels}
 
-    def _tail_walk(self, generation: tuple[str, str], after_id: int, *, silent: bool, silent_until: int | None = None) -> bool:
+    def _tail_walk(
+        self, generation: tuple[str, str], after_id: int, *, current: int | None = None, eligible: int = 0,
+        silent_until: int | None = None, seen: Mapping[int, tuple] | None = None,
+    ) -> bool:
         """Score crops past ``after_id`` and move the cursor; False if it had to stop.
 
         With ``silent_until``, a silent walk publishes the crops past that id.
         """
         prepared = list(self._prepared.values())
         labels = self._labels(prepared)
+        # The worker owns this cursor. A restart may rewind the read position,
+        # but never the durable position.
+        current = after_id if current is None else current
+        end = None
         while self._keep_walking(generation):
-            crops = self._events.object_classifier_crops(generation, labels, after_id=after_id, limit=BATCH_ROWS)
-            if not crops:
+            crops, last, end = self._events.object_classifier_crop_page(
+                generation, labels, after_id=after_id, limit=BATCH_ROWS, scan_rows=SCAN_ROWS, through_id=end)
+            if last == after_id:
                 return True
-            rows = self._score(generation, crops, prepared)
-            if silent and silent_until is not None:
-                late = {str(crop["observation_id"]) for crop in crops if int(crop["id"]) > silent_until}
-                self._write([row for row in rows if row["observation_id"] not in late], (), silent=True)
-                self._write([row for row in rows if row["observation_id"] in late], (), silent=False)
-            else:
-                self._write(rows, (), silent=silent)
-            after_id = int(crops[-1]["id"])
-            current = self._events.object_classifier_cursor(generation) or 0
-            if after_id > current:
-                self._events.set_object_classifier_cursor(generation, after_id)
-            if len(crops) < BATCH_ROWS:
+            after_id = last
+            newest = max(eligible, int(crops[-1]["id"])) if crops else eligible
+            if seen:
+                crops = [crop for crop in crops if crop["id"] not in seen or seen[crop["id"]] != _crop_version(crop)]
+            if crops:
+                rows = self._score(generation, crops, prepared)
+                if silent_until is not None:
+                    late = {str(crop["observation_id"]) for crop in crops if int(crop["id"]) > silent_until}
+                    self._write([row for row in rows if row["observation_id"] not in late], (), silent=True)
+                    self._write([row for row in rows if row["observation_id"] in late], (), silent=False)
+                else:
+                    self._write(rows, (), silent=False)
+            if after_id > current or newest > eligible:
+                current, eligible = max(current, after_id), newest
+                archive = silent_until if silent_until is not None and current < silent_until else None
+                self._events.set_object_classifier_cursor(generation, current, eligible=eligible, archive=archive)
+            if after_id >= end:
                 return True
         return False
 
-    def _reconcile_events(self, generation: tuple[str, str], event_ids: Sequence[int]) -> None:
+    def _reconcile_events(
+        self, generation: tuple[str, str], event_ids: Sequence[int], cursor: int, paused: set[int],
+    ) -> dict[int, tuple] | None:
         prepared = list(self._prepared.values())
-        crops = self._events.object_classifier_crops(generation, self._labels(prepared), event_ids=event_ids)
-        rows = self._score(generation, crops, prepared)
+        labels = self._labels(prepared)
+        rows: list[dict] = []
+        seen: dict[int, tuple] = {}
+        for start in range(0, len(event_ids), BATCH_ROWS):
+            if not self._keep_walking(generation):
+                return None
+            crops = self._events.object_classifier_crops(
+                generation, labels, event_ids=event_ids[start:start + BATCH_ROWS])
+            for offset in range(0, len(crops), BATCH_ROWS):
+                if not self._keep_walking(generation):
+                    return None
+                rows.extend(self._score(generation, crops[offset:offset + BATCH_ROWS], prepared))
+            seen.update((crop["id"], _crop_version(crop)) for crop in crops if crop["id"] > cursor)
+        if not self._keep_walking(generation):
+            return None
+        # Keep a single before/after comparison and notification for objects
+        # spanning several events. Reuse the results already read for deletes.
+        prior = self._events.object_crop_results_for_events([eid for eid in event_ids if eid not in paused])
+        if paused:
+            # Reconcile a changed label, but a missing vector in a paused
+            # range could be an unrelated purge. Let the silent sweep own it.
+            prior.extend(self._events.object_crop_results_for_events(sorted(paused), require_vector=True))
+        existing = {(str(row["observation_id"]), int(row["classifier_id"])): row for row in prior}
         scored = {(row["observation_id"], int(row["classifier_id"])) for row in rows}
-        removed = [(str(row["observation_id"]), int(row["classifier_id"]))
-                   for row in self._events.object_crop_results_for_events(event_ids)
-                   if (str(row["observation_id"]), int(row["classifier_id"])) not in scored]
-        self._write(rows, removed, silent=False)
+        removed = [key for key in existing if key not in scored]
+        self._write(rows, removed, silent=False, existing=existing)
+        return seen
 
     def _rescore_pending(self, generation: tuple[str, str]) -> bool:
         """Re-walk the classifiers whose scoring changed; False if stopped."""
@@ -701,6 +844,7 @@ class ObjectClassificationService:
                 pending[item.spec.id] = 0
             elif not state.get("done"):
                 pending[item.spec.id] = int(state.get("after") or 0)
+        end = None
         while pending and self._keep_walking(generation):
             if self._refresh_due():
                 # A retrain is due: the walk under the old training would only be
@@ -708,13 +852,13 @@ class ObjectClassificationService:
                 return False
             start = min(pending.values())
             batch = [self._prepared[cid] for cid, after in pending.items() if after <= start]
-            crops = self._events.object_classifier_crops(generation, self._labels(batch), after_id=start, limit=BATCH_ROWS)
+            crops, last, end = self._events.object_classifier_crop_page(
+                generation, self._labels(batch), after_id=start, limit=BATCH_ROWS, scan_rows=SCAN_ROWS, through_id=end)
             if crops:
                 # The live rule decides: a recent incident whose class changes
                 # is published, and the archive changes silently.
                 self._write(self._score(generation, crops, batch), [], silent=False)
-            last = int(crops[-1]["id"]) if crops else start
-            done = len(crops) < BATCH_ROWS
+            done = last >= end
             for item in batch:
                 self._save_rescore_state(item.spec.id, item.scoring_key, last, done)
                 if done:
