@@ -1,7 +1,6 @@
-import React, { useState } from "react";
+import React from "react";
 import { Activity, ArrowRight, CircleAlert, CircleCheck, CircleDot, CircleHelp, Cpu, Gauge } from "lucide-react";
-import { useVisiblePolling } from "../visibilityPolling.mjs";
-import { fetch } from "../shared/api.js";
+import { useMotionEffectiveness } from "./useMotionEffectiveness.mjs";
 import {
   OCCUPANCY_TONES,
   backupCorrelation,
@@ -108,19 +107,15 @@ export function DetectionOccupancyCard({
   config,
   onOpenSetting,
 }) {
-  const [effectiveness, setEffectiveness] = useState(null);
-  const [error, setError] = useState("");
   const cameras = telemetry?.cameras || [];
   const selected = cameraId ? cameras.find((camera) => camera.id === cameraId) : null;
   const configCameras = config?.cameras || [];
 
-  useVisiblePolling(async () => {
-    const response = await fetch("/api/motion-effectiveness?days=7");
-    if (!response.ok) throw new Error("Motion history unavailable");
-    const payload = await response.json();
-    setEffectiveness(payload);
-    setError("");
-  }, 60000, true, { restartKey: String(cameraId || "") });
+  const { payload: effectiveness, loading, error } = useMotionEffectiveness({
+    cameraId, days: 7, interval: 60000, unavailable: "Motion history unavailable",
+  });
+
+  if (cameraId && !selected) return <div className="empty-state" role="status">Waiting for camera telemetry…</div>;
 
   const coverageHistory = coverageFromRuntimeHistory(telemetry?.runtime_history?.short || []);
   const liveCoverage = cameras.map((camera) => coverageFromCameraMotion(camera));
@@ -195,6 +190,7 @@ export function DetectionOccupancyCard({
 
   return (
     <div className="occupancy-workspace wide-card" aria-label="Detection occupancy">
+      {loading ? <p role="status">Loading motion history…</p> : null}
       {error ? <p className="occupancy-error">{error}</p> : null}
       <OccupancyPanel
         primary

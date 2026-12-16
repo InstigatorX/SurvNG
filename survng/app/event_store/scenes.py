@@ -49,6 +49,7 @@ CONTEXT_SPAN_SECONDS = 900
 LONG_CONTEXT_EPISODE = f"last_activity_epoch - start_epoch > {CONTEXT_SPAN_SECONDS}"
 SCENE_NOTIFICATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _NOTIFICATION_READ_BATCH = 4
+_ACTIVITY_PAGE_SIZE = 500
 
 
 # Card cover choices kept in memory, one per incident listed recently.
@@ -525,6 +526,13 @@ class EventStoreSceneMixin:
                 create index if not exists scene_snapshot_assets_created_at
                     on scene_snapshot_assets(created_at);
             """)
+            # The dashboard needs the zone names, including those on faces.
+            # Keep the general index for hidden zones and cascading deletes.
+            create_index_logged(
+                conn, "scene_activity_zones",
+                "create index if not exists scene_activity_zones "
+                "on scene_observation_zones(episode_id,zone) where displayable=1 and zone!=''",
+            )
             create_index_logged(
                 conn, "scene_long_episode_camera",
                 "create index if not exists scene_long_episode_camera "
@@ -888,6 +896,25 @@ class EventStoreSceneMixin:
             from kept f join kept l on l.object_id=f.object_id and l.outcome=f.outcome and l.latest=1
             where f.earliest=1""", (event_id,))
 
+    def _scene_snapshot_available(self, conn, path):
+        # An observation may offer its own frame, independently of the
+        # top-level event image. Check during the same write transaction.
+        return not self._snapshot_deletion_claimed(conn, path) and not conn.execute(
+            "select 1 from scene_expired_snapshots where snapshot_path=?", (path,),
+        ).fetchone()
+
+    @staticmethod
+    def _register_scene_snapshot(conn, path, camera_id, captured, row, item):
+        # A retained observation can gain its image on replay. The new
+        # reference must extend an existing asset's lifetime too.
+        size = max(0, int(item.get("snapshot_size_bytes") or row.get("snapshot_size_bytes") or 0))
+        conn.execute(
+            "insert into scene_snapshot_assets values(?,?,?,?) on conflict(snapshot_path) do update "
+            "set created_at=max(created_at,excluded.created_at),"
+            "snapshot_size_bytes=max(snapshot_size_bytes,excluded.snapshot_size_bytes)",
+            (path, camera_id, _iso(captured), size),
+        )
+
     @timed_scene_phase("scene_project_ms", "scene_project_sql_ms")
     def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True, retrospective=False):
         row = dict(row)
@@ -975,9 +1002,9 @@ class EventStoreSceneMixin:
                     if prior_track or not (existing["association_locked"] or existing["label_override"]):
                         conn.execute("insert or ignore into scene_track_aliases values(?,?,?)",(episode_id,track_key,existing["object_id"]))
                 supporting=portable_media_path(self.storage_dir,str(item.get("snapshot_path") or (row.get("snapshot_path") if index is not None and item.get("snapshot_visible") is not False else "") or ""))
-                if supporting and not existing["snapshot_path"] and not conn.execute("select 1 from scene_expired_snapshots where snapshot_path=?",(supporting,)).fetchone():
+                if supporting and not existing["snapshot_path"] and self._scene_snapshot_available(conn, supporting):
                     conn.execute("update scene_observations set snapshot_path=? where id=?",(supporting,observation_id))
-                    conn.execute("insert or ignore into scene_snapshot_assets values(?,?,?,?)",(supporting,camera_id,_iso(captured),int(row.get("snapshot_size_bytes") or 0)))
+                    self._register_scene_snapshot(conn, supporting, camera_id, captured, row, item)
                     changed=True
                 continue
             previous = None
@@ -1025,12 +1052,10 @@ class EventStoreSceneMixin:
             explicit_snapshot = str(item.get("snapshot_path") or "")
             snapshot = explicit_snapshot or (str(row.get("snapshot_path") or "") if index is not None and item.get("snapshot_visible") is not False else "")
             snapshot = portable_media_path(self.storage_dir,snapshot)
-            if snapshot and conn.execute("select 1 from scene_expired_snapshots where snapshot_path=?",(snapshot,)).fetchone():
+            if snapshot and not self._scene_snapshot_available(conn, snapshot):
                 snapshot = ""
             if snapshot:
-                conn.execute("insert into scene_snapshot_assets values(?,?,?,?) on conflict(snapshot_path) do update "
-                             "set created_at=max(created_at,excluded.created_at),snapshot_size_bytes=max(snapshot_size_bytes,excluded.snapshot_size_bytes)",
-                             (snapshot,camera_id,_iso(captured),int(row.get("snapshot_size_bytes") or 0)))
+                self._register_scene_snapshot(conn, snapshot, camera_id, captured, row, item)
             recording = self._recordings.portable(item.get("recording_path") or row.get("recording_path"))
             # Only a matched presentation box knows the final live role.
             # Shadow mode records no suppression decision. Keep this hint
@@ -1747,6 +1772,35 @@ class EventStoreSceneMixin:
         with self._connect() as conn:
             return conn.execute("select count(*) from scene_incidents i where "+where,args).fetchone()[0]
 
+    @staticmethod
+    def _activity_episode_details(conn, incidents, episodes):
+        """Resolve each label once per episode, using the same snapshot as the headers."""
+        ids = list(episodes)
+        for offset in range(0, len(ids), _ACTIVITY_PAGE_SIZE):
+            page = ids[offset:offset + _ACTIVITY_PAGE_SIZE]
+            slots = ",".join("?" * len(page))
+            # A busy episode can have hundreds of objects with the same
+            # effective label. Check observation payloads only until one
+            # qualifies. Keep the object ids, even for labels shared by both
+            # hidden and displayable detections. A correction wins over a face.
+            for episode_id, label in conn.execute(
+                "with candidates as materialized ("
+                "select s.episode_id,coalesce(nullif(s.label_override,''),nullif(s.facet_label,'')) label,"
+                "json_group_array(s.id) object_ids "
+                f"from scene_objects s where s.episode_id in ({slots}) group by s.episode_id,label"
+                ") select episode_id,label from candidates where label!='face' and exists ("
+                "select 1 from json_each(candidates.object_ids) j "
+                "cross join scene_observations o on o.object_id=j.value where " + _DISPLAY_CONFIDENCE_SQL + ")",
+                page,
+            ):
+                incidents[episodes[episode_id]]["labels"].add(label)
+            for episode_id, zone in conn.execute(
+                "select distinct episode_id,zone from scene_observation_zones "
+                f"where episode_id in ({slots}) and displayable=1 and zone!=''",
+                page,
+            ):
+                incidents[episodes[episode_id]]["zones"].add(zone)
+
     def scene_activity_digest(self, *, start_epoch, end_epoch, limit=60000):
         """One compact row per incident in a window, newest first, for Activity.
 
@@ -1764,11 +1818,8 @@ class EventStoreSceneMixin:
         where+=" and i.start_epoch>=?"
         args=[*args,start_epoch]
         cap=max(1,min(int(limit),100000))
-        scoped=("with scoped as materialized (select i.id from scene_incidents i where "+where+
-                " order by i.start_epoch desc,i.id limit ?) ")
-        scoped_args=(*args,cap)
         with self._connect() as conn:
-            # One read snapshot for all four statements, so an incident merged
+            # One read snapshot for all pages, so an incident merged
             # or added meanwhile cannot leave a row without its cameras or labels.
             conn.execute("begin")
             rows=conn.execute(
@@ -1778,28 +1829,20 @@ class EventStoreSceneMixin:
             truncated=len(rows)>cap
             incidents={row["id"]:{"id":row["id"],"start_epoch":float(row["start_epoch"]),"reviewed":bool(row["reviewed"]),
                                   "cameras":set(),"labels":set(),"zones":set()} for row in rows[:cap]}
-            if not incidents:
-                conn.commit()
-                return {"incidents":[],"truncated":False}
-            for incident_id,camera_id in conn.execute(
-                    scoped+"select distinct p.incident_id,p.camera_id from scoped cross join scene_episodes p "
-                    "on p.incident_id=scoped.id",scoped_args):
-                if incident_id in incidents and camera_id:
-                    incidents[incident_id]["cameras"].add(camera_id)
-            for incident_id,label in conn.execute(
-                    scoped+"select distinct p.incident_id,coalesce(nullif(s.label_override,''),nullif(s.facet_label,'')) label "
-                    "from scoped cross join scene_episodes p on p.incident_id=scoped.id "
-                    "cross join scene_objects s on s.episode_id=p.id "
-                    "where exists(select 1 from scene_observations o where o.object_id=s.id and "+_DISPLAY_CONFIDENCE_SQL+")",
-                    scoped_args):
-                if incident_id in incidents and label and label!="face":
-                    incidents[incident_id]["labels"].add(label)
-            for incident_id,zone in conn.execute(
-                    scoped+"select distinct p.incident_id,z.zone from scoped cross join scene_episodes p "
-                    "on p.incident_id=scoped.id cross join scene_observation_zones z on z.episode_id=p.id "
-                    "where z.displayable=1 and z.zone!=''",scoped_args):
-                if incident_id in incidents:
-                    incidents[incident_id]["zones"].add(zone)
+            # Resolve only the retained ids. Do not repeat the range scan,
+            # membership test and sort for each dimension of the dashboard.
+            ids = list(incidents)
+            for offset in range(0, len(ids), _ACTIVITY_PAGE_SIZE):
+                page = ids[offset:offset + _ACTIVITY_PAGE_SIZE]
+                slots = ",".join("?" * len(page))
+                episodes = {}
+                for episode_id, incident_id, camera_id in conn.execute(
+                    f"select id,incident_id,camera_id from scene_episodes where incident_id in ({slots})", page,
+                ):
+                    episodes[episode_id] = incident_id
+                    if camera_id:
+                        incidents[incident_id]["cameras"].add(camera_id)
+                self._activity_episode_details(conn, incidents, episodes)
             conn.commit()
         return {"incidents":[{**item,"cameras":sorted(item["cameras"]),"labels":sorted(item["labels"]),
                               "zones":sorted(item["zones"])} for item in incidents.values()],

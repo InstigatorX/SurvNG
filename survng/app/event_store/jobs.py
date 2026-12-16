@@ -10,7 +10,7 @@ from typing import Any
 from ..database_polling import polling_connection
 from ..durable_payload import durable_json_dumps
 from ..main_database import (
-    closing_connection_factory,
+    connect_database,
     create_index_logged,
     mark_startup_recovered,
     stamp_startup_recovery,
@@ -19,6 +19,7 @@ from ..main_database import (
     startup_recovery_pending,
 )
 from ..schema_migrations import migrate_schema, preflight_owner_schema, preflight_schema
+from . import motion_history
 
 LOGGER = logging.getLogger(__name__)
 
@@ -216,15 +217,7 @@ class EventStoreJobsMixin:
     """Durable detection-job and motion-trigger ledger on detection-jobs.sqlite3."""
 
     def _connect_jobs(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            self.jobs_db_path,
-            timeout=10.0,
-            factory=closing_connection_factory("jobs"),
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute("pragma busy_timeout = 10000")
-        conn.execute("pragma synchronous = full")
-        return conn
+        return connect_database(self.jobs_db_path, "jobs")
 
     def _init_jobs_db(self) -> None:
         """Initialize the small local security-work ledger independently."""
@@ -567,6 +560,7 @@ class EventStoreJobsMixin:
                 """,
                 (datetime.now(timezone.utc).isoformat(),),
             )
+            motion_history.install(conn)
             # The audit backfill and the orphan repair run once per process.
             # A reload builds this store while the previous one still runs,
             # and repeating them there held the write lock for seconds.

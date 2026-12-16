@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import queue
+import re
 import shutil
 import signal
 import sqlite3
@@ -19,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, Sequence
 
-from .main_database import closing_connection_factory
+from .main_database import connect_database
 from .schema_bootstrap import schema_bootstrap
 from .schema_migrations import migrate_schema, preflight_schema
 from .recording_media import concatenated_clip_timing, recording_concat_input_args, recording_concat_timing
@@ -36,6 +37,19 @@ from .media_sessions import (
 LOGGER = logging.getLogger(__name__)
 ACTIVE_STATUSES = {"queued", "running", "cancelling"}
 DELETION_BATCH_SIZE = 250
+_ROLLBACK = (
+    "status IN ('failed', 'cancelled') AND protected = 0 "
+    "AND (output_path != '' OR phase IN ('Rollback pending', 'Rolling back', 'Interrupted by restart'))"
+)
+_PENDING_DELETION = f"(status = 'deleting' OR ({_ROLLBACK}))"
+_PENDING_INDEX = f"media_exports_pending ON media_exports(id, size_bytes) WHERE {_PENDING_DELETION}"
+
+
+def _index_terms(sql: str) -> list[str]:
+    # Compare the fixed worker expression independently of identifier quotes,
+    # keyword case and spacing. Preserve grouping and exact string literals.
+    tokens = re.findall(r"""'(?:''|[^'])*'|\w+|!=|<>|[^\s"`\[\]]""", sql)
+    return [t if t.startswith("'") else t.lower().replace("<>", "!=") for t in tokens]
 
 
 class ExportDeletionConflict(RuntimeError):
@@ -58,14 +72,7 @@ class MediaExportStore:
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(
-            self.path,
-            timeout=10.0,
-            factory=closing_connection_factory("exports"),
-        )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 10000")
-        return connection
+        return connect_database(self.path, "exports")
 
     def _initialize(self) -> None:
         with schema_bootstrap(self.path), self._connect() as connection:
@@ -100,6 +107,9 @@ class MediaExportStore:
                 """
             )
             migrate_schema(connection, "exports")
+            # The worker pages by ID. The dashboard reads only this same queue,
+            # including claimed bytes, without scanning completed exports.
+            connection.execute(f"CREATE INDEX IF NOT EXISTS {_PENDING_INDEX}")
             connection.execute(
                 "UPDATE media_exports SET status = 'failed', phase = 'Interrupted by restart', "
                 "error = 'export interrupted by server restart', finished_at = ? "
@@ -336,22 +346,50 @@ class MediaExportStore:
         """Resume committed claims, including a crash between unlink and row removal."""
         with self._connect() as connection:
             return [str(row[0]) for row in connection.execute(
-                "SELECT id FROM media_exports WHERE (status = 'deleting' OR "
-                "(status IN ('failed', 'cancelled') AND protected = 0 "
-                "AND (output_path != '' OR phase IN ('Rollback pending', 'Rolling back', 'Interrupted by restart')))) "
-                "AND id > ? ORDER BY id LIMIT ?",
+                f"SELECT id FROM media_exports WHERE {_PENDING_DELETION} AND id > ? ORDER BY id LIMIT ?",
                 (after, DELETION_BATCH_SIZE),
             )]
+
+    @staticmethod
+    def pending_deletion_totals(connection: sqlite3.Connection) -> tuple[int, int | None]:
+        """All worker pages in one read snapshot. A corrupt size makes the sum unknown."""
+        count = total = 0
+        valid = True
+        # SQLite can rewrite quoting when a table is renamed. Check the
+        # physical index and predicate independently of the CREATE prefix.
+        index = connection.execute(
+            "SELECT s.sql FROM main.sqlite_schema s JOIN pragma_index_list('media_exports', 'main') i "
+            "ON s.name=i.name WHERE s.type='index' AND i.name='media_exports_pending' COLLATE NOCASE AND i.partial"
+        ).fetchone()
+        terms = _index_terms(index[0]) if index and index[0] else []
+        # INDEXED BY can still admit a full or a wider partial index that
+        # would walk completed exports. Require the exact worker terms.
+        if "where" not in terms or terms[terms.index("where") + 1:] != _index_terms(_PENDING_DELETION):
+            raise sqlite3.DatabaseError("Pending export index unavailable")
+        keys = connection.execute("pragma main.index_xinfo(media_exports_pending)")
+        fields = [(str(r[2]).lower(), str(r[4]).upper()) for r in keys if r[5]]
+        if fields != [("id", "BINARY"), ("size_bytes", "BINARY")]:
+            raise sqlite3.DatabaseError("Unexpected pending export index keys")
+        # Check each value before summing to avoid SQLite silently coercing
+        # invalid bytes to zero or overflowing an integer.
+        for (size,) in connection.execute(
+            "SELECT CASE WHEN typeof(size_bytes) = 'integer' AND size_bytes >= 0 THEN size_bytes END "
+            "FROM media_exports INDEXED BY media_exports_pending "
+            f"WHERE {_PENDING_DELETION} AND id > ''"
+        ):
+            count += 1
+            if size is None:
+                valid = False
+            else:
+                total += size
+        return count, total if valid else None
 
     def claim_rollback(self, job_id: str) -> dict[str, object] | None:
         """Commit the decision before any unlink, preserving the original outcome."""
         with self._connect() as connection:
             claimed = connection.execute(
-                """
-                UPDATE media_exports SET phase = 'Rolling back'
-                WHERE id = ? AND protected = 0 AND status IN ('failed', 'cancelled')
-                  AND (output_path != '' OR phase IN ('Rollback pending', 'Rolling back', 'Interrupted by restart'))
-                """,
+                "UPDATE media_exports SET phase = 'Rolling back' "
+                f"WHERE id = ? AND {_ROLLBACK}",
                 (job_id,),
             )
             if not claimed.rowcount:

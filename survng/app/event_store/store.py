@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from ..incident_utils import event_snapshot_path, portable_media_path, snapshot_deletion_claimed
+from ..incident_utils import event_snapshot_path, media_path_aliases, portable_media_path, snapshot_deletion_claimed
 from ..main_database import (
     MainDatabaseConnection,
     connect_main_database,
@@ -26,18 +26,20 @@ from ..main_database import (
 )
 from ..media_storage import MediaStorageRegistry, path_presence
 from ..recording_ownership import recording_locks
+from ..retention_metrics import RetentionSample, RetentionTiming
 from .recording_links import RecordingLinks
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..object_motion import tracking_motion_promotions
 from ..schema_bootstrap import schema_bootstrap
-from ..schema_migrations import MEDIA_FAILURE_TABLE, migrate_schema, repair_classifier_hints
+from ..schema_migrations import MEDIA_FAILURE_TABLE, migrate_schema
 from ..stationary_policy import policy_person_suppression
 from ..perf_samples import SlowSiteTable, TimedLock
 from .best_cover import EventStoreBestCoverMixin
 from .calibration import EventStoreCalibrationMixin
 from .jobs import EventStoreJobsMixin
 from .evidence import EventStoreEvidenceMixin, EventSnapshotChangedError
-from .motion_intelligence import EventStoreMotionIntelligenceMixin
+from .motion_history import MotionHistory
+from .motion_intelligence import EventStoreMotionIntelligenceMixin, _motion_qualification
 from .gallery import EventStoreGalleryMixin
 from .scenes import SCENE_INGEST_PROFILE_FIELDS, EventStoreSceneMixin
 from .scene_acquisition import EventStoreSceneAcquisitionMixin
@@ -73,7 +75,7 @@ _SNAPSHOT_PAGE_BYTES = 1024 * 1024
 
 
 def _snapshot_rollup(
-    connect: Callable[[], MainDatabaseConnection], cutoff: str,
+    connect: Callable[[], MainDatabaseConnection], cutoff: str, timing: RetentionSample,
 ) -> list[dict[str, Any]] | None:
     """Capture compact projections on one WAL snapshot, then merge off the reader.
 
@@ -138,7 +140,7 @@ def _snapshot_rollup(
                 return False
             edge = last
 
-    with connect() as conn:
+    with timing.stage("reader_ms"), connect() as conn:
         if not conn.in_transaction:
             conn.execute("begin")
         # BLOBs use the database text encoding. Our page delimiters and
@@ -161,8 +163,12 @@ def _snapshot_rollup(
                 if budget < 0 or len(checked) >= _SNAPSHOT_PLAN_KEYS:
                     return None
                 checked.add(path)
-            if not capture(event_pages, events=True) or not capture(asset_pages, events=False):
-                return None
+            with timing.stage("events_ms"):
+                if not capture(event_pages, events=True):
+                    return None
+            with timing.stage("assets_ms"):
+                if not capture(asset_pages, events=False):
+                    return None
         except UnicodeDecodeError:
             return None
         except sqlite3.DataError as error:
@@ -176,6 +182,13 @@ def _snapshot_rollup(
         finally:
             conn.setlimit(category, limit)
 
+    with timing.stage("merge_ms"):
+        return _merge_snapshot_pages(event_pages, asset_pages, checked, budget, cutoff)
+
+
+def _merge_snapshot_pages(
+    event_pages: list[bytes], asset_pages: list[bytes], checked: set[str], budget: int, cutoff: str,
+) -> list[dict[str, Any]] | None:
     def unpack(pages: list[bytes]) -> Iterator[list[Any]]:
         nonlocal budget
         pages.reverse()
@@ -490,7 +503,13 @@ class EventStore(
         zone_alert_rules: Callable[[str], dict[str, bool]] | None = None,
     ) -> None:
         self.storage_dir = storage_dir
+        # Capture both roots before any writer runs. All claim and adoption
+        # probes compare lexical paths only, even for symlinked storage.
+        self._snapshot_configured_root = Path(os.path.abspath(storage_dir))
+        self._snapshot_storage_root = storage_dir.resolve(strict=False)
+        self._snapshot_linked_roots = media_storage.linked_roots_for("snapshots") if media_storage else ()
         self.media_storage = media_storage
+        self.snapshot_rollup_timing = RetentionTiming()
         self._zone_alert_rules = zone_alert_rules
         self.db_path = (database_dir or storage_dir) / "survng.sqlite3"
         self.jobs_db_path = self.db_path.parent / "detection-jobs.sqlite3"
@@ -517,6 +536,7 @@ class EventStore(
         self._jobs_maintenance_lock = threading.Lock()
         self._next_detection_job_prune_monotonic = 0.0
         self._snapshot_size_scan_idle_until = 0.0
+        self._motion_history = MotionHistory(self._database_write_lock)
         self._scene_notification_cache = OrderedDict()
         self._scene_notification_cache_lock = threading.Lock()
         self._scene_notification_cache_bytes = 0
@@ -541,7 +561,6 @@ class EventStore(
         with self._connect() as conn:
             conn.execute(MEDIA_FAILURE_TABLE)
             migrate_schema(conn, "main")
-            repair_classifier_hints(conn)
             for table in _RECORDING_TABLES:
                 index = f"{table}_recording_aliases"
                 create_index_logged(
@@ -561,11 +580,9 @@ class EventStore(
 
     def _connect(self) -> MainDatabaseConnection:
         conn = connect_main_database(
-            self.db_path, timeout=10.0, write_lock=self._database_write_lock
+            self.db_path, timeout=10.0, write_lock=self._database_write_lock, enable_foreign_keys=True,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("pragma busy_timeout = 10000")
-        conn.execute("pragma foreign_keys = on")
         return conn
 
     def _portable_recording(self, path: str) -> str:
@@ -723,18 +740,7 @@ class EventStore(
             objects = json.loads(objects_json or "[]")
         except (json.JSONDecodeError, TypeError):
             return None
-        if not isinstance(objects, list):
-            return None
-        return next(
-            (
-                item.get("motion_qualification")
-                for item in objects
-                if isinstance(item, dict)
-                if item.get("status") == "motion_qualification"
-                and isinstance(item.get("motion_qualification"), dict)
-            ),
-            None,
-        )
+        return _motion_qualification(objects)
 
     def _backfill_motion_audits(
         self,
@@ -841,7 +847,7 @@ class EventStore(
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             if snapshot_path:
                 conn.execute("begin immediate")
-                if snapshot_deletion_claimed(conn, self.storage_dir, snapshot_path):
+                if self._snapshot_deletion_claimed(conn, snapshot_path):
                     snapshot_path = ""
                     snapshot_size_bytes = 0
             # A route admission is the authoritative identity for a routed
@@ -1568,7 +1574,7 @@ class EventStore(
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
             if portable_snapshot:
-                if snapshot_deletion_claimed(conn, self.storage_dir, portable_snapshot):
+                if self._snapshot_deletion_claimed(conn, portable_snapshot):
                     return None
             row = conn.execute(
                 "select * from events where id = ?",
@@ -1595,7 +1601,7 @@ class EventStore(
                     replaced_snapshot
                     and self._cover_shows_detection(existing)
                     and not self._cover_shows_detection(replacement)
-                    and not snapshot_deletion_claimed(conn, self.storage_dir, replaced_snapshot)
+                    and not self._snapshot_deletion_claimed(conn, replaced_snapshot)
                 )
                 if kept_cover:
                     for item in replacement:
@@ -1684,7 +1690,7 @@ class EventStore(
                 conn, event_id, {"scene_analysis_job": scene_analysis_job}
             )
             demand = self.is_demand_scene_tracking(scene_analysis_job, conn=conn)
-            if snapshot_deletion_claimed(conn, self.storage_dir, portable_snapshot):
+            if self._snapshot_deletion_claimed(conn, portable_snapshot):
                 return None
             row = conn.execute(
                 "select * from events where id = ?",
@@ -1838,7 +1844,7 @@ class EventStore(
         snapshot_size_bytes = self._snapshot_file_size(portable_snapshot)
         with self._recording_write(portable_recording, cover_objects) as conn:
             conn.execute("begin immediate")
-            if snapshot_deletion_claimed(conn, self.storage_dir, portable_snapshot):
+            if self._snapshot_deletion_claimed(conn, portable_snapshot):
                 return decline("snapshot_deletion_claimed")
             row = conn.execute(
                 "select * from events where id = ?",
@@ -2179,23 +2185,24 @@ class EventStore(
         incident writers, so it must not acquire the EventStore writer mutex.
         """
         cutoff = datetime.fromtimestamp(float(cutoff_epoch), timezone.utc).isoformat()
-        cameras = None
-        if _SNAPSHOT_PLAN_SLOT.acquire(blocking=False):
-            try:
-                cameras = _snapshot_rollup(self._connect, cutoff)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                # Some imported paths group correctly in SQLite despite
-                # containing non-UTF-8 text or a non-JSON numeric value.
-                cameras = None
-            finally:
-                _SNAPSHOT_PLAN_SLOT.release()
-        if cameras is None:
-            # A large or nonstandard archive gets a complete new SQL read.
-            # No value from a discarded projection crosses into this snapshot.
-            with self._connect() as conn:
-                cameras = conn.execute(
-                    self._latest_snapshot_refs_cte()
-                    + """
+        with self.snapshot_rollup_timing.run() as timing:
+            cameras = None
+            if _SNAPSHOT_PLAN_SLOT.acquire(blocking=False):
+                try:
+                    cameras = _snapshot_rollup(self._connect, cutoff, timing)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    # Some imported paths group correctly in SQLite despite
+                    # containing non-UTF-8 text or a non-JSON numeric value.
+                    cameras = None
+                finally:
+                    _SNAPSHOT_PLAN_SLOT.release()
+            if cameras is None:
+                # A large or nonstandard archive gets a complete new SQL read.
+                # No value from a discarded projection crosses into this snapshot.
+                with timing.stage("fallback_ms"), self._connect() as conn:
+                    cameras = conn.execute(
+                        self._latest_snapshot_refs_cte()
+                        + """
                 select camera_id,
                        count(*) as file_count,
                        coalesce(sum(snapshot_size_bytes), 0) as bytes,
@@ -2214,8 +2221,8 @@ class EventStore(
                 where snapshot_rank = 1
                 group by camera_id order by camera_id
                     """,
-                    (cutoff, cutoff),
-                ).fetchall()
+                        (cutoff, cutoff),
+                    ).fetchall()
         file_count = sum(int(row["file_count"] or 0) for row in cameras)
         total_bytes = sum(int(row["bytes"] or 0) for row in cameras)
         unindexed_files = sum(int(row["unindexed_files"] or 0) for row in cameras)
@@ -2237,19 +2244,76 @@ class EventStore(
             ],
         }
 
+    def _snapshot_aliases(self, path: str) -> tuple[str, ...]:
+        return media_path_aliases(
+            self._snapshot_configured_root, path, resolved_root=self._snapshot_storage_root,
+            linked_roots=self._snapshot_linked_roots,
+        )
+
+    def _snapshot_deletion_claimed(self, conn: sqlite3.Connection, path: str) -> bool:
+        return snapshot_deletion_claimed(
+            conn, self._snapshot_configured_root, path, resolved_root=self._snapshot_storage_root,
+            linked_roots=self._snapshot_linked_roots,
+        )
+
+    def _snapshot_link_targets(self, raw_path: str) -> tuple[str, ...]:
+        """Independent owner keys for a configured symlink, physical path first."""
+        configured, root = self._snapshot_configured_root, self._snapshot_storage_root
+        if self._snapshot_linked_roots:
+            absolute = configured / raw_path
+            for source, target in self._snapshot_linked_roots:
+                if source.parent == configured and target.parent == root:
+                    continue  # The primary root also supports portable keys below.
+                if absolute.is_relative_to(source):
+                    return (str(target / absolute.relative_to(source)),)
+        # A legacy absolute spelling can follow a different primary volume
+        # after restart, including on stores without a media registry.
+        if configured != root and os.path.isabs(raw_path):
+            path = Path(raw_path)
+            if path.is_relative_to(configured):
+                relative = path.relative_to(configured)
+                return str(root / relative), relative.as_posix()
+        return ()
+
+    def _snapshot_link_has_owner(self, conn: sqlite3.Connection, raw_path: str) -> bool:
+        # A configured name alone can protect a file, but cannot establish
+        # that an event or asset belongs to the link's current target.
+        targets = self._snapshot_link_targets(raw_path)
+        return not targets or any(
+            conn.execute(
+                "select 1 from events where snapshot_path=? and snapshot_path!='' "
+                "union all select 1 from scene_snapshot_assets where snapshot_path=? limit 1",
+                (target, target),
+            ).fetchone() is not None
+            for target in targets
+        )
+
     def _snapshot_path_for_retention(self, raw_path: str) -> Path:
         """Resolve a snapshot retention path even when its file is gone."""
         path = Path(raw_path)
-        expected = path if path.is_absolute() else self.storage_dir.resolve() / path
-        resolved = expected.resolve(strict=False)
-        # A redirected path could otherwise be checked against a different,
-        # verified root and authorize removal of its unrelated image.
-        if self.media_storage is not None and (str(path) != raw_path or expected != resolved):
+        configured = self._snapshot_configured_root
+        root = self._snapshot_storage_root
+        absolute = path if path.is_absolute() else configured / path
+        expected = absolute
+        # Check registered role directories before the storage root. Probe
+        # through the configured spelling to reject a retargeted symlink or
+        # redirected image, including when the database stores the real path.
+        for source, target in (*self._snapshot_linked_roots, (configured, root)):
+            if source == target:
+                continue
+            if absolute.is_relative_to(source):
+                expected = target / absolute.relative_to(source)
+                break
+            if absolute.is_relative_to(target):
+                absolute = source / absolute.relative_to(target)
+                break
+        resolved = absolute.resolve(strict=False)
+        if str(path) != raw_path or expected != resolved:
             raise PermissionError("snapshot path changed")
         if resolved.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
             raise PermissionError("snapshot is not an image")
         if self.media_storage is None:
-            resolved.relative_to((self.storage_dir / "snapshots").resolve())
+            resolved.relative_to(root / "snapshots")
         elif self.media_storage.location_id_for(resolved, role="snapshots") is None:
             raise PermissionError("snapshot is outside configured snapshot storage")
         return resolved
@@ -2261,24 +2325,37 @@ class EventStore(
     ) -> None:
         if not paths:
             return
+        # Startup recovery can encounter two old claims on the same file.
+        # Retire all of its owners together, notifying each scene event once.
+        groups = dict.fromkeys(self._snapshot_aliases(path) for path in paths if path)
+        paths = [path for names in groups for path in names]
         self._expire_acquired_snapshots(conn, paths)
-        for path in paths:
-            conn.execute("insert or ignore into scene_expired_snapshots values(?)",(path,))
+        conn.executemany(
+            "insert or ignore into scene_expired_snapshots values(?)", ((path,) for path in paths),
+        )
+        for names in groups:
+            slots = ",".join("?" for _ in names)
             scene_ids = [row[0] for row in conn.execute(
-                "select distinct p.incident_id from scene_observations o join scene_episodes p on p.id=o.episode_id where o.snapshot_path=?", (path,))]
+                "select distinct p.incident_id from scene_observations o join scene_episodes p on p.id=o.episode_id "
+                f"where o.snapshot_path in ({slots})", names,
+            )]
             scene_event_ids = [int(row[0]) for row in conn.execute(
-                "select distinct event_id from scene_observations where snapshot_path=?", (path,)
+                f"select distinct event_id from scene_observations where snapshot_path in ({slots})", names,
             )]
             gallery_events = [r[0] for r in conn.execute(
-                "select event_id from scene_evidence_images where snapshot_path=?", (path,))]
+                f"select distinct event_id from scene_evidence_images where snapshot_path in ({slots})", names,
+            )]
             scene_event_ids = list(set(scene_event_ids + gallery_events))
             for event_id in gallery_events:
                 incident_id = self._gallery_incident(conn, event_id)
                 if incident_id and incident_id not in scene_ids:
                     scene_ids.append(incident_id)
-            conn.execute("update scene_evidence_images set snapshot_path='',state='expired' where snapshot_path=?", (path,))
-            conn.execute("update scene_observations set snapshot_path='' where snapshot_path=?", (path,))
-            conn.execute("delete from scene_snapshot_assets where snapshot_path=?", (path,))
+            conn.execute(
+                f"update scene_evidence_images set snapshot_path='',state='expired' where snapshot_path in ({slots})",
+                names,
+            )
+            conn.execute(f"update scene_observations set snapshot_path='' where snapshot_path in ({slots})", names)
+            conn.execute(f"delete from scene_snapshot_assets where snapshot_path in ({slots})", names)
             for event_id in scene_event_ids:
                 conn.execute(
                     "update events set scene_media_revision=scene_media_revision+1 where id=?",
@@ -2292,8 +2369,15 @@ class EventStore(
                         conn, current, "gallery_updated" if event_id in gallery_events else "evidence_updated",
                         reason="scene_snapshot_expired", notify=event_id not in gallery_events,
                     )
-            before_rows = conn.execute("select * from events where snapshot_path=?", (path,)).fetchall()
-            conn.execute("update events set snapshot_path='',snapshot_size_bytes=0 where snapshot_path=?", (path,))
+            # Match the partial index predicate explicitly in both probes.
+            # Otherwise SQLite scans all events twice per expired image.
+            before_rows = conn.execute(
+                f"select * from events where snapshot_path in ({slots}) and snapshot_path!='' order by id", names,
+            ).fetchall()
+            conn.execute(
+                "update events set snapshot_path='',snapshot_size_bytes=0 "
+                f"where snapshot_path in ({slots}) and snapshot_path!=''", names,
+            )
             for before in before_rows:
                 self._finish_evidence_commit(conn, int(before["id"]), before, reason="snapshot_expired")
             for incident_id in scene_ids:
@@ -2310,7 +2394,7 @@ class EventStore(
         if self.media_storage is not None:
             return self.media_storage.volume_gate(self.db_path.parent)
         store = VolumeIdentityStore(identity_db_path(self.db_path.parent, []))
-        gate = VolumeGate(store, fallback_root=self.storage_dir)
+        gate = VolumeGate(store, fallback_root=self._snapshot_storage_root)
         self._snapshot_volume_gate = gate
         return gate
 
@@ -2333,6 +2417,8 @@ class EventStore(
             releasable: list[str] = []
             for row in rows:
                 raw_path = str(row["path"] or "")
+                if not self._snapshot_link_has_owner(conn, raw_path):
+                    continue
                 try:
                     path = self._snapshot_path_for_retention(raw_path)
                 except (OSError, RuntimeError, ValueError, PermissionError):
@@ -2355,31 +2441,111 @@ class EventStore(
             stamp_startup_recovery(conn, "snapshot_claims")
         mark_startup_recovered("snapshot_claims", self.db_path)
 
+    def _eligible_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        path: str,
+        cutoff: str,
+        *,
+        stale_before: str | None = None,
+    ) -> sqlite3.Row | None:
+        """Only the winning spelling of a file may become a deletion claim."""
+        aliases = self._snapshot_aliases(path)
+        if path not in aliases or not self._snapshot_link_has_owner(conn, path):
+            return None
+        # Probe each spelling separately so the partial covering index can
+        # deliver the newest event without sorting every use of a shared image.
+        params = {f"alias_{i}": name for i, name in enumerate(aliases)}
+        slots = ",".join(f":{key}" for key in params)
+        event_probes = " union all ".join(
+            "select id, snapshot_path, snapshot_size_bytes, created_at from events "
+            f"where snapshot_path=:{key} and snapshot_path!=''"
+            for key in params
+        )
+        return conn.execute(
+            f"""
+            select snapshot_path, snapshot_size_bytes from (
+                {event_probes}
+                union all
+                select 0, snapshot_path, snapshot_size_bytes, created_at from scene_snapshot_assets
+                where snapshot_path in ({slots})
+                order by created_at desc, id desc, snapshot_path limit 1
+            )
+            where snapshot_path=:path and created_at < :cutoff
+              and not exists (
+                select 1 from event_cover_requirements where state='pending'
+                and deadline_epoch>unixepoch() and json_extract(payload_json,'$.snapshot_path') in ({slots})
+              )
+              and not exists (
+                select 1 from media_deletion_claims where path in ({slots})
+                and (:stale is null or role!='snapshot' or claimed_at>=:stale)
+              )
+            """,
+            {**params, "path": path, "cutoff": cutoff, "stale": stale_before},
+        ).fetchone()
+
     def _snapshot_retention_candidates(self, cutoff: str, limit: int) -> list[sqlite3.Row]:
-        # WAL readers do not need either writer mutex. Candidate discovery may
-        # scan all retained history; eligibility is rechecked when claiming.
-        ranked = self._latest_snapshot_refs_cte()
+        # Discover paths and check their winners in one WAL snapshot. Each
+        # winner is checked again when the writer takes the deletion claim.
         with self._connect() as conn:
-            # Most passes have no expired snapshots. Seek both time indexes
-            # before ranking any history. Older non-snapshot events are safe
-            # false positives and still use the normal eligibility query.
-            if conn.execute(
-                "select 1 from events where created_at < ? union all "
-                "select 1 from scene_snapshot_assets where created_at < ? limit 1",
-                (cutoff, cutoff),
-            ).fetchone() is None:
-                return []
-            return conn.execute(
-                ranked
-                + """
-                select snapshot_path, snapshot_size_bytes from ranked
-                where snapshot_rank = 1 and created_at < ?
-                  and not exists(select 1 from event_cover_requirements r where r.state='pending'
-                      and r.deadline_epoch>unixepoch() and json_extract(r.payload_json, '$.snapshot_path')=ranked.snapshot_path)
-                order by created_at asc limit ?
+            if not conn.in_transaction:
+                conn.execute("begin")
+            # Seek both time indexes first. With many old events, use the
+            # partial covering index to exclude already cleared history without
+            # visiting each event's large payload.
+            large = conn.execute(
+                "select 1 from scene_snapshot_assets where created_at < ? union all "
+                "select 1 from events where created_at < ? limit 1 offset ?",
+                (cutoff, cutoff, _SNAPSHOT_PAGE_ROWS),
+            ).fetchone()
+            event_source = "events where created_at < :cutoff"
+            if large:
+                event_source = (
+                    "events indexed by idx_events_snapshot_retention_covering "
+                    "where snapshot_path!='' and created_at < :cutoff"
+                )
+            # Count the bounded input before grouping. If it overflowed, a
+            # partial group could contain the wrong winner, so discard all of
+            # those keys and use the complete covering scan instead.
+            prefix = conn.execute(
+                f"""
+                with expired as materialized (
+                    select snapshot_path, created_at from scene_snapshot_assets where created_at < :cutoff
+                    union all
+                    select snapshot_path, created_at from {event_source}
+                    limit :probe
+                )
+                select snapshot_path, (select count(*) from expired) from expired
+                group by snapshot_path order by max(created_at), snapshot_path
                 """,
-                (cutoff, limit),
+                {"cutoff": cutoff, "probe": _SNAPSHOT_PAGE_ROWS + 1},
             ).fetchall()
+            if not prefix or limit <= 0:
+                return []
+            keys: Iterable[sqlite3.Row] = prefix
+            if prefix[0][1] > _SNAPSHOT_PAGE_ROWS:
+                keys = conn.execute(
+                    self._latest_snapshot_refs_cte() + """
+                    select snapshot_path from ranked
+                    where snapshot_rank=1 and created_at < :cutoff
+                    order by created_at, snapshot_path
+                    """,
+                    {"cutoff": cutoff},
+                )
+            # Apply the limit after alias and ownership checks. A protected
+            # old spelling must not indefinitely block the next eligible file.
+            stale_before = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+            selected = []
+            for key in keys:
+                path = key[0]
+                if not isinstance(path, str) or not path:
+                    continue
+                latest = self._eligible_snapshot(conn, path, cutoff, stale_before=stale_before)
+                if latest is not None:
+                    selected.append(latest)
+                    if len(selected) >= limit:
+                        break
+            return selected
 
     def _releasable_snapshot_claims(self, conn: sqlite3.Connection) -> list[tuple[str, str]]:
         # An expired lease is not proof of ownership. Probe outside the
@@ -2391,6 +2557,8 @@ class EventStore(
         ).fetchall()
         releasable = []
         for raw, stamp in stale:
+            if not self._snapshot_link_has_owner(conn, raw):
+                continue
             try:
                 path = self._snapshot_path_for_retention(raw)
                 if self._snapshot_verdict(path) in {"present", "confirmed_absent"}:
@@ -2405,6 +2573,7 @@ class EventStore(
         bounded_limit = max(1, min(2000, int(limit)))
         candidates = self._snapshot_retention_candidates(cutoff, bounded_limit)
         rows: list[sqlite3.Row] = []
+        leases: list[tuple[str, str]] = []
         # Bound each atomic recheck/claim transaction, yielding to event writers
         # between batches. A candidate can have gained a new reference since
         # discovery, so never claim based only on the read-only snapshot.
@@ -2422,29 +2591,20 @@ class EventStore(
                 claimed_at = datetime.now(timezone.utc).isoformat()
                 for candidate in candidates[offset : offset + self.SNAPSHOT_REFERENCE_WRITE_BATCH]:
                     path = str(candidate["snapshot_path"])
-                    # Keep the nonempty predicate so SQLite can use the
-                    # partial snapshot-retention index for this point lookup.
-                    latest = conn.execute(
-                        "select id,snapshot_path,snapshot_size_bytes,created_at from events "
-                        "where snapshot_path=? and snapshot_path!='' "
-                        "union all select 0,snapshot_path,snapshot_size_bytes,created_at from scene_snapshot_assets "
-                        "where snapshot_path=? order by created_at desc,id desc limit 1",
-                        (path, path),
-                    ).fetchone()
-                    if latest is None or str(latest["created_at"]) >= cutoff:
+                    latest = self._eligible_snapshot(conn, path, cutoff)
+                    if latest is None:
                         continue
-                    if conn.execute(
-                        "select 1 from event_cover_requirements where state='pending' "
-                        "and deadline_epoch>unixepoch() and json_extract(payload_json,'$.snapshot_path')=? limit 1",
-                        (path,),
-                    ).fetchone() is not None:
-                        continue
+                    # Recovery must still know the physical owner if a crash
+                    # leaves only this lease after clearing the references.
+                    if targets := self._snapshot_link_targets(path):
+                        path = targets[0]
                     claimed = conn.execute(
                         "insert or ignore into media_deletion_claims (path,role,claimed_at) values (?,'snapshot',?)",
                         (path, claimed_at),
                     )
                     if claimed.rowcount:
                         rows.append(latest)
+                        leases.append((path, claimed_at))
         removed: list[str] = []
         deleted_files = 0
         missing_files = 0
@@ -2482,13 +2642,7 @@ class EventStore(
             batch = removed[offset : offset + self.SNAPSHOT_REFERENCE_WRITE_BATCH]
             with self._lock, self._connect() as conn:
                 self._clear_snapshot_references(conn, batch)
-        if rows:
-            with self._lock, self._connect() as conn:
-                conn.executemany(
-                    "delete from media_deletion_claims "
-                    "where path = ? and role = 'snapshot'",
-                    ((str(row["snapshot_path"]),) for row in rows),
-                )
+        self._release_snapshot_claims(leases)
         return {
             "selected_files": len(rows),
             "deleted_files": deleted_files,
@@ -2498,32 +2652,48 @@ class EventStore(
             "batch_saturated": len(rows) >= bounded_limit,
         }
 
+    def _release_snapshot_claims(self, leases: list[tuple[str, str]]) -> None:
+        if leases:
+            with self._lock, self._connect() as conn:
+                conn.executemany(
+                    "delete from media_deletion_claims where path=? and role='snapshot' and claimed_at=?",
+                    leases,
+                )
+
     def _delete_snapshot_if_unreferenced(self, raw_path: str) -> None:
         """Remove a replaced snapshot only after every durable reference moved."""
+        # A replacement has no retained owner to establish a configured
+        # symlink's target. Only a direct path can authorize this unlink.
+        if raw_path and self._snapshot_link_targets(raw_path):
+            return
         portable = portable_media_path(self.storage_dir, raw_path)
         if not portable:
             return
-        # Every probe must be an index search: this runs under the event-store
-        # lock that all camera writes share, and the tables are large.
+        aliases = self._snapshot_aliases(portable)
+        # Every probe must be an index search. Claim before releasing the
+        # writer so another event cannot adopt the image during the unlink.
         with self._lock, self._connect() as conn:
-            referenced = bool(conn.execute(
-                SNAPSHOT_REFERENCE_SQL, (portable,) * 7,
-            ).fetchone()[0])
-        if referenced:
-            return
-        try:
-            path = event_snapshot_path(
-                self.storage_dir,
-                {"snapshot_path": portable},
-                self.media_storage,
-            )
-            if self.media_storage is None:
-                path.relative_to((self.storage_dir / "snapshots").resolve())
-            elif self.media_storage.location_id_for(path, role="snapshots") is None:
+            conn.execute("begin immediate")
+            if self._snapshot_deletion_claimed(conn, portable):
                 return
-            self._snapshot_gate().unlink(path, missing_ok=True)
+            for name in aliases:
+                if conn.execute(SNAPSHOT_REFERENCE_SQL, (name,) * 7).fetchone()[0]:
+                    return
+                if conn.execute("select 1 from scene_snapshot_assets where snapshot_path=?", (name,)).fetchone():
+                    return
+            claimed_at = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                "insert into media_deletion_claims(path,role,claimed_at) values (?,'snapshot',?)",
+                (portable, claimed_at),
+            )
+        try:
+            path = self._snapshot_path_for_retention(str(raw_path))
+            if str(path) in aliases and path.is_file():
+                self._snapshot_gate().unlink(path, missing_ok=True)
         except (FileNotFoundError, PermissionError, OSError, RuntimeError, ValueError):
             return
+        finally:
+            self._release_snapshot_claims([(portable, claimed_at)])
 
     def update_object_tracking(
         self,

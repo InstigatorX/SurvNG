@@ -376,6 +376,7 @@ Encoder nodes call the other `/api/homekit/nodes/*` and `/api/homekit/enroll/{to
 | --- | --- | --- |
 | GET | `/api/retention/status` | Retention plan and state |
 | POST | `/api/retention/run` | Recalculate, or clean up now (`apply`) (admin) |
+| GET | `/api/maintenance/databases` | Admin-only [database health](storage-retention.md#database-health), growth estimates and pending cleanup. Missing or null measurements are unavailable. |
 | GET, POST, DELETE | `/api/maintenance/storage` | Storage maintenance status; start (`apply`, `full`); cancel (admin) |
 
 See [Storage retention](storage-retention.md).

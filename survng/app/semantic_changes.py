@@ -52,7 +52,7 @@ def _installed(connection: sqlite3.Connection) -> dict[str, str]:
 
 
 def install_stamps(connection: sqlite3.Connection) -> bool:
-    """Only the main store installs the supporting table. Standalone tools need none."""
+    """A versioned store predating main v6 must wait for its owner's migration."""
     if not connection.execute(
         "select 1 from sqlite_master where type='table' and name='semantic_cache_blocks'"
     ).fetchone():

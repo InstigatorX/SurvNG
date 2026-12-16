@@ -54,6 +54,7 @@ SEED_EVERY = 4
 # with a full rescan this often (retries, capture version changes).
 FULL_SCAN_SECONDS = 3600.0
 PRUNE_INTERVAL_SECONDS = 6 * 3600.0
+CROP_RETRY_SECONDS = 60.0
 ERROR_LOG_INTERVAL_SECONDS = 300.0
 # A deferred event (inference shed, worker timed out or unavailable) waits
 # this long, doubling per deferral, so one event cannot hold the queue.
@@ -102,6 +103,7 @@ class FaceCaptureService:
         # None: the first check is due. A 0.0 start compared against
         # time.monotonic() skipped pruning until the host had been up 6 h.
         self._last_prune: float | None = None
+        self._last_crop_retry: float | None = None
         self._last_error_log = 0.0
         # event id -> (deferrals, monotonic time it may be tried again); failed
         # events are held here too, with no deferrals counted.
@@ -412,6 +414,13 @@ class FaceCaptureService:
         """
         if not self.enabled():
             return False
+        # A previous prune may already have removed the last event. Retry its
+        # files independently of discovery, even when no further events arrive.
+        stamp = time.monotonic()
+        if self._last_crop_retry is None or stamp - self._last_crop_retry >= CROP_RETRY_SECONDS:
+            self._last_crop_retry = stamp
+            if self._store is not None:  # first open already tries one batch
+                self._store.retry_crop_deletions()
         self._prune_if_due()
         self._check_sync_queue()
         # Faces stored before grouping, by the offline seed, or left by a

@@ -306,6 +306,23 @@ combined text and any gaps. Pass cursors back to the same view.
   publishes completed chunks on that topic with their own segment IDs.
 - The speech sensor's OFF event continues to reference the utterance.
 
+### Transcript search and recovery
+
+When SQLite includes FTS5, the first open upgrades the speech database to
+version 2 and indexes existing transcripts. Later opens verify the search
+index against the transcript text and repair missing entries or damaged
+index triggers. The independent speech metadata version stays at 4.
+
+Without FTS5, SurvNG uses a slower, literal substring search for each term.
+Transcription, expiry and deletion continue. The next open with FTS5 rebuilds
+the index from the remaining text. An unrelated table or trigger occupying
+a reserved search name blocks initialization until the conflict is resolved.
+
+Older builds that support only speech database version 1 reject version 2.
+Before upgrading, stop all writers and verify a backup of the databases,
+their sidecars and matching media. A downgrade requires restoring that set
+while stopped. Preserve newly recorded footage before restoring.
+
 ### Retention
 
 Retention is checked hourly, also while speech is turned off.

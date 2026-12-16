@@ -415,6 +415,67 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.index.delete_event(event["id"])
         self.assertEqual(self.store.orphaned_object_crop_results(), [(observations[0], self.delivery)])
 
+    def test_classifier_checkpoints_and_pending_events_are_generation_specific(self):
+        other = ("different", "preprocessing")
+        self.store.set_object_classifier_cursor(SIGLIP2_GENERATION, 8, eligible=2, archive=12)
+        self.store.set_object_classifier_cursor(other, 9, eligible=4)
+        self.store.defer_object_classifier_wakes(other, [5, 5])
+        self.store.defer_object_classifier_wakes(SIGLIP2_GENERATION, [6])
+        page = self.store.object_classifier_wake_page(SIGLIP2_GENERATION, limit=10)
+        self.assertEqual([item[0] for item in page], [6])
+        self.store.acknowledge_object_classifier_wakes(page)
+        self.assertEqual([item[0] for item in self.store.object_classifier_wake_page(other, limit=10)], [5])
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("create trigger fail_checkpoint before update on object_classifier_meta "
+                         "begin select raise(abort, 'stop'); end")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.set_object_classifier_cursor(SIGLIP2_GENERATION, 12, eligible=11)
+        self.assertEqual(self.store.object_classifier_progress(SIGLIP2_GENERATION), (8, 2, 12))
+        self.assertEqual(self.store.object_classifier_progress(other), (9, 4, None))
+
+    def test_rescore_lookup_limits_classifiers_without_hiding_event_removals(self):
+        event = self.add()
+        [oid] = self.index_crops(event)
+        other = self.store.create_object_classifier({
+            "key": "trucks", "name": "Trucks", "labels": ["car"], "classes": [{"key": "dhl", "label": "DHL"}]})
+        self.result(oid, "ups")
+        self.result(oid, "dhl", other)
+        all_rows = self.store.object_crop_results([oid])
+        self.assertEqual(set(all_rows), {(oid, self.delivery), (oid, other)})
+        selected = self.store.object_crop_results([oid], classifier_ids=[self.delivery])
+        self.assertEqual(selected, {(oid, self.delivery): all_rows[(oid, self.delivery)]})
+        self.assertEqual(self.store.object_crop_results([oid], classifier_ids=[]), {})
+        self.index.delete_event(event["id"])
+        self.assertCountEqual(self.store.object_crop_results_for_events([event["id"]]), list(all_rows.values()))
+
+    def test_sparse_embedding_pages_bound_work_before_filtering_and_cross_id_gaps(self):
+        event = self.add()
+        model, prep = SIGLIP2_GENERATION
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.executemany(
+                "insert into semantic_embeddings(id,event_id,camera_id,captured_at,source_kind,source_key,"
+                "implementation,model_fingerprint,preprocessing_fingerprint,embedding_size,embedding_blob,"
+                "created_at,observation_id,object_label) values (?,?, 'drive', 'time', 'object_crop', ?, 'test', "
+                "?, ?, 2, x'00', 'time', ?, ?)",
+                [(row_id, event["id"], str(n), model, prep, str(n), "car" if n == 5 else "dog")
+                 for n, row_id in enumerate((19999, 20000, 39999, 40000, 59999, 60000), 1)])
+        page = self.store.object_classifier_crop_page
+        crops, last, end = page(SIGLIP2_GENERATION, ["car"], after_id=0, limit=2)
+        self.assertEqual((crops, last, end), ([], 20000, 60000))
+        # Indexing continues. A finite walk must stop at the original end.
+        self.index_crops(event)
+        crops, last, end = page(SIGLIP2_GENERATION, ["car"], after_id=last, limit=2, through_id=end)
+        self.assertEqual((crops, last, end), ([], 40000, 60000))
+        crops, last, end = page(SIGLIP2_GENERATION, ["car"], after_id=last, limit=2, through_id=end)
+        self.assertEqual([crop["id"] for crop in crops], [59999])
+        self.assertEqual((last, end), (60000, 60000))
+        crops, last, end = page(SIGLIP2_GENERATION, ["car"], after_id=last, limit=2)
+        self.assertEqual([crop["id"] for crop in crops], [60001])
+        self.assertEqual(last, end)
+        self.assertEqual(page(SIGLIP2_GENERATION, ["car"], after_id=last, limit=2), ([], last, end))
+        with self.assertRaises(ValueError):
+            page(SIGLIP2_GENERATION, ["car"], after_id=0, limit=0)
+
     def test_crop_orphan_pages_match_exact_generation_kind_and_result_order(self):
         event = self.add()
         other = self.store.create_object_classifier({

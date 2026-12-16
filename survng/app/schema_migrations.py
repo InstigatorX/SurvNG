@@ -14,9 +14,11 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-
-class SchemaMigrationError(sqlite3.DatabaseError):
-    """The database cannot safely be opened by this build."""
+from . import speech_fts
+from .face_capture import crop_schema
+from .schema_contracts import (
+    SchemaMigrationError, equivalent_sql, missing_indexes, validate_decision_links, validate_tables,
+)
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,10 @@ RECORDING_DAY_TRIGGERS = (
     f"{_STAMP_DAY.format(row='old')} end",
 )
 
+SEMANTIC_BLOCK_TABLE = "create table if not exists semantic_cache_blocks(block integer primary key, revision blob not null)"
+
+_SPEECH_FTS = Migration("rebuild and verify transcript search", sql=speech_fts.REPAIR)
+
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
     "main": (
         _baseline(
@@ -171,7 +177,7 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
         MEDIA_FAILURE_REVISION,
         _RECORDING_ISSUES,
         Migration("track semantic cache block revisions", sql=(
-            "create table if not exists semantic_cache_blocks(block integer primary key, revision blob not null)",
+            SEMANTIC_BLOCK_TABLE,
         )),
     ),
     "jobs": (_baseline(
@@ -208,12 +214,17 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
          "group_id assignment frame_width frame_height"),
         ("face_capture_events", "event_id camera_id event_epoch capture_version state attempts faces "
          "candidates moment_source sub_frames main_frames seconds error updated_at"),
-    ),),
+    ), Migration(
+        "retain interrupted face crop deletions",
+        # Never adopt pre-existing, unverified values as deletion authority.
+        sql=("alter table face_captures add column crop_witness text not null default ''",
+             crop_schema.JOURNAL, *crop_schema.CREATE_INDEXES),
+    )),
     "speech": (_baseline(
         ("speech_segments", "id camera_id started_at ended_at peak_probability status text language "
          "score model device reason created_at updated_at content_expired voiced_dbfs noise_dbfs "
          "conversation_id chunk_index conversation_final conversation_interrupted transcript_in_conversation"),
-    ),),
+    ), _SPEECH_FTS),
     "telemetry": (_baseline(
         ("camera_metric_buckets", "camera_id sampled_at resolution_minutes expected available live_fps "
          "main_fps capture_interruptions ema_frames_sampled ema_frames_superseded ema_credible_episodes "
@@ -221,7 +232,10 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
          "tracking_delayed tracking_skipped"),
         ("system_metric_buckets", "sampled_at resolution_minutes cpu_load_percent memory_used_percent "
          "application_rss_bytes worker_rss_bytes inference_ms detection_fps detector_requests detector_failures"),
-    ),),
+    ), Migration("hourly database file sizes", sql=(
+        "create table database_file_sizes (hour integer not null, domain text not null, "
+        "size_bytes integer not null, primary key(hour, domain)) without rowid",
+    ))),
 }
 
 
@@ -241,6 +255,13 @@ _BOOTSTRAP_ADDITIONS = {
 def _validate_existing_tables(
     conn: sqlite3.Connection, database: str, tables: set[str], legacy: int,
 ) -> None:
+    if database == "telemetry" and legacy < 3 and conn.execute(
+        "select 1 from main.sqlite_schema where name collate nocase "
+        "in ('system_metric_buckets_v3', 'camera_metric_buckets_v3')"
+    ).fetchone():
+        # A prior interrupted process or an unrelated owner may have left
+        # data here. Never reuse a name based only on its suffix.
+        raise SchemaMigrationError("telemetry: bucket migration scratch name already in use")
     # CREATE TABLE IF NOT EXISTS cannot fix a name collision. Check existing
     # tables before index creation, legacy cleanup or interrupted-job recovery.
     # Absent tables are safe for the store's normal first-use bootstrap.
@@ -263,13 +284,26 @@ def _validate_existing_tables(
 _ADOPTED_REQUIREMENTS = {
     ("main", 1): (
         ("media_deletion_claims", "path role claimed_at"),
+        ("scene_activity_decisions", "id sample_ids_json"),
+        ("scene_event_establishment", "event_id decision_id"),
+        ("scene_activity_admissions", "decision_id event_id episode_id created_at"),
+        ("scene_candidate_jobs", "id camera_id state seed_sample_ids_json decision_id updated_at"),
+        ("scene_candidate_seeds", "sample_id candidate_id"),
+        ("scene_candidate_admissions", "candidate_id generation decision_id event_id"),
+        ("acquired_sample_events", "sample_id event_id"),
+        ("acquired_sample_episodes", "sample_id episode_id"),
+        ("scene_decision_samples", "decision_id sample_id"),
+        ("acquired_samples", "id camera_id captured_epoch status snapshot_path recording_path"),
+        ("acquired_sample_observations", "sample_id observation_id"),
         ("survng_metadata", "key value"),
     ),
     ("main", 5): (("recording_attachment_issues", "event_id acquired_id scene_id attempted_path reason"),),
     ("main", 6): (("semantic_cache_blocks", "block revision"),),
     ("recordings", 2): (("recording_total_days", "day revision"),),
+    ("face", 2): (("face_captures", "crop_witness"), ("face_crop_deletions", "crop_path witness attempts")),
     ("speech", 1): (("speech_metadata", "key value"),),
     ("telemetry", 1): (("telemetry_metadata", "key value"),),
+    ("telemetry", 2): (("database_file_sizes", "hour domain size_bytes"),),
 }
 
 # Two supported independent restores can lose optional, additive fields.
@@ -295,17 +329,25 @@ def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: i
             required.setdefault(table, set()).update(fields.split())
         for table, column, _ in step.additions:
             required.setdefault(table, set()).add(column)
-    missing = set()
+    missing: set[tuple[str, str]] = set()
     for table, columns in required.items():
         if not _has_table(conn, table):
             raise SchemaMigrationError(f"{database}: missing table {table}")
         missing.update((table, field) for field in columns - _columns(conn, table))
+    validate_tables(conn, database)
+    absent = missing_indexes(conn, database, version)
+    if database == "main":
+        validate_decision_links(conn, version)
     if missing:
         repair = _OWNER_REPAIRS.get(database)
         message = f"{database}: missing required columns {sorted(missing)}"
         if repair and missing <= {(table, field) for table, field, _ in repair.additions}:
             raise _IncompleteRestore(message)
         raise SchemaMigrationError(message)
+    if database == "face" and version >= 2:
+        crop_schema.validate(conn)
+    if database == "telemetry" and version >= 2:
+        _validate_size_history(conn)
     if database == "main" and version >= 6:
         _validate_revision_table(conn, "semantic_cache_blocks", "block")
     if database == "recordings" and version >= 2:
@@ -315,8 +357,36 @@ def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: i
         ))
         for ddl in RECORDING_DAY_TRIGGERS:
             expected = ddl.replace("create trigger if not exists", "CREATE TRIGGER")
-            if expected not in triggers.values():
+            if not any(equivalent_sql(sql, expected) for sql in triggers.values()):
                 raise SchemaMigrationError("recordings: invalid retention revision triggers")
+    if absent:
+        raise _IncompleteRestore(f"{database}: missing indexes {absent}")
+
+
+def _validate_size_history(conn: sqlite3.Connection) -> None:
+    # Restoring columns in another order is safe. The conflict target and
+    # key order must still support one sample per domain and bounded range reads.
+    columns = {
+        row[1]: (row[2].lower(), row[3], row[5], row[6])
+        for row in conn.execute("pragma main.table_xinfo(database_file_sizes)")
+    }
+    expected = {
+        "hour": ("integer", 1, 1, 0),
+        "domain": ("text", 1, 2, 0),
+        "size_bytes": ("integer", 1, 0, 0),
+    }
+    unique = [
+        row for row in conn.execute("pragma main.index_list(database_file_sizes)") if row[2]
+    ]
+    if columns != expected or len(unique) != 1 or unique[0][3] != "pk":
+        raise SchemaMigrationError("telemetry: invalid database_file_sizes columns or primary key")
+    keys = conn.execute(
+        "select name, desc, coll from pragma_index_xinfo(?) where key order by seqno", (unique[0][1],),
+    )
+    if [(name, desc, str(coll).upper()) for name, desc, coll in keys] != [
+        ("hour", 0, "BINARY"), ("domain", 0, "BINARY"),
+    ]:
+        raise SchemaMigrationError("telemetry: invalid database_file_sizes key order or collation")
 
 
 def _validate_revision_table(conn: sqlite3.Connection, table: str, key: str) -> None:
@@ -326,10 +396,18 @@ def _validate_revision_table(conn: sqlite3.Connection, table: str, key: str) -> 
         "select sql from main.sqlite_schema where type='table' and name=?", (table,),
     ).fetchone()
     expected = f"create table {table}({key} integer primary key, revision blob not null)"
-    if not row or str(row[0]).lower() != expected or conn.execute(
+    if not row or not equivalent_sql(str(row[0]), expected) or conn.execute(
         f"pragma main.index_list({table})"
     ).fetchone():
         raise SchemaMigrationError(f"incompatible revision table: {table}")
+
+
+def ensure_standalone_blocks(conn: sqlite3.Connection) -> None:
+    """Use the v6 table for a projection without stamping the main store."""
+    if conn.execute("pragma main.user_version").fetchone()[0]:
+        raise SchemaMigrationError("only the event store can upgrade a versioned projection")
+    conn.execute(SEMANTIC_BLOCK_TABLE)
+    _validate_revision_table(conn, "semantic_cache_blocks", "block")
 
 
 def preflight_owner_schema(conn: sqlite3.Connection, database: str) -> None:
@@ -343,19 +421,16 @@ def preflight_owner_schema(conn: sqlite3.Connection, database: str) -> None:
                 preflight_schema(conn, database)
             except _IncompleteRestore:
                 _OWNER_REPAIRS[database].apply(conn, database)
+                if database == "main" and conn.execute("pragma user_version").fetchone()[0] >= 3:
+                    # Only missing indexes can reach this point. Never replace
+                    # an existing object or alter the original receipts.
+                    for ddl in MIGRATIONS["main"][2].sql:
+                        conn.execute(ddl)
                 preflight_schema(conn, database)
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
-
-
-def repair_classifier_hints(conn: sqlite3.Connection) -> None:
-    """Restore a missing secondary index on an otherwise complete classifier table."""
-    if not conn.execute(
-        "select 1 from sqlite_master where type='index' and name='object_crop_classes_hint'"
-    ).fetchone():
-        conn.execute(_CLASSIFIER_HINTS.sql[0])
 
 
 def _has_table(conn: sqlite3.Connection, table: str) -> bool:
@@ -406,6 +481,10 @@ def _read_history(conn: sqlite3.Connection, database: str, projection: bool) -> 
         raise SchemaMigrationError(f"{database}: newer schema version {header}, upgrade SurvNG")
     if database == "main":
         _validate_recording_issues(conn)
+    if database == "speech":
+        conflict = speech_fts.conflict(conn)
+        if conflict:
+            raise SchemaMigrationError(f"speech: incompatible {conflict} definition")
     if database in ("speech", "telemetry"):
         # These are v2.1's original, independent metadata versions.
         metadata = f"{database}_metadata"
@@ -443,6 +522,10 @@ def _read_history(conn: sqlite3.Connection, database: str, projection: bool) -> 
         # cannot adopt the main store or issue migration receipts.
         if not (projection and database == "main"):
             _validate_existing_tables(conn, database, tables, legacy)
+            validate_tables(conn, database)
+            missing_indexes(conn, database, 0)
+            if database == "main":
+                validate_decision_links(conn, 0)
         return 0
     receipt = {"version", "database_name", "name", "checksum", "applied_at", "duration_ms"}
     missing = receipt - _columns(conn, "schema_migrations")
@@ -494,6 +577,8 @@ def migrate_schema(conn: sqlite3.Connection, database: str) -> None:
             step = steps[version]
             started = time.monotonic()
             step.apply(conn, database)
+            if step is _SPEECH_FTS:
+                speech_fts.install_update_trigger(conn)
             version += 1
             conn.execute(
                 "insert into schema_migrations "
@@ -514,3 +599,35 @@ def migrate_schema(conn: sqlite3.Connection, database: str) -> None:
         except BaseException:
             conn.rollback()
             raise
+
+
+def _restore_speech_index(conn: sqlite3.Connection, *, disable: bool) -> None:
+    conn.execute("begin immediate")
+    try:
+        preflight_schema(conn, "speech")
+        if disable:
+            for statement in speech_fts.DISABLE:
+                conn.execute(statement)
+        elif not speech_fts.verify_and_upgrade(conn):
+            _SPEECH_FTS.apply(conn, "speech")
+            speech_fts.install_update_trigger(conn)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def migrate_speech_schema(conn: sqlite3.Connection, previous_version: int) -> bool:
+    """Adopt once and verify a restored index without replaying its receipt."""
+    try:
+        migrate_schema(conn, "speech")
+        if previous_version >= 2:
+            _restore_speech_index(conn, disable=False)
+        return True
+    except sqlite3.OperationalError as error:
+        if str(error).lower() != "no such module: fts5":
+            raise
+        # Leave v1 at v1 and v2 at v2. Missing triggers signal an index
+        # needing repair when FTS5 returns, even after offline writes.
+        _restore_speech_index(conn, disable=True)
+        return False

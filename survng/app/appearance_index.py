@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -12,11 +16,51 @@ from .schema_bootstrap import schema_bootstrap
 from .schema_migrations import preflight_schema
 
 
+@dataclass(frozen=True, slots=True)
+class _Match:
+    anchor: sqlite3.Row
+    candidate: sqlite3.Row
+    similarity: float
+
+    @property
+    def created_at(self) -> str:
+        return str(self.candidate["event_created_at"] or self.candidate["created_at"])
+
+    def rank(self) -> tuple[float, str, int]:
+        # Round only for display. Tie-break on stable event fields so later
+        # evidence can only improve this event's rank, even for undated rows.
+        return (-self.similarity, str(self.candidate["event_created_at"] or ""), int(self.candidate["event_id"]))
+
+    def evidence_rank(self) -> tuple[float, str, int, int]:
+        # Prefer newer evidence, then the first equally strong anchor by id.
+        return (self.similarity, str(self.candidate["created_at"]), int(self.candidate["id"]), -int(self.anchor["id"]))
+
+    def public(self) -> dict[str, Any]:
+        threshold = max(
+            float(self.anchor["match_threshold"] or 0.0),
+            float(self.candidate["match_threshold"] or 0.0),
+        )
+        return {
+            "event_id": int(self.candidate["event_id"]),
+            "camera_id": str(self.candidate["camera_id"]),
+            "created_at": self.created_at,
+            "anchor_track_id": int(self.anchor["track_id"]),
+            "candidate_track_id": int(self.candidate["track_id"]),
+            "anchor_label": str(self.anchor["label"]),
+            "candidate_label": str(self.candidate["label"]),
+            "model_kind": str(self.candidate["model_kind"]),
+            "similarity": round(self.similarity, 4),
+            "threshold": round(threshold, 4),
+            "visually_similar": self.similarity >= threshold,
+        }
+
+
 class AppearanceIndex:
     """Durable, model-versioned appearance vectors for incident investigation."""
 
     MAX_EMBEDDING_DIMENSIONS = 8192
-    MAX_CANDIDATE_ROWS = 10000
+    ANCHOR_BATCH_SIZE = 64
+    CANDIDATE_BATCH_SIZE = 512
 
     def __init__(
         self,
@@ -30,11 +74,9 @@ class AppearanceIndex:
 
     def _connect(self) -> sqlite3.Connection:
         connection = connect_main_database(
-            self.database_path, timeout=10.0, write_lock=self._database_write_lock
+            self.database_path, timeout=10.0, write_lock=self._database_write_lock, enable_foreign_keys=True,
         )
         connection.row_factory = sqlite3.Row
-        connection.execute("pragma busy_timeout = 10000")
-        connection.execute("pragma foreign_keys = on")
         return connection
 
     def _init_db(self) -> None:
@@ -216,14 +258,62 @@ class AppearanceIndex:
 
     @staticmethod
     def _vector(row: sqlite3.Row) -> np.ndarray | None:
-        size = int(row["embedding_size"] or 0)
+        size = row["embedding_size"]
         raw = row["embedding_blob"]
-        if size <= 0 or not isinstance(raw, bytes) or len(raw) != size * 4:
+        if not isinstance(size, int) or not 0 < size <= AppearanceIndex.MAX_EMBEDDING_DIMENSIONS:
+            return None
+        if not isinstance(raw, bytes) or len(raw) != size * 4:
             return None
         vector = np.frombuffer(raw, dtype=np.float32)
-        if vector.size != size or not np.all(np.isfinite(vector)):
+        # Writers store normalized float32 vectors. An invalid norm (including
+        # NaN or infinity) could otherwise displace a real match in argmax.
+        if not math.isclose(float(np.dot(vector, vector)), 1.0, rel_tol=1e-4):
             return None
         return vector
+
+    def _anchor_batches(self, anchors: sqlite3.Cursor) -> Iterator[list[tuple[sqlite3.Row, np.ndarray]]]:
+        while page := anchors.fetchmany(self.ANCHOR_BATCH_SIZE):
+            groups: dict[tuple[str, str, int, str], list[tuple[sqlite3.Row, np.ndarray]]] = {}
+            for row in page:
+                vector = self._vector(row)
+                if vector is not None:
+                    key = (row["model_kind"], row["model_fingerprint"], vector.size, row["camera_id"])
+                    groups.setdefault(key, []).append((row, vector))
+            yield from groups.values()
+
+    def _score_candidates(
+        self,
+        candidates: sqlite3.Cursor,
+        group: list[tuple[sqlite3.Row, np.ndarray]],
+        best: dict[int, _Match],
+        limit: int,
+    ) -> None:
+        anchor_matrix = np.stack([vector for _, vector in group])
+        while page := candidates.fetchmany(self.CANDIDATE_BATCH_SIZE):
+            valid = [(row, vector) for row in page if (vector := self._vector(row)) is not None]
+            if not valid:
+                continue
+            candidate_matrix = np.stack([vector for _, vector in valid])
+            # Use the same reduction on every page, even a final single row
+            # where a BLAS implementation could switch kernels.
+            scores = np.einsum("ik,jk->ij", anchor_matrix, candidate_matrix, dtype=np.float64)
+            # Clamp roundoff before picking an anchor so equally strong rows
+            # tie the same way within a page and across pages.
+            np.clip(scores, -1.0, 1.0, out=scores)
+            for i, anchor_index in enumerate(np.argmax(scores, axis=0)):
+                candidate = valid[i][0]
+                similarity = float(scores[anchor_index, i])
+                match = _Match(group[anchor_index][0], candidate, similarity)
+                candidate_id = int(candidate["event_id"])
+                current = best.get(candidate_id)
+                if current is None or match.evidence_rank() > current.evidence_rank():
+                    best[candidate_id] = match
+            # A discarded event can only re-enter via stronger evidence.
+            # Retain at most one candidate page plus the top K.
+            if len(best) > limit:
+                winners = sorted(best.values(), key=_Match.rank)[:limit]
+                best.clear()
+                best.update((int(m.candidate["event_id"]), m) for m in winners)
 
     def matches(
         self,
@@ -235,114 +325,62 @@ class AppearanceIndex:
         limit: int = 12,
         track_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Return strongest compatible incident matches; embeddings never leave this class."""
+        """Return strongest compatible incident matches without exposing vectors."""
         bounded_limit = max(1, min(int(limit), 100))
+        best: dict[int, _Match] = {}
         with self._connect() as connection:
-            anchors = connection.execute(
-                "select * from appearance_embeddings where event_id = ?",
-                (int(event_id),),
-            ).fetchall()
+            # One deferred WAL snapshot covers anchors and every model.
+            connection.execute("begin deferred")
+            anchor_sql = """
+                select id, event_id, camera_id, track_id, label, model_kind, model_fingerprint,
+                       match_threshold, embedding_size, embedding_blob
+                from appearance_embeddings
+                where event_id = ? and embedding_size between 1 and ?
+                  and typeof(embedding_blob) = 'blob' and length(embedding_blob) = embedding_size * 4
+            """
+            args = [int(event_id), self.MAX_EMBEDDING_DIMENSIONS]
             if track_id is not None:
-                anchors = [
-                    row for row in anchors
-                    if int(row["track_id"]) == int(track_id)
-                ]
-            if not anchors:
-                return []
-            clauses = ["candidate.event_id != ?"]
-            parameters: list[Any] = [int(event_id)]
-            if cross_camera_only:
-                clauses.append("candidate.camera_id != ?")
-                parameters.append(str(anchors[0]["camera_id"]))
-            if start_at:
-                clauses.append("candidate.created_at >= ?")
-                parameters.append(str(start_at))
-            if end_at:
-                clauses.append("candidate.created_at <= ?")
-                parameters.append(str(end_at))
-            model_pairs = sorted({
-                (str(row["model_kind"]), str(row["model_fingerprint"]))
-                for row in anchors
-            })
-            model_clause = " or ".join(
-                "(candidate.model_kind = ? and candidate.model_fingerprint = ?)"
-                for _pair in model_pairs
-            )
-            for kind, fingerprint in model_pairs:
-                parameters.extend((kind, fingerprint))
-            parameters.append(self.MAX_CANDIDATE_ROWS)
-            candidates = connection.execute(
-                f"""
-                select candidate.*, event.created_at as event_created_at
-                from appearance_embeddings as candidate
-                join events as event on event.id = candidate.event_id
-                where {' and '.join(clauses)} and ({model_clause})
-                order by candidate.created_at desc, candidate.id desc
-                limit ?
-                """,
-                parameters,
-            ).fetchall()
+                anchor_sql += " and track_id = ?"
+                args.append(int(track_id))
+            # Close cursors before the connection even on cancellation. A
+            # traceback retaining a partially read statement can pin the WAL.
+            with closing(connection.execute(anchor_sql + " order by id", args)) as anchors:
+                for group in self._anchor_batches(anchors):
+                    anchor = group[0][0]
+                    clauses = [
+                        "candidate.event_id != ?", "candidate.model_kind = ?",
+                        "candidate.model_fingerprint = ?", "candidate.embedding_size = ?",
+                        "typeof(candidate.embedding_blob) = 'blob'",
+                        "length(candidate.embedding_blob) = candidate.embedding_size * 4",
+                    ]
+                    params: list[Any] = [
+                        int(event_id), anchor["model_kind"], anchor["model_fingerprint"], anchor["embedding_size"],
+                    ]
+                    if cross_camera_only:
+                        clauses.append("candidate.camera_id != ?")
+                        params.append(anchor["camera_id"])
+                    if start_at:
+                        clauses.append("candidate.created_at >= ?")
+                        params.append(str(start_at))
+                    if end_at:
+                        clauses.append("candidate.created_at <= ?")
+                        params.append(str(end_at))
 
-        grouped_anchors: dict[tuple[str, str, int], list[tuple[sqlite3.Row, np.ndarray]]] = {}
-        grouped_candidates: dict[tuple[str, str, int], list[tuple[sqlite3.Row, np.ndarray]]] = {}
-        for rows, target in (
-            (anchors, grouped_anchors),
-            (candidates, grouped_candidates),
-        ):
-            for row in rows:
-                vector = self._vector(row)
-                if vector is None:
-                    continue
-                key = (
-                    str(row["model_kind"]),
-                    str(row["model_fingerprint"]),
-                    int(row["embedding_size"]),
-                )
-                target.setdefault(key, []).append((row, vector))
+                    # No SQL sort or cap before scoring. The oldest eligible
+                    # row may be the best one.
+                    sql = f"""
+                        select candidate.id, candidate.event_id, candidate.camera_id, candidate.track_id,
+                               candidate.label, candidate.model_kind, candidate.match_threshold,
+                               candidate.embedding_size, candidate.embedding_blob, candidate.created_at,
+                               event.created_at as event_created_at
+                        from appearance_embeddings as candidate
+                        join events as event on event.id = candidate.event_id
+                        where {' and '.join(clauses)}
+                    """
+                    with closing(connection.execute(sql, params)) as candidates:
+                        self._score_candidates(candidates, group, best, bounded_limit)
 
-        best_by_event: dict[int, dict[str, Any]] = {}
-        for key, anchor_group in grouped_anchors.items():
-            candidate_group = grouped_candidates.get(key, [])
-            if not candidate_group:
-                continue
-            anchor_matrix = np.stack([item[1] for item in anchor_group])
-            candidate_matrix = np.stack([item[1] for item in candidate_group])
-            similarities = anchor_matrix @ candidate_matrix.T
-            best_anchor_indices = np.argmax(similarities, axis=0)
-            for candidate_index, (candidate, _vector) in enumerate(candidate_group):
-                anchor = anchor_group[int(best_anchor_indices[candidate_index])][0]
-                similarity = min(
-                    1.0,
-                    max(
-                        -1.0,
-                        float(similarities[int(best_anchor_indices[candidate_index]), candidate_index]),
-                    ),
-                )
-                threshold = max(
-                    float(anchor["match_threshold"] or 0.0),
-                    float(candidate["match_threshold"] or 0.0),
-                )
-                candidate_event_id = int(candidate["event_id"])
-                current = best_by_event.get(candidate_event_id)
-                if current is not None and float(current["similarity"]) >= similarity:
-                    continue
-                best_by_event[candidate_event_id] = {
-                    "event_id": candidate_event_id,
-                    "camera_id": str(candidate["camera_id"]),
-                    "created_at": str(candidate["event_created_at"] or candidate["created_at"]),
-                    "anchor_track_id": int(anchor["track_id"]),
-                    "candidate_track_id": int(candidate["track_id"]),
-                    "anchor_label": str(anchor["label"]),
-                    "candidate_label": str(candidate["label"]),
-                    "model_kind": str(candidate["model_kind"]),
-                    "similarity": round(similarity, 4),
-                    "threshold": round(threshold, 4),
-                    "visually_similar": similarity >= threshold,
-                }
-        return sorted(
-            best_by_event.values(),
-            key=lambda item: (-float(item["similarity"]), str(item["created_at"])),
-        )[:bounded_limit]
+        return [item.public() for item in sorted(best.values(), key=_Match.rank)]
 
     def status(self) -> dict[str, Any]:
         with self._connect() as connection:

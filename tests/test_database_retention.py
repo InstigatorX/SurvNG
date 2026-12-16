@@ -401,6 +401,9 @@ def test_motion_effectiveness_range_follows_audit_retention(dry_run: bool, expec
 
     events.motion_effectiveness.assert_called_once_with(days=expected)
 
+    service.motion_effectiveness(days=90.0, camera_id="side + '&")
+    events.motion_effectiveness.assert_called_with(days=expected, camera_id="side + '&")
+
 
 def test_reschedule_wakes_the_loop_to_run_after_the_startup_delay(store: EventStore) -> None:
     import threading

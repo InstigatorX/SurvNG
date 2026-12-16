@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +22,13 @@ from survng.app.recorder import AudioStreamInfo, Recorder
 
 
 class RecorderTest(unittest.TestCase):
+    def test_cleanup_replay_rechecks_identities_and_allows_independent_ingest(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "scripts/replay-recording-cleanup.py"
+        result = runpy.run_path(str(script))["replay"](latency_ms=0)
+        self.assertEqual((result["protected"], result["deleted"], result["ingested"]), (2, 32, 1))
+        self.assertEqual(result["calls"]["identity_fetch"], result["deleted"])
+        self.assertGreater(result["checkpointed_frames"], 0)
+
     @staticmethod
     def _age_file(path: Path, seconds: float = 30.0) -> None:
         old_epoch = time.time() - seconds
@@ -2676,6 +2684,25 @@ class RecorderTest(unittest.TestCase):
             self.assertEqual(recorder.recordings_dir, Path(storage) / "recordings")
             self.assertEqual(recorder.index_path, Path(index) / "recordings.sqlite3")
             self.assertTrue(recorder.index_path.is_file())
+
+    def test_motion_history_runs_after_index_work_and_stops_with_the_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            calls = []
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10,
+                                prepare_motion_history=lambda stopping: calls.append("history") or 0)
+            with (
+                patch.object(recorder, "_resume_final_index"),
+                patch.object(recorder, "_drain_segment_timings"),
+                patch.object(recorder, "_validate_index_batch"),
+                patch.object(recorder, "_backfill_stream_fingerprints",
+                             side_effect=lambda **_: calls.append("recordings")),
+                patch.object(recorder._index_stop, "wait", side_effect=[False, True]),
+            ):
+                recorder._recording_index_maintenance_loop({})
+            self.assertEqual(calls, ["recordings", "history"])
+            recorder._index_stop.set()
+            recorder._recording_index_maintenance_loop({})
+            self.assertEqual(calls, ["recordings", "history"])
 
     def test_periodic_maintenance_does_not_run_full_reconcile(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

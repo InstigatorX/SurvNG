@@ -64,6 +64,7 @@ class Recorder(RecordingIndexMixin):
         media_storage: MediaStorageRegistry | None = None,
         protected_recording_subset: Callable[[set[str]], set[str] | None] | None = None,
         initial_plan_ready: Callable[[], bool] | None = None,
+        prepare_motion_history: Callable[[Callable[[], bool]], int] | None = None,
     ) -> None:
         if protected_recording_subset is not None and protected_recording_paths is None:
             raise ValueError("subset lookup requires a full protection provider")
@@ -148,6 +149,7 @@ class Recorder(RecordingIndexMixin):
         self._external_protected_recording_paths = protected_recording_paths if protected_recording_paths is not None else set
         self._external_protected_recording_subset = protected_recording_subset
         self._migrate_snapshot_sizes = migrate_snapshot_sizes
+        self._prepare_motion_history = prepare_motion_history
         self._recording_locks = recording_locks(storage_dir, self.index_path.parent, media_storage)
         self._playback = PlaybackLeases()
         self._playback_leases = self._playback.manifests

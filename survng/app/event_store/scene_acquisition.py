@@ -9,10 +9,11 @@ import uuid
 from contextlib import contextmanager, nullcontext
 
 from ..database_polling import polling_connection
-from ..incident_utils import portable_media_path, snapshot_deletion_claimed
+from ..incident_utils import portable_media_path
 from ..main_database import MainDatabaseConnection, create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
 from ..scene_identity import observation_identity
+from ..schema_contracts import DECISION_TRIGGERS
 
 # Five evenly spaced confirmation frames must remain close enough for the
 # ten-second physical comparison horizon. Longer activity uses later jobs.
@@ -115,23 +116,7 @@ class EventStoreSceneAcquisitionMixin:
                 );
                 create index if not exists scene_decision_sample
                     on scene_decision_samples(sample_id,decision_id);
-                create trigger if not exists scene_decision_samples_insert
-                after insert on scene_activity_decisions when json_valid(new.sample_ids_json)
-                begin
-                    insert or ignore into scene_decision_samples
-                    select new.id,cast(value as text) from json_each(new.sample_ids_json)
-                    where value is not null;
-                end;
-                create trigger if not exists scene_decision_samples_update
-                after update of sample_ids_json on scene_activity_decisions
-                begin
-                    delete from scene_decision_samples where decision_id=new.id;
-                    insert or ignore into scene_decision_samples
-                    select new.id,cast(value as text)
-                    from json_each(case when json_valid(new.sample_ids_json)
-                                        then new.sample_ids_json else '[]' end)
-                    where value is not null;
-                end;
+            """ + ";\n".join(DECISION_TRIGGERS) + """;
                 create table if not exists scene_activity_admissions (
                     decision_id text primary key references scene_activity_decisions(id),
                     event_id integer not null, episode_id text not null, created_at real not null
@@ -259,7 +244,7 @@ class EventStoreSceneAcquisitionMixin:
         has_claims = path and conn.execute(
             "select 1 from sqlite_master where type='table' and name='media_deletion_claims'"
         ).fetchone()
-        if has_claims and snapshot_deletion_claimed(conn, self.storage_dir, path):
+        if has_claims and self._snapshot_deletion_claimed(conn, path):
             return ""
         if path and conn.execute("select 1 from acquired_expired_snapshots where snapshot_path=?", (path,)).fetchone():
             return ""
