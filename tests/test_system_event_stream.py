@@ -1,7 +1,7 @@
 import asyncio
 import json
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -424,6 +424,71 @@ def test_native_stream_forwards_zone_occupancy_snapshots():
     assert f"id: {cleared.id}" in chunks[2]
     assert '"zones":[]' in chunks[2]
     assert "event: connected" in chunks[3]
+
+
+def test_native_zone_recovery_restores_latest_state_and_only_missed_fresh_alerts():
+    from survng.app.config import CameraConfig, DetectionZone
+
+    manager = notification_manager()
+    manager.config.cameras = [CameraConfig(
+        id="gate", name="Gate", stream_url="rtsp://example", zones=[DetectionZone(name="Driveway")],
+    )]
+    broker = manager.state_events
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(seconds=300)).isoformat()
+    occupied = {"camera_id": "gate", "timestamp": now.isoformat(), "fail_safe_seconds": 240,
+                "zones": [{"zone": "Driveway", "classes": ["car"]}]}
+    broker.publish("zone_occupancy", {**occupied, "zones": []})
+    broker.publish("zone_occupancy", occupied)
+    broker.publish("zone_occupancy", {**occupied, "camera_id": "expired", "timestamp": old})
+    broker.publish("zone_occupancy", {**occupied, "camera_id": "other"})
+    broker.publish("zone_occupancy", {**occupied, "camera_id": "other", "zones": []})
+    alert = {"alert_id": "missed", "camera_id": "gate", "zone": "Driveway", "label": "car",
+             "confirmed_at": now.isoformat(), "observed_at": now.isoformat(), "notifications_enabled": True}
+    payload = {"schema_version": 3, "incident_id": "i1", "camera_id": "gate", "revision": 5,
+               "state": "active", "objects": [{"label": "car"}]}
+    cursor = broker.publish("incident_lifecycle", {**payload, "zone_alerts": [{**alert, "alert_id": "seen"}]}).id
+    broker.publish("incident_lifecycle", {**payload, "zone_alerts": [
+        alert, {**alert, "alert_id": "expired", "confirmed_at": old},
+        {**alert, "alert_id": "muted", "notifications_enabled": False},
+    ]})
+    broker.publish("incident_lifecycle", {**payload, "historical": True, "zone_alerts": [alert]})
+    for _ in range(513):
+        broker.publish("unrelated", {})
+
+    async def recover(after):
+        request = StreamRequest(header_cursor=after)
+        request.query_params["incidents_only"] = "1"
+        response = await stream_handler(manager, Mock())(request)
+        iterator = response.body_iterator
+        try:
+            await anext(iterator)
+            assert "event: incident_notifications_state" in await anext(iterator)
+            chunks = []
+            while True:
+                chunk = await asyncio.wait_for(anext(iterator), 1)
+                if "event: connected" in chunk:
+                    assert f"id: {broker.cursor}" in chunk
+                    return chunks
+                assert not chunk.startswith("id:")
+                kind, raw = chunk.split("data: ", 1)
+                chunks.append((kind.strip(), json.loads(raw)))
+        finally:
+            await iterator.aclose()
+
+    baseline = [("event: zone_occupancy", occupied),
+                ("event: zone_occupancy", {**occupied, "camera_id": "other", "zones": []})]
+    for after in ("", "other-instance:0", f"{broker.instance_id}:99999"):
+        assert asyncio.run(recover(after)) == baseline
+    *state, (kind, recovered) = asyncio.run(recover(cursor))
+    assert state == baseline
+    assert kind == "event: zone_alert_replay"
+    assert recovered["zone_alerts"] == [alert]
+    assert recovered["incident_id"] == "i1"
+    assert recovered["event_url"].endswith("/incidents/i1")
+    assert "objects" not in recovered
+    manager.config.cameras[0].zones[0].notifications_enabled = False
+    assert asyncio.run(recover(cursor)) == baseline
 
 
 def test_motion_filter_applies_to_replay_and_advances_past_skipped_events():

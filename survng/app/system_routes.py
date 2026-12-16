@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -139,6 +140,32 @@ def _native_incident_notification(manager, payload: dict) -> dict | None:
     return None
 
 
+def _zone_recovery_chunk(manager, event) -> str | None:
+    """Send fresh occupancy and missed alerts independently of incident revisions."""
+    now = datetime.now(timezone.utc)
+
+    def fresh(timestamp, seconds) -> bool:
+        try:
+            observed = datetime.fromisoformat(timestamp)
+            return observed.tzinfo is not None and 0 <= (now - observed).total_seconds() < float(seconds)
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    if event.type == "zone_occupancy":
+        if fresh(event.data.get("timestamp"), event.data.get("fail_safe_seconds")):
+            return _sse_message(event.type, event.data)
+        return None
+
+    # The incident may be filtered or already reconciled. Recheck the
+    # alert's own camera and zone, including mutes since confirmation.
+    payload = manager.incident_notification_payload(event.data)
+    alerts = [alert for alert in payload["zone_alerts"]
+              if alert["notifications_enabled"] and fresh(alert["confirmed_at"], 120)]
+    if not alerts:
+        return None
+    return _sse_message(event.type, {**payload, "zone_alerts": alerts})
+
+
 def _incidents_stream_chunk(
     manager, event, *, camera_views: dict[str, tuple] | None = None,
 ) -> str | None:
@@ -265,6 +292,10 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
                             })
 
                         yield await asyncio.to_thread(initial_incidents)
+                        for event in active_manager.state_events.zone_recovery(last_event_id, subscription_cursor):
+                            chunk = _zone_recovery_chunk(active_manager, event)
+                            if chunk is not None:
+                                yield chunk
                     else:
                         if wanted("cameras_state"):
                             yield _sse_message("cameras_state", await asyncio.to_thread(active_manager.statuses))
