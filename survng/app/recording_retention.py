@@ -23,6 +23,7 @@ from threading import Thread
 from .config import CameraConfig, RecordingRetentionConfig
 from .media_storage import MediaStorageRegistry, path_presence
 from .recording_totals import RecordingTotals
+from .retention_metrics import RetentionSample, RetentionTiming
 
 if TYPE_CHECKING:
     from .recording_ownership import RecordingLocks
@@ -180,6 +181,7 @@ class RecordingRetentionService:
         self.recordings_dir = recordings_dir.resolve()
         self.connection_factory = connection_factory
         self._totals = RecordingTotals()
+        self.cleanup_timing = RetentionTiming()
         self._expiry_paths: tuple[str | None, _ExpiryDays] = (None, {})
         self.config = config
         self.protected_paths_provider = protected_paths_provider if protected_paths_provider is not None else set
@@ -966,6 +968,7 @@ class RecordingRetentionService:
         deadline: float,
         result: dict[str, Any],
         empty_directory_candidates: set[Path],
+        timing: RetentionSample,
     ) -> None:
         """Keep exclusive ownership until conditional index cleanup commits."""
         if self._deletion_done(deadline, result):
@@ -973,11 +976,12 @@ class RecordingRetentionService:
         keys = {str(path) for _, path, _ in chunk}
         with ExitStack() as owners:
             if self.recording_locks is not None:
-                lease, held = self.recording_locks.exclusive_available(keys)
-                if lease is None:
-                    held = set()
-                else:
-                    owners.callback(lease.close)
+                with timing.stage("ownership_ms"):
+                    lease, held = self.recording_locks.exclusive_available(keys)
+                    if lease is None:
+                        held = set()
+                    else:
+                        owners.callback(lease.close)
             else:
                 held = keys
             requested: set[str] = set()
@@ -990,13 +994,14 @@ class RecordingRetentionService:
                 return
             # A producer may have committed while we were probing the volume.
             # Never share the selection snapshot or its fallback across locks.
-            lookup = self.protected_subset_provider
-            protected = lookup(requested.copy()) if lookup is not None else None
-            fallback = protected is None
-            if protected is None:
-                if self._deletion_done(deadline, result):
-                    return
-                protected = self._normalized_protected_paths().intersection(requested)
+            with timing.stage("recheck_ms"):
+                lookup = self.protected_subset_provider
+                protected = lookup(requested.copy()) if lookup is not None else None
+                fallback = protected is None
+                if protected is None:
+                    if self._deletion_done(deadline, result):
+                        return
+                    protected = self._normalized_protected_paths().intersection(requested)
             if self._deletion_done(deadline, result):
                 return
             removed: list[tuple[Any, ...]] = []
@@ -1014,20 +1019,22 @@ class RecordingRetentionService:
                         identity = tuple(row[column] for column in _IDENTITY_COLUMNS)
                         # Autocommit reads, one primary-key lookup just before
                         # unlink. A different row now owns a reused path.
-                        if not connection.execute(
-                            "SELECT 1 FROM recordings WHERE " + _SAME_RECORDING, identity,
-                        ).fetchone():
-                            self._defer_deletion(raw_path, result)
-                            continue
+                        with timing.stage("identity_ms"):
+                            if not connection.execute(
+                                "SELECT 1 FROM recordings WHERE " + _SAME_RECORDING, identity,
+                            ).fetchone():
+                                self._defer_deletion(raw_path, result)
+                                continue
                         if self._deletion_done(deadline, result):
                             break
-                        if self._delete_recording(row, path, verdict, result, empty_directory_candidates):
+                        if self._delete_recording(row, path, verdict, result, empty_directory_candidates, timing):
                             removed.append(identity)
             finally:
                 # Even when a later callback fails, commit completed removals
                 # before releasing the lease. The writer never does media I/O.
                 if removed:
-                    with self.connection_factory() as writer:
+                    # Include the entire conditional delete transaction through commit and close.
+                    with timing.stage("index_commit_ms"), self.connection_factory() as writer:
                         writer.executemany("DELETE FROM recordings WHERE " + _SAME_RECORDING, removed)
             # A legacy spelling can force a full history scan. Limit that
             # cost to one guarded chunk per pass. Never reuse its snapshot.
@@ -1041,24 +1048,32 @@ class RecordingRetentionService:
         verdict: str,
         result: dict[str, Any],
         empty_directory_candidates: set[Path],
+        timing: RetentionSample,
     ) -> bool:
-        """Return whether to conditionally remove this exact index row."""
+        """Return whether to conditionally remove this exact index row.
+
+        probe_ms includes the initial probe iterator and either volume confirmation.
+        media_ms only covers the fenced delete callback or direct unlink.
+        """
         raw_path = str(row["path"])
         try:
             if verdict == "confirmed_absent":
                 # The file could have reappeared between the first probe
                 # and acquiring the lock. Never unlink a newly present file.
-                if self._deletion_verdict(path) != "confirmed_absent":
+                with timing.stage("probe_ms"):
+                    confirmation = self._deletion_verdict(path)
+                if confirmation != "confirmed_absent":
                     self._defer_deletion(raw_path, result)
                     return False
                 result["missing_files"] += 1
             else:
-                if self.delete_recording_provider is not None:
-                    if not self.delete_recording_provider(path):
-                        self._defer_deletion(raw_path, result)
-                        return False
-                else:
-                    path.unlink()
+                with timing.stage("media_ms"):
+                    if self.delete_recording_provider is not None:
+                        if not self.delete_recording_provider(path):
+                            self._defer_deletion(raw_path, result)
+                            return False
+                    else:
+                        path.unlink()
                 result["deleted_files"] += 1
                 result["deleted_bytes"] += int(row["size_bytes"] or 0)
                 location_id = str(row["location_id"] or "default")
@@ -1071,7 +1086,9 @@ class RecordingRetentionService:
         except FileNotFoundError:
             # An unmount between the earlier verdict and unlink must not
             # drop the index row.
-            if self._deletion_verdict(path) != "confirmed_absent":
+            with timing.stage("probe_ms"):
+                confirmation = self._deletion_verdict(path)
+            if confirmation != "confirmed_absent":
                 result["failed_files"] += 1
                 self._record_delete_failure(raw_path)
                 LOGGER.warning("Retention kept index row for %s because its storage location is offline", path)
@@ -1117,14 +1134,24 @@ class RecordingRetentionService:
             "cancelled": False,
             "remaining_planned_bytes": max(0, int(planned_reclaim_bytes)),
         }
-        if apply:
+        if not apply:
+            result["finished_at"] = _iso_time(time.time())
+            return result
+
+        def cancelled(error: BaseException | None) -> bool:
+            if error is None:
+                return bool(result["cancelled"])
+            return self._stop.is_set() and _is_progress_interrupt(error)
+
+        with self.cleanup_timing.run(cancelled) as timing:
             try:
-                candidates = self._candidates(
-                    plan,
-                    now_epoch=now_epoch,
-                    quota_reclaim_bytes=quota_reclaim_bytes,
-                    free_reclaim_by_location=free_reclaim_by_location,
-                )
+                with timing.stage("selection_ms"):
+                    candidates = self._candidates(
+                        plan,
+                        now_epoch=now_epoch,
+                        quota_reclaim_bytes=quota_reclaim_bytes,
+                        free_reclaim_by_location=free_reclaim_by_location,
+                    )
             finally:
                 # Forget the previous skips even on an empty or interrupted
                 # selection. Every retry still needs fresh positive evidence.
@@ -1138,8 +1165,13 @@ class RecordingRetentionService:
             result["selected_files"] = len(candidates)
             empty_directory_candidates: set[Path] = set()
             probes = self._probe_deletions(candidates, batch_deadline, result)
-            while chunk := list(islice(probes, _DELETION_CHUNK_SIZE)):
-                self._delete_chunk(chunk, batch_deadline, result, empty_directory_candidates)
+            while True:
+                # The generator does the media probes only when consumed.
+                with timing.stage("probe_ms"):
+                    chunk = list(islice(probes, _DELETION_CHUNK_SIZE))
+                if not chunk:
+                    break
+                self._delete_chunk(chunk, batch_deadline, result, empty_directory_candidates, timing)
                 if result["cancelled"] or result["batch_saturated"]:
                     break
             # A stuck journal must not consume the oldest slot or the entire
@@ -1148,7 +1180,8 @@ class RecordingRetentionService:
             if (self._deferred_timings and not result["cancelled"]
                     and len(previous) + len(self._deferred_timings) <= 10_000):
                 self._deferred_timings.update(previous)
-            self._remove_empty_directories(empty_directory_candidates)
+            with timing.stage("directories_ms"):
+                self._remove_empty_directories(empty_directory_candidates)
             result["recording_deleted_files"] = int(result["deleted_files"])
             result["recording_deleted_bytes"] = int(result["deleted_bytes"])
             if self.snapshot_cleanup_provider is not None and not self._stop.is_set():
@@ -1163,15 +1196,10 @@ class RecordingRetentionService:
                 snapshot_cutoff = now_epoch - int(
                     plan.get("policy", {}).get("snapshot_days") or 1095
                 ) * SECONDS_PER_DAY
-                snapshot_result = (
-                    dict(
-                        self.snapshot_cleanup_provider(
-                            snapshot_cutoff, remaining_slots
-                        )
-                    )
-                    if remaining_slots > 0
-                    else {}
-                )
+                snapshot_result = {}
+                if remaining_slots > 0:
+                    with timing.stage("snapshot_cleanup_ms"):
+                        snapshot_result = dict(self.snapshot_cleanup_provider(snapshot_cutoff, remaining_slots))
                 result["snapshot_selected_files"] = int(
                     snapshot_result.get("selected_files") or 0
                 )

@@ -223,3 +223,30 @@ def test_runtime_status_reports_database_metrics_without_sensitive_text(tmp_path
         AppConfig(), manager, instance_id="one", uptime_seconds=1, stopping=False
     )
     assert payload["databases"]["main_write_lock"] == {"available": False}
+
+
+def test_retention_stage_timing_is_optional_and_strictly_numeric(monkeypatch):
+    from survng.app import local_observability as module
+
+    raw = {"attempts": 2, "private": "private route", "last": {
+        "media_ms": 7, "identity_ms": "private file", "probe_ms": float("nan"),
+        "reader_ms": 9, "private_stage": 10, "index_commit_ms": True,
+    }}
+    service = SimpleNamespace(cleanup_timing=SimpleNamespace(snapshot=lambda: raw))
+    broken = Mock(side_effect=RuntimeError("private source"))
+    manager = SimpleNamespace(
+        statuses=lambda: [], detector_status=lambda: {}, speech_status=lambda: {},
+        recorder=SimpleNamespace(retention=service, retention_status=lambda: {}),
+        events=SimpleNamespace(snapshot_rollup_timing=SimpleNamespace(snapshot=broken)),
+        inference=SimpleNamespace(tracking_limiter=SimpleNamespace(status=lambda: {})),
+    )
+    status = build_runtime_status(AppConfig(), manager, instance_id="one", uptime_seconds=1, stopping=False)
+    timings = status["retention_timing"]
+    assert "snapshot_rollup" not in timings
+    assert timings["recording_cleanup"]["last"] == {"media_ms": 7}
+    assert "private" not in json.dumps(timings, allow_nan=False)
+    original = {"storage": {"free_bytes": 1}, "databases": {"subsecond_transactions": {"sites": []}}}
+    response = {"status": {**original, "retention_timing": timings}}
+    monkeypatch.setattr(module, "MAX_RESPONSE_BYTES", len(module._encode_response({"status": original})))
+    assert json.loads(module._encode_response(response))["status"] == original
+    assert response["status"]["retention_timing"] == timings

@@ -1887,6 +1887,10 @@ def test_stop_during_protected_prefix_cancels_remaining_passes(tmp_path: Path) -
     )
     assert len(calls) == 1
     assert result["cancelled"] and result["selected_files"] == 0
+    timing = service.cleanup_timing.snapshot()
+    assert (timing["attempts"], timing["cancelled"], timing["failed"]) == (1, 1, 0)
+    assert timing["last"]["cancelled"] == 1 and timing["last"]["failed"] == 0
+    assert "media_ms" not in timing["last"] and "index_commit_ms" not in timing["last"]
 
 
 def test_merged_pages_preserve_stream_limits_before_retries(tmp_path: Path) -> None:
@@ -2177,3 +2181,184 @@ def test_deferred_younger_generation_is_not_drained_before_the_oldest_batch(tmp_
     assert [row["path"] for row in selected] == [row[0] for row in oldest[:100]]
     assert fetched <= 256
     assert not shared
+
+
+@pytest.mark.parametrize("fail_second", [False, True])
+def test_retention_stage_timing_separates_probes_media_and_index(tmp_path, fail_second):
+    index = _recording_index(tmp_path)
+    directory = tmp_path / "recordings"
+    directory.mkdir(exist_ok=True)
+    files = [directory / f"{i}.mp4" for i in range(2)]
+    for path in files:
+        path.write_bytes(b"x")
+    _insert_clips(index, [(str(p), "gate", i, i + 1, "default") for i, p in enumerate(files)])
+    millis = 0
+    order = []
+
+    def acquire(paths):
+        nonlocal millis
+        millis += 13
+        order.append("acquired")
+        return Mock(close=lambda: order.append("released")), paths
+
+    def protected(paths):
+        nonlocal millis
+        if order:  # The initial selection also checks protection before taking a lease.
+            millis += 17
+            order.append("rechecked")
+        return set()
+
+    class Connection(sqlite3.Connection):
+        deleting = False
+
+        def execute(self, sql, parameters=()):
+            nonlocal millis
+            if sql.startswith("SELECT 1 FROM recordings WHERE path = ?"):
+                millis += 2
+            return super().execute(sql, parameters)
+
+        def executemany(self, sql, rows):
+            self.deleting = sql.startswith("DELETE FROM recordings WHERE")
+            return super().executemany(sql, rows)
+
+        def __exit__(self, *args):
+            nonlocal millis
+            result = super().__exit__(*args)
+            if self.deleting:
+                millis += 11  # Count the writer's commit, not only executemany.
+                order.append("committed")
+            return result
+
+    def connect():
+        db = sqlite3.connect(index, factory=Connection)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def probe(path):
+        nonlocal millis
+        millis += 3
+        return "present"
+
+    def delete(path):
+        nonlocal millis
+        millis += 7
+        order.append("delete")
+        if fail_second and path == files[1]:
+            raise RuntimeError("private callback detail")
+        path.unlink()
+        return True
+
+    service = RecordingRetentionService(
+        tmp_path, directory, connect, RecordingRetentionConfig(),
+        volume_verdict=probe, delete_recording_provider=delete,
+        recording_locks=Mock(exclusive_available=acquire),
+        protected_paths_provider=set, protected_subset_provider=protected,
+    )
+    plan = {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]}
+    options = dict(now_epoch=2_000_000, planned_reclaim_bytes=2, quota_reclaim_bytes=2,
+                   free_reclaim_by_location={})
+    service.cleanup_timing.clock_ns = lambda: millis * 1_000_000
+    service._apply_plan(plan, apply=False, **options)
+    assert service.cleanup_timing.snapshot()["attempts"] == 0
+    if fail_second:
+        with pytest.raises(RuntimeError, match="private callback detail"):
+            service._apply_plan(plan, apply=True, **options)
+    else:
+        result = service._apply_plan(plan, apply=True, **options)
+        assert result["deleted_files"] == 2 and "media_ms" not in result
+    timing = service.cleanup_timing.snapshot()
+    assert timing["attempts"] == 1 and timing["failed"] == int(fail_second)
+    assert "private" not in repr(timing) and str(tmp_path) not in repr(timing)
+    sample = timing["last"]
+    assert (sample["probe_ms"], sample["identity_ms"], sample["media_ms"]) == (6, 4, 14)
+    assert (sample["ownership_ms"], sample["recheck_ms"]) == (13, 17)
+    assert sample["index_commit_ms"] == 11 and sample["total_ms"] == 65
+    assert order == ["acquired", "rechecked", "delete", "delete", "committed", "released"]
+    assert "snapshot_cleanup_ms" not in sample
+    with _connect(index)() as db:
+        assert db.execute("select count(*) from recordings").fetchone()[0] == int(fail_second)
+    assert not files[0].exists() and files[1].exists() == fail_second
+
+
+@pytest.mark.parametrize("initial,confirmation", [
+    ("confirmed_absent", "present"), ("confirmed_absent", "confirmed_absent"),
+    ("present", "unavailable"), ("present", "confirmed_absent"),
+])
+def test_retention_stage_timing_includes_final_volume_probe(tmp_path, initial, confirmation):
+    index = _recording_index(tmp_path)
+    clip = tmp_path / "recordings" / "clip.mp4"
+    clip.parent.mkdir(exist_ok=True)
+    _insert_clips(index, [(str(clip), "gate", 0, 1, "default")])
+    millis = 0
+    verdicts = iter([(initial, 3), (confirmation, 6000)])
+
+    def probe(path):
+        nonlocal millis
+        verdict, elapsed = next(verdicts)
+        millis += elapsed
+        if verdict == "present":
+            path.write_bytes(b"existing")
+        return verdict
+
+    def unlink_race(path):
+        nonlocal millis
+        millis += 5
+        path.unlink()  # Another actor removed the file before our unlink.
+        raise FileNotFoundError
+
+    service = RecordingRetentionService(
+        tmp_path, clip.parent, _connect(index), RecordingRetentionConfig(),
+        volume_verdict=probe, delete_recording_provider=unlink_race,
+    )
+    service.cleanup_timing.clock_ns = lambda: millis * 1_000_000
+    result = service._apply_plan(
+        {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
+        apply=True, now_epoch=2_000_000, planned_reclaim_bytes=1,
+        quota_reclaim_bytes=1, free_reclaim_by_location={},
+    )
+    sample = service.cleanup_timing.snapshot()["last"]
+    assert sample["probe_ms"] == 6003
+    assert sample.get("media_ms") == (5 if initial == "present" else None)
+    assert sample["total_ms"] == (6008 if initial == "present" else 6003)
+    missing = confirmation == "confirmed_absent"
+    assert result["deleted_files"] == 0 and result["missing_files"] == int(missing)
+    assert result["failed_files"] == int(confirmation == "unavailable")
+    assert clip.exists() == (confirmation == "present")
+    with _connect(index)() as db:
+        assert db.execute("select count(*) from recordings").fetchone()[0] == int(not missing)
+
+
+def test_retention_stage_timing_distinguishes_rollup_and_fallback(tmp_path, monkeypatch):
+    from itertools import count
+
+    from survng.app.event_store import store as module
+
+    store = EventStore(tmp_path)
+    with store._connect() as db:
+        db.execute("insert into scene_snapshot_assets values ('private.jpg', 'a', '1969', 4)")
+    metrics = store.snapshot_rollup_timing
+    metrics.clock_ns = count(step=1_000_000).__next__
+    expected = store.snapshot_retention_plan(0)
+    metrics.clock_ns = lambda: 0
+    first = metrics.snapshot()["last"]
+    assert {"reader_ms", "events_ms", "assets_ms", "merge_ms"} <= first.keys()
+    assert "fallback_ms" not in first and "reader_ms" not in expected
+    with module._SNAPSHOT_PLAN_SLOT:
+        assert store.snapshot_retention_plan(0) == expected
+    busy = metrics.snapshot()["last"]
+    assert "fallback_ms" in busy and "reader_ms" not in busy
+    monkeypatch.setattr(module, "_SNAPSHOT_PLAN_BYTES", 128)
+    assert store.snapshot_retention_plan(0) == expected
+    discarded = metrics.snapshot()["last"]
+    assert {"reader_ms", "fallback_ms"} <= discarded.keys() and "merge_ms" not in discarded
+    metrics.clock_ns = Mock(side_effect=RuntimeError("private clock detail"))
+    assert store.snapshot_retention_plan(0) == expected
+    invalid = metrics.snapshot()
+    assert invalid["metric_failures"] == 1 and "last" not in invalid
+    assert "private" not in repr(invalid)
+    assert invalid["slowest"] == first
+    metrics.clock_ns = lambda: 0
+    assert store.snapshot_retention_plan(0) == expected
+    recovered = metrics.snapshot()
+    assert recovered["last"]["total_ms"] == 0 < first["total_ms"]
+    assert recovered["slowest"] == first
