@@ -30,6 +30,7 @@ try {
         pending_exports: requests === 3 ? 3 : 2, pending_bytes: 224,
         trend: "insufficient", history_hours: 7, growth_24h: -2048 },
       speech: { status: "missing" },
+      face: { status: "ready", version: 2, target_version: 2, crop_deletions: 12, crop_held: 7 },
     };
     return route.fulfill({ json: { sampled_at: 1797033600, files,
       retention: { enabled: true, last_run: { dry_run: true, duration_seconds: 2,
@@ -57,6 +58,7 @@ try {
   assert.match(await queue.innerText(), /3 · 224B/);
   assert.match(await queue.innerText(), /Snapshot claims\s*0/);
   assert.match(await queue.innerText(), /Motion samples\s*—/);
+  assert.match(await queue.innerText(), /Face crops\s*12 to retry · 7 held/);
   await card.getByText("Exports", { exact: true }).click();
   await card.getByText(/7 of 168/).waitFor();
   await card.getByText(/Database cleanup ·/).click();

@@ -30,6 +30,29 @@ def _add_job(store, status, phase, path, size, protected):
     return job["id"]
 
 
+def test_retired_crops_are_distinct_from_automatic_retries(tmp_path, monkeypatch):
+    from survng.app.face_capture.store import FaceCaptureStore
+
+    store = FaceCaptureStore(tmp_path)
+    with store._connect() as conn:
+        if not conn.execute("select 1 from sqlite_schema where name='face_crop_deletions'").fetchone():
+            assert _owner(tmp_path).snapshot()["files"]["face"]["crop_deletions"] is None
+            conn.execute("create table face_crop_deletions(crop_path text not null primary key, "
+                         "witness text not null, attempts integer not null default 0)")
+        conn.executemany("insert into face_crop_deletions(crop_path,witness,attempts) values(?,'',?)",
+                         [("one", 0), ("two", 3), ("three", -1)])
+    data = _owner(tmp_path).snapshot()["files"]["face"]
+    assert (data["crop_deletions"], data["crop_held"]) == (2, 1)
+    monkeypatch.setattr(health, "MAX_QUEUE_ROWS", 2)
+    data = _owner(tmp_path).snapshot()["files"]["face"]
+    assert data["crop_deletions"] is data["crop_held"] is None
+    monkeypatch.setattr(health, "MAX_QUEUE_ROWS", 3)
+    with store._connect() as conn:
+        conn.execute("update face_crop_deletions set attempts='unknown' where crop_path='one'")
+    data = _owner(tmp_path).snapshot()["files"]["face"]
+    assert data["crop_deletions"] is data["crop_held"] is None
+
+
 def test_export_rollback_matches_worker_and_excludes_protected_failure(tmp_path):
     owner = _owner(tmp_path)
     store = MediaExportStore(tmp_path)
