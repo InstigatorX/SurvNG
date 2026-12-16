@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +22,13 @@ from survng.app.recorder import AudioStreamInfo, Recorder
 
 
 class RecorderTest(unittest.TestCase):
+    def test_cleanup_replay_rechecks_identities_and_allows_independent_ingest(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "scripts/replay-recording-cleanup.py"
+        result = runpy.run_path(str(script))["replay"](latency_ms=0)
+        self.assertEqual((result["protected"], result["deleted"], result["ingested"]), (2, 32, 1))
+        self.assertEqual(result["calls"]["identity_fetch"], result["deleted"])
+        self.assertGreater(result["checkpointed_frames"], 0)
+
     @staticmethod
     def _age_file(path: Path, seconds: float = 30.0) -> None:
         old_epoch = time.time() - seconds
