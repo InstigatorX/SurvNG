@@ -303,7 +303,7 @@ class IntelligenceService:
             raise HTTPException(status_code=404, detail='motion audit entry not found')
         return _motion_audit_row(audit, storage_dir, media_storage)
 
-    def motion_effectiveness(self, days: float=7.0) -> dict:
+    def motion_effectiveness(self, days: float = 7.0, camera_id: str = "") -> dict:
         with self.deps.manager_lock:
             active_manager = self.deps.get_manager()
             active_events = active_manager.events
@@ -312,6 +312,8 @@ class IntelligenceService:
             # Audits older than the retention period are pruned; the reply's
             # "days" reports the range actually covered.
             days = min(float(days), float(retention.motion_audit_days))
+        if camera_id:
+            return active_events.motion_effectiveness(days=days, camera_id=camera_id)
         return active_events.motion_effectiveness(days=days)
 
     def motion_audit_snapshot(self, audit_id: int) -> FileResponse:

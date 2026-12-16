@@ -9,7 +9,7 @@ import uuid
 from contextlib import contextmanager, nullcontext
 
 from ..database_polling import polling_connection
-from ..incident_utils import portable_media_path, snapshot_deletion_claimed
+from ..incident_utils import portable_media_path
 from ..main_database import MainDatabaseConnection, create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
 from ..scene_identity import observation_identity
@@ -244,7 +244,7 @@ class EventStoreSceneAcquisitionMixin:
         has_claims = path and conn.execute(
             "select 1 from sqlite_master where type='table' and name='media_deletion_claims'"
         ).fetchone()
-        if has_claims and snapshot_deletion_claimed(conn, self.storage_dir, path):
+        if has_claims and self._snapshot_deletion_claimed(conn, path):
             return ""
         if path and conn.execute("select 1 from acquired_expired_snapshots where snapshot_path=?", (path,)).fetchone():
             return ""

@@ -27,11 +27,12 @@ LIVE_SECONDS = 30 * 60.0
 
 # Probe idx_semantic_observation, never a generation for every result.
 # One predicate for discovery and the final check under the writer lock.
-_ORPHAN_CROP_SQL = (
-    "not exists(select 1 from semantic_embeddings e where e.observation_id=r.observation_id "
+_BACKING_CROP_SQL = (
+    "select 1 from semantic_embeddings e where e.observation_id=r.observation_id "
     "and +e.model_fingerprint=r.model_fingerprint and +e.preprocessing_fingerprint=r.preprocessing_fingerprint "
-    "and e.source_kind='object_crop')"
+    "and e.source_kind='object_crop'"
 )
+_ORPHAN_CROP_SQL = f"not exists({_BACKING_CROP_SQL})"
 
 _SCHEMA = """
 create table if not exists object_classifiers (
@@ -772,23 +773,124 @@ class EventStoreObjectClassMixin:
 
     # Crop results ---------------------------------------------------------
 
-    def object_classifier_cursor(self, generation: tuple[str, str]) -> int | None:
+    def object_classifier_progress(self, generation: tuple[str, str]) -> tuple[int | None, int, int | None]:
+        """Scanned id, last eligible crop id and interrupted silent archive boundary."""
         with self._connect() as conn:
-            row = conn.execute("select last_embedding_id from object_classifier_cursor where model_fingerprint=? "
-                               "and preprocessing_fingerprint=?", generation).fetchone()
-        return None if row is None else int(row[0])
+            row = conn.execute(
+                "select last_embedding_id, (select value from object_classifier_meta where key=?) "
+                "from object_classifier_cursor where model_fingerprint=? and preprocessing_fingerprint=?",
+                ("walk:" + json.dumps(generation), *generation)).fetchone()
+        if row is None:
+            return None, 0, None
+        # Cursors written before sparse paging always pointed to an eligible crop.
+        eligible, archive = json.loads(row[1]) if row[1] else (row[0], None)
+        return int(row[0]), int(eligible), archive
 
-    def set_object_classifier_cursor(self, generation: tuple[str, str], value: int) -> None:
+    def object_classifier_cursor(self, generation: tuple[str, str]) -> int | None:
+        return self.object_classifier_progress(generation)[0]
+
+    def set_object_classifier_cursor(
+        self, generation: tuple[str, str], value: int, *, eligible: int | None = None, archive: int | None = None,
+    ) -> None:
         with self._lock, self._connect() as conn:
+            # Never advance the scan without preserving the corresponding
+            # replay anchor and first-enable publication boundary.
+            conn.execute("begin immediate")
             conn.execute("insert into object_classifier_cursor values(?,?,?) on conflict(model_fingerprint,"
                          "preprocessing_fingerprint) do update set last_embedding_id=excluded.last_embedding_id",
                          (*generation, int(value)))
+            conn.execute("insert into object_classifier_meta(key,value) values(?,?) on conflict(key) "
+                         "do update set value=excluded.value", ("walk:" + json.dumps(generation),
+                         json.dumps([value if eligible is None else eligible, archive])))
+
+    def object_classifier_recovery_page(self, first: int, last: int, *, limit: int) -> list[int]:
+        """Seek real event ids, including events whose last crop has been deleted."""
+        with self._connect() as conn:
+            return [int(row[0]) for row in conn.execute(
+                "select id from events where id between ? and ? order by id limit ?", (first, last, limit))]
+
+    def defer_object_classifier_wakes(
+        self, generation: tuple[str, str] | None, event_ids: Sequence[int],
+    ) -> None:
+        """Coalesce only the events which did not fit in the worker's memory queue."""
+        prefix = "wake:" + json.dumps(generation) + ":"
+        # The semantic write has committed and released its locks. Use the
+        # main database writer directly, without taking the camera event mutex.
+        with self._connect() as conn:
+            conn.executemany(
+                "insert into object_classifier_meta(key,value) values(?,hex(randomblob(16))) "
+                "on conflict(key) do update set value=excluded.value",
+                ((prefix + str(event_id),) for event_id in event_ids))
+
+    def object_classifier_wake_page(
+        self, generation: tuple[str, str], *, limit: int,
+    ) -> list[tuple[int, str, str]]:
+        """Read a bounded page. Event deletions without a generation apply to all models."""
+        result = []
+        with self._connect() as conn:
+            for owner in (None, generation):
+                prefix = "wake:" + json.dumps(owner) + ":"
+                rows = conn.execute(
+                    "select key,value from object_classifier_meta where key>=? and key<? order by key limit ?",
+                    (prefix, prefix + "~", limit - len(result)))
+                result.extend((int(key[len(prefix):]), key, version) for key, version in rows)
+                if len(result) == limit:
+                    break
+        return result
+
+    def acknowledge_object_classifier_wakes(self, page: Sequence[tuple[int, str, str]]) -> None:
+        # A rewrite during scoring replaces the version and must run again.
+        with self._connect() as conn:
+            conn.executemany("delete from object_classifier_meta where key=? and value=?",
+                             ((key, version) for _, key, version in page))
 
     def object_classifier_crops(
         self, generation: tuple[str, str], labels: Iterable[str], *, event_ids: Sequence[int] | None = None,
         after_id: int | None = None, limit: int = 500,
     ) -> list[dict]:
         """Observation-linked object crops of a generation, by event or by id page."""
+        with self._connect() as conn:
+            return self._classifier_crops(conn, generation, labels, event_ids, after_id, limit)
+
+    def object_classifier_crop_page(
+        self, generation: tuple[str, str], labels: Iterable[str], *, after_id: int, limit: int,
+        through_id: int | None = None, scan_rows: int | None = None,
+    ) -> tuple[list[dict], int, int]:
+        """Read at most limit matches in a bounded rowid window. Return crops, progress and sweep end.
+
+        Limiting only matches makes an empty page scan the entire suffix on
+        every wake. Bound the rowid walk before filtering, in the same snapshot.
+        """
+        span = limit if scan_rows is None else scan_rows
+        if limit < 1 or span < 1:
+            raise ValueError("crop page size must be positive")
+        with self._connect() as conn:
+            conn.execute("begin")
+            # Freeze the end once so busy indexing cannot starve queued rewrites.
+            end = through_id
+            if end is None:
+                end = conn.execute("select max(id) from semantic_embeddings").fetchone()[0] or 0
+            if end <= after_id:
+                return [], after_id, end
+            last = end
+            if end > after_id + span:
+                # Seek over gaps. OFFSET would walk a whole window even when
+                # the first few rows already fill the inference batch.
+                first = conn.execute(
+                    "select min(id) from semantic_embeddings where id>? and id<=?", (after_id, end)).fetchone()[0]
+                if first is None:
+                    return [], end, end
+                last = min(end, first + span - 1)
+            crops = self._classifier_crops(conn, generation, labels, None, after_id, limit, through_id=last)
+            if len(crops) == limit:
+                last = int(crops[-1]["id"])  # more eligible rows may remain in this window
+            return crops, last, end
+
+    @staticmethod
+    def _classifier_crops(
+        conn: Any, generation: tuple[str, str], labels: Iterable[str], event_ids: Sequence[int] | None,
+        after_id: int | None, limit: int, *, through_id: int | None = None,
+    ) -> list[dict]:
         labels = sorted({str(label).lower() for label in labels})
         if not labels:
             return []
@@ -806,36 +908,54 @@ class EventStoreObjectClassMixin:
         if after_id is not None:
             where.append("e.id>?")
             args.append(int(after_id))
+        if through_id is not None:
+            where.append("e.id<=?")
+            args.append(through_id)
         sql = ("select e.id, e.event_id, e.observation_id, e.object_label, e.bbox_json, e.image_path, e.created_at, "
                "e.embedding_blob from semantic_embeddings e where " + " and ".join(where) + " order by e.id")
         if event_ids is None:
             sql += " limit ?"
             args.append(int(limit))
-        with self._connect() as conn:
-            return [dict(row) for row in conn.execute(sql, args)]
+        return [dict(row) for row in conn.execute(sql, args)]
 
-    def object_crop_results(self, observation_ids: Sequence[str]) -> dict[tuple[str, int], dict]:
+    def object_crop_results(
+        self, observation_ids: Sequence[str], *, classifier_ids: Iterable[int] | None = None,
+    ) -> dict[tuple[str, int], dict]:
+        """Prior results, optionally limited to classifiers in the scoring batch."""
         if not observation_ids:
             return {}
+        restriction = ""
+        classes: list[int] = []
+        if classifier_ids is not None:
+            classes = sorted({int(item) for item in classifier_ids})
+            if not classes:
+                return {}
+            restriction = f" and classifier_id in ({','.join('?' * len(classes))})"
         result = {}
-        with self._connect() as conn:
-            for start in range(0, len(observation_ids), 500):
-                chunk = list(observation_ids[start:start + 500])
-                for row in conn.execute(
-                        f"select * from object_crop_classes where observation_id in ({','.join('?' * len(chunk))})", chunk):
-                    result[(row["observation_id"], int(row["classifier_id"]))] = dict(row)
+        for start in range(0, len(observation_ids), 500):
+            chunk = observation_ids[start:start + 500]
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"select * from object_crop_classes where observation_id in ({','.join('?' * len(chunk))})"
+                    + restriction, (*chunk, *classes)).fetchall()
+            for row in rows:
+                result[(row["observation_id"], int(row["classifier_id"]))] = dict(row)
         return result
 
-    def object_crop_results_for_events(self, event_ids: Sequence[int]) -> list[dict]:
-        """Stored crop results on the observations of these events."""
+    def object_crop_results_for_events(
+        self, event_ids: Sequence[int], *, require_vector: bool = False,
+    ) -> list[dict]:
+        """Keep every classifier, optionally leaving missing vectors to the silent sweep."""
+        guard = f" and not ({_ORPHAN_CROP_SQL})" if require_vector else ""
         result: list[dict] = []
         ids = [int(item) for item in event_ids]
-        with self._connect() as conn:
-            for start in range(0, len(ids), 500):
-                chunk = ids[start:start + 500]
-                result.extend(dict(row) for row in conn.execute(
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            with self._connect() as conn:
+                rows = conn.execute(
                     "select r.* from object_crop_classes r join scene_observations o on o.id=r.observation_id "
-                    f"where o.event_id in ({','.join('?' * len(chunk))})", chunk))
+                    f"where o.event_id in ({','.join('?' * len(chunk))}){guard}", chunk).fetchall()
+            result.extend(dict(row) for row in rows)
         return result
 
     def orphaned_object_crop_results(self, limit: int = 500) -> list[tuple[str, int]]:
@@ -918,6 +1038,9 @@ class EventStoreObjectClassMixin:
     ) -> list[dict]:
         """Store crop results; bump each incident whose object classes changed.
 
+        Recheck removal candidates against their own generation. A live
+        reconciliation also removes a crop whose label is no longer eligible.
+
         Returns one entry per object whose class changed, with the incident,
         its camera and whether the change was published live: the incident is
         not historical, ended at most LIVE_SECONDS ago, and ``silent`` is off.
@@ -971,12 +1094,17 @@ class EventStoreObjectClassMixin:
                     (row["observation_id"], int(row["classifier_id"]), row["class_key"], row["embedding_created_at"],
                      row["model_fingerprint"], row["preprocessing_fingerprint"], int(row["classifier_revision"]), stamp,
                      row.get("hint_class", OTHER), float(row.get("hint_score", 0.0))))
-            # A vector can reappear, or a score change generation, after a
-            # sweep reads its page. Reconcile-by-event has independent rules.
-            guard = f" and {_ORPHAN_CROP_SQL}" if only_if_orphaned else ""
+            # A wake may have scored only part of an event under a new
+            # model, or skipped disabled classifiers. Keep their old scores
+            # until superseded or their own eligible vector actually goes away.
             for observation_id, classifier_id in removed:
-                conn.execute("delete from object_crop_classes as r where observation_id=? and classifier_id=?" + guard,
-                             (observation_id, int(classifier_id)))
+                guard = _ORPHAN_CROP_SQL
+                labels: tuple[str, ...] = ()
+                if not only_if_orphaned:
+                    labels = tuple(known[int(classifier_id)])
+                    guard = f"not exists({_BACKING_CROP_SQL} and e.object_label in ({','.join('?' * len(labels))}))"
+                conn.execute("delete from object_crop_classes as r where observation_id=? and classifier_id=? "
+                             f"and {guard}", (observation_id, int(classifier_id), *labels))
             after = self._object_classes(conn, objects)
             changes = []
             touched: dict[str, bool] = {}

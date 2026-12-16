@@ -579,6 +579,680 @@ def test_protected_expiry_reads_interleaved_segments_by_rowid(tmp_path: Path) ->
     assert service.plan(now_epoch=now)["per_camera"] == groups
 
 
+def test_snapshot_reference_cleanup_does_not_scan_unrelated_events(tmp_path: Path) -> None:
+    """An asset-only expiry must be a point lookup even when no event owns it."""
+    store = EventStore(tmp_path)
+    ticks = 0
+
+    def progress():
+        nonlocal ticks
+        ticks += 1
+        return 0
+
+    with store._connect() as db:
+        db.executemany(
+            "insert into events(camera_id,kind,snapshot_path,created_at) values ('a','motion',?,'2025')",
+            ((f"keep/{i}.jpg",) for i in range(4000)),
+        )
+        db.execute("insert into scene_snapshot_assets values ('expired.jpg','a','2024',12)")
+    with store._lock, store._connect() as db:
+        db.execute("begin immediate")
+        db.set_progress_handler(progress, 100)
+        store._clear_snapshot_references(db, ["expired.jpg"])
+        db.set_progress_handler(None, 0)
+        assert db.execute("select count(*) from scene_snapshot_assets").fetchone()[0] == 0
+        assert db.execute("select count(*) from events where snapshot_path != ''").fetchone()[0] == 4000
+        assert db.execute("select count(*) from event_evidence_outbox").fetchone()[0] == 0
+    # Two full event scans cost over 24,000 SQLite instructions per image.
+    assert ticks * 100 < 4000
+
+
+@pytest.mark.parametrize("cleared", [0, 4096])
+def test_sparse_snapshot_expiry_does_not_rank_recent_history(tmp_path: Path, monkeypatch, cleared) -> None:
+    store = EventStore(tmp_path)
+    with store._connect() as db:
+        # Clearing a snapshot leaves its old event in the historical archive.
+        db.executemany(
+            "insert into events(camera_id,kind,snapshot_path,created_at) values ('a','motion','','2021')",
+            [()] * cleared,
+        )
+        db.executemany(
+            "insert into scene_snapshot_assets values (?, 'a', '2025', 10)",
+            ((f"keep/{i}.jpg",) for i in range(4000)),
+        )
+        db.executemany(
+            "insert into events(camera_id,kind,snapshot_path,snapshot_size_bytes,created_at) "
+            "values ('a','motion',?,?,?)",
+            [("", 0, "2022"), ("keep/0.jpg", 99, "2023"), ("reused.jpg", 13, "2025"),
+             ("first.jpg", 3, "2023"), ("first.jpg", 7, "2023"), ("tied.jpg", 21, "2024")],
+        )
+        db.executemany(
+            "insert into scene_snapshot_assets values (?, 'a', '2024', ?)",
+            [("reused.jpg", 17), ("tied.jpg", 19), ("last.jpg", 9)],
+        )
+
+    ticks = 0
+    connect = store._connect
+
+    def progress():
+        nonlocal ticks
+        ticks += 1
+        return 0
+
+    def measured():
+        db = connect()
+        db.set_progress_handler(progress, 100)
+        return db
+
+    monkeypatch.setattr(store, "_connect", measured)
+    rows = store._snapshot_retention_candidates("2025", 10)
+    assert [tuple(row) for row in rows] == [("first.jpg", 7), ("last.jpg", 9), ("tied.jpg", 21)]
+    # Sparse expiry must only visit old candidates and exact path rechecks.
+    assert ticks * 100 < 10_000
+
+
+@pytest.mark.parametrize("old_absolute", [False, True])
+@pytest.mark.parametrize("protection", ["event", "asset", "cover", "claim"])
+def test_snapshot_expiry_rechecks_both_path_aliases(tmp_path, monkeypatch, old_absolute, protection):
+    store = EventStore(tmp_path)
+    image = tmp_path / "snapshots" / "shared.jpg"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"keep")
+    old, alias = "snapshots/shared.jpg", str(image)
+    if old_absolute:
+        old, alias = alias, old
+    with store._connect() as db:
+        event_id = db.execute(
+            "insert into events(camera_id,kind,created_at,snapshot_path) values ('a','motion','1969',?)", (old,),
+        ).lastrowid
+    discover = store._snapshot_retention_candidates
+
+    def late(cutoff, limit):
+        rows = discover(cutoff, limit)
+        assert [r["snapshot_path"] for r in rows] == [old]
+        with store._connect() as db:
+            if protection == "event":
+                db.execute(
+                    "insert into events(camera_id,kind,created_at,snapshot_path) values ('b','motion','1971',?)",
+                    (alias,),
+                )
+            elif protection == "asset":
+                db.execute("insert into scene_snapshot_assets values (?, 'b', '1971', 4)", (alias,))
+            elif protection == "cover":
+                db.execute(
+                    "insert into event_cover_requirements "
+                    "(event_id,state,deadline_epoch,available_at_epoch,payload_json,created_at,updated_at) "
+                    "values (?,'pending',unixepoch()+300,0,json_object('snapshot_path',?),0,0)",
+                    (event_id, alias),
+                )
+            else:
+                db.execute("insert into media_deletion_claims values (?, 'snapshot', '9999')", (alias,))
+        return rows
+
+    monkeypatch.setattr(store, "_snapshot_retention_candidates", late)
+    result = store.apply_snapshot_retention(0, 1)
+    assert image.is_file() and image.read_bytes() == b"keep"
+    assert result["selected_files"] == 0
+    with store._connect() as db:
+        assert db.execute("select snapshot_path from events where id=?", (event_id,)).fetchone()[0] == old
+        claims = [row[0] for row in db.execute("select path from media_deletion_claims")]
+        assert claims == ([alias] if protection == "claim" else [])
+
+
+@pytest.mark.parametrize("mode", ["one", "batch", "restart"])
+def test_expired_snapshot_aliases_are_retired_once(tmp_path, mode):
+    from survng.app.main_database import forget_startup_recovery
+
+    store = EventStore(tmp_path)
+    image = tmp_path / "snapshots" / "shared.jpg"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"old")
+    with store._connect() as db:
+        db.execute("insert into events(camera_id,kind,created_at,snapshot_path,snapshot_size_bytes) "
+                   "values ('a','motion','1969-01-01T00:00:00+00:00','snapshots/shared.jpg',3)")
+        db.execute("insert into scene_snapshot_assets values (?,'b','1968',3)", (str(image),))
+        if mode == "restart":
+            db.execute("insert into media_deletion_claims values (?, 'snapshot', '1969')", (str(image),))
+    if mode == "restart":
+        image.unlink()
+        forget_startup_recovery()
+        store = EventStore(tmp_path)
+    else:
+        result = store.apply_snapshot_retention(0, 1 if mode == "one" else 50)
+        assert (result["selected_files"], result["deleted_files"], result["missing_files"]) == (1, 1, 0)
+        assert result["deleted_bytes"] == 3 and result["failed_files"] == 0
+    assert not image.exists()
+    with store._connect() as db:
+        assert tuple(db.execute("select snapshot_path,snapshot_size_bytes,evidence_revision from events").fetchone()) == (
+            "", 0, 1,
+        )
+        assert db.execute("select count(*) from scene_snapshot_assets").fetchone()[0] == 0
+        assert db.execute("select count(*) from media_deletion_claims").fetchone()[0] == 0
+        assert db.execute(
+            "select count(*) from event_evidence_outbox where json_extract(payload_json,'$.reason')='snapshot_expired'"
+        ).fetchone()[0] == 1
+    assert store.apply_snapshot_retention(0, 10)["selected_files"] == 0
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_scene_observation_cannot_adopt_claimed_snapshot(tmp_path, existing):
+    import json
+
+    store = EventStore(tmp_path)
+    image = tmp_path / "snapshots" / "busy.jpg"
+    person = {"label": "person", "confidence": 0.9, "box": {"x1": 5, "y1": 5, "x2": 20, "y2": 70}}
+    offered = {**person, "snapshot_path": "snapshots/busy.jpg", "snapshot_size_bytes": -1}
+    with store._connect() as db:
+        db.execute("insert into media_deletion_claims values (?, 'snapshot', '9999')", (str(image),))
+    event = store.add_event("a", "motion", objects_json=json.dumps([person if existing else offered]))
+    with store._lock, store._connect() as db:
+        row = dict(db.execute("select * from events where id=?", (event["id"],)).fetchone())
+        if existing:
+            store._scene_ingest(db, row, force_revision=True, objects=[offered])
+        assert [r[0] for r in db.execute("select snapshot_path from scene_observations")] == [""]
+        assert db.execute("select count(*) from scene_snapshot_assets").fetchone()[0] == 0
+        db.execute("delete from media_deletion_claims")
+        store._scene_ingest(db, row, force_revision=True, objects=[offered])
+        assert [r[0] for r in db.execute("select snapshot_path from scene_observations")] == ["snapshots/busy.jpg"]
+        assert db.execute("select snapshot_size_bytes from scene_snapshot_assets").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("protection", ["event", "asset", "cover", "claim"])
+def test_snapshot_expiry_skips_protected_alias_before_limit(tmp_path, protection):
+    store = EventStore(tmp_path)
+    image = tmp_path / "snapshots" / "keep.jpg"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"keep")
+    other = image.with_name("old.jpg")
+    other.write_bytes(b"old")
+    with store._connect() as db:
+        event_id = db.execute(
+            "insert into events(camera_id,kind,created_at,snapshot_path) "
+            "values ('a','motion','1967-01-01T00:00:00+00:00','snapshots/keep.jpg')"
+        ).lastrowid
+        db.execute("insert into scene_snapshot_assets values ('snapshots/old.jpg', 'a', '1969', 3)")
+        if protection == "event":
+            db.execute("insert into events(camera_id,kind,created_at,snapshot_path) "
+                       "values ('b','motion','1971',?)", (str(image),))
+        elif protection == "asset":
+            db.execute("insert into scene_snapshot_assets values (?, 'b', '1971', 4)", (str(image),))
+        elif protection == "cover":
+            db.execute(
+                "insert into event_cover_requirements "
+                "(event_id,state,deadline_epoch,available_at_epoch,payload_json,created_at,updated_at) "
+                "values (?,'pending',unixepoch()+300,0,json_object('snapshot_path',?),0,0)",
+                (event_id, str(image)),
+            )
+        else:
+            db.execute("insert into media_deletion_claims values (?, 'snapshot', '9999')", (str(image),))
+    result = store.apply_snapshot_retention(0, 1)
+    assert image.exists() and not other.exists()
+    assert result["deleted_files"] == 1 and result["selected_files"] == 1
+
+
+@pytest.mark.parametrize("protection", ["event", "asset", "claim"])
+def test_replaced_snapshot_preserves_absolute_owner(tmp_path, protection):
+    store = EventStore(tmp_path)
+    image = tmp_path / "snapshots" / "keep.jpg"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"keep")
+    with store._connect() as db:
+        if protection == "event":
+            db.execute("insert into events(camera_id,kind,created_at,snapshot_path) "
+                       "values ('a','motion','1971',?)", (str(image),))
+        elif protection == "asset":
+            db.execute("insert into scene_snapshot_assets values (?, 'a', '1971', 4)", (str(image),))
+        else:
+            db.execute("insert into media_deletion_claims values (?, 'snapshot', '9999')", (str(image),))
+    store._delete_snapshot_if_unreferenced("snapshots/keep.jpg")
+    assert image.exists()
+
+
+def test_replaced_snapshot_claims_through_unlink(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    other_writer = EventStore(tmp_path)
+    image = tmp_path / "snapshots" / "replaced.jpg"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"old")
+    gate = store._snapshot_gate()
+    unlink = gate.unlink
+    adopted = []
+
+    def adopt_while_unlinking(path, *, missing_ok):
+        event = other_writer.add_event("a", "motion", snapshot_path=str(path))
+        adopted.append(event["snapshot_path"])
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(gate, "unlink", adopt_while_unlinking)
+    store._delete_snapshot_if_unreferenced("snapshots/replaced.jpg")
+    assert not image.exists()
+    assert adopted == [""]
+    with store._connect() as db:
+        assert db.execute("select count(*) from media_deletion_claims").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("unrelated", [0, 1200])
+def test_snapshot_discovery_orders_physical_winners_in_one_read(tmp_path, monkeypatch, unrelated):
+    store = EventStore(tmp_path)
+    connect = store._connect
+    alias = str(tmp_path / "snapshots" / "shared.jpg")
+    with connect() as db:
+        db.execute("insert into events(camera_id,kind,created_at,snapshot_path) "
+                   "values ('a','motion','1965','snapshots/shared.jpg')")
+        db.executemany(
+            "insert into events(camera_id,kind,created_at,snapshot_path) values ('a','motion','1969-05',?)",
+            [(f"backlog/{i}.jpg",) for i in range(unrelated)],
+        )
+        db.executemany(
+            "insert into scene_snapshot_assets values (?, 'a', ?, ?)",
+            [("earlier.jpg", "1967", 3), (alias, "1968", 7), ("later.jpg", "1969", 9)],
+        )
+    moved = False
+
+    def move_after_count(sql):
+        nonlocal moved
+        if not moved and sql.lstrip().lower().startswith("with"):
+            with connect() as writer:
+                writer.execute("update scene_snapshot_assets set created_at='1971' where snapshot_path='earlier.jpg'")
+            moved = True
+
+    def observed():
+        db = connect()
+        db.set_trace_callback(move_after_count)
+        return db
+
+    monkeypatch.setattr(store, "_connect", observed)
+    initial = store._snapshot_retention_candidates("1970", 2)
+    assert moved
+    assert [tuple(row) for row in initial] == [("earlier.jpg", 3), (alias, 7)]
+    current = store._snapshot_retention_candidates("1970", 2)
+    assert [tuple(row) for row in current] == [(alias, 7), ("later.jpg", 9)]
+
+
+@pytest.mark.parametrize("operation", ["expiry", "replacement"])
+def test_snapshot_redirect_does_not_authorize_removing_another_image(tmp_path, operation):
+    store = EventStore(tmp_path)
+    current = tmp_path / "snapshots" / "current.jpg"
+    current.parent.mkdir(parents=True, exist_ok=True)
+    current.write_bytes(b"retained")
+    store.add_event("a", "motion", snapshot_path=str(current))
+    old = "snapshots/old.jpg"
+    (tmp_path / old).symlink_to(current)
+    if operation == "expiry":
+        with store._connect() as db:
+            db.execute("insert into scene_snapshot_assets values (?, 'a', '1969', 4)", (old,))
+        result = store.apply_snapshot_retention(0, 1)
+        assert result["failed_files"] == 1
+    else:
+        store._delete_snapshot_if_unreferenced(old)
+    assert current.read_bytes() == b"retained"
+    with store._connect() as db:
+        assert db.execute("select count(*) from media_deletion_claims").fetchone()[0] == 0
+
+
+def _linked_snapshot_root(tmp_path, *, external=False):
+    from survng.app.config import MediaStorageConfig, MediaStorageLocationConfig
+    from survng.app.media_storage import MediaStorageRegistry
+
+    real = tmp_path / "real"
+    real.mkdir()
+    root = tmp_path / "configured"
+    root.symlink_to(real, target_is_directory=True)
+    storage = tmp_path / "metadata" if external else root
+    if external:
+        storage.mkdir()
+    registry = MediaStorageRegistry(storage, MediaStorageConfig(locations=[
+        MediaStorageLocationConfig(id="photos", path=str(root), roles=["snapshots"]),
+    ]))
+    registry.configure_volume_identity(database_dir=tmp_path / "db", recording_index_dir=tmp_path / "index")
+    store = EventStore(storage, tmp_path / "db", registry)
+    image = registry.directory("snapshots", "a") / "image.jpg"
+    image.write_bytes(b"keep")
+    relative = image.relative_to(real).as_posix()
+    return store, image, {"relative": relative, "configured": str(root / relative), "real": str(image)}
+
+
+@pytest.fixture
+def linked_snapshot_root(tmp_path):
+    return _linked_snapshot_root(tmp_path)
+
+
+@pytest.fixture(params=["real", "configured"])
+def external_snapshot_location(tmp_path, request):
+    store, image, paths = _linked_snapshot_root(tmp_path, external=True)
+    other = "configured" if request.param == "real" else "real"
+    return store, image, paths[request.param], paths[other]
+
+
+@pytest.mark.parametrize("prebound", [False, True])
+@pytest.mark.parametrize("recover", [False, True])
+@pytest.mark.parametrize("external", [True, False], ids=["external", "primary"])
+def test_snapshot_retarget_after_restart_preserves_unrelated_media(tmp_path, recover, prebound, external):
+    from survng.app.config import MediaStorageConfig, MediaStorageLocationConfig
+    from survng.app.main_database import forget_startup_recovery
+    from survng.app.media_storage import MediaStorageRegistry
+
+    store, original, names = _linked_snapshot_root(tmp_path, external=external)
+    replacement = tmp_path / "sibling"
+    replacement.mkdir()
+    if prebound:
+        sibling = MediaStorageRegistry(store.storage_dir, MediaStorageConfig(locations=[
+            MediaStorageLocationConfig(id="sibling", path=str(replacement), roles=["snapshots"]),
+        ]))
+        sibling.configure_volume_identity(database_dir=tmp_path / "db", recording_index_dir=tmp_path / "index")
+        sibling.directory("snapshots", "b")
+        assert sibling.volume_gate().store.get(replacement).history_verified
+    if external:
+        event = store.add_event("a", "motion", snapshot_path=names["configured"],
+                                created_at="1969-01-01T00:00:00+00:00")
+        assert event["snapshot_path"] == names["configured"]
+    else:
+        # New primary events use portable names. A legacy asset can still
+        # contain the absolute configured name alone.
+        with store._connect() as db:
+            db.execute("insert into scene_snapshot_assets values (?,'a','1969',4)", (names["configured"],))
+    if recover:
+        with store._connect() as db:
+            db.execute("insert into media_deletion_claims values (?, 'snapshot', '1969')", (names["configured"],))
+
+    # Reconstruct both the registry and the event store after the link changes.
+    # The new location did not own this image, even if it contains a namesake.
+    unrelated = replacement / names["relative"]
+    unrelated.parent.mkdir(parents=True, exist_ok=True)
+    if not recover:
+        unrelated.write_bytes(b"unrelated")
+    configured = tmp_path / "configured"
+    configured.unlink()
+    configured.symlink_to(replacement, target_is_directory=True)
+    forget_startup_recovery()
+    registry = MediaStorageRegistry(store.storage_dir, store.media_storage.config)
+    registry.configure_volume_identity(database_dir=tmp_path / "db", recording_index_dir=tmp_path / "index")
+    reopened = EventStore(store.storage_dir, tmp_path / "db", registry)
+    if prebound:
+        # The ambiguous old key must not consume the only slot and prevent
+        # progress on a separate, independently owned physical path.
+        owned = unrelated.with_name("owned.jpg")
+        owned.write_bytes(b"expired")
+        reopened.add_event("b", "motion", snapshot_path=str(owned), created_at="1969-02-01T00:00:00+00:00")
+    result = reopened.apply_snapshot_retention(0, 1)
+    if not recover:
+        assert unrelated.read_bytes() == b"unrelated"
+    spare = unrelated.with_name("unused.jpg")
+    spare.write_bytes(b"other")
+    reopened._delete_snapshot_if_unreferenced(str(Path(names["configured"]).with_name("unused.jpg")))
+    assert spare.read_bytes() == b"other"
+    assert result["deleted_files"] == int(prebound) and result["missing_files"] == 0
+    if prebound:
+        assert not owned.exists()
+    assert original.read_bytes() == b"keep"
+    with reopened._connect() as db:
+        if external:
+            row = db.execute("select snapshot_path from events where id=?", (event["id"],)).fetchone()
+        else:
+            row = db.execute("select snapshot_path from scene_snapshot_assets").fetchone()
+        assert row and row[0] == names["configured"]
+        assert db.execute("select count(*) from media_deletion_claims").fetchone()[0] == int(recover)
+
+
+@pytest.mark.parametrize("portable", [True, False])
+def test_linked_snapshot_root_needs_independent_owner_without_registry(tmp_path, portable):
+    real = tmp_path / "real"
+    image = real / "snapshots" / "image.jpg"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"keep")
+    root = tmp_path / "configured"
+    root.symlink_to(real, target_is_directory=True)
+    store = EventStore(root, tmp_path / "db")
+    relative = "snapshots/image.jpg"
+    with store._connect() as db:
+        db.execute("insert into scene_snapshot_assets values (?, 'a', '1969', 4)", (str(root / relative),))
+    assert store.apply_snapshot_retention(0, 1)["selected_files"] == 0
+    assert image.read_bytes() == b"keep"
+
+    with store._connect() as db:
+        db.execute("insert into events(camera_id,kind,created_at,snapshot_path) values ('b','motion','1968',?)",
+                   (relative if portable else str(image),))
+    result = store.apply_snapshot_retention(0, 1)
+    assert (result["deleted_files"], result["deleted_bytes"]) == (1, 4)
+    assert not image.exists()
+    with store._connect() as db:
+        assert not db.execute("select 1 from events where snapshot_path!=''").fetchone()
+        assert not db.execute("select 1 from scene_snapshot_assets").fetchone()
+
+
+def test_external_snapshot_recovery_after_reference_commit(tmp_path, monkeypatch):
+    from survng.app.main_database import forget_startup_recovery
+
+    store, image, names = _linked_snapshot_root(tmp_path, external=True)
+    store.add_event("a", "motion", snapshot_path=names["real"], created_at="1968-01-01T00:00:00+00:00")
+    store.add_event("b", "motion", snapshot_path=names["configured"], created_at="1969-01-01T00:00:00+00:00")
+
+    def interrupt(leases):
+        raise RuntimeError("before lease release")
+
+    monkeypatch.setattr(store, "_release_snapshot_claims", interrupt)
+    with pytest.raises(RuntimeError, match="before lease release"):
+        store.apply_snapshot_retention(0, 1)
+    assert not image.exists()
+    with store._connect() as db:
+        assert not db.execute("select 1 from events where snapshot_path!=''").fetchone()
+        assert db.execute("select path from media_deletion_claims").fetchone()[0] == names["real"]
+    forget_startup_recovery()
+    reopened = EventStore(store.storage_dir, store.db_path.parent, store.media_storage)
+    with reopened._connect() as db:
+        assert not db.execute("select 1 from media_deletion_claims").fetchone()
+
+
+def test_external_snapshot_rechecks_physical_owner_before_claim(tmp_path, monkeypatch):
+    store, image, names = _linked_snapshot_root(tmp_path, external=True)
+    store.add_event("a", "motion", snapshot_path=names["real"], created_at="1968-01-01T00:00:00+00:00")
+    store.add_event("b", "motion", snapshot_path=names["configured"], created_at="1969-01-01T00:00:00+00:00")
+    discover = store._snapshot_retention_candidates
+
+    def late(cutoff, limit):
+        rows = discover(cutoff, limit)
+        assert [row["snapshot_path"] for row in rows] == [names["configured"]]
+        with store._connect() as db:
+            db.execute("update events set snapshot_path='' where snapshot_path=?", (names["real"],))
+        return rows
+
+    monkeypatch.setattr(store, "_snapshot_retention_candidates", late)
+    result = store.apply_snapshot_retention(0, 1)
+    assert image.read_bytes() == b"keep"
+    assert result["selected_files"] == 0
+
+
+def test_external_snapshot_location_preserves_newer_event(external_snapshot_location):
+    store, image, old, fresh = external_snapshot_location
+    store.add_event("a", "motion", snapshot_path=old, created_at="1969-01-01T00:00:00+00:00")
+    store.add_event("b", "motion", snapshot_path=fresh, created_at="1971-01-01T00:00:00+00:00")
+    result = store.apply_snapshot_retention(0, 1)
+    assert image.read_bytes() == b"keep"
+    assert result["selected_files"] == 0
+    assert set(store._snapshot_aliases(old)) == {old, fresh}
+
+
+def test_external_snapshot_location_replacement_and_claim(external_snapshot_location):
+    store, image, offered, owner = external_snapshot_location
+    with store._connect() as db:
+        db.execute("insert into media_deletion_claims values (?, 'snapshot', '9999')", (owner,))
+    event = store.add_event("a", "motion", snapshot_path=offered)
+    assert event["snapshot_path"] == ""
+    store._delete_snapshot_if_unreferenced(offered)
+    assert image.read_bytes() == b"keep"
+    with store._connect() as db:
+        assert db.execute("select path from media_deletion_claims").fetchone()[0] == owner
+        db.execute("delete from media_deletion_claims")
+    store.add_event("b", "motion", snapshot_path=owner)
+    store._delete_snapshot_if_unreferenced(offered)
+    assert image.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_external_snapshot_location_retires_both_names_once(external_snapshot_location, restart):
+    from survng.app.main_database import forget_startup_recovery
+
+    store, image, older, newer = external_snapshot_location
+    store.add_event("a", "motion", snapshot_path=older, created_at="1968-01-01T00:00:00+00:00")
+    store.add_event("b", "motion", snapshot_path=newer, created_at="1969-01-01T00:00:00+00:00")
+    if restart:
+        with store._connect() as db:
+            db.execute("insert into media_deletion_claims values (?, 'snapshot', '1969')", (newer,))
+        image.unlink()
+        forget_startup_recovery()
+        store = EventStore(store.storage_dir, store.db_path.parent, store.media_storage)
+    else:
+        result = store.apply_snapshot_retention(0, 10)
+        assert (result["selected_files"], result["deleted_files"], result["deleted_bytes"]) == (1, 1, 4)
+    assert not image.exists()
+    with store._connect() as db:
+        assert not db.execute("select 1 from events where snapshot_path!=''").fetchone()
+        assert not db.execute("select 1 from media_deletion_claims").fetchone()
+
+
+@pytest.mark.parametrize("old,other", [
+    ("relative", "real"), ("real", "relative"), ("configured", "real"), ("real", "configured"),
+])
+@pytest.mark.parametrize("protection", ["event", "claim"])
+def test_linked_snapshot_root_rechecks_late_owner(linked_snapshot_root, monkeypatch, old, other, protection):
+    store, image, names = linked_snapshot_root
+    with store._connect() as db:
+        db.execute("insert into scene_snapshot_assets values (?,'a','1969',4)", (names[old],))
+        if old == "configured":
+            # The configured winner needs an independently stored owner
+            # before we can exercise the race between discovery and claim.
+            db.execute("insert into scene_snapshot_assets values (?,'a','1968',4)", (names["relative"],))
+    discover = store._snapshot_retention_candidates
+
+    def late(cutoff, limit):
+        rows = discover(cutoff, limit)
+        assert [row["snapshot_path"] for row in rows] == [names[old]]
+        with store._connect() as db:
+            if protection == "event":
+                db.execute("insert into events(camera_id,kind,created_at,snapshot_path) "
+                           "values ('b','motion','1971',?)", (names[other],))
+            else:
+                db.execute("insert into media_deletion_claims values (?, 'snapshot', '9999')", (names[other],))
+        return rows
+
+    monkeypatch.setattr(store, "_snapshot_retention_candidates", late)
+    result = store.apply_snapshot_retention(0, 1)
+    assert image.read_bytes() == b"keep"
+    assert result["selected_files"] == 0
+
+
+@pytest.mark.parametrize("claimed", ["relative", "real", "configured"])
+def test_linked_snapshot_root_claim_prevents_adoption_and_replacement(linked_snapshot_root, claimed):
+    import json
+
+    store, image, names = linked_snapshot_root
+    with store._connect() as db:
+        db.execute("insert into media_deletion_claims values (?, 'snapshot', '9999')", (names[claimed],))
+    offered = {"label": "person", "confidence": 0.9, "snapshot_path": names["relative"]}
+    event = store.add_event("a", "motion", snapshot_path=names["configured"], objects_json=json.dumps([offered]))
+    assert not event["snapshot_path"]
+    with store._connect() as db:
+        assert not db.execute("select 1 from scene_observations where snapshot_path!=''").fetchone()
+        assert not db.execute("select 1 from acquired_observations where snapshot_path!=''").fetchone()
+        assert not db.execute("select 1 from scene_snapshot_assets").fetchone()
+    store._delete_snapshot_if_unreferenced(names["real"])
+    assert image.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("recovery", [None, "relative", "real", "configured"])
+def test_linked_snapshot_root_retires_all_owners_once(linked_snapshot_root, recovery):
+    from survng.app.main_database import forget_startup_recovery
+
+    store, image, names = linked_snapshot_root
+    with store._connect() as db:
+        db.executemany("insert into scene_snapshot_assets values (?, 'a', ?, 4)", [
+            (names["relative"], "1966"), (names["real"], "1967"), (names["configured"], "1969"),
+        ])
+        if recovery:
+            db.execute("insert into media_deletion_claims values (?,'snapshot','1969')", (names[recovery],))
+    if recovery:
+        image.unlink()
+        forget_startup_recovery()
+        store = EventStore(store.storage_dir, store.db_path.parent, store.media_storage)
+    else:
+        result = store.apply_snapshot_retention(0, 10)
+        assert (result["selected_files"], result["deleted_files"], result["deleted_bytes"]) == (1, 1, 4)
+    assert not image.exists()
+    with store._connect() as db:
+        assert not db.execute("select 1 from scene_snapshot_assets").fetchone()
+        assert not db.execute("select 1 from media_deletion_claims").fetchone()
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_late_scene_snapshot_refreshes_the_retained_asset(tmp_path, monkeypatch, absolute):
+    import json
+
+    store = EventStore(tmp_path)
+    image = tmp_path / "snapshots" / "busy.jpg"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"fresh")
+    path = "snapshots/busy.jpg"
+    person = {"label": "person", "confidence": 0.9, "captured_at_epoch": 1000,
+              "box": {"x1": 5, "y1": 5, "x2": 20, "y2": 70}}
+    # Reusing an acquired frame supplies a supporting picture to the existing
+    # observation, without creating another acquisition to refresh the asset.
+    batch = {"status": "scene_observations", "samples": [
+        {"id": "saved", "captured_epoch": 1000, "source": "legacy"},
+    ]}
+    at = "1970-01-01T00:16:40+00:00"
+    event = store.add_event("a", "motion", created_at=at, objects_json=json.dumps([person, batch]))
+    with store._connect() as db:
+        db.execute("insert into scene_snapshot_assets values (?,'a','1969',2)", (path,))
+    discover = store._snapshot_retention_candidates
+
+    def late(cutoff, limit):
+        rows = discover(cutoff, limit)
+        assert [row["snapshot_path"] for row in rows] == [path]
+        offered = {**person, "snapshot_path": str(image) if absolute else path, "snapshot_size_bytes": 5}
+        with store._lock, store._connect() as db:
+            row = dict(db.execute("select * from events where id=?", (event["id"],)).fetchone())
+            store._scene_ingest(db, row, force_revision=True, objects=[offered, batch])
+            assert [r[0] for r in db.execute("select snapshot_path from scene_observations")] == [path]
+        return rows
+
+    monkeypatch.setattr(store, "_snapshot_retention_candidates", late)
+    result = store.apply_snapshot_retention(0, 1)
+    assert image.read_bytes() == b"fresh"
+    assert result["selected_files"] == 0
+    with store._connect() as db:
+        assert [tuple(r) for r in db.execute("select * from scene_snapshot_assets")] == [(path, "a", at, 5)]
+
+
+def test_linked_snapshot_root_cannot_redirect_to_another_verified_volume(tmp_path):
+    from survng.app.config import MediaStorageConfig, MediaStorageLocationConfig
+    from survng.app.media_storage import MediaStorageRegistry
+
+    first, other = tmp_path / "first", tmp_path / "other"
+    configured = tmp_path / "configured"
+    configured.symlink_to(first, target_is_directory=True)
+    for disk in (first, other):
+        (disk / "snapshots").mkdir(parents=True)
+    registry = MediaStorageRegistry(configured, MediaStorageConfig(locations=[
+        MediaStorageLocationConfig(id="old", path=str(configured), roles=["snapshots"]),
+        MediaStorageLocationConfig(id="new", path=str(other), roles=["snapshots"]),
+    ]))
+    registry.configure_volume_identity(database_dir=tmp_path / "db", recording_index_dir=tmp_path / "index")
+    store = EventStore(configured, tmp_path / "db", registry)
+    path = "snapshots/image.jpg"
+    for disk in (first, other):
+        assert registry.volume_gate().enroll(disk)
+        (disk / path).write_bytes(b"keep")
+    with store._connect() as db:
+        db.execute("insert into scene_snapshot_assets values (?, 'a', '1969', 4)", (path,))
+    configured.unlink()
+    configured.symlink_to(other, target_is_directory=True)
+    result = store.apply_snapshot_retention(0, 1)
+    assert result["deleted_files"] == 0 and result["failed_files"] == 1
+    assert (first / path).read_bytes() == (other / path).read_bytes() == b"keep"
+    with store._connect() as db:
+        assert db.execute("select snapshot_path from scene_snapshot_assets").fetchone()[0] == path
+
+
 def test_snapshot_planning_reads_covering_index(tmp_path: Path, monkeypatch) -> None:
     store = EventStore(tmp_path)
     ranked = EventStore._latest_snapshot_refs_cte()

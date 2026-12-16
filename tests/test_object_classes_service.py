@@ -68,7 +68,7 @@ class ObjectClassServiceTest(unittest.TestCase):
             enabled=lambda: self.enabled, storage_dir=self.root,
             on_changes=self.published.extend, read_frame=self.frames.get, clock=lambda: self.now)
         # What start() does, without the thread: passes run when the test says.
-        self.index.add_write_listener(service._on_index_write)
+        self.index.add_write_listener(service._on_index_write, crop_upserts_only=True)
         self.addCleanup(self.index.remove_write_listener, service._on_index_write)
         service.request_refresh(delay=0.0)
         return service
@@ -125,6 +125,659 @@ class ObjectClassServiceTest(unittest.TestCase):
         incident = self.store.scene_incident(event_id=event["id"])
         self.assertEqual(self.pending(), {incident["id"]})
         self.assertEqual(self.published[0]["incident_id"], incident["id"])
+
+    def test_live_wake_and_tail_score_the_same_new_crop_once(self):
+        self.service.run_once()
+        event = self.add()
+        self.acknowledge()
+        self.index_event(event, self.fedex())
+        self.service._on_index_write(IDENTITY, [event["id"], event["id"]])
+        self.service.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+        self.assertEqual([item["class"] for item in self.published], ["fedex"])
+        self.assertIsNotNone(self.store.object_classifier_cursor(SIGLIP2_GENERATION))
+        self.assertEqual(self.service.scored, 1)
+
+    def test_wake_burst_keeps_inference_batches_bounded(self):
+        self.small_batches()
+        self.service.run_once()
+        sizes = []
+        score = self.service._score
+
+        def record_size(generation, crops, prepared):
+            sizes.append(len(crops))
+            return score(generation, crops, prepared)
+        self.service._score = record_size
+        events = [self.add(seconds) for seconds in (0, 600, 1200)]
+        for event in events:
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.assertCountEqual([item["event_id"] for item in self.published], [event["id"] for event in events])
+        self.assertLessEqual(max(sizes), service_module.BATCH_ROWS)
+
+    def test_overflow_recovers_an_in_place_rewrite_older_than_the_rewind(self):
+        self.addCleanup(setattr, service_module, "REWIND_ROWS", service_module.REWIND_ROWS)
+        self.addCleanup(setattr, service_module, "MAX_WAKE_EVENTS", service_module.MAX_WAKE_EVENTS)
+        service_module.REWIND_ROWS = service_module.MAX_WAKE_EVENTS = 1
+        first, second = self.add(), self.add(600)
+        for event in (first, second):
+            self.index_event(event, self.fedex())
+        worker = self.make_service()
+        worker.run_once()  # silent archive, cursor is on the second crop
+        self.acknowledge()
+        worker._on_index_write(IDENTITY, [second["id"], second["id"]])
+        self.index_event(first, unit(E[1] + 0.3 * E[7]))
+        for _ in range(4):
+            worker.run_once()
+        self.assertEqual(self.classes(first), ["delivery_vehicle:ups"])
+        self.assertEqual(self.classes(second), ["delivery_vehicle:fedex"])
+        self.assertEqual([(item["event_id"], item["class"]) for item in self.published],
+                         [(first["id"], "ups")])
+        self.assertEqual(self.pending(), {self.store.scene_incident(event_id=first["id"])["id"]})
+
+    def test_idle_tail_advances_across_unrelated_labels_and_reconciles_a_rewrite(self):
+        self.service.run_once()
+        event = self.add()
+        [oid] = self.observations(event)
+        record = SemanticEvidence(event["id"], "drive", event["created_at"], "object_crop", f"scene:{oid}",
+                                  "snap.jpg", "dog", (0, 0, 200, 200), observation_id=oid)
+        self.index.upsert([record], np.stack([self.fedex()]), IDENTITY)
+        self.service.run_once()
+        with sqlite3.connect(self.store.db_path) as conn:
+            last = conn.execute("select max(id) from semantic_embeddings").fetchone()[0]
+        self.assertEqual(self.store.object_classifier_cursor(SIGLIP2_GENERATION), last)
+        self.assertEqual(self.service.scored, 0)
+        self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+        self.assertEqual([item["class"] for item in self.published], ["fedex"])
+
+    def test_empty_tail_window_saves_progress_before_stop_and_resumes(self):
+        self.addCleanup(setattr, service_module, "SCAN_ROWS", service_module.SCAN_ROWS)
+        service_module.SCAN_ROWS = 2
+        self.service.run_once()
+        event = self.add()
+        records = [SemanticEvidence(event["id"], "drive", event["created_at"], "full_frame", f"frame:{n}",
+                                    "snap.jpg") for n in range(4)]
+        self.index.upsert(records, np.stack([self.fedex()] * len(records)), IDENTITY)
+        self.index_event(event, self.fedex())
+        self.service._drain_woken()  # exercise tail recovery without a wake
+        read = self.store.object_classifier_crop_page
+
+        def stop_after_read(*args, **kwargs):
+            self.store.object_classifier_crop_page = read
+            page = read(*args, **kwargs)
+            self.service._stop.set()
+            return page
+
+        self.store.object_classifier_crop_page = stop_after_read
+        self.service.run_once()
+        self.assertEqual(self.store.object_classifier_cursor(SIGLIP2_GENERATION), 2)
+        self.assertEqual(self.published, [])
+        self.service._stop.clear()
+        self.service.run_once()
+        self.assertEqual(self.store.object_classifier_cursor(SIGLIP2_GENERATION), 5)
+        self.assertEqual([item["class"] for item in self.published], ["fedex"])
+
+    def test_unrelated_suffix_cannot_move_restart_past_last_eligible_crop(self):
+        self.addCleanup(setattr, service_module, "REWIND_ROWS", service_module.REWIND_ROWS)
+        service_module.REWIND_ROWS = 1
+        event = self.add()
+        self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+        frames = [SemanticEvidence(event["id"], "drive", event["created_at"], "full_frame", f"frame:{n}",
+                                   "snap.jpg") for n in range(2)]
+        self.index.upsert(frames, np.stack([self.fedex()] * len(frames)), IDENTITY)
+        self.service.run_once()
+        self.service.run_once()  # idle
+        self.service.stop()
+        self.index_event(event, unit(E[1] + 0.3 * E[7]))
+        restarted = self.make_service()
+        restarted.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:ups"])
+        self.assertEqual([item["class"] for item in self.published], ["ups"])
+
+    def test_interrupted_first_archive_keeps_its_original_silent_boundary(self):
+        self.addCleanup(setattr, service_module, "SCAN_ROWS", service_module.SCAN_ROWS)
+        service_module.SCAN_ROWS = 2
+        archived, live = self.add(), self.add(600)
+        self.now = BASE + 660
+        frames = [SemanticEvidence(archived["id"], "drive", archived["created_at"], "full_frame", f"frame:{n}",
+                                   "snap.jpg") for n in range(2)]
+        self.index.upsert(frames, np.stack([self.fedex()] * len(frames)), IDENTITY)
+        self.index_event(archived, self.fedex())
+        self.acknowledge()
+        read = self.store.object_classifier_crop_page
+
+        def interrupt(*args, **kwargs):
+            self.store.object_classifier_crop_page = read
+            page = read(*args, **kwargs)
+            self.service._stop.set()
+            return page
+
+        self.store.object_classifier_crop_page = interrupt
+        self.service.run_once()
+        self.assertEqual(self.store.object_classifier_cursor(SIGLIP2_GENERATION), 2)
+        self.service.stop()
+        self.index_event(live, self.fedex())
+        restarted = self.make_service()
+        restarted.run_once()
+        restarted.run_once()
+        self.assertEqual(self.classes(archived), ["delivery_vehicle:fedex"])
+        self.assertEqual(self.classes(live), ["delivery_vehicle:fedex"])
+        self.assertEqual([item["event_id"] for item in self.published], [live["id"]])
+        self.assertEqual(self.pending(), {self.store.scene_incident(event_id=live["id"])["id"]})
+
+    def test_overflow_reconciles_a_crop_rewritten_to_an_unrelated_label(self):
+        self.check_overflow_removal(delete=False)
+
+    def test_overflow_publishes_a_live_delete_before_silent_pruning(self):
+        self.check_overflow_removal(delete=True)
+
+    def check_overflow_removal(self, *, delete):
+        self.addCleanup(setattr, service_module, "MAX_WAKE_EVENTS", service_module.MAX_WAKE_EVENTS)
+        service_module.MAX_WAKE_EVENTS = 1
+        first, second = self.add(), self.add(600)
+        self.now = BASE + 660
+        for event in (first, second):
+            self.index_event(event, self.fedex())
+        worker = self.make_service()
+        worker.run_once()
+        self.acknowledge()
+        worker._on_index_write(IDENTITY, [second["id"]])
+        if delete:
+            self.index.delete_event(first["id"])
+        else:
+            [oid] = self.observations(first)
+            record = SemanticEvidence(first["id"], "drive", first["created_at"], "object_crop", f"scene:{oid}",
+                                      "snap.jpg", "dog", (0, 0, 200, 200), observation_id=oid)
+            self.index.upsert([record], np.stack([self.fedex()]), IDENTITY)
+        for _ in range(4):
+            worker.run_once()
+        self.assertEqual(self.classes(first), [])
+        self.assertEqual(self.classes(second), ["delivery_vehicle:fedex"])
+        self.assertEqual([(item["event_id"], item["action"], item["class"]) for item in self.published],
+                         [(first["id"], "cleared", "fedex")])
+        self.assertEqual(self.pending(), {self.store.scene_incident(event_id=first["id"])["id"]})
+
+    def test_real_queue_limit_retries_overflow_and_acknowledges_after_restart(self):
+        self.service.run_once()
+        event = self.add()
+        self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.published.clear()
+        defer = self.store.defer_object_classifier_wakes
+        lock_free = []
+
+        def transient(generation, ids):
+            acquired = self.service._wake_lock.acquire(blocking=False)
+            lock_free.append(acquired)
+            if acquired:
+                self.service._wake_lock.release()
+            if len(lock_free) == 1:
+                raise sqlite3.OperationalError("locked")
+            defer(generation, ids)
+
+        self.store.defer_object_classifier_wakes = transient
+        self.service._on_index_write(IDENTITY, range(10000, 10000 + service_module.MAX_WAKE_EVENTS))
+        self.assertEqual(lock_free, [])  # the ordinary wake path never opens the database
+        self.index.delete_event(event["id"])
+        self.assertEqual(lock_free, [True, True])
+        self.service.stop()
+        worker = self.make_service()
+        acknowledge = self.store.acknowledge_object_classifier_wakes
+
+        def fail_once(page):
+            self.store.acknowledge_object_classifier_wakes = acknowledge
+            raise sqlite3.OperationalError("locked")
+
+        self.store.acknowledge_object_classifier_wakes = fail_once
+        with self.assertRaises(sqlite3.OperationalError):
+            worker.run_once()
+        self.assertTrue(self.store.object_classifier_wake_page(SIGLIP2_GENERATION, limit=1))
+        worker.run_once()
+        self.assertEqual(self.store.object_classifier_wake_page(SIGLIP2_GENERATION, limit=1), [])
+        self.assertEqual([item["action"] for item in self.published], ["cleared"])
+
+    def test_concurrent_overflow_rewrite_survives_acknowledgement_and_restart(self):
+        first, second = self.add(), self.add(600)
+        for event in (first, second):
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.addCleanup(setattr, service_module, "MAX_WAKE_EVENTS", service_module.MAX_WAKE_EVENTS)
+        self.addCleanup(setattr, service_module, "REWIND_ROWS", service_module.REWIND_ROWS)
+        service_module.MAX_WAKE_EVENTS = service_module.REWIND_ROWS = 1
+        self.service._on_index_write(IDENTITY, [second["id"]])
+        self.index_event(first, unit(E[1] + 0.3 * E[7]))
+        acknowledge = self.store.acknowledge_object_classifier_wakes
+
+        def rewrite():
+            self.service._on_index_write(IDENTITY, [second["id"]])
+            self.index_event(first, self.fedex())
+
+        def concurrent(page):
+            self.store.acknowledge_object_classifier_wakes = acknowledge
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(rewrite).result(timeout=5)
+            acknowledge(page)
+
+        self.store.acknowledge_object_classifier_wakes = concurrent
+        self.service.run_once()
+        self.assertEqual(self.classes(first), ["delivery_vehicle:ups"])
+        self.service.stop()
+        self.make_service().run_once()
+        self.assertEqual(self.classes(first), ["delivery_vehicle:fedex"])
+        self.assertEqual([item["class"] for item in self.published], ["ups", "fedex"])
+        self.assertEqual(self.store.object_classifier_wake_page(SIGLIP2_GENERATION, limit=1), [])
+
+    def test_later_deferred_delete_is_not_pruned_silently_on_restart(self):
+        events = [self.add(), self.add(600)]
+        for event in events:
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.small_batches()
+        self.addCleanup(setattr, service_module, "MAX_WAKE_EVENTS", service_module.MAX_WAKE_EVENTS)
+        service_module.MAX_WAKE_EVENTS = 1
+        self.service._on_index_write(IDENTITY, [10000])
+        for event in events:
+            self.index.delete_event(event["id"])
+        self.service.stop()
+        worker = self.make_service()
+        worker.run_once()
+        self.assertEqual(len(self.published), 1)
+        self.assertTrue(worker._has_woken())
+        worker.run_once()
+        worker.run_once()
+        self.assertCountEqual([(item["event_id"], item["action"]) for item in self.published],
+                              [(event["id"], "cleared") for event in events])
+        self.assertFalse(worker._has_woken())
+
+    def test_restart_recovers_ineligible_crop_rewritten_in_the_middle_of_a_suffix(self):
+        self.addCleanup(setattr, service_module, "REWIND_ROWS", service_module.REWIND_ROWS)
+        service_module.REWIND_ROWS = 1
+        first, second = self.add(), self.add(600)
+        self.now = BASE + 660
+        self.index_event(first, self.fedex())
+        self.index_dog(second)
+        frames = [SemanticEvidence(first["id"], "drive", first["created_at"], "full_frame", f"frame:{n}",
+                                   "snap.jpg") for n in range(2)]
+        self.index.upsert(frames, np.stack([self.fedex()] * len(frames)), IDENTITY)
+        self.service.run_once()
+        self.assertEqual(self.classes(second), [])
+        self.service.stop()
+        self.index_event(second, unit(E[1] + 0.3 * E[7]))
+        self.make_service().run_once()
+        self.assertEqual(self.classes(second), ["delivery_vehicle:ups"])
+        self.assertEqual([item["event_id"] for item in self.published], [second["id"]])
+
+    def index_dog(self, event):
+        [oid] = self.observations(event)
+        record = SemanticEvidence(event["id"], "drive", event["created_at"], "object_crop", f"scene:{oid}",
+                                  "snap.jpg", "dog", (0, 0, 200, 200), observation_id=oid)
+        self.index.upsert([record], np.stack([self.fedex()]), IDENTITY)
+
+    def test_disabled_backlog_does_not_spill_and_reconciles_changed_labels_when_enabled(self):
+        first, second = self.add(), self.add(600)
+        for event in (first, second):
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.addCleanup(setattr, service_module, "MAX_WAKE_EVENTS", service_module.MAX_WAKE_EVENTS)
+        service_module.MAX_WAKE_EVENTS = 1
+        self.enabled = False
+        self.service.run_once()
+        defer = self.store.defer_object_classifier_wakes
+        persisted = []
+
+        def track(generation, ids):
+            persisted.extend(ids)
+            defer(generation, ids)
+
+        self.store.defer_object_classifier_wakes = track
+        for n in range(4):
+            event = self.add(1200 + n * 600)
+            frame = SemanticEvidence(event["id"], "drive", event["created_at"], "full_frame", "frame", "snap.jpg")
+            self.index.upsert([frame], np.stack([self.fedex()]), IDENTITY)
+            self.index_dog(event)  # genuine crop wakes also exceed the disabled queue limit
+        self.index_dog(first)
+        self.service.run_once()
+        self.assertEqual(self.classes(first), ["delivery_vehicle:fedex"])
+        self.assertEqual(persisted, [])
+        self.enabled = True
+        for _ in range(4):
+            self.service.run_once()
+        self.assertEqual(self.classes(first), [])
+        self.assertEqual(self.classes(second), ["delivery_vehicle:fedex"])
+
+    def test_paused_crop_replay_after_model_change_preserves_old_generation_scores(self):
+        events = [self.add(n * 600) for n in range(3)]
+        self.now = BASE + 1260
+        for event in events:
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.acknowledge()
+        self.enabled = False
+        self.service.run_once()
+        # Real crop upserts on either side of an untouched event form the
+        # recovery range. All three existing scores still have old-model vectors.
+        for event in events[::2]:
+            self.index_event(event, self.fedex())
+        self.search.identity = SemanticModelIdentity("siglip2", "new-model", "new-preprocess", D)
+        self.enabled = True
+        self.service.run_once()
+        self.service.run_once()
+        for event in events:
+            self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+        self.assertEqual(self.published, [])
+        self.assertEqual(self.pending(), set())
+
+    def test_paused_relabel_survives_a_model_switch(self):
+        first, second = self.add(), self.add(600)
+        self.now = BASE + 660
+        for event in (first, second):
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.acknowledge()
+        self.enabled = False
+        self.service.run_once()
+        self.index_dog(first)
+        self.index_event(second, self.fedex())
+        self.search.identity = SemanticModelIdentity("siglip2", "new-model", "new-preprocess", D)
+        self.enabled = True
+        self.service.run_once()
+        self.service.run_once()
+        self.assertEqual(self.classes(first), [])
+        self.assertEqual(self.classes(second), ["delivery_vehicle:fedex"])
+        self.assertEqual([(item["event_id"], item["action"]) for item in self.published],
+                         [(first["id"], "cleared")])
+
+    def test_paused_replay_preserves_unprepared_classifier_results(self):
+        event = self.add()
+        self.index_event(event, self.fedex())
+        self.service.run_once()
+        [oid] = self.observations(event)
+        [row] = self.store.object_crop_results([oid]).values()
+        other = self.store.create_object_classifier({
+            "key": "trucks", "name": "Trucks", "labels": ["car"], "enabled": False,
+            "classes": [{"key": "dhl", "label": "DHL"}]})
+        self.store.write_object_crop_results([{**row, "classifier_id": other, "class_key": "dhl"}], silent=True)
+        self.enabled = False
+        self.service.run_once()
+        self.index_event(event, unit(E[1] + 0.3 * E[7]))
+        self.enabled = True
+        self.service.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:ups"])
+        self.assertEqual(self.store.object_crop_results([oid])[(oid, other)]["class_key"], "dhl")
+
+    def test_live_model_change_replaces_only_the_observation_actually_scored(self):
+        event = self.add(objects=[car(), car(400)])
+        self.index_event(event, self.fedex())
+        self.service.run_once()
+        first, second = self.observations(event)
+        [row] = self.store.object_crop_results([first]).values()
+        classifier = row["classifier_id"]
+        other = self.store.create_object_classifier({
+            "key": "trucks", "name": "Trucks", "labels": ["car"], "enabled": False,
+            "classes": [{"key": "dhl", "label": "DHL"}]})
+        self.store.write_object_crop_results([{**row, "classifier_id": other, "class_key": "dhl"}], silent=True)
+        self.acknowledge()
+        # An ordinary wake for the active classifier must leave the other one intact.
+        self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.assertEqual(self.store.object_crop_results([first])[first, other]["class_key"], "dhl")
+        self.search.identity = SemanticModelIdentity("siglip2", "new-model", "new-preprocess", D)
+        self.service.run_once()
+        # A cover and the linked observation crops may commit separately.
+        cover = SemanticEvidence(event["id"], "drive", event["created_at"], "object_crop", "cover",
+                                 "snap.jpg", "car", (0, 0, 200, 200))
+        self.index.upsert([cover], np.stack([self.fedex()]), self.search.identity)
+        self.service.run_once()
+        self.assertEqual(self.published, [])
+        self.assertEqual(self.pending(), set())
+        self.assertEqual(len(self.store.object_crop_results([first, second])), 3)
+
+        # Unmeasured prompts under the new model produce an actual OTHER
+        # result for one observation. Neither of the other scores was replaced.
+        crop = SemanticEvidence(event["id"], "drive", event["created_at"], "object_crop", f"scene:{first}",
+                                "snap.jpg", "car", (0, 0, 200, 200), observation_id=first)
+        self.index.upsert([crop], np.stack([self.fedex()]), self.search.identity)
+        self.service.run_once()
+        self.service.run_once()
+        results = self.store.object_crop_results([first, second])
+        self.assertEqual(results[first, classifier]["class_key"], OTHER)
+        self.assertEqual(results[first, classifier]["model_fingerprint"], "new-model")
+        self.assertEqual(results[first, other]["class_key"], "dhl")
+        self.assertEqual(results[second, classifier]["class_key"], "fedex")
+        self.assertEqual(self.classes(event), ["delivery_vehicle:fedex"])
+        self.assertEqual([item["action"] for item in self.published], ["cleared"])
+
+    def test_live_model_change_still_clears_lost_or_ineligible_old_crops(self):
+        events = [self.add(i * 500) for i in range(4)]
+        self.now = BASE + 1560
+        for event in events:
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.acknowledge()
+        self.search.identity = SemanticModelIdentity("siglip2", "new-model", "new-preprocess", D)
+        self.service.run_once()
+        deleted, retired, unlinked, relabelled = events
+        self.assertEqual(self.index.delete_event(deleted["id"]), 1)
+        self.assertEqual(self.index.reconcile_observation_keys(self.store.get(retired["id"]), IDENTITY, set()), 1)
+        [oid] = self.observations(unlinked)
+        cover = SemanticEvidence(unlinked["id"], "drive", unlinked["created_at"], "object_crop", f"scene:{oid}",
+                                 "snap.jpg", "car", (0, 0, 200, 200))
+        self.index.upsert([cover], np.stack([self.fedex()]), IDENTITY)
+        self.index_dog(relabelled)
+        self.service.run_once()
+        self.service.run_once()
+        for event in events:
+            self.assertEqual(self.store.object_crop_results(self.observations(event)), {})
+        self.assertCountEqual([(item["event_id"], item["action"]) for item in self.published],
+                              [(event["id"], "cleared") for event in events])
+
+    def test_enabled_frame_writes_after_purge_preserve_only_real_live_deletes(self):
+        first, deleted, last = self.add(), self.add(600), self.add(1200)
+        self.now = BASE + 1260
+        for event in (first, deleted, last):
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.acknowledge()
+        self.index.delete_event(deleted["id"])
+        self.assertEqual(self.index.delete_generation_source(IDENTITY, "object_crop"), 2)
+        for event in (first, last):
+            frame = SemanticEvidence(event["id"], "drive", event["created_at"], "full_frame", "frame", "snap.jpg")
+            self.index.upsert([frame], np.stack([self.fedex()]), IDENTITY)
+        # This guarded delete can only remove the unlinked frame. Generic
+        # consumers must still hear it without turning the purge into a clear.
+        calls = []
+
+        def listener(identity, ids):
+            calls.append((identity, ids))
+
+        self.index.add_write_listener(listener)
+        self.addCleanup(self.index.remove_write_listener, listener)
+        self.assertEqual(self.index.delete_event(first["id"], expected_event=self.store.get(first["id"])), 1)
+        self.assertEqual(calls, [(None, frozenset({first["id"]}))])
+        self.service.run_once()
+        self.service.run_once()
+        for event in (first, deleted, last):
+            self.assertEqual(self.classes(event), [])
+        self.assertEqual([(item["event_id"], item["action"]) for item in self.published],
+                         [(deleted["id"], "cleared")])
+        self.assertEqual(self.pending(), {self.store.scene_incident(event_id=deleted["id"])["id"]})
+
+    def test_mixed_upsert_filters_only_crop_worker_and_keeps_unlink_wakes(self):
+        first, second = self.add(), self.add(600)
+        self.index_event(first, self.fedex())
+        self.service.run_once()
+        before = self.service.scored
+        calls = []
+
+        def listener(identity, ids):
+            calls.append((identity, ids))
+
+        self.index.add_write_listener(listener)
+        self.addCleanup(self.index.remove_write_listener, listener)
+        [old] = self.observations(first)
+        [new] = self.observations(second)
+        # Same key under a different source kind cannot replace the linked crop.
+        frame = SemanticEvidence(first["id"], "drive", first["created_at"], "full_frame", f"scene:{old}", "a.jpg")
+        crop = SemanticEvidence(second["id"], "drive", second["created_at"], "object_crop", f"scene:{new}",
+                                "b.jpg", "car", (0, 0, 200, 200), observation_id=new)
+        self.index.upsert([frame, crop], np.stack([self.fedex()] * 2), IDENTITY)
+        self.service.run_once()
+        self.assertEqual(calls, [(IDENTITY, frozenset({first["id"], second["id"]}))])
+        self.assertEqual(self.service.scored - before, 1)
+        self.assertEqual(self.classes(first), ["delivery_vehicle:fedex"])
+        self.assertEqual(self.classes(second), ["delivery_vehicle:fedex"])
+        # A crop upsert with no current observation can still remove the prior link.
+        unlinked = SemanticEvidence(second["id"], "drive", second["created_at"], "object_crop", f"scene:{new}",
+                                    "b.jpg", "car", (0, 0, 200, 200))
+        self.index.upsert([unlinked], np.stack([self.fedex()]), IDENTITY)
+        self.service.run_once()
+        self.assertEqual(self.classes(second), [])
+        self.assertEqual([item["action"] for item in self.published], ["assigned", "cleared"])
+
+    def test_disabled_sparse_frame_writes_do_not_publish_a_source_purge(self):
+        first, untouched, last = self.add(), self.add(600), self.add(1200)
+        self.now = BASE + 1260
+        for event in (first, untouched, last):
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.acknowledge()
+        self.enabled = False
+        self.service.run_once()
+        self.assertEqual(self.index.delete_generation_source(IDENTITY, "object_crop"), 3)
+        for event in (first, last):
+            frame = SemanticEvidence(event["id"], "drive", event["created_at"], "full_frame", "frame", "snap.jpg")
+            self.index.upsert([frame], np.stack([self.fedex()]), IDENTITY)
+        self.service.run_once()
+        self.enabled = True
+        self.service.run_once()
+        self.service.run_once()
+        for event in (first, untouched, last):
+            self.assertEqual(self.classes(event), [])
+        # Indexing unrelated full frames cannot turn a purge into live clears.
+        self.assertEqual(self.published, [])
+        self.assertEqual(self.pending(), set())
+
+    def test_disabled_range_does_not_hide_a_queued_live_delete(self):
+        first, deleted, last = self.add(), self.add(600), self.add(1200)
+        self.now = BASE + 1260
+        for event in (first, deleted, last):
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.acknowledge()
+        self.index.delete_event(deleted["id"])  # committed and queued while active
+        self.enabled = False
+        self.service._on_index_write(IDENTITY, [first["id"], last["id"]])
+        self.service.run_once()
+        self.enabled = True
+        self.service.run_once()
+        self.service.run_once()
+        self.assertEqual([(item["event_id"], item["action"]) for item in self.published],
+                         [(deleted["id"], "cleared")])
+        self.assertEqual(self.pending(), {self.store.scene_incident(event_id=deleted["id"])["id"]})
+
+    def test_failed_overflow_persistence_recovers_an_ineligible_rewrite(self):
+        self.check_failed_overflow(delete=False)
+
+    def test_failed_overflow_persistence_publishes_the_live_deletion(self):
+        self.check_failed_overflow(delete=True)
+
+    def check_failed_overflow(self, *, delete):
+        first, second = self.add(), self.add(600)
+        for event in (first, second):
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.acknowledge()
+        self.addCleanup(setattr, service_module, "MAX_WAKE_EVENTS", service_module.MAX_WAKE_EVENTS)
+        service_module.MAX_WAKE_EVENTS = 1
+        self.service._on_index_write(IDENTITY, [second["id"]])
+        defer = self.store.defer_object_classifier_wakes
+        attempts = []
+
+        def unavailable(generation, ids):
+            attempts.append(1)
+            raise sqlite3.OperationalError("locked")
+
+        self.store.defer_object_classifier_wakes = unavailable
+        if delete:
+            self.index.delete_event(first["id"])
+        else:
+            self.index_dog(first)
+        self.store.defer_object_classifier_wakes = defer
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(self.service.last_error)
+        for _ in range(4):
+            self.service.run_once()
+        self.assertEqual(self.classes(first), [])
+        self.assertEqual(self.classes(second), ["delivery_vehicle:fedex"])
+        self.assertEqual([(item["event_id"], item["action"]) for item in self.published],
+                         [(first["id"], "cleared")])
+        self.assertEqual(self.pending(), {self.store.scene_incident(event_id=first["id"])["id"]})
+
+    def test_same_timestamp_rewrite_during_scoring_is_seen_by_the_tail(self):
+        self.service.run_once()
+        event = self.add()
+        self.index_event(event, self.fedex())
+        score = self.service._score
+
+        def rewrite(stamp):
+            self.index_event(event, unit(E[1] + 0.3 * E[7]))
+            with sqlite3.connect(self.store.db_path) as conn:
+                conn.execute("update semantic_embeddings set created_at=? where event_id=?", (stamp, event["id"]))
+
+        def overlapping(generation, crops, prepared):
+            self.service._score = score
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                writing = pool.submit(rewrite, crops[0]["created_at"])
+                rows = score(generation, crops, prepared)
+                writing.result(timeout=5)
+            return rows
+
+        self.service._score = overlapping
+        self.service.run_once()
+        self.assertEqual(self.classes(event), ["delivery_vehicle:ups"])
+        self.service.run_once()  # delayed wake for that rewrite must not republish
+        self.assertEqual([item["class"] for item in self.published], ["fedex", "ups"])
+
+    def test_split_inference_never_publishes_an_intermediate_class(self):
+        self.small_batches()
+        self.service.run_once()
+        first, second = self.add(), self.add(1)
+        self.acknowledge()
+        self.index_event(first, self.fedex())
+        self.index_event(second, unit(E[1] + 0.3 * E[7]))
+        self.service.run_once()
+        # Two conflicting observations of one object resolve to no name.
+        self.assertEqual(self.classes(first), [])
+        self.assertEqual(self.pending(), set())
+        self.assertEqual(self.published, [])
+        self.index.delete_event(second["id"])
+        self.service.run_once()
+        self.assertEqual([item["class"] for item in self.published], ["fedex"])
+
+    def test_interrupted_wake_retries_before_applying_any_partial_result(self):
+        self.small_batches()
+        self.service.run_once()
+        events = [self.add(), self.add(600)]
+        for event in events:
+            self.index_event(event, self.fedex())
+        score = self.service._score
+
+        def interrupted(generation, crops, prepared):
+            self.service._score = score
+            self.service._stop.set()
+            return score(generation, crops, prepared)
+
+        self.service._score = interrupted
+        self.service.run_once()
+        self.assertEqual(self.published, [])
+        self.assertIsNone(self.store.object_classifier_cursor(SIGLIP2_GENERATION))
+        self.service._stop.clear()
+        self.service.run_once()
+        self.assertCountEqual([item["event_id"] for item in self.published], [event["id"] for event in events])
 
     def test_old_incident_changes_silently(self):
         self.service.run_once()
@@ -609,6 +1262,32 @@ class ObjectClassServiceTest(unittest.TestCase):
         self.assertTrue(self.classes(events[0]))
         self.assertTrue(self.classes(live))
         self.assertFalse(any(change["action"] == "cleared" for change in self.published))
+
+    def test_unrelated_wakes_after_drain_do_not_starve_silent_pruning(self):
+        orphan, active = self.add(), self.add(600)
+        self.now = BASE + 660
+        for event in (orphan, active):
+            self.index_event(event, self.fedex())
+        self.service.run_once()
+        self.acknowledge()
+        self.service.stop()
+        self.index.delete_event(orphan["id"])  # missed while stopped, so prune silently
+        worker = self.make_service()
+        live_work = worker._live_work
+
+        def sustained_writes(generation):
+            live_work(generation)
+            # A different event wakes the worker after every drain.
+            self.index_event(active, self.fedex())
+
+        worker._live_work = sustained_writes
+        for _ in range(3):
+            worker.run_once()
+        self.assertTrue(worker._has_woken())
+        self.assertEqual(self.classes(orphan), [])
+        self.assertEqual(self.classes(active), ["delivery_vehicle:fedex"])
+        self.assertEqual(self.published, [])
+        self.assertEqual(self.pending(), set())
 
     def test_prune_publishes_live_deletion_queued_before_next_page(self):
         self.check_live_delete_during_sweep(during_read=False)
