@@ -48,6 +48,28 @@ class StateEventBrokerTest(unittest.TestCase):
         self.assertEqual(broker.events_after(first.id), [second])
         self.assertIsNone(broker.events_after("another-boot:1"))
 
+    def test_zone_recovery_is_bounded_and_excludes_queued_events(self) -> None:
+        broker = StateEventBroker()
+        start = broker.cursor
+        for number in range(513):
+            broker.publish("zone_occupancy", {"camera_id": str(number)})
+            broker.publish("incident_lifecycle", {
+                "incident_id": str(number), "zone_alerts": [{"alert_id": str(number)}], "objects": ["details"],
+            })
+        recovered = broker.zone_recovery(start, broker.cursor)
+        self.assertEqual(len(recovered), 1024)
+        self.assertEqual(recovered[0].data, {"camera_id": "1"})
+        self.assertEqual(recovered[512].data, {"incident_id": "1", "zone_alerts": [{"alert_id": "1"}]})
+
+        subscriber, cursor = broker.subscribe_with_cursor()
+        occupied = broker.publish("zone_occupancy", {"camera_id": "512", "zones": []})
+        alert = broker.publish("incident_lifecycle", {"incident_id": "513", "zone_alerts": [{"alert_id": "513"}]})
+        self.assertEqual([subscriber.get_nowait(), subscriber.get_nowait()], [occupied, alert])
+        recovery = broker.zone_recovery(start, cursor)
+        self.assertFalse({occupied.id, alert.id}.intersection(event.id for event in recovery))
+        self.assertTrue(all(event.data.get("camera_id") != "512" for event in recovery))
+        broker.unsubscribe(subscriber)
+
     def test_rejects_impossible_future_and_negative_cursors(self) -> None:
         broker = StateEventBroker()
         broker.publish("camera_state", {"enabled": True})

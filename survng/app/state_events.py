@@ -4,7 +4,7 @@ import queue
 import threading
 import uuid
 from copy import deepcopy
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +21,10 @@ class StateEventBroker:
         self._subscriber_queue_size = max(8, int(subscriber_queue_size))
         self._subscribers: set[queue.Queue[StateEvent | None]] = set()
         self._history: deque[StateEvent] = deque(maxlen=512)
+        # Busy camera/status traffic can exhaust general replay in seconds.
+        # Keep only the most recent occupancy per camera and compact alert facts.
+        self._occupancy: OrderedDict[str, StateEvent] = OrderedDict()
+        self._zone_alerts: deque[StateEvent] = deque(maxlen=512)
         self._lock = threading.Lock()
         self._next_id = 1
         self.instance_id = uuid.uuid4().hex[:12]
@@ -76,6 +80,19 @@ class StateEventBroker:
             )
             self._next_id += 1
             self._history.append(event)
+            if event.type == "zone_occupancy" and isinstance(snapshot, dict) and snapshot.get("camera_id"):
+                camera = str(snapshot["camera_id"])
+                self._occupancy[camera] = event
+                self._occupancy.move_to_end(camera)
+                if len(self._occupancy) > 512:
+                    self._occupancy.popitem(last=False)
+            elif (event.type == "incident_lifecycle" and isinstance(snapshot, dict)
+                  and snapshot.get("zone_alerts") and not snapshot.get("historical")):
+                self._zone_alerts.append(StateEvent(event.id, "zone_alert_replay", {
+                    key: snapshot[key] for key in (
+                        "schema_version", "incident_id", "camera_id", "state", "revision", "zone_alerts",
+                    ) if key in snapshot
+                }))
             # Deliver while holding the lifecycle lock so close() cannot enqueue
             # its sentinel before an already accepted event.
             for subscriber in tuple(self._subscribers):
@@ -106,6 +123,20 @@ class StateEventBroker:
                 if sequence < oldest - 1:
                     return None
             return [event for event in history if int(event.id.rsplit(":", 1)[1]) > sequence]
+
+    def zone_recovery(self, after: str, through: str) -> list[StateEvent]:
+        """Recover zone state at a full snapshot, without duplicating the subscriber queue."""
+        start, end = self.sequence(after), self.sequence(through)
+        if end is None:
+            return []
+        with self._lock:
+            occupancy = tuple(self._occupancy.values())
+            alerts = tuple(self._zone_alerts) if start is not None else ()
+        # A newer occupancy for a camera replaces the old one and is already queued.
+        result = [event for event in occupancy if int(event.id.rsplit(":", 1)[1]) <= end]
+        if start is not None:
+            result.extend(event for event in alerts if start < int(event.id.rsplit(":", 1)[1]) <= end)
+        return result
 
     def close(self) -> None:
         with self._lock:
