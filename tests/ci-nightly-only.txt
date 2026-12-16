@@ -9,7 +9,6 @@ tests/test_activity_events.py
 tests/test_ai_provider_transport.py
 tests/test_ai_request_lifecycle.py
 tests/test_api_token_script.py
-tests/test_appearance_index.py
 tests/test_assistant.py
 tests/test_assistant_investigation.py
 tests/test_audit_ai.py
