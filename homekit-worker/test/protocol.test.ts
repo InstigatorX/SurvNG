@@ -226,6 +226,63 @@ test('local start is cancelled if the stream closes while media starts', async t
   }
 });
 
+test('a remote session rides out an ICE disconnect and ends when the connection fails', async t => {
+  t.mock.method(RTCPeerConnection.prototype, 'setLocalDescription', async function (
+    this: RTCPeerConnection, offer: RTCSessionDescriptionInit,
+  ) {
+    Object.defineProperty(this, 'localDescription', { value: offer });
+  });
+  const remote = new RemoteStreams(new SyntheticMedia(tmpdir()), () => true, '127.0.0.1');
+  const id = 'path-loss';
+  try {
+    await remote.handleSolicitOffer({ sessionIdentifier: id, options: { sframeEnabled: true } });
+    const { pc } = remote.sessions.get(id)!;
+    // A handover or roam: the selected pair stops answering, then may recover by itself.
+    pc.connectionStateChange.execute('disconnected');
+    assert.equal(remote.counters.lastState, 'disconnected');
+    assert.equal(remote.counters.failures, 0);
+    assert.ok(remote.sessions.has(id));
+    pc.connectionStateChange.execute('failed');
+    assert.equal(remote.counters.failures, 1);
+    await remote.handleEndSession(id);
+    assert.equal(remote.sessions.size, 0);
+  } finally {
+    await remote.close();
+  }
+});
+
+test('an unusable controller candidate does not end the remote session', async t => {
+  t.mock.method(RTCPeerConnection.prototype, 'setLocalDescription', async function (
+    this: RTCPeerConnection, offer: RTCSessionDescriptionInit,
+  ) {
+    Object.defineProperty(this, 'localDescription', { value: offer });
+  });
+  t.mock.method(RTCPeerConnection.prototype, 'setRemoteDescription', async () => {});
+  const added: string[] = [];
+  t.mock.method(RTCPeerConnection.prototype, 'addIceCandidate', async (value: { candidate: string }) => {
+    if (value.candidate.includes('unusable')) throw new Error('Failed to parse ICE candidate');
+    added.push(value.candidate);
+  });
+  const errors = t.mock.method(console, 'error', () => {});
+  const remote = new RemoteStreams(new SyntheticMedia(tmpdir()), () => true, '127.0.0.1');
+  const id = 'candidates';
+  const host = 'candidate:1 1 udp 2122317823 192.0.2.77 50000 typ host';
+  try {
+    await remote.handleSolicitOffer({ sessionIdentifier: id, options: { sframeEnabled: true } });
+    await remote.handleProvideAnswer({ sessionIdentifier: id, sdpAnswer: 'v=0\r\n', candidates: [
+      { candidate: `a=${host}\r\n`, sdpMid: '0', sdpMLineIndex: 0 },
+      { candidate: 'candidate:unusable', sdpMid: '0', sdpMLineIndex: 0 },
+      { candidate: ` ${host} `, sdpMid: '0', sdpMLineIndex: 0 },
+    ] });
+    assert.deepEqual(added, [host, host]);
+    assert.equal(errors.mock.callCount(), 1);
+    assert.equal(remote.counters.answers, 1);
+    assert.ok(remote.sessions.has(id));
+  } finally {
+    await remote.close();
+  }
+});
+
 test('closing WebRTC transports releases the HAP session cap', async t => {
   // Build real offers and exercise HAP's characteristic handler without opening ICE sockets.
   let beforeLocalDescription: (() => Promise<void>) | undefined;

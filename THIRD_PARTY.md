@@ -46,13 +46,15 @@ each under OFL-1.1: Inter, Figtree, Manrope, DM Sans and Source Sans 3.
 
 The optional HKSV3 protocol lab has a separate `homekit-worker/package-lock.json`.
 It uses HAP-NodeJS (Apache-2.0), pinned to source commit
-`d0359d529de18ef318b09a74b71380a879023ec4`, and werift 0.24.4 (MIT).
+`d0359d529de18ef318b09a74b71380a879023ec4`, and werift 0.29.4 (MIT).
 License texts are retained in `homekit-worker/licenses/`. Adapted SFrame/RTP
 helpers from camera.ui plugins commit
 `91ce370391c0f18e63faeb26a876967315a317bc` retain their MIT notice and provenance
 in `homekit-worker/src/vendor/`. This does not introduce a camera.ui runtime
 dependency. Retain dependency notices when packaging the worker.
-The locked werift dependency tree also includes mediabunny 1.60.0 (MPL-2.0).
+werift includes congestion-control code ported from libwebrtc (BSD-3-Clause);
+its notice is retained in `homekit-worker/licenses/LICENSE.werift-libwebrtc`.
+The locked werift dependency tree also includes mediabunny 1.66.8 (MPL-2.0).
 Its license is retained in `homekit-worker/licenses/LICENSE.mediabunny`; the
 unmodified npm package includes its `src/` directory. Preserve that source and
 license when redistributing the worker dependencies.

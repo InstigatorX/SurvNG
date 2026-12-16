@@ -206,8 +206,7 @@ export class RemoteStreams implements WebRTCStreamingDelegate {
     const id = request.sessionIdentifier;
     this.counters.solicitations++;
     if (!this.allowed() || this.sessions.size >= 6 || this.sessions.has(id)) throw new Error('remote session unavailable');
-    // Apple uses BUNDLE. max-compat gathers a second transport which this werift
-    // revision loses when applying a bundled answer, leaving its UDP sockets open.
+    // Apple uses BUNDLE, so one transport carries both streams.
     const pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle', iceServers: [], iceUseIpv6: false,
       iceAdditionalHostAddresses: [this.address], iceInterfaceAddresses: { udp4: this.address },
       headerExtensions: { video: [new RTCRtpHeaderExtensionParameters({ id: 1, uri: STREAM_ID_URI })], audio: [] }, codecs: {
@@ -241,7 +240,9 @@ export class RemoteStreams implements WebRTCStreamingDelegate {
     pc.connectionStateChange.subscribe(state => {
       if (!active()) return;
       this.counters.lastState = state;
-      if (state === 'failed' || state === 'disconnected' || state === 'closed') fail();
+      // werift reports a selected pair that stopped answering as disconnected after about five
+      // seconds and returns to connected by itself; it reports failed when consent expires.
+      if (state === 'failed' || state === 'closed') fail();
       if (state !== 'connected' || session.feed) return;
       if (!this.allowed()) { fail(); return; }
       clearTimeout(session.timeout); session.timeout = setTimeout(fail, 10 * 60_000);
@@ -288,7 +289,14 @@ export class RemoteStreams implements WebRTCStreamingDelegate {
       session.answered = true;
       for (const candidate of request.candidates) {
         if (!active()) throw new Error('remote session cancelled');
-        await session.pc.addIceCandidate(candidate);
+        // HAP passes the controller's candidate text through. werift rejects an "a=" prefix and
+        // surrounding whitespace. One unusable candidate must not end a session that the answer's
+        // own candidates or the controller's connectivity checks can still connect.
+        try {
+          await session.pc.addIceCandidate({ ...candidate, candidate: candidate.candidate.trim().replace(/^a=/, '') });
+        } catch {
+          console.error('HomeKit WebRTC candidate was not usable.');
+        }
       }
       if (!active()) throw new Error('remote session cancelled');
       this.counters.answers++;

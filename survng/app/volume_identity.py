@@ -160,21 +160,21 @@ def _has_media_history(
         conn.execute("begin")
         tables = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
         relative = "." if storage_dir.is_relative_to(root) else os.path.relpath(root, storage_dir)
-        for table, field in fields:
+        for table, column in fields:
             if table not in tables:
                 continue
             # Fields are static schema names. Keep the partial-index predicate
             # and stop on the first match, even for a large recording index.
             for prefix in (str(root), relative):
                 if prefix == ".":
-                    predicate = f"substr({field},1,1) != '/'"
+                    predicate = f"substr({column},1,1) != '/'"
                     args: tuple[str, ...] = ()
                 else:
-                    predicate = f"{field} >= ? and {field} < ?"
+                    predicate = f"{column} >= ? and {column} < ?"
                     # "/" sorts immediately before "0" under SQLite BINARY.
                     args = (prefix + "/", prefix + "0")
                 if conn.execute(
-                    f"select 1 from {table} where {field} != '' and {predicate} limit 1", args,
+                    f"select 1 from {table} where {column} != '' and {predicate} limit 1", args,
                 ).fetchone():
                     return True
         # Interrupted jobs can leave a manifest or partial before output_path

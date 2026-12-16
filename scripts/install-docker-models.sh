@@ -14,6 +14,10 @@
 # License summaries: docker/model-installer/THIRD_PARTY_MODELS.md
 set -euo pipefail
 
+# Model export imports OpenVINO, which reports usage to Google Analytics unless
+# this is 1. Set OPENVINO_TELEMETRY_OPTOUT=0 before running to allow it.
+export OPENVINO_TELEMETRY_OPTOUT="${OPENVINO_TELEMETRY_OPTOUT:-1}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 MODELS_DIR="${SURVNG_MODELS_DIR:-}"
@@ -408,7 +412,8 @@ install_detector() {
   ensure_venv "$venv" \
     'opencv-python>=4.14.0.94,<5' \
     'ultralytics>=8.4.211,<9' \
-    'openvino>=2026.4.1,<2026.5'
+    'openvino>=2026.4.1,<2026.5' \
+    'openvino-telemetry>=2026.5.1,<2027'
   finalize_export_venv "$venv"
   (
     cd "$work"
@@ -472,7 +477,8 @@ install_depth() {
   ensure_venv "$venv" \
     'opencv-python>=4.14.0.94,<5' \
     'ultralytics>=8.4.211,<9' \
-    'openvino>=2026.4.1,<2026.5'
+    'openvino>=2026.4.1,<2026.5' \
+    'openvino-telemetry>=2026.5.1,<2027'
   finalize_export_venv "$venv"
   (
     cd "$work"
@@ -571,7 +577,8 @@ install_semantic() {
     'timm>=1.0.31,<2' \
     'huggingface_hub>=2.4.0,<3' \
     'Pillow>=13.0.0,<14' \
-    'openvino>=2026.4.1,<2026.5'
+    'openvino>=2026.4.1,<2026.5' \
+    'openvino-telemetry>=2026.5.1,<2027'
   finalize_export_venv "$venv"
   local force_flag=()
   if [[ "$FORCE" -eq 1 ]]; then

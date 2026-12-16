@@ -27,6 +27,8 @@ VALIDATION_PROMPTS = [
 
 
 def _dependencies() -> tuple[Any, Any, Any, Any]:
+    # OpenVINO reports usage to Google Analytics unless this is 1.
+    os.environ.setdefault("OPENVINO_TELEMETRY_OPTOUT", "1")
     try:
         import open_clip
         import openvino as ov

@@ -11,10 +11,10 @@
   },
   "dependencies": {
     "@homebridge/hap-nodejs": "file:.cache/hap-nodejs.tgz",
-    "werift": "0.24.4"
+    "werift": "0.29.4"
   },
   "devDependencies": {
-    "@types/node": "24.10.1",
-    "typescript": "5.9.3"
+    "@types/node": "24.19.5",
+    "typescript": "6.0.3"
   }
 }
