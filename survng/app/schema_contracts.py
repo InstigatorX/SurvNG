@@ -181,6 +181,29 @@ def _index_key(conn: sqlite3.Connection, name: str, *, ordered: bool = True) -> 
     return tuple(key)
 
 
+def _legacy_motion_occurrence_index(
+    conn: sqlite3.Connection, name: str, column: sqlite3.Row | tuple | None, table_sql: str,
+) -> bool:
+    # The current writer omits occurrence_id. In the legacy layout, new rows
+    # get NULL and stay outside the partial index. Keep the ID key mandatory.
+    if name.lower() != "idx_motion_trigger_occurrence" or column is None:
+        return False
+    _, _, declared, not_null, default, primary, hidden = column
+    if declared.upper() != "TEXT" or not_null or primary or hidden:
+        return False
+    if (default is not None and default.upper() != "NULL") or "check" in _tokens(table_sql):
+        return False
+    if conn.execute(
+        "select 1 from main.sqlite_schema where type='trigger' and tbl_name='motion_trigger_jobs' collate nocase"
+    ).fetchone():
+        return False
+    row = conn.execute("select sql from main.sqlite_schema where type='index' and name=?", (name,)).fetchone()
+    return bool(row and row[0] and equivalent_sql(
+        row[0], "create unique index idx_motion_trigger_occurrence on motion_trigger_jobs(occurrence_id) "
+        "where occurrence_id is not null",
+    ))
+
+
 def _validate_table(conn: sqlite3.Connection, table: str, spec: Table, sql: str) -> None:
     columns = {row[1].lower(): row for row in conn.execute(f"pragma main.table_xinfo({table})")}
     for kind in ("text", "integer", "real", "blob"):
@@ -212,6 +235,9 @@ def _validate_table(conn: sqlite3.Connection, table: str, spec: Table, sql: str)
         columns_in_key = _index_key(conn, index[1], ordered=False)
         if columns_in_key is not None and columns_in_key in required and not index[4]:
             found.add(columns_in_key)
+        elif (table == "motion_trigger_jobs" and index[4] and columns_in_key == ("occurrence_id",)
+              and _legacy_motion_occurrence_index(conn, index[1], columns.get("occurrence_id"), sql)):
+            continue
         elif columns_in_key is None or not any(set(k) <= set(columns_in_key) for k in required):
             # A binary superkey of an independently verified key cannot
             # conflict with a second owner. It cannot replace that key either.
