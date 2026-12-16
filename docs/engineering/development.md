@@ -45,6 +45,15 @@ inside the migration. A planner can reuse a day's file count and byte sum
 only after validating its marker on the snapshot used for expiry. Reference
 checks and media ownership stay independent of those counts.
 
+Standalone semantic stores install the same transactional change markers
+without issuing main-store receipts. A versioned main projection predating
+version 6 reads vectors directly until the event store upgrades it. Use the
+index API or ordinary SQL statements for changes. SQLite incremental BLOB
+writes bypass update triggers, so external tools must never stream changes
+directly into an embedding or edit its revision markers. If a tool has done
+so, close all index readers and reopen them against the verified store before
+using cached results.
+
 Stop all older writers before upgrading. All local managers must use the same
 persistent `.recording-ownership.lock` alongside volume identity metadata
 (or the storage root for standalone stores). Keep that file in place. Linux

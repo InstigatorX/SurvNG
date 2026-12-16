@@ -88,6 +88,11 @@ class SemanticModelIdentity:
     dimensions: int
 
     @property
+    def vector_key(self) -> tuple[str, str]:
+        """Match the database key even when a standalone fingerprint contains a colon."""
+        return self.model_fingerprint, self.preprocessing_fingerprint
+
+    @property
     def generation(self) -> str:
         return f"{self.model_fingerprint}:{self.preprocessing_fingerprint}"
 
@@ -176,7 +181,7 @@ class _SemanticVectorCache:
     write, at any capture time: (vector, captured).
     """
 
-    generation: str
+    generation: tuple[str, str]
     dimensions: int
     row_ids: np.ndarray
     vectors: np.ndarray
@@ -465,7 +470,7 @@ class SemanticIndex:
         self._cache_lock = threading.RLock()
         self._vector_cache: _SemanticVectorCache | None = None
         self._warming = False
-        self._pending_warm: str | None = None
+        self._pending_warm: tuple[str, str] | None = None
         self._cache_build_counts: dict[str, int] = {}
         self._vector_cache_disabled_until = 0.0
         # The window that failed to load; a quarantine holds off only it.
@@ -838,7 +843,7 @@ class SemanticIndex:
         """
         with self._cache_lock:
             cache = self._vector_cache
-            if cache is None or cache.generation != identity.generation:
+            if cache is None or cache.generation != identity.vector_key:
                 return
             # A forced load replaces the entire cache from a new snapshot.
             # Its signature and dirty set will never be used for a refresh.
@@ -1019,7 +1024,7 @@ class SemanticIndex:
             captured = captured[loaded]
         positions = dict(zip(row_ids.tolist(), range(len(row_ids))))
         cache = _SemanticVectorCache(
-            generation=identity.generation,
+            generation=identity.vector_key,
             dimensions=identity.dimensions,
             row_ids=row_ids,
             vectors=vectors,
@@ -1197,8 +1202,8 @@ class SemanticIndex:
         """
         cache = self._vector_cache
         if cache is None:
-            return "signature" if self._pending_warm == identity.generation else "cold"
-        if cache.generation != identity.generation or cache.dimensions != identity.dimensions:
+            return "signature" if self._pending_warm == identity.vector_key else "cold"
+        if cache.generation != identity.vector_key or cache.dimensions != identity.dimensions:
             return "generation"
         if cache.force_rebuild:
             return "forced"
@@ -1247,11 +1252,11 @@ class SemanticIndex:
             # Another search may have retired the matrix between our
             # pre-warm check and acquiring the lock. Score this snapshot
             # directly instead of rebuilding the full generation under it.
-            if not small_warm and cache is None and self._pending_warm == identity.generation:
+            if not small_warm and cache is None and self._pending_warm == identity.vector_key:
                 return None
             signature = None
             if (
-                self._tracked_vectors and cache is not None and cache.generation == identity.generation
+                self._tracked_vectors and cache is not None and cache.generation == identity.vector_key
                 and cache.revisions is not None
             ):
                 # Stamps cover all generations. A burst of unrelated writes
@@ -1266,7 +1271,7 @@ class SemanticIndex:
                     # The backfill thread can have exited. Drop the stale
                     # matrix now and recover before the next search snapshot.
                     self._vector_cache = None
-                    self._pending_warm = identity.generation
+                    self._pending_warm = identity.vector_key
                     return None
             unchanged = signature is not None
             if signature is None:
@@ -1541,7 +1546,7 @@ class SemanticIndex:
             elapsed = time.perf_counter() - started
             materialize = elapsed - ids_seconds - fetch_seconds - signature_seconds
             self._vector_cache = _SemanticVectorCache(
-                generation=identity.generation, dimensions=identity.dimensions,
+                generation=identity.vector_key, dimensions=identity.dimensions,
                 row_ids=row_ids, vectors=vectors, captured=captured, positions=positions,
                 signature=signature, expected_signature=signature, revisions=final,
                 built_monotonic=time.monotonic(), horizon=horizon, window_days=window,
@@ -1565,7 +1570,7 @@ class SemanticIndex:
             cache = self._vector_cache
             matching = bool(
                 cache is not None
-                and (identity is None or cache.generation == identity.generation)
+                and (identity is None or cache.generation == identity.vector_key)
             )
             ready = cache if matching else None
             # Unknown without a loaded cache: then every search reads all
@@ -1580,7 +1585,7 @@ class SemanticIndex:
                     else "fallback" if self._quarantined(time.monotonic(), self._cache_window_days)
                     else "cold"
                 ),
-                "generation": ready.generation if ready is not None else "",
+                "generation": ":".join(ready.generation) if ready is not None else "",
                 "rows": len(ready.row_ids) if ready is not None else 0,
                 "delta_rows": len(ready.overrides) if ready is not None else 0,
                 "bytes": ready.bytes if ready is not None else 0,
@@ -1710,14 +1715,14 @@ class SemanticIndex:
         # without silently adopting the main store's migration.
         skip_cache = not self._tracked_vectors or (current is None and self._deferring_warm) or bool(
             end_at and current is not None and current.horizon
-            and current.generation == identity.generation
+            and current.generation == identity.vector_key
             and not current.force_rebuild
             and current.window_days == self._cache_window_days
             and str(end_at) < current.horizon
         )
         # Not kept: a rebuild during a long database read must free the old arrays.
         del current
-        if not skip_cache and self._pending_warm == identity.generation:
+        if not skip_cache and self._pending_warm == identity.vector_key:
             # warm_search_cache serializes publication and coalesces concurrent
             # requests. Never hold the scoring snapshot during segmented reads.
             self.warm_search_cache(identity, should_stop=getattr(self._thread_stop, "check", None))
@@ -2137,32 +2142,35 @@ class SemanticIndex:
             f"select id, embedding_size, embedding_blob from semantic_embeddings where {where}",
             tuple(parameters),
         )
-        read_seconds = time.perf_counter() - fetching
-        while True:
-            fetching = time.perf_counter()
-            batch = cursor.fetchmany(self.VECTOR_LOAD_BATCH_ROWS)
-            read_seconds += time.perf_counter() - fetching
-            if not batch:
-                break
-            read_rows += len(batch)
-            rows = [
-                row for row in batch
-                if int(row["embedding_size"] or 0) == identity.dimensions
-                and isinstance(row["embedding_blob"], bytes)
-                and len(row["embedding_blob"]) == expected_bytes
-            ]
-            if not rows:
-                continue
-            vectors = np.frombuffer(
-                b"".join(row["embedding_blob"] for row in rows), dtype=np.float16,
-            ).reshape(len(rows), identity.dimensions).astype(np.float32)
-            row_ids = np.fromiter((int(row["id"]) for row in rows), dtype=np.int64, count=len(rows))
-            finite = np.isfinite(vectors).all(axis=1)
-            if not finite.all():
-                vectors = vectors[finite]
-                row_ids = row_ids[finite]
-            id_batches.append(row_ids)
-            score_batches.append(vectors @ query.T)
+        # SQL may still have pending rows when decoding raises. Retaining
+        # that traceback must never pin the search snapshot.
+        with contextlib.closing(cursor):
+            read_seconds = time.perf_counter() - fetching
+            while True:
+                fetching = time.perf_counter()
+                batch = cursor.fetchmany(self.VECTOR_LOAD_BATCH_ROWS)
+                read_seconds += time.perf_counter() - fetching
+                if not batch:
+                    break
+                read_rows += len(batch)
+                rows = [
+                    row for row in batch
+                    if int(row["embedding_size"] or 0) == identity.dimensions
+                    and isinstance(row["embedding_blob"], bytes)
+                    and len(row["embedding_blob"]) == expected_bytes
+                ]
+                if not rows:
+                    continue
+                vectors = np.frombuffer(
+                    b"".join(row["embedding_blob"] for row in rows), dtype=np.float16,
+                ).reshape(len(rows), identity.dimensions).astype(np.float32)
+                row_ids = np.fromiter((int(row["id"]) for row in rows), dtype=np.int64, count=len(rows))
+                finite = np.isfinite(vectors).all(axis=1)
+                if not finite.all():
+                    vectors = vectors[finite]
+                    row_ids = row_ids[finite]
+                id_batches.append(row_ids)
+                score_batches.append(vectors @ query.T)
         if measure_rate and read_rows >= self.SCAN_RATE_MIN_ROWS and read_seconds > 0:
             # SQLite's part, most of the wait: the next estimate.
             self._scan_rows_per_second = read_rows / read_seconds
@@ -2410,7 +2418,7 @@ class SemanticIndex:
         """
         if source.dimensions != target.dimensions:
             raise ValueError("semantic generation dimensions do not match")
-        if source.generation == target.generation:
+        if source.vector_key == target.vector_key:
             return 0
         with self._lock, self._connect() as connection:
             inserted = connection.execute(
@@ -2573,7 +2581,7 @@ class SemanticIndex:
                 # Read only generation keys, under the same write transaction as
                 # the delete. The loaded generation may switch before we commit.
                 generations = {
-                    f"{model}:{preprocessing}" for model, preprocessing in connection.execute(
+                    (model, preprocessing) for model, preprocessing in connection.execute(
                         "select distinct model_fingerprint, preprocessing_fingerprint "
                         "from semantic_embeddings " + predicate, (int(event_id),),
                     )

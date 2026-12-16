@@ -103,3 +103,35 @@ def test_cache_reuse_requires_live_triggers_and_no_new_changes(tmp_path):
             SemanticIndex(index.database_path)
         writer.execute("drop trigger semantic_stamp_update")
     assert _check(SemanticIndex(index.database_path)) == [(2, 0.0), (1, -1.0)]
+
+
+def test_cache_key_distinguishes_colons_in_standalone_fingerprints(tmp_path):
+    index = _corpus(tmp_path)
+    first = SemanticModelIdentity("test", "one:two", "three", 3)
+    second = SemanticModelIdentity("test", "one", "two:three", 3)
+    assert first.generation == second.generation  # The display label is not a database key.
+    items = [SemanticEvidence(i, "test", "2026-01-01T00:00:00", "full_frame", "frame", "synthetic")
+             for i in (1, 2)]
+    index.upsert(items, [[1, 0, 0], [0, 1, 0]], first)
+    index.upsert(items[:1], [[0, 1, 0]], second)
+    index.warm_search_cache(first)
+    assert _check(index, first) == [(1, 1.0), (2, 0.0)]
+    assert _check(index, second) == [(1, 0.0)]
+    assert index.search_cache_status(second)["generation"] == second.generation
+    assert _check(index, first) == [(1, 1.0), (2, 0.0)]
+
+
+def test_interrupted_direct_scan_releases_snapshot_while_traceback_survives(tmp_path):
+    index = _corpus(tmp_path, 5)  # Direct scan regardless of the wall clock.
+    index.VECTOR_LOAD_BATCH_ROWS = 1
+    with closing(sqlite3.connect(index.database_path)) as writer:
+        writer.execute("update semantic_embeddings set embedding_size='bad' where model_fingerprint='gen'")
+        writer.commit()
+        writer.execute("pragma wal_checkpoint(passive)").fetchone()
+        with pytest.raises(ValueError) as error:
+            index.search([1, 0, 0], MODEL, end_at="2026-01-02")
+        writer.execute("update semantic_embeddings set embedding_size=3 where model_fingerprint='gen'")
+        writer.commit()
+        busy, committed, copied = writer.execute("pragma wal_checkpoint(passive)").fetchone()
+        assert error.traceback and not busy and committed == copied > 0
+    assert _check(index) == [(1, 1.0), (2, 0.0)]
