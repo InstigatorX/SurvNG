@@ -309,8 +309,9 @@ class FaceCaptureStore:
                 connection, event_id=event_id, camera_id=camera_id, event_epoch=event_epoch, state="done",
                 faces=len(written), result=result, seconds=seconds, error="; ".join(result.errors)[:500], now=now,
             )
+            crop_files.verify_claims(connection, retired)
             connection.commit()
-            return retired
+            return len(retired)
 
     def record_failure(self, *, event_id: int, camera_id: str, event_epoch: float, error: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
@@ -322,7 +323,7 @@ class FaceCaptureStore:
 
     @staticmethod
     def _upsert_event(connection, *, event_id, camera_id, event_epoch, state, faces, result, seconds, error, now):
-        connection.execute(
+        change = connection.execute(
             "insert into face_capture_events (event_id, camera_id, event_epoch, capture_version, state, attempts,"
             " faces, candidates, moment_source, sub_frames, main_frames, seconds, error, updated_at)"
             " values (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -340,6 +341,12 @@ class FaceCaptureStore:
                 round(seconds, 2), error, now,
             ),
         )
+        # Pruning discovers ownership via the event row, including failed captures.
+        if change.rowcount != 1 or not connection.execute(
+            "select 1 from face_capture_events where event_id=? and capture_version=? and state=? and faces=?",
+            (event_id, CAPTURE_VERSION, state, faces),
+        ).fetchone():
+            raise sqlite3.IntegrityError("incomplete face capture event update")
 
     def take_dependents_reset(self) -> bool:
         """Whether events were reset to be captured again since the last call
@@ -402,7 +409,7 @@ class FaceCaptureStore:
             with self._lock, self._connect() as connection:
                 connection.execute("begin immediate")
                 old_groups = _groups_of(connection, f"event_id in ({marks})", tuple(chunk))
-                crop_files.retire(connection, chunk)
+                retired = crop_files.retire(connection, chunk)
                 for group_id in old_groups:
                     recompute_group(connection, group_id, drop_empty=False)
                 drop_empty_groups(connection)  # and the names only those groups had
@@ -421,6 +428,11 @@ class FaceCaptureStore:
                     (*chunk, *chunk))
                 removed += connection.execute(
                     f"delete from face_capture_events where event_id in ({marks})", chunk).rowcount
+                if connection.execute(
+                    f"select 1 from face_capture_events where event_id in ({marks}) limit 1", chunk,
+                ).fetchone():
+                    raise sqlite3.IntegrityError("incomplete face capture event removal")
+                crop_files.verify_claims(connection, retired)
         self.retry_crop_deletions(fresh_only=True)
         return removed
 
