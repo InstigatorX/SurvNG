@@ -27,11 +27,12 @@ LIVE_SECONDS = 30 * 60.0
 
 # Probe idx_semantic_observation, never a generation for every result.
 # One predicate for discovery and the final check under the writer lock.
-_ORPHAN_CROP_SQL = (
-    "not exists(select 1 from semantic_embeddings e where e.observation_id=r.observation_id "
+_BACKING_CROP_SQL = (
+    "select 1 from semantic_embeddings e where e.observation_id=r.observation_id "
     "and +e.model_fingerprint=r.model_fingerprint and +e.preprocessing_fingerprint=r.preprocessing_fingerprint "
-    "and e.source_kind='object_crop')"
+    "and e.source_kind='object_crop'"
 )
+_ORPHAN_CROP_SQL = f"not exists({_BACKING_CROP_SQL})"
 
 _SCHEMA = """
 create table if not exists object_classifiers (
@@ -1037,6 +1038,9 @@ class EventStoreObjectClassMixin:
     ) -> list[dict]:
         """Store crop results; bump each incident whose object classes changed.
 
+        Recheck removal candidates against their own generation. A live
+        reconciliation also removes a crop whose label is no longer eligible.
+
         Returns one entry per object whose class changed, with the incident,
         its camera and whether the change was published live: the incident is
         not historical, ended at most LIVE_SECONDS ago, and ``silent`` is off.
@@ -1090,12 +1094,17 @@ class EventStoreObjectClassMixin:
                     (row["observation_id"], int(row["classifier_id"]), row["class_key"], row["embedding_created_at"],
                      row["model_fingerprint"], row["preprocessing_fingerprint"], int(row["classifier_revision"]), stamp,
                      row.get("hint_class", OTHER), float(row.get("hint_score", 0.0))))
-            # A vector can reappear, or a score change generation, after a
-            # sweep reads its page. Reconcile-by-event has independent rules.
-            guard = f" and {_ORPHAN_CROP_SQL}" if only_if_orphaned else ""
+            # A wake may have scored only part of an event under a new
+            # model, or skipped disabled classifiers. Keep their old scores
+            # until superseded or their own eligible vector actually goes away.
             for observation_id, classifier_id in removed:
-                conn.execute("delete from object_crop_classes as r where observation_id=? and classifier_id=?" + guard,
-                             (observation_id, int(classifier_id)))
+                guard = _ORPHAN_CROP_SQL
+                labels: tuple[str, ...] = ()
+                if not only_if_orphaned:
+                    labels = tuple(known[int(classifier_id)])
+                    guard = f"not exists({_BACKING_CROP_SQL} and e.object_label in ({','.join('?' * len(labels))}))"
+                conn.execute("delete from object_crop_classes as r where observation_id=? and classifier_id=? "
+                             f"and {guard}", (observation_id, int(classifier_id), *labels))
             after = self._object_classes(conn, objects)
             changes = []
             touched: dict[str, bool] = {}

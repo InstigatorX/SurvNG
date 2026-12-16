@@ -2240,29 +2240,37 @@ class EventStore(
             linked_roots=self._snapshot_linked_roots,
         )
 
-    def _external_snapshot_target(self, raw_path: str) -> str | None:
-        """Return the real spelling behind an externally configured symlink."""
+    def _snapshot_link_targets(self, raw_path: str) -> tuple[str, ...]:
+        """Independent owner keys for a configured symlink, physical path first."""
+        configured, root = self._snapshot_configured_root, self._snapshot_storage_root
         if self._snapshot_linked_roots:
-            absolute = self._snapshot_configured_root / raw_path
+            absolute = configured / raw_path
             for source, target in self._snapshot_linked_roots:
-                if source.parent == self._snapshot_configured_root and target.parent == self._snapshot_storage_root:
-                    continue
+                if source.parent == configured and target.parent == root:
+                    continue  # The primary root also supports portable keys below.
                 if absolute.is_relative_to(source):
-                    return str(target / absolute.relative_to(source))
-        return None
+                    return (str(target / absolute.relative_to(source)),)
+        # A legacy absolute spelling can follow a different primary volume
+        # after restart, including on stores without a media registry.
+        if configured != root and os.path.isabs(raw_path):
+            path = Path(raw_path)
+            if path.is_relative_to(configured):
+                relative = path.relative_to(configured)
+                return str(root / relative), relative.as_posix()
+        return ()
 
     def _snapshot_link_has_owner(self, conn: sqlite3.Connection, raw_path: str) -> bool:
-        # An external link may point at a different verified volume after a
-        # restart. Its name can protect a file, but cannot establish that any
-        # event or asset actually belongs to the current target.
-        target = self._external_snapshot_target(raw_path)
-        if target is None:
-            return True
-        return conn.execute(
-            "select 1 from events where snapshot_path=? and snapshot_path!='' "
-            "union all select 1 from scene_snapshot_assets where snapshot_path=? limit 1",
-            (target, target),
-        ).fetchone() is not None
+        # A configured name alone can protect a file, but cannot establish
+        # that an event or asset belongs to the link's current target.
+        targets = self._snapshot_link_targets(raw_path)
+        return not targets or any(
+            conn.execute(
+                "select 1 from events where snapshot_path=? and snapshot_path!='' "
+                "union all select 1 from scene_snapshot_assets where snapshot_path=? limit 1",
+                (target, target),
+            ).fetchone() is not None
+            for target in targets
+        )
 
     def _snapshot_path_for_retention(self, raw_path: str) -> Path:
         """Resolve a snapshot retention path even when its file is gone."""
@@ -2572,7 +2580,8 @@ class EventStore(
                         continue
                     # Recovery must still know the physical owner if a crash
                     # leaves only this lease after clearing the references.
-                    path = self._external_snapshot_target(path) or path
+                    if targets := self._snapshot_link_targets(path):
+                        path = targets[0]
                     claimed = conn.execute(
                         "insert or ignore into media_deletion_claims (path,role,claimed_at) values (?,'snapshot',?)",
                         (path, claimed_at),
@@ -2637,9 +2646,9 @@ class EventStore(
 
     def _delete_snapshot_if_unreferenced(self, raw_path: str) -> None:
         """Remove a replaced snapshot only after every durable reference moved."""
-        # A replacement has no retained owner to establish an external
+        # A replacement has no retained owner to establish a configured
         # symlink's target. Only a direct path can authorize this unlink.
-        if raw_path and self._external_snapshot_target(raw_path) is not None:
+        if raw_path and self._snapshot_link_targets(raw_path):
             return
         portable = portable_media_path(self.storage_dir, raw_path)
         if not portable:
