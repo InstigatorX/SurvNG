@@ -44,7 +44,9 @@ from .semantic_attributes import (
 from .main_database import connect_main_database, create_index_logged
 from .media_storage import MediaStorageRegistry
 from .schema_bootstrap import schema_bootstrap
-from .schema_migrations import MEDIA_FAILURE_REVISION, MEDIA_FAILURE_TABLE, SchemaMigrationError, preflight_schema
+from .schema_migrations import (
+    MEDIA_FAILURE_REVISION, MEDIA_FAILURE_TABLE, SchemaMigrationError, ensure_standalone_blocks, preflight_schema,
+)
 from .openclip_tokenizer import OpenClipBpeTokenizer
 
 LOGGER = logging.getLogger("uvicorn.error")
@@ -641,6 +643,7 @@ class SemanticIndex:
             if not version:
                 connection.execute(MEDIA_FAILURE_TABLE)
                 MEDIA_FAILURE_REVISION.apply(connection, "main")
+                ensure_standalone_blocks(connection)
             self._tracked_vectors = changes.install_stamps(connection)
 
     def upsert(
@@ -797,9 +800,9 @@ class SemanticIndex:
 
         Both come from the generation index. Rewrites in place keep their
         ids. Local writes publish their affected events after commit. A
-        migrated main store also validates changed blocks before scoring,
-        including rewrites from other processes. Standalone tools without
-        the main schema retain the periodic full reload as a backstop.
+        tracked store also validates changed blocks before scoring,
+        including rewrites from other processes. An older versioned file
+        without markers is searched directly until its owner upgrades it.
         """
         row = connection.execute(
             """
@@ -848,7 +851,7 @@ class SemanticIndex:
                 # changed blocks. A count per committed write adds no proof.
                 cache.dirty_event_ids.update(dirty)
                 return
-        # Standalone stores need the post-commit signature. A stop must not
+        # A cache without revisions needs a post-commit signature. A stop must not
         # wait for this potentially long statement.
         should_stop: Callable[[], bool] | None = getattr(self._thread_stop, "check", None)
         try:
@@ -950,6 +953,9 @@ class SemanticIndex:
         should_stop: Callable[[], bool] | None = None,
     ) -> _SemanticVectorCache:
         started = time.perf_counter()
+        # Certify the start of the read. Even a caller without an explicit
+        # transaction must not label older rows with a later commit's stamps.
+        revisions = changes.revisions(connection) if self._tracked_vectors else None
         if window_days is None:
             window_days = self._cache_window_days
         horizon = self._cache_horizon(window_days)
@@ -1020,7 +1026,7 @@ class SemanticIndex:
             captured=captured,
             positions=positions,
             signature=signature,
-            revisions=changes.revisions(connection) if self._tracked_vectors else None,
+            revisions=revisions,
             expected_signature=signature,
             built_monotonic=time.monotonic(),
             horizon=horizon,
@@ -1180,7 +1186,7 @@ class SemanticIndex:
 
     def _rebuild_reason_locked(
         self, connection: sqlite3.Connection, identity: SemanticModelIdentity, window_days: int,
-        signature: tuple[int, int] | None,
+        signature: tuple[int, int] | None, *, unchanged: bool = False,
     ) -> str:
         """Check the loaded cache and apply a bounded live delta when possible.
 
@@ -1206,6 +1212,8 @@ class SemanticIndex:
             return "age"
         if max(len(cache.dirty_event_ids), len(cache.overrides)) > self.VECTOR_CACHE_MAX_DELTA_ROWS:
             return "delta_limit"
+        if unchanged:
+            return ""
         if signature is None:
             # Even a local write can change totals outside the cache window.
             # Without an exact count, let the paged build recount changes.
@@ -1241,22 +1249,30 @@ class SemanticIndex:
             # directly instead of rebuilding the full generation under it.
             if not small_warm and cache is None and self._pending_warm == identity.generation:
                 return None
+            signature = None
             if (
-                not small_warm and self._tracked_vectors and cache is not None and cache.generation == identity.generation
-                and cache.revisions is not None and cache.signature[0] > self.WARM_SINGLE_SNAPSHOT_ROWS
+                self._tracked_vectors and cache is not None and cache.generation == identity.generation
+                and cache.revisions is not None
             ):
                 # Stamps cover all generations. A burst of unrelated writes
                 # must not force a full locked rebuild for a foreground search.
                 dirty = cache.revisions.changed(changes.revisions(connection))
-                if len(dirty) * changes.BLOCK_ROWS > self.VECTOR_CACHE_MAX_DELTA_ROWS:
+                if not dirty and not cache.dirty_event_ids:
+                    # The same schema and complete marker set certify unchanged
+                    # membership, including older rows outside the cache window.
+                    signature = cache.signature
+                elif (not small_warm and cache.signature[0] > self.WARM_SINGLE_SNAPSHOT_ROWS
+                      and len(dirty) * changes.BLOCK_ROWS > self.VECTOR_CACHE_MAX_DELTA_ROWS):
                     # The backfill thread can have exited. Drop the stale
                     # matrix now and recover before the next search snapshot.
                     self._vector_cache = None
                     self._pending_warm = identity.generation
                     return None
-            signature = self._generation_signature(connection, identity)
+            unchanged = signature is not None
+            if signature is None:
+                signature = self._generation_signature(connection, identity)
             signature_ms = (time.perf_counter() - started) * 1000
-            reason = self._rebuild_reason_locked(connection, identity, window_days, signature)
+            reason = self._rebuild_reason_locked(connection, identity, window_days, signature, unchanged=unchanged)
             if reason:
                 # Let go of the old arrays first, so a rebuild does not hold
                 # two caches at once (searches already scoring keep their
@@ -1347,6 +1363,8 @@ class SemanticIndex:
         should_stop: Callable[[], bool] | None = None,
     ) -> None:
         """Warm large generations privately. Small loads still take one snapshot."""
+        if not self._tracked_vectors:
+            return
         started = time.perf_counter()
         generation = (identity.model_fingerprint, identity.preprocessing_fingerprint)
         incremental = False
@@ -1357,7 +1375,7 @@ class SemanticIndex:
                     return
                 with self._warm_read(should_stop) as connection:
                     if (
-                        not self._tracked_vectors or not connection.execute(
+                        not connection.execute(
                             "select 1 from semantic_embeddings where model_fingerprint=? "
                             "and preprocessing_fingerprint=? limit 1 offset ?",
                             (*generation, self.WARM_SINGLE_SNAPSHOT_ROWS),
@@ -1687,7 +1705,10 @@ class SemanticIndex:
         # cache. Only when the loaded cache is for the current window, else
         # the search would never load a changed one.
         current = self._vector_cache
-        skip_cache = (current is None and self._deferring_warm) or bool(
+        # Without transactional markers, equal count/max cannot rule out
+        # an external same-id rewrite. Versioned v4/v5 projections stay exact
+        # without silently adopting the main store's migration.
+        skip_cache = not self._tracked_vectors or (current is None and self._deferring_warm) or bool(
             end_at and current is not None and current.horizon
             and current.generation == identity.generation
             and not current.force_rebuild

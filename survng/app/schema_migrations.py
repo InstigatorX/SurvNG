@@ -138,6 +138,9 @@ RECORDING_DAY_TRIGGERS = (
     f"{_STAMP_DAY.format(row='old')} end",
 )
 
+SEMANTIC_BLOCK_TABLE = "create table if not exists semantic_cache_blocks(block integer primary key, revision blob not null)"
+
+
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
     "main": (
         _baseline(
@@ -171,7 +174,7 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
         MEDIA_FAILURE_REVISION,
         _RECORDING_ISSUES,
         Migration("track semantic cache block revisions", sql=(
-            "create table if not exists semantic_cache_blocks(block integer primary key, revision blob not null)",
+            SEMANTIC_BLOCK_TABLE,
         )),
     ),
     "jobs": (_baseline(
@@ -330,6 +333,14 @@ def _validate_revision_table(conn: sqlite3.Connection, table: str, key: str) -> 
         f"pragma main.index_list({table})"
     ).fetchone():
         raise SchemaMigrationError(f"incompatible revision table: {table}")
+
+
+def ensure_standalone_blocks(conn: sqlite3.Connection) -> None:
+    """Use the v6 table for a projection without stamping the main store."""
+    if conn.execute("pragma main.user_version").fetchone()[0]:
+        raise SchemaMigrationError("only the event store can upgrade a versioned projection")
+    conn.execute(SEMANTIC_BLOCK_TABLE)
+    _validate_revision_table(conn, "semantic_cache_blocks", "block")
 
 
 def preflight_owner_schema(conn: sqlite3.Connection, database: str) -> None:
