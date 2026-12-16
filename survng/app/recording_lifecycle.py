@@ -37,6 +37,7 @@ class RecordingLifecycle:
         snapshot_retention_plan: Callable[[float], Mapping[str, object]] | None = None,
         apply_snapshot_retention: Callable[[float, int], Mapping[str, object]] | None = None,
         migrate_snapshot_sizes: Callable[..., int] | None = None,
+        prepare_motion_history: Callable[[Callable[[], bool]], int] | None = None,
         media_storage: MediaStorageRegistry | None = None,
         protected_recording_subset: Callable[[set[str]], set[str] | None] | None = None,
         recorder: Recorder | None = None,
@@ -59,6 +60,7 @@ class RecordingLifecycle:
             snapshot_retention_plan=snapshot_retention_plan,
             apply_snapshot_retention=apply_snapshot_retention,
             migrate_snapshot_sizes=migrate_snapshot_sizes,
+            prepare_motion_history=prepare_motion_history,
             media_storage=media_storage,
             initial_plan_ready=initial_plan_ready,
         )

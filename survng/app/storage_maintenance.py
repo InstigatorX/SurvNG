@@ -232,7 +232,6 @@ class StorageReconciler:
             self.database_path, timeout=10.0, write_lock=self._database_write_lock
         )
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 10000")
         return connection
 
     def _media_path(self, path_value: object) -> Path:

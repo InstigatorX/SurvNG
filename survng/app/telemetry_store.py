@@ -11,9 +11,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
-from .main_database import closing_connection_factory
+from .main_database import connect_database
 from .schema_bootstrap import schema_bootstrap
-from .schema_migrations import migrate_schema, preflight_schema
+from .schema_migrations import MIGRATIONS, migrate_schema, preflight_schema
 from .telemetry_contract import TelemetryRetentionPolicy
 
 
@@ -88,16 +88,7 @@ class TelemetryStore:
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            self.path,
-            timeout=2.0,
-            factory=closing_connection_factory("telemetry"),
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute("pragma synchronous=normal")
-        conn.execute("pragma busy_timeout=2000")
-        conn.execute("pragma foreign_keys=on")
-        return conn
+        return connect_database(self.path, "telemetry")
 
     def _initialize(self) -> None:
         system_fields = ",\n".join(
@@ -111,8 +102,12 @@ class TelemetryStore:
         with schema_bootstrap(self.path), self._lock, self._connect() as conn:
             preflight_schema(conn, "telemetry")
             conn.execute("pragma journal_mode=wal")
+            # executescript implicitly commits a pending transaction. Start
+            # inside the script so bootstrap, both bucket upgrades and the
+            # legacy metadata stamp roll back together on any interruption.
             conn.executescript(
                 f"""
+                begin immediate;
                 create table if not exists telemetry_metadata (
                     key text primary key,
                     value text not null
@@ -187,6 +182,21 @@ class TelemetryStore:
             )
             conn.commit()
             migrate_schema(conn, "telemetry")
+
+    def record_database_sizes(self, hour: int, sizes: Mapping[str, int]) -> None:
+        """Keep the first measurement in each UTC hour for eight days."""
+        if type(hour) is not int or hour < 0 or any(
+            domain not in MIGRATIONS or type(size) is not int or not 0 <= size < 2**63
+            for domain, size in sizes.items()
+        ):
+            raise ValueError("Invalid hourly database measurement")
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                "insert into database_file_sizes(hour, domain, size_bytes) values (?, ?, ?) "
+                "on conflict(hour, domain) do nothing",
+                [(hour, domain, size) for domain, size in sizes.items()],
+            )
+            conn.execute("delete from database_file_sizes where hour <= ?", (hour - 192,))
 
     @staticmethod
     def _schema_version(conn: sqlite3.Connection) -> int:
@@ -277,7 +287,6 @@ class TelemetryStore:
                 SYSTEM_COLUMNS if table == "system_metric_buckets" else CAMERA_COLUMNS
             )
             columns = [*keys, *(name for name in metric_columns if name in columns)]
-            conn.execute(f"drop table if exists {replacement}")
             conn.execute(f"create table {replacement} ({definitions[table]}) without rowid")
             names = ",".join(columns)
             conn.execute(f"insert into {replacement} ({names}) select {names} from {table}")

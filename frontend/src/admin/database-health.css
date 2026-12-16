@@ -1,0 +1,42 @@
+.db-health {
+  min-width: 0; grid-column: 1 / -1; container-type: inline-size;
+  font-size: var(--text-sm); font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.db-health p { margin: 6px 0; line-height: 1.45; }
+.db-health h4 { margin: 0 0 8px; font-size: var(--text-md); }
+.db-health small, .db-caption { color: var(--muted); font-size: var(--text-xs); }
+.db-health small { display: block; margin: 3px 0; }
+.db-health .db-warning { color: var(--warn); font-weight: 650; }
+.db-health summary { cursor: pointer; }
+.db-queue, .db-details {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); gap: 12px;
+  padding: 12px; border-radius: 8px; background: var(--control);
+}
+.db-queue { font-size: var(--text-base); font-weight: 600; }
+.db-queue small { font-weight: 400; }
+.db-store { border-top: 1px solid var(--line); }
+.db-store > summary {
+  display: grid; grid-template-columns: 1.75fr repeat(6, minmax(0, 1fr)); align-items: start;
+  gap: 8px; padding: 12px 0;
+}
+.db-store > summary::-webkit-details-marker { display: none; }
+.db-name { display: flex; gap: 4px; align-items: start; }
+.db-name svg { flex: none; color: var(--accent); }
+.db-store[open] .db-name svg { transform: rotate(90deg); }
+.db-details { grid-template-columns: 1fr 1.5fr 1fr; margin: 0 0 12px; }
+.db-changes { padding: 0; margin: 0; }
+.db-changes li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 6px; margin: 3px 0; }
+.db-bar { height: 6px; background: var(--control-muted); border-radius: 4px; overflow: hidden; }
+.db-bar i { display: block; height: 100%; }
+.db-metrics { display: grid; grid-template-columns: max-content repeat(4, minmax(0, 1fr)); gap: 5px; text-align: right; }
+.db-metrics span:nth-child(5n+1) { text-align: left; }
+.db-metrics span:nth-child(-n+5) { color: var(--muted); font-size: var(--text-xs); }
+@container (max-width: 50rem) {
+  .db-store > summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .db-name { grid-column: 1 / -1; }
+  .db-details { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+}
+@container (max-width: 24rem) {
+  .db-store > summary, .db-queue { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .db-metrics { font-size: var(--text-xs); }
+}

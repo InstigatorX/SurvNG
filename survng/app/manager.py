@@ -76,6 +76,7 @@ from .motion_pipeline import (
     resolve_motion_pipeline_graphs,
 )
 from .motion_pipeline.recorded_decode_budget import RecordedDecodeBudget
+from .database_health import DatabaseHealth
 from .database_retention import DatabaseRetention
 from .face_capture.service import FaceCaptureService
 from .object_classes.service import ObjectClassificationService
@@ -316,6 +317,7 @@ class AppManager:
             snapshot_retention_plan=self.events.snapshot_retention_plan,
             apply_snapshot_retention=self.events.apply_snapshot_retention,
             migrate_snapshot_sizes=self.events.migrate_snapshot_sizes,
+            prepare_motion_history=self.events.prepare_motion_history,
             media_storage=self.media_storage,
             initial_plan_ready=self._startup_cameras_ready,
         )
@@ -520,7 +522,12 @@ class AppManager:
             startup=camera_startup,
             state_publisher=self.mqtt,
         )
+        self.database_health = DatabaseHealth(
+            self.telemetry, self.recorder.index_path, self.media_storage.volume_gate().store.path,
+            self.database_write_lock,
+        )
         self.runtime_monitor = ApplicationRuntimeMonitor(
+            sample_database_sizes=self.database_health.sample_sizes,
             inference=self.inference,
             telemetry_store=self.telemetry,
             state_events=self.state_events,

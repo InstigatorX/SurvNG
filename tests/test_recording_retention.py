@@ -1160,6 +1160,40 @@ class RecordingRetentionServiceTest(unittest.TestCase):
         self.assertTrue(adopted.exists() and busy.exists())
         self.assertFalse(eligible.exists())
 
+    def test_media_io_allows_independent_index_commit_and_wal_progress(self) -> None:
+        writer = self.connection()
+        self.addCleanup(writer.close)
+        self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        writer.execute("PRAGMA busy_timeout=0")
+        expired = self.insert_recording(age_days=30)
+        current = self.insert_recording(age_days=1)
+        service = self.service()
+
+        def remove(path):
+            self.assertEqual(path, expired.resolve())
+            # A writer alone can succeed even with a stalled WAL reader.
+            changed = writer.execute(
+                "UPDATE recordings SET modified_at=modified_at+1 WHERE path=?", (str(current),),
+            )
+            self.assertEqual(changed.rowcount, 1)
+            writer.commit()
+            busy, frames, copied = writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            self.assertGreater(frames, 0)
+            self.assertEqual((busy, copied), (0, frames))
+            path.unlink()
+            return True
+
+        service.delete_recording_provider = remove
+        result = service._apply_plan(
+            {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
+            apply=True, now_epoch=time.time(), planned_reclaim_bytes=0,
+            quota_reclaim_bytes=0, free_reclaim_by_location={},
+        )
+        self.assertEqual(result["deleted_files"], 1)
+        self.assertFalse(expired.exists())
+        self.assertTrue(current.exists())
+        self.assertEqual([r[0] for r in writer.execute("SELECT path FROM recordings")], [str(current)])
+
     def test_cleanup_refreshes_protection_once_per_bounded_exclusive_chunk(self) -> None:
         for age in range(10, 75):
             self.insert_recording(age_days=age)

@@ -247,6 +247,7 @@ _SLOW_SITE_RE = re.compile(r"[A-Za-z0-9_./:<> -]{1,160}")
 _SLOW_SITE_FIELDS = (
     "count", "total_ms", "max_ms", "last_ms", "last_at_epoch_seconds",
     "max_write_lock_ms", "last_write_lock_ms",
+    "max_write_lock_wait_ms", "last_write_lock_wait_ms",
     "max_statements_ms", "last_statements_ms",
     "max_statement_calls", "last_statement_calls",
     "max_episode_lookup_calls", "last_episode_lookup_calls",
@@ -338,9 +339,13 @@ def _database_snapshot(
         "domains": {
             name: {
                 **_numeric_fields(value, ("transactions_failed", "busy_errors")),
-                "transaction_ms": _histogram_snapshot(
-                    value.get("transaction_ms") if isinstance(value, dict) else None
-                ),
+                **{
+                    key: _histogram_snapshot(value.get(key) if isinstance(value, dict) else None)
+                    for key in (
+                        "transaction_ms", "statements_ms", "commit_ms",
+                        "write_lock_wait_ms", "write_lock_hold_ms",
+                    )
+                },
             }
             for name, value in list(domains.items())[:MAX_DATABASE_DOMAINS]
             if _motion_identifier(name) is not None
@@ -607,6 +612,36 @@ def _reid_snapshot(raw: object) -> dict[str, Any]:
             ] if isinstance(devices, (list, tuple)) else [],
         }
     return {"enabled": bool(raw.get("enabled")), **engines}
+
+
+def _retention_timing_snapshot(manager: Any) -> dict[str, Any]:
+    """Project numeric stages only. Missing providers or stages remain unavailable."""
+    sources = (
+        ("recording_cleanup", lambda: manager.recorder.retention.cleanup_timing, (
+            "selection_ms", "probe_ms", "ownership_ms", "recheck_ms", "identity_ms",
+            "media_ms", "index_commit_ms", "directories_ms", "snapshot_cleanup_ms",
+        )),
+        ("snapshot_rollup", lambda: manager.events.snapshot_rollup_timing, (
+            "reader_ms", "events_ms", "assets_ms", "merge_ms", "fallback_ms",
+        )),
+    )
+    result = {}
+    for name, source, stages in sources:
+        try:
+            raw = source().snapshot()
+            if not isinstance(raw, dict):
+                continue
+            entry = _numeric_fields(raw, ("attempts", "failed", "cancelled", "metric_failures"))
+            for key in ("last", "slowest"):
+                if isinstance(raw.get(key), dict):
+                    fields = ("at_epoch_seconds", "failed", "cancelled", "total_ms", *stages)
+                    entry[key] = {k: v for k, v in _numeric_fields(raw[key], fields).items() if v is not None}
+            result[name] = entry
+        except AttributeError:
+            continue  # Older or partially initialized service.
+        except Exception:
+            LOGGER.debug("retention timing unavailable for %s", name)
+    return result
 
 
 def _storage_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1042,6 +1077,7 @@ def build_runtime_status(
         )
         databases = {}
 
+    retention_timing = _retention_timing_snapshot(manager)
     tracking_config = config.detector.tracking
     active_camera_ids = [
         camera["id"] for camera in cameras if camera["tracking"]["active"]
@@ -1101,6 +1137,7 @@ def build_runtime_status(
             getattr(getattr(manager, "inference", None), "semantic_search", None),
         ),
         "storage": _storage_snapshot(raw_retention),
+        **({"retention_timing": retention_timing} if retention_timing else {}),
         "database_retention": _database_retention_snapshot(
             getattr(manager, "database_retention", None)
         ),
@@ -1121,6 +1158,11 @@ def _encode_response(response: dict[str, Any]) -> bytes:
     status = response.get("status")
     if not isinstance(status, dict):
         return encoded
+    if "retention_timing" in status:
+        # Drop only the optional timing first, without changing the shared snapshot.
+        reduced = status.copy()
+        del reduced["retention_timing"]
+        return _encode_response({**response, "status": reduced})
     databases = status.get("databases")
     key = "subsecond_transactions"
     if not isinstance(databases, dict) or key not in databases:

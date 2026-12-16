@@ -32,6 +32,53 @@ then to fixed offsets. Faces are stored in `face-captures.sqlite3` and the
 event; a recording removed by retention completes the event with nothing
 stored.
 
+### Crop recovery
+
+Face database version 2 adds an ownership record to each new capture, a
+cleanup journal and lookup indexes. Stop the service and offline seeds before
+upgrading. Back up the database, sidecars and matching crop directory together
+with the rest of the installation. Older writers reject version 2. A downgrade
+requires a coordinated restore while all writers are stopped. Preserve newer
+data first.
+
+The store reserves an exclusive filename and commits a cleanup claim before
+writing any image bytes. An abrupt stop between opening that filename and
+committing the claim can leave an empty file for review. It contains no image
+data and the worker has no authority to delete it. One transaction publishes
+the new references and queues the old ones. Removing an event queues its crops
+in the same transaction as the group and event changes. A failed unlink leaves
+the capture result and identity notifications intact.
+
+The store tries up to 32 pending files on open, after retirement and once
+per minute during enabled capture passes. It checks current references and
+the original directories, pins the file, then atomically moves it to the
+day's private `.retiring/` folder. It verifies the moved inode and payload
+before unlinking there. Both names are checked on restart. An unexpected
+replacement can remain in quarantine with a pending claim. Preserve these
+folders in coordinated backups. A partial write, a legacy path without
+identity evidence or an inode change after restore can require manual review.
+
+Keep the database directory and crop folders on one filesystem under the
+service owner, with no group or other write permission. Only the service
+and its cooperating seed writers may change this tree. Quarantine must be
+owner-only. Image requests accept direct single-link files and reject symbolic
+links, including links in parent folders. Every supported reference retains
+the indexed filename suffix. The worker additionally defers cleanup on
+observing a symlink among the first 16,384 entries of an affected day. This
+bounded check cannot discover all externally created aliases across folders.
+An independent process running as the service owner can bypass the locks.
+
+For a read-only sample on an isolated recovery copy, call
+`survng.app.face_capture.inventory.crop_inventory(connection, limit=256)`
+inside an existing read transaction on `face-captures.sqlite3`. The caller
+owns the connection and read snapshot. This counts up to
+4,096 entries including directories. It reports counts of referenced,
+pending, apparently unreferenced and unknown files. It never opens the store
+for migration or retries cleanup. On version 1 or a restored copy missing the
+lookup index, the metadata lookup also has a row limit. Treat every result
+as uncertain. An incomplete inventory or a database snapshot taken at a
+different time from the files cannot establish permission to delete anything.
+
 ### Settings
 
 Under **Admin → Detection → Faces → Face capture**. All keys are under

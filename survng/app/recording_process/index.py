@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from ..config import CameraConfig, RecordingRetentionConfig
-from ..main_database import closing_connection_factory, create_index_logged
+from ..main_database import connect_database, create_index_logged
 from ..media_storage import path_presence
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..recording_retention import RETENTION_TOTALS_INDEX
@@ -188,14 +188,7 @@ class RecordingIndexMixin:
         return self._volume_gate().verdict(path, presence=path_presence)
 
     def _index_connection(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(
-            self.index_path,
-            timeout=10,
-            factory=closing_connection_factory("recording_index"),
-        )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 10000")
-        return connection
+        return connect_database(self.index_path, "recording_index")
 
     def _init_recording_index(self) -> None:
         # Only the active writer's two newest paths can answer fragment
@@ -1982,6 +1975,11 @@ class RecordingIndexMixin:
                 self._backfill_stream_fingerprints(limit=20)
             except Exception:
                 LOGGER.exception("Recording index maintenance failed")
+            if self._prepare_motion_history is not None and not self._index_stop.is_set():
+                try:
+                    self._prepare_motion_history(self._index_stop.is_set)
+                except Exception:
+                    self._log_index_exception("motion-history", "Could not refresh motion report index")
             if self._index_stop.wait(5):
                 return
 
