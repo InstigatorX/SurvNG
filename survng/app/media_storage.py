@@ -255,6 +255,19 @@ class MediaStorageRegistry:
             if role in location.roles
         ]
 
+    def linked_roots_for(self, role: MediaStorageRole) -> tuple[tuple[Path, Path], ...]:
+        """Pair each configured symlink spelling with its resolved role directory."""
+        directory = self.ROLE_DIRECTORIES[role]
+        pairs = []
+        for location_id, location in self._locations.items():
+            if role not in location.roles:
+                continue
+            configured = Path(location.path).expanduser().absolute()
+            root = self._roots[location_id]
+            if configured != root:
+                pairs.append((configured / directory, root / directory))
+        return tuple(pairs)
+
     def roots_for(
         self,
         role: MediaStorageRole,

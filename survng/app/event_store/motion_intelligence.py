@@ -8,7 +8,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from ..incident_utils import portable_media_path, snapshot_deletion_claimed
+from ..incident_utils import portable_media_path
 
 
 class EventStoreMotionIntelligenceMixin:
@@ -92,7 +92,7 @@ class EventStoreMotionIntelligenceMixin:
                     normalized_related_event_id = int(event_id)
                     event_id = None
             if snapshot_path:
-                if snapshot_deletion_claimed(conn, self.storage_dir, snapshot_path):
+                if self._snapshot_deletion_claimed(conn, snapshot_path):
                     snapshot_path = ""
                     persisted_snapshot = ""
             for fingerprint, configuration_json in pipeline_configurations.items():

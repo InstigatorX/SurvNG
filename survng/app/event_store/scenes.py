@@ -888,6 +888,25 @@ class EventStoreSceneMixin:
             from kept f join kept l on l.object_id=f.object_id and l.outcome=f.outcome and l.latest=1
             where f.earliest=1""", (event_id,))
 
+    def _scene_snapshot_available(self, conn, path):
+        # An observation may offer its own frame, independently of the
+        # top-level event image. Check during the same write transaction.
+        return not self._snapshot_deletion_claimed(conn, path) and not conn.execute(
+            "select 1 from scene_expired_snapshots where snapshot_path=?", (path,),
+        ).fetchone()
+
+    @staticmethod
+    def _register_scene_snapshot(conn, path, camera_id, captured, row, item):
+        # A retained observation can gain its image on replay. The new
+        # reference must extend an existing asset's lifetime too.
+        size = max(0, int(item.get("snapshot_size_bytes") or row.get("snapshot_size_bytes") or 0))
+        conn.execute(
+            "insert into scene_snapshot_assets values(?,?,?,?) on conflict(snapshot_path) do update "
+            "set created_at=max(created_at,excluded.created_at),"
+            "snapshot_size_bytes=max(snapshot_size_bytes,excluded.snapshot_size_bytes)",
+            (path, camera_id, _iso(captured), size),
+        )
+
     @timed_scene_phase("scene_project_ms", "scene_project_sql_ms")
     def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True, retrospective=False):
         row = dict(row)
@@ -975,9 +994,9 @@ class EventStoreSceneMixin:
                     if prior_track or not (existing["association_locked"] or existing["label_override"]):
                         conn.execute("insert or ignore into scene_track_aliases values(?,?,?)",(episode_id,track_key,existing["object_id"]))
                 supporting=portable_media_path(self.storage_dir,str(item.get("snapshot_path") or (row.get("snapshot_path") if index is not None and item.get("snapshot_visible") is not False else "") or ""))
-                if supporting and not existing["snapshot_path"] and not conn.execute("select 1 from scene_expired_snapshots where snapshot_path=?",(supporting,)).fetchone():
+                if supporting and not existing["snapshot_path"] and self._scene_snapshot_available(conn, supporting):
                     conn.execute("update scene_observations set snapshot_path=? where id=?",(supporting,observation_id))
-                    conn.execute("insert or ignore into scene_snapshot_assets values(?,?,?,?)",(supporting,camera_id,_iso(captured),int(row.get("snapshot_size_bytes") or 0)))
+                    self._register_scene_snapshot(conn, supporting, camera_id, captured, row, item)
                     changed=True
                 continue
             previous = None
@@ -1025,12 +1044,10 @@ class EventStoreSceneMixin:
             explicit_snapshot = str(item.get("snapshot_path") or "")
             snapshot = explicit_snapshot or (str(row.get("snapshot_path") or "") if index is not None and item.get("snapshot_visible") is not False else "")
             snapshot = portable_media_path(self.storage_dir,snapshot)
-            if snapshot and conn.execute("select 1 from scene_expired_snapshots where snapshot_path=?",(snapshot,)).fetchone():
+            if snapshot and not self._scene_snapshot_available(conn, snapshot):
                 snapshot = ""
             if snapshot:
-                conn.execute("insert into scene_snapshot_assets values(?,?,?,?) on conflict(snapshot_path) do update "
-                             "set created_at=max(created_at,excluded.created_at),snapshot_size_bytes=max(snapshot_size_bytes,excluded.snapshot_size_bytes)",
-                             (snapshot,camera_id,_iso(captured),int(row.get("snapshot_size_bytes") or 0)))
+                self._register_scene_snapshot(conn, snapshot, camera_id, captured, row, item)
             recording = self._recordings.portable(item.get("recording_path") or row.get("recording_path"))
             # Only a matched presentation box knows the final live role.
             # Shadow mode records no suppression decision. Keep this hint
