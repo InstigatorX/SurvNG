@@ -89,7 +89,10 @@ For main read-modify-write work, start with `BEGIN IMMEDIATE` to reserve
 the writer before reading. A deferred snapshot or an unfinished cursor
 can hold SQLite resources needed by another writer. An attempt to write
 from that state fails immediately if the process writer is already taken.
-Close retained cursors after iteration. Roll back and retry the whole
+Close retained cursors after iteration. Connection close also finalizes
+unfinished readers so a retained exception cannot pin the WAL. Use SQL
+for BLOB access. The main connection rejects incremental BLOB handles
+because they bypass ownership tracking. Roll back and retry the whole
 operation on a fresh snapshot if retrying is safe. A failed commit can
 leave the transaction open, so the owner retains the writer until the
 transaction ends or the connection closes.

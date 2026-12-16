@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import threading
 import time
@@ -344,6 +345,53 @@ def test_cte_executemany_rolls_back_all_rows(database):
         conn.rollback()
         _assert_free_from_other_thread(lock)
         assert conn.execute("select * from t").fetchall() == []
+
+
+@pytest.mark.parametrize("readonly", [False, True])
+def test_main_rejects_untracked_incremental_blob_handles(database, readonly):
+    connect, lock = database
+    with connect() as db:
+        db.execute("insert into t values (zeroblob(2))")
+        db.commit()
+        with pytest.raises(sqlite3.NotSupportedError, match="incremental BLOB"):
+            db.blobopen("t", "value", 1, readonly=readonly)
+        assert not db.in_transaction
+        _assert_free_from_other_thread(lock)
+        db.execute("update t set value = ?", (b"xy",))
+    with connect() as db:
+        assert db.execute("select value from t").fetchone() == (b"xy",)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_cancelled_partial_reader_releases_wal_with_traceback_retained(database, tmp_path, explicit):
+    connect, _ = database
+    with closing(sqlite3.connect(tmp_path / "survng.sqlite3")) as observer:
+        assert observer.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+        with observer:
+            observer.execute("insert into t values (1), (2), (3)")
+        observer.execute("pragma wal_checkpoint(passive)").fetchone()
+
+        def read_then_cancel():
+            with connect() as db:
+                if explicit:
+                    db.execute("begin")
+                cursor = db.execute("select value from t order by rowid")
+                reverse = db.execute("select value from t order by rowid desc")
+                assert next(cursor) == (1,)
+                assert reverse.fetchmany(1) == [(3,)]
+                with connect() as writer:
+                    writer.execute("insert into t values (4)")
+                _, frames, done = observer.execute("pragma wal_checkpoint(passive)").fetchone()
+                assert done < frames
+                raise asyncio.CancelledError
+
+        with pytest.raises(asyncio.CancelledError) as retained:
+            read_then_cancel()
+        # The traceback still owns the unconsumed cursor in the cancelled
+        # frame. WAL progress must not depend on collecting that frame.
+        assert retained.value.__traceback__ is not None
+        status, frames, done = observer.execute("pragma wal_checkpoint(passive)").fetchone()
+        assert status == 0 and done == frames > 0
 
 
 @pytest.mark.parametrize("reader", ["transaction", "cursor"])
