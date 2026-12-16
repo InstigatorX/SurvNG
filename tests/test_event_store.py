@@ -2402,6 +2402,89 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(store._qualification_from_objects(rows[-1]), {"mode": "camera"})
             self.assertIsNone(store._qualification_from_objects(rows[0]))
 
+    def test_motion_effectiveness_preserves_qualification_keys_and_truthiness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            rows = [
+                # Duplicate keys use the final value. Numeric zero is not JSON false.
+                '[{"status":"motion_qualification","motion_qualification":'
+                '{"mode":"old","mode":"cam","trigger_source":"VISUAL_BACKUP","borderline_candidate":"false"}},'
+                '{"label":"car","incident_eligible":false,"incident_eligible":0}]',
+                # A status row may itself carry a label. Nested labels are irrelevant.
+                r'[{"status":"motion_qualification","motion_qualific\u0061tion":'
+                r'{"mode":"cam","trigger_source":"speech"}},{"status":"tracking","label":1}]',
+                '[{"status":"motion_qualification","motion_qualification":{"mode":"cam",'
+                '"trigger_source":"visual_backup","nested":{"label":"car"}}},{"label":"car","incident_eligible":false}]',
+                # A nonempty qualification with no recognized keys still wins.
+                '[{"status":"motion_qualification","motion_qualification":{"other":0}},'
+                '{"status":"motion_qualification","motion_qualification":{"mode":"later"}}]',
+                '[{"status":"motion_qualification","motion_qualification":{"mode":"bad"}}]trailing',
+            ]
+            with store._connect() as db:
+                db.executemany(
+                    "insert into events(camera_id,kind,created_at,objects_json) values ('gate','motion','2099',?)",
+                    [(raw,) for raw in rows],
+                )
+            modes = store.motion_effectiveness()["by_camera"]["gate"]
+            self.assertEqual(set(modes), {"cam", "unknown"})
+            self.assertEqual(modes["unknown"]["allowed_events"], 1)
+            summary = modes["cam"]
+            self.assertEqual(summary["allowed_events"], 3)
+            self.assertEqual(summary["object_events"], 2)
+            self.assertEqual(summary["ema_object_events"], 1)
+            self.assertEqual(summary["speech_object_events"], 1)
+            self.assertEqual(summary["visual_backup_attempts"], 1)
+            self.assertEqual(summary["visual_backup_objects"], 0)
+            self.assertEqual(summary["borderline_rescued"], 1)
+
+    def test_motion_effectiveness_preserves_top_level_audit_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            with store._connect() as db:
+                linked = db.execute("insert into events(camera_id,kind,created_at) values ('gate','motion','2099')").lastrowid
+                db.executemany(
+                    "insert into motion_audits(camera_id,created_at,mode,sensitivity,score,threshold,reason,"
+                    "event_id,object_detected,features_json) values ('gate','2099','cam','balanced',0,0,'',?,?,?)",
+                    [
+                        (None, None, '{"nested":{"suppression_verification":true,"depth_attribution":{}}}'),
+                        (None, 0, r'{"suppression_verification":false,"suppression_verific\u0061tion":"false"}'),
+                        (None, None, '{"suppression_verification":true,"depth_attribution":{}'),
+                        (None, None, '{"depth_attribution":"{}","suppression_verification":false}'),
+                        # A linked audit contributes depth, never a second decision or suppression check.
+                        (linked, 1, r'{"suppression_verification":true,"depth_attribut\u0069on":{'
+                         '"evaluated_count":0,"valid_depth_count":null,"near_depth_count":-2,'
+                         '"would_admit_count":"7","alignment_reliable_count":2.75,"stable_geometry_count":9007199254740993,'
+                         '"objects":[{"evaluated":true,"valid_depth":"false","spatial_match":1},null]}}'),
+                    ],
+                )
+            report = store.motion_effectiveness()["by_camera"]
+            self.assertEqual(store.motion_effectiveness(camera_id="gate")["by_camera"], report)
+            summary = report["gate"]["cam"]
+            self.assertEqual(summary["visual_filtered"], 4)
+            self.assertEqual(summary["unreviewed_visual_filters"], 3)
+            self.assertEqual(summary["suppression_verification_checks"], 1)
+            self.assertEqual(summary["depth_shadow"], {
+                "decisions": 1, "objects_evaluated": 0, "valid_depth": 1, "near_depth": 0, "would_admit": 7,
+                "alignment_reliable": 2, "spatial_match": 1, "stable_geometry": 9007199254740993,
+                "correlation_accepted": 1, "correlation_rejected": 0,
+            })
+
+    def test_motion_effectiveness_counts_legacy_non_mapping_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            rows = ['[]', 'null', '12', 'true', '"suppression_verification"', '[{"depth_attribution":{}}]']
+            with store._connect() as db:
+                db.executemany(
+                    "insert into motion_audits(camera_id,created_at,mode,sensitivity,score,threshold,reason,"
+                    "features_json) values ('gate','2099','cam','balanced',0,0,'',?)",
+                    [(raw,) for raw in rows],
+                )
+            summary = store.motion_effectiveness()["by_camera"]["gate"]["cam"]
+            self.assertEqual(summary["visual_filtered"], len(rows))
+            self.assertEqual(summary["unreviewed_visual_filters"], len(rows))
+            self.assertEqual(summary["suppression_verification_checks"], 0)
+            self.assertEqual(summary["depth_shadow"]["decisions"], 0)
+
     def test_motion_effectiveness_counts_visual_filters_and_rescues(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))

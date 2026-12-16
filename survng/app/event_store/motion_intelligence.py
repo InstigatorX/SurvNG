@@ -27,6 +27,24 @@ def _motion_qualification(objects: Any) -> dict[str, Any] | None:
     )
 
 
+def _report_features(raw: str, *, check_suppression: bool) -> dict[str, Any]:
+    """Skip unrelated pipeline telemetry without interpreting substrings as decisions."""
+    # Both keys contain only ASCII letters and underscores, so the only
+    # alternative JSON spelling includes a Unicode escape. Let the decoder
+    # handle all possible matches, including nested and duplicate keys.
+    if (
+        '"depth_attribution"' not in raw
+        and (not check_suppression or '"suppression_verification"' not in raw)
+        and "\\u" not in raw
+    ):
+        return {}
+    try:
+        features = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return features if isinstance(features, dict) else {}
+
+
 class EventStoreMotionIntelligenceMixin:
     @staticmethod
     def _result_json_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -672,30 +690,13 @@ class EventStoreMotionIntelligenceMixin:
         # Leave both time ranges indexable for site-wide and per-camera panels.
         camera_filter = " and camera_id = ?" if camera_id else ""
         bounds = (since, camera_id) if camera_id else (since,)
-        with self._connect() as conn:
-            event_rows = conn.execute(
-                f"""
-                select camera_id, objects_json
-                from events
-                where kind = 'motion' and created_at >= ?{camera_filter}
-                  and objects_json like '%motion_qualification%'
-                """,
-                bounds,
-            ).fetchall()
-            audit_rows = conn.execute(
-                f"""
-                select camera_id, mode, reason, event_id, object_detected,
-                       trigger_count, features_json, category
-                from motion_audits
-                where created_at >= ?{camera_filter}
-                """,
-                bounds,
-            ).fetchall()
-
         summaries: dict[tuple[str, str], dict[str, Any]] = {}
 
         def summary_for(camera_id: str, mode: str) -> dict[str, Any]:
-            return summaries.setdefault((camera_id, mode), {
+            key = (camera_id, mode)
+            if key in summaries:
+                return summaries[key]
+            summaries[key] = {
                 "allowed_events": 0,
                 "object_events": 0,
                 "no_object_events": 0,
@@ -729,16 +730,17 @@ class EventStoreMotionIntelligenceMixin:
                     "correlation_accepted": 0,
                     "correlation_rejected": 0,
                 },
-            })
+            }
+            return summaries[key]
 
-        for row in event_rows:
+        def add_event(row: sqlite3.Row) -> None:
             try:
                 objects = json.loads(str(row["objects_json"] or "[]"))
             except (json.JSONDecodeError, TypeError):
-                continue
+                return
             qualification = _motion_qualification(objects)
             if not qualification:
-                continue
+                return
             mode = str(qualification.get("mode") or "unknown")
             summary = summary_for(str(row["camera_id"]), mode)
             object_detected = any(
@@ -775,16 +777,14 @@ class EventStoreMotionIntelligenceMixin:
                 bool(qualification.get("suppression_verification_rescued"))
             )
 
-        for row in audit_rows:
-            try:
-                features = json.loads(str(row["features_json"] or "{}"))
-            except (json.JSONDecodeError, TypeError):
-                features = {}
-            depth_attribution = (
-                features.get("depth_attribution")
-                if isinstance(features, dict)
-                else None
+        def add_audit(row: sqlite3.Row) -> None:
+            linked = row["event_id"] is not None
+            category = str(row["category"] or "qualification")
+            features = _report_features(
+                str(row["features_json"] or ""),
+                check_suppression=not linked and category not in {"visual_backup", "active_followup"},
             )
+            depth_attribution = features.get("depth_attribution")
             if isinstance(depth_attribution, dict):
                 summary = summary_for(
                     str(row["camera_id"]), str(row["mode"] or "unknown")
@@ -818,18 +818,17 @@ class EventStoreMotionIntelligenceMixin:
                                 if isinstance(item, dict)
                             )
                     depth_shadow[field] += max(0, int(value or 0))
-            if row["event_id"] is not None:
-                continue
+            if linked:
+                return
             summary = summary_for(str(row["camera_id"]), str(row["mode"] or "unknown"))
-            category = str(row["category"] or "qualification")
             if category == "visual_backup":
                 visual_reason = str(row["reason"] or "")
                 if visual_reason == "startup_not_ready":
                     summary["visual_backup_not_ready"] += 1
-                    continue
+                    return
                 if visual_reason == "visual_backup_below_threshold":
                     summary["visual_backup_below_threshold"] += 1
-                    continue
+                    return
                 summary["visual_backup_attempts"] += 1
                 if row["object_detected"] is None:
                     summary["visual_backup_incomplete"] += 1
@@ -837,7 +836,7 @@ class EventStoreMotionIntelligenceMixin:
                     summary["visual_backup_objects"] += 1
                 else:
                     summary["visual_backup_no_object"] += 1
-                continue
+                return
             if category == "active_followup":
                 summary["active_followup_attempts"] += 1
                 if row["object_detected"] is None:
@@ -846,7 +845,7 @@ class EventStoreMotionIntelligenceMixin:
                     summary["active_followup_objects"] += 1
                 else:
                     summary["active_followup_no_object"] += 1
-                continue
+                return
             summary["visual_filtered"] += 1
             summary["suppression_verification_checks"] += int(
                 bool(features.get("suppression_verification"))
@@ -854,6 +853,30 @@ class EventStoreMotionIntelligenceMixin:
             summary["unreviewed_visual_filters"] += int(
                 row["object_detected"] is None
             )
+
+        # Stream each time range in one statement. Release the event reader
+        # before opening the audit reader and retain only the summary buckets.
+        with self._connect() as conn:
+            for row in conn.execute(
+                f"""
+                select camera_id, objects_json
+                from events
+                where kind = 'motion' and created_at >= ?{camera_filter}
+                  and objects_json like '%motion_qualification%'
+                """,
+                bounds,
+            ):
+                add_event(row)
+        with self._connect() as conn:
+            for row in conn.execute(
+                f"""
+                select camera_id, mode, reason, event_id, object_detected, features_json, category
+                from motion_audits
+                where created_at >= ?{camera_filter}
+                """,
+                bounds,
+            ):
+                add_audit(row)
 
         by_camera: dict[str, dict[str, dict[str, Any]]] = {}
         for (camera_id, mode), summary in summaries.items():
