@@ -94,6 +94,13 @@ volume root or damaged change trigger stops initialization. Preserve that file
 for investigation. Restore from a known consistent set or rehearse a specific
 repair on a private copy. Do not drop constraints to bypass a failed check.
 
+Retention uses event, episode, candidate and decision links to decide which
+samples it may remove. A missing link table in a restored store must never
+be bootstrapped as an empty one. The schema check verifies the keys, column
+order for positional writes and required foreign keys. It cannot detect rows
+already lost from an otherwise valid table. Restore all linked tables from
+the same recovery point and verify retained samples before enabling writers.
+
 For an actual recovery, stop all writers, drain final recording work and
 identify the exact running revision and configuration. Capture both database
 trees with their sidecars, identities, volume witnesses and matching snapshots

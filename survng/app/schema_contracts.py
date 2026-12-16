@@ -64,9 +64,18 @@ _TABLES = {
             "observation_id classifier_id", "observation_id class_key embedding_created_at model_fingerprint "
             "preprocessing_fingerprint scored_at hint_class", "classifier_id classifier_revision", "hint_score",
         ),
-        "scene_activity_decisions": Table("id", "id reason sample_ids_json", "", "created_at"),
+        "scene_activity_decisions": Table("id", "id camera_id sample_ids_json verdict reason policy_version evidence_json",
+                                          "", "activity_epoch created_at"),
+        "scene_activity_admissions": Table("decision_id", "decision_id episode_id", "event_id", "created_at"),
+        "scene_event_establishment": Table("event_id", "decision_id", "event_id", rowid=True),
+        "scene_candidate_jobs": Table("id", "id camera_id state seed_sample_ids_json decision_id", "", "updated_at"),
+        "scene_candidate_admissions": Table("candidate_id generation", "candidate_id decision_id", "generation event_id"),
+        "scene_candidate_seeds": Table("sample_id", "sample_id candidate_id"),
+        "acquired_sample_events": Table("sample_id event_id", "sample_id", "event_id"),
+        "acquired_sample_episodes": Table("sample_id episode_id", "sample_id episode_id"),
         "scene_decision_samples": Table("decision_id sample_id", "decision_id sample_id"),
-        "acquired_samples": Table("id", "id camera_id status snapshot_path recording_path", "", "captured_epoch"),
+        "acquired_samples": Table("id", "id camera_id source status metadata_json snapshot_path recording_path",
+                                  "", "captured_epoch created_at"),
         "acquired_sample_observations": Table("sample_id observation_id", "sample_id observation_id"),
         "scene_analysis_jobs": Table("episode_id", "episode_id", "attempts", "end_epoch"),
         "semantic_media_failures": Table(
@@ -126,6 +135,28 @@ _TABLES = {
 }
 
 
+# The acquisition and admission writers use positional INSERTs. Retention
+# treats missing references as permission to expire a sample or a decision.
+_POSITIONAL_LINKS: dict[str, tuple[str, dict[str, str]]] = {
+    "scene_activity_decisions": ("id camera_id sample_ids_json verdict activity_epoch reason policy_version "
+                                 "evidence_json created_at", {}),
+    "acquired_samples": ("id camera_id captured_epoch source status metadata_json snapshot_path recording_path created_at",
+                         {}),
+    "acquired_observations": ("id camera_id captured_epoch payload_json snapshot_path recording_path", {}),
+    "acquired_sample_observations": ("sample_id observation_id",
+                                     {"sample_id": "acquired_samples", "observation_id": "acquired_observations"}),
+    "acquired_sample_events": ("sample_id event_id", {"sample_id": "acquired_samples"}),
+    "acquired_sample_episodes": ("sample_id episode_id", {"sample_id": "acquired_samples", "episode_id": "scene_episodes"}),
+    "scene_candidate_seeds": ("sample_id candidate_id",
+                              {"sample_id": "acquired_samples", "candidate_id": "scene_candidate_jobs"}),
+    "scene_activity_admissions": ("decision_id event_id episode_id created_at", {"decision_id": "scene_activity_decisions"}),
+    "scene_candidate_admissions": ("candidate_id generation decision_id event_id",
+                                   {"candidate_id": "scene_candidate_jobs", "decision_id": "scene_activity_decisions",
+                                    "event_id": "events"}),
+    "scene_event_establishment": ("event_id decision_id", {"event_id": "events", "decision_id": "scene_activity_decisions"}),
+}
+
+
 def _affinity(declaration: str) -> str:
     declared = declaration.upper()
     if "INT" in declared:
@@ -179,20 +210,41 @@ def _validate_table(conn: sqlite3.Connection, table: str, spec: Table, sql: str)
         if not index[2] or index[1].lower() in named:
             continue
         columns_in_key = _index_key(conn, index[1], ordered=False)
-        if index[4] or columns_in_key is None or columns_in_key not in required:
+        if columns_in_key is not None and columns_in_key in required and not index[4]:
+            found.add(columns_in_key)
+        elif columns_in_key is None or not any(set(k) <= set(columns_in_key) for k in required):
+            # A binary superkey of an independently verified key cannot
+            # conflict with a second owner. It cannot replace that key either.
             raise SchemaMigrationError(f"incompatible {table} unique key")
-        found.add(columns_in_key)
     if (spec.rowid and not rowid) or required != found:
         raise SchemaMigrationError(f"incompatible {table} key {spec.key}")
-    if table == "recordings":
-        # Both validation and the revision triggers bind the implicit rowid.
+    if table in {"recordings", "scene_activity_decisions"}:
+        # Both retention pagination and the recording revision triggers
+        # bind the implicit rowid.
         without_rowid = conn.execute(
-            "select wr from pragma_table_list where schema='main' and name='recordings'"
+            "select wr from pragma_table_list where schema='main' and name=? collate nocase", (table,),
         ).fetchone()[0]
         if without_rowid or "rowid" in columns:
-            raise SchemaMigrationError("incompatible recordings row identity")
-    if table in {"recordings", "volume_identity", "media_deletion_claims", "scene_decision_samples",
-                 "scene_activity_decisions", "acquired_samples", "media_exports"}:
+            raise SchemaMigrationError(f"incompatible {table} row identity")
+    if table in _POSITIONAL_LINKS:
+        fields, targets = _POSITIONAL_LINKS[table]
+        if [name for name, col in columns.items() if not col[6]] != fields.split():
+            raise SchemaMigrationError(f"incompatible {table} field order")
+        # A missing restrictive FK allows a decision to disappear between
+        # retention's initial reference scan and the deleting transaction.
+        foreign = sorted(
+            (r[3].lower(), r[2].lower(), (r[4] or "id").lower(), r[5], r[6])
+            for r in conn.execute(f"pragma main.foreign_key_list({table})")
+        )
+        expected = sorted((key, owner, "id", "NO ACTION", "CASCADE" if key == "event_id"
+                           and table == "scene_event_establishment" else "NO ACTION")
+                          for key, owner in targets.items())
+        if foreign != expected:
+            raise SchemaMigrationError(f"incompatible {table} references")
+    if table in _POSITIONAL_LINKS or table in {
+        "recordings", "volume_identity", "media_deletion_claims", "scene_decision_samples",
+        "scene_candidate_jobs", "media_exports",
+    }:
         # An explicit BINARY index can mask a column declared NOCASE. A path
         # comparison can then remove multiple rows with differently cased names.
         tokens = _tokens(sql)
@@ -227,9 +279,20 @@ def validate_decision_links(conn: sqlite3.Connection, version: int) -> None:
     if not version:
         # A fresh bootstrap can have stopped halfway through its DDL. Only
         # let it finish missing objects if there are no decisions to protect.
-        exists = conn.execute("select 1 from main.sqlite_schema where type='table' "
-                              "and name='scene_activity_decisions' collate nocase").fetchone()
-        if not exists or not conn.execute("select 1 from main.scene_activity_decisions limit 1").fetchone():
+        tables = {r[0] for r in conn.execute("select lower(name) from main.sqlite_schema where type='table'")}
+        for source, links in (
+            ("acquired_samples", ("scene_decision_samples", "acquired_sample_events", "acquired_sample_episodes",
+                                  "acquired_sample_observations", "scene_candidate_seeds")),
+            ("scene_candidate_jobs", ("scene_candidate_admissions", "scene_candidate_seeds")),
+            ("scene_activity_decisions", ("scene_activity_admissions", "scene_candidate_admissions",
+                                          "scene_event_establishment", "scene_candidate_jobs")),
+        ):
+            if source in tables and conn.execute(f"select 1 from main.{source} limit 1").fetchone():
+                for link in links:
+                    if link not in tables:
+                        raise SchemaMigrationError(f"main: missing table {link}")
+        if ("scene_activity_decisions" not in tables
+                or not conn.execute("select 1 from main.scene_activity_decisions limit 1").fetchone()):
             return
     # The triggers write positional values. Validate physical order, nullability
     # and cascade semantics in addition to the two-column conflict key.

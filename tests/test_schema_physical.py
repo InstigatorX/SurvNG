@@ -406,3 +406,57 @@ def test_replacement_constraint_cannot_discard_transcripts(tmp_path):
         SpeechStore(tmp_path)
     with store._connect() as conn:
         assert history(conn) == before
+
+
+@pytest.mark.parametrize("table", [
+    "acquired_sample_events", "acquired_sample_episodes", "scene_candidate_seeds",
+    "scene_candidate_admissions", "scene_activity_admissions", "scene_event_establishment", "scene_candidate_jobs",
+])
+def test_missing_retention_links_cannot_be_recreated_empty_on_restore(tmp_path, table):
+    owner = EventStore(tmp_path)
+    with owner._connect() as conn:
+        conn.execute("insert into acquired_samples values('s','test',1,'recorded','complete','{}','','',1)")
+        conn.execute("""insert into scene_candidate_jobs
+                     (id,camera_id,start_epoch,end_epoch,seed_sample_ids_json,deadline_epoch,
+                      available_at_epoch,state,created_at,updated_at)
+                     values('j','test',1,1,'["s"]',9,1,'pending',1,1)""")
+        if table != "scene_candidate_jobs":
+            conn.execute("insert into scene_candidate_seeds values('s','j')")
+        conn.execute(f"drop table {table}")
+        before = history(conn)
+    with pytest.raises(SchemaMigrationError, match=table):
+        EventStore(tmp_path)
+    with owner._connect() as conn:
+        assert not conn.execute("select 1 from sqlite_schema where name=?", (table,)).fetchone()
+        assert history(conn) == before
+        assert conn.execute("select id from acquired_samples where id='s'").fetchone()
+
+
+@pytest.mark.parametrize("definition", [
+    "event_id integer not null, sample_id text not null references acquired_samples(id), primary key(sample_id,event_id)",
+    "sample_id text not null, event_id integer not null, primary key(sample_id,event_id)",
+    "sample_id text not null references acquired_samples(id), event_id integer not null, primary key(event_id,sample_id)",
+])
+def test_invalid_positional_sample_link_is_never_accepted(tmp_path, definition):
+    owner = EventStore(tmp_path)
+    with owner._connect() as conn:
+        conn.execute("drop table acquired_sample_events")
+        conn.execute(f"create table acquired_sample_events({definition})")
+        with pytest.raises(SchemaMigrationError, match="acquired_sample_events"):
+            preflight_schema(conn, "main")
+
+
+def test_retention_decisions_need_an_implicit_rowid(tmp_path):
+    owner = EventStore(tmp_path)
+    with owner._connect() as conn:
+        conn.execute("alter table scene_activity_decisions add column rowid integer")
+        with pytest.raises(SchemaMigrationError, match="scene_activity_decisions"):
+            preflight_schema(conn, "main")
+
+
+def test_redundant_binary_unique_key_does_not_change_volume_ownership():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("create table volume_identity(root text primary key,token text,external integer,"
+                     "history_verified integer,unique(root,token))")
+        migrate_schema(conn, "volume_identity")
+        assert preflight_schema(conn, "volume_identity") == len(MIGRATIONS["volume_identity"])
