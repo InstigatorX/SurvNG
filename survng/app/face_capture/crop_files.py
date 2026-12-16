@@ -17,9 +17,10 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import cache
+from io import BufferedReader
 from itertools import islice
 from pathlib import Path
-from typing import BinaryIO, NamedTuple
+from typing import NamedTuple
 
 from .crop_schema import referenced
 
@@ -208,7 +209,7 @@ def _leaf(parent: int, name: str) -> os.stat_result | None:
         return None
 
 
-def _matches(path: str, claim: _Witness, source: BinaryIO, *, moved: bool) -> bool:
+def _matches(path: str, claim: _Witness, source: BufferedReader, *, moved: bool) -> bool:
     """Check a pinned file, accounting for the ctime change on rename."""
     info = os.fstat(source.fileno())
     if not _single_file(info) or not _owned(info):
