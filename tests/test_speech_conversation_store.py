@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from survng.app.main_database import ClosingDatabaseConnection
-from survng.app.schema_migrations import SchemaMigrationError
+from survng.app.schema_migrations import MIGRATIONS, SchemaMigrationError
 from survng.app.speech.store import SpeechStore
 
 
@@ -143,7 +143,7 @@ def test_schema_migration_preserves_legacy_transcripts(tmp_path: Path) -> None:
                 ended_at real not null,
                 peak_probability real not null default 0,
                 status text not null,
-                text text not null default '',
+                text text collate nocase not null default '',
                 language text not null default '',
                 score real,
                 model text not null default '',
@@ -170,8 +170,41 @@ def test_schema_migration_preserves_legacy_transcripts(tmp_path: Path) -> None:
     assert store.get(segment["id"]) == segment
 
     assert store.list_segments(query="Original") == [segment]
+    if store.fts_enabled:
+        with store._connect() as conn:
+            # Measure a no-op before FTS has pending writes to flush.
+            before = conn.total_changes
+            conn.execute("update speech_segments set text=text, updated_at=99")
+            assert conn.total_changes == before + 1
+            # A non-binary source collation may consider different text equal.
+            before = conn.total_changes
+            conn.execute("update speech_segments set text='ORIGINAL transcript'")
+            assert conn.total_changes > before + 1
     assert store.expire_content([segment["id"]]) == 1
     assert store.list_segments(query="Original") == []
+
+
+@pytest.mark.parametrize("alias", ["id", "rowid", "_rowid_", "oid"])
+def test_fts_follows_rowid_changes_before_expiry(tmp_path, alias):
+    store = SpeechStore(tmp_path)
+    if not store.fts_enabled:
+        pytest.skip("Requires FTS5")
+    first = _chunk(store, "one", 0, text="Needle", final=True)
+    moved = first + 100
+    with store._connect() as conn:
+        conn.execute(f"update speech_segments set {alias}=? where id=?", (moved, first))
+    assert store.list_segments(query="Needle", view="transcript") == [store.get(moved)]
+    with store._connect() as conn:
+        conn.execute("insert into speech_segments_fts(speech_segments_fts,rank) values('integrity-check',1)")
+    assert store.expire_content([moved]) == 1
+    assert not store.list_segments(query="Needle", view="transcript")
+
+
+def _text_only_update_trigger(conn):
+    conn.execute("drop trigger speech_segments_au")
+    conn.execute(next(
+        sql for sql in MIGRATIONS["speech"][1].sql if sql.startswith("create trigger speech_segments_au")
+    ))
 
 
 def _previous_store(tmp_path: Path) -> SpeechStore:
@@ -181,6 +214,7 @@ def _previous_store(tmp_path: Path) -> SpeechStore:
     _chunk(store, "old", 0, text="Existing transcript", final=True)
     with store._connect() as conn:
         # A v1 ledger with triggers but no postings for the external content.
+        _text_only_update_trigger(conn)
         conn.execute("delete from schema_migrations where version > 1")
         conn.execute("pragma user_version=1")
         conn.execute("insert into speech_segments_fts(speech_segments_fts) values('delete-all')")
@@ -208,9 +242,34 @@ def test_fts_repair_and_restart(tmp_path: Path, monkeypatch) -> None:
     statements.clear()
     store = SpeechStore(tmp_path)
     assert not any("'rebuild'" in sql for sql in statements)
+    assert not any("drop trigger" in sql.lower() for sql in statements)
     assert any("'integrity-check'" in sql for sql in statements)
     assert store.delete_segments([hit["id"]]) == 1
     assert store.list_segments(view="conversation", query="Existing") == []
+
+
+def test_upgrade_original_v2_update_trigger_preserves_receipt_and_postings(tmp_path, monkeypatch):
+    store = SpeechStore(tmp_path)
+    if not store.fts_enabled:
+        pytest.skip("Requires FTS5")
+    first = _chunk(store, "one", 0, text="Needle", final=True)
+    with store._connect() as conn:
+        history = conn.execute("select * from schema_migrations order by version").fetchall()
+        assert history[1][3] == "7550c057812a53600df55797e7eb53175284b425e032498c4b35ddfa957b7a0f"
+        _text_only_update_trigger(conn)
+    original = ClosingDatabaseConnection.execute
+
+    def no_rebuild(conn, sql, parameters=()):
+        assert "'rebuild'" not in sql
+        return original(conn, sql, parameters)
+
+    monkeypatch.setattr(ClosingDatabaseConnection, "execute", no_rebuild)
+    store = SpeechStore(tmp_path)
+    with store._connect() as conn:
+        assert conn.execute("select * from schema_migrations order by version").fetchall() == history
+        conn.execute("update speech_segments set rowid=rowid+1")
+    assert store.list_segments(query="Needle", view="transcript") == [store.get(first + 1)]
+    assert store.delete_segments([first + 1]) == 1
 
 
 @pytest.mark.parametrize("damage", [
@@ -227,17 +286,23 @@ def test_repair_damaged_fts_after_adoption(tmp_path: Path, damage: str) -> None:
         conn.execute(damage)
     store = SpeechStore(tmp_path)
     assert store.list_segments(query="Needle", view="transcript")[0]["id"] == segment
-    assert store.expire_content([segment]) == 1
+    with store._connect() as conn:
+        conn.execute("update speech_segments set oid=oid+1")
+    assert store.list_segments(query="Needle", view="transcript") == [store.get(segment + 1)]
+    assert store.expire_content([segment + 1]) == 1
     assert store.list_segments(view="transcript", query="Needle") == []
 
 
-def test_interrupted_fts_rebuild_is_never_stamped(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("fail_after", ["'rebuild'", "when old.id"])
+def test_interrupted_fts_rebuild_is_never_stamped(tmp_path: Path, monkeypatch, fail_after) -> None:
     store = _previous_store(tmp_path)
+    with store._connect() as conn:
+        previous = conn.execute("select sql from sqlite_schema where name='speech_segments_au'").fetchone()[0]
     original = ClosingDatabaseConnection.execute
 
     def interrupted(conn, sql, parameters=()):
         cursor = original(conn, sql, parameters)
-        if "'rebuild'" in sql:
+        if fail_after in sql:
             raise sqlite3.OperationalError("interrupted")
         return cursor
 
@@ -248,6 +313,7 @@ def test_interrupted_fts_rebuild_is_never_stamped(tmp_path: Path, monkeypatch) -
     with store._connect() as conn:
         assert conn.execute("pragma user_version").fetchone()[0] == 1
         assert conn.execute("select count(*) from schema_migrations").fetchone()[0] == 1
+        assert conn.execute("select sql from sqlite_schema where name='speech_segments_au'").fetchone()[0] == previous
     assert store.list_segments(view="conversation", query="Existing") == []
     assert SpeechStore(tmp_path).list_segments(view="conversation", query="Existing")
 
