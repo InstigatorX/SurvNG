@@ -676,14 +676,22 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
         return timings, self._slowest_statement_site
 
     def set_write_lock(self, write_lock: threading.RLock) -> None:
+        if self._write_lock is None:
+            self._readers = WeakSet()
         self._write_lock = write_lock
-        self._readers = WeakSet()
         self.set_authorizer(self._authorize)
 
     def cursor(self, factory: Any = None) -> Any:
         if factory is not None and factory is not sqlite3.Cursor and not issubclass(factory, _MainCursor):
             raise TypeError("main database cursors must preserve writer ownership")
         return super().cursor(_MainCursor if factory in (None, sqlite3.Cursor) else factory)
+
+    def blobopen(
+        self, table: str, column: str, row: int, /, *, readonly: bool = False, name: str = "main",
+    ) -> sqlite3.Blob:
+        # Incremental writes bypass the authorizer and UPDATE triggers.
+        # Even a read handle could pin a snapshot outside our cursor tracking.
+        raise sqlite3.NotSupportedError("use SQL for main database BLOBs instead of incremental BLOB handles")
 
     def _authorize(
         self, action: int, name: str | None, argument: str | None,
@@ -786,8 +794,16 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             self._release_write_lock()
 
     def close(self) -> None:
-        super().close()
-        self._release_write_lock(closed=True)
+        try:
+            # sqlite3_close_v2 can defer releasing a read snapshot until its
+            # statement dies. A cancelled task's traceback can retain that
+            # statement indefinitely. Closing each cursor mutates the set.
+            if self._write_lock is not None and self._readers:
+                for cursor in tuple(self._readers):
+                    cursor.close()
+        finally:
+            super().close()
+            self._release_write_lock(closed=True)
 
 
 _TIMEOUTS = {
