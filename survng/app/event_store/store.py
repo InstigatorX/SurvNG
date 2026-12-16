@@ -30,7 +30,7 @@ from .recording_links import RecordingLinks
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..object_motion import tracking_motion_promotions
 from ..schema_bootstrap import schema_bootstrap
-from ..schema_migrations import MEDIA_FAILURE_TABLE, migrate_schema, repair_classifier_hints
+from ..schema_migrations import MEDIA_FAILURE_TABLE, migrate_schema
 from ..stationary_policy import policy_person_suppression
 from ..perf_samples import SlowSiteTable, TimedLock
 from .best_cover import EventStoreBestCoverMixin
@@ -541,7 +541,6 @@ class EventStore(
         with self._connect() as conn:
             conn.execute(MEDIA_FAILURE_TABLE)
             migrate_schema(conn, "main")
-            repair_classifier_hints(conn)
             for table in _RECORDING_TABLES:
                 index = f"{table}_recording_aliases"
                 create_index_logged(
