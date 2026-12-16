@@ -2343,6 +2343,65 @@ class EventStoreTest(unittest.TestCase):
                 "wait_seconds_average": 1.667, "wait_seconds_max": 3.0,
             }])
 
+    def test_motion_effectiveness_matches_only_the_selected_camera(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            camera = "entry + '&%_/side"
+            now = "2099-07-27T12:00:00+00:00"
+            qualification = {
+                "status": "motion_qualification",
+                "motion_qualification": {"mode": "adaptive"},
+            }
+            for name in (camera, "entry + '&%_/side-2"):
+                store.add_event(name, "motion", created_at=now, objects_json=json.dumps([qualification]))
+                store.add_motion_audit(
+                    camera_id=name, snapshot_path="", created_at=now, mode="camera",
+                    sensitivity="balanced", score=0.4, threshold=0.48, reason="micro_jitter",
+                    object_detected=None, trigger_count=1, features={},
+                )
+
+            all_cameras = store.motion_effectiveness()["by_camera"]
+            self.assertEqual(set(all_cameras), {camera, "entry + '&%_/side-2"})
+            self.assertEqual(all_cameras[camera]["adaptive"]["allowed_events"], 1)
+            self.assertEqual(all_cameras[camera]["camera"]["visual_filtered"], 1)
+            scoped = store.motion_effectiveness(camera_id=camera)
+            self.assertEqual(set(scoped), {"days", "since", "by_camera"})
+            self.assertEqual(scoped["by_camera"], {camera: all_cameras[camera]})
+            self.assertEqual(store.motion_effectiveness(camera_id="entry %")["by_camera"], {})
+            self.assertEqual(store.motion_effectiveness(camera_id="")["by_camera"], all_cameras)
+
+    def test_motion_effectiveness_handles_legacy_objects_and_uses_first_qualification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+
+            def record(value):
+                return {"status": "motion_qualification", "motion_qualification": value}
+
+            valid = record({"mode": "camera"})
+            later = record({"mode": "adaptive"})
+            rows = [
+                '{"motion_qualification":',
+                json.dumps(valid),
+                json.dumps([record({}), valid]),
+                json.dumps([None, record("invalid"), valid, later,
+                            {"label": "car", "incident_eligible": False}]),
+                json.dumps([{"label": "person"}, valid, later]),
+            ]
+            with store._connect() as conn:
+                conn.executemany(
+                    "insert into events(camera_id, kind, created_at, objects_json) "
+                    "values ('gate', 'motion', '2099-07-27T12:00:00+00:00', ?)",
+                    [(raw,) for raw in rows],
+                )
+
+            summary = store.motion_effectiveness()["by_camera"]["gate"]
+            self.assertEqual(set(summary), {"camera"})
+            self.assertEqual(summary["camera"]["allowed_events"], 2)
+            self.assertEqual(summary["camera"]["object_events"], 1)
+            self.assertEqual(summary["camera"]["no_object_events"], 1)
+            self.assertEqual(store._qualification_from_objects(rows[-1]), {"mode": "camera"})
+            self.assertIsNone(store._qualification_from_objects(rows[0]))
+
     def test_motion_effectiveness_counts_visual_filters_and_rescues(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))

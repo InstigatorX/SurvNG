@@ -37,7 +37,7 @@ from .best_cover import EventStoreBestCoverMixin
 from .calibration import EventStoreCalibrationMixin
 from .jobs import EventStoreJobsMixin
 from .evidence import EventStoreEvidenceMixin, EventSnapshotChangedError
-from .motion_intelligence import EventStoreMotionIntelligenceMixin
+from .motion_intelligence import EventStoreMotionIntelligenceMixin, _motion_qualification
 from .gallery import EventStoreGalleryMixin
 from .scenes import SCENE_INGEST_PROFILE_FIELDS, EventStoreSceneMixin
 from .scene_acquisition import EventStoreSceneAcquisitionMixin
@@ -720,18 +720,7 @@ class EventStore(
             objects = json.loads(objects_json or "[]")
         except (json.JSONDecodeError, TypeError):
             return None
-        if not isinstance(objects, list):
-            return None
-        return next(
-            (
-                item.get("motion_qualification")
-                for item in objects
-                if isinstance(item, dict)
-                if item.get("status") == "motion_qualification"
-                and isinstance(item.get("motion_qualification"), dict)
-            ),
-            None,
-        )
+        return _motion_qualification(objects)
 
     def _backfill_motion_audits(
         self,

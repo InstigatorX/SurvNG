@@ -88,6 +88,7 @@ import { describeConfigChanges, revertConfigChange, scopeConfigReview } from "..
 import { recordingHealth } from "../recordingHealth.mjs";
 import { cameraStatusSummary, formatStreamInfo } from "../adminOverview.mjs";
 import { AdminCommandBar, AdminCommandLabel } from "./AdminCommandBar.jsx";
+import { useMotionEffectiveness } from "./useMotionEffectiveness.mjs";
 import { DetectionOccupancyCard } from "./DetectionOccupancyCard.jsx";
 import { ActivityAnalytics } from "./ActivityAnalytics.jsx";
 import { DatabaseHealth } from "./DatabaseHealth.jsx";
@@ -491,7 +492,8 @@ export function TelemetryContinuity({ data }) {
 export function TelemetryViewer({ data, cameraId, timeZone }) {
   if (!data) return <div className="empty-state">Waiting for telemetry...</div>;
   const selected = cameraId ? data.cameras?.find((camera) => camera.id === cameraId) : null;
-  const activity = selected?.activity || data.activity;
+  if (cameraId && !selected) return <div className="empty-state" role="status">Waiting for camera telemetry…</div>;
+  const activity = selected ? selected.activity : data.activity;
   const lastHour = activity?.last_hour || {};
   const lastDay = activity?.last_24h || {};
   const runtime = data.detector?.runtime || {};
@@ -688,7 +690,7 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
               <div><dt>Activity attribution · since restart</dt><dd>{activityAttribution.evaluated.toLocaleString()} checked <small>{activityAttribution.active.toLocaleString()} active · {activityAttribution.sceneContext.toLocaleString()} scene context · {activityAttribution.indeterminate.toLocaleString()} uncertain</small></dd></div>
               <div><dt>Context prevented from labeling incidents</dt><dd>{activityAttribution.enforced.toLocaleString()} <small>{activityAttribution.modes.size ? [...activityAttribution.modes].join(" / ").replaceAll("_", " ") : "waiting for detections"}</small></dd></div>
               <div><dt>Object admission · since restart</dt><dd>{activityAttribution.detectorAdmissions.toLocaleString()} detector-eligible <small>{activityAttribution.confidenceRejections.toLocaleString()} low confidence · {activityAttribution.zoneRejections.toLocaleString()} zone-rejected · {activityAttribution.temporalRejections.toLocaleString()} unconfirmed · {activityAttribution.enforced.toLocaleString()} scene context</small></dd></div>
-              <div><dt>Depth-shadow health · 24h</dt><dd><DepthShadowPerformance cameraId={selected?.id || ""} label={selected ? "Depth shadow · this camera · last 24 hours" : "Depth shadow · all cameras · last 24 hours"} /></dd></div>
+              <div><dt>Depth-shadow health · 24h</dt><dd><DepthShadowPerformance cameraId={cameraId} label={selected ? "Depth shadow · this camera · last 24 hours" : "Depth shadow · all cameras · last 24 hours"} /></dd></div>
             </dl>
           </section>
           {!selected ? <section className="telemetry-section">
@@ -4983,22 +4985,11 @@ export function MotionDebugViewer({ cameraId, timeZone }) {
 }
 
 export function MotionEffectiveness({ cameraId, mode }) {
-  const [summary, setSummary] = useState(null);
-  const [error, setError] = useState("");
-
-  const load = async () => {
-    try {
-      const response = await fetch("/api/motion-effectiveness?days=7");
-      if (!response.ok) throw new Error("Effectiveness history unavailable");
-      const payload = await response.json();
-      setSummary(payload?.by_camera?.[cameraId]?.[mode] || null);
-      setError("");
-    } catch (loadError) {
-      setError(loadError.message || "Effectiveness history unavailable");
-    }
-  };
-  useVisiblePolling(load, 60000, true, { restartKey: `${cameraId}\u0000${mode}` });
-
+  const { payload, loading, error } = useMotionEffectiveness({
+    cameraId, mode, days: 7, interval: 60000, unavailable: "Effectiveness history unavailable",
+  });
+  const summary = payload?.by_camera?.[cameraId]?.[mode];
+  if (loading) return <span role="status">Loading motion history…</span>;
   if (error) return <span className="motion-runtime-warning">{error}</span>;
   if (!summary) return <span>No durable motion decisions for this mode in the last 7 days.</span>;
   return (
@@ -5015,31 +5006,19 @@ export function MotionEffectiveness({ cameraId, mode }) {
 }
 
 export function DepthShadowPerformance({ cameraId = "", mode = "", label = "Depth shadow · last 24 hours" }) {
-  const [summary, setSummary] = useState(null);
-  const [error, setError] = useState("");
-
-  const load = async () => {
-    try {
-      const response = await fetch("/api/motion-effectiveness?days=1");
-      if (!response.ok) throw new Error("Depth shadow history unavailable");
-      const payload = await response.json();
-      const cameras = cameraId ? { [cameraId]: payload?.by_camera?.[cameraId] || {} } : payload?.by_camera || {};
-      const totals = { decisions: 0, objects_evaluated: 0, valid_depth: 0, near_depth: 0, would_admit: 0, alignment_reliable: 0, spatial_match: 0, stable_geometry: 0, correlation_accepted: 0, correlation_rejected: 0 };
-      Object.entries(cameras).forEach(([, modes]) => Object.entries(modes || {}).forEach(([entryMode, value]) => {
-        if (mode && entryMode !== mode) return;
-        const depth = value?.depth_shadow || {};
-        Object.keys(totals).forEach((key) => { totals[key] += Number(depth[key] || 0); });
-      }));
-      setSummary(totals);
-      setError("");
-    } catch (loadError) {
-      setError(loadError.message || "Depth shadow history unavailable");
-    }
-  };
-  useVisiblePolling(load, 30000, true, { restartKey: `${cameraId}\u0000${mode}` });
-
+  const { payload, loading, error } = useMotionEffectiveness({
+    cameraId, mode, days: 1, interval: 30000, unavailable: "Depth shadow history unavailable",
+  });
+  if (loading) return <span role="status">Loading depth history…</span>;
   if (error) return <span className="motion-runtime-warning">{error}</span>;
-  if (!summary?.decisions) return <span>Depth shadow: no recorded-frame correlations yet. This does not indicate a depth failure.</span>;
+  const cameras = cameraId ? { [cameraId]: payload?.by_camera?.[cameraId] || {} } : payload?.by_camera || {};
+  const summary = { decisions: 0, objects_evaluated: 0, valid_depth: 0, near_depth: 0, would_admit: 0, alignment_reliable: 0, spatial_match: 0, stable_geometry: 0, correlation_accepted: 0, correlation_rejected: 0 };
+  Object.entries(cameras).forEach(([, modes]) => Object.entries(modes || {}).forEach(([entryMode, value]) => {
+    if (mode && entryMode !== mode) return;
+    const depth = value?.depth_shadow || {};
+    Object.keys(summary).forEach((key) => { summary[key] += Number(depth[key] || 0); });
+  }));
+  if (!summary.decisions) return <span>Depth shadow: no recorded-frame correlations yet. This does not indicate a depth failure.</span>;
   return <div className="motion-effectiveness-summary">
     <strong>{label}</strong>
     <span>{summary.decisions.toLocaleString()} decisions · {summary.correlation_accepted.toLocaleString()} correlation accepted · {summary.correlation_rejected.toLocaleString()} correlation rejected</span>

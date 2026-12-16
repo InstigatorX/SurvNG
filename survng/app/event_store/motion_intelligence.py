@@ -11,6 +11,22 @@ from typing import Any
 from ..incident_utils import portable_media_path, snapshot_deletion_claimed
 
 
+def _motion_qualification(objects: Any) -> dict[str, Any] | None:
+    """The first qualification in the stored list, shared with audit backfill."""
+    if not isinstance(objects, list):
+        return None
+    return next(
+        (
+            item.get("motion_qualification")
+            for item in objects
+            if isinstance(item, dict)
+            if item.get("status") == "motion_qualification"
+            and isinstance(item.get("motion_qualification"), dict)
+        ),
+        None,
+    )
+
+
 class EventStoreMotionIntelligenceMixin:
     @staticmethod
     def _result_json_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -649,28 +665,31 @@ class EventStoreMotionIntelligenceMixin:
             )
         return self.get_camera_intelligence_evaluation(evaluation_id) or {}
 
-    def motion_effectiveness(self, *, days: float = 7.0) -> dict[str, Any]:
+    def motion_effectiveness(self, *, days: float = 7.0, camera_id: str = "") -> dict[str, Any]:
         """Summarize durable motion decisions without conflating visual filters and deduplication."""
         bounded_days = min(90.0, max(1.0 / 24.0, float(days)))
         since = (datetime.now(timezone.utc) - timedelta(days=bounded_days)).isoformat()
+        # Leave both time ranges indexable for site-wide and per-camera panels.
+        camera_filter = " and camera_id = ?" if camera_id else ""
+        bounds = (since, camera_id) if camera_id else (since,)
         with self._connect() as conn:
             event_rows = conn.execute(
-                """
+                f"""
                 select camera_id, objects_json
                 from events
-                where kind = 'motion' and created_at >= ?
+                where kind = 'motion' and created_at >= ?{camera_filter}
                   and objects_json like '%motion_qualification%'
                 """,
-                (since,),
+                bounds,
             ).fetchall()
             audit_rows = conn.execute(
-                """
+                f"""
                 select camera_id, mode, reason, event_id, object_detected,
                        trigger_count, features_json, category
                 from motion_audits
-                where created_at >= ?
+                where created_at >= ?{camera_filter}
                 """,
-                (since,),
+                bounds,
             ).fetchall()
 
         summaries: dict[tuple[str, str], dict[str, Any]] = {}
@@ -713,24 +732,20 @@ class EventStoreMotionIntelligenceMixin:
             })
 
         for row in event_rows:
-            raw_objects = str(row["objects_json"] or "[]")
-            qualification = self._qualification_from_objects(raw_objects)
+            try:
+                objects = json.loads(str(row["objects_json"] or "[]"))
+            except (json.JSONDecodeError, TypeError):
+                continue
+            qualification = _motion_qualification(objects)
             if not qualification:
                 continue
             mode = str(qualification.get("mode") or "unknown")
             summary = summary_for(str(row["camera_id"]), mode)
-            try:
-                objects = json.loads(raw_objects)
-            except (json.JSONDecodeError, TypeError):
-                objects = []
-            object_detected = bool(
-                isinstance(objects, list)
-                and any(
-                    isinstance(item, dict)
-                    and item.get("label")
-                    and item.get("incident_eligible") is not False
-                    for item in objects
-                )
+            object_detected = any(
+                isinstance(item, dict)
+                and item.get("label")
+                and item.get("incident_eligible") is not False
+                for item in objects
             )
             summary["allowed_events"] += 1
             summary["object_events" if object_detected else "no_object_events"] += 1
