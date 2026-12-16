@@ -186,7 +186,7 @@ class ObjectClassificationService:
         self._prune_requested = False
         self._generation = None
         self.request_refresh(delay=0.0)
-        self._index.add_write_listener(self._on_index_write)
+        self._index.add_write_listener(self._on_index_write, crop_upserts_only=True)
         self._thread = threading.Thread(target=self._run, name="object-classes", daemon=True)
         self._thread.start()
 
@@ -826,8 +826,9 @@ class ObjectClassificationService:
         # spanning several events. Reuse the results already read for deletes.
         prior = self._events.object_crop_results_for_events([eid for eid in event_ids if eid not in paused])
         if paused:
-            # Reconcile a changed label, but a missing vector in a paused
-            # range could be an unrelated purge. Let the silent sweep own it.
+            # A missing vector during a pause can be an unrelated purge.
+            # Leave it to the silent sweep. The writer checks the backing
+            # generation and label of each remaining score before removal.
             prior.extend(self._events.object_crop_results_for_events(sorted(paused), require_vector=True))
         existing = {(str(row["observation_id"]), int(row["classifier_id"])): row for row in prior}
         scored = {(row["observation_id"], int(row["classifier_id"])) for row in rows}

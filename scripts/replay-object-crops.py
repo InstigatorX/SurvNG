@@ -155,8 +155,8 @@ def replay(events: int, suffix: int, profile: bool) -> dict:
         repeated = measure(fixture, profile)
         fixture.assertEqual(repeated["counts"]["published"], 0)
 
-        # Unrelated semantic work still wakes classification. The following idle
-        # pass should not traverse those rows again.
+        # Poll after unrelated semantic writes, even if they did not wake
+        # classification. The next idle pass should skip the scanned suffix.
         for i in range(0, suffix, 512):
             unrelated = [SemanticEvidence(event["id"], "drive", event["created_at"], "full_frame",
                                           f"frame:{j}", image) for j in range(i, min(i + 512, suffix))]

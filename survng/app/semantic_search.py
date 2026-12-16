@@ -490,18 +490,25 @@ class SemanticIndex:
             tuple[str, str] | None, tuple[float, int, dict[str, int]]
         ] = {}
         self._write_listeners: list[Callable[[SemanticModelIdentity | None, frozenset[int]], None]] = []
+        self._crop_upserts_only: list[Callable[[SemanticModelIdentity | None, frozenset[int]], None]] = []
         self._crop_delete_lock = threading.Lock()
         self._pending_crop_deletes = 0
         self._init_db()
 
     def add_write_listener(
         self, listener: Callable[[SemanticModelIdentity | None, frozenset[int]], None],
+        *, crop_upserts_only: bool = False,
     ) -> None:
-        """Call ``listener(identity, event_ids)`` after vectors of those events
-        were written or deleted; ``identity`` is None for every generation."""
+        """Call ``listener(identity, event_ids)`` after committed vector changes.
+
+        An identity of None applies to all generations. Crop subscribers skip
+        unrelated upserts and guarded deletes limited to unlinked vectors.
+        """
         with self._cache_lock:
             if listener not in self._write_listeners:
                 self._write_listeners.append(listener)
+                if crop_upserts_only:
+                    self._crop_upserts_only.append(listener)
 
     def remove_write_listener(
         self, listener: Callable[[SemanticModelIdentity | None, frozenset[int]], None],
@@ -509,13 +516,24 @@ class SemanticIndex:
         with self._cache_lock:
             if listener in self._write_listeners:
                 self._write_listeners.remove(listener)
+            if listener in self._crop_upserts_only:
+                self._crop_upserts_only.remove(listener)
 
-    def _notify_write_listeners(self, identity: SemanticModelIdentity | None, event_ids: Iterable[int]) -> None:
+    def _notify_write_listeners(
+        self, identity: SemanticModelIdentity | None, event_ids: Iterable[int], *,
+        crop_event_ids: frozenset[int] | None = None,
+    ) -> None:
+        all_ids = frozenset(event_ids)
         with self._cache_lock:
-            listeners = list(self._write_listeners)
-        for listener in listeners:
+            listeners = [(listener, listener in self._crop_upserts_only) for listener in self._write_listeners]
+        for listener, crop_only in listeners:
+            ids = all_ids
+            if crop_only and crop_event_ids is not None:
+                if not crop_event_ids:
+                    continue  # an empty notification would mean a source purge
+                ids = crop_event_ids
             try:
-                listener(identity, frozenset(event_ids))
+                listener(identity, ids)
             except Exception:
                 # A listener only wakes a background job; its failure must not
                 # fail indexing, which has already committed.
@@ -780,7 +798,11 @@ class SemanticIndex:
             # A receipt alone changes no vectors. Publishing a new signature
             # for it could hide another connection's insert behind this write.
             self._record_cache_mutation(identity, mutation_event_ids)
-            self._notify_write_listeners(identity, mutation_event_ids)
+            # Source kind belongs to the conflict key. Only a crop upsert
+            # can replace a linked crop, even when it clears observation_id.
+            # Source reconciliation above deletes only unlinked vectors.
+            crop_ids = frozenset(int(row.event_id) for row in records if row.source_kind == "object_crop")
+            self._notify_write_listeners(identity, mutation_event_ids, crop_event_ids=crop_ids)
         return len(prepared)
 
     def projection_receipt(self, event: dict[str, Any], identity: SemanticModelIdentity, plan_key: str):
@@ -2574,7 +2596,8 @@ class SemanticIndex:
                 # An unguarded delete removes every generation. A guarded delete
                 # keeps scene rows unless the caller has already seen that none remain.
                 predicate = "where event_id = ?"
-                if expected_event is not None and not include_observations:
+                unlinked_only = expected_event is not None and not include_observations
+                if unlinked_only:
                     predicate += " and observation_id=''"
                 # Read only generation keys, under the same write transaction as
                 # the delete. The loaded generation may switch before we commit.
@@ -2589,14 +2612,15 @@ class SemanticIndex:
                     (int(event_id),),
                 )
                 connection.execute("delete from semantic_projection_receipts where event_id=?", (int(event_id),))
-                if cursor.rowcount > 0:
+                if cursor.rowcount > 0 and not unlinked_only:
                     pending.enter_context(self._pending_crop_delete())
             deleted = max(0, int(cursor.rowcount or 0))
             if deleted:
                 with self._cache_lock:
                     if self._vector_cache is not None and self._vector_cache.generation in generations:
                         self._vector_cache.force_rebuild = True
-                self._notify_write_listeners(None, {int(event_id)})
+                self._notify_write_listeners(
+                    None, {int(event_id)}, crop_event_ids=frozenset() if unlinked_only else None)
             return deleted
 
     def indexed_observation_keys(self, event_id: int, identity: SemanticModelIdentity) -> set[tuple[str, str]]:
