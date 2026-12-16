@@ -35,9 +35,13 @@ GET /api/events/stream?incidents_only=1
 Authorization: Bearer TOKEN
 ```
 
-With `incidents_only=1` the server-sent event stream delivers `incident_lifecycle` events: one payload per incident change, `schema_version` 3, with `incident_id`, `camera_id`, `started_at`, `ended_at`, `objects`, `classes`, `people`, `event_ids`, `image_available`, `snapshot_url` and the incident's `alert_decisions`. A later refinement (better cover picture, recognized person) updates the same incident. Adding `state=1` also sends `cameras_state`, periodic `system_state`, changed `camera_state` and `zone_occupancy` events.
+With `incidents_only=1` the server-sent event stream delivers `incident_lifecycle` events: one payload per incident change, `schema_version` 3, with `incident_id`, `camera_id`, `started_at`, `ended_at`, `objects`, `classes`, `people`, `event_ids`, `image_available`, `snapshot_url` and the incident's `alert_decisions`. A later refinement (better cover picture, recognized person) updates the same incident. The stream also carries `zone_occupancy` events. Adding `state=1` sends `cameras_state`, periodic `system_state` and changed `camera_state` events.
 
 To resume, send `Last-Event-ID` (or `last_event_id=`). While that event is still in the server's buffer, the missed events are replayed. Otherwise, and on a first connection, the stream starts with an `incident_notifications_state` snapshot of current incidents instead.
+
+After a full snapshot and before `connected`, SurvNG sends each camera’s latest unexpired `zone_occupancy` state, including empty zones. Use its original `timestamp` and `fail_safe_seconds` to calculate the remaining lifetime. SurvNG keeps up to 512 camera states.
+
+If the cursor belongs to the running server but has fallen out of the general event buffer, SurvNG also sends `zone_alert_replay` events for missed alerts confirmed less than two minutes ago. It keeps the latest 512 alert-bearing revisions in memory and rechecks notification settings before replay. These events carry incident identity, links and `zone_alerts`. Deduplicate by `alert_id` and leave the incident lifecycle unchanged. First connections and cursors from a previous server instance receive no alert replay. The recovery messages have no event ID. The following `connected` event advances the cursor.
 
 Each lifecycle payload carries `notifications_enabled` (the filters below), `incident_path` (`/incidents/{incident_id}`) and `event_url`. With a notification URL set, `event_url` and `snapshot_url` are absolute and `incidents_url` is added. `zone_alerts` entries name a camera, zone and object class that qualified during detection or confirmation, each with its own `notifications_enabled`; the Home Assistant integration raises them as `survng_zone_alert` events.
 
