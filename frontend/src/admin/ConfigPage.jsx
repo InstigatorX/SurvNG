@@ -90,6 +90,7 @@ import { cameraStatusSummary, formatStreamInfo } from "../adminOverview.mjs";
 import { AdminCommandBar, AdminCommandLabel } from "./AdminCommandBar.jsx";
 import { DetectionOccupancyCard } from "./DetectionOccupancyCard.jsx";
 import { ActivityAnalytics } from "./ActivityAnalytics.jsx";
+import { DatabaseHealth } from "./DatabaseHealth.jsx";
 import { SpeechSettings } from "./SpeechSettings.jsx";
 import { SettingsCard, SettingsGroupTitle } from "./SettingsCard.jsx";
 import { FaceCaptureSettings } from "./FaceCaptureSettings.jsx";
@@ -4257,11 +4258,12 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
       {section === "storage" ? (
         <div className="sub-panel subsection-workspace">
           <nav className="admin-section-tabs camera-section-tabs detection-subsection-tabs storage-subsection-tabs" aria-label="Storage and retention settings">
-            {[['locations', 'Locations', HardDrive], ['media', 'Media', Monitor], ['retention', 'Retention & Cleanup', Clock3]].map(([value, label, Icon]) => (
+            {[['locations', 'Locations', HardDrive], ['media', 'Media', Monitor], ['retention', 'Retention & Cleanup', Clock3], ['databases', 'Databases', Database]].map(([value, label, Icon]) => (
               <button type="button" key={value} className={storageSection === value ? "active" : ""} aria-pressed={storageSection === value} onClick={() => setStorageSection(value)}><Icon size={15} />{label}</button>
             ))}
           </nav>
           <div className="subsection-workspace-content">
+          {storageSection === "databases" ? <DatabaseHealth /> : null}
           <SettingsCard icon={Folder} title="Directories" hidden={storageSection !== "locations"}>
             <div className="settings-fields">
               <label>Storage directory<input value={config.storage_dir || ""} onChange={(event) => updateConfig(["storage_dir"], event.target.value)} /></label>

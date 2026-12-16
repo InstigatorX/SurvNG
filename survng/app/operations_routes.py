@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .database_health import retention_summary
 from .manager import AppManager
 from .product_update import ProductUpdateService
 from .storage_maintenance import (
@@ -93,6 +94,15 @@ def create_operations_router(deps: OperationsRouteDependencies) -> APIRouter:
             return deps.get_manager().recording.request_retention_run(
                 apply=request.apply
             )
+
+    @router.get("/api/maintenance/databases")
+    def database_status() -> dict[str, Any]:
+        with deps.manager_lock:
+            manager = deps.get_manager()
+        # No lifecycle lock during file reads. The snapshot only needs this
+        # manager's immutable paths and the process-wide latency histograms.
+        snapshot = manager.database_health.snapshot()
+        return {**snapshot, "retention": retention_summary(manager.database_retention.status())}
 
     @router.get("/api/maintenance/storage")
     def storage_maintenance_status() -> dict[str, Any]:

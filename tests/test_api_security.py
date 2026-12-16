@@ -480,23 +480,24 @@ class SameOriginMiddlewareTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(messages[0]["status"], 403)
 
-    async def test_read_token_cannot_access_operator_logs(self) -> None:
+    async def test_read_token_cannot_access_operator_diagnostics(self) -> None:
         async def inner(_scope, _receive, _send) -> None:
-            self.fail("read-scoped request reached the operator log route")
+            self.fail("read-scoped request reached an operator diagnostics route")
 
         middleware = main.SecurityBoundaryMiddleware(inner)
-        messages: list[dict] = []
         auth = ApiAuthConfig(enabled=True, tokens=[ApiTokenConfig(
             id="reader", name="Reader", token_hash=hash_api_token("read-token"), scopes=["read"],
         )])
         with patch.object(main.config, "api_auth", auth):
-            await middleware({
-                "type": "http", "scheme": "http", "method": "GET",
-                "path": "/api/logs",
-                "headers": [(b"host", b"survng.local"), (b"authorization", b"Bearer read-token")],
-            }, self._receive, self._collector(messages))
-
-        self.assertEqual(messages[0]["status"], 403)
+            for path in ("/api/logs", "/api/maintenance/databases"):
+                with self.subTest(path=path):
+                    messages: list[dict] = []
+                    await middleware({
+                        "type": "http", "scheme": "http", "method": "GET",
+                        "path": path,
+                        "headers": [(b"host", b"survng.local"), (b"authorization", b"Bearer read-token")],
+                    }, self._receive, self._collector(messages))
+                    self.assertEqual(messages[0]["status"], 403)
 
     async def test_camera_control_token_reaches_camera_control_route(self) -> None:
         called = False

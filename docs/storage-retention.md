@@ -90,6 +90,50 @@ The same tab has **Database cleanup**, which removes working rows that no incide
 
 Changing the policy schedules a run about 10 minutes later; changing only `run_at` moves the next run.
 
+## Database health
+
+Open **Admin → Storage → Databases** to see each database file, its
+write-ahead log (WAL) and free space on its filesystem. Several stores can
+share the same free space. A WAL may contain reusable pages. Its length
+alone cannot tell you how much checkpoint work remains.
+
+**Refresh** uses a snapshot cached for one minute. The page reads existing
+files and verifies their migration receipts. It never initializes a missing
+store, invokes cleanup, checks the whole database or requests a checkpoint.
+SQLite may create its normal shared-memory and WAL sidecars for a reader.
+A dash means unavailable. Optional stores can be absent. A busy file or
+expired read budget can leave an observation incomplete. A ready status
+confirms the schema check only.
+
+**Pending cleanup** shows current snapshot claims, queued motion sample
+removals, queued face crops when supported and export recovery work across
+all worker pages. These counts include work in progress. A motion,
+snapshot or crop queue over 10,000 rows shows an unavailable count.
+The export total includes interrupted rollbacks with no saved path and
+excludes protected failures. Bytes come from job records. The worker
+may already have removed the file. A malformed size leaves the total
+bytes unknown. The separate database cleanup summary describes the
+last run, including dry runs.
+
+Expand a store to see migration history and recent timing measurements.
+Percentiles use five-minute histogram windows. Writer waits are measured
+only on contention. Busy and failed transaction counters cover the current
+process lifetime.
+
+The telemetry worker keeps the first measured file length in each UTC
+hour for eight days. Changes compare the current file with the matching
+hour on previous days and exclude WAL. A forecast requires all 168 prior
+hours, growth on at least four days, no daily decline and no single day
+accounting for more than half the growth. It divides free space by this
+file's daily growth over the week and assumes all other disk use stays
+level. Warnings flag under 5% free space and projected exhaustion within
+seven days. These indicators do not change recording or cleanup policies.
+
+The first upgrade adds a partial index for pending export jobs and
+updates the telemetry database from migration version 1 to 2. The older
+telemetry metadata counter stays at 4. Older binaries reject version 2.
+Before upgrading, follow the [coordinated backup and restore procedure](engineering/development.md#sqlite-schema-changes).
+
 ## Repair
 
 **Admin → Storage Maintenance** reconciles the index with the files on disk. **Quick Check** covers recent media and the newest index rows; **Full Scan** walks every configured root and can be cancelled. Repair clears only index rows and media links confirmed missing, plus a small batch of older recording metadata; it never deletes media or incident history, and offline storage never causes valid records to be removed. API: `GET`, `POST` (`{"apply": bool, "full": bool}`) and `DELETE /api/maintenance/storage`.
