@@ -1684,7 +1684,7 @@ class SemanticIndexTest(unittest.TestCase):
         from types import SimpleNamespace
 
         cache = SimpleNamespace(
-            generation=self.identity.generation,
+            generation=self.identity.vector_key,
             force_rebuild=False,
             expected_signature=(0, 0),
             revisions=None,
