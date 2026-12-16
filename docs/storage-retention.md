@@ -133,6 +133,10 @@ The first upgrade adds a partial index for pending export jobs and
 updates the telemetry database from migration version 1 to 2. The older
 telemetry metadata counter stays at 4. Older binaries reject version 2.
 Before upgrading, follow the [coordinated backup and restore procedure](engineering/development.md#sqlite-schema-changes).
+If an older telemetry store still needs the version 3 bucket conversion,
+SurvNG stops before changing a database that already has an object named
+`system_metric_buckets_v3` or `camera_metric_buckets_v3`. Preserve these
+objects until their contents and ownership have been verified.
 
 ## Repair
 

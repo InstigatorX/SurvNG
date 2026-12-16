@@ -153,11 +153,12 @@ def _inspect(
                     "select domain, hour, size_bytes from database_file_sizes "
                     "where hour >= ? and hour < ? and typeof(hour)='integer' "
                     "and typeof(size_bytes)='integer' and size_bytes>=0 "
-                    "and domain in (" + ",".join("?" for _ in sizes) + ")",
+                    "and domain collate binary in (" + ",".join("?" for _ in sizes) + ")",
                     (hour - WEEK, hour, *sizes),
                 ).fetchall()
                 for domain, sample, size in rows:
-                    sizes[domain][sample] = size
+                    if domain in sizes:
+                        sizes[domain][sample] = size
     except SchemaMigrationError:
         data["status"] = "incompatible"
     except sqlite3.Error as exc:

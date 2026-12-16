@@ -45,6 +45,51 @@ def test_export_rollback_matches_worker_and_excludes_protected_failure(tmp_path)
     assert "private" not in json.dumps(row)
 
 
+def test_pending_index_survives_table_rename_and_reopen(tmp_path):
+    owner = _owner(tmp_path)
+    store = MediaExportStore(tmp_path)
+    job = _add_job(store, "failed", "Rollback pending", "", 64, False)
+    with store._connect() as conn:
+        conn.execute("alter table media_exports rename to saved")
+        conn.execute("alter table saved rename to media_exports")
+    assert MediaExportStore(tmp_path).pending_deletion_ids("") == [job]
+    row = owner.snapshot()["files"]["exports"]
+    assert row["status"] == "ready"
+    assert (row["pending_exports"], row["pending_bytes"]) == (1, 64)
+
+
+@pytest.mark.parametrize("predicate", ["", "where id is not null", "where status='deleting'"])
+def test_restored_full_or_unrelated_index_is_never_a_queue(tmp_path, predicate):
+    owner = _owner(tmp_path)
+    store = MediaExportStore(tmp_path)
+    with store._connect() as conn:
+        conn.execute("drop index media_exports_pending")
+        conn.execute(f"create index media_exports_pending on media_exports(id,size_bytes) {predicate}")
+    row = owner.snapshot()["files"]["exports"]
+    assert row["status"] == "partial" and "pending_exports" not in row
+
+
+@pytest.mark.parametrize("variant", ["quoted", "wider", "wrong_keys"])
+def test_restored_export_index_requires_worker_terms_and_keys(tmp_path, variant):
+    owner = _owner(tmp_path)
+    store = MediaExportStore(tmp_path)
+    _add_job(store, "deleting", "Cleaning up", "", 123, False)
+    with store._connect() as conn:
+        ddl = conn.execute("select sql from sqlite_schema where name='media_exports_pending'").fetchone()[0]
+        conn.execute("drop index media_exports_pending")
+        if variant == "quoted":
+            conn.execute(ddl.replace("status", '"status"').replace("WHERE", "where"))
+        elif variant == "wider":
+            conn.execute(ddl + " OR 1")
+        else:
+            conn.execute(ddl.replace("(id, size_bytes)", "(size_bytes, id)"))
+    row = owner.snapshot()["files"]["exports"]
+    if variant == "quoted":
+        assert row["status"] == "ready" and row["pending_bytes"] == 123
+    else:
+        assert row["status"] == "partial" and "pending_exports" not in row
+
+
 def test_export_queue_covers_every_worker_page_without_scanning_other_exports(tmp_path):
     owner = _owner(tmp_path)
     store = MediaExportStore(tmp_path)
@@ -130,10 +175,6 @@ def test_status_reads_actual_work_without_creating_a_queue_or_repairing_an_index
     assert _owner(tmp_path).snapshot()["files"]["exports"]["status"] == "partial"
     MediaExportStore(tmp_path)
     assert _owner(tmp_path).snapshot()["files"]["exports"]["pending_exports"] == 0
-    with export._connect() as conn:
-        conn.execute("drop index media_exports_pending")
-        conn.execute("create index media_exports_pending on media_exports(id,size_bytes)")
-    assert _owner(tmp_path).snapshot()["files"]["exports"]["status"] == "partial"
 
 
 def test_status_is_cached_wal_aware_and_never_opens_missing_files(tmp_path, monkeypatch):
@@ -256,6 +297,27 @@ def test_telemetry_rejects_incompatible_stamped_history_before_bootstrap(tmp_pat
         TelemetryStore(tmp_path)
     with store._connect() as conn:
         assert conn.execute("select * from schema_migrations order by version").fetchall() == before
+
+
+@pytest.mark.parametrize("collation", ["binary", "BINARY"])
+def test_history_filters_unknown_domains_with_a_binary_key_on_a_nocase_column(tmp_path, monkeypatch, collation):
+    hour = 500000
+    with TelemetryStore(tmp_path)._connect() as conn:
+        conn.execute("alter table database_file_sizes rename to saved")
+        conn.execute("create table database_file_sizes(hour integer not null, domain text collate nocase "
+                     f"not null, size_bytes integer not null, primary key(hour,domain collate {collation})) "
+                     "without rowid")
+        conn.executemany("insert into database_file_sizes values(?,?,?)", [
+            (hour - 24, "MAIN", 100), (hour - 24, "TELEMETRY", 200), (hour - 1, "Telemetry", 300),
+        ])
+    owner = _owner(tmp_path)
+    owner.telemetry.record_database_sizes(hour - 24, {"telemetry": 10})
+    monkeypatch.setattr(health.time, "time", lambda: hour * 3600)
+    files = owner.snapshot()["files"]
+    assert "MAIN" not in files
+    row = files["telemetry"]
+    assert row["status"] == "ready" and row["history_hours"] == 1
+    assert row["growth_24h"] == row["bytes"] - 10
 
 
 def test_explicit_columns_hourly_recording_jitter_and_eight_day_retention(tmp_path, monkeypatch):
