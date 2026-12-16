@@ -43,7 +43,7 @@ def validate(conn: sqlite3.Connection) -> None:
     for _, name, unique, origin, _ in conn.execute("pragma main.index_list(face_crop_deletions)"):
         if not unique:
             continue
-        keys = [tuple(r) for r in conn.execute(
+        keys = [(column, str(coll).upper()) for column, coll in conn.execute(
             "select name,coll from pragma_index_xinfo(?, 'main') where key=1", (name,))]
         if origin == "pk":
             primary = keys

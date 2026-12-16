@@ -44,7 +44,8 @@ def crop_inventory(conn: sqlite3.Connection, *, limit: int = 256) -> dict[str, i
     def classify(path: str) -> str:
         if path[-36:].lower() in known or (indexed and referenced(conn, path)):
             return "referenced"
-        if version >= 2 and conn.execute("select 1 from face_crop_deletions where crop_path=?", (path,)).fetchone():
+        if version >= 2 and conn.execute(
+                "select 1 from face_crop_deletions where crop_path collate binary=?", (path,)).fetchone():
             return "pending"
         return "unknown" if len(sample) > limit else "unreferenced"
 
