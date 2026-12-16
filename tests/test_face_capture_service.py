@@ -669,3 +669,28 @@ def test_names_queued_elsewhere_are_noticed_by_the_capture_pass(tmp_path):
     service._check_sync_queue()
     service._check_sync_queue()  # within the minute: not again
     assert noticed == [True]
+
+
+def test_delayed_crop_unlink_still_hands_off_names_and_retries_when_idle(tmp_path, monkeypatch):
+    service = _service(tmp_path, [(1, "gate", _person_event(), _at(30))])
+    handed = []
+    service._on_identities = lambda *args: handed.append(args)
+    face = CapturedFace(0, 0.5, (0, 0, 8, 8), [], 0.9, 17.0, np.ones(512, np.float32), np.zeros((8, 8, 3), np.uint8))
+    monkeypatch.setattr(service_module, "capture_event", lambda **kwargs: CaptureResult(faces=[face]))
+    assert service.capture(1, "gate", 123.0, {}) == 1
+    old = Path(service.store.faces(1)[0]["crop_path"])
+    [group] = service.groups.groups("unnamed")["groups"]
+    service.groups.name_group(group["id"], "A")
+    handed.clear()
+    with patch("os.unlink", side_effect=PermissionError("temporary")):
+        assert service.capture(1, "gate", 123.0, {}) == 1
+    assert handed == [(1, "gate", 123.0)] and service.failed == 0
+    assert service.store.attempts([1])[1][:2] == ("done", 2)
+    assert [(p["name"], p["faces"]) for p in service.groups.people()] == [("A", 1)]
+    new = Path(service.store.faces(1)[0]["crop_path"])
+    assert old.is_file() and new != old
+    assert not service.run_once(NOW)
+    assert not old.exists() and new.is_file()
+    assert handed == [(1, "gate", 123.0)]
+    assert service.store.forget_events([1]) == 1
+    assert not service.groups.people() and not new.exists()

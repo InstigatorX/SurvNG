@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from . import speech_fts
+from .face_capture import crop_schema
 
 
 class SchemaMigrationError(sqlite3.DatabaseError):
@@ -214,7 +215,12 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
          "group_id assignment frame_width frame_height"),
         ("face_capture_events", "event_id camera_id event_epoch capture_version state attempts faces "
          "candidates moment_source sub_frames main_frames seconds error updated_at"),
-    ),),
+    ), Migration(
+        "retain interrupted face crop deletions",
+        # Never adopt pre-existing, unverified values as deletion authority.
+        sql=("alter table face_captures add column crop_witness text not null default ''",
+             crop_schema.JOURNAL, *crop_schema.CREATE_INDEXES),
+    )),
     "speech": (_baseline(
         ("speech_segments", "id camera_id started_at ended_at peak_probability status text language "
          "score model device reason created_at updated_at content_expired voiced_dbfs noise_dbfs "
@@ -274,6 +280,7 @@ _ADOPTED_REQUIREMENTS = {
     ("main", 5): (("recording_attachment_issues", "event_id acquired_id scene_id attempted_path reason"),),
     ("main", 6): (("semantic_cache_blocks", "block revision"),),
     ("recordings", 2): (("recording_total_days", "day revision"),),
+    ("face", 2): (("face_captures", "crop_witness"), ("face_crop_deletions", "crop_path witness attempts")),
     ("speech", 1): (("speech_metadata", "key value"),),
     ("telemetry", 1): (("telemetry_metadata", "key value"),),
 }
@@ -312,6 +319,8 @@ def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: i
         if repair and missing <= {(table, field) for table, field, _ in repair.additions}:
             raise _IncompleteRestore(message)
         raise SchemaMigrationError(message)
+    if database == "face" and version >= 2:
+        crop_schema.validate(conn)
     if database == "main" and version >= 6:
         _validate_revision_table(conn, "semantic_cache_blocks", "block")
     if database == "recordings" and version >= 2:
