@@ -688,9 +688,10 @@ def test_delayed_crop_unlink_still_hands_off_names_and_retries_when_idle(tmp_pat
     assert service.store.attempts([1])[1][:2] == ("done", 2)
     assert [(p["name"], p["faces"]) for p in service.groups.people()] == [("A", 1)]
     new = Path(service.store.faces(1)[0]["crop_path"])
-    assert old.is_file() and new != old
+    parked = old.parent / ".retiring" / old.name
+    assert parked.is_file() and not old.exists() and new != old
     assert not service.run_once(NOW)
-    assert not old.exists() and new.is_file()
+    assert not old.exists() and not parked.exists() and new.is_file()
     assert handed == [(1, "gate", 123.0)]
     assert service.store.forget_events([1]) == 1
     assert not service.groups.people() and not new.exists()

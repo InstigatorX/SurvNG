@@ -39,9 +39,19 @@ def validate(conn: sqlite3.Connection) -> None:
         columns = {r[1]: (r[2].lower(), r[3], r[5]) for r in conn.execute(f"pragma main.table_info({table})")}
         if any(columns.get(key) != value for key, value in expected.items()):
             raise SchemaMigrationError(f"face: incompatible {table} crop journal")
-    primary = next((r[1] for r in conn.execute("pragma main.index_list(face_crop_deletions)") if r[3] == "pk"), None)
-    key = [tuple(r) for r in conn.execute("select name,coll from pragma_index_xinfo(?) where key=1", (primary,))]
-    if key != [("crop_path", "BINARY")]:
+    primary = []
+    for _, name, unique, origin, _ in conn.execute("pragma main.index_list(face_crop_deletions)"):
+        if not unique:
+            continue
+        keys = [tuple(r) for r in conn.execute(
+            "select name,coll from pragma_index_xinfo(?, 'main') where key=1", (name,))]
+        if origin == "pk":
+            primary = keys
+        elif ("crop_path", "BINARY") not in keys:
+            # Including the binary path is redundant with the primary key.
+            # Other uniqueness policies can lose another claim on REPLACE.
+            raise SchemaMigrationError("face: competing unique key on face_crop_deletions")
+    if primary != [("crop_path", "BINARY")]:
         raise SchemaMigrationError("face: incompatible face_crop_deletions primary key")
     for name, table, column in INDEXES:
         obj = conn.execute(

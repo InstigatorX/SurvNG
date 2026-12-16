@@ -7,7 +7,8 @@ import stat
 from pathlib import Path
 
 from ..schema_migrations import preflight_schema
-from .crop_schema import referenced
+from .crop_files import QUARANTINE
+from .crop_schema import REFERENCE_KEY, referenced
 from .store import FaceCaptureStore
 
 _FLAGS = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
@@ -31,22 +32,21 @@ def crop_inventory(conn: sqlite3.Connection, *, limit: int = 256) -> dict[str, i
         visited=0, referenced=0, pending=0, unreferenced=0, unknown=0, truncated=False, uncertain=True,
     )
     version = preflight_schema(conn, "face")
-    # Before v2 there was no path index. Never scan a large capture table
-    # to establish a negative result. Remaining references are unknown.
-    legacy = ([] if version >= 2 else
-              conn.execute("select crop_path from face_captures limit ?", (limit + 1,)).fetchall())
-    known = {row[0] for row in legacy}
+    # Version 1 and some restored v2 copies lack the rebuildable path index.
+    # Keep the sample read-only and bound metadata work in either case.
+    indexed = version >= 2 and any(
+        row[1] == "face_captures_crop" for row in conn.execute("pragma main.index_list(face_captures)")
+    )
+    sample = ([] if indexed else
+              conn.execute(f"select {REFERENCE_KEY} from face_captures limit ?", (limit + 1,)).fetchall())
+    known = {row[0] for row in sample[:limit]}
 
     def classify(path: str) -> str:
-        if version < 2:
-            if path in known:
-                return "referenced"
-            return "unknown" if len(legacy) > limit else "unreferenced"
-        if referenced(conn, path):
+        if path[-36:].lower() in known or (indexed and referenced(conn, path)):
             return "referenced"
-        if conn.execute("select 1 from face_crop_deletions where crop_path=?", (path,)).fetchone():
+        if version >= 2 and conn.execute("select 1 from face_crop_deletions where crop_path=?", (path,)).fetchone():
             return "pending"
-        return "unreferenced"
+        return "unknown" if len(sample) > limit else "unreferenced"
 
     def visit(parent: int, path: Path, depth: int) -> None:
         folder = os.open(path.name, _FLAGS, dir_fd=parent)
@@ -62,11 +62,13 @@ def crop_inventory(conn: sqlite3.Connection, *, limit: int = 256) -> dict[str, i
                     counters["visited"] += 1
                     try:
                         info = entry.stat(follow_symlinks=False)
-                        if stat.S_ISDIR(info.st_mode) and depth < 2:
+                        if stat.S_ISDIR(info.st_mode) and (depth < 2 or (depth == 2 and entry.name == QUARANTINE)):
                             visit(folder, path / entry.name, depth + 1)
                         elif (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
                               and entry.name.endswith(".jpg")):
-                            counters[classify(str(path / entry.name))] += 1
+                            original = path.parent if depth == 3 else path
+                            kind = classify(str(original / entry.name))
+                            counters["unknown" if depth == 3 and kind != "pending" else kind] += 1
                         else:
                             counters["unknown"] += 1
                     except OSError:

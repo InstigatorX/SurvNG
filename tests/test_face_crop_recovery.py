@@ -27,6 +27,8 @@ class Interrupted(BaseException):
 @pytest.mark.parametrize("action", ["forget", "replace"])
 @pytest.mark.parametrize("after", [False, True], ids=["before-unlink", "after-unlink"])
 def test_metadata_commit_and_interrupted_unlink(tmp_path, monkeypatch, action, after):
+    from survng.app.face_capture.inventory import crop_inventory
+
     store = FaceCaptureStore(tmp_path)
     old = _capture(store, 1)
     retained = _capture(store, 2)
@@ -44,7 +46,11 @@ def test_metadata_commit_and_interrupted_unlink(tmp_path, monkeypatch, action, a
             store.forget_events([1])
         else:
             _capture(store, 1)
-    assert old.exists() is not after
+    parked = old.parent / ".retiring" / old.name
+    assert not old.exists() and parked.exists() is not after
+    with store._connect() as connection:
+        connection.execute("begin")
+        assert crop_inventory(connection)["pending"] == int(not after)
     assert retained.exists()
     current = store.faces(1)
     if action == "forget":
@@ -54,7 +60,7 @@ def test_metadata_commit_and_interrupted_unlink(tmp_path, monkeypatch, action, a
     leftovers = []
     for _ in range(2):
         reopened = FaceCaptureStore(tmp_path)
-        leftovers.append(old.exists())
+        leftovers.append(old.exists() or parked.exists())
         assert retained.is_file()
         assert reopened.faces(1) == current
         assert all(Path(face["crop_path"]).is_file() for face in current)
@@ -67,12 +73,103 @@ def _pending(store):
         return dict(connection.execute("select crop_path, attempts from face_crop_deletions"))
 
 
+def test_alias_of_a_retained_capture_protects_the_target_until_repaired(tmp_path):
+    store = FaceCaptureStore(tmp_path)
+    target, alias = _capture(store, 1), _capture(store, 2)
+    original = alias.rename(tmp_path / "original")
+    alias.symlink_to(target.name)
+    assert target.stat().st_nlink == 1
+    assert store.forget_events([1]) == 1
+    for _ in range(2):
+        store = FaceCaptureStore(tmp_path)
+        assert alias.is_file() and alias.is_symlink() and target.is_file()
+        assert store.faces(2)[0]["crop_path"] == str(alias)
+        assert str(target) in _pending(store)
+    original.replace(alias)
+    assert store.retry_crop_deletions() == 1
+    assert alias.is_file() and not target.exists()
+
+
+@pytest.mark.parametrize("interleave", ["before-rename", "before-unlink", "after-rename"])
+def test_replacement_at_retirement_never_unlinks_the_substitute(tmp_path, monkeypatch, interleave):
+    store = FaceCaptureStore(tmp_path)
+    target = _capture(store, 1)
+    parked = target.parent / ".retiring" / target.name
+    control = tmp_path / "control"
+    control.write_bytes(b"keep this")
+    saved = tmp_path / "saved"
+    rename, unlink = os.rename, os.unlink
+
+    def switch_name(source, destination, **kwargs):
+        assert source == destination == target.name
+        rename(target, saved)
+        rename(control, target)
+        rename(source, destination, **kwargs)
+
+    def inject_control(name, **kwargs):
+        assert parked.is_file() and not target.exists()
+        if interleave == "after-rename":
+            rename(parked, saved)
+            rename(control, parked)
+            raise Interrupted
+        rename(control, target)
+        unlink(name, **kwargs)
+
+    with monkeypatch.context() as fault:
+        if interleave == "before-rename":
+            fault.setattr(os, "rename", switch_name)
+        else:
+            fault.setattr(os, "unlink", inject_control)
+        if interleave == "after-rename":
+            with pytest.raises(Interrupted):
+                store.forget_events([1])
+        else:
+            assert store.forget_events([1]) == 1
+    for _ in range(2):
+        store = FaceCaptureStore(tmp_path)
+        if interleave == "before-unlink":
+            assert target.read_bytes() == b"keep this" and not parked.exists()
+        else:
+            assert saved.is_file() and parked.read_bytes() == b"keep this"
+            assert str(target) in _pending(store)
+
+
+def test_untrusted_folder_or_occupied_quarantine_never_confers_cleanup_authority(tmp_path):
+    store = FaceCaptureStore(tmp_path)
+    target = _capture(store, 1)
+    private = target.parent / ".retiring"
+    private.mkdir(mode=0o700)
+    parked = private / target.name
+    parked.write_bytes(b"unrelated")
+    assert store.forget_events([1]) == 1
+    assert str(target) in _pending(store) and target.is_file()
+    assert parked.read_bytes() == b"unrelated"
+    parked.unlink()
+    private.chmod(0o755)
+    assert store.retry_crop_deletions() == 0 and target.exists()
+    private.chmod(0o700)
+    target.parent.chmod(0o775)
+    assert store.retry_crop_deletions() == 0 and target.exists()
+    target.parent.chmod(0o755)
+    assert store.retry_crop_deletions() == 1 and not target.exists()
+
+
+def test_owned_busy_day_can_drain_with_a_bounded_directory_check(tmp_path, monkeypatch):
+    from survng.app.face_capture import crop_files
+
+    store = FaceCaptureStore(tmp_path)
+    target, retained = _capture(store, 1), _capture(store, 2)
+    monkeypatch.setattr(crop_files, "DAY_ENTRY_LIMIT", 1)
+    assert store.forget_events([1]) == 1
+    assert retained.is_file() and not target.exists() and not _pending(store)
+
+
 def _retire_without_unlink(store, monkeypatch, *event_ids):
-    def unavailable(name, **kwargs):
+    def unavailable(name, *args, **kwargs):
         raise PermissionError("synthetic busy file")
 
     with monkeypatch.context() as trouble:
-        trouble.setattr(os, "unlink", unavailable)
+        trouble.setattr(os, "rename", unavailable)
         assert store.forget_events(event_ids) == len(event_ids)
 
 
@@ -114,6 +211,29 @@ def test_recover_new_crops_if_interrupted_before_replacement(tmp_path, monkeypat
         assert not _pending(reopened)
         assert not staged.exists()
         assert old.is_file() and reopened.faces(1)[0]["crop_path"] == str(old)
+
+
+def test_crash_before_writing_the_claim_cannot_leave_untracked_image_data(tmp_path, monkeypatch):
+    from survng.app.face_capture import crop_files
+    from survng.app.face_capture.inventory import crop_inventory
+
+    store = FaceCaptureStore(tmp_path)
+    old = _capture(store, 1)
+
+    def stop(*args):
+        raise Interrupted
+
+    with monkeypatch.context() as crash, pytest.raises(Interrupted):
+        crash.setattr(crop_files, "_identity", stop)
+        _capture(store, 1)
+    reopened = FaceCaptureStore(tmp_path)
+    assert old.is_file() and reopened.faces(1)[0]["crop_path"] == str(old)
+    with store._connect() as connection:
+        connection.execute("begin")
+        sample = crop_inventory(connection)
+    leftovers = [file for file in old.parent.glob("*.jpg") if file != old]
+    assert sample["uncertain"] and sample["unreferenced"] == len(leftovers)
+    assert all(file.stat().st_size == 0 for file in leftovers)
 
 
 def test_another_opener_cannot_remove_an_active_write(tmp_path, monkeypatch):
@@ -252,6 +372,19 @@ def test_blocked_queue_entry_does_not_starve_a_later_page(tmp_path, monkeypatch)
     assert all(not p.exists() for p in paths[1:])
 
 
+def test_old_directory_identity_does_not_block_a_current_claim_in_the_same_page(tmp_path, monkeypatch):
+    store = FaceCaptureStore(tmp_path)
+    stale, current = _capture(store, 1), _capture(store, 2)
+    _retire_without_unlink(store, monkeypatch, 1, 2)
+    with store._connect() as connection:
+        connection.execute(
+            "update face_crop_deletions set witness='old'||substr(witness,instr(witness,':')), attempts=0 "
+            "where crop_path=?", (str(stale),))
+    assert store.retry_crop_deletions() == 1
+    assert stale.is_file() and not current.exists()
+    assert list(_pending(store)) == [str(stale)]
+
+
 def test_retry_does_not_recreate_an_offline_database(tmp_path, monkeypatch):
     store = FaceCaptureStore(tmp_path / "face?#%")
     path = _capture(store, 1)
@@ -284,7 +417,7 @@ def test_inventory_counts_only_bounded_candidates_and_never_drains_the_queue(tmp
         sample = crop_inventory(conn, limit=2)
         assert sample["truncated"] and sample["visited"] == 2
         assert crop_inventory(conn) == dict(
-            visited=6, referenced=1, pending=1, unreferenced=1, unknown=1, truncated=False, uncertain=True)
+            visited=7, referenced=1, pending=1, unreferenced=1, unknown=1, truncated=False, uncertain=True)
         assert conn.in_transaction and not conn.total_changes
         assert sidecars == {p.name for p in tmp_path.iterdir()}
         with pytest.raises(ValueError):
@@ -306,6 +439,25 @@ def _version_one(tmp_path, monkeypatch):
             previous.setitem(MIGRATIONS, "face", MIGRATIONS["face"][:1])
             migrate_schema(conn, "face")
     return database
+
+
+def test_read_only_inventory_without_a_restored_performance_index(tmp_path):
+    from survng.app.face_capture.inventory import crop_inventory
+
+    store = FaceCaptureStore(tmp_path)
+    for event in range(1, 4):
+        _capture(store, event).unlink()
+    retained = _capture(store, 4)
+    with store._connect() as conn:
+        conn.execute("drop index face_captures_crop")
+        conn.execute("pragma query_only=1")
+        conn.execute("begin")
+        clipped = crop_inventory(conn, limit=3)
+        assert clipped["unknown"] == 1 and clipped["uncertain"] and not clipped["unreferenced"]
+        complete = crop_inventory(conn)
+        assert complete["referenced"] == 1 and complete["uncertain"]
+        assert conn.in_transaction and not conn.total_changes and retained.is_file()
+        assert not conn.execute("select 1 from sqlite_schema where name='face_captures_crop'").fetchone()
 
 
 def test_upgrade_retains_unverifiable_legacy_files_and_restores_only_performance_indexes(tmp_path, monkeypatch):
@@ -356,6 +508,12 @@ def test_upgrade_conflict_rolls_back_the_whole_step_and_retries(tmp_path, monkey
 
 
 @pytest.mark.parametrize("damage", [
+    "drop table face_crop_deletions;"
+    "create table face_crop_deletions(crop_path text not null primary key,witness text not null,"
+    "attempts integer not null,unique(attempts) on conflict replace)",
+    "create unique index competing on face_crop_deletions(attempts) where attempts<2",
+    "create unique index competing on face_crop_deletions(lower(crop_path))",
+    "create unique index competing on face_crop_deletions(crop_path collate nocase)",
     "drop index face_captures_crop;create index face_captures_crop on face_captures(event_id)",
     "drop index face_crop_deletions_attempts;"
     "create index face_crop_deletions_attempts on face_crop_deletions(attempts) where attempts>1",
@@ -377,6 +535,17 @@ def test_restored_incompatible_schema_stops_before_cleanup(tmp_path, monkeypatch
     with pytest.raises(SchemaMigrationError, match="face"):
         FaceCaptureStore(tmp_path)
     assert old.is_file()
+
+
+def test_redundant_unique_path_key_preserves_independent_claims(tmp_path, monkeypatch):
+    store = FaceCaptureStore(tmp_path)
+    files = [_capture(store, event) for event in (1, 2)]
+    with store._connect() as connection:
+        connection.execute("create unique index extra on face_crop_deletions(attempts,crop_path) where attempts>=0")
+    _retire_without_unlink(store, monkeypatch, 1, 2)
+    assert len(_pending(store)) == 2
+    assert not _pending(FaceCaptureStore(tmp_path))
+    assert all(not file.exists() for file in files)
 
 
 def test_indeterminate_interrupted_write_stays_for_manual_review(tmp_path, monkeypatch):
