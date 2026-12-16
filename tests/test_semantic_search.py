@@ -1687,6 +1687,7 @@ class SemanticIndexTest(unittest.TestCase):
             generation=self.identity.generation,
             force_rebuild=False,
             expected_signature=(0, 0),
+            revisions=None,
             dirty_event_ids=set(),
             window_days=0,
         )
@@ -2539,6 +2540,14 @@ class SemanticCacheWindowTest(unittest.TestCase):
         # Rows predate the main-store migration. Untouched blocks have no
         # stamp and must not need a synchronous startup backfill.
         with sqlite3.connect(self.database_path) as connection:
+            # Recreate the pre-migration fixture. Even a fresh standalone
+            # projection now installs stamps, so discard them before loading
+            # sparse historical IDs with no corresponding change history.
+            for name, in connection.execute(
+                "select name from sqlite_schema where type='trigger' and name glob 'semantic_stamp_*'"
+            ).fetchall():
+                connection.execute(f"drop trigger {name}")
+            connection.execute("drop table semantic_cache_blocks")
             if sparse:
                 connection.execute("update semantic_embeddings set id=id*512")
             connection.execute(
