@@ -926,12 +926,13 @@ def external_snapshot_location(tmp_path, request):
 
 @pytest.mark.parametrize("prebound", [False, True])
 @pytest.mark.parametrize("recover", [False, True])
-def test_external_snapshot_retarget_after_restart_preserves_unrelated_media(tmp_path, recover, prebound):
+@pytest.mark.parametrize("external", [True, False], ids=["external", "primary"])
+def test_snapshot_retarget_after_restart_preserves_unrelated_media(tmp_path, recover, prebound, external):
     from survng.app.config import MediaStorageConfig, MediaStorageLocationConfig
     from survng.app.main_database import forget_startup_recovery
     from survng.app.media_storage import MediaStorageRegistry
 
-    store, original, names = _linked_snapshot_root(tmp_path, external=True)
+    store, original, names = _linked_snapshot_root(tmp_path, external=external)
     replacement = tmp_path / "sibling"
     replacement.mkdir()
     if prebound:
@@ -941,15 +942,21 @@ def test_external_snapshot_retarget_after_restart_preserves_unrelated_media(tmp_
         sibling.configure_volume_identity(database_dir=tmp_path / "db", recording_index_dir=tmp_path / "index")
         sibling.directory("snapshots", "b")
         assert sibling.volume_gate().store.get(replacement).history_verified
-    event = store.add_event("a", "motion", snapshot_path=names["configured"],
-                            created_at="1969-01-01T00:00:00+00:00")
-    assert event["snapshot_path"] == names["configured"]
+    if external:
+        event = store.add_event("a", "motion", snapshot_path=names["configured"],
+                                created_at="1969-01-01T00:00:00+00:00")
+        assert event["snapshot_path"] == names["configured"]
+    else:
+        # New primary events use portable names. A legacy asset can still
+        # contain the absolute configured name alone.
+        with store._connect() as db:
+            db.execute("insert into scene_snapshot_assets values (?,'a','1969',4)", (names["configured"],))
     if recover:
         with store._connect() as db:
             db.execute("insert into media_deletion_claims values (?, 'snapshot', '1969')", (names["configured"],))
 
     # Reconstruct both the registry and the event store after the link changes.
-    # The new location did not own this event, even if it contains a namesake.
+    # The new location did not own this image, even if it contains a namesake.
     unrelated = replacement / names["relative"]
     unrelated.parent.mkdir(parents=True, exist_ok=True)
     if not recover:
@@ -970,17 +977,47 @@ def test_external_snapshot_retarget_after_restart_preserves_unrelated_media(tmp_
     result = reopened.apply_snapshot_retention(0, 1)
     if not recover:
         assert unrelated.read_bytes() == b"unrelated"
-        spare = unrelated.with_name("unused.jpg")
-        spare.write_bytes(b"other")
-        reopened._delete_snapshot_if_unreferenced(str(Path(names["configured"]).with_name("unused.jpg")))
-        assert spare.read_bytes() == b"other"
+    spare = unrelated.with_name("unused.jpg")
+    spare.write_bytes(b"other")
+    reopened._delete_snapshot_if_unreferenced(str(Path(names["configured"]).with_name("unused.jpg")))
+    assert spare.read_bytes() == b"other"
     assert result["deleted_files"] == int(prebound) and result["missing_files"] == 0
     if prebound:
         assert not owned.exists()
     assert original.read_bytes() == b"keep"
     with reopened._connect() as db:
-        assert db.execute("select snapshot_path from events where id=?", (event["id"],)).fetchone()[0] == names["configured"]
+        if external:
+            row = db.execute("select snapshot_path from events where id=?", (event["id"],)).fetchone()
+        else:
+            row = db.execute("select snapshot_path from scene_snapshot_assets").fetchone()
+        assert row and row[0] == names["configured"]
         assert db.execute("select count(*) from media_deletion_claims").fetchone()[0] == int(recover)
+
+
+@pytest.mark.parametrize("portable", [True, False])
+def test_linked_snapshot_root_needs_independent_owner_without_registry(tmp_path, portable):
+    real = tmp_path / "real"
+    image = real / "snapshots" / "image.jpg"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"keep")
+    root = tmp_path / "configured"
+    root.symlink_to(real, target_is_directory=True)
+    store = EventStore(root, tmp_path / "db")
+    relative = "snapshots/image.jpg"
+    with store._connect() as db:
+        db.execute("insert into scene_snapshot_assets values (?, 'a', '1969', 4)", (str(root / relative),))
+    assert store.apply_snapshot_retention(0, 1)["selected_files"] == 0
+    assert image.read_bytes() == b"keep"
+
+    with store._connect() as db:
+        db.execute("insert into events(camera_id,kind,created_at,snapshot_path) values ('b','motion','1968',?)",
+                   (relative if portable else str(image),))
+    result = store.apply_snapshot_retention(0, 1)
+    assert (result["deleted_files"], result["deleted_bytes"]) == (1, 4)
+    assert not image.exists()
+    with store._connect() as db:
+        assert not db.execute("select 1 from events where snapshot_path!=''").fetchone()
+        assert not db.execute("select 1 from scene_snapshot_assets").fetchone()
 
 
 def test_external_snapshot_recovery_after_reference_commit(tmp_path, monkeypatch):
@@ -1081,6 +1118,10 @@ def test_linked_snapshot_root_rechecks_late_owner(linked_snapshot_root, monkeypa
     store, image, names = linked_snapshot_root
     with store._connect() as db:
         db.execute("insert into scene_snapshot_assets values (?,'a','1969',4)", (names[old],))
+        if old == "configured":
+            # The configured winner needs an independently stored owner
+            # before we can exercise the race between discovery and claim.
+            db.execute("insert into scene_snapshot_assets values (?,'a','1968',4)", (names["relative"],))
     discover = store._snapshot_retention_candidates
 
     def late(cutoff, limit):
