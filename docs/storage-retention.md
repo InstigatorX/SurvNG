@@ -106,8 +106,9 @@ expired read budget can leave an observation incomplete. A ready status
 confirms the schema check only.
 
 **Pending cleanup** shows current snapshot claims, queued motion sample
-removals, queued face crops when supported and export recovery work across
-all worker pages. These counts include work in progress. A motion,
+removals, face crop retries when supported and export recovery work across
+all worker pages. Held face entries require manual review because the worker
+cannot establish the file's identity. Counts include work in progress. A motion,
 snapshot or crop queue over 10,000 rows shows an unavailable count.
 The export total includes interrupted rollbacks with no saved path and
 excludes protected failures. Bytes come from job records. The worker

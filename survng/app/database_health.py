@@ -63,26 +63,41 @@ def _file_size(path: Path) -> int:
     return info.st_size
 
 
-def _queue_size(
-    conn: sqlite3.Connection, table: str, columns: str, role: str | None = None,
-) -> int | None:
+def _queue_exists(conn: sqlite3.Connection, table: str, columns: str) -> bool:
     # Queue tables can be created lazily. A missing or unrelated table is
     # different from a verified empty queue. Never read media paths.
     if not conn.execute(
         "select 1 from main.sqlite_schema where type='table' and rootpage>0 and name=?", (table,),
     ).fetchone():
-        return None
+        return False
     fields = columns.split()
     info = list(conn.execute(f"pragma main.table_info({table})"))
-    if not set(fields) <= {r[1] for r in info} or [r[1] for r in info if r[5]] != [fields[0]]:
+    return set(fields) <= {r[1] for r in info} and [r[1] for r in info if r[5]] == [fields[0]]
+
+
+def _crop_queue(conn: sqlite3.Connection) -> tuple[int | None, int | None]:
+    if not _queue_exists(conn, "face_crop_deletions", "crop_path witness attempts"):
+        return None, None
+    # Only nonnegative attempts can be retried. Negative entries need
+    # manual review. Scan each journal row at most once, up to the cap.
+    seen, valid, retry = conn.execute(
+        "select count(*), count(case when typeof(attempts)='integer' then 1 end), "
+        "coalesce(sum(attempts >= 0),0) from (select attempts from main.face_crop_deletions limit ?)",
+        (MAX_QUEUE_ROWS + 1,),
+    ).fetchone()
+    if seen > MAX_QUEUE_ROWS or valid != seen:
+        return None, None
+    return retry, seen - retry
+
+
+def _queue_size(conn: sqlite3.Connection, table: str, columns: str, role: str) -> int | None:
+    if not _queue_exists(conn, table, columns):
         return None
     # Cap the source before filtering. With mixed claims even a role matching
     # zero rows must not walk a large queue. Never return a truncated total.
-    selected = "1" if role is None else "role=?"
-    args = (MAX_QUEUE_ROWS + 1,) if role is None else (role, MAX_QUEUE_ROWS + 1)
     seen, count = conn.execute(
-        f"select count(*), coalesce(sum(matches),0) from "
-        f"(select {selected} as matches from main.{table} limit ?)", args,
+        "select count(*), coalesce(sum(matches),0) from "
+        f"(select role=? as matches from main.{table} limit ?)", (role, MAX_QUEUE_ROWS + 1),
     ).fetchone()
     return count if seen <= MAX_QUEUE_ROWS else None
 
@@ -142,7 +157,7 @@ def _inspect(
                     conn, "media_deletion_work", "path role created_at", "motion_audit",
                 )
             elif name == "face":
-                data["crop_deletions"] = _queue_size(conn, "face_crop_deletions", "crop_path witness attempts")
+                data["crop_deletions"], data["crop_held"] = _crop_queue(conn)
             elif name == "exports":
                 count, size = MediaExportStore.pending_deletion_totals(conn)
                 data.update(pending_exports=count, pending_bytes=size)

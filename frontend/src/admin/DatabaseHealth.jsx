@@ -89,10 +89,10 @@ function Cleanup({ files, retention }) {
     <div className="db-queue">
       <span><small>Snapshot claims</small>{number(files.main?.snapshot_claims)}</span>
       <span><small>Motion samples</small>{number(files.main?.motion_deletions)}</span>
-      <span><small>Face crops</small>{number(files.face?.crop_deletions)}</span>
+      <span><small>Face crops</small>{number(files.face?.crop_deletions)} to retry · {number(files.face?.crop_held)} held</span>
       <span><small>Export jobs</small>{number(files.exports?.pending_exports)} · {bytes(files.exports?.pending_bytes)}</span>
     </div>
-    <p className="db-caption">Counts include work in progress. Export bytes are recorded claims. The artifacts may already be gone.</p>
+    <p className="db-caption">Counts include work in progress. Held face crops need manual review. Export bytes are recorded claims. The artifacts may already be gone.</p>
     {retention && <details>
       <summary>Database cleanup · {retention.running ? "Running" : retention.error ? "Last run failed" : retention.enabled ? "Scheduled" : "Disabled"}</summary>
       {run ? <>
