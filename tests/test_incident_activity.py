@@ -128,6 +128,52 @@ class IncidentActivityTest(unittest.TestCase):
         again = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=1, now=BASE)
         self.assertEqual(again, payload)
 
+    def test_activity_zone_index_upgrades_existing_store_and_follows_visibility_changes(self):
+        self.add(0, [detection("person", zones=["outside", "entry"]),
+                     detection("dog", x=500, zones=["entry"], confidence_eligible=False)])
+        # Simulate an existing, populated store without the optional index.
+        with self.store._connect() as db:
+            db.execute("drop index if exists scene_activity_zones")
+        manager = SimpleNamespace(events=self.store)
+        original = IncidentQueryService.activity(manager, days=1, now=BASE)
+        self.assertEqual(original["zones"], ["entry", "outside"])
+
+        reopened = EventStore(Path(self.tmp.name))
+        manager.events = reopened
+        self.assertEqual(IncidentQueryService.activity(manager, days=1, now=BASE), original)
+        with reopened._connect() as db:
+            indexes = {r["name"] for r in db.execute("pragma index_list('scene_observation_zones')")}
+            self.assertIn("scene_activity_zones", indexes)
+            self.assertIn("scene_observation_zones_episode", indexes)
+            db.execute("update scene_observation_zones set displayable=0 where zone='entry'")
+            db.execute("update scene_observation_zones set zone='' where zone='outside'")
+        self.assertEqual(IncidentQueryService.activity(manager, days=1, now=BASE)["zones"], [])
+        with reopened._connect() as db:
+            db.execute("update scene_observation_zones set displayable=1 where zone='entry'")
+        self.assertEqual(IncidentQueryService.activity(manager, days=1, now=BASE)["zones"], ["entry"])
+
+    def test_activity_uses_the_corrected_object_across_episode_pages_but_keeps_zones_local(self):
+        # A linked object can qualify through another episode. The face still
+        # contributes its own zone, and the hidden detection contributes none.
+        self.add(0, [detection("car", zones=["hidden"], confidence_eligible=False),
+                     detection("face", x=400, zones=["entry"])])
+        other = self.add(3600, [detection("truck", zones=["lane"])], camera="yard")
+        with self.store._connect() as db:
+            db.execute("update scene_objects set label_override='van' where facet_label='car'")
+            db.execute(
+                "update scene_observations set object_id=(select id from scene_objects where facet_label='car') "
+                "where event_id=?", (other["id"],))
+        now = BASE + 3600
+        manager = SimpleNamespace(events=self.store)
+        with patch.object(scenes, "_ACTIVITY_PAGE_SIZE", 1):
+            result = IncidentQueryService.activity(manager, days=1, now=now)
+        self.assertEqual(result, {
+            "generated_at": now, "start_epoch": now - 2 * 86400, "end_epoch": now, "days": 1,
+            "truncated": False, "cameras": ["yard", "drive"], "labels": ["van"], "zones": ["lane", "entry"],
+            "rows": [[now, 0, [0], [], [0]], [BASE, 0, [1], [0], [1]]],
+        })
+        self.assertEqual(IncidentQueryService.activity(manager, days=1, now=now), result)
+
     def test_activity_uses_one_reader_while_a_correction_commits(self):
         event = self.add(0, [detection("cat", zones=["old"])])
         incident = self.store.scene_incident(event_id=event["id"])["id"]

@@ -8,7 +8,38 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import TypedDict
+
 from ..incident_utils import portable_media_path
+
+
+class _ReportObject(TypedDict, total=False):
+    status: Any
+    motion_qualification: Any
+    label: Any
+    incident_eligible: Any
+
+
+class _ReportFeatures(TypedDict, total=False):
+    depth_attribution: Any
+    suppression_verification: Any
+
+
+_REPORT_OBJECTS = TypeAdapter(list[_ReportObject])
+_REPORT_FEATURES = TypeAdapter(_ReportFeatures)
+
+
+def _report_json(raw: str, projection: TypeAdapter[Any]) -> Any:
+    """Materialize only the top-level fields needed by the motion report."""
+    # Keep the original Python truthiness and identity checks. In particular,
+    # an empty qualification and an unknown-only qualification are distinct.
+    try:
+        return projection.validate_json(raw, strict=True)
+    except ValidationError:
+        # The original decoder also accepts legacy arrays with non-object
+        # entries and leaves malformed JSON to the caller's existing handler.
+        return json.loads(raw)
 
 
 def _motion_qualification(objects: Any) -> dict[str, Any] | None:
@@ -25,6 +56,24 @@ def _motion_qualification(objects: Any) -> dict[str, Any] | None:
         ),
         None,
     )
+
+
+def _report_features(raw: str, *, check_suppression: bool) -> dict[str, Any]:
+    """Skip unrelated pipeline telemetry without interpreting substrings as decisions."""
+    # Both keys contain only ASCII letters and underscores, so the only
+    # alternative JSON spelling includes a Unicode escape. Let the decoder
+    # handle all possible matches, including nested and duplicate keys.
+    if (
+        '"depth_attribution"' not in raw
+        and (not check_suppression or '"suppression_verification"' not in raw)
+        and "\\u" not in raw
+    ):
+        return {}
+    try:
+        features = _report_json(raw, _REPORT_FEATURES)
+    except json.JSONDecodeError:
+        return {}
+    return features if isinstance(features, dict) else {}
 
 
 class EventStoreMotionIntelligenceMixin:
@@ -672,30 +721,13 @@ class EventStoreMotionIntelligenceMixin:
         # Leave both time ranges indexable for site-wide and per-camera panels.
         camera_filter = " and camera_id = ?" if camera_id else ""
         bounds = (since, camera_id) if camera_id else (since,)
-        with self._connect() as conn:
-            event_rows = conn.execute(
-                f"""
-                select camera_id, objects_json
-                from events
-                where kind = 'motion' and created_at >= ?{camera_filter}
-                  and objects_json like '%motion_qualification%'
-                """,
-                bounds,
-            ).fetchall()
-            audit_rows = conn.execute(
-                f"""
-                select camera_id, mode, reason, event_id, object_detected,
-                       trigger_count, features_json, category
-                from motion_audits
-                where created_at >= ?{camera_filter}
-                """,
-                bounds,
-            ).fetchall()
-
         summaries: dict[tuple[str, str], dict[str, Any]] = {}
 
         def summary_for(camera_id: str, mode: str) -> dict[str, Any]:
-            return summaries.setdefault((camera_id, mode), {
+            key = (camera_id, mode)
+            if key in summaries:
+                return summaries[key]
+            summaries[key] = {
                 "allowed_events": 0,
                 "object_events": 0,
                 "no_object_events": 0,
@@ -729,16 +761,17 @@ class EventStoreMotionIntelligenceMixin:
                     "correlation_accepted": 0,
                     "correlation_rejected": 0,
                 },
-            })
+            }
+            return summaries[key]
 
-        for row in event_rows:
+        def add_event(row: sqlite3.Row) -> None:
             try:
-                objects = json.loads(str(row["objects_json"] or "[]"))
+                objects = _report_json(str(row["objects_json"] or "[]"), _REPORT_OBJECTS)
             except (json.JSONDecodeError, TypeError):
-                continue
+                return
             qualification = _motion_qualification(objects)
             if not qualification:
-                continue
+                return
             mode = str(qualification.get("mode") or "unknown")
             summary = summary_for(str(row["camera_id"]), mode)
             object_detected = any(
@@ -775,16 +808,14 @@ class EventStoreMotionIntelligenceMixin:
                 bool(qualification.get("suppression_verification_rescued"))
             )
 
-        for row in audit_rows:
-            try:
-                features = json.loads(str(row["features_json"] or "{}"))
-            except (json.JSONDecodeError, TypeError):
-                features = {}
-            depth_attribution = (
-                features.get("depth_attribution")
-                if isinstance(features, dict)
-                else None
+        def add_audit(row: sqlite3.Row) -> None:
+            linked = row["event_id"] is not None
+            category = str(row["category"] or "qualification")
+            features = _report_features(
+                str(row["features_json"] or ""),
+                check_suppression=not linked and category not in {"visual_backup", "active_followup"},
             )
+            depth_attribution = features.get("depth_attribution")
             if isinstance(depth_attribution, dict):
                 summary = summary_for(
                     str(row["camera_id"]), str(row["mode"] or "unknown")
@@ -818,18 +849,17 @@ class EventStoreMotionIntelligenceMixin:
                                 if isinstance(item, dict)
                             )
                     depth_shadow[field] += max(0, int(value or 0))
-            if row["event_id"] is not None:
-                continue
+            if linked:
+                return
             summary = summary_for(str(row["camera_id"]), str(row["mode"] or "unknown"))
-            category = str(row["category"] or "qualification")
             if category == "visual_backup":
                 visual_reason = str(row["reason"] or "")
                 if visual_reason == "startup_not_ready":
                     summary["visual_backup_not_ready"] += 1
-                    continue
+                    return
                 if visual_reason == "visual_backup_below_threshold":
                     summary["visual_backup_below_threshold"] += 1
-                    continue
+                    return
                 summary["visual_backup_attempts"] += 1
                 if row["object_detected"] is None:
                     summary["visual_backup_incomplete"] += 1
@@ -837,7 +867,7 @@ class EventStoreMotionIntelligenceMixin:
                     summary["visual_backup_objects"] += 1
                 else:
                     summary["visual_backup_no_object"] += 1
-                continue
+                return
             if category == "active_followup":
                 summary["active_followup_attempts"] += 1
                 if row["object_detected"] is None:
@@ -846,7 +876,7 @@ class EventStoreMotionIntelligenceMixin:
                     summary["active_followup_objects"] += 1
                 else:
                     summary["active_followup_no_object"] += 1
-                continue
+                return
             summary["visual_filtered"] += 1
             summary["suppression_verification_checks"] += int(
                 bool(features.get("suppression_verification"))
@@ -854,6 +884,30 @@ class EventStoreMotionIntelligenceMixin:
             summary["unreviewed_visual_filters"] += int(
                 row["object_detected"] is None
             )
+
+        # Stream each time range in one statement. Release the event reader
+        # before opening the audit reader and retain only the summary buckets.
+        with self._connect() as conn:
+            for row in conn.execute(
+                f"""
+                select camera_id, objects_json
+                from events
+                where kind = 'motion' and created_at >= ?{camera_filter}
+                  and objects_json like '%motion_qualification%'
+                """,
+                bounds,
+            ):
+                add_event(row)
+        with self._connect() as conn:
+            for row in conn.execute(
+                f"""
+                select camera_id, mode, reason, event_id, object_detected, features_json, category
+                from motion_audits
+                where created_at >= ?{camera_filter}
+                """,
+                bounds,
+            ):
+                add_audit(row)
 
         by_camera: dict[str, dict[str, dict[str, Any]]] = {}
         for (camera_id, mode), summary in summaries.items():
