@@ -266,18 +266,19 @@ class Siglip2Tokenizer:
     """
 
     def __init__(self, path: Path) -> None:
-        from tokenizers import Tokenizer
+        from tokenizers import Tokenizer, Truncation
         from tokenizers import normalizers
 
         vocabulary = path.read_bytes()
         self.vocabulary_digest = hashlib.sha256(vocabulary).hexdigest()
-        tokenizer = Tokenizer.from_buffer(vocabulary)
+        tokenizer = Tokenizer.from_str(vocabulary.decode("utf-8"))
         current = tokenizer.normalizer
         tokenizer.normalizer = normalizers.Sequence(
             [normalizers.Lowercase()] if current is None else [normalizers.Lowercase(), current]
         )
-        tokenizer.enable_truncation(max_length=SIGLIP2_TEXT_LENGTH)
-        self._tokenizer = tokenizer
+        tokenizer.truncation = Truncation(max_length=SIGLIP2_TEXT_LENGTH)
+        # Settings are fixed at compile(); the compiled tokenizer is immutable.
+        self._tokenizer = tokenizer.compile()
 
     def __call__(self, texts: Sequence[str]) -> dict[str, object]:
         import numpy as np

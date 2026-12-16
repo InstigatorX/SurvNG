@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from tokenizers import Tokenizer
+from tokenizers import Padding, Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
@@ -25,12 +25,22 @@ from survng.app.semantic_search import (
     build_semantic_search,
 )
 from survng.app.siglip2_search import (
+    SIGLIP2_FILES,
+    SIGLIP2_PACKAGE_DIRNAME,
     SIGLIP2_TEXT_LENGTH,
     Siglip2Tokenizer,
     ensure_siglip2_package,
     siglip2_manifest,
     siglip2_package_dir,
     siglip2_semantic_contract,
+)
+
+
+# Text and its leading ids (end-of-sequence is 1, then pad id 0 to 64), taken
+# from the pinned tokenizer.json with tokenizers 0.23.3 and 1.0.0.
+_SIGLIP2_GOLDEN_IDS: tuple[tuple[str, tuple[int, ...]], ...] = (
+    ("red truck", (854, 9564, 1)),
+    ("RED TRUCK", (854, 9564, 1)),
 )
 
 
@@ -196,7 +206,7 @@ class Siglip2ContractTest(unittest.TestCase):
             unk_token="[UNK]",
         ))
         tokenizer.pre_tokenizer = Whitespace()
-        tokenizer.enable_padding(length=SIGLIP2_TEXT_LENGTH, pad_id=0, pad_token="[PAD]")
+        tokenizer.padding = Padding(length=SIGLIP2_TEXT_LENGTH, pad_id=0, pad_token="[PAD]")
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "tokenizer.json"
             tokenizer.save(str(path))
@@ -208,6 +218,28 @@ class Siglip2ContractTest(unittest.TestCase):
         self.assertTrue(np.array_equal(encoded["input_ids"][0], encoded["input_ids"][1]))
         self.assertEqual(int(encoded["input_ids"][0, 0]), 2)
         self.assertEqual(int(encoded["input_ids"][0, -1]), 0)
+
+    def test_the_pinned_tokenizer_file_keeps_its_token_ids(self) -> None:
+        """Run where the SigLIP 2 package is installed; a tokenizers upgrade must not move ids.
+
+        The vocabulary digest covers the file, not the library, so a library
+        that tokenized differently would only show up as shifted search results.
+        """
+        path = Path(os.environ.get("SURVNG_SIGLIP2_TOKENIZER") or (
+            Path(__file__).resolve().parents[1] / "models" / SIGLIP2_PACKAGE_DIRNAME / "tokenizer.json"
+        ))
+        if not path.is_file():
+            self.skipTest(f"the SigLIP 2 tokenizer file is not installed at {path}")
+        pinned = next(digest for name, digest, _size in SIGLIP2_FILES if name == "tokenizer.json")
+        loaded = Siglip2Tokenizer(path)
+        if loaded.vocabulary_digest != pinned:
+            self.skipTest(f"{path} is not the pinned SigLIP 2 tokenizer file")
+
+        encoded = loaded([text for text, _ids in _SIGLIP2_GOLDEN_IDS])["input_ids"]
+
+        for row, (text, ids) in zip(encoded, _SIGLIP2_GOLDEN_IDS):
+            with self.subTest(text=text):
+                self.assertEqual(row.tolist(), [*ids, *([0] * (SIGLIP2_TEXT_LENGTH - len(ids)))])
 
 
 class Siglip2StartupTest(unittest.TestCase):

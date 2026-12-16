@@ -9,9 +9,9 @@ openvino==2026.5.1
 # Whisper speech transcription; these three builds must match.
 openvino-genai==2026.5.1.0
 openvino-tokenizers==2026.5.1.0
-# tokenizers 1.x drops Tokenizer.from_buffer/encode/enable_truncation, which
-# survng/app/siglip2_search.py uses; migrate that tokenizer before raising this.
-tokenizers>=0.23.3,<0.24
+# Before raising the cap, run tests/test_siglip2_semantic.py where the SigLIP 2
+# package is installed: token ids from the pinned tokenizer.json must not move.
+tokenizers>=1.0.0,<1.1
 ftfy>=6.3.1,<7
 regex>=2026.12.10,<2027
 coremltools>=9.0,<10; platform_system=="Darwin"
