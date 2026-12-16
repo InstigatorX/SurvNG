@@ -137,7 +137,16 @@ def test_routes_name_merge_and_serve_only_store_crops(setup, tmp_path):
         endpoint["/api/face-groups/{group_id}:GET"](second)
     assert error.value.status_code == 404
     face_id = merged["faces_list"][0]["id"]
-    assert Path(endpoint["/api/face-captures/{face_id}/image:GET"](face_id).path).is_file()
+    image = endpoint["/api/face-captures/{face_id}/image:GET"]
+    direct = Path(image(face_id).path)
+    assert direct.is_file()
+    other = next(path for path in store.crop_dir.rglob("*.jpg") if path != direct)
+    saved = direct.rename(tmp_path / "saved")
+    direct.symlink_to(other)
+    with pytest.raises(HTTPException) as error:
+        image(face_id)
+    assert error.value.status_code == 404
+    saved.replace(direct)
     with store._connect() as connection:  # a row pointing outside the crop folder is never served
         connection.execute("update face_captures set crop_path = ? where id = ?", (str(tmp_path / "survng.sqlite3"), face_id))
     with pytest.raises(HTTPException) as error:

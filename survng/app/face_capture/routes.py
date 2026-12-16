@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from . import crop_files
 from .groups import GroupNotFound
 from .store import SeedConflict
 
@@ -233,11 +234,10 @@ def create_face_capture_router(deps: FaceCaptureRouteDependencies) -> APIRouter:
         path = capture.groups.face_crop_path(face_id)
         if not path:
             raise HTTPException(status_code=404, detail="face not found")
-        resolved = Path(path).resolve()
-        # Only crops the store wrote are served.
-        if not resolved.is_relative_to(capture.store.crop_dir.resolve()) or not resolved.is_file():
+        direct = Path(path).absolute()
+        if not crop_files.servable(capture.store.crop_dir, direct):
             raise HTTPException(status_code=404, detail="face image not found")
-        return FileResponse(resolved, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+        return FileResponse(direct, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
     @router.get("/api/face-names")
     def list_names() -> dict[str, Any]:
