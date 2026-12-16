@@ -502,6 +502,8 @@ def migrate_schema(conn: sqlite3.Connection, database: str) -> None:
             step = steps[version]
             started = time.monotonic()
             step.apply(conn, database)
+            if step is _SPEECH_FTS:
+                speech_fts.install_update_trigger(conn)
             version += 1
             conn.execute(
                 "insert into schema_migrations "
@@ -531,8 +533,9 @@ def _restore_speech_index(conn: sqlite3.Connection, *, disable: bool) -> None:
         if disable:
             for statement in speech_fts.DISABLE:
                 conn.execute(statement)
-        elif not speech_fts.healthy(conn):
+        elif not speech_fts.verify_and_upgrade(conn):
             _SPEECH_FTS.apply(conn, "speech")
+            speech_fts.install_update_trigger(conn)
         conn.commit()
     except BaseException:
         conn.rollback()
