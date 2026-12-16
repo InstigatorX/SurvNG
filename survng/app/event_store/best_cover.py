@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..database_polling import polling_connection
-from ..incident_utils import portable_media_path, snapshot_deletion_claimed
+from ..incident_utils import portable_media_path
 
 BEST_COVER_TERMINAL_STATES = frozenset({"done", "skipped", "exhausted"})
 # Matches the fixed episode inactivity grace in scene admission: an episode
@@ -343,7 +343,7 @@ class EventStoreBestCoverMixin:
                         "and lease_owner=? and lease_expires_at_epoch>?",
                         (event_id, lease_owner, time.time())).fetchone() is None:
             raise EventSnapshotChangedError("best cover lease changed or expired")
-        if snapshot_deletion_claimed(conn, self.storage_dir, portable_snapshot):
+        if self._snapshot_deletion_claimed(conn, portable_snapshot):
             return "snapshot_deletion_claimed", None, ""
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         if row is None:
