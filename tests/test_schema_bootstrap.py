@@ -19,11 +19,15 @@ def test_concurrent_first_start(tmp_path, factory, domain):
         start.wait()
         store = factory(tmp_path)
         with store._connect() as conn:
-            return preflight_schema(conn, domain)
+            version = preflight_schema(conn, domain)
+            if domain == "speech" and not store.fts_enabled:
+                assert not conn.execute("select 1 from pragma_module_list where name='fts5'").fetchone()
+                return version == 1
+            return version == len(MIGRATIONS[domain])
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(open_store) for _ in range(4)]
-        assert [f.result(timeout=15) for f in futures] == [len(MIGRATIONS[domain])] * 4
+        assert all(f.result(timeout=15) for f in futures)
 
 
 def test_guard_releases_after_failure(tmp_path):

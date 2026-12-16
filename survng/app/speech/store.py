@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from ..main_database import ClosingDatabaseConnection
 from ..schema_bootstrap import schema_bootstrap
-from ..schema_migrations import migrate_schema, preflight_schema
+from ..schema_migrations import migrate_speech_schema, preflight_schema
 
 LOGGER = logging.getLogger("uvicorn.error")
 
@@ -66,7 +66,7 @@ class SpeechStore:
 
     def _initialize(self) -> None:
         with schema_bootstrap(self.path), self._lock, self._connect() as conn:
-            preflight_schema(conn, "speech")
+            previous_version = preflight_schema(conn, "speech")
             conn.execute("pragma journal_mode=wal")
             conn.executescript(
                 """
@@ -134,30 +134,9 @@ class SpeechStore:
                 (str(self.SCHEMA_VERSION),),
             )
             conn.commit()
-            migrate_schema(conn, "speech")
-            try:
-                conn.executescript(
-                    """
-                    create virtual table if not exists speech_segments_fts using fts5(
-                        text, content='speech_segments', content_rowid='id'
-                    );
-                    create trigger if not exists speech_segments_ai after insert on speech_segments begin
-                        insert into speech_segments_fts (rowid, text) values (new.id, new.text);
-                    end;
-                    create trigger if not exists speech_segments_ad after delete on speech_segments begin
-                        insert into speech_segments_fts (speech_segments_fts, rowid, text)
-                            values ('delete', old.id, old.text);
-                    end;
-                    create trigger if not exists speech_segments_au after update of text on speech_segments begin
-                        insert into speech_segments_fts (speech_segments_fts, rowid, text)
-                            values ('delete', old.id, old.text);
-                        insert into speech_segments_fts (rowid, text) values (new.id, new.text);
-                    end;
-                    """
-                )
-                self.fts_enabled = True
-            except sqlite3.OperationalError as error:
-                LOGGER.warning("Speech transcript search falls back to LIKE: %s", error)
+            self.fts_enabled = migrate_speech_schema(conn, previous_version)
+            if not self.fts_enabled:
+                LOGGER.warning("SQLite FTS5 unavailable, speech transcript search falls back to LIKE")
 
     # Writes ------------------------------------------------------------
 
@@ -365,8 +344,9 @@ class SpeechStore:
                 clauses.append("speech_segments_fts match ?")
                 params.append(self._fts_query(query))
             else:
-                clauses.append("s.text like ? escape '\\'")
-                params.append(self._like_query(query))
+                for term in dict.fromkeys(query.split()):
+                    clauses.append("s.text like ? escape '\\'")
+                    params.append(self._like_query(term))
         where = " and ".join(clauses)
         with self._connect() as conn:
             rows = conn.execute(
