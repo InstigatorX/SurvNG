@@ -285,6 +285,13 @@ _ADOPTED_REQUIREMENTS = {
     ("main", 1): (
         ("media_deletion_claims", "path role claimed_at"),
         ("scene_activity_decisions", "id sample_ids_json"),
+        ("scene_event_establishment", "event_id decision_id"),
+        ("scene_activity_admissions", "decision_id event_id episode_id created_at"),
+        ("scene_candidate_jobs", "id camera_id state seed_sample_ids_json decision_id updated_at"),
+        ("scene_candidate_seeds", "sample_id candidate_id"),
+        ("scene_candidate_admissions", "candidate_id generation decision_id event_id"),
+        ("acquired_sample_events", "sample_id event_id"),
+        ("acquired_sample_episodes", "sample_id episode_id"),
         ("scene_decision_samples", "decision_id sample_id"),
         ("acquired_samples", "id camera_id captured_epoch status snapshot_path recording_path"),
         ("acquired_sample_observations", "sample_id observation_id"),
