@@ -337,15 +337,16 @@ def _slow_statement(connection) -> None:
 def test_slow_transaction_splits_time_between_statements_and_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    table = SlowSiteTable("database transaction", 20.0)
-    monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
-    monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 20.0)
-    monkeypatch.setattr(main_database, "SLOW_STATEMENT_MS", 20.0)
     write_lock = TimedLock(threading.RLock())
     path = tmp_path / "survng.sqlite3"
     with connect_main_database(path, timeout=1.0, write_lock=write_lock) as connection:
         connection.execute("create table t (value integer)")
 
+    # A slow schema commit must not compete with the transaction under test.
+    table = SlowSiteTable("database transaction", 20.0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 20.0)
+    monkeypatch.setattr(main_database, "SLOW_STATEMENT_MS", 20.0)
     with connect_main_database(path, timeout=1.0, write_lock=write_lock) as connection:
         connection.create_function("pause", 1, lambda seconds: time.sleep(seconds) or 1)
         _slow_statement(connection)
