@@ -26,6 +26,7 @@ from ..main_database import (
 )
 from ..media_storage import MediaStorageRegistry, path_presence
 from ..recording_ownership import recording_locks
+from ..retention_metrics import RetentionSample, RetentionTiming
 from .recording_links import RecordingLinks
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..object_motion import tracking_motion_promotions
@@ -73,7 +74,7 @@ _SNAPSHOT_PAGE_BYTES = 1024 * 1024
 
 
 def _snapshot_rollup(
-    connect: Callable[[], MainDatabaseConnection], cutoff: str,
+    connect: Callable[[], MainDatabaseConnection], cutoff: str, timing: RetentionSample,
 ) -> list[dict[str, Any]] | None:
     """Capture compact projections on one WAL snapshot, then merge off the reader.
 
@@ -138,7 +139,7 @@ def _snapshot_rollup(
                 return False
             edge = last
 
-    with connect() as conn:
+    with timing.stage("reader_ms"), connect() as conn:
         if not conn.in_transaction:
             conn.execute("begin")
         # BLOBs use the database text encoding. Our page delimiters and
@@ -161,8 +162,12 @@ def _snapshot_rollup(
                 if budget < 0 or len(checked) >= _SNAPSHOT_PLAN_KEYS:
                     return None
                 checked.add(path)
-            if not capture(event_pages, events=True) or not capture(asset_pages, events=False):
-                return None
+            with timing.stage("events_ms"):
+                if not capture(event_pages, events=True):
+                    return None
+            with timing.stage("assets_ms"):
+                if not capture(asset_pages, events=False):
+                    return None
         except UnicodeDecodeError:
             return None
         except sqlite3.DataError as error:
@@ -176,6 +181,13 @@ def _snapshot_rollup(
         finally:
             conn.setlimit(category, limit)
 
+    with timing.stage("merge_ms"):
+        return _merge_snapshot_pages(event_pages, asset_pages, checked, budget, cutoff)
+
+
+def _merge_snapshot_pages(
+    event_pages: list[bytes], asset_pages: list[bytes], checked: set[str], budget: int, cutoff: str,
+) -> list[dict[str, Any]] | None:
     def unpack(pages: list[bytes]) -> Iterator[list[Any]]:
         nonlocal budget
         pages.reverse()
@@ -496,6 +508,7 @@ class EventStore(
         self._snapshot_storage_root = storage_dir.resolve(strict=False)
         self._snapshot_linked_roots = media_storage.linked_roots_for("snapshots") if media_storage else ()
         self.media_storage = media_storage
+        self.snapshot_rollup_timing = RetentionTiming()
         self._zone_alert_rules = zone_alert_rules
         self.db_path = (database_dir or storage_dir) / "survng.sqlite3"
         self.jobs_db_path = self.db_path.parent / "detection-jobs.sqlite3"
@@ -2170,23 +2183,24 @@ class EventStore(
         incident writers, so it must not acquire the EventStore writer mutex.
         """
         cutoff = datetime.fromtimestamp(float(cutoff_epoch), timezone.utc).isoformat()
-        cameras = None
-        if _SNAPSHOT_PLAN_SLOT.acquire(blocking=False):
-            try:
-                cameras = _snapshot_rollup(self._connect, cutoff)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                # Some imported paths group correctly in SQLite despite
-                # containing non-UTF-8 text or a non-JSON numeric value.
-                cameras = None
-            finally:
-                _SNAPSHOT_PLAN_SLOT.release()
-        if cameras is None:
-            # A large or nonstandard archive gets a complete new SQL read.
-            # No value from a discarded projection crosses into this snapshot.
-            with self._connect() as conn:
-                cameras = conn.execute(
-                    self._latest_snapshot_refs_cte()
-                    + """
+        with self.snapshot_rollup_timing.run() as timing:
+            cameras = None
+            if _SNAPSHOT_PLAN_SLOT.acquire(blocking=False):
+                try:
+                    cameras = _snapshot_rollup(self._connect, cutoff, timing)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    # Some imported paths group correctly in SQLite despite
+                    # containing non-UTF-8 text or a non-JSON numeric value.
+                    cameras = None
+                finally:
+                    _SNAPSHOT_PLAN_SLOT.release()
+            if cameras is None:
+                # A large or nonstandard archive gets a complete new SQL read.
+                # No value from a discarded projection crosses into this snapshot.
+                with timing.stage("fallback_ms"), self._connect() as conn:
+                    cameras = conn.execute(
+                        self._latest_snapshot_refs_cte()
+                        + """
                 select camera_id,
                        count(*) as file_count,
                        coalesce(sum(snapshot_size_bytes), 0) as bytes,
@@ -2205,8 +2219,8 @@ class EventStore(
                 where snapshot_rank = 1
                 group by camera_id order by camera_id
                     """,
-                    (cutoff, cutoff),
-                ).fetchall()
+                        (cutoff, cutoff),
+                    ).fetchall()
         file_count = sum(int(row["file_count"] or 0) for row in cameras)
         total_bytes = sum(int(row["bytes"] or 0) for row in cameras)
         unindexed_files = sum(int(row["unindexed_files"] or 0) for row in cameras)

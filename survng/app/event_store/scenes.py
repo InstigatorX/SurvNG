@@ -526,6 +526,13 @@ class EventStoreSceneMixin:
                 create index if not exists scene_snapshot_assets_created_at
                     on scene_snapshot_assets(created_at);
             """)
+            # The dashboard needs the zone names, including those on faces.
+            # Keep the general index for hidden zones and cascading deletes.
+            create_index_logged(
+                conn, "scene_activity_zones",
+                "create index if not exists scene_activity_zones "
+                "on scene_observation_zones(episode_id,zone) where displayable=1 and zone!=''",
+            )
             create_index_logged(
                 conn, "scene_long_episode_camera",
                 "create index if not exists scene_long_episode_camera "
