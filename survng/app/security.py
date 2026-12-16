@@ -517,7 +517,7 @@ def required_api_scope(method: str, path: str) -> ApiScope:
         return "admin"
     # Process logs can contain operationally sensitive context even after
     # redaction, so they are not part of the integration-facing read surface.
-    if path == "/api/logs":
+    if path == "/api/logs" or path.startswith("/api/maintenance/databases"):
         return "admin"
     if path == "/api/support-bundle":
         return "admin"

@@ -233,7 +233,10 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
          "tracking_delayed tracking_skipped"),
         ("system_metric_buckets", "sampled_at resolution_minutes cpu_load_percent memory_used_percent "
          "application_rss_bytes worker_rss_bytes inference_ms detection_fps detector_requests detector_failures"),
-    ),),
+    ), Migration("hourly database file sizes", sql=(
+        "create table database_file_sizes (hour integer not null, domain text not null, "
+        "size_bytes integer not null, primary key(hour, domain)) without rowid",
+    ))),
 }
 
 
@@ -283,6 +286,7 @@ _ADOPTED_REQUIREMENTS = {
     ("face", 2): (("face_captures", "crop_witness"), ("face_crop_deletions", "crop_path witness attempts")),
     ("speech", 1): (("speech_metadata", "key value"),),
     ("telemetry", 1): (("telemetry_metadata", "key value"),),
+    ("telemetry", 2): (("database_file_sizes", "hour domain size_bytes"),),
 }
 
 # Two supported independent restores can lose optional, additive fields.
@@ -321,6 +325,8 @@ def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: i
         raise SchemaMigrationError(message)
     if database == "face" and version >= 2:
         crop_schema.validate(conn)
+    if database == "telemetry" and version >= 2:
+        _validate_size_history(conn)
     if database == "main" and version >= 6:
         _validate_revision_table(conn, "semantic_cache_blocks", "block")
     if database == "recordings" and version >= 2:
@@ -332,6 +338,30 @@ def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: i
             expected = ddl.replace("create trigger if not exists", "CREATE TRIGGER")
             if expected not in triggers.values():
                 raise SchemaMigrationError("recordings: invalid retention revision triggers")
+
+
+def _validate_size_history(conn: sqlite3.Connection) -> None:
+    # Restoring columns in another order is safe. The conflict target and
+    # key order must still support one sample per domain and bounded range reads.
+    columns = {
+        row[1]: (row[2].lower(), row[3], row[5], row[6])
+        for row in conn.execute("pragma main.table_xinfo(database_file_sizes)")
+    }
+    expected = {
+        "hour": ("integer", 1, 1, 0),
+        "domain": ("text", 1, 2, 0),
+        "size_bytes": ("integer", 1, 0, 0),
+    }
+    unique = [
+        row for row in conn.execute("pragma main.index_list(database_file_sizes)") if row[2]
+    ]
+    if columns != expected or len(unique) != 1 or unique[0][3] != "pk":
+        raise SchemaMigrationError("telemetry: invalid database_file_sizes columns or primary key")
+    keys = conn.execute(
+        "select name, desc, coll from pragma_index_xinfo(?) where key order by seqno", (unique[0][1],),
+    )
+    if [tuple(row) for row in keys] != [("hour", 0, "BINARY"), ("domain", 0, "BINARY")]:
+        raise SchemaMigrationError("telemetry: invalid database_file_sizes key order or collation")
 
 
 def _validate_revision_table(conn: sqlite3.Connection, table: str, key: str) -> None:

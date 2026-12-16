@@ -36,6 +36,12 @@ from .media_sessions import (
 LOGGER = logging.getLogger(__name__)
 ACTIVE_STATUSES = {"queued", "running", "cancelling"}
 DELETION_BATCH_SIZE = 250
+_ROLLBACK = (
+    "status IN ('failed', 'cancelled') AND protected = 0 "
+    "AND (output_path != '' OR phase IN ('Rollback pending', 'Rolling back', 'Interrupted by restart'))"
+)
+_PENDING_DELETION = f"(status = 'deleting' OR ({_ROLLBACK}))"
+_PENDING_INDEX = f"media_exports_pending ON media_exports(id, size_bytes) WHERE {_PENDING_DELETION}"
 
 
 class ExportDeletionConflict(RuntimeError):
@@ -100,6 +106,9 @@ class MediaExportStore:
                 """
             )
             migrate_schema(connection, "exports")
+            # The worker pages by ID. The dashboard reads only this same queue,
+            # including claimed bytes, without scanning completed exports.
+            connection.execute(f"CREATE INDEX IF NOT EXISTS {_PENDING_INDEX}")
             connection.execute(
                 "UPDATE media_exports SET status = 'failed', phase = 'Interrupted by restart', "
                 "error = 'export interrupted by server restart', finished_at = ? "
@@ -336,22 +345,42 @@ class MediaExportStore:
         """Resume committed claims, including a crash between unlink and row removal."""
         with self._connect() as connection:
             return [str(row[0]) for row in connection.execute(
-                "SELECT id FROM media_exports WHERE (status = 'deleting' OR "
-                "(status IN ('failed', 'cancelled') AND protected = 0 "
-                "AND (output_path != '' OR phase IN ('Rollback pending', 'Rolling back', 'Interrupted by restart')))) "
-                "AND id > ? ORDER BY id LIMIT ?",
+                f"SELECT id FROM media_exports WHERE {_PENDING_DELETION} AND id > ? ORDER BY id LIMIT ?",
                 (after, DELETION_BATCH_SIZE),
             )]
+
+    @staticmethod
+    def pending_deletion_totals(connection: sqlite3.Connection) -> tuple[int, int | None]:
+        """All worker pages in one read snapshot. A corrupt size makes the sum unknown."""
+        count = total = 0
+        valid = True
+        # INDEXED BY alone can still scan a restored, same-name full index.
+        # SQLite strips IF NOT EXISTS when storing the CREATE statement.
+        if not connection.execute(
+            "SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name='media_exports_pending' AND sql=?",
+            (f"CREATE INDEX {_PENDING_INDEX}",),
+        ).fetchone():
+            raise sqlite3.DatabaseError("Pending export index unavailable")
+        # Check each value before summing to avoid SQLite silently coercing
+        # invalid bytes to zero or overflowing an integer.
+        for (size,) in connection.execute(
+            "SELECT CASE WHEN typeof(size_bytes) = 'integer' AND size_bytes >= 0 THEN size_bytes END "
+            "FROM media_exports INDEXED BY media_exports_pending "
+            f"WHERE {_PENDING_DELETION} AND id > ''"
+        ):
+            count += 1
+            if size is None:
+                valid = False
+            else:
+                total += size
+        return count, total if valid else None
 
     def claim_rollback(self, job_id: str) -> dict[str, object] | None:
         """Commit the decision before any unlink, preserving the original outcome."""
         with self._connect() as connection:
             claimed = connection.execute(
-                """
-                UPDATE media_exports SET phase = 'Rolling back'
-                WHERE id = ? AND protected = 0 AND status IN ('failed', 'cancelled')
-                  AND (output_path != '' OR phase IN ('Rollback pending', 'Rolling back', 'Interrupted by restart'))
-                """,
+                "UPDATE media_exports SET phase = 'Rolling back' "
+                f"WHERE id = ? AND {_ROLLBACK}",
                 (job_id,),
             )
             if not claimed.rowcount:
