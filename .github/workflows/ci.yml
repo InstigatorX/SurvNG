@@ -67,6 +67,7 @@ jobs:
             tests/test_depth_estimation.py \
             tests/test_inference.py \
             tests/test_inference_lifecycle.py \
+            tests/test_openvino_telemetry.py \
             tests/test_object_tracking.py \
             tests/test_camera_worker.py \
             tests/test_run_benchmarks.py \
