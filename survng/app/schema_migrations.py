@@ -14,6 +14,8 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from . import speech_fts
+
 
 class SchemaMigrationError(sqlite3.DatabaseError):
     """The database cannot safely be opened by this build."""
@@ -140,6 +142,7 @@ RECORDING_DAY_TRIGGERS = (
 
 SEMANTIC_BLOCK_TABLE = "create table if not exists semantic_cache_blocks(block integer primary key, revision blob not null)"
 
+_SPEECH_FTS = Migration("rebuild and verify transcript search", sql=speech_fts.REPAIR)
 
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
     "main": (
@@ -216,7 +219,7 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
         ("speech_segments", "id camera_id started_at ended_at peak_probability status text language "
          "score model device reason created_at updated_at content_expired voiced_dbfs noise_dbfs "
          "conversation_id chunk_index conversation_final conversation_interrupted transcript_in_conversation"),
-    ),),
+    ), _SPEECH_FTS),
     "telemetry": (_baseline(
         ("camera_metric_buckets", "camera_id sampled_at resolution_minutes expected available live_fps "
          "main_fps capture_interruptions ema_frames_sampled ema_frames_superseded ema_credible_episodes "
@@ -417,6 +420,10 @@ def _read_history(conn: sqlite3.Connection, database: str, projection: bool) -> 
         raise SchemaMigrationError(f"{database}: newer schema version {header}, upgrade SurvNG")
     if database == "main":
         _validate_recording_issues(conn)
+    if database == "speech":
+        conflict = speech_fts.conflict(conn)
+        if conflict:
+            raise SchemaMigrationError(f"speech: incompatible {conflict} definition")
     if database in ("speech", "telemetry"):
         # These are v2.1's original, independent metadata versions.
         metadata = f"{database}_metadata"
@@ -525,3 +532,34 @@ def migrate_schema(conn: sqlite3.Connection, database: str) -> None:
         except BaseException:
             conn.rollback()
             raise
+
+
+def _restore_speech_index(conn: sqlite3.Connection, *, disable: bool) -> None:
+    conn.execute("begin immediate")
+    try:
+        preflight_schema(conn, "speech")
+        if disable:
+            for statement in speech_fts.DISABLE:
+                conn.execute(statement)
+        elif not speech_fts.healthy(conn):
+            _SPEECH_FTS.apply(conn, "speech")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def migrate_speech_schema(conn: sqlite3.Connection, previous_version: int) -> bool:
+    """Adopt once and verify a restored index without replaying its receipt."""
+    try:
+        migrate_schema(conn, "speech")
+        if previous_version >= 2:
+            _restore_speech_index(conn, disable=False)
+        return True
+    except sqlite3.OperationalError as error:
+        if str(error).lower() != "no such module: fts5":
+            raise
+        # Leave v1 at v1 and v2 at v2. Missing triggers signal an index
+        # needing repair when FTS5 returns, even after offline writes.
+        _restore_speech_index(conn, disable=True)
+        return False
