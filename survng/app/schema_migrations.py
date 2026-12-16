@@ -255,6 +255,13 @@ _BOOTSTRAP_ADDITIONS = {
 def _validate_existing_tables(
     conn: sqlite3.Connection, database: str, tables: set[str], legacy: int,
 ) -> None:
+    if database == "telemetry" and legacy < 3 and conn.execute(
+        "select 1 from main.sqlite_schema where name collate nocase "
+        "in ('system_metric_buckets_v3', 'camera_metric_buckets_v3')"
+    ).fetchone():
+        # A prior interrupted process or an unrelated owner may have left
+        # data here. Never reuse a name based only on its suffix.
+        raise SchemaMigrationError("telemetry: bucket migration scratch name already in use")
     # CREATE TABLE IF NOT EXISTS cannot fix a name collision. Check existing
     # tables before index creation, legacy cleanup or interrupted-job recovery.
     # Absent tables are safe for the store's normal first-use bootstrap.
@@ -369,7 +376,9 @@ def _validate_size_history(conn: sqlite3.Connection) -> None:
     keys = conn.execute(
         "select name, desc, coll from pragma_index_xinfo(?) where key order by seqno", (unique[0][1],),
     )
-    if [tuple(row) for row in keys] != [("hour", 0, "BINARY"), ("domain", 0, "BINARY")]:
+    if [(name, desc, str(coll).upper()) for name, desc, coll in keys] != [
+        ("hour", 0, "BINARY"), ("domain", 0, "BINARY"),
+    ]:
         raise SchemaMigrationError("telemetry: invalid database_file_sizes key order or collation")
 
 

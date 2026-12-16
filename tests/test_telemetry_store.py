@@ -1,9 +1,11 @@
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from survng.app.schema_migrations import SchemaMigrationError
 from survng.app.telemetry_contract import TelemetryRetentionPolicy
 from survng.app.telemetry_store import (
     CameraTelemetryBucket,
@@ -69,6 +71,72 @@ def test_store_upgrades_pre_expected_camera_schema(tmp_path) -> None:
     assert "expected" in columns
     assert "tracking_completed" not in columns
     assert "incidents_created" not in columns
+
+
+def _legacy_buckets(conn, version):
+    conn.execute("create table telemetry_metadata(key text primary key, value text not null)")
+    conn.execute("insert into telemetry_metadata values('schema_version', ?)", (str(version),))
+    conn.execute("insert into telemetry_metadata values('marker', 'original')")
+    conn.execute(
+        "create table system_metric_buckets("
+        "sampled_at text not null, resolution_minutes integer not null,"
+        "cpu_load_percent real, memory_used_percent real,"
+        "application_rss_bytes integer, worker_rss_bytes integer,"
+        "inference_ms real, detector_requests integer, detector_failures integer,"
+        "primary key(resolution_minutes,sampled_at)) without rowid"
+    )
+    conn.execute("insert into system_metric_buckets(sampled_at,resolution_minutes,cpu_load_percent) "
+                 "values('sample',1,12.5)")
+    if version < 3:
+        conn.execute("create table camera_metric_buckets(sampled_at text, camera_id text, "
+                     "resolution_minutes integer, available real, "
+                     "primary key(resolution_minutes,camera_id,sampled_at)) without rowid")
+        conn.execute("insert into camera_metric_buckets values('sample','test',1,0.5)")
+
+
+@pytest.mark.parametrize("name", ["system_metric_buckets_v3", "Camera_Metric_Buckets_V3"])
+def test_pre_v3_bucket_migration_rejects_unrelated_scratch_table_before_bootstrap(tmp_path, name):
+    path = tmp_path / "telemetry.sqlite3"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        _legacy_buckets(conn, 2)
+        conn.execute(f"create table {name}(unrelated text)")
+        conn.execute(f"insert into {name} values('preserve')")
+        before = list(conn.iterdump())
+        mode = conn.execute("pragma journal_mode").fetchone()
+    with pytest.raises(SchemaMigrationError, match="bucket"):
+        TelemetryStore(tmp_path)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("pragma journal_mode").fetchone() == mode
+        assert conn.execute("pragma user_version").fetchone() == (0,)
+        assert list(conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_interrupted_bucket_upgrade_rolls_back_bootstrap_and_preserves_rows(tmp_path, version):
+    path = tmp_path / "telemetry.sqlite3"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        _legacy_buckets(conn, version)
+        conn.execute("create trigger interrupt before insert on telemetry_metadata "
+                     "when new.key='schema_version' begin select raise(abort,'interrupted'); end")
+        before = list(conn.iterdump())
+    with pytest.raises(sqlite3.DatabaseError, match="interrupted"):
+        TelemetryStore(tmp_path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        assert list(conn.iterdump()) == before
+        assert conn.execute("pragma user_version").fetchone() == (0,)
+        conn.execute("drop trigger interrupt")
+    for _ in range(2):
+        TelemetryStore(tmp_path)
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("pragma user_version").fetchone() == (2,)
+            assert dict(conn.execute("select * from telemetry_metadata")) == {
+                "marker": "original", "schema_version": "4",
+            }
+            assert conn.execute("select cpu_load_percent,detection_fps from system_metric_buckets").fetchall() == [
+                (12.5, None),
+            ]
+            if version < 3:
+                assert conn.execute("select expected,available from camera_metric_buckets").fetchall() == [(1, 0.5)]
 
 
 def test_v3_system_buckets_gain_detection_fps_without_rewriting_rows(tmp_path) -> None:

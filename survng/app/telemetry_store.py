@@ -102,8 +102,12 @@ class TelemetryStore:
         with schema_bootstrap(self.path), self._lock, self._connect() as conn:
             preflight_schema(conn, "telemetry")
             conn.execute("pragma journal_mode=wal")
+            # executescript implicitly commits a pending transaction. Start
+            # inside the script so bootstrap, both bucket upgrades and the
+            # legacy metadata stamp roll back together on any interruption.
             conn.executescript(
                 f"""
+                begin immediate;
                 create table if not exists telemetry_metadata (
                     key text primary key,
                     value text not null
@@ -283,7 +287,6 @@ class TelemetryStore:
                 SYSTEM_COLUMNS if table == "system_metric_buckets" else CAMERA_COLUMNS
             )
             columns = [*keys, *(name for name in metric_columns if name in columns)]
-            conn.execute(f"drop table if exists {replacement}")
             conn.execute(f"create table {replacement} ({definitions[table]}) without rowid")
             names = ",".join(columns)
             conn.execute(f"insert into {replacement} ({names}) select {names} from {table}")

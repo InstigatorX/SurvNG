@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import queue
+import re
 import shutil
 import signal
 import sqlite3
@@ -42,6 +43,13 @@ _ROLLBACK = (
 )
 _PENDING_DELETION = f"(status = 'deleting' OR ({_ROLLBACK}))"
 _PENDING_INDEX = f"media_exports_pending ON media_exports(id, size_bytes) WHERE {_PENDING_DELETION}"
+
+
+def _index_terms(sql: str) -> list[str]:
+    # Compare the fixed worker expression independently of identifier quotes,
+    # keyword case and spacing. Preserve grouping and exact string literals.
+    tokens = re.findall(r"""'(?:''|[^'])*'|\w+|!=|<>|[^\s"`\[\]]""", sql)
+    return [t if t.startswith("'") else t.lower().replace("<>", "!=") for t in tokens]
 
 
 class ExportDeletionConflict(RuntimeError):
@@ -347,13 +355,21 @@ class MediaExportStore:
         """All worker pages in one read snapshot. A corrupt size makes the sum unknown."""
         count = total = 0
         valid = True
-        # INDEXED BY alone can still scan a restored, same-name full index.
-        # SQLite strips IF NOT EXISTS when storing the CREATE statement.
-        if not connection.execute(
-            "SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name='media_exports_pending' AND sql=?",
-            (f"CREATE INDEX {_PENDING_INDEX}",),
-        ).fetchone():
+        # SQLite can rewrite quoting when a table is renamed. Check the
+        # physical index and predicate independently of the CREATE prefix.
+        index = connection.execute(
+            "SELECT s.sql FROM main.sqlite_schema s JOIN pragma_index_list('media_exports', 'main') i "
+            "ON s.name=i.name WHERE s.type='index' AND i.name='media_exports_pending' COLLATE NOCASE AND i.partial"
+        ).fetchone()
+        terms = _index_terms(index[0]) if index and index[0] else []
+        # INDEXED BY can still admit a full or a wider partial index that
+        # would walk completed exports. Require the exact worker terms.
+        if "where" not in terms or terms[terms.index("where") + 1:] != _index_terms(_PENDING_DELETION):
             raise sqlite3.DatabaseError("Pending export index unavailable")
+        keys = connection.execute("pragma main.index_xinfo(media_exports_pending)")
+        fields = [(str(r[2]).lower(), str(r[4]).upper()) for r in keys if r[5]]
+        if fields != [("id", "BINARY"), ("size_bytes", "BINARY")]:
+            raise sqlite3.DatabaseError("Unexpected pending export index keys")
         # Check each value before summing to avoid SQLite silently coercing
         # invalid bytes to zero or overflowing an integer.
         for (size,) in connection.execute(
