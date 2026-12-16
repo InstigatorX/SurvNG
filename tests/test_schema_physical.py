@@ -186,6 +186,75 @@ def test_restoring_columns_without_keys_cannot_reuse_receipts(tmp_path, domain, 
     pytest.fail(f"missing store {domain}")
 
 
+def test_legacy_motion_occurrence_index_preserves_jobs_and_idempotency(tmp_path):
+    store = EventStore(tmp_path)
+    payload = {"topic": "motion", "episode_id": "original"}
+    assert store.enqueue_motion_trigger(job_id="old", camera_id="one", payload=payload)
+    assert store.claim_motion_trigger("one", "old", lease_owner="worker")
+    with store._connect_jobs() as conn:
+        conn.execute("alter table motion_trigger_jobs add column occurrence_id text")
+        conn.execute("create unique index idx_motion_trigger_occurrence on motion_trigger_jobs(occurrence_id) "
+                     "where occurrence_id is not null")
+        conn.execute("update motion_trigger_jobs set occurrence_id='saved' where id='old'")
+        before = history(conn)
+
+    reopened = EventStore(tmp_path)
+    assert not reopened.enqueue_motion_trigger(job_id="old", camera_id="one", payload=payload)
+    with pytest.raises(RuntimeError, match="different occurrence"):
+        reopened.enqueue_motion_trigger(job_id="old", camera_id="one", payload={"episode_id": "conflict"})
+    for job_id in ("first", "second"):
+        assert reopened.enqueue_motion_trigger(job_id=job_id, camera_id="one", payload={"episode_id": job_id})
+
+    with reopened._connect_jobs() as conn:
+        assert before == history(conn)
+        assert list(map(tuple, conn.execute(
+            "select id, state, lease_owner, occurrence_id from motion_trigger_jobs order by id"
+        ))) == [
+            ("first", "queued", "", None),
+            ("old", "running", "worker", "saved"),
+            ("second", "queued", "", None),
+        ]
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("update motion_trigger_jobs set occurrence_id='saved' where id='first'")
+
+
+@pytest.mark.parametrize("column, key, predicate", [
+    ("text not null", "occurrence_id", "occurrence_id is not null"),
+    ("text check(occurrence_id is not null)", "occurrence_id", "occurrence_id is not null"),
+    ("text default 'shared'", "occurrence_id", "occurrence_id is not null"),
+    ("text generated always as (camera_id) virtual", "occurrence_id", "occurrence_id is not null"),
+    ("text", "camera_id", "occurrence_id is not null"),
+    ("text", "occurrence_id collate nocase", "occurrence_id is not null"),
+    ("text", "occurrence_id", "occurrence_id is null"),
+])
+def test_incompatible_motion_occurrence_indexes_still_block_startup(tmp_path, column, key, predicate):
+    store = EventStore(tmp_path)
+    with store._connect_jobs() as conn:
+        before = history(conn)
+        conn.execute(f"alter table motion_trigger_jobs add column occurrence_id {column}")
+        conn.execute(f"create unique index idx_motion_trigger_occurrence on motion_trigger_jobs({key}) "
+                     f"where {predicate}")
+        with pytest.raises(SchemaMigrationError, match="motion_trigger_jobs unique key"):
+            preflight_schema(conn, "jobs")
+        assert history(conn) == before
+
+
+@pytest.mark.parametrize("extra", [
+    "create unique index wrong_owner on motion_trigger_jobs(camera_id)",
+    "create trigger fill_occurrence after insert on motion_trigger_jobs begin "
+    "update motion_trigger_jobs set occurrence_id=new.camera_id where id=new.id; end",
+])
+def test_legacy_motion_index_cannot_hide_competing_ownership(tmp_path, extra):
+    store = EventStore(tmp_path)
+    with store._connect_jobs() as conn:
+        conn.execute("alter table motion_trigger_jobs add column occurrence_id text")
+        conn.execute(extra)
+        conn.execute("create unique index idx_motion_trigger_occurrence on motion_trigger_jobs(occurrence_id) "
+                     "where occurrence_id is not null")
+        with pytest.raises(SchemaMigrationError, match="motion_trigger_jobs unique key"):
+            preflight_schema(conn, "jobs")
+
+
 def test_damaged_receipt_key_cannot_certify_an_upgrade():
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.execute("create table volume_identity(root text primary key, token text, external integer)")
