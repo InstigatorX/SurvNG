@@ -1975,6 +1975,11 @@ class RecordingIndexMixin:
                 self._backfill_stream_fingerprints(limit=20)
             except Exception:
                 LOGGER.exception("Recording index maintenance failed")
+            if self._prepare_motion_history is not None and not self._index_stop.is_set():
+                try:
+                    self._prepare_motion_history(self._index_stop.is_set)
+                except Exception:
+                    self._log_index_exception("motion-history", "Could not refresh motion report index")
             if self._index_stop.wait(5):
                 return
 

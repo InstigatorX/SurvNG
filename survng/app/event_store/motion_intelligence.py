@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -12,6 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from ..incident_utils import portable_media_path
+from . import motion_history
 
 
 class _ReportObject(TypedDict, total=False):
@@ -74,6 +76,107 @@ def _report_features(raw: str, *, check_suppression: bool) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     return features if isinstance(features, dict) else {}
+
+
+# Keep only fields that actually increment a counter. This encoding is also
+# used by the optional history index. Change its format version with these rules.
+_Contribution = tuple[str, str, dict[str, int], dict[str, int]]
+
+
+def _event_contribution(row: sqlite3.Row) -> _Contribution | None:
+    try:
+        objects = _report_json(str(row["objects_json"] or "[]"), _REPORT_OBJECTS)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    qualification = _motion_qualification(objects)
+    if not qualification:
+        return None
+    mode = str(qualification.get("mode") or "unknown")
+    detected = any(
+        isinstance(item, dict) and item.get("label") and item.get("incident_eligible") is not False
+        for item in objects
+    )
+    counts = {"allowed_events": 1, "object_events" if detected else "no_object_events": 1}
+    if detected:
+        trigger = str(qualification.get("trigger_source") or "camera").lower()
+        if trigger in {"adaptive", "visual_backup", "adaptive/visual_backup", "ema"}:
+            counts["ema_object_events"] = 1
+        elif trigger == "speech":
+            counts["speech_object_events"] = 1
+        else:
+            counts["camera_object_events"] = 1
+    if qualification.get("trigger_source") == "visual_backup":
+        counts["visual_backup_attempts"] = 1
+        counts["visual_backup_objects"] = int(detected)
+    if qualification.get("borderline_candidate"):
+        counts["borderline_rescued"] = 1
+    if qualification.get("suppression_verification_candidate"):
+        counts["suppression_verification_checks"] = 1
+    if qualification.get("suppression_verification_rescued"):
+        counts["suppression_verification_rescues"] = 1
+    return str(row["camera_id"]), mode, counts, {}
+
+
+def _depth_counts(attribution: dict[str, Any], detected: Any) -> dict[str, int]:
+    depth = {"decisions": 1}
+    if detected is not None:
+        depth["correlation_accepted" if detected else "correlation_rejected"] = 1
+    for key, field in (
+        ("evaluated_count", "objects_evaluated"),
+        ("valid_depth_count", "valid_depth"),
+        ("near_depth_count", "near_depth"),
+        ("would_admit_count", "would_admit"),
+        ("alignment_reliable_count", "alignment_reliable"),
+        ("spatial_match_count", "spatial_match"),
+        ("stable_geometry_count", "stable_geometry"),
+    ):
+        value = attribution.get(key)
+        if value is None:
+            objects = attribution.get("objects")
+            if isinstance(objects, list):
+                object_key = key.removesuffix("_count")
+                value = sum(bool(item.get(object_key)) for item in objects if isinstance(item, dict))
+        count = max(0, int(value or 0))
+        if count:
+            depth[field] = count
+    return depth
+
+
+def _audit_contribution(row: sqlite3.Row) -> _Contribution | None:
+    linked = row["event_id"] is not None
+    category = str(row["category"] or "qualification")
+    features = _report_features(
+        str(row["features_json"] or ""),
+        check_suppression=not linked and category not in {"visual_backup", "active_followup"},
+    )
+    attribution = features.get("depth_attribution")
+    detected = row["object_detected"]
+    depth = _depth_counts(attribution, detected) if isinstance(attribution, dict) else {}
+    counts: dict[str, int] = {}
+    if linked:
+        if not depth:
+            return None
+    elif category == "visual_backup" and str(row["reason"] or "") == "startup_not_ready":
+        counts["visual_backup_not_ready"] = 1
+    elif category == "visual_backup" and str(row["reason"] or "") == "visual_backup_below_threshold":
+        counts["visual_backup_below_threshold"] = 1
+    elif category in {"visual_backup", "active_followup"}:
+        counts[f"{category}_attempts"] = 1
+        outcome = "incomplete" if detected is None else ("objects" if detected else "no_object")
+        counts[f"{category}_{outcome}"] = 1
+    else:
+        counts["visual_filtered"] = 1
+        if features.get("suppression_verification"):
+            counts["suppression_verification_checks"] = 1
+        if detected is None:
+            counts["unreviewed_visual_filters"] = 1
+    return str(row["camera_id"]), str(row["mode"] or "unknown"), counts, depth
+
+
+_HISTORY_SOURCES = (
+    (motion_history.EVENTS, _event_contribution),
+    (motion_history.AUDITS, _audit_contribution),
+)
 
 
 class EventStoreMotionIntelligenceMixin:
@@ -714,13 +817,13 @@ class EventStoreMotionIntelligenceMixin:
             )
         return self.get_camera_intelligence_evaluation(evaluation_id) or {}
 
+    def prepare_motion_history(self, stopping: Callable[[], bool] = lambda: False) -> int:
+        return self._motion_history.prepare(self._connect, _HISTORY_SOURCES, datetime.now(timezone.utc), stopping)
+
     def motion_effectiveness(self, *, days: float = 7.0, camera_id: str = "") -> dict[str, Any]:
         """Summarize durable motion decisions without conflating visual filters and deduplication."""
         bounded_days = min(90.0, max(1.0 / 24.0, float(days)))
         since = (datetime.now(timezone.utc) - timedelta(days=bounded_days)).isoformat()
-        # Leave both time ranges indexable for site-wide and per-camera panels.
-        camera_filter = " and camera_id = ?" if camera_id else ""
-        bounds = (since, camera_id) if camera_id else (since,)
         summaries: dict[tuple[str, str], dict[str, Any]] = {}
 
         def summary_for(camera_id: str, mode: str) -> dict[str, Any]:
@@ -764,150 +867,40 @@ class EventStoreMotionIntelligenceMixin:
             }
             return summaries[key]
 
-        def add_event(row: sqlite3.Row) -> None:
-            try:
-                objects = _report_json(str(row["objects_json"] or "[]"), _REPORT_OBJECTS)
-            except (json.JSONDecodeError, TypeError):
+        # Count identical payloads before decoding them, keeping memory
+        # bounded. Flush in first-seen order before a raw row so camera and
+        # mode ordering are identical even while history is being prepared.
+        def add(contribution: _Contribution | None, occurrences: int = 1) -> None:
+            if contribution is None:
                 return
-            qualification = _motion_qualification(objects)
-            if not qualification:
-                return
-            mode = str(qualification.get("mode") or "unknown")
-            summary = summary_for(str(row["camera_id"]), mode)
-            object_detected = any(
-                isinstance(item, dict)
-                and item.get("label")
-                and item.get("incident_eligible") is not False
-                for item in objects
-            )
-            summary["allowed_events"] += 1
-            summary["object_events" if object_detected else "no_object_events"] += 1
-            if object_detected:
-                trigger_source = str(qualification.get("trigger_source") or "camera").lower()
-                if trigger_source in {
-                    "adaptive",
-                    "visual_backup",
-                    "adaptive/visual_backup",
-                    "ema",
-                }:
-                    summary["ema_object_events"] += 1
-                elif trigger_source == "speech":
-                    summary["speech_object_events"] += 1
-                else:
-                    summary["camera_object_events"] += 1
-            if qualification.get("trigger_source") == "visual_backup":
-                summary["visual_backup_attempts"] += 1
-                summary["visual_backup_objects"] += int(object_detected)
-            summary["borderline_rescued"] += int(
-                bool(qualification.get("borderline_candidate"))
-            )
-            summary["suppression_verification_checks"] += int(
-                bool(qualification.get("suppression_verification_candidate"))
-            )
-            summary["suppression_verification_rescues"] += int(
-                bool(qualification.get("suppression_verification_rescued"))
-            )
+            camera, mode, counts, depth = contribution
+            summary = summary_for(camera, mode)
+            for key, count in counts.items():
+                summary[key] += count * occurrences
+            for key, count in depth.items():
+                summary["depth_shadow"][key] += count * occurrences
 
-        def add_audit(row: sqlite3.Row) -> None:
-            linked = row["event_id"] is not None
-            category = str(row["category"] or "qualification")
-            features = _report_features(
-                str(row["features_json"] or ""),
-                check_suppression=not linked and category not in {"visual_backup", "active_followup"},
-            )
-            depth_attribution = features.get("depth_attribution")
-            if isinstance(depth_attribution, dict):
-                summary = summary_for(
-                    str(row["camera_id"]), str(row["mode"] or "unknown")
-                )
-                depth_shadow = summary["depth_shadow"]
-                depth_shadow["decisions"] += 1
-                if row["object_detected"] is not None:
-                    outcome = (
-                        "correlation_accepted"
-                        if bool(row["object_detected"])
-                        else "correlation_rejected"
-                    )
-                    depth_shadow[outcome] += 1
-                for key, field in (
-                    ("evaluated_count", "objects_evaluated"),
-                    ("valid_depth_count", "valid_depth"),
-                    ("near_depth_count", "near_depth"),
-                    ("would_admit_count", "would_admit"),
-                    ("alignment_reliable_count", "alignment_reliable"),
-                    ("spatial_match_count", "spatial_match"),
-                    ("stable_geometry_count", "stable_geometry"),
-                ):
-                    value = depth_attribution.get(key)
-                    if value is None and key.endswith("_count"):
-                        object_key = key.removesuffix("_count")
-                        objects = depth_attribution.get("objects")
-                        if isinstance(objects, list):
-                            value = sum(
-                                bool(item.get(object_key))
-                                for item in objects
-                                if isinstance(item, dict)
-                            )
-                    depth_shadow[field] += max(0, int(value or 0))
-            if linked:
-                return
-            summary = summary_for(str(row["camera_id"]), str(row["mode"] or "unknown"))
-            if category == "visual_backup":
-                visual_reason = str(row["reason"] or "")
-                if visual_reason == "startup_not_ready":
-                    summary["visual_backup_not_ready"] += 1
-                    return
-                if visual_reason == "visual_backup_below_threshold":
-                    summary["visual_backup_below_threshold"] += 1
-                    return
-                summary["visual_backup_attempts"] += 1
-                if row["object_detected"] is None:
-                    summary["visual_backup_incomplete"] += 1
-                elif bool(row["object_detected"]):
-                    summary["visual_backup_objects"] += 1
-                else:
-                    summary["visual_backup_no_object"] += 1
-                return
-            if category == "active_followup":
-                summary["active_followup_attempts"] += 1
-                if row["object_detected"] is None:
-                    summary["active_followup_incomplete"] += 1
-                elif bool(row["object_detected"]):
-                    summary["active_followup_objects"] += 1
-                else:
-                    summary["active_followup_no_object"] += 1
-                return
-            summary["visual_filtered"] += 1
-            summary["suppression_verification_checks"] += int(
-                bool(features.get("suppression_verification"))
-            )
-            summary["unreviewed_visual_filters"] += int(
-                row["object_detected"] is None
-            )
+        repeats: dict[str, int] = {}
 
-        # Stream each time range in one statement. Release the event reader
-        # before opening the audit reader and retain only the summary buckets.
-        with self._connect() as conn:
-            for row in conn.execute(
-                f"""
-                select camera_id, objects_json
-                from events
-                where kind = 'motion' and created_at >= ?{camera_filter}
-                  and objects_json like '%motion_qualification%'
-                """,
-                bounds,
-            ):
-                add_event(row)
-        with self._connect() as conn:
-            for row in conn.execute(
-                f"""
-                select camera_id, mode, reason, event_id, object_detected, features_json, category
-                from motion_audits
-                where created_at >= ?{camera_filter}
-                """,
-                bounds,
-            ):
-                add_audit(row)
+        def flush() -> None:
+            for payload, occurrences in repeats.items():
+                add(json.loads(payload), occurrences)
+            repeats.clear()
+
+        # Keep one snapshot per source and release it before the next one.
+        for source, project in _HISTORY_SOURCES:
+            with self._connect() as conn:
+                for row in motion_history.rows(conn, source, since, camera_id):
+                    payload = row["contribution"]
+                    if payload is None:
+                        if repeats:
+                            flush()
+                        add(project(row))
+                    else:
+                        repeats[payload] = repeats.get(payload, 0) + 1
+                        if len(repeats) >= 512:
+                            flush()
+            flush()
 
         by_camera: dict[str, dict[str, dict[str, Any]]] = {}
         for (camera_id, mode), summary in summaries.items():

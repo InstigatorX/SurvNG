@@ -19,6 +19,7 @@ from ..main_database import (
     startup_recovery_pending,
 )
 from ..schema_migrations import migrate_schema, preflight_owner_schema, preflight_schema
+from . import motion_history
 
 LOGGER = logging.getLogger(__name__)
 
@@ -559,6 +560,7 @@ class EventStoreJobsMixin:
                 """,
                 (datetime.now(timezone.utc).isoformat(),),
             )
+            motion_history.install(conn)
             # The audit backfill and the orphan repair run once per process.
             # A reload builds this store while the previous one still runs,
             # and repeating them there held the write lock for seconds.

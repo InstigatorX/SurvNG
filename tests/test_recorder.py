@@ -2685,6 +2685,25 @@ class RecorderTest(unittest.TestCase):
             self.assertEqual(recorder.index_path, Path(index) / "recordings.sqlite3")
             self.assertTrue(recorder.index_path.is_file())
 
+    def test_motion_history_runs_after_index_work_and_stops_with_the_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            calls = []
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10,
+                                prepare_motion_history=lambda stopping: calls.append("history") or 0)
+            with (
+                patch.object(recorder, "_resume_final_index"),
+                patch.object(recorder, "_drain_segment_timings"),
+                patch.object(recorder, "_validate_index_batch"),
+                patch.object(recorder, "_backfill_stream_fingerprints",
+                             side_effect=lambda **_: calls.append("recordings")),
+                patch.object(recorder._index_stop, "wait", side_effect=[False, True]),
+            ):
+                recorder._recording_index_maintenance_loop({})
+            self.assertEqual(calls, ["recordings", "history"])
+            recorder._index_stop.set()
+            recorder._recording_index_maintenance_loop({})
+            self.assertEqual(calls, ["recordings", "history"])
+
     def test_periodic_maintenance_does_not_run_full_reconcile(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)

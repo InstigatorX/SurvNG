@@ -317,6 +317,7 @@ class AppManager:
             snapshot_retention_plan=self.events.snapshot_retention_plan,
             apply_snapshot_retention=self.events.apply_snapshot_retention,
             migrate_snapshot_sizes=self.events.migrate_snapshot_sizes,
+            prepare_motion_history=self.events.prepare_motion_history,
             media_storage=self.media_storage,
             initial_plan_ready=self._startup_cameras_ready,
         )
