@@ -134,6 +134,108 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
   </div>;
 }
 
+// The phone layout's playback controls: a drawer under the video that slides
+// open when playback starts and closed when it stops, so the video above it
+// never moves. ``onSlot`` receives the element the controls render in.
+function PlaybackDrawer({ open, onSlot }) {
+  const drawerRef = useRef(null);
+  const slotRef = useRef(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const openHeight = useRef(0);
+  // Where an interrupted slide had got to, so the next one starts there.
+  const resumeFrom = useRef(null);
+  const mounted = useRef(false);
+  const closing = useRef(false);
+  const ghost = useRef(null);
+  const removeGhost = useCallback(() => {
+    ghost.current?.remove();
+    ghost.current = null;
+  }, []);
+  const setSlot = useCallback((element) => {
+    slotRef.current = element;
+    onSlot(element);
+  }, [onSlot]);
+
+  // The player and its controls go as playback stops: keep a frozen, inert
+  // copy of the controls in the drawer while it slides shut.
+  useEffect(() => {
+    const slot = slotRef.current;
+    if (!slot) return undefined;
+    const observer = new MutationObserver((records) => {
+      if (openRef.current || !closing.current || ghost.current) return;
+      const removed = records.flatMap((record) => [...record.removedNodes]).find((node) => node.nodeType === Node.ELEMENT_NODE);
+      if (!removed) return;
+      removed.setAttribute("inert", "");
+      removed.setAttribute("aria-hidden", "true");
+      slot.appendChild(removed);
+      ghost.current = removed;
+    });
+    observer.observe(slot, { childList: true });
+    return () => {
+      observer.disconnect();
+      removeGhost();
+    };
+  }, [removeGhost]);
+
+  useLayoutEffect(() => {
+    const drawer = drawerRef.current;
+    if (!drawer) return undefined;
+    if (open) removeGhost();
+    // A drawer created mid-playback (the phone layout began) simply shows open.
+    if (!mounted.current) {
+      mounted.current = true;
+      return undefined;
+    }
+    const animated = getComputedStyle(drawer).transitionDuration.split(",").some((value) => parseFloat(value) > 0);
+    const from = resumeFrom.current ?? (open ? 0 : openHeight.current);
+    resumeFrom.current = null;
+    const to = open ? drawer.scrollHeight : 0;
+    if (!animated || from === to) return undefined;
+    closing.current = !open;
+    // Animate between explicit heights, then let CSS size the open drawer
+    // (height: auto) so a resize or a wrapped row still fits. The start is
+    // placed without a transition: by now the drawer already has its new
+    // class, and closing would otherwise start from the closed height.
+    drawer.style.transition = "none";
+    drawer.style.height = `${from}px`;
+    void drawer.offsetHeight;
+    drawer.style.transition = "";
+    drawer.style.height = `${to}px`;
+    let settled = false;
+    const settle = (event) => {
+      if (settled || (event && event.target !== drawer)) return;
+      settled = true;
+      closing.current = false;
+      drawer.style.height = "";
+      removeGhost();
+    };
+    drawer.addEventListener("transitionend", settle);
+    const fallback = window.setTimeout(settle, 600);
+    return () => {
+      drawer.removeEventListener("transitionend", settle);
+      window.clearTimeout(fallback);
+      if (!settled) resumeFrom.current = drawer.getBoundingClientRect().height;
+      closing.current = false;
+      drawer.style.height = "";
+    };
+  }, [open, removeGhost]);
+
+  useLayoutEffect(() => {
+    const drawer = drawerRef.current;
+    if (!open || !drawer) return undefined;
+    // Its height while open, for the closing slide once the controls are gone.
+    const remember = () => { openHeight.current = drawer.scrollHeight; };
+    remember();
+    const observer = new ResizeObserver(remember);
+    observer.observe(drawer.firstElementChild);
+    return () => observer.disconnect();
+  }, [open]);
+  return <div ref={drawerRef} className={`story-frame-drawer${open ? " open" : ""}`} aria-hidden={open ? undefined : true}>
+    <div ref={setSlot} className="story-frame-playback" />
+  </div>;
+}
+
 // Keep the following sighting cards in step with changes inside the selected card.
 function SmoothAside({ children, ...props }) {
   const aside = useRef(null);
@@ -266,10 +368,27 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const [selectedId, setSelectedId] = useState(null);
   const [expandedSection, setExpandedSection] = useState("ai-review");
   const [cursor, setCursor] = useState(null);
-  // On phones the playback controls move into the HUD row above the video, out of the picture.
+  // On phones the playback controls slide out in a drawer under the video, out of the picture.
   const compactFrame = useViewportQuery("(max-width: 760px)");
   const [playbackControlsSlot, setPlaybackControlsSlot] = useState(null);
+  // On phones the HUD's tool rows keep their still-image height during playback
+  // (they lose the play, zones and snapshot buttons), so the camera and time
+  // chips and the video below them do not jump up.
+  const [hudTools, setHudTools] = useState(null);
+  const stillToolsHeight = useRef(0);
+  // A lock left from an earlier phone-width session would be stale.
+  useEffect(() => { if (!compactFrame) stillToolsHeight.current = 0; }, [compactFrame]);
   const [playback, setPlayback] = useState(null);
+  useLayoutEffect(() => {
+    const tools = hudTools;
+    if (playback || !compactFrame || !tools) return undefined;
+    // Measured only while the still shows; playback then holds this height.
+    const measure = () => { stillToolsHeight.current = tools.offsetHeight; };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(tools);
+    return () => observer.disconnect();
+  }, [playback, compactFrame, hudTools]);
   const [notice, setNotice] = useState(null);
   const [queue, setQueue] = useState(null);
   const [queueRevision, setQueueRevision] = useState(0);
@@ -816,14 +935,13 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   label={`${selectedFrame?.frameLabel || "Incident"} at ${cameraName(frameCamera)}`} cameraId={String(frameCamera || "")} onCover={!isCover ? () => selectObject(null) : null}
                   zones={zonesVisible ? frameZones : null} onBoxSelect={findSimilarFromBox} onImageSize={setImageSize} />}
               </div>
-              <div className={`story-frame-hud${playback && compactFrame ? " with-playback" : ""}`}>
-                {playback && compactFrame ? <div ref={setPlaybackControlsSlot} className="story-frame-playback" /> : null}
+              <div className="story-frame-hud">
                 <div className="story-frame-chips">
                   <span className="story-frame-chip strong">{cameraName(frameCamera)}</span>
                   <span className="story-frame-chip"><time dateTime={Number.isFinite(shownEpoch) ? new Date(shownEpoch * 1000).toISOString() : undefined}>{formatTimeOnly(shownEpoch, zone)}</time> · {playback ? (selected ? `Following ${objectName(selected)}` : "Playing incident") : mode}</span>
-                  {playback && replayModeLabel ? <span className="story-frame-chip">{replayModeLabel}</span> : null}
+                  {playback && replayModeLabel ? <span className="story-frame-chip replay-mode">{replayModeLabel}</span> : null}
                 </div>
-                <div className="story-frame-tools">
+                <div ref={setHudTools} className="story-frame-tools" style={playback && compactFrame && stillToolsHeight.current ? { minHeight: stillToolsHeight.current } : undefined}>
                   {selectedFrame ? <button type="button" onClick={() => selectObject(null)}>Original Incident</button> : null}
                   {!playback ? <button type="button" className="story-play" disabled={!canPlay} onClick={startFollowing}>
                     <Play size={16} fill="currentColor" />{selected ? `Follow ${objectName(selected)}` : "Play incident"}</button> : null}
@@ -838,6 +956,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   </>}
                 </div>
               </div>
+              {compactFrame ? <PlaybackDrawer open={Boolean(playback)} onSlot={setPlaybackControlsSlot} /> : null}
               <details className="story-technical">
                 <summary aria-label="Technical details" title="Technical details"><Info size={17} aria-hidden="true" /></summary>
                 <div className="story-technical-panel" role="region" aria-label="Technical details" tabIndex={0}>
