@@ -3,6 +3,9 @@ import { loadRelatedIncident, relatedEvidenceLabel, relatedIncidentThumbnailPath
 
 assert.equal(relatedIncidentsPath(42), "/api/events/42/related-incidents?hours=24&limit=16");
 assert.equal(relatedIncidentsPath(42, 48, 8), "/api/events/42/related-incidents?hours=48&limit=8");
+assert.equal(relatedIncidentsPath(42, 24, 16, { sceneObjectId: "object car", objectLabel: "car" }),
+  "/api/events/42/related-incidents?hours=24&limit=16&scene_object_id=object+car&object_label=car");
+assert.equal(relatedIncidentsPath(42, 24, 16, {}), "/api/events/42/related-incidents?hours=24&limit=16");
 assert.equal(relatedIncidentThumbnailPath(42), "/api/events/42/thumbnail.jpg?width=360&quality=80");
 assert.equal(relatedIncidentThumbnailPath(42, 720, 92), "/api/events/42/thumbnail.jpg?width=720&quality=92");
 

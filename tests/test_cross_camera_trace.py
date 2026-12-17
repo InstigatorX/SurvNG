@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from survng.app.cross_camera_trace import build_cross_camera_trace
 
@@ -80,6 +80,44 @@ class CrossCameraTraceTests(unittest.TestCase):
         self.assertEqual(payload["matches"][0]["match_strength"], "confirmed_identity")
         self.assertEqual(payload["matches"][0]["event_id"], 43)
         self.assertIn("confirmed identity", payload["summary"])
+
+    def test_subject_trace_follows_one_subject_of_the_anchor_event(self) -> None:
+        face = {"identity_id": 7, "name": "Steve", "status": "confirmed", "confidence": 0.95}
+        anchor = _incident(42, "gate", "2026-08-01T12:00:00+00:00", faces=[face])
+        anchor["labels"] = ["person", "car"]
+        walker = _incident(43, "front-door", "2026-08-01T12:03:00+00:00", faces=[face])
+        parked = _incident(44, "driveway", "2026-08-01T12:04:00+00:00", label="car")
+        appearance = Mock(return_value=[])
+        manager = SimpleNamespace(
+            events=SimpleNamespace(list_scene_incidents=lambda **_kwargs: [walker, parked]),
+            appearance_index=SimpleNamespace(matches=appearance),
+            config=SimpleNamespace(detector=SimpleNamespace(tracking=SimpleNamespace(vehicle_reid_labels=["car"]))),
+        )
+
+        def trace(**subject):
+            return build_cross_camera_trace(
+                manager,
+                resolve_event=lambda _manager, _event_id: anchor,
+                hydrate=lambda _manager, summaries: summaries,
+                with_faces=lambda _manager, summaries: summaries,
+                event_id=42,
+                start_at="2026-08-01T11:45:00+00:00",
+                end_at="2026-08-01T12:15:00+00:00",
+                **subject,
+            )
+
+        car = trace(object_label="car", scene_object_id="subject-car")
+        # The incident's face belongs to its person, not to the car.
+        self.assertEqual([(item["event_id"], item["match_strength"]) for item in car["matches"]], [(44, "context_candidate")])
+        self.assertEqual(appearance.call_args.kwargs["scene_object_id"], "subject-car")
+        self.assertEqual(appearance.call_args.kwargs["model_kind"], "vehicle")
+
+        person = trace(object_label="person", scene_object_id="subject-person")
+        self.assertEqual([(item["event_id"], item["match_strength"]) for item in person["matches"]], [(43, "confirmed_identity")])
+        self.assertEqual(appearance.call_args.kwargs["model_kind"], "person")
+
+        trace()
+        self.assertNotIn("scene_object_id", appearance.call_args.kwargs)
 
     def test_shared_object_label_without_matching_face_is_context_only(self) -> None:
         anchor = _incident(

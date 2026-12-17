@@ -75,6 +75,8 @@ Beside the picture (below it on phones), **Sightings** and **Trail** start colla
 - **This incident** holds the incident's own evidence images.
 - **Meanwhile elsewhere** lists possible sightings while the incident was under way.
 
+The trail starts on the **Whole incident**. Choose a sighting at the top of the trail, such as **Car** or **Person**, to follow that one subject: the search then uses only its appearance and its kind, so a car's trail no longer includes people who look like the person in the same incident. The incident's images of other subjects move to **Other frames**. If a sighting is selected when you open **Trail**, the trail starts on it.
+
 Each sighting elsewhere says how it is linked: a confirmed or automatic face match, a similar appearance with its score, or a similar appearance on an expected camera route. Weaker leads, such as a possible face, an expected route alone, or the same kind of object nearby, stay hidden until you choose **Show possible connections**. A link is a lead, not proof that it is the same person or vehicle.
 
 Select any entry to show it in the main picture. Choose **Original Incident** to restore the incident picture. On a phone each entry is one row, with its picture beside the text.

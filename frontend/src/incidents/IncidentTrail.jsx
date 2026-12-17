@@ -40,6 +40,8 @@ function TrailCandidate({ entry, offset, camera, timeZone, selected, onSelect })
   </button>;
 }
 
+const NO_SUBJECTS = [];
+
 async function loadJson(path, signal, fallback) {
   const response = await fetch(appUrl(path), { signal });
   const payload = await response.json().catch(() => null);
@@ -52,10 +54,18 @@ async function loadJson(path, signal, fallback) {
 export function IncidentTrail({
   anchorEventId, incidentEventIds, startEpoch, endEpoch, cameraNameById, timeZone,
   selectedEventId, onSelect, frames, selectedFrameSrc, onSelectFrame,
+  subjects = NO_SUBJECTS, initialSubjectId = null,
 }) {
   const [state, setState] = useState({ loading: false, trace: null, related: null, errors: [] });
   const [showPossible, setShowPossible] = useState(false);
-  const anchor = Number.isInteger(Number(anchorEventId)) && Number(anchorEventId) > 0 ? Number(anchorEventId) : null;
+  // The trail opens on the sighting selected on the page, if it can be followed.
+  const [subjectId, setSubjectId] = useState(initialSubjectId == null ? null : String(initialSubjectId));
+  // A correction can remove the subject; then the whole incident is traced.
+  const subject = subjects.find((item) => item.id === subjectId) || null;
+  const anchorId = subject ? subject.eventId : anchorEventId;
+  const anchor = Number.isInteger(Number(anchorId)) && Number(anchorId) > 0 ? Number(anchorId) : null;
+  const sceneObjectId = subject?.id || "";
+  const objectLabel = subject?.label || "";
 
   useEffect(() => {
     if (!anchor) {
@@ -65,8 +75,10 @@ export function IncidentTrail({
     const controller = new AbortController();
     setState({ loading: true, trace: null, related: null, errors: [] });
     Promise.allSettled([
-      loadJson(crossCameraTracePath(anchor, { time_zone: timeZone }), controller.signal, "Cross-camera trace unavailable"),
-      loadJson(relatedIncidentsPath(anchor), controller.signal, "Related incidents are unavailable."),
+      loadJson(crossCameraTracePath(anchor, { time_zone: timeZone, scene_object_id: sceneObjectId, object_label: sceneObjectId ? objectLabel : "" }),
+        controller.signal, "Cross-camera trace unavailable"),
+      loadJson(relatedIncidentsPath(anchor, 24, 16, sceneObjectId ? { sceneObjectId, objectLabel } : null),
+        controller.signal, "Related incidents are unavailable."),
     ]).then(([trace, related]) => {
       if (controller.signal.aborted) return;
       setState({
@@ -81,17 +93,22 @@ export function IncidentTrail({
       });
     });
     return () => controller.abort();
-  }, [anchor, timeZone]);
+  }, [anchor, timeZone, sceneObjectId, objectLabel]);
 
   const candidates = useMemo(() => mergeTrailCandidates({
     trace: state.trace, related: state.related, anchorEventId: anchor, incidentEventIds,
   }), [state.trace, state.related, anchor, incidentEventIds]);
   const possible = candidates.filter((entry) => !entry.strong).length;
-  const groups = trailGroups({ candidates, frames, startEpoch, endEpoch, showPossible });
+  const groups = trailGroups({ candidates, frames, startEpoch, endEpoch, showPossible, subject });
   const linked = candidates.length - possible;
   const settled = anchor && !state.loading;
 
   return <div className="incident-trail">
+    {subjects.length ? <div className="incident-trail-subjects" role="group" aria-label="Follow">
+      {[{ id: null, name: "Whole incident" }, ...subjects].map((item) => <button type="button" key={item.id ?? "all"}
+        className="story-chip action" aria-pressed={(subject?.id ?? null) === item.id}
+        onClick={() => { setSubjectId(item.id); setShowPossible(false); }}>{item.name}</button>)}
+    </div> : null}
     {state.loading ? <SearchProgress>Tracing this incident across cameras…</SearchProgress> : null}
     {state.errors.map((message, index) => <p role="alert" className="incident-trail-error" key={index}>{message}</p>)}
     {groups.map((group) => <section className="incident-trail-group" key={group.key} aria-label={group.label}>

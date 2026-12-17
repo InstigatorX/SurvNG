@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 
 from .camera_routes import match_camera_route
+from .cross_camera_trace import appearance_family
 from .image_cache import revalidated_image_response
 from .incident_utils import event_snapshot_path, snapshot_media_type
 from .manager import AppManager
@@ -560,6 +561,8 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
         hours: float = 24.0,
         sequence_seconds: float | None = None,
         limit: int = 16,
+        scene_object_id: str = "",
+        object_label: str = "",
     ) -> dict[str, Any]:
         bounded_hours = max(0.25, min(float(hours), 24.0 * 30.0))
         bounded_limit = max(1, min(int(limit), 100))
@@ -600,12 +603,20 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
             )
             window = min(300.0, max(base_window, route_window))
             anchor_families = _appearance_family_labels(event, tracking)
+            # One subject of the event: only its vectors and its family link.
+            subject_id = str(scene_object_id or "").strip()
+            subject_filter: dict[str, str] = {}
+            if subject_id:
+                family = appearance_family(object_label, tracking)
+                anchor_families &= {family}
+                subject_filter = {"scene_object_id": subject_id, "model_kind": family}
             visual_matches = active_manager.appearance_index.matches(
                 event_id,
                 start_at=(anchor_at - timedelta(hours=bounded_hours)).isoformat(),
                 end_at=(anchor_at + timedelta(hours=bounded_hours)).isoformat(),
                 cross_camera_only=True,
                 limit=100,
+                **subject_filter,
             )
             temporal = active_manager.events.between(
                 (anchor_at - timedelta(seconds=window)).isoformat(),

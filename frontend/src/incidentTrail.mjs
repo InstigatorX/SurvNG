@@ -130,12 +130,47 @@ export const TRAIL_GROUPS = [
   { key: "during", label: "Meanwhile elsewhere" },
   { key: "after", label: "After" },
   { key: "unplaced", label: "Time unknown" },
+  { key: "other", label: "Other frames" },
 ];
 
-// The trail as ordered groups. Possible connections are left out until asked for.
-export function trailGroups({ candidates, frames = [], startEpoch, endEpoch, showPossible = false }) {
+// The sightings a trail can follow on their own: each needs the event that
+// holds its best observation. Sightings with the same name are numbered.
+export function trailSubjects(objects, nameOf) {
+  const subjects = (Array.isArray(objects) ? objects : [])
+    .filter((object) => object?.id != null && Number.isInteger(Number(object.source_event_id)) && Number(object.source_event_id) > 0)
+    .map((object) => ({
+      id: String(object.id),
+      label: String(object.label || ""),
+      name: nameOf(object),
+      eventId: Number(object.source_event_id),
+      eventIds: [...new Set([object.source_event_id, ...(object.observations || []).map((observation) => observation?.event_id)]
+        .map(Number).filter((id) => Number.isInteger(id) && id > 0))],
+      cameraIds: [...new Set((object.observations || []).map((observation) => String(observation?.camera_id || "")).filter(Boolean))],
+    }));
+  const total = new Map();
+  for (const subject of subjects) total.set(subject.name, (total.get(subject.name) || 0) + 1);
+  const seen = new Map();
+  return subjects.map((subject) => {
+    if (total.get(subject.name) < 2) return subject;
+    seen.set(subject.name, (seen.get(subject.name) || 0) + 1);
+    return { ...subject, name: `${subject.name} ${seen.get(subject.name)}` };
+  });
+}
+
+// The trail as ordered groups. Possible connections are left out until asked
+// for. With a subject, only frames from events that saw it are its incident
+// frames; the rest stay available under their own heading.
+export function trailGroups({ candidates, frames = [], startEpoch, endEpoch, showPossible = false, subject = null }) {
   const groups = Object.fromEntries(TRAIL_GROUPS.map(({ key }) => [key, []]));
-  groups.incident = frames.map((frame) => ({ kind: "frame", frame }));
+  let own = () => true;
+  if (subject) {
+    const events = new Set(subject.eventIds);
+    const cameras = new Set(subject.cameraIds);
+    const byEvent = (frame) => events.has(Number(frame?.event?.id));
+    // Where no frame is from an event that saw the subject, its cameras decide.
+    own = frames.some(byEvent) ? byEvent : (frame) => cameras.has(String(frame?.cameraId || ""));
+  }
+  for (const frame of frames) groups[own(frame) ? "incident" : "other"].push({ kind: "frame", frame });
   for (const entry of candidates) {
     if (!entry.strong && !showPossible) continue;
     const { group, offset } = trailPlacement(entry.epoch, startEpoch, endEpoch);

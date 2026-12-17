@@ -35,6 +35,16 @@ MATCH_EXPORT_KEYS = (
 )
 
 
+def appearance_family(label: str, tracking: Any) -> str:
+    """The ReID model family that describes a label, or "" when none does."""
+    wanted = str(label or "").strip().lower()
+    if wanted == "person":
+        return "person"
+    if wanted and wanted in set(getattr(tracking, "vehicle_reid_labels", None) or []):
+        return "vehicle"
+    return ""
+
+
 def parse_trace_datetime(value: str, selected_zone: ZoneInfo) -> datetime | None:
     if not str(value or "").strip():
         return None
@@ -102,13 +112,19 @@ def build_cross_camera_trace(
     event_id: int | None = None,
     object_label: str = "",
     face_name: str = "",
+    scene_object_id: str = "",
     start_at: str = "",
     end_at: str = "",
     time_zone: str = "America/New_York",
     limit: int = 12,
 ) -> dict[str, Any]:
-    """Build a bounded cross-camera investigation timeline around an anchor incident."""
+    """Build a bounded cross-camera investigation timeline around an anchor incident.
+
+    With ``scene_object_id`` the trace follows that one subject of the anchor
+    event: its own appearance vectors, its label, and faces only for a person.
+    """
     wanted_label = str(object_label or "").strip().lower()
+    subject_id = str(scene_object_id or "").strip()
     wanted_face = str(face_name or "").strip()
     if not event_id and not wanted_face and not wanted_label:
         raise ValueError("event_id, face_name, or object_label is required")
@@ -144,12 +160,28 @@ def build_cross_camera_trace(
     appearance_index = getattr(manager, "appearance_index", None)
     if event_id and appearance_index is not None:
         try:
+            subject_filter = (
+                {
+                    "scene_object_id": subject_id,
+                    "model_kind": appearance_family(
+                        wanted_label,
+                        getattr(
+                            getattr(getattr(manager, "config", None), "detector", None),
+                            "tracking",
+                            None,
+                        ),
+                    ),
+                }
+                if subject_id
+                else {}
+            )
             appearance_matches = appearance_index.matches(
                 int(event_id),
                 start_at=start.isoformat(),
                 end_at=end.isoformat(),
                 cross_camera_only=True,
                 limit=100,
+                **subject_filter,
             )
         except Exception:
             LOGGER.exception(
@@ -205,6 +237,9 @@ def build_cross_camera_trace(
         "labels": [wanted_label] if wanted_label else [],
         "faces": [],
     }
+    if subject_id and wanted_label and wanted_label != "person" and not wanted_face:
+        # The incident's faces belong to its people, not to this subject.
+        correlation_anchor = {**correlation_anchor, "faces": []}
     bounded_limit = max(1, min(int(limit), 12))
     matches = correlate_incident_timeline(
         correlation_anchor,

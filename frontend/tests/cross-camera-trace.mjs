@@ -9,4 +9,9 @@ assert.equal(
   crossCameraTracePath(42, { time_zone: "America/Los_Angeles", limit: 8 }),
   "/api/incidents/by-event/42/cross-camera-trace?time_zone=America%2FLos_Angeles&limit=8",
 );
+assert.equal(
+  crossCameraTracePath(42, { object_label: "car", scene_object_id: "object-car" }),
+  "/api/incidents/by-event/42/cross-camera-trace?object_label=car&scene_object_id=object-car",
+);
+
 console.log("cross-camera-trace tests passed");

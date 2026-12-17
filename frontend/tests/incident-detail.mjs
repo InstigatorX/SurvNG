@@ -1051,7 +1051,7 @@ async function viewerToolsChecks(width) {
       if (path.endsWith("/auth/session")) return route.fulfill({ json: withData ? { enabled: false }
         : { enabled: true, user: { id: "u2", username: "viewer", display_name: "Viewer", role: "viewer" } } });
       if (path.endsWith("/cross-camera-trace")) {
-        traceRequests.push(path);
+        traceRequests.push(path + url.search);
         return withData
           ? route.fulfill({ json: { summary: "One match on another camera.", matches: [{ event_id: 931, camera_id: "front-door", start_at: incident.start_at, match_strength: "appearance_similarity", appearance_similarity: .8 }], limitations: [] } })
           : route.fulfill({ status: 503, json: { detail: "Cross-camera trace is busy" } });
@@ -1070,7 +1070,7 @@ async function viewerToolsChecks(width) {
       if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision }, camera_name: "Front Driveway" } });
       if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: queueFor(incident.incident_id) });
       if (path.endsWith("/related-incidents")) {
-        relatedRequests.push(path);
+        relatedRequests.push(path + url.search);
         return route.fulfill({ json: { matches: [931, 932].map((id) => ({ event_id: id, camera_id: "front-door", created_at: incident.start_at, visually_similar: true })) } });
       }
       if (path.endsWith("/api/events/931")) return route.fulfill({ json: { id: 931, camera_id: "front-door",
@@ -1213,6 +1213,27 @@ async function viewerToolsChecks(width) {
     assert.equal(await tiles.first().getAttribute("aria-pressed"), "false");
     assert.match(page.url(), new RegExp(`/incidents/${incident.incident_id}$`), "the incident page stays open");
 
+    // A sighting that can be searched can be followed on its own: both
+    // searches then anchor on its event and name it.
+    const follow = related.getByRole("group", { name: "Follow" });
+    if (!withData) assert.equal(await follow.count(), 0, "nothing to follow without a searchable sighting");
+    else {
+      assert.deepEqual(await follow.getByRole("button").allTextContents(), ["Whole incident", "Car", "Person", "Dog"]);
+      assert.equal(await follow.getByRole("button", { name: "Whole incident" }).getAttribute("aria-pressed"), "true");
+      await follow.getByRole("button", { name: "Dog" }).click();
+      await related.locator(".incident-trail-group", { hasText: "Other frames" }).waitFor();
+      assert.equal(await follow.getByRole("button", { name: "Dog" }).getAttribute("aria-pressed"), "true");
+      assert.match(traceRequests.at(-1), /\/by-event\/974\/cross-camera-trace\?object_label=dog&scene_object_id=object-dog&/);
+      assert.match(relatedRequests.at(-1), /\/events\/974\/related-incidents\?hours=24&limit=16&scene_object_id=object-dog&object_label=dog$/);
+      assert.equal(traceRequests.length, 2);
+      const groupFrames = (name) => related.locator(".incident-trail-group", { hasText: name }).locator(".incident-detail-frame:not(.incident-trail-candidate)");
+      assert.ok(await groupFrames("This incident").count() > 0, "the dog's own frames stay in the incident");
+      assert.ok(await groupFrames("Other frames").count() > 0, "frames of other subjects are kept apart");
+      await follow.getByRole("button", { name: "Whole incident" }).click();
+      await related.locator(".incident-trail-group", { hasText: "Other frames" }).waitFor({ state: "detached" });
+      await tiles.first().waitFor();
+    }
+
     // Snapshot download: the representative event's saved snapshot, or disabled with a reason.
     const snapshot = page.locator(".story-frame-tools").getByRole(withData ? "link" : "button", { name: "Download snapshot" });
     await snapshot.waitFor();
@@ -1269,8 +1290,11 @@ async function viewerToolsChecks(width) {
       await relatedImage.waitFor({ state: "detached" });
       await sightingsToggle(page).click();
       assert.equal(await related.locator('.story-section-header button[aria-expanded="true"]').count(), 0, "the open section can be collapsed");
-      await page.getByRole("button", { name: "Clear selection" }).click();
       await trail.click();
+      assert.equal(await follow.getByRole("button", { name: "Person" }).getAttribute("aria-pressed"), "true", "the trail opens on the selected sighting");
+      assert.match(traceRequests.at(-1), /scene_object_id=object-person/);
+      await page.getByRole("button", { name: "Clear selection" }).click();
+      assert.equal(await follow.getByRole("button", { name: "Person" }).getAttribute("aria-pressed"), "true", "clearing the selection keeps the trail's subject");
     }
     await tiles.first().waitFor();
     assert.equal(await related.locator('.story-section-header button[aria-expanded="true"]').count(), 1);

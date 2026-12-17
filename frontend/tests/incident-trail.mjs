@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mergeTrailCandidates, trailGroups, trailPlacement } from "../src/incidentTrail.mjs";
+import { mergeTrailCandidates, trailGroups, trailPlacement, trailSubjects } from "../src/incidentTrail.mjs";
 
 const at = (seconds) => new Date(Date.UTC(2026, 9, 4, 12, 0, seconds)).toISOString();
 const epoch = (seconds) => Date.UTC(2026, 9, 4, 12, 0, seconds) / 1000;
@@ -57,5 +57,27 @@ assert.equal(groups[0].items[0].offset, "60 s before");
 const all = trailGroups({ candidates, frames, startEpoch: epoch(0), endEpoch: epoch(90), showPossible: true });
 assert.deepEqual(all.map((group) => [group.key, group.items.length]), [["before", 2], ["incident", 2], ["during", 1], ["after", 2]]);
 assert.deepEqual(trailGroups({ candidates: [], frames: [], startEpoch: epoch(0), endEpoch: epoch(90) }), []);
+
+// Sightings that can be followed: each needs the event of its best observation.
+const subjects = trailSubjects([
+  { id: "a", label: "person", source_event_id: 5, observations: [{ event_id: 5, camera_id: "door" }, { event_id: 6, camera_id: "yard" }] },
+  { id: "b", label: "person", source_event_id: 7, observations: [{ event_id: 7, camera_id: "gate" }] },
+  { id: "c", label: "car", source_event_id: null, observations: [] },
+  { id: "d", label: "dog", source_event_id: 9 },
+], (object) => object.label);
+assert.deepEqual(subjects.map((subject) => [subject.id, subject.name, subject.eventId, subject.eventIds, subject.cameraIds]), [
+  ["a", "person 1", 5, [5, 6], ["door", "yard"]],
+  ["b", "person 2", 7, [7], ["gate"]],
+  ["d", "dog", 9, [9], []],
+]);
+assert.deepEqual(trailSubjects(null, String), []);
+
+// A subject's incident frames are those from events that saw it.
+const subjectFrames = [{ src: "a", event: { id: 5 }, cameraId: "door" }, { src: "b", event: { id: 7 }, cameraId: "gate" }, { src: "c", event: { id: 8 }, cameraId: "yard" }];
+const scoped = trailGroups({ candidates: [], frames: subjectFrames, startEpoch: epoch(0), endEpoch: epoch(90), subject: subjects[0] });
+assert.deepEqual(scoped.map((group) => [group.key, group.items.map((item) => item.frame.src)]), [["incident", ["a"]], ["other", ["b", "c"]]]);
+// No frame from such an event: the cameras that saw it decide.
+const byCamera = trailGroups({ candidates: [], frames: subjectFrames.slice(1), startEpoch: epoch(0), endEpoch: epoch(90), subject: subjects[0] });
+assert.deepEqual(byCamera.map((group) => [group.key, group.items.map((item) => item.frame.src)]), [["incident", ["c"]], ["other", ["b"]]]);
 
 console.log("incident trail tests passed");

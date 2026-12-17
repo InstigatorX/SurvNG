@@ -10,6 +10,11 @@
   the incident it was, and how it is linked (face, appearance score, expected
   route). Weaker leads stay behind **Show possible connections**. On a phone
   each entry is one compact row.
+- **Follow one subject on the Trail.** Choose a sighting at the top of the
+  Trail to trace only that person, vehicle or animal. Its own appearance and
+  kind are searched, so a car is no longer linked through a person in the
+  same incident, and a face only links a person. Sightings recorded before
+  subjects were stored fall back to matching by kind.
 - **HomeKit runs on Node.js 24 or 26.** It previously needed exactly 24.
   Servers and encoders already on 24 keep working. A new native install and
   a new encoder get Node.js 26. The setting is now named **Node.js
