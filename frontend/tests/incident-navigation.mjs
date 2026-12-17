@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { incidentClassOptions, pruneIncidentClassFilter } from "../src/incidentNavigation.mjs";
-import { PICTURE_ZOOM_RESET, clampPictureZoom, zoomPictureAt, zoomPictureBy, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentEvidenceTimeline, incidentImageRenderRect, incidentIndexForEvent, incidentMosaicEvents, incidentMosaicPage, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentTrackingFrameSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident, showIncidentCardAnnotations } from "../src/incidentNavigation.mjs";
+import { PICTURE_ZOOM_RESET, clampPictureZoom, pinchPictureZoom, zoomPictureAt, zoomPictureBy, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentEvidenceTimeline, incidentImageRenderRect, incidentIndexForEvent, incidentMosaicEvents, incidentMosaicPage, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentTrackingFrameSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident, showIncidentCardAnnotations } from "../src/incidentNavigation.mjs";
 
 const incidents = [
   { id: 100, events: [{ id: 101 }, { id: 102 }] },
@@ -368,6 +368,11 @@ assert.equal(pinched.scale, 3, "a pinch scales by its factor");
 // The picture point under the anchor, (anchor - pan) / scale, stays under it.
 assert.ok(Math.abs((100 - pinched.x) / 3 - (100 - 40) / 2) < 1e-9 && Math.abs((50 - pinched.y) / 3 - (50 + 20) / 2) < 1e-9, "a pinch keeps the anchor in place");
 assert.deepEqual(zoomPictureBy({ scale: 2, x: 40, y: 0 }, 0.25, 0, 0), PICTURE_ZOOM_RESET, "pinching out past 1x resets");
+const spread = pinchPictureZoom(PICTURE_ZOOM_RESET, 100, 200, { x: 50, y: -20 }, { x: 50, y: -20 });
+assert.deepEqual(spread, { scale: 2, x: -50, y: 20 }, "a pinch keeps the point between the fingers in place");
+assert.deepEqual(pinchPictureZoom(spread, 100, 100, { x: 0, y: 0 }, { x: 30, y: 10 }), { scale: 2, x: -20, y: 30 }, "moving both fingers pans");
+assert.deepEqual(pinchPictureZoom(spread, 200, 50, { x: 0, y: 0 }, { x: 0, y: 0 }), PICTURE_ZOOM_RESET, "pinching in past 1x resets");
+assert.equal(pinchPictureZoom(spread, 10, 1000, { x: 0, y: 0 }, { x: 0, y: 0 }).scale, 6, "pinch stops at 6x");
 
 // Class filter: the day's classes, narrowed to the chosen objects' classifiers.
 const CLASSIFIERS = [

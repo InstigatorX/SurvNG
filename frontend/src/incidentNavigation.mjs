@@ -534,6 +534,16 @@ export function zoomPictureBy(current, factor, anchorX, anchorY) {
   return { scale, x: anchorX - (anchorX - current.x) * ratio, y: anchorY - (anchorY - current.y) * ratio };
 }
 
+// A two-finger pinch measured from its start: the picture point under the
+// starting midpoint follows the current midpoint, scaled by how far the
+// fingers have spread. Points are relative to the picture's unscaled centre.
+export function pinchPictureZoom(start, startDistance, distance, startMid, mid) {
+  const ratio = Number(startDistance) > 0 ? Number(distance) / Number(startDistance) : 1;
+  const zoomed = zoomPictureBy(start, Number.isFinite(ratio) ? ratio : 1, startMid.x, startMid.y);
+  if (zoomed.scale === 1) return PICTURE_ZOOM_RESET;
+  return { scale: zoomed.scale, x: zoomed.x + mid.x - startMid.x, y: zoomed.y + mid.y - startMid.y };
+}
+
 export function incidentZoomLayout(frameSize, zoom) {
   const width = Math.max(0, Number(frameSize?.width) || 0);
   const height = Math.max(0, Number(frameSize?.height) || 0);
