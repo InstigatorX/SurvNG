@@ -79,7 +79,7 @@ Motion counts in Incident zones (whatever classes they list) and, in **Zones + F
 | Outside zones, Zones + Full Frame or no zones | motion / an object | motion incident / object incident |
 | Outside zones, Zones required | anything | nothing |
 
-Where zones overlap, ignoring wins for what it ignores. An Ignore zone without **Exclude from EMA** ignores objects only; give it Exclude from EMA to ignore its motion too. A camera's own motion report that SurvNG did not validate makes nothing on its own. **Exclude motion-only incidents** (`integration_notifications.exclude_motion`) keeps motion incidents out of Home Assistant and MQTT notifications.
+Where zones overlap, ignoring wins for what it ignores. A zone whose **Objects** is **Ignore** still counts its motion; set its **Motion** to **Ignore** as well to ignore both. A camera's own motion report that SurvNG did not validate makes nothing on its own. **Exclude motion-only incidents** (`integration_notifications.exclude_motion`) keeps motion incidents out of Home Assistant and MQTT notifications.
 
 ## Stationary objects and scene context
 
