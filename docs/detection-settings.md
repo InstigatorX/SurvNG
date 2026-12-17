@@ -42,6 +42,7 @@ Zones are `cameras[].zones[]`. Points are normalized to 0–1 of the frame. An o
 | **Object Classes** | `object_classes` | empty (all) | Labels the zone applies to |
 | **Confidence** | `confidence_threshold` | none | Threshold for matching objects inside the zone, in place of the label's threshold |
 | **Exclude from EMA** | `exclude_from_ema` | `false` | Remove the polygon from visual motion analysis |
+| (config) | `motion_incidents` | `true` | `false` is **Detect only**: motion here still feeds visual motion analysis and helps find objects, but never opens a motion incident by itself |
 | **HA/MQTT Notifications** | `notifications_enabled` | `true` | Allow Home Assistant and MQTT incident notifications for this zone |
 | **Enabled** | `enabled` | `true` | Disabled zones are ignored |
 | (config only) | `min_depth_m`, `max_depth_m` | none | Optional depth band; an object in the zone outside the band is not admitted by it |
@@ -65,7 +66,7 @@ Each zone has two switches: whether **objects** count (`behavior`: `incident` co
 - `motion` when SurvNG validated motion where motion counts, and no qualifying object explains it;
 - `doorbell` or `speech` for a doorbell press or speech with no qualifying object.
 
-Motion counts in Incident zones (whatever classes they list) and, in **Zones + Full Frame** mode or on a camera with no zones, everywhere else, including Ignore zones that ignore only objects. It never counts in a zone with **Exclude from EMA**, and not outside the Incident zones when an Incident zone is required. A motion area is placed by its bottom centre, like an object.
+Motion counts in Incident zones (whatever classes they list) and, in **Zones + Full Frame** mode or on a camera with no zones, everywhere else, including Ignore zones that ignore only objects. It never counts in a zone with **Exclude from EMA**, nor in a **Detect only** zone (`motion_incidents: false`), and not outside the Incident zones when an Incident zone is required. A motion area is placed by its bottom centre, like an object.
 
 | Where | What | Result |
 | --- | --- | --- |
@@ -75,11 +76,13 @@ Motion counts in Incident zones (whatever classes they list) and, in **Zones + F
 | Incident zone | an object it lists | object incident |
 | Ignore motion zone (Exclude from EMA, objects counted) | motion alone | nothing |
 | Ignore motion zone | an object, found by motion elsewhere | object incident |
+| Detect only zone | motion alone, or an object it does not count | nothing |
+| Detect only zone | an object it counts, found by motion there or elsewhere | object incident |
 | Ignore motion & objects zone | anything it ignores | nothing |
 | Outside zones, Zones + Full Frame or no zones | motion / an object | motion incident / object incident |
 | Outside zones, Zones required | anything | nothing |
 
-Where zones overlap, ignoring wins for what it ignores. An Ignore zone without **Exclude from EMA** ignores objects only; give it Exclude from EMA to ignore its motion too. A camera's own motion report that SurvNG did not validate makes nothing on its own. **Exclude motion-only incidents** (`integration_notifications.exclude_motion`) keeps motion incidents out of Home Assistant and MQTT notifications.
+Where zones overlap, ignoring wins for what it ignores, and for motion Detect only wins over counting. Use Detect only where motion should help find objects but is too noisy to stand alone (a lawn in wind or snow); use Ignore for a spot that should never trigger at all (a pulsing light). An Ignore zone without **Exclude from EMA** ignores objects only; give it Exclude from EMA to ignore its motion too. A camera's own motion report that SurvNG did not validate makes nothing on its own. **Exclude motion-only incidents** (`integration_notifications.exclude_motion`) keeps motion incidents out of Home Assistant and MQTT notifications.
 
 ## Stationary objects and scene context
 
