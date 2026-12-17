@@ -73,7 +73,7 @@ Beside the picture (below it on phones), **Sightings** and **Trail** start colla
 
 - **Before** and **After** list sightings on any camera that may be the same subject, with how long before or after the incident each one was.
 - **This incident** holds the incident's own evidence images.
-- **Meanwhile on other cameras** lists possible sightings while the incident was under way.
+- **Meanwhile elsewhere** lists possible sightings while the incident was under way.
 
 Each sighting elsewhere says how it is linked: a confirmed or automatic face match, a similar appearance with its score, or a similar appearance on an expected camera route. Weaker leads, such as a possible face, an expected route alone, or the same kind of object nearby, stay hidden until you choose **Show possible connections**. A link is a lead, not proof that it is the same person or vehicle.
 

@@ -75,7 +75,7 @@ export function IncidentTrail({
         related: related.status === "fulfilled" ? related.value : null,
         // One search failing still leaves the other's sightings on the trail.
         errors: trace.status === "rejected" && related.status === "rejected"
-          ? ["Sightings on other cameras are unavailable."]
+          ? ["Sightings elsewhere are unavailable."]
           : [trace, related].filter((result) => result.status === "rejected")
             .map((result) => result.reason?.message || "Part of the trail is unavailable."),
       });
@@ -105,14 +105,13 @@ export function IncidentTrail({
             onSelect={() => onSelect({ event_id: item.entry.eventId, camera_id: item.entry.cameraId, epoch: item.entry.epoch })} />)}
       </div>
     </section>)}
-    {!groups.length && !state.loading ? <p className="story-muted small">No evidence images are available.</p> : null}
+    {!frames.length && !state.loading ? <p className="story-muted small">No evidence images are available.</p> : null}
     {!anchor ? <p className="story-muted small">No event is available for matching.</p> : null}
     {settled && !state.errors.length && !linked ? <p className="story-muted small">
-      No linked sightings on other cameras in this time window.</p> : null}
-    {possible ? <button type="button" className="story-link-button" aria-pressed={showPossible} onClick={() => setShowPossible(!showPossible)}>
+      No linked sightings elsewhere in this time window.</p> : null}
+    {possible ? <button type="button" className="story-link-button" onClick={() => setShowPossible(!showPossible)}>
       {showPossible ? "Hide" : "Show"} possible connections ({possible})</button> : null}
-    {candidates.length ? <p className="incident-detail-hint">Links are leads, not proof of identity.
-      {state.trace?.limitations?.[3] ? ` ${state.trace.limitations[3]}` : ""}</p> : null}
+    {candidates.length ? <p className="incident-detail-hint">Links are leads, not proof of identity.</p> : null}
     {frames.length ? <p className="incident-detail-hint">Frames from expired recordings may be unavailable.</p> : null}
   </div>;
 }

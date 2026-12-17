@@ -26,5 +26,6 @@
   .story-sections .incident-trail .incident-detail-frames { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .story-sections .incident-trail .incident-detail-frame { flex-direction: row; justify-content: flex-start; align-items: center; border-radius: 8px; text-align: left; }
   .story-sections .incident-trail .incident-detail-frame :is(img, .incident-detail-image-empty) { flex: none; width: 112px; }
+  .story-sections .incident-trail .incident-detail-image-empty { min-height: 0; aspect-ratio: 16 / 10; gap: 2px; font-size: var(--text-2xs); text-align: center; }
   .story-sections .incident-trail .incident-detail-frame > span:last-child { flex: 1; align-self: center; min-width: 0; padding: 4px 10px; font-size: var(--text-sm); }
 }

@@ -127,7 +127,7 @@ export function trailPlacement(epoch, startEpoch, endEpoch) {
 export const TRAIL_GROUPS = [
   { key: "before", label: "Before" },
   { key: "incident", label: "This incident" },
-  { key: "during", label: "Meanwhile on other cameras" },
+  { key: "during", label: "Meanwhile elsewhere" },
   { key: "after", label: "After" },
   { key: "unplaced", label: "Time unknown" },
 ];

@@ -1189,7 +1189,7 @@ async function viewerToolsChecks(width) {
     assert.equal(await tiles.count(), 2);
     assert.equal(relatedRequests.length, 1);
     assert.equal(traceRequests.length, 1);
-    assert.deepEqual(await related.locator(".incident-trail-group h3").allTextContents(), ["This incident", "Meanwhile on other cameras"]);
+    assert.deepEqual(await related.locator(".incident-trail-group h3").allTextContents(), ["This incident", "Meanwhile elsewhere"]);
     await checkThumbnailSize(tiles.first().locator("img"));
     assert.match(await tiles.first().innerText(), withData ? /Front Door · During this incident[\s\S]*Appearance 80%/ : /Front Door · During this incident[\s\S]*Appearance/);
     assert.match(await tiles.first().getAttribute("aria-label"), /Front Door.*Appearance/);
