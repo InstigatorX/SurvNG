@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware, GZipResponder, IdentityResponder
 from .static_assets import InterfaceStaticFiles
+from .opencv_threads import limit_opencv_threads
 
 from .weather import create_weather_router
 from .config import (
@@ -124,6 +125,8 @@ config = load_config()
 # share it so a manager generation cannot publish a different stage set.
 MOTION_PIPELINE_REGISTRY = build_builtin_motion_registry()
 LOGGER = logging.getLogger(__name__)
+# One thread per camera already calls OpenCV; its per-core pool only spins.
+limit_opencv_threads(1)
 LOG_LINES: deque[dict] = deque(maxlen=1000)
 MANAGER_RELOAD_LOCK = threading.RLock()
 # Timed so the observability snapshot reports shared-writer wait/hold, and
