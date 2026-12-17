@@ -14,8 +14,10 @@ Each zone has two switches:
 | | **Detect** | Movement here still makes SurvNG look for objects, but never becomes a motion incident by itself. Use it where movement is too noisy to matter alone, like a lawn in wind or snow. |
 | | **Ignore** | SurvNG's own motion analysis ignores movement here, and it never becomes a motion incident (see [Motion & detection](motion-detection.md)). Objects here are only found through movement elsewhere. Use it for a flag, a tree, a pulsing light or a road at the edge of the picture. |
 | **Objects** | **Report** | Objects here can become object incidents |
-| | **Ignore** | Objects here never become object incidents, but their movement can still count as motion |
-| | **No Effect** | The zone does nothing for objects: they're judged as if it weren't there. Use it for a zone that exists only for its **Motion** switch. |
+| | **Ignore** | Objects here never become object incidents, even where another zone reports them. Their movement can still count as motion. |
+| | **No Effect** | This zone doesn't judge objects; other zones, or the rest of the picture, decide. Use it for a zone that exists only for its **Motion** switch. |
+
+**Ignore** and **No Effect** only differ where something else would report the object. A zone over a garden light on a lawn that reports people shows the difference: with **No Effect**, a person standing by the light still makes an object incident; with **Ignore**, they don't.
 
 An incident is an object incident when an object counts, otherwise a motion incident when motion counts. See [Object and motion incidents](../detection-settings.md#object-and-motion-incidents) for every combination.
 
