@@ -39,7 +39,7 @@ Zones are `cameras[].zones[]`. Points are normalized to 0–1 of the frame. An o
 | --- | --- | --- | --- |
 | **Name**, **Color** | `name`, `color` | | Display only |
 | **Motion** | `exclude_from_ema` | `false` | **Count** (`false`) or **Ignore** (`true`): ignored motion is removed from visual motion analysis and never makes a motion incident |
-| **Objects** | `behavior` | `incident` | **Count** (`incident`), **Ignore** (`ignore`) or **Label only** (`none`, no object effect) |
+| **Objects** | `behavior` | `incident` | **Count** (`incident`), **Ignore** (`ignore`) or **No effect** (`none`) |
 | **Object Classes** | `object_classes` | empty (all) | Labels the zone applies to |
 | **Confidence** | `confidence_threshold` | none | Threshold for matching objects inside the zone, in place of the label's threshold |
 | **HA/MQTT Notifications** | `notifications_enabled` | `true` | Allow Home Assistant and MQTT incident notifications for this zone |

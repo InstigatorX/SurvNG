@@ -9,7 +9,7 @@ import { incidentActivityText, incidentKind, isObjectIncident, kindHeadline, mot
 assert.deepEqual(zoneSwitches({ behavior: "incident", exclude_from_ema: false }), { motion: "count", objects: "count" });
 assert.deepEqual(zoneSwitches({ behavior: "ignore", exclude_from_ema: false }), { motion: "count", objects: "ignore" });
 assert.deepEqual(zoneSwitches({ behavior: "ignore", exclude_from_ema: true }), { motion: "ignore", objects: "ignore" });
-assert.deepEqual(zoneSwitches({ behavior: "none", exclude_from_ema: true }), { motion: "ignore", objects: "label" });
+assert.deepEqual(zoneSwitches({ behavior: "none", exclude_from_ema: true }), { motion: "ignore", objects: "none" });
 assert.deepEqual(zoneSwitches({ behavior: "incident", exclude_from_ema: true }), { motion: "ignore", objects: "count" });
 // A zone saved without either key is an incident zone whose motion counts, as the editor showed before.
 assert.deepEqual(zoneSwitches({}), { motion: "count", objects: "count" });
@@ -21,7 +21,7 @@ assert.deepEqual(zoneSwitchPatch({ motion: "ignore" }), { exclude_from_ema: true
 assert.deepEqual(zoneSwitchPatch({ motion: "count" }), { exclude_from_ema: false });
 assert.deepEqual(zoneSwitchPatch({ objects: "count" }), { behavior: "incident" });
 assert.deepEqual(zoneSwitchPatch({ objects: "ignore" }), { behavior: "ignore" });
-assert.deepEqual(zoneSwitchPatch({ objects: "label" }), { behavior: "none" });
+assert.deepEqual(zoneSwitchPatch({ objects: "none" }), { behavior: "none" });
 assert.deepEqual(zoneSwitchPatch({ motion: "bogus", objects: "bogus" }), {});
 assert.deepEqual(zoneSwitchPatch(), {});
 
@@ -32,12 +32,12 @@ assert.notEqual(ignored, pets);
 assert.equal(pets.behavior, "incident", "the zone given is not changed");
 // Round trip: every combination reads back as set.
 for (const motion of ["count", "ignore"]) {
-  for (const objects of ["count", "ignore", "label"]) {
+  for (const objects of ["count", "ignore", "none"]) {
     assert.deepEqual(zoneSwitches(applyZoneSwitches({}, { motion, objects })), { motion, objects });
   }
 }
 
-// Classes and confidence apply unless the zone is a label only.
+// Classes and confidence apply unless the zone has no effect on objects.
 assert.equal(zoneObjectFieldsApply({ behavior: "incident" }), true);
 assert.equal(zoneObjectFieldsApply({ behavior: "ignore" }), true);
 assert.equal(zoneObjectFieldsApply({ behavior: "none" }), false);
@@ -47,7 +47,7 @@ assert.equal(zoneSummary({ behavior: "ignore", exclude_from_ema: true, object_cl
 assert.equal(zoneSummary({ behavior: "incident", exclude_from_ema: false, object_classes: [] }), "Motion counted · Objects counted");
 assert.equal(zoneSummary({ behavior: "incident", object_classes: ["person"] }), "Motion counted · Objects counted (person)");
 assert.equal(zoneSummary({ behavior: "ignore", exclude_from_ema: false }), "Motion counted · Objects ignored");
-assert.equal(zoneSummary({ behavior: "none", exclude_from_ema: true, object_classes: ["car"] }), "Motion ignored · Objects label only");
+assert.equal(zoneSummary({ behavior: "none", exclude_from_ema: true, object_classes: ["car"] }), "Motion ignored · Objects unaffected");
 
 // The editor uses the switches and no longer shows Behavior or Exclude from EMA.
 const directory = dirname(fileURLToPath(import.meta.url));

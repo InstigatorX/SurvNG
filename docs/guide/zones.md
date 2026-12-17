@@ -14,7 +14,7 @@ Each zone has two switches:
 | | **Ignore** | SurvNG's own motion analysis ignores movement here, and it never becomes a motion incident (see [Motion & detection](motion-detection.md)). Use it for a flag, a tree or a road at the edge of the picture. |
 | **Objects** | **Count** | Objects here can become object incidents |
 | | **Ignore** | Objects here never become object incidents, but their movement can still count as motion |
-| | **Label only** | The zone does nothing for objects. Use it with **Motion** set to **Ignore**. |
+| | **No effect** | The zone does nothing for objects. Use it with **Motion** set to **Ignore**. |
 
 An incident is an object incident when an object counts, otherwise a motion incident when motion counts. See [Object and motion incidents](../detection-settings.md#object-and-motion-incidents) for every combination.
 
@@ -45,7 +45,7 @@ Scroll or use the zoom buttons to place corners precisely.
 
 - Porch: a zone over the porch floor that counts objects, with **Object Classes** set to `person`.
 - Driveway: a zone that counts objects over your driveway only, not the street beyond it.
-- Waving tree: a zone over the tree with **Motion** set to **Ignore** and **Objects** set to **Label only**.
+- Waving tree: a zone over the tree with **Motion** set to **Ignore** and **Objects** set to **No effect**.
 - Neighbour's parked cars: a zone over their drive with **Objects** set to **Ignore** and **Object Classes** set to `car`.
 - Pets on the lawn: **Objects** set to **Ignore** for `cat` and `dog`. Add **Motion** set to **Ignore** too if a pet's movement should not make a motion incident either.
 

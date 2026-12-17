@@ -1,12 +1,12 @@
 // A zone's two switches, as the zone editor shows them. The saved keys stay
 // as they are: Motion is `exclude_from_ema` (Ignore = true) and Objects is
-// `behavior` (Count = "incident", Ignore = "ignore", Label only = "none").
+// `behavior` (Count = "incident", Ignore = "ignore", No effect = "none").
 
 export const ZONE_MOTION_OPTIONS = [["count", "Count"], ["ignore", "Ignore"]];
-export const ZONE_OBJECT_OPTIONS = [["count", "Count"], ["ignore", "Ignore"], ["label", "Label only"]];
+export const ZONE_OBJECT_OPTIONS = [["count", "Count"], ["ignore", "Ignore"], ["none", "No effect"]];
 
-const OBJECTS_BY_BEHAVIOR = { incident: "count", ignore: "ignore", none: "label" };
-const BEHAVIOR_BY_OBJECTS = { count: "incident", ignore: "ignore", label: "none" };
+const OBJECTS_BY_BEHAVIOR = { incident: "count", ignore: "ignore", none: "none" };
+const BEHAVIOR_BY_OBJECTS = { count: "incident", ignore: "ignore", none: "none" };
 
 export function zoneSwitches(zone) {
   return {
@@ -30,7 +30,7 @@ export function applyZoneSwitches(zone, switches) {
 
 // Classes and confidence decide which objects the zone counts or ignores.
 export function zoneObjectFieldsApply(zone) {
-  return zoneSwitches(zone).objects !== "label";
+  return zoneSwitches(zone).objects !== "none";
 }
 
 // "Motion ignored · Objects ignored (cat, dog)"
@@ -38,7 +38,7 @@ export function zoneSummary(zone) {
   const { motion, objects } = zoneSwitches(zone);
   const classes = (zone?.object_classes || []).map((item) => String(item).trim()).filter(Boolean);
   const listed = classes.length ? ` (${classes.join(", ")})` : "";
-  const objectText = objects === "label" ? "Objects label only"
+  const objectText = objects === "none" ? "Objects unaffected"
     : `Objects ${objects === "ignore" ? "ignored" : "counted"}${listed}`;
   return `Motion ${motion === "ignore" ? "ignored" : "counted"} · ${objectText}`;
 }
