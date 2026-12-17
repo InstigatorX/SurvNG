@@ -111,6 +111,128 @@ def test_pre_v3_bucket_migration_rejects_unrelated_scratch_table_before_bootstra
         assert list(conn.iterdump()) == before
 
 
+_ABANDONED_SCRATCH = {
+    "system_metric_buckets_v3": (
+        "sampled_at text not null, resolution_minutes integer not null, cpu_load_percent real, "
+        "primary key(resolution_minutes,sampled_at)) without rowid"
+    ),
+    "camera_metric_buckets_v3": (
+        "sampled_at text not null, camera_id text not null, resolution_minutes integer not null, "
+        "available real, primary key(resolution_minutes,camera_id,sampled_at)) without rowid"
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _ABANDONED_SCRATCH)
+def test_pre_v3_bucket_migration_discards_empty_scratch_left_by_interrupted_upgrade(tmp_path, name):
+    path = tmp_path / "telemetry.sqlite3"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        _legacy_buckets(conn, 2)
+        # An older build created this in autocommit, then stopped before the copy committed.
+        conn.execute(f"create table {name}({_ABANDONED_SCRATCH[name]}")
+
+    TelemetryStore(tmp_path)
+
+    with closing(sqlite3.connect(path)) as conn:
+        tables = {row[0] for row in conn.execute("select name from sqlite_schema where type='table'")}
+        assert not tables & set(_ABANDONED_SCRATCH)
+        assert conn.execute(
+            "select sampled_at, cpu_load_percent from system_metric_buckets"
+        ).fetchall() == [("sample", 12.5)]
+        assert conn.execute(
+            "select sampled_at, camera_id, available from camera_metric_buckets"
+        ).fetchall() == [("sample", "test", 0.5)]
+        assert conn.execute(
+            "select value from telemetry_metadata where key='marker'"
+        ).fetchone() == ("original",)
+
+
+@pytest.mark.parametrize("claim", [
+    "insert into camera_metric_buckets_v3 values('sample','test',1,0.5)",
+    "create index scratch_time on camera_metric_buckets_v3(sampled_at)",
+    "create trigger scratch_audit after insert on camera_metric_buckets_v3 begin select 1; end",
+    "create view system_metric_buckets_v3 as select 1 as sampled_at",
+    "create table system_metric_buckets_v3(sampled_at text, resolution_minutes integer, "
+    "primary key(resolution_minutes,sampled_at))",
+    "create table system_metric_buckets_v3(sampled_at text primary key) without rowid",
+    "create view scratch_report as select sampled_at from camera_metric_buckets_v3",
+    "create view scratch_report as select sampled_at from CAMERA_METRIC_BUCKETS_V3",
+    'create view scratch_report as select sampled_at from main."camera_metric_buckets_v3"',
+    "create view scratch_report as select sampled_at from 'camera_metric_buckets_v3'",
+    "create view scratch_report as select sampled_at from `camera_metric_buckets_v3`",
+    "create view scratch_report as select sampled_at from [camera_metric_buckets_v3]",
+    "create view scratch_report as select sampled_at -- 'ignored\n from camera_metric_buckets_v3",
+    "create table system_metric_buckets_v3(sampled_at text not null, resolution_minutes integer not null, "
+    "primary key(sampled_at,resolution_minutes)) without rowid",
+    "create trigger scratch_copy after insert on telemetry_metadata begin "
+    "insert into camera_metric_buckets_v3 values('sample','test',1,0.5); end",
+    f"create table System_Metric_Buckets_V3({_ABANDONED_SCRATCH['system_metric_buckets_v3']}",
+    "create table scratch_child(sampled_at text, camera_id text, resolution_minutes integer, foreign key"
+    "(resolution_minutes,camera_id,sampled_at) references camera_metric_buckets_v3"
+    "(resolution_minutes,camera_id,sampled_at))",
+])
+def test_pre_v3_bucket_migration_preserves_scratch_name_it_cannot_prove_abandoned(tmp_path, claim):
+    path = tmp_path / "telemetry.sqlite3"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        _legacy_buckets(conn, 2)
+        conn.execute(f"create table camera_metric_buckets_v3({_ABANDONED_SCRATCH['camera_metric_buckets_v3']}")
+        conn.execute(claim)
+        before = list(conn.iterdump())
+    with pytest.raises(SchemaMigrationError, match="bucket"):
+        TelemetryStore(tmp_path)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("pragma user_version").fetchone() == (0,)
+        assert list(conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("name, unrelated", [
+    ("system_metric_buckets_v3_saved", "create table system_metric_buckets_v3_saved(unrelated text)"),
+    ("camera_metric_buckets_v3x", "create index camera_metric_buckets_v3x on telemetry_metadata(value)"),
+    ("notes", "create table notes(body text default 'see xcamera_metric_buckets_v3')"),
+    ("notes", "create table notes(body text default 'see camera_metric_buckets_v3')"),
+    ("notes", "create table notes(body text /* was system_metric_buckets_v3 */)"),
+    ("notes", "create table notes(body text) -- was system_metric_buckets_v3"),
+    ("notes", "create table notes(body text) /* was system_metric_buckets_v3"),
+    ("system_metric_buckets_v3$x", "create table system_metric_buckets_v3$x(unrelated text)"),
+    ("\u00e9camera_metric_buckets_v3", "create table \u00e9camera_metric_buckets_v3(unrelated text)"),
+    ("camera_metric_buckets_v3-old", 'create table "camera_metric_buckets_v3-old"(unrelated text)'),
+    ("system_metric_buckets_v3.bak", "create table [system_metric_buckets_v3.bak](unrelated text)"),
+])
+def test_pre_v3_bucket_migration_ignores_names_that_only_contain_a_scratch_name(tmp_path, name, unrelated):
+    path = tmp_path / "telemetry.sqlite3"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        _legacy_buckets(conn, 2)
+        conn.execute(unrelated)
+    TelemetryStore(tmp_path)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("select count(*) from sqlite_schema where name=?", (name,)).fetchone() == (1,)
+        assert conn.execute("select cpu_load_percent from system_metric_buckets").fetchall() == [(12.5,)]
+        assert conn.execute("pragma table_info(camera_metric_buckets)").fetchall()
+
+
+def test_bucket_scratch_is_checked_again_under_the_writer(tmp_path, monkeypatch):
+    from survng.app import telemetry_store
+
+    path = tmp_path / "telemetry.sqlite3"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        _legacy_buckets(conn, 2)
+        conn.execute(f"create table camera_metric_buckets_v3({_ABANDONED_SCRATCH['camera_metric_buckets_v3']}")
+    preflight = telemetry_store.preflight_schema
+
+    def claimed_after_preflight(conn, database):
+        result = preflight(conn, database)
+        with closing(sqlite3.connect(path)) as other, other:
+            other.execute("insert into camera_metric_buckets_v3 values('sample','test',1,0.5)")
+            claimed_after_preflight.dump = list(other.iterdump())
+        return result
+
+    monkeypatch.setattr(telemetry_store, "preflight_schema", claimed_after_preflight)
+    with pytest.raises(SchemaMigrationError, match="bucket"):
+        TelemetryStore(tmp_path)
+    with closing(sqlite3.connect(path)) as conn:
+        assert list(conn.iterdump()) == claimed_after_preflight.dump
+
+
 @pytest.mark.parametrize("version", [2, 3])
 def test_interrupted_bucket_upgrade_rolls_back_bootstrap_and_preserves_rows(tmp_path, version):
     path = tmp_path / "telemetry.sqlite3"

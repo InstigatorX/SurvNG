@@ -251,7 +251,7 @@ def test_another_opener_cannot_remove_an_active_write(tmp_path, monkeypatch):
     assert not _pending(store)
 
 
-@pytest.mark.parametrize("damage", ["replaced", "modified", "symlink", "hardlink"])
+@pytest.mark.parametrize("damage", ["replaced", "modified", "rewritten", "symlink", "hardlink"])
 @pytest.mark.parametrize("before_retirement", [True, False])
 def test_unverified_or_reused_file_is_preserved(tmp_path, monkeypatch, damage, before_retirement):
     store = FaceCaptureStore(tmp_path)
@@ -264,6 +264,14 @@ def test_unverified_or_reused_file_is_preserved(tmp_path, monkeypatch, damage, b
         os.replace(control, path)  # same contents, new inode
     elif damage == "modified":
         path.write_bytes(b"a different crop")
+    elif damage == "rewritten":
+        # The same inode, size and modification time with another payload.
+        before = path.stat()
+        with open(path, "r+b") as output:
+            output.write(bytes(byte ^ 0xFF for byte in path.read_bytes()))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = path.stat()
+        assert (before.st_ino, before.st_size, before.st_mtime_ns) == (after.st_ino, after.st_size, after.st_mtime_ns)
     elif damage == "symlink":
         path.unlink()
         control.write_bytes(b"keep")
@@ -552,6 +560,280 @@ def _version_one(tmp_path, monkeypatch):
             previous.setitem(MIGRATIONS, "face", MIGRATIONS["face"][:1])
             migrate_schema(conn, "face")
     return database
+
+
+_JPEG = b"\xff\xd8 a crop written before the recovery journal"
+
+
+def _legacy_store(data_dir, monkeypatch, *paths, contents=_JPEG):
+    """A version one store whose rows hold only the paths that release wrote."""
+    database = _version_one(data_dir, monkeypatch)
+    with closing(sqlite3.connect(database)) as conn, conn:
+        for event_id, path in enumerate(paths, 1):
+            if contents is not None and not os.path.lexists(path):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(contents)
+            conn.execute(
+                "insert into face_captures(event_id,camera_id,track,offset_seconds,captured_epoch,box_json,"
+                "landmarks_json,detector,confidence,norm,embedding,embedding_model,crop_path,capture_version,"
+                "created_at) values(?,'gate',0,0,0,'[]','[]','yunet',1,1,x'00','test',?,1,'t')",
+                (event_id, str(path)))
+    return FaceCaptureStore(data_dir)
+
+
+@pytest.mark.parametrize("spelling", ["direct", "symlinked"])
+def test_retired_legacy_crop_is_adopted_then_removed(tmp_path, monkeypatch, spelling):
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    data_dir = disk
+    if spelling == "symlinked":
+        data_dir = tmp_path / "data"
+        data_dir.symlink_to(disk, target_is_directory=True)
+    old = data_dir / "face-captures" / "gate" / "1970-01-01" / "1-1700000000000000000-0.jpg"
+    kept = old.with_name("2-1700000000000000000-0.jpg")
+    store = _legacy_store(data_dir, monkeypatch, old, kept)
+    store.forget_events([1])
+    assert store.faces(1) == []
+    # Retirement itself only records the claim. The path alone authorizes nothing.
+    assert _pending(store) == {str(old): -1} and old.is_file()
+    with monkeypatch.context() as trouble:
+        trouble.setattr(os, "rename", lambda *args, **kwargs: (_ for _ in ()).throw(PermissionError("busy")))
+        assert store.retry_crop_deletions() == 0
+    # The witness is durable before the file can move.
+    assert _pending(store) == {str(old): 1} and old.is_file()
+    assert FaceCaptureStore(data_dir).retry_crop_deletions() == 0
+    assert not os.path.lexists(old) and not _pending(store)
+    assert kept.read_bytes() == _JPEG and store.faces(2)[0]["crop_path"] == str(kept)
+    assert not list((disk / "face-captures").rglob(old.name))
+
+
+@pytest.mark.parametrize("damage", [
+    "not-jpeg", "symlink", "hardlink", "writable", "shared-folder", "referenced", "other-name", "short-clock",
+    "oversized", "folder"])
+def test_legacy_claim_without_evidence_stays_held(tmp_path, monkeypatch, damage):
+    from survng.app.face_capture import crop_files
+
+    old = tmp_path / "face-captures" / "gate" / "1970-01-01" / "1-1700000000000000000-0.jpg"
+    if damage == "other-name":
+        old = old.with_name("1-notes.jpg")
+    elif damage == "short-clock":
+        old = old.with_name("1-123456789-0.jpg")
+    paths = [old, old] if damage == "referenced" else [old]
+    store = _legacy_store(tmp_path, monkeypatch, *paths, contents=b"legacy" if damage == "not-jpeg" else _JPEG)
+    control = tmp_path / "control.jpg"
+    if damage == "symlink":
+        old.rename(control)
+        old.symlink_to(control)
+    elif damage == "hardlink":
+        os.link(old, control)
+    elif damage == "writable":
+        old.chmod(0o666)
+    elif damage == "shared-folder":
+        old.parent.chmod(0o777)
+    elif damage == "oversized":
+        monkeypatch.setattr(crop_files, "_LEGACY_LIMIT", len(_JPEG) - 1)
+    elif damage == "folder":
+        old.unlink()
+        old.mkdir()
+        (old / "kept").write_bytes(_JPEG)
+    contents = (old / "kept" if damage == "folder" else old).read_bytes()
+    store.forget_events([1])
+    assert store.faces(1) == []
+    for _ in range(2):
+        reopened = FaceCaptureStore(tmp_path)
+        assert reopened.retry_crop_deletions() == 0
+        assert _pending(reopened) == {str(old): -1}
+        assert (old / "kept" if damage == "folder" else old).read_bytes() == contents
+
+
+def test_held_legacy_claim_waits_for_a_writer_in_its_day_folder(tmp_path, monkeypatch):
+    from survng.app.face_capture import crop_files
+
+    old = tmp_path / "face-captures" / "gate" / "1970-01-01" / "1-1700000000000000000-0.jpg"
+    other = tmp_path / "face-captures" / "gate" / "1970-01-02" / "2-1700000000000000000-0.jpg"
+    store = _legacy_store(tmp_path, monkeypatch, old, other)
+    store.forget_events([1, 2])
+    with crop_files.folder(store.crop_dir, "gate", old.parent.name, create=True):
+        # A busy day folder defers only its own claims in the page.
+        assert store.retry_crop_deletions() == 1 and not other.exists()
+        assert _pending(store) == {str(old): -1} and old.is_file()
+    assert store.retry_crop_deletions() == 1 and not old.exists()
+
+
+@pytest.mark.parametrize("spelling", ["{day}//{name}", "{day}/./{name}", "{day}/../{day_name}/{name}/"])
+def test_another_spelling_of_a_referenced_legacy_crop_is_never_adopted(tmp_path, monkeypatch, spelling):
+    old = tmp_path / "face-captures" / "gate" / "1970-01-01" / "1-1700000000000000000-0.jpg"
+    store = _legacy_store(tmp_path, monkeypatch, old)
+    alias = spelling.format(day=old.parent, day_name=old.parent.name, name=old.name)
+    with store._connect() as connection:
+        connection.execute("insert into face_crop_deletions values(?,'',-1)", (alias,))
+    for _ in range(2):
+        assert store.retry_crop_deletions() == 0
+        assert _pending(store) == {alias: -1}
+        assert old.read_bytes() == _JPEG and store.faces(1)[0]["crop_path"] == str(old)
+
+
+def test_an_unreadable_legacy_crop_stays_held_without_leaking_descriptors(tmp_path, monkeypatch):
+    old = tmp_path / "face-captures" / "gate" / "1970-01-01" / "1-1700000000000000000-0.jpg"
+    store = _legacy_store(tmp_path, monkeypatch, old)
+    store.forget_events([1])
+    fdopen, opened = os.fdopen, []
+
+    def unreadable(fd, mode="r", **kwargs):
+        if mode == "rb":
+            opened.append(fd)
+            raise IsADirectoryError(fd)
+        return fdopen(fd, mode, **kwargs)
+
+    before = len(os.listdir("/proc/self/fd"))
+    with monkeypatch.context() as trouble:
+        trouble.setattr(os, "fdopen", unreadable)
+        for _ in range(4):
+            assert store.retry_crop_deletions() == 0
+    assert len(opened) == 4 and len(os.listdir("/proc/self/fd")) == before
+    assert _pending(store) == {str(old): -1} and old.read_bytes() == _JPEG
+
+
+def test_damaged_or_failing_held_claims_do_not_stall_cleanup(tmp_path, monkeypatch, caplog):
+    from survng.app.face_capture import crop_files
+
+    day = tmp_path / "face-captures" / "gate" / "1970-01-01"
+    old = day / "1-1700000000000000000-0.jpg"
+    store = _legacy_store(tmp_path, monkeypatch, old)
+    store.forget_events([1])
+    with store._connect() as connection:
+        # Text that cannot be decoded sorts before every real path here.
+        connection.executemany(
+            "insert into face_crop_deletions values(cast(? as text),'',-1)",
+            [(b"\x01\xff" + bytes([65 + n]),) for n in range(crop_files.BATCH_SIZE)])
+        assert connection.execute(
+            "select count(*) from face_crop_deletions where typeof(crop_path)='text'"
+        ).fetchone()[0] == crop_files.BATCH_SIZE + 1
+    # One full page of damaged entries is passed over. The next page adopts.
+    assert store.retry_crop_deletions() == 0 and old.is_file()
+    assert store.retry_crop_deletions() == 1 and not old.exists()
+
+    path = _capture(store, 2)
+    _retire_without_unlink(store, monkeypatch, 2)
+
+    def failing(*args, **kwargs):
+        raise sqlite3.OperationalError("synthetic failure")
+
+    monkeypatch.setattr(crop_files, "adopt", failing)
+    store._last_cleanup_warning = None  # the retirement above already warned
+    # Verified cleanup continues when the held entries cannot be examined.
+    assert store.retry_crop_deletions() == 1 and not path.exists()
+    assert "held legacy claims not examined, OperationalError" in caplog.text
+
+
+def test_held_claims_are_examined_under_the_writer_and_resume_only_after_commit(tmp_path, monkeypatch):
+    from survng.app.face_capture import crop_files
+
+    day = tmp_path / "face-captures" / "gate" / "1970-01-01"
+    paths = [day / f"{n + 1}-1700000000000000000-0.jpg" for n in range(crop_files.BATCH_SIZE + 1)]
+    store = _legacy_store(tmp_path, monkeypatch, *paths)
+    store.forget_events(range(1, len(paths) + 1))
+    with store._connect() as connection:
+        resume = crop_files.adopt(connection, store.crop_dir)
+        assert connection.in_transaction and resume == sorted(map(str, paths))[-2].encode()
+        connection.rollback()
+    assert set(_pending(store).values()) == {-1}
+    queued = _capture(store, 100)
+    _retire_without_unlink(store, monkeypatch, 100)
+    with store._connect() as connection:
+        connection_type = type(connection)
+    commit, failures = connection_type.commit, []
+
+    def fail_once(connection):
+        if failures:
+            return commit(connection)
+        failures.append(connection.in_transaction)
+        raise sqlite3.OperationalError("synthetic commit failure")
+
+    with monkeypatch.context() as trouble:
+        trouble.setattr(connection_type, "commit", fail_once)
+        # The failed page is rolled back. Verified cleanup still runs in this call.
+        assert store.retry_crop_deletions() == 1 and not queued.exists()
+    # Nothing was committed, so the same page is examined again.
+    assert failures == [True]
+    assert store._adopt_after == b"" and set(_pending(store).values()) == {-1}
+    assert store.retry_crop_deletions() == crop_files.BATCH_SIZE
+    assert store.retry_crop_deletions() == 1 and not _pending(store)
+
+
+def test_only_a_legacy_claim_may_use_another_spelling_of_the_data_folder(tmp_path, monkeypatch):
+    from survng.app.face_capture import crop_files
+
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    data_dir = tmp_path / "data"
+    data_dir.symlink_to(disk, target_is_directory=True)
+    store = FaceCaptureStore(data_dir)
+    path = _capture(store, 1)
+    alias = str(data_dir / path.relative_to(disk))
+    assert crop_files.located(store.crop_dir, alias) == path
+    assert crop_files.located(store.crop_dir, str(path)) == path
+    # A stored string is trusted only in its normal form. A parsed path is normal.
+    for spelling in (f"{path.parent}//{path.name}", f"{path.parent}/./{path.name}", f"{path}/"):
+        assert crop_files.located(store.crop_dir, spelling) is None
+        assert crop_files.located(store.crop_dir, Path(spelling)) == path
+    assert crop_files.located(store.crop_dir, str(tmp_path / "elsewhere" / path.relative_to(store.crop_dir))) is None
+    _retire_without_unlink(store, monkeypatch, 1)
+    with store._connect() as connection:
+        assert connection.execute("update face_crop_deletions set crop_path=?", (alias,)).rowcount == 1
+    for attempts in (2, 3):
+        assert store.retry_crop_deletions() == 0
+        assert _pending(store) == {alias: attempts} and path.is_file()
+
+
+def test_held_legacy_claims_are_walked_in_bounded_pages(tmp_path, monkeypatch):
+    from survng.app.face_capture import crop_files
+
+    day = tmp_path / "face-captures" / "gate" / "1970-01-01"
+    missing = day / "1-1700000000000000000-0.jpg"
+    old = day / "2-1700000000000000000-0.jpg"
+    store = _legacy_store(tmp_path, monkeypatch, old)
+    assert store.faces(1)[0]["crop_path"] == str(old)
+    held = [str(tmp_path / "elsewhere" / "gate" / "1970-01-01" / f"{n}-1700000000000000000-0.jpg") for n in range(crop_files.BATCH_SIZE)]
+    with store._connect() as connection:
+        connection.executemany("insert into face_crop_deletions values(?,'',-1)", [(path,) for path in held])
+        connection.execute("insert into face_crop_deletions values(?,'',-1)", (str(missing),))
+    assert all(path < str(missing) for path in held)
+    store.forget_events([1])
+    with store._connect() as connection:
+        # The writer is reserved before the page is read, even when nothing changes.
+        assert crop_files.adopt(connection, store.crop_dir) == max(held).encode()
+        assert connection.in_transaction and not connection.total_changes
+    # The first page holds only entries outside the crop folder.
+    assert store.retry_crop_deletions() == 0 and old.is_file()
+    assert store.retry_crop_deletions() == 1 and not old.exists()
+    # A crop that an earlier release already removed leaves nothing to verify.
+    assert _pending(store) == dict.fromkeys(held, -1)
+
+
+@pytest.mark.parametrize("change", ["chmod", "chown"])
+@pytest.mark.parametrize("before_retirement", [True, False])
+def test_metadata_only_change_does_not_strand_a_crop(tmp_path, monkeypatch, change, before_retirement):
+    store = FaceCaptureStore(tmp_path)
+    path = _capture(store, 1)
+    control = _capture(store, 2)
+    if not before_retirement:
+        _retire_without_unlink(store, monkeypatch, 1)
+    before = path.stat()
+    if change == "chown":
+        os.chown(path, os.geteuid(), os.getegid())
+        os.chown(path.parent, os.geteuid(), os.getegid())
+    else:
+        path.chmod(0o640)
+    after = path.stat()
+    assert (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
+    assert before.st_ctime_ns != after.st_ctime_ns
+    if before_retirement:
+        assert store.forget_events([1]) == 1
+    else:
+        assert store.retry_crop_deletions() == 1
+    assert not path.exists() and not _pending(store)
+    assert control.is_file()
 
 
 def test_read_only_inventory_without_a_restored_performance_index(tmp_path):

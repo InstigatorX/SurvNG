@@ -156,6 +156,44 @@ def test_routes_name_merge_and_serve_only_store_crops(setup, tmp_path):
     assert people["people"][0]["name"] == "A"
 
 
+def test_image_route_serves_a_row_stored_under_another_spelling_of_the_data_folder(tmp_path):
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    configured = tmp_path / "data"
+    configured.symlink_to(disk, target_is_directory=True)
+    store = FaceCaptureStore(configured)
+    groups = FaceGroups(store)
+    _capture(store, groups, 1, _face(ALICE))
+    service = SimpleNamespace(store=store, groups=groups, enabled=lambda: True)
+    manager = SimpleNamespace(face_capture=service, config=SimpleNamespace(cameras=[]))
+    router = create_face_capture_router(FaceCaptureRouteDependencies(get_manager=lambda: manager))
+    image = next(route.endpoint for route in router.routes if route.path == "/api/face-captures/{face_id}/image")
+    [face] = store.faces(1)
+    direct = Path(face["crop_path"])
+    assert direct.is_relative_to(disk) and Path(image(face["id"]).path) == direct
+
+    def stored(path):
+        with store._connect() as connection:
+            connection.execute("update face_captures set crop_path = ? where id = ?", (str(path), face["id"]))
+
+    # An earlier release stored the configured spelling, here through a symlink.
+    stored(configured / direct.relative_to(disk))
+    assert Path(image(face["id"]).path) == direct
+    # A hand-edited row in another form of the same path is still served.
+    stored(f"{direct.parent}//{direct.name}")
+    assert Path(image(face["id"]).path) == direct
+    # Only the data folder's own spelling is mapped. Links below it are still refused.
+    alias = store.crop_dir / "alias"
+    alias.symlink_to(direct.parent.parent, target_is_directory=True)
+    for refused in (alias / direct.parent.name / direct.name,
+                    tmp_path / "elsewhere" / direct.relative_to(store.crop_dir),
+                    configured / direct.relative_to(disk).parent / ".." / direct.parent.name / direct.name):
+        stored(refused)
+        with pytest.raises(HTTPException) as error:
+            image(face["id"])
+        assert error.value.status_code == 404
+
+
 def test_people_routes_need_the_admin_scope():
     for method, path in (("GET", "/api/face-groups"), ("GET", "/api/face-people"),
                          ("GET", "/api/face-captures/1/image"), ("POST", "/api/face-groups/1/name")):

@@ -536,12 +536,18 @@ def closing_connection_factory(domain: str) -> type[ClosingDatabaseConnection]:
     return factory
 
 
+_EXHAUSTED = object()
+
+
 class _MainCursor(_MeasuredCursor):
     """Track readers that can hold SQLite locks even outside BEGIN.
 
-    Keep SQLite's native iterator. A retained cursor consumed by iteration
-    should be closed before promoting a contended reader. A temporary cursor
-    goes away with the iterator and needs no per-row Python callback.
+    A cursor stops counting as a reader once its rows are known to be
+    exhausted: SQLite has reset the statement and released its snapshot.
+    Iteration delegates to SQLite's native iterator and adds no per-row
+    Python call. ``fetchone`` cannot tell that it returned the last row, so
+    a retained cursor read that way should be closed before promoting a
+    contended reader.
     """
 
     connection: MainDatabaseConnection
@@ -554,15 +560,25 @@ class _MainCursor(_MeasuredCursor):
             self.connection._readers.discard(self)
         return self
 
+    def __iter__(self) -> Iterator[Any]:  # type: ignore[override]
+        # Through self, so a subclass that measures each row is still called.
+        yield from iter(self.__next__, _EXHAUSTED)
+        # Reached only when SQLite reported the end of the result set. An
+        # abandoned iteration leaves the cursor registered as a live reader.
+        self.connection._readers.discard(self)
+
     def fetchone(self) -> Any:
         row = super().fetchone()
         if row is None:
             self.connection._readers.discard(self)
         return row
 
-    def fetchmany(self, *args: Any, **kwargs: Any) -> list[Any]:
-        rows = super().fetchmany(*args, **kwargs)
-        if not rows:
+    def fetchmany(self, size: int | None = None) -> list[Any]:
+        if size is None:
+            size = self.arraysize
+        rows = super().fetchmany(size)
+        # A size below one says nothing about the rows that remain.
+        if size > 0 and len(rows) < size:
             self.connection._readers.discard(self)
         return rows
 

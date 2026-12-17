@@ -52,6 +52,86 @@ class MainDatabaseConnectionTest(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertTrue(writer_finished.is_set())
 
+    def _promote_while_contended(self, read) -> list[tuple[int]]:
+        """Read on a retained cursor, then write while another thread owns the lock."""
+        with self._connect() as connection:
+            connection.executemany(
+                "insert into values_table(value) values (?)", [(1,), (2,), (3,)]
+            )
+        connection = self._connect()
+        self.addCleanup(connection.close)
+        cursor = connection.execute("select value from values_table order by value")
+        read(cursor)
+        owned = threading.Event()
+        release = threading.Event()
+
+        def hold() -> None:
+            with self.write_lock:
+                owned.set()
+                release.wait(timeout=5.0)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.assertTrue(owned.wait(timeout=1.0))
+        timer = threading.Timer(0.05, release.set)
+        timer.start()
+        try:
+            connection.execute("insert into values_table(value) values (4)")
+            connection.commit()
+        finally:
+            release.set()
+            timer.cancel()
+            holder.join(timeout=1.0)
+        self.assertFalse(holder.is_alive())
+        return connection.execute("select value from values_table order by value").fetchall()
+
+    def test_exhausted_retained_cursor_waits_for_contended_writer(self) -> None:
+        readers = {
+            "iteration": lambda cursor: self.assertEqual(len(list(cursor)), 3),
+            "for loop": lambda cursor: [row for row in cursor],
+            "short fetchmany": lambda cursor: self.assertEqual(len(cursor.fetchmany(5)), 3),
+            "fetchone to end": lambda cursor: [cursor.fetchone() for _ in range(4)],
+        }
+        for name, read in readers.items():
+            with self.subTest(name), self._connect() as connection:
+                connection.execute("delete from values_table")
+            with self.subTest(name):
+                self.assertEqual(
+                    self._promote_while_contended(read),
+                    [(1,), (2,), (3,), (4,)],
+                )
+
+    def test_iteration_still_calls_a_subclass_row_hook(self) -> None:
+        with self._connect() as connection:
+            connection.executemany("insert into values_table(value) values (?)", [(1,), (2,), (3,)])
+        connection = self._connect()
+        self.addCleanup(connection.close)
+        fetched: list[int] = []
+
+        class Counting(type(connection.cursor())):  # type: ignore[misc]
+            def __next__(self):
+                row = super().__next__()
+                fetched.append(row[0])
+                return row
+
+        cursor = connection.cursor(Counting)
+        self.assertEqual([row[0] for row in cursor.execute("select value from values_table order by value")], [1, 2, 3])
+        self.assertEqual(fetched, [1, 2, 3])
+
+    def test_live_retained_cursor_is_not_promoted_under_contention(self) -> None:
+        readers = {
+            "abandoned iteration": lambda cursor: next(iter(cursor)),
+            "full fetchmany": lambda cursor: cursor.fetchmany(3),
+            "fetchone": lambda cursor: cursor.fetchone(),
+            "sizeless fetchmany": lambda cursor: cursor.fetchmany(0),
+        }
+        for name, read in readers.items():
+            with self.subTest(name), self._connect() as connection:
+                connection.execute("delete from values_table")
+            with self.subTest(name):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "live reader"):
+                    self._promote_while_contended(read)
+
     def test_rollback_releases_shared_writer_lock(self) -> None:
         with self.assertRaises(sqlite3.OperationalError):
             with self._connect() as connection:
