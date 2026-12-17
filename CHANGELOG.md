@@ -25,6 +25,12 @@
   cover retry, tracking) and how many incident views they were spent on.
   Reporting only; see
   [Measuring motion processing cost](docs/engineering/motion-cost-observability.md).
+- **OpenCV's thread pool is bounded.** OpenCV started a worker thread per
+  core in the main process; on a 20-core host that pool used nearly half the
+  process's CPU and caused about 500,000 context switches per second for no
+  gain on small per-camera frames. The main process now uses one OpenCV
+  thread and each inference worker its own thread budget. Set
+  `OPENCV_FOR_THREADS_NUM` to choose the number yourself.
 - **One Trail on the incident page.** **Cross camera**, **Matches** and
   **Evidence images** are now a single **Trail** section in time order:
   sightings that may be the same subject before the incident, the incident's
