@@ -268,6 +268,9 @@ class ObjectTrackingSession:
         self._seed_assignments: list[dict[str, Any]] = []
         self._processing_started_at = 0.0
         self._detection_calls = 0
+        # Cost reporting only; kept out of the stored processing diagnostics.
+        self._decoder_processes = 0
+        self._memory_frames = 0
         self._cost_pending = False
         self._processing_metrics: dict[str, int | float] = {}
         self._scene_coverage_gaps = []
@@ -1096,6 +1099,8 @@ class ObjectTrackingSession:
                 "tracker_update_ms": 0.0,
             }
             self._detection_calls = 0
+            self._decoder_processes = 0
+            self._memory_frames = 0
             self._cost_pending = True
             self._last_analyzed_epoch = None
             self._frame_width = 0
@@ -1597,6 +1602,14 @@ class ObjectTrackingSession:
                             resume_epoch=batch.resume_epoch if typed_batch else None,
                         )
                         self._processing_metrics["frames_buffered"] += len(frames)
+                        if typed_batch:
+                            # Recordings yield DecodedVideoFrame; the in-memory
+                            # history yields plain tuples. A legacy provider's
+                            # plain iterable reports neither.
+                            self._decoder_processes += batch.decoder_processes
+                            self._memory_frames += sum(
+                                not isinstance(frame, DecodedVideoFrame) for frame in frames
+                            )
                     finally:
                         self._processing_metrics["decode_ms"] += (time.monotonic() - decode_started) * 1000
                 advanced = False
@@ -1888,8 +1901,10 @@ class ObjectTrackingSession:
                     "tracking",
                     detector_calls=self._detection_calls,
                     detector_ms=metrics["detection_ms"],
-                    frames_decoded=metrics["frames_buffered"],
-                    decode_processes=metrics["decode_batches"],
+                    frames_decoded=max(0, metrics["frames_buffered"] - self._memory_frames),
+                    memory_frames=self._memory_frames,
+                    decode_processes=self._decoder_processes,
+                    frame_reads=metrics["decode_batches"],
                     decode_ms=metrics["decode_ms"],
                     elapsed_ms=metrics["elapsed_ms"],
                 )

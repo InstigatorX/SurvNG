@@ -557,3 +557,41 @@ def test_tracking_batch_uses_maintained_index_without_filesystem_discovery() -> 
     recorder.recording_rows_between.assert_called_once_with(
         "gate", 100.0, 102.0, source="main", discover_missing=False,
     )
+
+
+def test_tracking_read_counts_only_the_recording_files_it_opens(tmp_path: Path) -> None:
+    present = tmp_path / "present.mp4"
+    present.write_bytes(b"segment")
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(present), "start_epoch": 100.0, "end_epoch": 101.0},
+        {"path": str(tmp_path / "missing.mp4"), "start_epoch": 101.0, "end_epoch": 102.0},
+    ]
+    service = _service(recorder=recorder, sample_fps=2.0)
+    frame = np.zeros((10, 20, 3), dtype=np.uint8)
+    service.remember(frame, 101.5, source="main")
+
+    with patch(
+        "survng.app.tracking_frames.sampled_video_frames",
+        side_effect=lambda _path, **_kwargs: iter([DecodedVideoFrame(100.0, frame)]),
+    ) as sampled:
+        batch = service.read_recorded_frames(100.0, 102.0, 2.0, 640)
+
+    assert sampled.call_count == 1
+    assert batch.decoder_processes == 1
+    # Recorded frames are DecodedVideoFrame; the in-memory history is a plain tuple.
+    assert [type(sample) is DecodedVideoFrame for sample in batch] == [True, False]
+
+
+def test_tracking_read_served_from_memory_opens_no_decoder() -> None:
+    service = _service(sample_fps=2.0)
+    frame = np.zeros((10, 20, 3), dtype=np.uint8)
+    service.remember(frame, 100.0, source="main")
+
+    with patch("survng.app.tracking_frames.sampled_video_frames") as sampled:
+        batch = service.read_recorded_frames(100.0, 101.0, 2.0, 640)
+        empty = service.read_recorded_frames(101.0, 102.0, 2.0, 640)
+
+    sampled.assert_not_called()
+    assert (len(batch.frames), batch.decoder_processes) == (1, 0)
+    assert (len(empty.frames), empty.decoder_processes) == (0, 0)

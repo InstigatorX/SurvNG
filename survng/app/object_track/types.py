@@ -23,6 +23,9 @@ class TrackingFrameBatch:
     covered_through: float
     interruption: str | None = None
     resume_epoch: float | None = None
+    # For cost reporting: recording files this read opened a decoder for.
+    # Frames from the in-memory history are plain tuples, not DecodedVideoFrame.
+    decoder_processes: int = 0
 
     def __iter__(self) -> Iterator[tuple[float, np.ndarray] | DecodedVideoFrame]:
         return iter(self.frames)

@@ -8,6 +8,12 @@
   something) against what the refinement found (nothing, candidates, an
   incident), to judge whether a live miss could skip refinement. Reporting only;
   see [Measuring motion processing cost](docs/engineering/motion-cost-observability.md).
+- **Recorded tracking decoder launches counted accurately.** The tracking row
+  of `analysis_cost` now counts the recording files it actually decoded as
+  `decode_processes` (it counted every frame read, including empty polls and
+  reads served from memory), reports frames taken from the in-memory history
+  as `memory_frames` instead of `frames_decoded`, and keeps the read count as
+  `frame_reads`. Reporting only.
 - **Incident analysis cost in the status snapshot.** `./survngctl status` now
   reports, per camera, how many detector requests and recorded-frame decodes
   each analysis stage made (live check, discovery, refinement, confirmation,

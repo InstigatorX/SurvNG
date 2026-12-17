@@ -17,7 +17,11 @@ FIELDS = (
     "detector_calls",
     "detector_ms",
     "frames_decoded",
+    # Tracking only: frames taken from the in-memory history, not decoded.
+    "memory_frames",
     "decode_processes",
+    # Tracking only: frame reads asked of the provider, including empty ones.
+    "frame_reads",
     "decode_ms",
     "elapsed_ms",
 )
@@ -184,7 +188,7 @@ def shareable_report(status: Mapping[str, Any]) -> dict[str, Any]:
             "live_vs_refinement": _comparison_rows(comparison),
         })
     return {
-        "schema": 2,
+        "schema": 3,
         "generated_at": str(status.get("generated_at") or ""),
         "instance_id": str(process.get("instance_id") or ""),
         "uptime_seconds": _amount(process.get("uptime_seconds")),

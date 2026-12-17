@@ -36,8 +36,8 @@ def test_ledger_adds_passes_per_camera_and_stage():
     gate = ledger.snapshot("gate")
     assert list(gate) == list(STAGES)
     assert gate["confirmation"] == {
-        "passes": 2, "detector_calls": 16, "detector_ms": 120.5, "frames_decoded": 0,
-        "decode_processes": 2, "decode_ms": 0.0, "elapsed_ms": 0.0,
+        "passes": 2, "detector_calls": 16, "detector_ms": 120.5, "frames_decoded": 0, "memory_frames": 0,
+        "decode_processes": 2, "frame_reads": 0, "decode_ms": 0.0, "elapsed_ms": 0.0,
     }
     assert gate["tracking"] == {name: 0 for name in FIELDS}
     assert ledger.snapshot("yard")["tracking"]["detector_calls"] == 3
@@ -60,8 +60,8 @@ def test_sampling_pass_counts_fallback_reads_as_decode_processes():
         "frame_decode_ms": 410.0, "workflow_ms": 900.0,
     }, 3)
     assert ledger.snapshot("gate")["refinement"] == {
-        "passes": 1, "detector_calls": 3, "detector_ms": 90.0, "frames_decoded": 3,
-        "decode_processes": 3, "decode_ms": 410.0, "elapsed_ms": 900.0,
+        "passes": 1, "detector_calls": 3, "detector_ms": 90.0, "frames_decoded": 3, "memory_frames": 0,
+        "decode_processes": 3, "frame_reads": 0, "decode_ms": 410.0, "elapsed_ms": 900.0,
     }
 
 
@@ -104,8 +104,8 @@ def test_live_check_is_recorded_as_live():
     ))
     backend.detect_initial(datetime.fromtimestamp(1000, timezone.utc))
     assert LEDGER.snapshot("gate")["live"] == {
-        "passes": 1, "detector_calls": 1, "detector_ms": 30.0, "frames_decoded": 0,
-        "decode_processes": 0, "decode_ms": 0.0, "elapsed_ms": 0.0,
+        "passes": 1, "detector_calls": 1, "detector_ms": 30.0, "frames_decoded": 0, "memory_frames": 0,
+        "decode_processes": 0, "frame_reads": 0, "decode_ms": 0.0, "elapsed_ms": 0.0,
     }
 
 
@@ -164,7 +164,62 @@ def test_tracking_session_reports_its_detector_calls_once():
     assert tracking["passes"] == 1
     assert tracking["detector_calls"] == calls["count"] >= 2
     assert tracking["frames_decoded"] >= 2
-    assert tracking["decode_processes"] >= 1
+    assert tracking["frame_reads"] >= 1
+    # A plain iterable provider reports no decoder launches and no memory frames.
+    assert tracking["decode_processes"] == 0
+    assert tracking["memory_frames"] == 0
+
+
+
+def test_tracking_session_reports_decoder_launches_and_memory_frames():
+    from survng.app.object_track.types import TrackingFrameBatch
+    from survng.app.video_frames import DecodedVideoFrame
+
+    reached = threading.Event()
+
+    class Detector:
+        config = SimpleNamespace(confidence_threshold=0.7, require_incident_zone=False)
+
+        def detect(self, _frame, confidence_threshold=None):
+            return [{"label": "person", "confidence": 0.9, "box": {"x1": 10, "y1": 10, "x2": 40, "y2": 80}}]
+
+    def catchup_provider(start_epoch, end_epoch, sample_fps, frame_width, *, after_epoch=None):
+        image = np.zeros((100, 100, 3), dtype=np.uint8)
+        # One recording file decoded for the first frame; the second from memory.
+        return TrackingFrameBatch(
+            (DecodedVideoFrame(start_epoch, image), (start_epoch + 0.5, image)),
+            start_epoch + 0.5, decoder_processes=1,
+        )
+
+    def update_event(_event_id, tracking, _tracked_objects):
+        if int(tracking.get("catchup_frames_processed") or 0) >= 2:
+            reached.set()
+        return {}
+
+    session = ObjectTrackingSession(
+        camera=CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main"),
+        config=ObjectTrackingConfig(sample_fps=2.0, max_session_seconds=3.0,
+                                    max_catchup_frames_per_tick=2, persist_interval_seconds=0.0),
+        detector=Detector(), frame_provider=lambda: None, catchup_frame_provider=catchup_provider,
+        update_event=update_event, publisher=None, limiter=threading.BoundedSemaphore(1),
+    )
+    session.set_accepting(True)
+    assert session.start(
+        41, datetime.fromtimestamp(time.time() - 5.0, timezone.utc),
+        [{"label": "person", "confidence": 0.95, "box": {"x1": 10, "y1": 10, "x2": 40, "y2": 80}}],
+        np.zeros((100, 100, 3), dtype=np.uint8),
+    )
+    assert reached.wait(2.0)
+    session.stop()
+
+    tracking = LEDGER.snapshot("gate")["tracking"]
+    assert tracking["passes"] == 1
+    assert tracking["frame_reads"] >= 1
+    assert tracking["decode_processes"] == tracking["frame_reads"]
+    # Each read yields one decoded frame then one from memory; stopping may cut
+    # the last read short, never the other way round.
+    assert tracking["memory_frames"] >= 1
+    assert tracking["frame_reads"] >= tracking["frames_decoded"] >= tracking["memory_frames"]
 
 
 def test_new_incident_view_is_counted_once(tmp_path):
@@ -221,8 +276,8 @@ def test_shareable_report_keeps_cost_and_drops_camera_identity():
     assert report["analysis_mode"] == "eager"
     assert report["incident_views"] == 1
     assert report["totals"]["tracking"] == {
-        "passes": 1, "detector_calls": 40, "detector_ms": 0.0, "frames_decoded": 0,
-        "decode_processes": 0, "decode_ms": 10.5, "elapsed_ms": 0.0,
+        "passes": 1, "detector_calls": 40, "detector_ms": 0.0, "frames_decoded": 0, "memory_frames": 0,
+        "decode_processes": 0, "frame_reads": 0, "decode_ms": 10.5, "elapsed_ms": 0.0,
     }
     assert report["totals"]["confirmation"]["detector_calls"] == 8
     assert shareable_report({})["cameras"] == []
@@ -368,7 +423,7 @@ def test_status_snapshot_and_shareable_report_carry_the_comparison():
     report = shareable_report({"cameras": [
         _camera_snapshot({"id": camera, "name": camera}) for camera in ("front-door", "back-yard")
     ]})
-    assert report["schema"] == 2
+    assert report["schema"] == 3
     assert report["live_vs_refinement"]["nothing"]["incident"] == 2
     assert report["live_vs_refinement"]["something"]["candidates"] == 1
     assert report["cameras"][0]["live_vs_refinement"]["nothing"]["incident"] == 1
