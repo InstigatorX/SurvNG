@@ -107,8 +107,11 @@ confirms the schema check only.
 
 **Pending cleanup** shows current snapshot claims, queued motion sample
 removals, face crop retries when supported and export recovery work across
-all worker pages. Held face entries require manual review because the worker
-cannot establish the file's identity. Counts include work in progress. A motion,
+all worker pages. Held face entries are crops from before the cleanup journal.
+The worker adopts the ones it can verify, see
+[crop recovery](people-rebuild.md#crop-recovery). The rest require manual
+review because it cannot establish the file's identity. Counts include work in
+progress. A motion,
 snapshot or crop queue over 10,000 rows shows an unavailable count.
 The export total includes interrupted rollbacks with no saved path and
 excludes protected failures. Bytes come from job records. The worker
@@ -135,9 +138,12 @@ updates the telemetry database from migration version 1 to 2. The older
 telemetry metadata counter stays at 4. Older binaries reject version 2.
 Before upgrading, follow the [coordinated backup and restore procedure](engineering/development.md#sqlite-schema-changes).
 If an older telemetry store still needs the version 3 bucket conversion,
-SurvNG stops before changing a database that already has an object named
-`system_metric_buckets_v3` or `camera_metric_buckets_v3`. Preserve these
-objects until their contents and ownership have been verified.
+SurvNG discards an empty `system_metric_buckets_v3` or
+`camera_metric_buckets_v3` table that has the conversion's own key and no
+index or trigger. An interrupted earlier conversion leaves exactly that.
+SurvNG stops before changing a database in which anything else has either
+name in any letter case, or refers to it. Preserve these objects until their
+contents and ownership have been verified.
 
 ## Repair
 

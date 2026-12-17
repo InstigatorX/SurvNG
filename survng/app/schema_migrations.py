@@ -252,16 +252,73 @@ _BOOTSTRAP_ADDITIONS = {
 }
 
 
+# The pre-v3 bucket rebuild copies each table through this scratch name. An
+# older build created it in autocommit and filled it in a later transaction.
+_BUCKET_SCRATCH = {
+    "system_metric_buckets_v3": ["resolution_minutes", "sampled_at"],
+    "camera_metric_buckets_v3": ["resolution_minutes", "camera_id", "sampled_at"],
+}
+
+
+# Comments, the four quoted forms and bare words of stored schema SQL. SQLite
+# can read any quoted form as an identifier, so each counts by its content.
+_SQL_WORD = re.compile(
+    r"""--[^\n]*|/\*.*?(?:\*/|\Z)"""
+    r"""|'((?:[^']|'')*)'|"((?:[^"]|"")*)"|`((?:[^`]|``)*)`|\[([^\]]*)\]"""
+    r"""|((?:[\w$]|[^\x00-\x7f])+)""",
+    re.DOTALL,
+)
+
+
+def _sql_words(sql: str) -> set[str]:
+    return {word for match in _SQL_WORD.finditer(sql) for word in match.groups() if word}
+
+
+def abandoned_bucket_scratch(conn: sqlite3.Connection) -> list[str]:
+    """Return the scratch tables an interrupted pre-v3 upgrade left behind.
+
+    Only an empty table with the rebuild's own key is recognized, and only
+    when no other schema object uses or mentions its name. Any other use of a
+    scratch name may hold data or belong to another owner, so it stops the
+    upgrade. Never reuse a name based only on its suffix.
+    """
+    objects = [
+        (str(kind), str(name), str(table).lower(), _sql_words(str(sql or "").lower()))
+        for kind, name, table, sql in conn.execute("select type, name, tbl_name, sql from main.sqlite_schema")
+    ]
+    abandoned = []
+    for scratch, expected in _BUCKET_SCRATCH.items():
+        # An index or trigger on the table, including the automatic index of
+        # a rowid table, shares its tbl_name. A view, a trigger elsewhere or a
+        # foreign key names it in its definition. A longer name, other text
+        # or a comment that merely contains this name is unrelated.
+        uses = [
+            (kind, name) for kind, name, table, words in objects
+            if scratch in (name.lower(), table) or scratch in words
+        ]
+        if not uses:
+            continue
+        owned = uses == [("table", scratch)]
+        if owned:
+            key = sorted(
+                (int(row[5]), str(row[1]))
+                for row in conn.execute(f"pragma main.table_info({scratch})") if row[5]
+            )
+            owned = (
+                [column for _, column in key] == expected
+                and conn.execute(f"select 1 from main.{scratch} limit 1").fetchone() is None
+            )
+        if not owned:
+            raise SchemaMigrationError("telemetry: bucket migration scratch name already in use")
+        abandoned.append(scratch)
+    return abandoned
+
+
 def _validate_existing_tables(
     conn: sqlite3.Connection, database: str, tables: set[str], legacy: int,
 ) -> None:
-    if database == "telemetry" and legacy < 3 and conn.execute(
-        "select 1 from main.sqlite_schema where name collate nocase "
-        "in ('system_metric_buckets_v3', 'camera_metric_buckets_v3')"
-    ).fetchone():
-        # A prior interrupted process or an unrelated owner may have left
-        # data here. Never reuse a name based only on its suffix.
-        raise SchemaMigrationError("telemetry: bucket migration scratch name already in use")
+    if database == "telemetry" and legacy < 3:
+        abandoned_bucket_scratch(conn)
     # CREATE TABLE IF NOT EXISTS cannot fix a name collision. Check existing
     # tables before index creation, legacy cleanup or interrupted-job recovery.
     # Absent tables are safe for the store's normal first-use bootstrap.

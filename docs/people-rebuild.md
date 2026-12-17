@@ -55,14 +55,32 @@ the original directories, pins the file, then atomically moves it to the
 day's private `.retiring/` folder. It verifies the moved inode and payload
 before unlinking there. Both names are checked on restart. An unexpected
 replacement can remain in quarantine with a pending claim. Preserve these
-folders in coordinated backups. A partial write, a legacy path without
-identity evidence or an inode change after restore can require manual review.
+folders in coordinated backups. Repeating an ownership or mode change leaves
+a crop removable while the service still owns the file and no group or other
+write permission was added: the same inode, size and modification time are
+accepted together with the recorded payload. A partial write or an inode
+change after restore can require manual review.
+
+Crops written before version 2 have no ownership record. Retiring one holds
+its claim. On open and once per minute the store examines up to 32 held
+claims. It records the evidence for a file that has the earlier name form
+(`event-time-index.jpg` with a nanosecond time), starts as a JPEG, is at most
+8 MiB, is a direct single-link file owned by the service with no group or
+other write permission, has no current reference and sits in crop folders
+that only the service can write. That claim commits first and then follows
+the removal steps above. A claim with that name form is cleared when its day
+folder passes the same checks and no longer contains the file. Any other held
+claim stays held for manual review, including one whose day folder is gone.
 
 Keep the database directory and crop folders on one filesystem under the
 service owner, with no group or other write permission. Only the service
 and its cooperating seed writers may change this tree. Quarantine must be
 owner-only. Image requests accept direct single-link files and reject symbolic
-links, including links in parent folders. Every supported reference retains
+links, including links in parent folders. A row from an earlier release can
+name the data folder by its configured spelling, such as a relative path or a
+symlink. That prefix is matched to the current data folder. The camera, day
+and file names are still opened without following links. Every supported
+reference retains
 the indexed filename suffix. The worker additionally defers cleanup on
 observing a symlink among the first 16,384 entries of an affected day. This
 bounded check cannot discover all externally created aliases across folders.

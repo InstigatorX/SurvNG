@@ -137,6 +137,8 @@ class FaceCaptureStore:
         self.crop_dir = self.path.parent / "face-captures"
         self._lock = threading.Lock()
         self._last_cleanup_warning: float | None = None
+        # Where the next page of held legacy crop claims starts.
+        self._adopt_after = b""
         # The reset counter last seen (see take_dependents_reset).
         self._resets_seen: int | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -157,13 +159,27 @@ class FaceCaptureStore:
         """Retry committed cleanup independently of capture and identity hand-off."""
         try:
             with self._lock, self._connect() as connection:
+                unexamined = None
+                if not fresh_only:
+                    try:
+                        # A witness must be durable before its file can move.
+                        resume = crop_files.adopt(connection, self.crop_dir, self._adopt_after)
+                        connection.commit()
+                        self._adopt_after = resume
+                    except (OSError, sqlite3.Error) as error:
+                        # Held claims stay held. Never let one stall verified cleanup.
+                        connection.rollback()
+                        unexamined = type(error).__name__
                 removed, deferred = crop_files.retry(connection, self.crop_dir, fresh_only=fresh_only)
         except (OSError, sqlite3.Error) as error:
             removed, warning = 0, type(error).__name__
         else:
-            if not deferred:
+            if deferred:
+                warning = f"{deferred} file(s) busy, unavailable or unverified"
+            elif unexamined:
+                warning = f"held legacy claims not examined, {unexamined}"
+            else:
                 return removed
-            warning = f"{deferred} file(s) busy, unavailable or unverified"
         now = time.monotonic()
         if self._last_cleanup_warning is None or now - self._last_cleanup_warning >= 300:
             LOGGER.warning("Face crop cleanup deferred (%s)", warning)

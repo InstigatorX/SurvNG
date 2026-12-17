@@ -234,8 +234,9 @@ def create_face_capture_router(deps: FaceCaptureRouteDependencies) -> APIRouter:
         path = capture.groups.face_crop_path(face_id)
         if not path:
             raise HTTPException(status_code=404, detail="face not found")
-        direct = Path(path).absolute()
-        if not crop_files.servable(capture.store.crop_dir, direct):
+        # Rows from earlier releases keep the configured spelling of the data folder.
+        direct = crop_files.located(capture.store.crop_dir, Path(path))
+        if direct is None or not crop_files.servable(capture.store.crop_dir, direct):
             raise HTTPException(status_code=404, detail="face image not found")
         return FileResponse(direct, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 

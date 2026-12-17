@@ -13,7 +13,12 @@ from typing import Any, Iterable, Iterator, Mapping
 
 from .main_database import connect_database
 from .schema_bootstrap import schema_bootstrap
-from .schema_migrations import MIGRATIONS, migrate_schema, preflight_schema
+from .schema_migrations import (
+    MIGRATIONS,
+    abandoned_bucket_scratch,
+    migrate_schema,
+    preflight_schema,
+)
 from .telemetry_contract import TelemetryRetentionPolicy
 
 
@@ -271,6 +276,10 @@ class TelemetryStore:
                 "primary key (resolution_minutes,camera_id,sampled_at)"
             ),
         }
+        # Checked again under the writer: only an empty scratch table left by
+        # an interrupted earlier rebuild is discarded. Anything else raises.
+        for abandoned in abandoned_bucket_scratch(conn):
+            conn.execute(f"drop table {abandoned}")
         for table, desired in expected.items():
             existing = {
                 str(row["name"]) for row in conn.execute(f"pragma table_info({table})")

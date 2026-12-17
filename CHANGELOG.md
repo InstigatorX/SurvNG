@@ -17,6 +17,14 @@
   link from its acquired evidence. A link dropped this way is restored when
   that incident is next updated. Incidents that are never updated again keep
   the gap.
+- Face crops from before the cleanup journal are removed again once their
+  events are pruned or recaptured, after the worker verifies each file. Older
+  face images load again when the data folder is reached through a symlink
+  or a relative path. Re-running `chown` or `chmod` on the data folder no
+  longer leaves retired crops on disk.
+- An interrupted earlier telemetry upgrade that left an empty conversion
+  table no longer stops startup. A main-database read that has finished no
+  longer makes the next write fail while another writer is active.
 
 ## SurvNG v3.0
 

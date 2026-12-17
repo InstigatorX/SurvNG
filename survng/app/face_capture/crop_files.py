@@ -31,6 +31,11 @@ _DIR_FLAGS = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
 _CAMERA = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _CROP = re.compile(r"[0-9]+-[0-9a-f]{32}\.jpg")
+# Releases before the recovery journal named crops by event, nanosecond clock
+# and index. A name this long keeps the whole reference key (see crop_schema)
+# inside the day folder and file name, whatever the spelling of the root.
+_LEGACY_CROP = re.compile(r"[0-9]+-[0-9]{19}-[0-9]+\.jpg")
+_LEGACY_LIMIT = 8 << 20
 
 
 def _digest(*parts: object) -> str:
@@ -106,6 +111,28 @@ def _relocated(path: str, info: os.stat_result) -> str:
 
 def _single_file(info: os.stat_result) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def located(root: Path, path: str | Path) -> Path | None:
+    """Map a stored spelling of the crop directory onto the trusted root.
+
+    Earlier releases stored the configured spelling, which can be relative or
+    pass through a symlink. Only the prefix above the camera folder is
+    resolved. The camera, day and file names are kept as stored and are still
+    opened without following links. Every release stored a normalized path.
+    Refuse any other form: it would not share its reference key.
+    """
+    target = Path(path)
+    if str(target) != str(path):
+        return None
+    stored = target.parent.parent.parent
+    if stored != root:
+        try:
+            if stored.resolve(strict=True) != root:
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+    return root / target.parent.parent.name / target.parent.name / target.name
 
 
 def servable(root: Path, path: Path) -> bool:
@@ -187,7 +214,7 @@ def retire(conn: sqlite3.Connection, events: list[int]) -> list[sqlite3.Row]:
     """Delete the selected references only once every original crop has a claim."""
     marks = ",".join("?" * len(events))
     # A negative attempt count holds unverified legacy names out of the
-    # automatic queue. Never infer permission from a path alone.
+    # automatic queue. Never infer permission from a path alone. See adopt.
     claims = conn.execute(
         "select crop_path,crop_witness,case when crop_witness='' then -1 else 0 end "
         f"from face_captures where event_id in ({marks})", events,
@@ -210,18 +237,24 @@ def _leaf(parent: int, name: str) -> os.stat_result | None:
 
 
 def _matches(path: str, claim: _Witness, source: BufferedReader, *, moved: bool) -> bool:
-    """Check a pinned file, accounting for the ctime change on rename."""
+    """Check a pinned file, accounting for a ctime change.
+
+    A rename changes ctime, and so does a metadata-only change in place such
+    as repeating the ownership step of the install guide. Either way the same
+    inode, size and mtime authorize removal only together with the payload.
+    """
     info = os.fstat(source.fileno())
     if not _single_file(info) or not _owned(info):
         return False
     if not moved and _identity(path, info) == claim.original:
         return True
-    if moved and _relocated(path, info) == claim.moved:
+    if _relocated(path, info) == claim.moved:
         if claim.writing:  # Only the empty reservation has this identity.
             return info.st_size == 0
     elif not claim.writing or _digest(path, info.st_dev, info.st_ino, info.st_size) != claim.writing:
         return False
-    # A resumed relocation or an interrupted write requires the original JPEG.
+    # A resumed relocation, a ctime change or an interrupted write requires
+    # the original JPEG.
     source.seek(0)
     return hashlib.file_digest(source, "sha256").hexdigest() == claim.content
 
@@ -255,6 +288,89 @@ def _remove(day: Folder, private: int, target: Path, claim: _Witness) -> bool:
             return False
         os.unlink(name, dir_fd=private)
         return True
+
+
+def _legacy_witness(day: Folder, target: Path) -> str | None:
+    """Describe the file a held legacy claim names. Empty when nothing is left."""
+    name, path = target.name, str(target)
+    present = _leaf(day.fd, name)
+    if present is None:
+        # Earlier releases treated a missing crop as already removed.
+        return ""
+    if not _single_file(present):
+        return None
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=day.fd)
+    try:
+        source = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)  # A failed wrapper does not take ownership.
+        raise
+    with source:
+        info = os.fstat(fd)
+        # Earlier releases only wrote JPEG crops here. Leave anything else held.
+        if (not _single_file(info) or not _owned(info) or info.st_size > _LEGACY_LIMIT
+                or source.read(2) != b"\xff\xd8"):
+            return None
+        source.seek(0)
+        content = hashlib.file_digest(source, "sha256").hexdigest()
+        identity = _identity(path, os.fstat(fd))
+        if identity != _identity(path, info) or not _unchanged(day, name, identity):
+            return None
+        return ":".join(_Witness(day.identity, identity, _relocated(path, info), content))
+
+
+def adopt(conn: sqlite3.Connection, root: Path, after: bytes = b"") -> bytes:
+    """Give held legacy claims the evidence that the automatic queue requires.
+
+    Releases before the journal stored only a path, so a retired legacy crop
+    is held. A path alone still authorizes nothing. This records a witness
+    only for an unreferenced, single-link JPEG that the service owns, under
+    the legacy name form, inside pinned crop folders that only the service
+    can write. The claim commits before the normal verified removal runs.
+    Other entries stay held. Process one bounded page and return the encoded
+    path to resume after, or nothing once the held entries have been walked.
+    """
+    held = "attempts<0 and witness='' and typeof(crop_path)='text'"
+    if not conn.execute(f"select 1 from face_crop_deletions where {held} limit 1").fetchone():
+        return b""
+    conn.execute("begin immediate")
+    # Read and resume by bytes. A damaged row that is not valid text must
+    # neither stop this page nor every later one.
+    rows = [bytes(path) for (path,) in conn.execute(
+        f"select cast(crop_path as blob) from face_crop_deletions where {held} "
+        "and crop_path collate binary>cast(? as text) order by crop_path collate binary limit ?",
+        (after, BATCH_SIZE))]
+    with ExitStack() as stack:
+        @cache
+        def locked_day(path: Path) -> Folder:
+            return stack.enter_context(folder(root, path.parent.name, path.name, create=False))
+
+        for encoded in rows:
+            try:
+                path = encoded.decode()
+            except UnicodeDecodeError:
+                continue
+            target = located(root, path)
+            if (target is None or not _LEGACY_CROP.fullmatch(target.name)
+                    or referenced(conn, path) or referenced(conn, str(target))):
+                continue
+            try:
+                witness = _legacy_witness(locked_day(target.parent), target)
+            except (OSError, ValueError):
+                continue
+            if witness is None:
+                continue
+            if witness:
+                change = conn.execute(
+                    "update face_crop_deletions set witness=?,attempts=0 "
+                    "where crop_path collate binary=? and witness='' and attempts<0", (witness, path))
+            else:
+                change = conn.execute(
+                    "delete from face_crop_deletions "
+                    "where crop_path collate binary=? and witness='' and attempts<0", (path,))
+            if change.rowcount != 1:
+                raise sqlite3.IntegrityError("incomplete face crop cleanup update")
+    return rows[-1] if len(rows) == BATCH_SIZE else b""
 
 
 def retry(conn: sqlite3.Connection, root: Path, *, fresh_only: bool = False) -> tuple[int, int]:
@@ -295,10 +411,13 @@ def retry(conn: sqlite3.Connection, root: Path, *, fresh_only: bool = False) -> 
         def attempt(path: str, witness: str) -> bool:
             if not isinstance(path, str) or not isinstance(witness, str) or referenced(conn, path):
                 return False
-            target, parts = Path(path), witness.split(":")
-            if (str(target) != path or target.parent.parent.parent != root or not _CROP.fullmatch(target.name)
-                    or not _CAMERA.fullmatch(target.parent.parent.name) or not _DAY.fullmatch(target.parent.name)
-                    or len(parts) != len(_Witness._fields)):
+            target, parts = located(root, path), witness.split(":")
+            if target is None or len(parts) != len(_Witness._fields) or referenced(conn, str(target)):
+                return False
+            # Only an adopted legacy claim may use another spelling of the root.
+            if not _LEGACY_CROP.fullmatch(target.name) and (str(target) != path or not _CROP.fullmatch(target.name)):
+                return False
+            if not _CAMERA.fullmatch(target.parent.parent.name) or not _DAY.fullmatch(target.parent.name):
                 return False
             claim = _Witness(*parts)
             day = locked_day(target.parent)
