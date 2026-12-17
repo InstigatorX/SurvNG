@@ -123,6 +123,7 @@ jobs:
             tests/test_proxy.py \
             tests/test_ffmpeg_input.py \
             tests/test_worker_topology.py \
+            tests/test_opencv_thread_cap.py \
             tests/test_recording_path_indexes.py \
             tests/test_volume_identity.py \
             tests/test_database_retention.py \

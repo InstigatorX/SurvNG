@@ -96,10 +96,12 @@ container, within the 60-second `stop_grace_period`. Avoid `docker kill` and
 | `SURVNG_CONFIG_DIR`, `SURVNG_DATA_DIR`, `SURVNG_MEDIA_DIR`, `SURVNG_MODELS_DIR` | `compose.yaml` | Host directories mounted at `/config`, `/data`, `/media` and `/models`. |
 
 The systemd unit and `compose.yaml` also set `MALLOC_ARENA_MAX=4`,
-`MALLOC_MMAP_THRESHOLD_=1048576`, `OPENBLAS_NUM_THREADS=1` and
-`OPENCV_OPENCL_RUNTIME=disabled`. They limit memory held by decoder threads,
+`MALLOC_MMAP_THRESHOLD_=1048576`, `OPENBLAS_NUM_THREADS=1`,
+`OPENCV_FOR_THREADS_NUM=1` and `OPENCV_OPENCL_RUNTIME=disabled`. They limit memory held by decoder threads,
 return freed video frames to the system, avoid idle numeric thread pools, and
-keep OpenCV from opening the GPU.
+keep OpenCV from opening the GPU. SurvNG also defaults
+`OPENCV_FOR_THREADS_NUM` to `1` itself when it is unset, so an installation whose
+unit predates the setting is covered; set another value to override it.
 
 ## Local status: survngctl
 
