@@ -6,15 +6,19 @@ Zones tell SurvNG which parts of a camera's picture matter. Use them to watch a 
 
 A zone is a shape you draw on the camera's picture. An object is in a zone when the middle of the bottom edge of its box, roughly where it stands, is inside the shape.
 
-| Behavior | What it does |
-| --- | --- |
-| **Incident** | Objects here can become incidents |
-| **Ignore** | Objects here never become incidents |
-| **No object effect** | The zone does nothing for objects. Use it with **Exclude from EMA**. |
+Each zone has two switches:
 
-**Exclude from EMA** works separately from the behavior: SurvNG's own motion analysis ignores movement inside the zone (see [Motion & detection](motion-detection.md)). Use it for a flag, a tree or a road at the edge of the picture.
+| Switch | Choice | What it does |
+| --- | --- | --- |
+| **Motion** | **Count** | Movement here can become a motion incident when no object explains it |
+| | **Ignore** | SurvNG's own motion analysis ignores movement here, and it never becomes a motion incident (see [Motion & detection](motion-detection.md)). Use it for a flag, a tree or a road at the edge of the picture. |
+| **Objects** | **Count** | Objects here can become object incidents |
+| | **Ignore** | Objects here never become object incidents, but their movement can still count as motion |
+| | **Label only** | The zone does nothing for objects. Use it with **Motion** set to **Ignore**. |
 
-Once a camera has at least one **Incident** zone, only objects inside an Incident zone count. A camera without zones uses the whole picture. To count objects anywhere while still using zones, set the camera's **Incident eligibility** on its **Motion/Object** tab to **Zones + Full Frame**.
+An incident is an object incident when an object counts, otherwise a motion incident when motion counts. See [Object and motion incidents](../detection-settings.md#object-and-motion-incidents) for every combination.
+
+Once a camera has at least one zone that counts objects, only objects and motion inside such a zone count. A camera without zones uses the whole picture. To count objects anywhere while still using zones, set the camera's **Incident eligibility** on its **Motion/Object** tab to **Zones + Full Frame**.
 
 ## Draw a zone
 
@@ -23,7 +27,7 @@ Once a camera has at least one **Incident** zone, only objects inside an Inciden
 1. Open **Admin → Cameras**, pick the camera, and open its **Zones** tab.
 2. Choose **Add Zone**.
 3. Click on the picture to place at least three corners. After that, each click adds a corner on the nearest edge. Drag a corner to move it. **Undo Point** removes the last corner you added.
-4. Give the zone a **Name** and choose its **Behavior**.
+4. Give the zone a **Name** and choose its **Motion** and **Objects** switches.
 5. Choose **Save changes**. Zone changes apply without restarting the camera.
 
 Scroll or use the zoom buttons to place corners precisely.
@@ -32,17 +36,18 @@ Scroll or use the zoom buttons to place corners precisely.
 
 | Setting | Meaning |
 | --- | --- |
-| **Object Classes** | Which kinds of object the zone applies to. **All classes** is the default. |
+| **Object Classes** | Which kinds of object **Objects** applies to. **All classes** is the default. |
 | **Confidence** | A different confidence for objects in this zone. Leave it empty to use the site setting. |
 | **HA/MQTT Notifications** | Whether incidents in this zone are sent to Home Assistant and MQTT |
 | **Enabled** | Turn the zone off without deleting it |
 
 ## Examples
 
-- Porch: an **Incident** zone over the porch floor, with **Object Classes** set to `person`.
-- Driveway: an **Incident** zone over your driveway only, not the street beyond it.
-- Waving tree: a **No object effect** zone over the tree, with **Exclude from EMA** ticked.
-- Neighbour's parked cars: an **Ignore** zone over their drive, with **Object Classes** set to `car`.
+- Porch: a zone over the porch floor that counts objects, with **Object Classes** set to `person`.
+- Driveway: a zone that counts objects over your driveway only, not the street beyond it.
+- Waving tree: a zone over the tree with **Motion** set to **Ignore** and **Objects** set to **Label only**.
+- Neighbour's parked cars: a zone over their drive with **Objects** set to **Ignore** and **Object Classes** set to `car`.
+- Pets on the lawn: **Objects** set to **Ignore** for `cat` and `dog`. Add **Motion** set to **Ignore** too if a pet's movement should not make a motion incident either.
 
 ## Tips
 

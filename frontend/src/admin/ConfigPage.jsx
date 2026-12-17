@@ -65,6 +65,7 @@ import { logPayloadSignature } from "../pollingPolicy.mjs";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { motionAuditRegions } from "../motionAudit.mjs";
 import { clampZoneView, insertZonePointWithIndex, zoomZoneView } from "../zoneGeometry.mjs";
+import { ZONE_MOTION_OPTIONS, ZONE_OBJECT_OPTIONS, zoneObjectFieldsApply, zoneSummary, zoneSwitchPatch, zoneSwitches } from "../zoneSwitches.mjs";
 import { ADMIN_NAV_GROUPS, GENERAL_SECTION_LABELS, adminDestination, adminWorkspaceSearch, baselineCamerasAfterSave, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, readAdminSubsection, resolveAdminWorkspace, saveFailureMessage, telemetryDestinationGroup, telemetryLocationOptions } from "../adminWorkspace.mjs";
 import { appUrl, mediaUrl, fetch } from "../shared/api.js";
 import { MEDIA_STORAGE_ROLES, CAMERA_ADMIN_SECTIONS, TELEMETRY_ADMIN_SECTIONS, HEALTH_TELEMETRY_SECTIONS, GENERAL_ADMIN_SECTIONS, US_TIME_ZONES, THEMES } from "../shared/constants.js";
@@ -2503,7 +2504,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
                         <option value="">Use global ({(config.detector?.require_incident_zone ?? true) ? "Zones" : "Zones + Full Frame"})</option>
                         <option value="true">Zones</option>
                         <option value="false">Zones + Full Frame</option>
-                      </select><small>Ignore zones always suppress their matching object classes.</small></label>
+                      </select><small>Zones that ignore objects or motion apply in either mode.</small></label>
                       <StationarySettingsFields detector={config.detector} camera={selectedCamera} onChange={(field, value) => updateCamera(selectedCamera.id, [field], value)} />
                     </div> : null}
 
@@ -2692,6 +2693,8 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
   const gestureRef = useRef(null);
   const snapshotUrl = useMemo(() => appUrl(`/api/cameras/${camera.id}/zone-snapshot.jpg?source=live&t=${Date.now()}`), [camera.id]);
   const selectedZone = zones[selectedIndex] || null;
+  const selectedSwitches = zoneSwitches(selectedZone);
+  const objectFieldsApply = zoneObjectFieldsApply(selectedZone);
   viewRef.current = view;
 
   useEffect(() => {
@@ -2952,7 +2955,7 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
                 <button type="button" key={`${zone.name}-${index}`} className={index === selectedIndex ? "active" : ""} onClick={() => setSelectedIndex(index)}>
                   <span className="zone-swatch" style={{ background: zone.color || "#22c55e" }} />
                   <span>{zone.name || `Zone ${index + 1}`}</span>
-                  <small>{zone.behavior === "none" ? "no object effect" : zone.behavior}{zone.exclude_from_ema ? " · EMA excluded" : ""}</small>
+                  <small>{zoneSummary(zone)}</small>
                 </button>
               ))}
               {!zones.length ? <div className="empty-state compact">No zones configured.</div> : null}
@@ -2964,11 +2967,12 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
               <div className="zone-fields">
                 <label className="zone-field-name">Name<input value={selectedZone.name || ""} onChange={(event) => replaceZone(selectedIndex, { name: event.target.value })} /></label>
                 <label className="zone-field-color">Color<input className="zone-color-input" type="color" value={selectedZone.color || "#22c55e"} onChange={(event) => replaceZone(selectedIndex, { color: event.target.value })} /></label>
-                <label className="zone-field-behavior">Behavior<select value={selectedZone.behavior || "incident"} onChange={(event) => replaceZone(selectedIndex, { behavior: event.target.value })}><option value="incident">Incident</option><option value="ignore">Ignore</option><option value="none">No object effect</option></select></label>
+                <label className="zone-field-motion" title="Count: validated motion here can make a motion incident when no object qualifies (with Incident eligibility set to Zones, only in zones that count objects). Ignore: motion here never validates, triggers EMA or makes a motion incident; objects here still follow Objects.">Motion<select value={selectedSwitches.motion} onChange={(event) => replaceZone(selectedIndex, zoneSwitchPatch({ motion: event.target.value }))}>{ZONE_MOTION_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+                <label className="zone-field-objects" title="Count: the chosen classes here can make an object incident. Ignore: they never do, but their movement can still count as motion. Label only: the zone is a named area and does not affect objects.">Objects<select value={selectedSwitches.objects} onChange={(event) => replaceZone(selectedIndex, zoneSwitchPatch({ objects: event.target.value }))}>{ZONE_OBJECT_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
                 <div className="zone-class-field">
                   <span>Object Classes</span>
-                  <details className={`zone-class-dropdown${selectedZone.behavior === "none" ? " disabled" : ""}`}>
-                    <summary>{selectedZone.behavior === "none" ? "Not used" : selectedZone.object_classes?.length ? selectedZone.object_classes.join(", ") : "All classes"}</summary>
+                  <details className={`zone-class-dropdown${objectFieldsApply ? "" : " disabled"}`}>
+                    <summary>{!objectFieldsApply ? "Not used" : selectedZone.object_classes?.length ? selectedZone.object_classes.join(", ") : "All classes"}</summary>
                     <div className="zone-class-menu">
                       <label>
                         <input type="checkbox" checked={!selectedZone.object_classes?.length} onChange={() => replaceZone(selectedIndex, { object_classes: [] })} />
@@ -2996,9 +3000,8 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
                     </div>
                   </details>
                 </div>
-                <label className="zone-field-confidence">Confidence<input type="number" min="0.01" max="0.99" step="0.01" placeholder={selectedZone.behavior === "none" ? "N/A" : "Global"} disabled={selectedZone.behavior === "none"} value={selectedZone.confidence_threshold ?? ""} onChange={(event) => replaceZone(selectedIndex, { confidence_threshold: event.target.value === "" ? null : Number(event.target.value) })} /></label>
+                <label className="zone-field-confidence">Confidence<input type="number" min="0.01" max="0.99" step="0.01" placeholder={objectFieldsApply ? "Global" : "N/A"} disabled={!objectFieldsApply} value={selectedZone.confidence_threshold ?? ""} onChange={(event) => replaceZone(selectedIndex, { confidence_threshold: event.target.value === "" ? null : Number(event.target.value) })} /></label>
                 <div className="zone-toggle-stack">
-                  <label title="Motion inside this zone will not validate or trigger EMA activity. Object incident rules remain unchanged."><input type="checkbox" checked={selectedZone.exclude_from_ema === true} onChange={(event) => replaceZone(selectedIndex, { exclude_from_ema: event.target.checked })} /> Exclude from EMA</label>
                   <label title="Allow Home Assistant and MQTT incident notifications for this zone."><input type="checkbox" checked={selectedZone.notifications_enabled !== false} onChange={(event) => replaceZone(selectedIndex, { notifications_enabled: event.target.checked })} /> HA/MQTT Notifications</label>
                   <label><input type="checkbox" checked={selectedZone.enabled !== false} onChange={(event) => replaceZone(selectedIndex, { enabled: event.target.checked })} /> Enabled</label>
                 </div>
@@ -4590,7 +4593,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
               <label>Stationary object policy<select value={config.motion_qualification?.stationary_object_tolerance || "balanced"} onChange={(event) => updateConfig(["motion_qualification", "stationary_object_tolerance"], event.target.value)}><option value="low">Light</option><option value="balanced">Standard</option><option value="high">Strong</option></select><small>Coordinates EMA background learning, stationary-motion scoring, and parked-object scene memory. Strong may ignore unusually slow or distant travel.</small></label>
               <StationarySettingsFields detector={config.detector} onChange={(field, value) => updateConfig(["detector", field], value)} />
             </div>
-            <p className="settings-note">Fixed areas stay explicit: Object Ignore zones suppress only their matching classes, and “Exclude from EMA” removes all visual motion in that polygon.</p>
+            <p className="settings-note">Fixed areas stay explicit: zones with Objects set to Ignore suppress only their chosen classes, and zones with Motion set to Ignore remove all visual motion in that polygon.</p>
           </SettingsCard> : null}
 
           {detectionSection === "tracking" ? <SettingsCard icon={Activity} title="Continuous tracking">
