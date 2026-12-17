@@ -56,7 +56,7 @@ better picture arrives. The delivery settings below still apply.
 | Interface label | Configuration key | Default | Meaning |
 | --- | --- | --- | --- |
 | **Enable incident notifications** | `integration_notifications.enabled` | `true` | Master switch for Home Assistant and MQTT incident notifications, including replay and recovery snapshots |
-| **Exclude motion-only incidents** | `integration_notifications.exclude_motion` | `false` | Skip incidents with no qualifying object |
+| **Exclude motion-only incidents** | `integration_notifications.exclude_motion` | `false` | Skip motion incidents (`kind: motion`): validated motion with no qualifying object, even when ignored, weak or parked objects were seen |
 | **Notification URL** | `integration_notifications.base_url` | empty | Public base URL for links, including any path prefix; no credentials, query or fragment |
 | **Send incident notifications** (camera, Motion/Object → HA/MQTT Options) | `cameras[].incident_notifications_enabled` | `true` | Per-camera switch; also `PUT /api/cameras/{id}/incident-notifications` |
 | **HA/MQTT Notifications** (zone) | `cameras[].zones[].notifications_enabled` | `true` | Per-zone switch; also `PUT /api/cameras/{id}/zone-notifications` |

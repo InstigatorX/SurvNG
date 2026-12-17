@@ -106,10 +106,14 @@ def _with_image_versions(manager: Any, incidents: list[dict[str, Any]]) -> list[
 def _filter_incidents_by_event_type(
     incidents: list[dict[str, Any]], event_type: str
 ) -> list[dict[str, Any]]:
+    def is_object(item: dict[str, Any]) -> bool:
+        kind = item.get("kind")
+        return kind == "object" if kind else bool(item.get("has_objects"))
+
     if event_type == "object":
-        return [item for item in incidents if item.get("has_objects")]
+        return [item for item in incidents if is_object(item)]
     if event_type == "motion":
-        return [item for item in incidents if not item.get("has_objects")]
+        return [item for item in incidents if not is_object(item)]
     return incidents
 
 

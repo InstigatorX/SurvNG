@@ -52,11 +52,34 @@ Eligibility for each detected object:
 - An object in an **Ignore** zone whose classes match is never eligible.
 - With **Zones** (`require_incident_zone: true`) and at least one **Incident** zone on the camera, only objects inside a matching Incident zone are eligible, at the zone's confidence if set.
 - With **Zones + Full Frame** (`false`), objects anywhere are eligible at the label's confidence, and an Incident zone can also admit objects at its own lower confidence.
+- An Incident zone that lists classes decides what counts inside it in both modes: a car in a person-only zone is not eligible there.
 - A camera's **Incident eligibility** (`cameras[].require_incident_zone`) overrides the site value; `null` inherits.
 
 Zone changes are saved through `PUT /api/config/cameras/{id}/zones` and apply without restarting the camera.
 
-Camera motion that no detector class explains can still become a motion-only incident when the motion was located inside an eligible zone. Motion only in an Ignore zone, or outside a required Incident zone, does not.
+### Object and motion incidents
+
+Each zone has two switches: whether **objects** count (`behavior`: `incident` counts them, `ignore` does not, for its listed classes or all) and whether **motion** counts (`exclude_from_ema`). An incident's `kind` is:
+
+- `object` when a qualifying object is present: eligible by the rules above, at or above its threshold, and moving rather than parked or standing still;
+- `motion` when SurvNG validated motion where motion counts, and no qualifying object explains it;
+- `doorbell` or `speech` for a doorbell press or speech with no qualifying object.
+
+Motion counts in Incident zones (whatever classes they list) and, in **Zones + Full Frame** mode or on a camera with no zones, everywhere else, including Ignore zones that ignore only objects. It never counts in a zone with **Exclude from EMA**, and not outside the Incident zones when an Incident zone is required. A motion area is placed by its bottom centre, like an object.
+
+| Where | What | Result |
+| --- | --- | --- |
+| Ignore objects zone | motion, or an ignored object moving | motion incident |
+| Ignore objects zone | an object it does not ignore | object incident, if eligible where it is |
+| Incident zone | motion alone, or an object it does not list | motion incident |
+| Incident zone | an object it lists | object incident |
+| Ignore motion zone (Exclude from EMA, objects counted) | motion alone | nothing |
+| Ignore motion zone | an object, found by motion elsewhere | object incident |
+| Ignore motion & objects zone | anything it ignores | nothing |
+| Outside zones, Zones + Full Frame or no zones | motion / an object | motion incident / object incident |
+| Outside zones, Zones required | anything | nothing |
+
+Where zones overlap, ignoring wins for what it ignores. A camera's own motion report that SurvNG did not validate makes nothing on its own. **Exclude motion-only incidents** (`integration_notifications.exclude_motion`) keeps motion incidents out of Home Assistant and MQTT notifications.
 
 ## Stationary objects and scene context
 
