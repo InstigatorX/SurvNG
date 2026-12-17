@@ -1906,6 +1906,11 @@ class AppManager:
         if doorbell_started and camera is not None and camera.doorbell.notify == "always":
             # A press is a visitor at the door: notify whatever the video found.
             return True
+        if payload.get("kind") == "motion":
+            # No qualifying object established it: subjects seen beside the
+            # motion (ignored, below threshold, stationary) do not make it an
+            # object incident, so the motion-incident setting decides.
+            return not self.config.integration_notifications.exclude_motion
         rules = {zone.name: zone.notifications_enabled for zone in camera.zones} if camera else {}
         # Outcomes only analysis requested after the fact reached (a demand
         # job on recorded footage) are shown on the incident, never notified:

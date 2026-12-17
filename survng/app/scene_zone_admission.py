@@ -34,6 +34,44 @@ ESTABLISHMENT_ZONE_POLICY_VERSION_V2 = "establishment_zones_v2"
 NOTICE_VERIFICATION_SECONDS = 10.0
 # Motion the qualifier located, with no detector class that explains it.
 MOTION_REGION_EVIDENCE_KIND = "zone_located_motion"
+
+# What an established incident is. An object incident has a qualifying object;
+# otherwise a doorbell press, speech or validated motion established it.
+INCIDENT_KINDS = ("object", "doorbell", "speech", "motion")
+# Supported reasons that rest on no qualifying object.
+MOTION_INCIDENT_REASONS = frozenset({"eligible_zone_motion", "measured_motion"})
+# Evidence from before zone policies admitted a notice without judging objects;
+# such a decision does not say which kind of incident it is.
+UNCLASSIFIED_INCIDENT_REASONS = frozenset({"admitted_camera_notice"})
+SPEECH_INCIDENT_REASONS = frozenset({"admitted_speech_notice"})
+DOORBELL_INCIDENT_REASONS = frozenset({"admitted_doorbell_press"})
+
+
+def incident_kind(reason: str, evidence: dict[str, Any] | None = None) -> str | None:
+    """The kind of incident one supported establishment decision makes.
+
+    It follows from the reason alone (and, for a doorbell press, whether a
+    visitor was seen), so stored decisions and SQL filters classify the same
+    way. ``event_store.scenes`` mirrors this rule in SQL. ``None`` for a
+    pre-zone notice admission, which did not judge objects.
+    """
+    evidence = evidence if isinstance(evidence, dict) else {}
+    if reason in UNCLASSIFIED_INCIDENT_REASONS:
+        return None
+    if reason in MOTION_INCIDENT_REASONS:
+        return "motion"
+    if reason in SPEECH_INCIDENT_REASONS:
+        return "speech"
+    if reason in DOORBELL_INCIDENT_REASONS:
+        return "object" if evidence.get("supporting_observation_ids") else "doorbell"
+    return "object"
+
+
+def combined_incident_kind(kinds) -> str | None:
+    """One incident's kind from its supported decisions: an object wins, then
+    a doorbell press, then speech, then motion. ``None`` when none says."""
+    present = set(kinds)
+    return next((kind for kind in INCIDENT_KINDS if kind in present), None)
 # Double-check of a parked vehicle: seconds of footage after the shaky look
 # that may still show the vehicle in its place. 0 turns the check off.
 PARKED_DOUBLE_CHECK_CHOICES = (0, 3, 5, 10, 30)
@@ -124,10 +162,14 @@ def establishment_zone_policy(
 ) -> dict[str, Any]:
     """Snapshot the geometry used to admit activity, without alert settings.
 
-    ``notifications_enabled`` and per-zone confidence thresholds are omitted
-    on purpose. The detector acceptance threshold is included when the caller
-    has one, so a later replay does not borrow whatever threshold is configured
-    then. A snapshot recorded without that field keeps its original meaning.
+    ``notifications_enabled`` is omitted on purpose. Each zone carries its two
+    switches: ``behavior`` (whether objects count) and its motion switch
+    (``exclude_from_ema`` and ``motion_incidents``: count, detect only or
+    ignore), plus its own confidence threshold, so an object
+    meets the same threshold here as at detection. The detector acceptance
+    threshold is included when the caller has one, so a later replay does not
+    borrow whatever threshold is configured then. A snapshot recorded without
+    a field keeps its original meaning.
     """
     if require_incident_zone is None:
         require_incident_zone = True if camera.require_incident_zone is None else bool(camera.require_incident_zone)
@@ -141,6 +183,9 @@ def establishment_zone_policy(
             "object_classes": list(zone.object_classes),
             "min_depth_m": zone.min_depth_m,
             "max_depth_m": zone.max_depth_m,
+            "exclude_from_ema": bool(zone.exclude_from_ema),
+            "motion_incidents": bool(zone.motion_incidents),
+            "confidence_threshold": zone.confidence_threshold,
         })
     policy = {
         "version": 1,
@@ -173,6 +218,9 @@ def _camera_from_policy(policy: dict[str, Any]) -> CameraConfig:
             object_classes=[str(item) for item in raw.get("object_classes") or []],
             min_depth_m=raw.get("min_depth_m"),
             max_depth_m=raw.get("max_depth_m"),
+            exclude_from_ema=_snapshot_ignores_motion(raw),
+            motion_incidents=raw.get("motion_incidents") is not False,
+            confidence_threshold=_zone_threshold(raw.get("confidence_threshold")),
         ))
     return CameraConfig(
         id="establishment-policy",
@@ -195,6 +243,47 @@ def _class_thresholds(values: dict[str, float] | None) -> dict[str, float]:
     return normalized
 
 
+def _snapshot_ignores_motion(raw: dict[str, Any]) -> bool:
+    """Whether a snapshotted zone ignores motion.
+
+    Snapshots taken before zones recorded their motion switch let an Ignore
+    zone with no class list block motion, so such a zone keeps that meaning.
+    """
+    if "exclude_from_ema" in raw:
+        return bool(raw.get("exclude_from_ema"))
+    return raw.get("behavior") == "ignore" and not any(str(item).strip() for item in raw.get("object_classes") or [])
+
+
+def _zone_threshold(value: Any) -> float | None:
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError):
+        return None
+    return threshold if math.isfinite(threshold) and 0.01 <= threshold <= 0.99 else None
+
+
+def _incident_zone_thresholds(camera: CameraConfig, label: str, point: dict[str, Any] | None) -> list[float | None]:
+    """Thresholds of the incident zones that take this class at its foot point.
+
+    ``None`` stands for a zone without its own threshold (it uses the class or
+    detector threshold). An empty list means no such zone contains the point.
+    """
+    if not isinstance(point, dict):
+        return []
+    try:
+        x, y = float(point["x"]), float(point["y"])
+    except (KeyError, TypeError, ValueError):
+        return []
+    lowered = label.lower()
+    thresholds = []
+    for item in camera.zones:
+        classes = {value.strip().lower() for value in item.object_classes if value.strip()}
+        if (item.enabled and item.behavior == "incident" and len(item.points) >= 3
+                and (not classes or lowered in classes) and _point_in_polygon(x, y, item)):
+            thresholds.append(item.confidence_threshold)
+    return thresholds
+
+
 def _admission_confidence(payload: dict[str, Any]) -> float:
     """Real score for admission. A same-track median replaces the frame score."""
     median = payload.get("semantic_median_confidence")
@@ -210,18 +299,40 @@ def _admission_confidence(payload: dict[str, Any]) -> float:
     return value if math.isfinite(value) else 0.0
 
 
-def _confidence_admitted(payload: dict[str, Any], policy: dict[str, Any] | None) -> bool:
-    """True when this snapshot does not carry a detector threshold, or the score meets it."""
-    if not isinstance(policy, dict) or "confidence_threshold" not in policy:
-        return True
-    try:
-        default = float(policy["confidence_threshold"])
-    except (TypeError, ValueError):
-        return True
-    if not math.isfinite(default):
-        return True
+def _confidence_admitted(
+    payload: dict[str, Any], policy: dict[str, Any] | None, zone_thresholds: list[float | None] | None = None,
+    *, zone_required: bool = False,
+) -> bool:
+    """True when the score meets the threshold that applies where the object is.
+
+    Inside incident zones that take its class, the lowest of those zones'
+    thresholds applies (a zone without its own uses the class or detector
+    threshold), as at detection. In full-frame mode the class or detector
+    threshold also admits it, as at detection. Elsewhere the class or detector
+    threshold applies. A snapshot with neither kind of threshold admits any score.
+    """
+    zone_values = [value for value in zone_thresholds or [] if value is not None]
+    default = None
+    if isinstance(policy, dict) and "confidence_threshold" in policy:
+        try:
+            default = float(policy["confidence_threshold"])
+        except (TypeError, ValueError):
+            default = None
+        if default is not None and not math.isfinite(default):
+            default = None
     label = str(payload.get("label") or "")
-    required = class_confidence_threshold(label, default, _class_thresholds(policy.get("class_confidence_thresholds")))
+    base = (
+        class_confidence_threshold(label, default, _class_thresholds(policy.get("class_confidence_thresholds")))
+        if default is not None else None
+    )
+    if zone_thresholds:
+        uses_base = len(zone_values) < len(zone_thresholds) or not zone_required
+        # An unknown base threshold admits any score wherever it applies.
+        required = None if uses_base and base is None else min(zone_values + ([base] if uses_base else []))
+    else:
+        required = base
+    if required is None:
+        return True
     return _admission_confidence(payload) >= required
 
 
@@ -330,12 +441,21 @@ def interpret_establishment_observation(observation: dict[str, Any], policy: dic
         reason = "ignored_zone"
         eligible = False
     else:
-        reason = "outside_incident_zone" if policy_restricts(policy) else "full_frame"
+        # Outside every zone that admits it: an incident zone that does not
+        # list its class also leaves it out, in full-frame mode too.
+        unlisted = item.get("zone_admission_reason") == "outside_incident_zone"
+        reason = "outside_incident_zone" if policy_restricts(policy) or unlisted else "full_frame"
         eligible = reason == "full_frame"
     # The substituted confidence answers only "which zone contains the foot."
     # Opening an incident uses the detection's own score, or the median already
-    # computed for this same track.
-    admitted = _confidence_admitted(payload, policy)
+    # computed for this same track, against the threshold that applies there.
+    zone_required = bool(policy.get("require_incident_zone")) and any(
+        entry.enabled and entry.behavior == "incident" and len(entry.points) >= 3 for entry in camera.zones
+    )
+    admitted = _confidence_admitted(
+        payload, policy, _incident_zone_thresholds(camera, label, item.get("zone_point")),
+        zone_required=zone_required,
+    )
     admission_reason = "below_confidence" if eligible and not admitted else reason
     role = str(payload.get("activity_role") or "")
     effect = ""
@@ -364,10 +484,18 @@ def interpret_establishment_observation(observation: dict[str, Any], policy: dic
 def interpret_motion_region(region, policy: dict[str, Any] | None) -> dict[str, Any]:
     """Spatial zone result for one normalized motion region with no label.
 
-    The region's bottom centre is tested like a detection's foot point. A zone
-    limited to listed object classes neither admits nor ignores motion that
-    names no class, and a class-limited incident zone still has to be met when
-    the policy requires an incident zone.
+    The region's bottom centre is tested like a detection's foot point. Each
+    zone has two switches: whether motion counts (count, detect only or
+    ignore) and whether objects count (``behavior``). Only the motion switch
+    and the incident-zone requirement decide motion:
+
+    - in a zone that ignores motion (``exclude_from_ema``): ignored, whatever
+      else covers the spot;
+    - in a Detect only zone (``motion_incidents`` false): it helped find
+      objects, but opens no motion incident, whatever else covers the spot;
+    - in an incident zone (whatever classes it lists): counts;
+    - elsewhere, including Ignore-objects zones: counts unless the camera
+      requires an incident zone.
     """
     base = {"region": None, "establishment_eligible": False, "reason": "insufficient_spatial_evidence",
             "zones": [], "behaviors": []}
@@ -384,13 +512,14 @@ def interpret_motion_region(region, policy: dict[str, Any] | None) -> dict[str, 
         camera = _camera_from_policy(policy)
     except (TypeError, ValueError):
         return base
-    zones = [zone for zone in camera.zones if zone.enabled and len(zone.points) >= 3 and zone.behavior != "none"]
-    unrestricted = [zone for zone in zones if not any(item.strip() for item in zone.object_classes)]
+    zones = [zone for zone in camera.zones if zone.enabled and len(zone.points) >= 3]
     x, y = (x1 + x2) / 2.0, y2
-    matches = [zone for zone in unrestricted if _point_in_polygon(x, y, zone)]
+    matches = [zone for zone in zones if _point_in_polygon(x, y, zone)]
     behaviors = [zone.behavior for zone in matches]
-    if "ignore" in behaviors:
-        reason, eligible = "ignored_zone", False
+    if any(zone.exclude_from_ema for zone in matches):
+        reason, eligible = "motion_ignored_zone", False
+    elif any(not zone.motion_incidents for zone in matches):
+        reason, eligible = "motion_detect_only_zone", False
     elif "incident" in behaviors:
         reason, eligible = "incident_zone", True
     elif bool(policy.get("require_incident_zone")) and any(zone.behavior == "incident" for zone in zones):
@@ -508,7 +637,7 @@ def _motion_region_rejection(located: dict[str, Any] | None) -> str | None:
     if not located or not located["alignment_reliable"] or not located["regions"]:
         return None
     reasons = {item["reason"] for item in located["regions"]}
-    if reasons == {"ignored_zone"}:
+    if reasons <= {"ignored_zone", "motion_ignored_zone", "motion_detect_only_zone"}:
         return "ignored_zone"
     if reasons == {"outside_incident_zone"}:
         return "outside_incident_zone"
@@ -961,7 +1090,9 @@ def _speech_establishment(result, zone, activity, interpretations, samples, noti
         if identifier
     }
     people = [item for item in interpretations if labels.get(item.get("observation_id")) in SPEECH_SUBJECT_LABELS]
-    present = [item for item in people if item.get("establishment_eligible")]
+    # A person supports speech where an object would count, at its threshold.
+    # A resident standing still still counts: speech is their activity.
+    present = [item for item in people if item.get("establishment_eligible") and item.get("confidence_admitted") is not False]
     ignored = [item for item in people if item.get("reason") in _IGNORED_REASONS]
     epoch = notice.get("epoch")
     if present:
@@ -1197,6 +1328,7 @@ def withdrawn_provisional_result(result: dict[str, Any], provisional: dict[str, 
         zone_interpretation=zone,
         provisional={**provisional, "resolution": "withdrawn"},
     )
+    withdrawn.pop("incident_kind", None)
     return withdrawn
 
 
@@ -1220,6 +1352,9 @@ def evaluate_scene_establishment(
         samples, policy=policy, notice=notice, scene_context_memory=scene_context_memory,
         event_key=event_key, observed_at_epoch=observed_at_epoch,
     )
+    kind = incident_kind(str(result.get("reason") or ""), result) if result.get("status") == "supported" else None
+    if kind:
+        result["incident_kind"] = kind
     provisional = provisional_parked_support(
         result, samples, policy=policy if isinstance(policy, dict) else None, memory=scene_context_memory,
         event_key=event_key, observed_at_epoch=observed_at_epoch,
@@ -1278,6 +1413,10 @@ def _evaluate_scene_establishment(
     if not isinstance(policy, dict):
         policy = None
     restricting = policy_restricts(policy)
+    # Every camera with a zone policy is judged by the same rules; a camera
+    # without zones is one full-frame area. Only evidence recorded before zone
+    # policies were snapshotted keeps the old unrestricted handling.
+    zoned = policy is not None
     notice_activity = _notice_activity_assessment(samples, notice)
     camera_policy = _camera_notice_policy(notice)
     indexed = {}
@@ -1330,7 +1469,7 @@ def _evaluate_scene_establishment(
         result["policy_version"] = "establishment_activity_v3"
     if isinstance(notice, dict) and notice.get("source") == "doorbell":
         return _doorbell_establishment(result, zone, interpretations, samples, notice)
-    if restricting and isinstance(notice, dict) and notice.get("source") == "speech":
+    if zoned and isinstance(notice, dict) and notice.get("source") == "speech":
         return _speech_establishment(result, zone, activity, interpretations, samples, notice)
     if camera_policy is not None:
         result["camera_notice_admission"] = {
@@ -1395,7 +1534,20 @@ def _evaluate_scene_establishment(
         )
         return result
 
-    if not restricting and (notice_activity is None or activity["status"] == "supported"):
+    # Named apart from the witness loop below, which binds its own `located`.
+    region_placement = _notice_motion_regions(notice, policy) if notice else None
+    if region_placement is not None:
+        zone["motion_regions"] = region_placement["regions"]
+        zone["motion_alignment_reliable"] = region_placement["alignment_reliable"]
+    # A notice that carries no motion placement (a manual test, an older
+    # adaptive or camera notice) on a camera whose zones restrict nothing is
+    # handled as before zones were snapshotted: it is the reason to look and
+    # stands for the incident itself. The rules table covers placed motion.
+    unplaced_notice = (
+        not restricting and isinstance(notice, dict) and camera_policy is None
+        and region_placement is None and notice.get("source") in {"camera", "motion"}
+    )
+    if (not zoned or unplaced_notice) and (notice_activity is None or activity["status"] == "supported"):
         if notice and result.get("status") != "supported" and camera_policy is not None:
             # A camera notice is a reason to look, not activity by itself.
             eligible_ids = [key for key, allowed in unrestricted_allowed.items() if allowed]
@@ -1420,18 +1572,12 @@ def _evaluate_scene_establishment(
             zone.update(establishment_eligible=True, reason="full_frame")
         return result
 
-    # Named apart from the witness loop below, which binds its own `located`.
-    region_placement = _notice_motion_regions(notice, policy) if notice else None
-    if region_placement is not None:
-        zone["motion_regions"] = region_placement["regions"]
-        zone["motion_alignment_reliable"] = region_placement["alignment_reliable"]
 
     def establish_from_motion_regions():
-        # A region is only spatial evidence where some of the frame cannot
-        # establish an incident. On a full frame every valid region is
-        # eligible, which would turn an unexplained correlation notice into
-        # an incident.
-        if not restricting or not region_placement or not region_placement["eligible"]:
+        # Validated motion where motion counts makes a motion incident when no
+        # qualifying object does: motion alone, or motion beside objects that
+        # are ignored, below threshold, stationary or not listed for the spot.
+        if not region_placement or not region_placement["eligible"]:
             return False
         if camera_policy is not None and not (
             camera_policy.get("trigger_class") == "generic_camera" and camera_policy.get("motion_validated") is True
@@ -1486,12 +1632,23 @@ def _evaluate_scene_establishment(
     if activity.get("status") == "supported" or notice:
         considered = witness_interpretations or interpretations
         reason = _rejection_reason(considered)
-        if restricting and not considered:
+        if zoned and not considered:
             reason = _motion_region_rejection(region_placement) or reason
         # A notice must satisfy its recorded activity policy as well as the
-        # zone policy. It cannot override an ineligible physical witness.
-        if notice and activity.get("status") != "supported":
-            eligible_ids = sorted(item["observation_id"] for item in interpretations if _admits_activity(item) and item["observation_id"])
+        # zone policy. No eligible witness exists here (one would have
+        # established above), so movement that only ignored or ineligible
+        # objects showed must not stop an eligible object verifying the notice.
+        if notice:
+            # When only ignored or ineligible subjects were seen moving, that
+            # movement is theirs: an eligible box verifies the notice only if
+            # it was seen moving itself or explains the triggering motion.
+            moved_elsewhere = activity.get("status") == "supported"
+            correlated = set((notice_activity or {}).get("supporting_observation_ids") or [])
+            eligible_ids = sorted(
+                item["observation_id"] for item in interpretations
+                if _admits_activity(item) and item["observation_id"]
+                and (not moved_elsewhere or item.get("activity_role") == "active" or item["observation_id"] in correlated)
+            )
             if notice_activity is not None:
                 supporting = set(notice_activity["supporting_observation_ids"])
                 verified_ids = [identifier for identifier in eligible_ids if identifier in supporting]
