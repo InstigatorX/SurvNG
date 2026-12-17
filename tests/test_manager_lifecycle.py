@@ -1629,6 +1629,38 @@ class ManagerLifecycleTest(unittest.TestCase):
             previous,
         )
 
+    def test_zone_update_reaches_worker_and_discovery_but_not_the_published_config(self) -> None:
+        def zone(name: str) -> DetectionZone:
+            return DetectionZone(name=name, points=[{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 1}])
+
+        def discovered_zones(mqtt: Mock) -> list[str]:
+            cameras = mqtt.publish_discovery.call_args.args[0]
+            return [item["name"] for camera in cameras if camera["id"] == "gate" for item in camera["zones"]]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            loaded = AppConfig(storage_dir=tmpdir, cameras=[CameraConfig(
+                id="gate", name="Gate", stream_url="rtsp://camera/main", enabled=False, zones=[zone("Grass")],
+            )])
+            manager = AppManager(loaded)
+            try:
+                with patch.object(manager, "mqtt") as mqtt:
+                    # First save after start. The route publishes only after saving.
+                    manager.update_camera_zones("gate", [zone("Grass"), zone("Xmas Tree")], [zone("Grass").model_dump(mode="json")])
+                    first = discovered_zones(mqtt)
+                    published = loaded.model_copy(deep=True)
+                    published.cameras[0].zones = [zone("Grass"), zone("Xmas Tree")]
+                    manager.config = published
+                    manager.update_camera_zones("gate", [zone("Xmas Tree")], [item.model_dump(mode="json") for item in published.cameras[0].zones])
+                    second = discovered_zones(mqtt)
+
+                self.assertEqual(first, ["Grass", "Xmas Tree"])
+                self.assertEqual(second, ["Xmas Tree"])
+                self.assertEqual([item.name for item in manager.workers["gate"].camera.zones], ["Xmas Tree"])
+                self.assertEqual([item.name for item in loaded.cameras[0].zones], ["Grass"])
+                self.assertEqual([item.name for item in published.cameras[0].zones], ["Grass", "Xmas Tree"])
+            finally:
+                manager.stop_all()
+
 
 if __name__ == "__main__":
     unittest.main()
