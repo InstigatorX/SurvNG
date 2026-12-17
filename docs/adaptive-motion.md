@@ -97,7 +97,7 @@ Changing the behavior, the analysis pipeline, **Analysis size**, **Sample FPS**,
 
 A zone with **Motion** set to **Ignore** (`exclude_from_ema`) removes its polygon from motion analysis after scene learning and adaptive thresholding, but before morphology, blob extraction, tracking and scoring. Background learning still covers the whole frame, so changing or removing the exclusion does not expose a stale scene model. Motion crossing out of an excluded polygon becomes eligible at its edge. The mask is cached per camera and resolution and rebuilt when the geometry changes.
 
-Exclusion is independent of the zone's **Objects** switch: a zone can ignore nuisance motion and still count objects, and a zone that ignores objects does not exclude EMA unless its **Motion** is set to **Ignore** too. For a motion-only exclusion, set **Motion** to **Ignore** and **Objects** to **No effect**. **Detect only** (`motion_incidents: false`) does not exclude anything here: motion analysis sees the zone as usual, and only the incident decision stops its motion opening a motion incident by itself.
+Exclusion is independent of the zone's **Objects** switch: a zone can ignore nuisance motion and still count objects, and a zone that ignores objects does not exclude EMA unless its **Motion** is set to **Ignore** too. For a motion-only exclusion, set **Motion** to **Ignore** and **Objects** to **No Effect**. **Detect** (`motion_incidents: false`) does not exclude anything here: motion analysis sees the zone as usual, and only the incident decision stops its motion opening a motion incident by itself.
 
 ## CPU and queues
 

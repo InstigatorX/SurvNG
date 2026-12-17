@@ -1,25 +1,26 @@
 // A zone's two switches, as the zone editor shows them. Motion is
-// `exclude_from_ema` (Ignore = true) with `motion_incidents` (Detect only =
-// false: motion still helps find objects but opens no motion incident), and
-// Objects is `behavior` (Count = "incident", Ignore = "ignore", No effect = "none").
+// `exclude_from_ema` (Ignore = true) with `motion_incidents` (Detect = false:
+// motion still helps find objects but reports no motion incident), and
+// Objects is `behavior` (Report = "incident", Ignore = "ignore", No Effect = "none").
 
-export const ZONE_MOTION_OPTIONS = [["count", "Count"], ["detect", "Detect only"], ["ignore", "Ignore"]];
-export const ZONE_OBJECT_OPTIONS = [["count", "Count"], ["ignore", "Ignore"], ["none", "No effect"]];
+export const ZONE_MOTION_OPTIONS = [["report", "Report"], ["detect", "Detect"], ["ignore", "Ignore"]];
+export const ZONE_OBJECT_OPTIONS = [["report", "Report"], ["ignore", "Ignore"], ["none", "No Effect"]];
 
-const OBJECTS_BY_BEHAVIOR = { incident: "count", ignore: "ignore", none: "none" };
-const BEHAVIOR_BY_OBJECTS = { count: "incident", ignore: "ignore", none: "none" };
+const OBJECTS_BY_BEHAVIOR = { incident: "report", ignore: "ignore", none: "none" };
+const BEHAVIOR_BY_OBJECTS = { report: "incident", ignore: "ignore", none: "none" };
 const MOTION_FIELDS = {
-  count: { exclude_from_ema: false, motion_incidents: true },
+  report: { exclude_from_ema: false, motion_incidents: true },
   detect: { exclude_from_ema: false, motion_incidents: false },
   ignore: { exclude_from_ema: true, motion_incidents: true },
 };
-const MOTION_TEXT = { count: "Motion counted", detect: "Motion for detection only", ignore: "Motion ignored" };
+const MOTION_LABELS = Object.fromEntries(ZONE_MOTION_OPTIONS);
+const OBJECT_LABELS = Object.fromEntries(ZONE_OBJECT_OPTIONS);
 
 export function zoneSwitches(zone) {
   return {
-    motion: zone?.exclude_from_ema === true ? "ignore" : zone?.motion_incidents === false ? "detect" : "count",
+    motion: zone?.exclude_from_ema === true ? "ignore" : zone?.motion_incidents === false ? "detect" : "report",
     // A zone saved without a behavior is an incident zone.
-    objects: OBJECTS_BY_BEHAVIOR[zone?.behavior] || "count",
+    objects: OBJECTS_BY_BEHAVIOR[zone?.behavior] || "report",
   };
 }
 
@@ -35,17 +36,15 @@ export function applyZoneSwitches(zone, switches) {
   return { ...zone, ...zoneSwitchPatch(switches) };
 }
 
-// Classes and confidence decide which objects the zone counts or ignores.
+// Classes and confidence decide which objects the zone reports or ignores.
 export function zoneObjectFieldsApply(zone) {
   return zoneSwitches(zone).objects !== "none";
 }
 
-// "Motion ignored · Objects ignored (cat, dog)"
+// "Motion: Ignore · Objects: Ignore (cat, dog)"
 export function zoneSummary(zone) {
   const { motion, objects } = zoneSwitches(zone);
   const classes = (zone?.object_classes || []).map((item) => String(item).trim()).filter(Boolean);
-  const listed = classes.length ? ` (${classes.join(", ")})` : "";
-  const objectText = objects === "none" ? "Objects unaffected"
-    : `Objects ${objects === "ignore" ? "ignored" : "counted"}${listed}`;
-  return `${MOTION_TEXT[motion]} · ${objectText}`;
+  const listed = classes.length && objects !== "none" ? ` (${classes.join(", ")})` : "";
+  return `Motion: ${MOTION_LABELS[motion]} · Objects: ${OBJECT_LABELS[objects]}${listed}`;
 }

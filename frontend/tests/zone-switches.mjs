@@ -6,28 +6,28 @@ import { applyZoneSwitches, zoneObjectFieldsApply, zoneSummary, zoneSwitchPatch,
 import { incidentActivityText, incidentKind, isObjectIncident, kindHeadline, motionIncidentWithObjects } from "../src/incidentKind.mjs";
 
 // Existing zones keep their meaning: Motion is exclude_from_ema, Objects is behavior.
-assert.deepEqual(zoneSwitches({ behavior: "incident", exclude_from_ema: false }), { motion: "count", objects: "count" });
-assert.deepEqual(zoneSwitches({ behavior: "ignore", exclude_from_ema: false }), { motion: "count", objects: "ignore" });
+assert.deepEqual(zoneSwitches({ behavior: "incident", exclude_from_ema: false }), { motion: "report", objects: "report" });
+assert.deepEqual(zoneSwitches({ behavior: "ignore", exclude_from_ema: false }), { motion: "report", objects: "ignore" });
 assert.deepEqual(zoneSwitches({ behavior: "ignore", exclude_from_ema: true }), { motion: "ignore", objects: "ignore" });
 assert.deepEqual(zoneSwitches({ behavior: "none", exclude_from_ema: true }), { motion: "ignore", objects: "none" });
-assert.deepEqual(zoneSwitches({ behavior: "incident", exclude_from_ema: true }), { motion: "ignore", objects: "count" });
-// A zone saved without either key is an incident zone whose motion counts, as the editor showed before.
-assert.deepEqual(zoneSwitches({}), { motion: "count", objects: "count" });
-assert.deepEqual(zoneSwitches(null), { motion: "count", objects: "count" });
-assert.deepEqual(zoneSwitches({ exclude_from_ema: "true" }).motion, "count", "only true ignores motion");
-// Detect only: motion_incidents false; Ignore wins when both are set.
-assert.deepEqual(zoneSwitches({ behavior: "incident", motion_incidents: false }), { motion: "detect", objects: "count" });
+assert.deepEqual(zoneSwitches({ behavior: "incident", exclude_from_ema: true }), { motion: "ignore", objects: "report" });
+// A zone saved without either key is an incident zone whose motion is reported, as the editor showed before.
+assert.deepEqual(zoneSwitches({}), { motion: "report", objects: "report" });
+assert.deepEqual(zoneSwitches(null), { motion: "report", objects: "report" });
+assert.deepEqual(zoneSwitches({ exclude_from_ema: "true" }).motion, "report", "only true ignores motion");
+// Detect: motion_incidents false; Ignore wins when both are set.
+assert.deepEqual(zoneSwitches({ behavior: "incident", motion_incidents: false }), { motion: "detect", objects: "report" });
 assert.deepEqual(zoneSwitches({ exclude_from_ema: true, motion_incidents: false }).motion, "ignore");
-assert.deepEqual(zoneSwitches({ motion_incidents: "false" }).motion, "count", "only false is Detect only");
+assert.deepEqual(zoneSwitches({ motion_incidents: "false" }).motion, "report", "only false is Detect");
 
-// Each switch writes only its own saved key, with the values the backend reads.
+// Each switch writes only its own saved keys, with the values the backend reads.
 assert.deepEqual(zoneSwitchPatch({ motion: "ignore" }), { exclude_from_ema: true, motion_incidents: true });
 assert.deepEqual(zoneSwitchPatch({ motion: "detect" }), { exclude_from_ema: false, motion_incidents: false });
-assert.deepEqual(zoneSwitchPatch({ motion: "count" }), { exclude_from_ema: false, motion_incidents: true });
-assert.deepEqual(zoneSwitchPatch({ objects: "count" }), { behavior: "incident" });
+assert.deepEqual(zoneSwitchPatch({ motion: "report" }), { exclude_from_ema: false, motion_incidents: true });
+assert.deepEqual(zoneSwitchPatch({ objects: "report" }), { behavior: "incident" });
 assert.deepEqual(zoneSwitchPatch({ objects: "ignore" }), { behavior: "ignore" });
 assert.deepEqual(zoneSwitchPatch({ objects: "none" }), { behavior: "none" });
-assert.deepEqual(zoneSwitchPatch({ motion: "bogus", objects: "bogus" }), {});
+assert.deepEqual(zoneSwitchPatch({ motion: "count", objects: "count" }), {}, "unknown choices change nothing");
 assert.deepEqual(zoneSwitchPatch(), {});
 
 const pets = { name: "Lawn", behavior: "incident", exclude_from_ema: false, object_classes: ["cat", "dog"], confidence_threshold: 0.5 };
@@ -36,8 +36,8 @@ assert.deepEqual(ignored, { ...pets, behavior: "ignore", exclude_from_ema: true,
 assert.notEqual(ignored, pets);
 assert.equal(pets.behavior, "incident", "the zone given is not changed");
 // Round trip: every combination reads back as set.
-for (const motion of ["count", "detect", "ignore"]) {
-  for (const objects of ["count", "ignore", "none"]) {
+for (const motion of ["report", "detect", "ignore"]) {
+  for (const objects of ["report", "ignore", "none"]) {
     assert.deepEqual(zoneSwitches(applyZoneSwitches({}, { motion, objects })), { motion, objects });
   }
 }
@@ -47,13 +47,13 @@ assert.equal(zoneObjectFieldsApply({ behavior: "incident" }), true);
 assert.equal(zoneObjectFieldsApply({ behavior: "ignore" }), true);
 assert.equal(zoneObjectFieldsApply({ behavior: "none" }), false);
 
-// The zone list says what each switch does.
-assert.equal(zoneSummary({ behavior: "ignore", exclude_from_ema: true, object_classes: ["cat", "dog"] }), "Motion ignored · Objects ignored (cat, dog)");
-assert.equal(zoneSummary({ behavior: "incident", exclude_from_ema: false, object_classes: [] }), "Motion counted · Objects counted");
-assert.equal(zoneSummary({ behavior: "incident", object_classes: ["person"] }), "Motion counted · Objects counted (person)");
-assert.equal(zoneSummary({ behavior: "ignore", exclude_from_ema: false }), "Motion counted · Objects ignored");
-assert.equal(zoneSummary({ behavior: "none", exclude_from_ema: true, object_classes: ["car"] }), "Motion ignored · Objects unaffected");
-assert.equal(zoneSummary({ behavior: "incident", motion_incidents: false, object_classes: ["person", "cat", "dog"] }), "Motion for detection only · Objects counted (person, cat, dog)");
+// The zone list names each switch's choice, as the editor labels it.
+assert.equal(zoneSummary({ behavior: "ignore", exclude_from_ema: true, object_classes: ["cat", "dog"] }), "Motion: Ignore · Objects: Ignore (cat, dog)");
+assert.equal(zoneSummary({ behavior: "incident", exclude_from_ema: false, object_classes: [] }), "Motion: Report · Objects: Report");
+assert.equal(zoneSummary({ behavior: "incident", object_classes: ["person"] }), "Motion: Report · Objects: Report (person)");
+assert.equal(zoneSummary({ behavior: "ignore", exclude_from_ema: false }), "Motion: Report · Objects: Ignore");
+assert.equal(zoneSummary({ behavior: "none", exclude_from_ema: true, object_classes: ["car"] }), "Motion: Ignore · Objects: No Effect", "unused classes are not listed");
+assert.equal(zoneSummary({ behavior: "incident", motion_incidents: false, object_classes: ["person", "cat", "dog"] }), "Motion: Detect · Objects: Report (person, cat, dog)");
 
 // The editor uses the switches and no longer shows Behavior or Exclude from EMA.
 const directory = dirname(fileURLToPath(import.meta.url));
