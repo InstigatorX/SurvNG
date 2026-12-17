@@ -2772,6 +2772,7 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
       confidence_threshold: null,
       behavior: "incident",
       exclude_from_ema: false,
+      motion_incidents: true,
       notifications_enabled: true,
       trigger: "bottom_center",
     }];
@@ -2967,7 +2968,7 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
               <div className="zone-fields">
                 <label className="zone-field-name">Name<input value={selectedZone.name || ""} onChange={(event) => replaceZone(selectedIndex, { name: event.target.value })} /></label>
                 <label className="zone-field-color">Color<input className="zone-color-input" type="color" value={selectedZone.color || "#22c55e"} onChange={(event) => replaceZone(selectedIndex, { color: event.target.value })} /></label>
-                <label className="zone-field-motion" title="Count: validated motion here can make a motion incident when no object qualifies (with Incident eligibility set to Zones, only in zones that count objects). Ignore: motion here never validates, triggers EMA or makes a motion incident; objects here still follow Objects.">Motion<select value={selectedSwitches.motion} onChange={(event) => replaceZone(selectedIndex, zoneSwitchPatch({ motion: event.target.value }))}>{ZONE_MOTION_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+                <label className="zone-field-motion" title="Count: validated motion here can make a motion incident when no object qualifies (with Incident eligibility set to Zones, only in zones that count objects). Detect only: motion here still triggers detection and helps find objects, but never makes a motion incident by itself; use it where motion is noisy, like a lawn in wind or snow. Ignore: motion here never validates, triggers EMA or makes a motion incident, so objects here are found only through motion elsewhere; use it for a spot that should never trigger, like a pulsing light. Objects here always follow Objects.">Motion<select value={selectedSwitches.motion} onChange={(event) => replaceZone(selectedIndex, zoneSwitchPatch({ motion: event.target.value }))}>{ZONE_MOTION_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
                 <label className="zone-field-objects" title="Count: the chosen classes here can make an object incident. Ignore: they never do, but their movement can still count as motion. No effect: the zone does not affect objects (they follow the rest of the frame).">Objects<select value={selectedSwitches.objects} onChange={(event) => replaceZone(selectedIndex, zoneSwitchPatch({ objects: event.target.value }))}>{ZONE_OBJECT_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
                 <div className="zone-class-field">
                   <span>Object Classes</span>

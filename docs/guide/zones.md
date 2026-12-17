@@ -11,10 +11,11 @@ Each zone has two switches:
 | Switch | Choice | What it does |
 | --- | --- | --- |
 | **Motion** | **Count** | Movement here can become a motion incident when no object explains it |
-| | **Ignore** | SurvNG's own motion analysis ignores movement here, and it never becomes a motion incident (see [Motion & detection](motion-detection.md)). Use it for a flag, a tree or a road at the edge of the picture. |
+| | **Detect only** | Movement here still makes SurvNG look for objects, but never becomes a motion incident by itself. Use it where movement is too noisy to matter alone, like a lawn in wind or snow. |
+| | **Ignore** | SurvNG's own motion analysis ignores movement here, and it never becomes a motion incident (see [Motion & detection](motion-detection.md)). Objects here are only found through movement elsewhere. Use it for a flag, a tree, a pulsing light or a road at the edge of the picture. |
 | **Objects** | **Count** | Objects here can become object incidents |
 | | **Ignore** | Objects here never become object incidents, but their movement can still count as motion |
-| | **No effect** | The zone does nothing for objects. Use it with **Motion** set to **Ignore**. |
+| | **No effect** | The zone does nothing for objects: they're judged as if it weren't there. Use it for a zone that exists only for its **Motion** switch. |
 
 An incident is an object incident when an object counts, otherwise a motion incident when motion counts. See [Object and motion incidents](../detection-settings.md#object-and-motion-incidents) for every combination.
 
@@ -45,9 +46,10 @@ Scroll or use the zoom buttons to place corners precisely.
 
 - Porch: a zone over the porch floor that counts objects, with **Object Classes** set to `person`.
 - Driveway: a zone that counts objects over your driveway only, not the street beyond it.
-- Waving tree: a zone over the tree with **Motion** set to **Ignore** and **Objects** set to **No effect**.
+- Waving tree or pulsing garden light: a zone over it with **Motion** set to **Ignore** and **Objects** set to **No effect**.
+- Lawn that moves in wind or snow: **Motion** set to **Detect only** and **Objects** set to **Count** for `person`, `cat` and `dog`.
 - Neighbour's parked cars: a zone over their drive with **Objects** set to **Ignore** and **Object Classes** set to `car`.
-- Pets on the lawn: **Objects** set to **Ignore** for `cat` and `dog`. Add **Motion** set to **Ignore** too if a pet's movement should not make a motion incident either.
+- Pets on the lawn: **Objects** set to **Ignore** for `cat` and `dog`. Set **Motion** to **Detect only** too if a pet's movement should not make a motion incident either; people there are still found.
 
 ## Tips
 
