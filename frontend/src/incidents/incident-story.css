@@ -223,6 +223,21 @@
 @media (max-width: 760px) {
   .story-frame-hud { grid-template-columns: minmax(0, 1fr); }
   .story-frame-tools { grid-row: 1; }
+  /* Playback controls join the HUD grid above the video, so they do not cover it:
+     back, play and forward beside the tools, then mute, the position and the stream. */
+  .story-frame-hud.with-playback { grid-template-columns: repeat(3, var(--hud-control-height)) minmax(0, 1fr) auto; }
+  .story-frame-hud.with-playback :is(.story-frame-playback, .incident-recording-controls) { display: contents; }
+  .story-frame-hud.with-playback .story-frame-tools { grid-row: 1; grid-column: 4 / -1; }
+  .story-frame-hud.with-playback .story-frame-chips { grid-row: 3; grid-column: 1 / -1; }
+  .story-frame-playback .incident-recording-controls > button:nth-of-type(-n+3) { grid-row: 1; }
+  .story-frame-playback .incident-recording-controls > button:nth-of-type(4) { grid-row: 2; grid-column: 1; }
+  .story-frame-playback .incident-recording-controls input[type="range"] { grid-row: 2; grid-column: 2 / 5; align-self: center; width: 100%; height: var(--hud-control-height); margin: 0; pointer-events: auto; }
+  .story-frame-playback .incident-recording-source { grid-row: 2; grid-column: 5; margin: 0; gap: 3px; }
+  .story-frame-playback .incident-recording-controls button { width: var(--hud-control-height); border: 1px solid rgba(255,255,255,.25); border-radius: 4px; background: rgba(3, 4, 5, .86); color: #f3f4f6; pointer-events: auto; }
+  .story-frame-playback .incident-recording-source button { width: auto; padding: 0 8px; font-size: var(--text-xs); font-weight: 600; }
+  .story-frame-playback .incident-recording-source button[aria-pressed="true"] { border-color: #8dbcf5; color: #b8d4f4; background: #152739; }
+  /* The chip below already shows the playhead time. */
+  .story-frame-playback .incident-recording-controls time { display: none; }
   .story-frame { aspect-ratio: auto; max-height: none; grid-template-rows: auto clamp(180px, 32dvh, 360px); }
   .story-frame-tools :is(.incident-analysis-modes button, [aria-label="Show zones"], [aria-label="Hide zones"], [aria-label="Download snapshot"]) { width: var(--hud-control-height); padding: 0; }
   .story-frame-tools :is(.incident-analysis-modes button, [aria-label="Show zones"], [aria-label="Hide zones"], [aria-label="Download snapshot"]) > span { display: none; }
@@ -241,8 +256,10 @@
 .story-technical dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 16px; margin: 0; }
 .story-technical dt { color: var(--muted); font-size: var(--text-xs); }
 .story-technical dd { margin: 0; font-weight: 600; }
-.story-frame-image { transform-origin: center; }
-.story-frame-image.zoomed { cursor: grab; }
+/* The page's own pinch and double-tap zoom would fight the picture's; one
+   finger still scrolls the page until the picture is zoomed. */
+.story-frame-image { transform-origin: center; touch-action: pan-x pan-y; }
+.story-frame-image.zoomed { cursor: grab; touch-action: none; }
 .story-frame-image.zoomed:active { cursor: grabbing; }
 .story-observation-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .story-observation-picker select { max-width: 100%; min-height: 36px; }

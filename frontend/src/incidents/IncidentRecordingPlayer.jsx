@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, X } from "lucide-react";
 import {
   isRecordingCompatibilityError,
@@ -121,6 +122,8 @@ export function IncidentRecordingPlayer({
   // Optional: the camera's settings. A fisheye or panorama camera's video is
   // flattened while it plays without analysis drawn over it.
   camera = null,
+  // Optional: an element to render the playback controls in instead of over the video.
+  controlsContainer = null,
 }) {
   const videoRef = useRef(null);
   const [selectedSource, setSelectedSource] = useState(() => source || preferredStreamSource());
@@ -441,6 +444,39 @@ export function IncidentRecordingPlayer({
   const showTracks = analysisMode === "tracks" && trackingEvent?.object_tracking;
   const showAnalysis = analysisMode === "ai" || analysisMode === "depth";
 
+  const controls = (
+    <div className="incident-recording-controls">
+      <button type="button" onClick={() => scrubTo(playhead - 10)} aria-label="Back 10 seconds"><SkipBack size={16} /></button>
+      <button type="button" className="primary" onClick={togglePlayback} aria-label={playing ? "Pause recording" : "Play recording"}>
+        {playing ? <Pause size={16} /> : <Play size={16} fill="currentColor" />}
+      </button>
+      <button type="button" onClick={() => scrubTo(playhead + 10)} aria-label="Forward 10 seconds"><SkipForward size={16} /></button>
+      <button type="button" onClick={() => setMuted((current) => !current)} aria-label={muted ? "Unmute recording" : "Mute recording"} aria-pressed={muted}>
+        {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+      </button>
+      <input
+        type="range"
+        min={startEpoch}
+        max={safeEnd}
+        step="0.1"
+        value={Math.max(startEpoch, Math.min(safeEnd, playhead))}
+        aria-label="Incident recording position"
+        onPointerDown={() => { scrubbingRef.current = true; }}
+        onPointerUp={() => { scrubbingRef.current = false; }}
+        onChange={(event) => scrubTo(event.target.value)}
+      />
+      <time>{formatTimeOnly(playhead, timeZone)}</time>
+      <div className="incident-recording-source" role="group" aria-label="Recording stream">
+        {["main", "live"].map(value => (
+          <button key={value} type="button" aria-pressed={(loaded?.source || selectedSource) === value}
+            onClick={() => { if ((loaded?.source || selectedSource) !== value) selectSource(value); }}>
+            {value === "main" ? "Main" : "Sub"}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
   return (
     <div
       className="incident-recording-player incident-video-layer"
@@ -526,36 +562,7 @@ export function IncidentRecordingPlayer({
       {loading ? <div className="incident-video-status preparing">Loading recording…</div> : null}
       {error ? <div className="incident-video-status">{error}</div> : null}
       {startNeedsPlay && !playing && !error ? <div className="incident-video-status needs-play">Press play to start</div> : null}
-      <div className="incident-recording-controls">
-        <button type="button" onClick={() => scrubTo(playhead - 10)} aria-label="Back 10 seconds"><SkipBack size={16} /></button>
-        <button type="button" className="primary" onClick={togglePlayback} aria-label={playing ? "Pause recording" : "Play recording"}>
-          {playing ? <Pause size={16} /> : <Play size={16} fill="currentColor" />}
-        </button>
-        <button type="button" onClick={() => scrubTo(playhead + 10)} aria-label="Forward 10 seconds"><SkipForward size={16} /></button>
-        <button type="button" onClick={() => setMuted((current) => !current)} aria-label={muted ? "Unmute recording" : "Mute recording"} aria-pressed={muted}>
-          {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
-        </button>
-        <input
-          type="range"
-          min={startEpoch}
-          max={safeEnd}
-          step="0.1"
-          value={Math.max(startEpoch, Math.min(safeEnd, playhead))}
-          aria-label="Incident recording position"
-          onPointerDown={() => { scrubbingRef.current = true; }}
-          onPointerUp={() => { scrubbingRef.current = false; }}
-          onChange={(event) => scrubTo(event.target.value)}
-        />
-        <time>{formatTimeOnly(playhead, timeZone)}</time>
-        <div className="incident-recording-source" role="group" aria-label="Recording stream">
-          {["main", "live"].map(value => (
-            <button key={value} type="button" aria-pressed={(loaded?.source || selectedSource) === value}
-              onClick={() => { if ((loaded?.source || selectedSource) !== value) selectSource(value); }}>
-              {value === "main" ? "Main" : "Sub"}
-            </button>
-          ))}
-        </div>
-      </div>
+      {controlsContainer ? createPortal(controls, controlsContainer) : controls}
       {onClose ? <button type="button" className="incident-recording-close" onClick={onClose} aria-label="Close playback"><X size={18} /></button> : null}
     </div>
   );

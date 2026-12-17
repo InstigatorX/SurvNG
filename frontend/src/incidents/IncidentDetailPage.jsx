@@ -19,6 +19,7 @@ import { IncidentAiReview } from "./IncidentAiReview.jsx";
 import { IncidentSections } from "./IncidentSections.jsx";
 import { IncidentTechnicalDetails } from "./IncidentTechnicalDetails.jsx";
 import { usePictureZoom } from "./usePictureZoom.js";
+import { useViewportQuery } from "../shared/hooks.js";
 import { ZoneLayer, drawableZones } from "../shared/evidence.jsx";
 import { depthReplayConfigured, replayModeAvailability, segmentReplayTracking } from "../objectTrackReplay.mjs";
 import { visualSearchObjects } from "../visualSearch.mjs";
@@ -106,7 +107,7 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
     {onCover ? <button type="button" onClick={onCover}>Original Incident</button> : null}</div>;
   const zoomed = zoom.scale > 1;
   return <div ref={pictureRef} className={`story-frame-image${zoomed ? " zoomed" : ""}`} {...handlers}
-    title={zoomed ? "Drag to pan. Double-click to reset zoom." : "Scroll to zoom."}
+    title={zoomed ? "Drag to pan. Double-click or double-tap to reset zoom." : "Scroll or pinch to zoom."}
     style={{ aspectRatio: `${width} / ${height}`, "--frame-w": width, "--frame-h": height, ...(zoomed ? { transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` } : {}) }}>
     <StillImage key={still.src} still={still} label={label}
       onLoad={(event) => {
@@ -265,6 +266,9 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const [selectedId, setSelectedId] = useState(null);
   const [expandedSection, setExpandedSection] = useState("ai-review");
   const [cursor, setCursor] = useState(null);
+  // On phones the playback controls move into the HUD row above the video, out of the picture.
+  const compactFrame = useViewportQuery("(max-width: 760px)");
+  const [playbackControlsSlot, setPlaybackControlsSlot] = useState(null);
   const [playback, setPlayback] = useState(null);
   const [notice, setNotice] = useState(null);
   const [queue, setQueue] = useState(null);
@@ -805,13 +809,15 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
               {playback && segment ? <IncidentRecordingPlayer key={playback.key} cameraId={segment.cameraId} startEpoch={segment.start} endEpoch={segment.end}
                 initialEpoch={playback.initialEpoch} timeZone={zone} autoPlay onPlayhead={setCursor} onVideoFrame={onVideoFrame} onEnded={playbackEnded} onClose={stopPlayback}
                 analysisMode={replayMode} depthLayer={depthLayer} trackingEvent={replayTracking} onAnalysisStats={setAnalysisStats}
+                controlsContainer={compactFrame ? playbackControlsSlot : null}
                 onUnavailable={() => { if (playback.index + 1 < playback.segments.length) playbackEnded(true); }}
                 camera={(appConfig?.cameras || []).find((camera) => camera.id === segment.cameraId) || null} />
                 : <StillFrame still={still} anchor={anchor} boxes={boxes} selectedId={focusId} legacyBoxes={legacyBoxes}
                   label={`${selectedFrame?.frameLabel || "Incident"} at ${cameraName(frameCamera)}`} cameraId={String(frameCamera || "")} onCover={!isCover ? () => selectObject(null) : null}
                   zones={zonesVisible ? frameZones : null} onBoxSelect={findSimilarFromBox} onImageSize={setImageSize} />}
               </div>
-              <div className="story-frame-hud">
+              <div className={`story-frame-hud${playback && compactFrame ? " with-playback" : ""}`}>
+                {playback && compactFrame ? <div ref={setPlaybackControlsSlot} className="story-frame-playback" /> : null}
                 <div className="story-frame-chips">
                   <span className="story-frame-chip strong">{cameraName(frameCamera)}</span>
                   <span className="story-frame-chip"><time dateTime={Number.isFinite(shownEpoch) ? new Date(shownEpoch * 1000).toISOString() : undefined}>{formatTimeOnly(shownEpoch, zone)}</time> · {playback ? (selected ? `Following ${objectName(selected)}` : "Playing incident") : mode}</span>
