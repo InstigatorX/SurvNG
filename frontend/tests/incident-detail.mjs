@@ -975,13 +975,20 @@ async function onDemandStartChecks() {
   await page.close();
 }
 
+// Measured once the phone layout's playback drawer has finished sliding.
+async function settledTransitions(page) {
+  await page.waitForFunction(() => document.getAnimations().every((animation) => !(animation instanceof CSSTransition)));
+}
+
 async function checkHudGeometry(frame) {
-  const { bounds, tools, media, controls } = await frame.evaluate((element) => {
+  await settledTransitions(frame.page());
+  const { bounds, tools, media, drawer, controls } = await frame.evaluate((element) => {
     const buttons = element.querySelectorAll(".story-frame-tools :is(button, a), .story-technical > summary, .incident-recording-controls button, .incident-recording-close, .fisheye-view-controls button");
     return {
       bounds: element.getBoundingClientRect().toJSON(),
       tools: element.querySelector(".story-frame-tools").getBoundingClientRect().toJSON(),
       media: element.querySelector(".story-frame-media").getBoundingClientRect().toJSON(),
+      drawer: element.querySelector(".story-frame-drawer.open")?.getBoundingClientRect().toJSON() || null,
       controls: Array.from(buttons, (button) => ({
         label: button.getAttribute("aria-label") || button.textContent.trim(),
         ...button.getBoundingClientRect().toJSON(),
@@ -995,8 +1002,17 @@ async function checkHudGeometry(frame) {
     assert.ok(media.height >= 180, "wrapped mobile controls leave space for the still image and playback");
   }
   const info = controls.find((control) => control.label === "Technical details");
-  assert.ok(Math.abs(bounds.right - info.right - 9) <= 1 && Math.abs(bounds.bottom - info.bottom - 9) <= 1,
-    "technical details sits at the lower-right HUD inset");
+  if (drawer?.height) {
+    // Phone playback: the controls slide out under the video; technical details stays on the video.
+    assert.ok(Math.abs(bounds.right - info.right - 9) <= 1 && Math.abs(drawer.top - info.bottom - 8) <= 1,
+      "technical details sits at the video's lower-right inset, above the playback drawer");
+    assert.ok(controls.some((control) => control.label === "Pause recording" || control.label === "Play recording") 
+      && controls.filter((control) => /recording|10 seconds/.test(control.label)).every((control) => control.top >= drawer.top),
+      "playback controls are in the drawer under the video");
+  } else {
+    assert.ok(Math.abs(bounds.right - info.right - 9) <= 1 && Math.abs(bounds.bottom - info.bottom - 9) <= 1,
+      "technical details sits at the lower-right HUD inset");
+  }
   for (const [index, control] of controls.entries()) {
     assert.equal(control.height, controls[0].height, `${control.label} has the same height as ${controls[0].label}`);
     assert.ok(control.left >= bounds.left && control.right <= bounds.right
@@ -1096,15 +1112,32 @@ async function viewerToolsChecks(width) {
       await technical.getByRole("progressbar", { name: "Tracking analysis coverage" }).waitFor();
       assert.match(await technical.innerText(), /analyzed through .* 1 stored track · 2 FPS/);
       await technical.locator("summary").click();
+      const phone = width <= 760;
+      // The video and the camera/time chips above it, which must not move on a phone.
+      const mediaTop = async () => {
+        await settledTransitions(page);
+        return frame.evaluate((element) => [".story-frame-media", ".story-frame-chip"]
+          .map((selector) => Math.round(element.querySelector(selector).getBoundingClientRect().top)).join(","));
+      };
+      const stillTop = phone ? await mediaTop() : null;
       await play.click();
       await page.locator('.story-frame .incident-recording-player[data-analysis-mode="tracks"]').waitFor();
-      await page.locator(".story-frame-chip", { hasText: "Tracks" }).waitFor();
+      if (phone) assert.equal(await mediaTop(), stillTop, "the video stays put when the playback drawer slides out");
+      // On a phone the pressed mode button shows the mode; the chip would wrap a new line.
+      await page.locator(".story-frame-chip", { hasText: "Tracks" }).waitFor({ state: phone ? "attached" : "visible" });
+      if (phone) assert.equal(await tracks.getAttribute("aria-pressed"), "true");
       await depth.click();
       await checkHudGeometry(frame);
       await modes.getByRole("button", { name: "Clean" }).click();
       await frame.locator('.incident-recording-player[data-analysis-mode="clean"]').waitFor();
       await checkHudGeometry(frame);
+      if (phone) assert.equal(await mediaTop(), stillTop, "the video does not move when playback starts on a phone");
       await frame.getByRole("button", { name: "Close playback" }).click();
+      if (phone) {
+        await frame.locator(".story-frame-image").waitFor();
+        assert.equal(await mediaTop(), stillTop, "the video does not move when playback stops on a phone");
+        assert.equal(await frame.locator(".story-frame-drawer").evaluate((element) => element.getBoundingClientRect().height), 0, "the drawer closes");
+      }
       await page.reload();
       await picture.waitFor();
       await page.waitForTimeout(300);
