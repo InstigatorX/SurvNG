@@ -1,6 +1,7 @@
 """The zone rules table: what motion and objects make, zone by zone.
 
-Each zone has two switches: whether motion counts (``exclude_from_ema``) and
+Each zone has two switches: whether motion counts (count; detect only, which
+is ``motion_incidents`` false; or ignore, which is ``exclude_from_ema``) and
 whether objects count (``behavior``: incident counts, ignore does not). An
 incident is an object incident when a qualifying object exists, otherwise a
 motion incident when validated motion lands where motion counts, otherwise
@@ -33,9 +34,11 @@ def placed(y2):
     return motion_notice([0.2, y2 - 0.1, 0.4, y2])
 
 
-def motion_zone(name, behavior, y0, y1, *, ignore_motion, classes=None):
+def motion_zone(name, behavior, y0, y1, *, ignore_motion, classes=None, detect_only=False):
     item = zone(name, behavior, y0, y1, classes=classes)
     item["exclude_from_ema"] = ignore_motion
+    if detect_only:
+        item["motion_incidents"] = False
     return item
 
 
@@ -101,6 +104,58 @@ def test_ignore_motion_zone_motion_alone_makes_nothing():
 
 def test_ignore_motion_zone_object_found_by_other_motion_is_an_object_incident():
     assert kind_of(evaluate_scene_establishment(moving("person", 90), policy=IGNORE_MOTION_YARD, notice=placed(0.9))) == "object"
+
+
+# Detect only: motion there helps find objects but opens no motion incident.
+
+DETECT_ONLY_GRASS = policy(
+    motion_zone("Grass", "incident", 0.5, 1, ignore_motion=False, classes=["person"], detect_only=True),
+    motion_zone("Road", "incident", 0, 0.5, ignore_motion=False), require=True,
+)
+
+
+def test_detect_only_zone_motion_alone_makes_nothing():
+    decision = evaluate_scene_establishment(bare(), policy=DETECT_ONLY_GRASS, notice=placed(0.9))
+    assert kind_of(decision) is None
+    assert decision["reason"] == "ignored_zone"
+
+
+def test_detect_only_zone_listed_object_found_by_its_own_motion_is_an_object_incident():
+    decision = evaluate_scene_establishment(moving("person", 90), policy=DETECT_ONLY_GRASS, notice=placed(0.9))
+    assert kind_of(decision) == "object"
+    assert decision["supporting_observation_ids"]
+
+
+def test_detect_only_zone_unlisted_object_makes_nothing():
+    assert kind_of(evaluate_scene_establishment(moving("car", 90), policy=DETECT_ONLY_GRASS, notice=placed(0.9))) is None
+
+
+def test_motion_beside_a_detect_only_zone_still_counts():
+    assert kind_of(evaluate_scene_establishment(bare(), policy=DETECT_ONLY_GRASS, notice=placed(0.4))) == "motion"
+
+
+def test_overlapping_detect_only_wins_for_motion_only():
+    # A "No effect" Detect only patch over a light inside an Incident zone.
+    lit = policy(motion_zone("Light", "none", 0.5, 1, ignore_motion=False, detect_only=True),
+                 motion_zone("Yard", "incident", 0, 1, ignore_motion=False), require=True)
+    assert kind_of(evaluate_scene_establishment(bare(), policy=lit, notice=placed(0.9))) is None
+    assert kind_of(evaluate_scene_establishment(moving("person", 90), policy=lit, notice=placed(0.9))) == "object"
+    assert kind_of(evaluate_scene_establishment(bare(), policy=lit, notice=placed(0.4))) == "motion"
+
+
+def test_the_detect_only_switch_is_snapshotted_from_config():
+    from survng.app.config import CameraConfig, DetectionZone
+    from survng.app.scene_zone_admission import establishment_zone_policy, interpret_motion_region
+
+    square = [{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 1}, {"x": 0, "y": 1}]
+    camera = CameraConfig(id="yard", name="Yard", stream_url="rtsp://example.invalid/main",
+                          zones=[DetectionZone(name="Grass", points=square, motion_incidents=False)])
+    snapshot = establishment_zone_policy(camera)
+    assert snapshot["zones"][0]["motion_incidents"] is False
+    assert interpret_motion_region([0.2, 0.5, 0.4, 0.9], snapshot)["reason"] == "motion_detect_only_zone"
+    # A snapshot taken before the switch existed counts motion as before.
+    del snapshot["zones"][0]["motion_incidents"]
+    assert interpret_motion_region([0.2, 0.5, 0.4, 0.9], snapshot)["reason"] == "incident_zone"
 
 
 # Ignore motion & objects: nothing in it counts, except objects it does not list.

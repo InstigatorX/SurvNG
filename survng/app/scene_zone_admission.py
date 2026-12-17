@@ -163,8 +163,9 @@ def establishment_zone_policy(
     """Snapshot the geometry used to admit activity, without alert settings.
 
     ``notifications_enabled`` is omitted on purpose. Each zone carries its two
-    switches: ``behavior`` (whether objects count) and ``exclude_from_ema``
-    (whether motion counts), plus its own confidence threshold, so an object
+    switches: ``behavior`` (whether objects count) and its motion switch
+    (``exclude_from_ema`` and ``motion_incidents``: count, detect only or
+    ignore), plus its own confidence threshold, so an object
     meets the same threshold here as at detection. The detector acceptance
     threshold is included when the caller has one, so a later replay does not
     borrow whatever threshold is configured then. A snapshot recorded without
@@ -183,6 +184,7 @@ def establishment_zone_policy(
             "min_depth_m": zone.min_depth_m,
             "max_depth_m": zone.max_depth_m,
             "exclude_from_ema": bool(zone.exclude_from_ema),
+            "motion_incidents": bool(zone.motion_incidents),
             "confidence_threshold": zone.confidence_threshold,
         })
     policy = {
@@ -217,6 +219,7 @@ def _camera_from_policy(policy: dict[str, Any]) -> CameraConfig:
             min_depth_m=raw.get("min_depth_m"),
             max_depth_m=raw.get("max_depth_m"),
             exclude_from_ema=_snapshot_ignores_motion(raw),
+            motion_incidents=raw.get("motion_incidents") is not False,
             confidence_threshold=_zone_threshold(raw.get("confidence_threshold")),
         ))
     return CameraConfig(
@@ -482,11 +485,14 @@ def interpret_motion_region(region, policy: dict[str, Any] | None) -> dict[str, 
     """Spatial zone result for one normalized motion region with no label.
 
     The region's bottom centre is tested like a detection's foot point. Each
-    zone has two switches: whether motion counts (``exclude_from_ema``) and
-    whether objects count (``behavior``). Only the motion switch and the
-    incident-zone requirement decide motion:
+    zone has two switches: whether motion counts (count, detect only or
+    ignore) and whether objects count (``behavior``). Only the motion switch
+    and the incident-zone requirement decide motion:
 
-    - in a zone that ignores motion: ignored, whatever else covers the spot;
+    - in a zone that ignores motion (``exclude_from_ema``): ignored, whatever
+      else covers the spot;
+    - in a Detect only zone (``motion_incidents`` false): it helped find
+      objects, but opens no motion incident, whatever else covers the spot;
     - in an incident zone (whatever classes it lists): counts;
     - elsewhere, including Ignore-objects zones: counts unless the camera
       requires an incident zone.
@@ -512,6 +518,8 @@ def interpret_motion_region(region, policy: dict[str, Any] | None) -> dict[str, 
     behaviors = [zone.behavior for zone in matches]
     if any(zone.exclude_from_ema for zone in matches):
         reason, eligible = "motion_ignored_zone", False
+    elif any(not zone.motion_incidents for zone in matches):
+        reason, eligible = "motion_detect_only_zone", False
     elif "incident" in behaviors:
         reason, eligible = "incident_zone", True
     elif bool(policy.get("require_incident_zone")) and any(zone.behavior == "incident" for zone in zones):
@@ -629,7 +637,7 @@ def _motion_region_rejection(located: dict[str, Any] | None) -> str | None:
     if not located or not located["alignment_reliable"] or not located["regions"]:
         return None
     reasons = {item["reason"] for item in located["regions"]}
-    if reasons <= {"ignored_zone", "motion_ignored_zone"}:
+    if reasons <= {"ignored_zone", "motion_ignored_zone", "motion_detect_only_zone"}:
         return "ignored_zone"
     if reasons == {"outside_incident_zone"}:
         return "outside_incident_zone"

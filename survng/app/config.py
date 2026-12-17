@@ -148,6 +148,9 @@ class DetectionZone(BaseModel):
     max_depth_m: float | None = Field(default=None, ge=0.01, le=500.0)
     behavior: Literal["incident", "ignore", "none"] = "incident"
     exclude_from_ema: bool = False
+    # False is "Detect only": motion here still feeds motion analysis and helps
+    # find objects, but never opens a motion incident by itself.
+    motion_incidents: bool = True
     notifications_enabled: bool = True
     trigger: Literal["bottom_center"] = "bottom_center"
 
