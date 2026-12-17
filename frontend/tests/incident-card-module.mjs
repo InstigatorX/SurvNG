@@ -41,15 +41,14 @@ assert.match(incidentCard, /import \{ RelatedAppearanceIncidents \} from "\.\/Re
 const relatedViews = readFileSync(join(directory, "../src/incidents/IncidentSections.jsx"), "utf8");
 assert.match(incidentPage, /<ReplayAnalysisControls /);
 assert.match(incidentPage, /<IncidentSections /);
-assert.match(relatedViews, /<RelatedAppearanceIncidents /);
-// The cross-camera trace, technical details, snapshot download and Ask
-// assistant moved to the incident page; the unmounted inspector no longer has them.
-const crossCameraTrace = readFileSync(join(directory, "../src/incidents/CrossCameraTrace.jsx"), "utf8");
+// The page shows related incidents and the cross-camera trace as one trail.
+assert.doesNotMatch(relatedViews, /RelatedAppearanceIncidents|CrossCameraTracePanel/);
+assert.match(relatedViews, /<IncidentTrail /);
+// Technical details, snapshot download and Ask assistant moved to the
+// incident page; the unmounted inspector no longer has them.
 const technicalDetails = readFileSync(join(directory, "../src/incidents/IncidentTechnicalDetails.jsx"), "utf8");
-assert.match(crossCameraTrace, /export function CrossCameraTracePanel\(/);
 assert.match(technicalDetails, /export function IncidentTechnicalDetails\(/);
 assert.doesNotMatch(incidentCard, /CrossCameraTracePanel|incident-technical-details|eventSnapshotDownloadUrl|onAskAssistant|incident-ask-assistant/);
-assert.match(relatedViews, /<CrossCameraTracePanel /);
 assert.match(incidentPage, /<IncidentTechnicalDetails /);
 assert.match(incidentPage, /eventSnapshotDownloadUrl\(snapshotEvent\)/);
 assert.doesNotMatch(incidentPage, /onAskAssistant/);

@@ -71,8 +71,8 @@ async function legacyChecks(width) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.getByText("No object detections for this frame.").waitFor();
   assert.ok(await page.getByRole("button", { name: "Previous" }).isDisabled());
-  await page.getByText("Evidence images (4)").click();
-  const frames = page.locator(".incident-detail-frame");
+  await page.locator(".story-sections").getByRole("button", { name: "Trail", exact: true }).click();
+  const frames = page.locator(".incident-detail-frame:not(.incident-trail-candidate)");
   assert.equal(await frames.count(), 4);
   await frames.nth(1).click();
   const mainFrame = page.getByRole("region", { name: "Incident evidence" });
@@ -102,7 +102,7 @@ async function legacyChecks(width) {
   await page.getByRole("button", { name: "Close playback" }).click();
   status = 503;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await page.getByRole("alert").waitFor();
+  await page.locator(".incident-detail-notice[role=alert]").waitFor();
   assert.ok(await heading.isVisible());
   status = 200;
   detail.notification.state = "complete";
@@ -265,7 +265,7 @@ async function storyChecks(width) {
   await reviewToggle.press("Enter");
   await page.getByText(savedReview.summary).waitFor();
   const sections = page.locator(".story-sections");
-  assert.deepEqual(await sections.locator("button[aria-expanded]").allTextContents(), ["Sightings (3)", "Cross camera", "Matches", "Evidence images (4)"]);
+  assert.deepEqual(await sections.locator("button[aria-expanded]").allTextContents(), ["Sightings (3)", "Trail"]);
   assert.equal(await sections.locator('button[aria-expanded="true"]').count(), 0);
   if (width === 1440) {
     const toggle = sightingsToggle(page);
@@ -756,9 +756,10 @@ async function reviewLayoutChecks() {
     const spaceBelow = 1440 - (section.y + section.height);
     assert.ok(spaceBelow >= 0 && spaceBelow <= 48, `collapsed evidence controls should leave at most 48 px of bottom space, got ${spaceBelow}`);
     const before = await page.locator(".story-frame").boundingBox();
-    await page.getByText(/Evidence images \(/).click();
+    const trailToggle = page.locator(".story-sections").getByRole("button", { name: "Trail", exact: true });
+    await trailToggle.click();
     assert.equal((await page.locator(".story-frame").boundingBox()).height, before.height, "expanding evidence should keep the player height");
-    await page.getByText(/Evidence images \(/).click();
+    await trailToggle.click();
   }
   await checkTallViewport();
   incident.speech = { segments: 1, windows: [{ camera_id: incident.camera_id, start_at: incident.start_at, end_at: incident.end_at }] };
@@ -1165,36 +1166,36 @@ async function viewerToolsChecks(width) {
     await page.mouse.dblclick(box.x + box.width * .85, box.y + box.height * .3);
     await page.waitForFunction(() => !document.querySelector(".story-frame-image.zoomed"));
 
-    const evidenceToggle = page.locator(".story-sections").getByRole("button", { name: /^Evidence images/ });
-    await evidenceToggle.click();
-    const evidenceImage = page.locator(".incident-detail-frame img").first();
+    // One Trail section holds the incident's frames and the linked sightings on
+    // other cameras; both searches load only when it is expanded.
+    const related = page.locator(".story-sections");
+    const trail = related.getByRole("button", { name: "Trail", exact: true });
+    assert.equal(relatedRequests.length + traceRequests.length, 0, "the trail is fetched only when expanded");
+    await trail.click();
+    assert.equal(await trail.getAttribute("aria-expanded"), "true");
+    const evidenceImage = page.locator(".incident-detail-frame:not(.incident-trail-candidate) img").first();
     await evidenceImage.scrollIntoViewIfNeeded();
     const evidenceSize = await evidenceImage.boundingBox();
     async function checkThumbnailSize(image) {
       await image.scrollIntoViewIfNeeded();
       await image.evaluate((img) => img.decode());
       const size = await image.boundingBox();
-      const gridWidth = await image.evaluate((img) => img.closest(".incident-related-grid").clientWidth);
-      const expectedWidth = Math.min(evidenceSize.width, gridWidth - 2);
-      assert.ok(Math.abs(size.width - expectedWidth) <= 2 && Math.abs(size.height - size.width * 10 / 16) <= 1,
-        `related thumbnail ${size.width} × ${size.height} fits the ${gridWidth} px pane and the ${evidenceSize.width} px evidence size`);
+      assert.ok(Math.abs(size.width - evidenceSize.width) <= 2 && Math.abs(size.height - size.width * 10 / 16) <= 1,
+        `linked thumbnail ${size.width} × ${size.height} matches the ${evidenceSize.width} px evidence size`);
     }
-
-    // Both related lists load on expansion, and each shares the pane with Sightings.
-    const related = page.locator(".story-sections");
-    const best = related.getByRole("button", { name: "Matches", exact: true });
-    const across = related.getByRole("button", { name: "Cross camera", exact: true });
-    assert.equal(relatedRequests.length, 0, "matches are fetched only when expanded");
-    await best.click();
-    assert.equal(await evidenceToggle.getAttribute("aria-expanded"), "false");
-    assert.equal(await best.getAttribute("aria-expanded"), "true");
-    assert.equal(await across.getAttribute("aria-expanded"), "false");
-    const tiles = related.locator(".incident-related .incident-related-grid button");
+    const tiles = related.locator(".incident-trail-candidate");
     await tiles.first().waitFor();
+    // Both searches name event 931: it is listed once, with the stronger grade.
     assert.equal(await tiles.count(), 2);
+    assert.equal(relatedRequests.length, 1);
+    assert.equal(traceRequests.length, 1);
+    assert.deepEqual(await related.locator(".incident-trail-group h3").allTextContents(), ["This incident", "Meanwhile on other cameras"]);
     await checkThumbnailSize(tiles.first().locator("img"));
-    assert.equal(await tiles.first().innerText(), "");
-    assert.match(await tiles.first().getAttribute("aria-label"), /Front Door.*Appearance match/);
+    assert.match(await tiles.first().innerText(), withData ? /Front Door · During this incident[\s\S]*Appearance 80%/ : /Front Door · During this incident[\s\S]*Appearance/);
+    assert.match(await tiles.first().getAttribute("aria-label"), /Front Door.*Appearance/);
+    assert.equal(new URL(await tiles.first().locator("img").getAttribute("src"), origin).pathname, "/survng/api/events/931/thumbnail.jpg");
+    if (withData) assert.equal(await related.getByRole("alert").count(), 0);
+    else await related.getByRole("alert").filter({ hasText: "Cross-camera trace is busy" }).waitFor();
     await tiles.first().click();
     const relatedImage = frame.locator('.story-frame-image img[src*="/events/931/thumbnail.jpg"]:visible');
     await relatedImage.waitFor();
@@ -1255,39 +1256,23 @@ async function viewerToolsChecks(width) {
       await asideSettled(page);
     }
 
-    assert.equal(traceRequests.length, 0, "the trace loads only when Cross camera is expanded");
-    await across.click();
-    assert.equal(await across.getAttribute("aria-expanded"), "true");
-    assert.equal(await best.getAttribute("aria-expanded"), "false");
-    await tiles.first().waitFor({ state: "detached" });
     if (withData) {
-      const match = related.getByRole("button", { name: /Front Door/ });
-      const image = match.locator("img");
-      await image.scrollIntoViewIfNeeded();
-      await image.evaluate((img) => img.decode());
-      await checkThumbnailSize(image);
-      assert.equal(new URL(await image.getAttribute("src"), origin).pathname, "/survng/api/events/931/thumbnail.jpg");
-      assert.equal(await match.innerText(), "");
-      assert.match(await match.getAttribute("aria-label"), /Visually similar 80%/);
-      await match.click();
+      // Selecting a sighting leaves the trail and puts the incident picture back.
+      assert.equal(await trail.getAttribute("aria-expanded"), "false", "Find similar opened Sightings instead");
+      await trail.click();
+      await tiles.first().click();
       await relatedImage.waitFor();
-      assert.equal(await match.getAttribute("aria-pressed"), "true");
-      assert.equal(await page.getByRole("dialog").count(), 0);
       await sightingsToggle(page).click();
-      assert.equal(await across.getAttribute("aria-expanded"), "false");
+      assert.equal(await trail.getAttribute("aria-expanded"), "false");
       await page.locator(".story-card", { hasText: "Person" }).click();
       await page.getByRole("complementary", { name: "Selected sighting" }).waitFor();
       await relatedImage.waitFor({ state: "detached" });
       await sightingsToggle(page).click();
       assert.equal(await related.locator('.story-section-header button[aria-expanded="true"]').count(), 0, "the open section can be collapsed");
       await page.getByRole("button", { name: "Clear selection" }).click();
-    } else {
-      await related.getByRole("alert").filter({ hasText: "Cross-camera trace is busy" }).waitFor();
+      await trail.click();
     }
-    assert.equal(traceRequests.length, 1);
-    await best.click();
     await tiles.first().waitFor();
-    assert.equal(await related.getByRole("alert").count(), 0);
     assert.equal(await related.locator('.story-section-header button[aria-expanded="true"]').count(), 1);
 
     // Measured once nothing is moving.

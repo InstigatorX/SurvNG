@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { mergeTrailCandidates, trailGroups, trailPlacement } from "../src/incidentTrail.mjs";
+
+const at = (seconds) => new Date(Date.UTC(2026, 9, 4, 12, 0, seconds)).toISOString();
+const epoch = (seconds) => Date.UTC(2026, 9, 4, 12, 0, seconds) / 1000;
+
+// The same event from both sources is one entry with the strongest grade.
+const candidates = mergeTrailCandidates({
+  anchorEventId: 1,
+  incidentEventIds: [1, 2],
+  trace: { matches: [
+    { event_id: 10, camera_id: "gate", start_at: at(-60), match_strength: "appearance_similarity", appearance_similarity: 0.8 },
+    { event_id: 11, camera_id: "yard", start_at: at(200), match_strength: "confirmed_identity" },
+    { event_id: 12, camera_id: "yard", start_at: at(30), match_strength: "context_candidate" },
+    { event_id: 2, camera_id: "door", start_at: at(5), match_strength: "confirmed_identity" },
+    { event_id: 15, camera_id: "side", start_at: at(-20), match_strength: "possible_identity" },
+  ] },
+  related: { matches: [
+    { event_id: 10, camera_id: "gate", created_at: at(-58), relation_type: "appearance_route", route_name: "Gate to door", similarity: 0.87, visually_similar: true, sequence_delta_seconds: 58 },
+    { event_id: 11, camera_id: "yard", created_at: at(200), relation_type: "expected_route", sequence_delta_seconds: 200 },
+    { event_id: 13, camera_id: "garage", created_at: at(400), relation_type: "sequence_candidate", sequence_delta_seconds: 400 },
+    { event_id: 14, camera_id: "garage", created_at: at(500), similarity: 0.9, visually_similar: false },
+    { event_id: 1, camera_id: "door", created_at: at(0), visually_similar: true, similarity: 1 },
+  ] },
+});
+assert.deepEqual(candidates.map((entry) => entry.eventId), [10, 15, 12, 11, 13]);
+const byId = new Map(candidates.map((entry) => [entry.eventId, entry]));
+assert.deepEqual(
+  { grade: byId.get(10).grade, label: byId.get(10).gradeLabel, strong: byId.get(10).strong, route: byId.get(10).routeName, epoch: byId.get(10).epoch },
+  { grade: "appearance_route", label: "Appearance 87% · expected route", strong: true, route: "Gate to door", epoch: epoch(-60) },
+);
+assert.equal(byId.get(11).gradeLabel, "Confirmed face", "a face link outranks a route-only link");
+assert.equal(byId.get(12).gradeLabel, "Same class nearby");
+assert.equal(byId.get(12).strong, false);
+assert.equal(byId.get(13).gradeLabel, "Nearby in time");
+assert.equal(byId.get(15).strong, false, "a possible face is not a link");
+
+// An appearance link gains a route the other source found.
+const [upgraded] = mergeTrailCandidates({
+  anchorEventId: 1,
+  trace: { matches: [{ event_id: 20, camera_id: "gate", start_at: at(-10), match_strength: "appearance_similarity", appearance_similarity: 0.7 }] },
+  related: { matches: [{ event_id: 20, camera_id: "gate", created_at: at(-10), relation_type: "expected_route", route_name: "Gate to door" }] },
+});
+assert.equal(upgraded.gradeLabel, "Appearance 70% · expected route");
+assert.deepEqual(mergeTrailCandidates({ anchorEventId: 1, trace: null, related: null }), []);
+
+assert.deepEqual(trailPlacement(epoch(-60), epoch(0), epoch(90)), { group: "before", offset: "60 s before" });
+assert.deepEqual(trailPlacement(epoch(30), epoch(0), epoch(90)), { group: "during", offset: "During this incident" });
+assert.deepEqual(trailPlacement(epoch(90 + 600), epoch(0), epoch(90)), { group: "after", offset: "10 min after" });
+assert.deepEqual(trailPlacement(epoch(90 + 7200), epoch(0), epoch(90)), { group: "after", offset: "2 h after" });
+assert.deepEqual(trailPlacement(null, epoch(0), epoch(90)), { group: "unplaced", offset: "" });
+
+const frames = [{ src: "a" }, { src: "b" }];
+const groups = trailGroups({ candidates, frames, startEpoch: epoch(0), endEpoch: epoch(90) });
+assert.deepEqual(groups.map((group) => [group.key, group.items.length]), [["before", 1], ["incident", 2], ["after", 1]]);
+assert.equal(groups[0].items[0].offset, "60 s before");
+const all = trailGroups({ candidates, frames, startEpoch: epoch(0), endEpoch: epoch(90), showPossible: true });
+assert.deepEqual(all.map((group) => [group.key, group.items.length]), [["before", 2], ["incident", 2], ["during", 1], ["after", 2]]);
+assert.deepEqual(trailGroups({ candidates: [], frames: [], startEpoch: epoch(0), endEpoch: epoch(90) }), []);
+
+console.log("incident trail tests passed");

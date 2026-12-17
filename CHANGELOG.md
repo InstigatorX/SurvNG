@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **One Trail on the incident page.** **Cross camera**, **Matches** and
+  **Evidence images** are now a single **Trail** section in time order:
+  sightings that may be the same subject before the incident, the incident's
+  own images, and sightings during and after it. A sighting both searches
+  found is listed once. Each one names its camera, how long before or after
+  the incident it was, and how it is linked (face, appearance score, expected
+  route). Weaker leads stay behind **Show possible connections**. On a phone
+  each entry is one compact row.
 - **HomeKit runs on Node.js 24 or 26.** It previously needed exactly 24.
   Servers and encoders already on 24 keep working. A new native install and
   a new encoder get Node.js 26. The setting is now named **Node.js

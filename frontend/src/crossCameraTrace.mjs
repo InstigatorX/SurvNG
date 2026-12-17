@@ -10,27 +10,3 @@ export function crossCameraTracePath(anchorEventId, params = {}) {
   const query = search.toString();
   return `/api/incidents/by-event/${eventId}/cross-camera-trace${query ? `?${query}` : ""}`;
 }
-
-const MATCH_STRENGTH_LABELS = {
-  confirmed_identity: "Confirmed face",
-  automatic_identity: "Automatic face match",
-  possible_identity: "Possible face",
-  appearance_similarity: "Visually similar appearance",
-  context_candidate: "Nearby matching class",
-};
-
-export function crossCameraMatchLabel(match) {
-  const strength = String(match?.match_strength || "");
-  if (strength === "appearance_similarity") {
-    const similarity = Number(match?.appearance_similarity);
-    return Number.isFinite(similarity)
-      ? `Visually similar ${Math.round(similarity * 100)}%`
-      : MATCH_STRENGTH_LABELS.appearance_similarity;
-  }
-  return MATCH_STRENGTH_LABELS[strength] || "Possible connection";
-}
-
-export function crossCameraMatchCameraLabel(match, cameraNameById) {
-  const cameraId = String(match?.camera_id || "");
-  return cameraNameById?.get?.(cameraId) || cameraId || "Unknown camera";
-}

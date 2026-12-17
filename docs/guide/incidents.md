@@ -67,7 +67,17 @@ The page title says what happened, for example "Car arrives, person walks to Fro
 
 Under **Observed objects**, **People** shows each named person with up to three face thumbnails from different moments, ordered by time. Hover, focus, or tap a thumbnail for a larger view and its capture time. Select a name to find more incidents featuring that person or to open the People page. When the incident contains speech, open **Speech** just above **Sightings** to read the transcript. It starts collapsed and shares the same one-section-at-a-time behavior. Open the [AI assistant](assistant.md) at the bottom right to choose a question about this incident or ask your own.
 
-Beside the picture (below it on phones), **Sightings**, **Cross camera**, **Matches**, and **Evidence images** start collapsed. Opening one closes the others. **Cross camera** shows possible matches on other cameras in time order. **Matches** ranks events by appearance, timing, and expected camera routes. Select a related incident or an evidence image to show it in the main picture. Choose **Original Incident** to restore the incident picture.
+Beside the picture (below it on phones), **Sightings** and **Trail** start collapsed. Opening one closes the other.
+
+**Trail** puts everything about the incident's subjects in time order:
+
+- **Before** and **After** list sightings on any camera that may be the same subject, with how long before or after the incident each one was.
+- **This incident** holds the incident's own evidence images.
+- **Meanwhile on other cameras** lists possible sightings while the incident was under way.
+
+Each sighting elsewhere says how it is linked: a confirmed or automatic face match, a similar appearance with its score, or a similar appearance on an expected camera route. Weaker leads, such as a possible face, an expected route alone, or the same kind of object nearby, stay hidden until you choose **Show possible connections**. A link is a lead, not proof that it is the same person or vehicle.
+
+Select any entry to show it in the main picture. Choose **Original Incident** to restore the incident picture. On a phone each entry is one row, with its picture beside the text.
 
 ### Fixing mistakes
 
