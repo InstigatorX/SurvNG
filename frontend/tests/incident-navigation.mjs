@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { incidentClassOptions, pruneIncidentClassFilter } from "../src/incidentNavigation.mjs";
-import { PICTURE_ZOOM_RESET, clampPictureZoom, zoomPictureAt, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentEvidenceTimeline, incidentImageRenderRect, incidentIndexForEvent, incidentMosaicEvents, incidentMosaicPage, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentTrackingFrameSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident, showIncidentCardAnnotations } from "../src/incidentNavigation.mjs";
+import { PICTURE_ZOOM_RESET, clampPictureZoom, pinchPictureZoom, zoomPictureAt, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentEvidenceTimeline, incidentImageRenderRect, incidentIndexForEvent, incidentMosaicEvents, incidentMosaicPage, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentTrackingFrameSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident, showIncidentCardAnnotations } from "../src/incidentNavigation.mjs";
 
 const incidents = [
   { id: 100, events: [{ id: 101 }, { id: 102 }] },
@@ -360,6 +360,11 @@ assert.ok(zoomedIn.scale > 1 && zoomedIn.scale < 1.3, "one wheel step zooms in a
 assert.ok(Math.abs(zoomedIn.x - (100 - 100 * zoomedIn.scale)) < 1e-9, "the point under the pointer stays put");
 assert.deepEqual(zoomPictureAt(zoomedIn, 10000, 0, 0), PICTURE_ZOOM_RESET, "zooming out past 1x resets");
 assert.equal(zoomPictureAt({ scale: 6, x: 0, y: 0 }, -120, 0, 0).scale, 6, "6x is the limit");
+const pinched = pinchPictureZoom(PICTURE_ZOOM_RESET, 100, 200, { x: 50, y: -20 }, { x: 50, y: -20 });
+assert.deepEqual(pinched, { scale: 2, x: -50, y: 20 }, "a pinch keeps the point between the fingers in place");
+assert.deepEqual(pinchPictureZoom(pinched, 100, 100, { x: 0, y: 0 }, { x: 30, y: 10 }), { scale: 2, x: -20, y: 30 }, "moving both fingers pans");
+assert.deepEqual(pinchPictureZoom(pinched, 200, 50, { x: 0, y: 0 }, { x: 0, y: 0 }), PICTURE_ZOOM_RESET, "pinching in past 1x resets");
+assert.equal(pinchPictureZoom(pinched, 10, 1000, { x: 0, y: 0 }, { x: 0, y: 0 }).scale, 6, "pinch stops at 6x");
 
 // Class filter: the day's classes, narrowed to the chosen objects' classifiers.
 const CLASSIFIERS = [
