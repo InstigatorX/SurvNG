@@ -18,7 +18,7 @@ async function main(): Promise<void> {
     ffmpeg: { type: 'string', default: 'ffmpeg' }, prepare: { type: 'boolean', default: false },
     'allow-synthetic-encoding': { type: 'boolean', default: false },
   } });
-  if (process.versions.node.split('.')[0] !== '24') throw new Error('Node.js 24 required');
+  if (!['24', '26'].includes(process.versions.node.split('.')[0])) throw new Error('Node.js 24 or 26 required');
   const state = values['state-dir'];
   if (!state || !isAbsolute(state)) throw new Error('--state-dir must be an absolute private directory');
   if (!values['allow-synthetic-encoding']) throw new Error('synthetic CPU encoding requires --allow-synthetic-encoding');

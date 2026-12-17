@@ -187,9 +187,9 @@ try {
   assert.equal(await page.getByRole("button", { name: "Add encoder" }).isDisabled(), true);
   workerBuildJob = { state: "building", error: null };
   await page.getByRole("status").filter({ hasText: "Rebuilding it now" }).waitFor();
-  workerBuildJob = { state: "failed", error: "Node.js 24 was not found" };
+  workerBuildJob = { state: "failed", error: "Node.js 24 or 26 was not found" };
   await page.getByRole("alert").filter({ hasText: "The rebuild failed" }).waitFor();
-  await page.getByText("Node.js 24 was not found").waitFor();
+  await page.getByText("Node.js 24 or 26 was not found").waitFor();
   rejectRebuild = true;
   await page.getByRole("button", { name: "Retry build" }).click();
   await page.getByRole("alert").filter({ hasText: "Rebuild could not start" }).waitFor();

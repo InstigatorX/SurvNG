@@ -21,7 +21,7 @@ jobs:
         run: python scripts/check-requirements-lock.py
       - uses: actions/setup-node@v7.1.0
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Runner diagnostics
@@ -197,7 +197,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       # Node.js 22 is the oldest version the install guide accepts for
-      # building the web interface; the other jobs use 24.
+      # building the web interface; the main job uses 26.
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: "22"
@@ -236,10 +236,15 @@ jobs:
 
   homekit-worker:
     # Builds the HomeKit worker the way an install does (pinned HAP-NodeJS
-    # source, locked packages, Node 24) and runs its tests, including the ones
-    # that encode and decode real media with FFmpeg.
+    # source, locked packages) and runs its tests, including the ones that
+    # encode and decode real media with FFmpeg, on each Node.js version the
+    # worker accepts.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["24", "26"]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-python@v7.1.0
@@ -247,7 +252,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-node@v7.1.0
         with:
-          node-version: "24"
+          node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: homekit-worker/package-lock.json
       # The frontend-browser job saves this cache; this job only reads it.

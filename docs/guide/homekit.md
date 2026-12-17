@@ -6,7 +6,7 @@ HomeKit lets you add SurvNG cameras to the Apple Home app, so you can watch them
 
 - An Apple Home with a home hub (an Apple TV or HomePod). To record in Apple Home, you also need an iCloud+ plan that includes HomeKit Secure Video.
 - Apple devices on the same home network as the SurvNG server.
-- The HomeKit add-on for SurvNG, which needs Node.js 24 on the server. **Admin → HomeKit** tells you if anything is missing.
+- The HomeKit add-on for SurvNG, which needs Node.js 24 or 26 on the server. **Admin → HomeKit** tells you if anything is missing.
 - Preferably an Intel processor with Quick Sync (QSV) video encoding. Without it, each camera can use slower software encoding instead.
 
 ## Turn on HomeKit
@@ -14,7 +14,7 @@ HomeKit lets you add SurvNG cameras to the Apple Home app, so you can watch them
 1. Open **Admin → HomeKit**.
 2. Check **Enable HomeKit**.
 3. Enter the **Server LAN IPv4 address**: the address your Apple devices use to reach SurvNG, for example `192.168.1.10`.
-4. If the server's normal Node.js is not version 24, enter the full path of a Node.js 24 program in **Node.js 24 executable**.
+4. If the server's normal Node.js is not version 24 or 26, enter the full path of one that is in **Node.js executable**.
 5. Click **Save changes**.
 
 If the page says the HomeKit worker needs building, click **Rebuild worker** (or **Retry build** after a failure) and wait for it to finish.

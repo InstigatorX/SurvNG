@@ -62,15 +62,15 @@ sudo apt-get install -y \
   ffmpeg pkg-config build-essential \
   libgl1 libglib2.0-0 libgomp1
 
-curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+curl -fsSL https://deb.nodesource.com/setup_26.x | sudo -E bash -
 sudo apt-get install -y nodejs
 python3 --version
 node --version
 ffmpeg -version | head -1
 ```
 
-Python must be 3.12 or newer. Node.js 24 also covers the optional
-[HomeKit](docs/guide/homekit.md) worker, which needs exactly that version.
+Python must be 3.12 or newer. The optional
+[HomeKit](docs/guide/homekit.md) worker needs Node.js 24 or 26.
 
 ## 3. Create the SurvNG user and directories
 

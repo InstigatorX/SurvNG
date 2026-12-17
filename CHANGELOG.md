@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **HomeKit runs on Node.js 24 or 26.** It previously needed exactly 24.
+  Servers and encoders already on 24 keep working. A new native install and
+  a new encoder get Node.js 26. The setting is now named **Node.js
+  executable**.
 - **Zoom into incident recordings from any camera.** While an incident
   plays, in the incident preview or on the incident page, scroll or pinch
   over the video to zoom, drag to move around and double-click or use

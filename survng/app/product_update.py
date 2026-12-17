@@ -845,7 +845,7 @@ class ProductUpdateService:
         command = [sys.executable, "-m", "survng.app.homekit_build", "--root", str(worker), "--if-present"]
         try:
             node = self._homekit_node_path()
-        except Exception:  # Configuration is optional here; the builder still finds Node 24.
+        except Exception:  # Configuration is optional here; the builder still finds Node.js.
             LOGGER.warning("HomeKit Node.js path is unavailable for the update build", exc_info=True)
             node = None
         if node:

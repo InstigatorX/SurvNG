@@ -247,6 +247,11 @@ def _hap_package_current(root: Path) -> bool:
     return base64.b64encode(actual).decode() == expected
 
 
+# Node.js release lines the worker is built and tested on.
+SUPPORTED_NODE_MAJORS = ("24", "26")
+NODE_REQUIREMENT = "Node.js 24 or 26"
+
+
 def _node_major(node: str) -> str | None:
     try:
         completed = subprocess.run([node, "-p", "process.versions.node.split('.')[0]"],
@@ -257,7 +262,7 @@ def _node_major(node: str) -> str | None:
 
 
 def resolve_node(root: Path, requested: str | None = None) -> str:
-    """Pick a Node.js 24 executable: explicit, environment, previous build, then PATH."""
+    """Pick a supported Node.js executable: explicit, environment, previous build, then PATH."""
     previous = (read_manifest(root) or {}).get("node")
     candidates = [requested, os.environ.get("SURVNG_HOMEKIT_NODE"),
         previous if isinstance(previous, str) else None, shutil.which("node")]
@@ -266,11 +271,11 @@ def resolve_node(root: Path, requested: str | None = None) -> str:
         if not candidate:
             continue
         path = shutil.which(candidate) or candidate
-        if _node_major(path) == "24":
+        if _node_major(path) in SUPPORTED_NODE_MAJORS:
             return str(Path(path).resolve())
         if candidate == explicit:
-            raise BuildError(f"{candidate} is not Node.js 24")
-    raise BuildError("Node.js 24 was not found; pass --node or set SURVNG_HOMEKIT_NODE")
+            raise BuildError(f"{candidate} is not {NODE_REQUIREMENT}")
+    raise BuildError(f"{NODE_REQUIREMENT} was not found; pass --node or set SURVNG_HOMEKIT_NODE")
 
 
 Runner = Callable[..., subprocess.CompletedProcess]
@@ -378,7 +383,7 @@ def build(root: Path = WORKER_ROOT, *, node: str | None = None, force: bool = Fa
         npm = Path(executable).parent / "npm"
         npm_command = str(npm) if npm.is_file() else shutil.which("npm")
         if npm_command is None:
-            raise BuildError("npm was not found next to Node.js 24 or on PATH")
+            raise BuildError("npm was not found next to Node.js or on PATH")
         env = dict(os.environ, PATH=f"{Path(executable).parent}{os.pathsep}{os.environ.get('PATH', '')}")
         staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=root))
         try:
@@ -529,7 +534,7 @@ class AutoBuilder:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, default=WORKER_ROOT)
-    parser.add_argument("--node", help="Node.js 24 executable")
+    parser.add_argument("--node", help=f"{NODE_REQUIREMENT} executable")
     parser.add_argument("--force", action="store_true", help="rebuild even when current")
     parser.add_argument("--if-present", action="store_true",
         help="skip when the worker has never been built in this checkout")

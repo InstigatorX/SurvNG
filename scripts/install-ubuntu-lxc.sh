@@ -131,15 +131,15 @@ if [[ -z "$PYTHON_BIN" ]]; then
 fi
 log "Using $($PYTHON_BIN -c 'import sys; print(sys.version.split()[0])') ($PYTHON_BIN)"
 
-# The web interface build needs Node.js 22.12 or newer. Node.js 24 also covers
-# the optional HomeKit worker.
+# The web interface build needs Node.js 22.12 or newer. The optional HomeKit
+# worker needs Node.js 24 or 26.
 node_is_new_enough() {
   command -v node >/dev/null 2>&1 \
     && node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 12) ? 0 : 1)'
 }
 if ! node_is_new_enough; then
-  log "Installing Node.js 24"
-  curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+  log "Installing Node.js 26"
+  curl -fsSL https://deb.nodesource.com/setup_26.x | bash -
   apt-get install -y nodejs
 fi
 node_is_new_enough || die "Node.js 22.12 or newer is required"

@@ -19,7 +19,7 @@ The camera name is **SurvNG HKSV3 Lab**.
 
 ## Build
 
-Requires Linux, Python 3.12+, Node.js **24**, npm, FFmpeg with `libx265`, `libopus`,
+Requires Linux, Python 3.12+, Node.js **24 or 26**, npm, FFmpeg with `libx265`, `libopus`,
 AAC and MJPEG encoders, and `ffprobe`. The existing SurvNG service need not stop.
 
 From this directory:
@@ -30,12 +30,12 @@ npm --prefix .releases/current test
 HKSV_MEDIA_TESTS=1 npm --prefix .releases/current test
 ```
 
-If the host has another Node version, use an isolated Node 24 runtime:
+If the host has another Node version, use an isolated Node 26 runtime:
 
 ```sh
-npm exec --yes --package=node@24 -- python3 scripts/bootstrap.py
-npm exec --yes --package=node@24 -- npm --prefix .releases/current test
-HKSV_MEDIA_TESTS=1 npm exec --yes --package=node@24 -- npm --prefix .releases/current test
+npm exec --yes --package=node@26 -- python3 scripts/bootstrap.py
+npm exec --yes --package=node@26 -- npm --prefix .releases/current test
+HKSV_MEDIA_TESTS=1 npm exec --yes --package=node@26 -- npm --prefix .releases/current test
 ```
 
 Bootstrap verifies the upstream archive SHA-256, installs upstream build tools
@@ -50,7 +50,7 @@ review and a lockfile update. Third-party notices are retained in `licenses/` an
 
 After building the pinned dependencies, open **Admin → HomeKit** under
 Integrations. Set the server's LAN IPv4 address and the service account's Node.js
-24 executable path. Enable the HomeKit service, select cameras, opt into software
+24 or 26 executable path. Enable the HomeKit service, select cameras, opt into software
 HEVC encoding, and save. The worker reports missing build/runtime/encoder
 requirements in the same panel.
 
@@ -153,7 +153,7 @@ node .releases/current/dist/src/lab.js \
 ```
 
 With an isolated Node runtime, prefix the command with
-`npm exec --yes --package=node@24 --`.
+`npm exec --yes --package=node@26 --`.
 
 The explicit encoding flag permits one-time generation of three short CPU-encoded
 test patterns. Subsequent runs reuse those fixtures. No camera credentials or
