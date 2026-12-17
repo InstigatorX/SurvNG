@@ -102,8 +102,10 @@ an incident meets them:
 | `passes` | Completed passes. A pass that raised is not counted. |
 | `detector_calls` | Object detector requests, including ones shed or preempted and retried. |
 | `detector_ms` | Wall time inside those requests, including waiting for inference capacity. |
-| `frames_decoded` | Recorded frames decoded. Live frames are not decoded here and count zero. |
-| `decode_processes` | Decoder launches: batch reads plus single-frame fallback reads. For `tracking` it is decode batches; each launches at least one probe and one decoder per recording file. |
+| `frames_decoded` | Recorded frames decoded. Live frames are not decoded here and count zero. For `tracking`, only frames from recordings that the session used. |
+| `memory_frames` | `tracking` only: frames taken from the in-memory frame history (640 px, about 13 s at 2 fps) instead of a recording. They cost no decoder; a camera whose tracking keeps up with the live edge is served mostly from memory. |
+| `decode_processes` | Decoder launches: batch reads plus single-frame fallback reads. For `tracking`, recording files opened by its frame reads; each runs one probe and one decoder. |
+| `frame_reads` | `tracking` only: frame reads asked of the provider, including empty ones. At the live edge the session asks again every 0.25 s until the next frame exists, so reads well above `frames_decoded + memory_frames` divided by `max_catchup_frames_per_tick` (default 8) mean polling. |
 | `decode_ms` | Wall time reading recorded frames. |
 | `elapsed_ms` | Wall time of the whole pass, including waits for recordings and retries. |
 
