@@ -1,36 +1,53 @@
 name: CI
 
 on:
+  # Pushes run CI on the release branches only. A commit on any other branch
+  # is tested through its pull request; with an unfiltered push trigger each
+  # such commit ran the whole workflow twice.
   push:
+    branches: ["v*"]
   pull_request:
+
+concurrency:
+  # A newer commit on a pull request replaces the run for the older one.
+  # Every push to a release branch keeps its own complete run.
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   tests:
+    # One job per group of test steps, so the groups run side by side. Each
+    # test step names its group in "if:"; a step without one would run in
+    # every group.
+    name: tests (${{ matrix.group }})
     # Node 24 actions require Actions Runner >= 2.327.1.
     #runs-on: [self-hosted, Linux, X64]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [focused, security, scene, motion-and-checks]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.txt
       - name: Check CI test assignment
+        if: matrix.group == 'motion-and-checks'
         run: python scripts/check-ci-test-coverage.py
       - name: Check requirements.lock matches requirements.txt
+        if: matrix.group == 'motion-and-checks'
         run: python scripts/check-requirements-lock.py
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: "26"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Runner diagnostics
-        run: |
-          whoami
-          hostname
-          pwd
-          python --version
-          node --version
       - name: Free runner disk space
         run: scripts/github-runner-cleanup.sh --publish
       - name: Install frontend dependencies
@@ -44,12 +61,16 @@ jobs:
           .venv/bin/pip install --require-hashes -r requirements.lock
           .venv/bin/pip install -r requirements-dev.txt
       - name: Lint Python (ruff)
+        if: matrix.group == 'motion-and-checks'
         run: .venv/bin/ruff check .
       - name: Type-check scoped Python modules (mypy)
+        if: matrix.group == 'motion-and-checks'
         run: .venv/bin/mypy
       - name: Run CI tooling tests
+        if: matrix.group == 'motion-and-checks'
         run: scripts/run-tests.sh tests/test_ci_test_coverage.py tests/test_requirements_lock.py
       - name: Run focused Python tests
+        if: matrix.group == 'focused'
         run: |
           scripts/run-tests.sh \
             tests/test_event_store.py \
@@ -74,19 +95,25 @@ jobs:
             tests/test_run_benchmarks.py \
             tests/test_config_reload.py
       - name: Run HomeKit regression tests
+        if: matrix.group == 'scene'
         run: scripts/run-tests.sh tests/test_homekit.py tests/test_homekit_nodes_review.py tests/test_homekit_build.py
       - name: Run face and identity regression tests
+        if: matrix.group == 'motion-and-checks'
         run: |
           scripts/run-tests.sh \
             tests/test_face*.py \
             tests/test_timeline_identity.py
       - name: Run local observability regression tests
+        if: matrix.group == 'motion-and-checks'
         run: scripts/run-tests.sh tests/test_local_observability.py tests/test_camera_status.py tests/test_local_observability_metrics.py tests/test_production_soak.py
       - name: Run speech detection regression tests
+        if: matrix.group == 'scene'
         run: scripts/run-tests.sh tests/test_speech.py tests/test_speech_conversation.py tests/test_speech_conversation_store.py tests/test_speech_incidents.py tests/test_mqtt.py
       - name: Run doorbell regression tests
+        if: matrix.group == 'motion-and-checks'
         run: scripts/run-tests.sh tests/test_doorbell_incidents.py
       - name: Run security and auth regression tests
+        if: matrix.group == 'security'
         run: |
           scripts/run-tests.sh \
             tests/test_bind_policy.py \
@@ -127,6 +154,7 @@ jobs:
             tests/test_calibration_followup_monitor.py \
             tests/test_retention_plan_queries.py
       - name: Run scene and evidence regression tests
+        if: matrix.group == 'scene'
         run: |
           scripts/run-tests.sh \
             tests/test_scene_incidents.py \
@@ -145,6 +173,7 @@ jobs:
             tests/test_scene_sample_refs.py \
             tests/test_object_classes*.py
       - name: Run motion subsystem regression tests
+        if: matrix.group == 'motion-and-checks'
         run: |
           scripts/run-tests.sh \
             tests/test_motion*.py \
@@ -168,6 +197,7 @@ jobs:
             tests/test_appearance_backfill.py \
             tests/test_model_evaluation.py
       - name: Run tracking evaluation regression tests
+        if: matrix.group == 'scene'
         run: |
           scripts/run-tests.sh \
             tests/test_tracking_candidate.py \
@@ -181,6 +211,7 @@ jobs:
             tests/test_tracking_frames.py \
             tests/test_tracking_limiter.py
       - name: Run frontend unit tests
+        if: matrix.group == 'motion-and-checks'
         run: node frontend/tests/run-tests.mjs unit
       - name: Post-job cleanup
         if: always()
@@ -204,12 +235,16 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       # FFmpeg's packages are kept between runs, so only packages that changed
-      # since the last run are downloaded.
+      # since the cache was saved are downloaded. The key changes once a week:
+      # a new cache is saved then, not on every run.
+      - name: Name this week's FFmpeg package cache
+        id: ffmpeg-cache
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
       - name: Restore FFmpeg package cache
         uses: actions/cache@v6.1.0
         with:
           path: ~/apt-archives
-          key: apt-ffmpeg-ubuntu-24.04-${{ github.run_id }}
+          key: apt-ffmpeg-ubuntu-24.04-${{ steps.ffmpeg-cache.outputs.week }}
           restore-keys: apt-ffmpeg-ubuntu-24.04-
       - name: Install FFmpeg
         run: |
@@ -231,8 +266,9 @@ jobs:
         run: npx playwright install chromium
       - name: Build frontend static assets
         run: npm --prefix frontend run build
+      # Three files at a time on the runner's four processors.
       - name: Run frontend browser tests
-        run: node frontend/tests/run-tests.mjs browser --offline
+        run: node frontend/tests/run-tests.mjs browser --offline --jobs=3
 
   homekit-worker:
     # Builds the HomeKit worker the way an install does (pinned HAP-NodeJS
@@ -260,7 +296,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ~/apt-archives
-          key: apt-ffmpeg-ubuntu-24.04-${{ github.run_id }}
+          key: apt-ffmpeg-ubuntu-24.04-read-only
           restore-keys: apt-ffmpeg-ubuntu-24.04-
       - name: Install FFmpeg
         run: |
