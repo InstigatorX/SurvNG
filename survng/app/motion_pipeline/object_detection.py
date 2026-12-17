@@ -14,6 +14,7 @@ from typing import Any, Callable, Protocol
 import cv2
 import numpy as np
 
+from ..analysis_cost import LEDGER as ANALYSIS_COST
 from ..evidence_work import (
     check_evidence_cancellation, evidence_cancelled,
     report_evidence_stage,
@@ -233,6 +234,8 @@ class RecordedDetectionResult:
     # indexed; the caller re-runs from ``resume_stage`` at ``resume_at``.
     resume_stage: int | None = None
     resume_at: float | None = None
+    # Detector requests this pass made, for cost reporting.
+    detector_calls: int = 0
 
     def __iter__(self):
         # Preserve the historical three-value provider contract for callers
@@ -667,6 +670,23 @@ class RecordedMotionObjectDetector:
         event_at: datetime,
         qualification: dict[str, Any] | None = None,
     ) -> RecordedDetectionResult:
+        result = self._detect_pass(event_at, qualification)
+        if qualification and qualification.get("scene_confirmation"):
+            stage = "confirmation"
+        elif qualification and qualification.get("scene_discovery"):
+            stage = "discovery"
+        elif qualification and qualification.get("cover_only"):
+            stage = "cover"
+        else:
+            stage = "refinement"
+        ANALYSIS_COST.record_sampling_pass(self.camera.id, stage, result.timings_ms, result.detector_calls)
+        return result
+
+    def _detect_pass(
+        self,
+        event_at: datetime,
+        qualification: dict[str, Any] | None = None,
+    ) -> RecordedDetectionResult:
         confirming_scene = bool(qualification and qualification.get("scene_confirmation"))
         if qualification and qualification.get("scene_discovery") and not confirming_scene:
             live = self._live_discovery_result(event_at)
@@ -856,6 +876,15 @@ class RecordedMotionObjectDetector:
         )
 
     def detect_initial(
+        self,
+        event_at: datetime,
+        evidence: dict[str, Any] | None = None,
+    ) -> RecordedDetectionResult:
+        result = self._detect_initial_pass(event_at, evidence)
+        ANALYSIS_COST.record_sampling_pass(self.camera.id, "live", result.timings_ms, result.detector_calls)
+        return result
+
+    def _detect_initial_pass(
         self,
         event_at: datetime,
         evidence: dict[str, Any] | None = None,
@@ -1898,7 +1927,9 @@ class RecordedMotionObjectDetector:
         review_image: dict[str, Any] | None = None,
         gallery: GalleryBatch | None = None,
     ) -> RecordedDetectionResult:
-        normalized = {key: round(max(0.0, value), 3) for key, value in timing.items()}
+        # A count for cost reporting, kept out of the stored phase timings.
+        detector_calls = int(timing.get("detector_calls", 0))
+        normalized = {key: round(max(0.0, value), 3) for key, value in timing.items() if key != "detector_calls"}
         normalized["workflow_ms"] = round(
             max(0.0, (time.monotonic() - workflow_started) * 1000.0),
             3,
@@ -1933,6 +1964,7 @@ class RecordedMotionObjectDetector:
             frame_timestamp_exact=frame_timestamp_exact,
             review_image=review_image,
             gallery=gallery,
+            detector_calls=detector_calls,
         )
 
     def _detect_objects(
@@ -1964,6 +1996,7 @@ class RecordedMotionObjectDetector:
         detector_ms = (time.monotonic() - detector_started) * 1000.0
         if timing is not None:
             timing["detector_request_ms"] += detector_ms
+            timing["detector_calls"] = timing.get("detector_calls", 0.0) + 1.0
         frame_height, frame_width = frame.shape[:2]
         for detected in objects:
             if isinstance(detected, dict) and detected.get("label"):

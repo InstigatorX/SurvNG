@@ -1,0 +1,108 @@
+"""Per-camera totals of what each incident analysis stage cost.
+
+Reporting only. Each stage adds what one of its passes already measured;
+nothing here times, decodes or infers anything. Totals are cumulative since
+the process started and are read by the local observability snapshot.
+"""
+from __future__ import annotations
+
+import math
+import threading
+from typing import Any, Mapping
+
+# In the order an incident meets them.
+STAGES = ("live", "discovery", "refinement", "confirmation", "cover", "tracking")
+FIELDS = (
+    "passes",
+    "detector_calls",
+    "detector_ms",
+    "frames_decoded",
+    "decode_processes",
+    "decode_ms",
+    "elapsed_ms",
+)
+MAX_CAMERAS = 256
+
+
+class AnalysisCostLedger:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._totals: dict[str, dict[str, dict[str, float]]] = {}
+        self._views: dict[str, int] = {}
+
+    def record(self, camera_id: str, stage: str, **amounts: float) -> None:
+        if stage not in STAGES:
+            raise ValueError(f"unknown analysis stage: {stage}")
+        camera_id = str(camera_id)
+        with self._lock:
+            camera = self._totals.get(camera_id)
+            if camera is None:
+                if len(self._totals) >= MAX_CAMERAS:
+                    return
+                camera = self._totals[camera_id] = {}
+            totals = camera.setdefault(stage, dict.fromkeys(FIELDS, 0.0))
+            totals["passes"] += 1.0
+            for name, amount in amounts.items():
+                if name not in FIELDS or name == "passes":
+                    raise ValueError(f"unknown analysis cost field: {name}")
+                try:
+                    amount = float(amount)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(amount) and amount > 0:
+                    totals[name] += amount
+
+    def record_view(self, camera_id: str) -> None:
+        """Count one new camera view of an incident, the unit these costs are spent on."""
+        camera_id = str(camera_id)
+        with self._lock:
+            if camera_id in self._views or len(self._views) < MAX_CAMERAS:
+                self._views[camera_id] = self._views.get(camera_id, 0) + 1
+
+    def views(self, camera_id: str) -> int:
+        with self._lock:
+            return self._views.get(str(camera_id), 0)
+
+    def record_sampling_pass(
+        self, camera_id: str, stage: str, timings_ms: Mapping[str, Any], detector_calls: int,
+    ) -> None:
+        """Add one live or recorded sampling pass from its own phase timings."""
+        self.record(
+            camera_id,
+            stage,
+            detector_calls=detector_calls,
+            detector_ms=timings_ms.get("detector_request_ms", 0.0),
+            frames_decoded=timings_ms.get("recording_samples_decoded", 0.0),
+            # Every sample the batch read missed is read again by a process of its own.
+            decode_processes=_amount(timings_ms.get("recording_batch_processes"))
+            + _amount(timings_ms.get("recording_fallback_samples")),
+            decode_ms=timings_ms.get("frame_decode_ms", 0.0),
+            elapsed_ms=timings_ms.get("workflow_ms", 0.0),
+        )
+
+    def snapshot(self, camera_id: str) -> dict[str, dict[str, int | float]]:
+        with self._lock:
+            camera = {stage: dict(totals) for stage, totals in self._totals.get(str(camera_id), {}).items()}
+        return {
+            stage: {
+                name: round(value, 3) if name.endswith("_ms") else int(value)
+                for name, value in camera.get(stage, dict.fromkeys(FIELDS, 0.0)).items()
+            }
+            for stage in STAGES
+        }
+
+    def reset(self) -> None:
+        with self._lock:
+            self._totals.clear()
+            self._views.clear()
+
+
+def _amount(value: object) -> float:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) and number > 0 else 0.0
+
+
+LEDGER = AnalysisCostLedger()
