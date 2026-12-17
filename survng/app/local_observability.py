@@ -394,6 +394,7 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
         "analysis_cost": {
             "incident_views": ANALYSIS_COST.views(str(raw.get("id") or "")),
             "stages": ANALYSIS_COST.snapshot(str(raw.get("id") or "")),
+            "live_vs_refinement": ANALYSIS_COST.live_comparison(str(raw.get("id") or "")),
         },
         "spatial_alignment": {
             "mode": str(alignment.get("mode") or "untrusted"),

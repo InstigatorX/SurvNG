@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Live check against recorded refinement in the status snapshot.** Each
+  camera's `analysis_cost.live_vs_refinement` counts, per completed recorded
+  refinement, what the notice's live check found (no verdict, nothing,
+  something) against what the refinement found (nothing, candidates, an
+  incident), to judge whether a live miss could skip refinement. Reporting only;
+  see [Measuring motion processing cost](docs/engineering/motion-cost-observability.md).
 - **Incident analysis cost in the status snapshot.** `./survngctl status` now
   reports, per camera, how many detector requests and recorded-frame decodes
   each analysis stage made (live check, discovery, refinement, confirmation,

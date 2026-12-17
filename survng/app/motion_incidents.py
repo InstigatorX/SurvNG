@@ -18,6 +18,7 @@ from typing import Any, Callable, Protocol
 
 import numpy as np
 
+from .analysis_cost import LEDGER as ANALYSIS_COST
 from .database_polling import database_polling_session
 from .durable_payload import durable_json_copy
 from .evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
@@ -163,6 +164,21 @@ def _outcome_from_payload(payload: dict[str, Any]) -> MotionDecisionOutcome:
             else None
         ),
     )
+
+
+def _live_comparison_outcome(job: "_RefinementJob") -> str | None:
+    """Classify the notice's live check from what its refinement job carries.
+
+    The job keeps the live outcome and a copy of the qualification the live
+    decision annotated; the refinement pass reads its own copy.
+    """
+    if job.initial_outcome.object_detected is None:
+        # No fresh live frame (unavailable, stale, invalid) or a failed request.
+        return "unavailable"
+    present = job.qualification.get("scene_evidence_present")
+    if not isinstance(present, bool):
+        return None
+    return "something" if present else "nothing"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1565,12 +1581,46 @@ class MotionIncidentService:
                 completed = True
                 with self._status_lock:
                     self._refinements_completed += 1
+                self._record_live_comparison(job, outcome)
             finally:
                 with self._status_lock:
                     self._active_refinement = None
                     if completed:
                         self._refinement_callbacks.pop(job_id, None)
                         self._refinement_progress.pop(job_id, None)
+
+    def _record_live_comparison(
+        self,
+        job: _RefinementJob,
+        outcome: MotionDecisionOutcome,
+    ) -> None:
+        """Reporting only: pair a completed job's live check with its refinement.
+
+        Runs after the job is durably complete, once per job. It reads what the
+        job already carries and at most one event row; it never changes the job,
+        the event or what is sent.
+        """
+        try:
+            refinement = self._refinement_comparison_outcome(outcome)
+        except Exception:
+            LOGGER.debug("refinement outcome unavailable for %s", self.camera_id, exc_info=True)
+            refinement = None
+        try:
+            ANALYSIS_COST.record_live_comparison(
+                self.camera_id, _live_comparison_outcome(job), refinement,
+            )
+        except Exception:
+            LOGGER.debug("live comparison not recorded for %s", self.camera_id, exc_info=True)
+
+    def _refinement_comparison_outcome(self, outcome: MotionDecisionOutcome) -> str | None:
+        if outcome.object_detected is not True:
+            return "nothing"
+        if outcome.event_id is None:
+            return "candidates"
+        in_incident = getattr(self.refinement_store, "event_in_scene_incident", None)
+        if not callable(in_incident):
+            return None
+        return "incident" if in_incident(int(outcome.event_id)) else "candidates"
 
     def _checkpoint_refinement_progress(
         self,

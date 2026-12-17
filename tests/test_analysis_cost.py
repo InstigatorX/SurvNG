@@ -226,3 +226,150 @@ def test_shareable_report_keeps_cost_and_drops_camera_identity():
     }
     assert report["totals"]["confirmation"]["detector_calls"] == 8
     assert shareable_report({})["cameras"] == []
+
+
+def test_live_comparison_counts_outcome_pairs_per_camera():
+    from survng.app.analysis_cost import LIVE_OUTCOMES, REFINEMENT_OUTCOMES
+
+    ledger = AnalysisCostLedger()
+    ledger.record_live_comparison("gate", "nothing", "incident")
+    ledger.record_live_comparison("gate", "nothing", "incident")
+    ledger.record_live_comparison("gate", "unavailable", "nothing")
+    ledger.record_live_comparison("gate", None, "candidates")
+    ledger.record_live_comparison("gate", "something", None)
+
+    table = ledger.live_comparison("gate")
+    assert list(table) == [*LIVE_OUTCOMES, "unclassified"]
+    assert all(list(table[live]) == list(REFINEMENT_OUTCOMES) for live in LIVE_OUTCOMES)
+    assert table["nothing"]["incident"] == 2
+    assert table["unavailable"]["nothing"] == 1
+    assert table["unclassified"] == 2
+    assert sum(table["something"].values()) == 0
+    assert ledger.live_comparison("yard")["nothing"]["incident"] == 0
+    with pytest.raises(ValueError):
+        ledger.record_live_comparison("gate", "stale", "nothing")
+    with pytest.raises(ValueError):
+        ledger.record_live_comparison("gate", "nothing", "joined")
+
+
+def _live_vs_refinement_service(tmp_path, live, refined_objects, **store_overrides):
+    """The real decision handler, event store and refinement worker, with fixed frames."""
+    from survng.app.motion_incidents import MotionIncidentService
+    from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
+
+    store = EventStore(tmp_path)
+    for name, value in store_overrides.items():
+        setattr(store, name, value)
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    refined = RecordedDetectionResult(
+        frame=frame, objects=refined_objects, recording_path="", timings_ms={},
+        frame_captured_at_epoch=time.time(), frame_source="recorded_main", frame_timestamp_exact=True,
+    )
+    handler = MotionDecisionHandler(
+        camera_id="gate",
+        events=store,
+        detection_provider=lambda _event_at, _qualification=None: refined,
+        initial_detection_provider=lambda _event_at, _qualification: live,
+        snapshot_writer=lambda _frame, _at: "",
+        object_serializer=json.dumps,
+    )
+    service = MotionIncidentService(
+        camera_id="gate", decision_processor=handler, tracking_enabled=lambda: False,
+        has_trackable_objects=lambda _objects: False, start_tracking=Mock(return_value=None),
+        prewarm_tracking=Mock(), image_reader=Mock(return_value=None), refinement_store=store,
+    )
+    return service
+
+
+def _run_notice(service, *, require_eligible_object=False):
+    stop = threading.Event()
+    service.start(stop)
+    try:
+        initial = service.process(
+            "camera/motion", "motion", datetime.now(timezone.utc),
+            {"accepted": True, "detection_intent_id": "intent-1"},
+            require_eligible_object=require_eligible_object,
+        )
+        deadline = time.monotonic() + 5.0
+        while service.status()["refinements_completed"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert service.status()["refinements_completed"] == 1
+    finally:
+        stop.set()
+        service.request_stop()
+        assert service.wait_stopped(5.0)
+    return initial
+
+
+def _person():
+    return {"label": "person", "confidence": 0.9, "incident_eligible": True,
+            "box": {"x1": 10, "y1": 10, "x2": 40, "y2": 90}}
+
+
+def _live(objects):
+    return RecordedDetectionResult(
+        frame=np.zeros((100, 100, 3), dtype=np.uint8), objects=objects, recording_path="", timings_ms={},
+        refinement_pending=True, frame_captured_at_epoch=time.time(), frame_source="live_fast_path",
+    )
+
+
+def test_live_miss_then_refinement_incident_is_counted(tmp_path):
+    service = _live_vs_refinement_service(tmp_path, _live([]), [_person()])
+    initial = _run_notice(service)
+
+    assert initial.object_detected is False
+    table = LEDGER.live_comparison("gate")
+    assert table["nothing"] == {"nothing": 0, "candidates": 0, "incident": 1}
+    assert table["unclassified"] == 0
+    assert LEDGER.views("gate") == 1
+
+
+def test_stale_live_frame_is_counted_as_unavailable(tmp_path):
+    stale = RecordedDetectionResult(
+        frame=None, objects=[{"status": "fast_frame_stale", "frame_source": "live_fast_path"}],
+        recording_path="", timings_ms={}, refinement_pending=True,
+    )
+    service = _live_vs_refinement_service(tmp_path, stale, [])
+    _run_notice(service, require_eligible_object=True)
+
+    table = LEDGER.live_comparison("gate")
+    assert table["unavailable"] == {"nothing": 1, "candidates": 0, "incident": 0}
+
+
+def test_refined_event_outside_an_incident_is_candidates(tmp_path):
+    service = _live_vs_refinement_service(
+        tmp_path, _live([_person()]), [_person()], event_in_scene_incident=lambda _event_id: False,
+    )
+    _run_notice(service)
+    assert LEDGER.live_comparison("gate")["something"] == {"nothing": 0, "candidates": 1, "incident": 0}
+
+
+def test_unreadable_incident_membership_is_unclassified_and_completes_the_job(tmp_path):
+    def broken(_event_id):
+        raise OSError("database is locked")
+
+    service = _live_vs_refinement_service(tmp_path, _live([]), [_person()], event_in_scene_incident=broken)
+    _run_notice(service)
+    table = LEDGER.live_comparison("gate")
+    assert table["unclassified"] == 1
+    assert sum(sum(table[live].values()) for live in ("unavailable", "nothing", "something")) == 0
+
+
+def test_status_snapshot_and_shareable_report_carry_the_comparison():
+    from survng.app.analysis_cost import shareable_report
+
+    LEDGER.record_live_comparison("front-door", "nothing", "incident")
+    LEDGER.record_live_comparison("back-yard", "nothing", "incident")
+    LEDGER.record_live_comparison("back-yard", "something", "candidates")
+    snapshot = _camera_snapshot({"id": "back-yard"})["analysis_cost"]["live_vs_refinement"]
+    assert snapshot["nothing"]["incident"] == 1
+    assert snapshot["something"]["candidates"] == 1
+
+    report = shareable_report({"cameras": [
+        _camera_snapshot({"id": camera, "name": camera}) for camera in ("front-door", "back-yard")
+    ]})
+    assert report["schema"] == 2
+    assert report["live_vs_refinement"]["nothing"]["incident"] == 2
+    assert report["live_vs_refinement"]["something"]["candidates"] == 1
+    assert report["cameras"][0]["live_vs_refinement"]["nothing"]["incident"] == 1
+    assert "front-door" not in json.dumps(report)

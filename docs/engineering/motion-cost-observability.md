@@ -123,3 +123,38 @@ and ids out:
 ```bash
 ./survngctl status --compact | scripts/analysis-cost-report.py > analysis-cost.json
 ```
+
+### Live check against recorded refinement
+
+`cameras[].analysis_cost.live_vs_refinement` measures whether a live check that
+found nothing could have spared the recorded refinement. It changes nothing:
+every notice is still refined as before.
+
+Each refinement job is counted once, when it is durably complete. The job
+carries its notice's live outcome and the qualification the live decision
+annotated, so the two results belong to the same notice by construction, also
+across a restart. Rows are the live check, columns the refinement:
+
+| Live row | Meaning |
+|---|---|
+| `unavailable` | The live check reached no verdict: no fresh live frame (unavailable, stale or of invalid provenance) or the detector request failed. |
+| `nothing` | The live frame was checked and the decision kept no labeled detection. |
+| `something` | The decision kept at least one labeled detection. The detector is asked at the candidate floor (`event_candidate_confidence_threshold`), so every one is at or above it. Zone, alert confidence and activity eligibility are not required; a car in an ignore zone counts. |
+
+| Refinement column | Meaning |
+|---|---|
+| `nothing` | The refinement kept no scene evidence for the notice. |
+| `candidates` | It kept scene evidence, but its event belongs to no incident when the job completes. |
+| `incident` | It kept scene evidence and its event belongs to an incident that the parked double-check has not withdrawn. |
+
+The number that decides whether a live miss can skip refinement is
+`nothing.incident`: incidents that only the recording found. When the live
+check finds something it may establish the incident itself, so `something.incident`
+includes incidents the refinement only joined. `unclassified` counts completed
+jobs whose outcome could not be read (a job from before this change, or the
+incident lookup failed); they are not guessed. Refinements that fail, and
+replays coalesced into an existing job, are not counted. Reading the outcome
+costs one indexed read of the refined event per completed job, in the
+refinement worker after completion; the status snapshot reads only memory.
+
+The shareable report carries the same table per camera and in total.

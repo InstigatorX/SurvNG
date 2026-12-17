@@ -1511,6 +1511,15 @@ class EventStoreSceneMixin:
                 incident_id=row[0]
             return self._scene_payload(conn,incident_id)
 
+    def event_in_scene_incident(self, event_id):
+        """Whether an event belongs to an incident that is not withdrawn; key lookups only."""
+        with self._connect() as conn:
+            return conn.execute(
+                "select 1 from scene_event_membership m join scene_episodes p on p.id=m.episode_id "
+                "join scene_incidents i on i.id=p.incident_id where m.event_id=? and i.state!='unconfirmed'",
+                (int(event_id),),
+            ).fetchone() is not None
+
     def scene_incident_version(self, incident_id):
         """Resolve the current scene revision without expanding its evidence."""
         with self._connect() as conn:
