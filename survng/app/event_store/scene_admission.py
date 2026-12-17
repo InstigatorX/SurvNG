@@ -18,6 +18,7 @@ from ..scene_identity import analysis_observation_ids, observation_identity
 from ..scene_zone_admission import (
     PARKED_DOUBLE_CHECK_WITHDRAWN,
     evaluate_scene_establishment,
+    incident_kind,
     resolve_provisional_support,
     withdrawn_provisional_result,
 )
@@ -443,15 +444,24 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 event_key=event_key,
                 observed_at_epoch=at,
             )
+        # A qualifying object found after motion established the event makes
+        # it an object incident, whatever the times of the two looks: motion
+        # is often placed before the recorded pass finds who moved.
+        kind_upgrade = bool(
+            assessment["status"] == "supported" and decision is not None and decision["verdict"] == "supported"
+            and incident_kind(str(assessment.get("reason") or ""), assessment) == "object"
+            and incident_kind(str(decision.get("reason") or ""), decision.get("evidence")) == "motion"
+        )
         newer_activity = assessment["status"] == "supported" and (
-            decision is None or decision["verdict"] != "supported" or (assessment.get("activity_epoch") or 0) > (decision.get("activity_epoch") or 0))
+            decision is None or decision["verdict"] != "supported" or kind_upgrade
+            or (assessment.get("activity_epoch") or 0) > (decision.get("activity_epoch") or 0))
         # A neighboring incident may arrive after this refinement. Preserve both
         # ends of overlapping confirmed sequences, keeping the latest activity's
         # supporting observations and the samples that establish the wider span.
         decision_samples = sample_ids
         earlier_start = False
         if (activity and not historical and decision and decision["verdict"] == "supported"
-                and assessment["status"] == "supported"
+                and assessment["status"] == "supported" and not kind_upgrade
                 and not self._held_provisional(decision) and not assessment.get("provisional")):
             old_start = decision["evidence"].get("start_epoch") or decision["activity_epoch"]
             new_start = assessment.get("start_epoch") or assessment["activity_epoch"]

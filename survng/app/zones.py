@@ -21,7 +21,9 @@ def zone_geometry_required(camera: CameraConfig, label: str, require_incident_zo
         required = require_incident_zone
     return any(
         zone.enabled and len(zone.points) >= 3 and (
-            (zone.behavior == "incident" and required)
+            # In full-frame mode an incident zone still decides its own
+            # classes: an unlisted object inside it is not admitted.
+            (zone.behavior == "incident" and (required or not _class_applies(zone, label)))
             or (zone.behavior == "ignore" and _class_applies(zone, label))
         )
         for zone in camera.zones

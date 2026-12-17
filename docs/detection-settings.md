@@ -52,7 +52,7 @@ Eligibility for each detected object:
 - An object in an **Ignore** zone whose classes match is never eligible.
 - With **Zones** (`require_incident_zone: true`) and at least one **Incident** zone on the camera, only objects inside a matching Incident zone are eligible, at the zone's confidence if set.
 - With **Zones + Full Frame** (`false`), objects anywhere are eligible at the label's confidence, and an Incident zone can also admit objects at its own lower confidence.
-- An Incident zone that lists classes decides what counts inside it in both modes: a car in a person-only zone is not eligible there.
+- An Incident zone that lists classes decides what counts inside it in both modes: a car in a person-only zone is not eligible there. This holds wherever eligibility is used, so in **Zones + Full Frame** mode such a car no longer alerts, triggers HomeKit, starts tracking or counts for temporal rescue, and a box with unknown alignment is not admitted blind.
 - A camera's **Incident eligibility** (`cameras[].require_incident_zone`) overrides the site value; `null` inherits.
 
 Zone changes are saved through `PUT /api/config/cameras/{id}/zones` and apply without restarting the camera.
@@ -79,7 +79,7 @@ Motion counts in Incident zones (whatever classes they list) and, in **Zones + F
 | Outside zones, Zones + Full Frame or no zones | motion / an object | motion incident / object incident |
 | Outside zones, Zones required | anything | nothing |
 
-Where zones overlap, ignoring wins for what it ignores. A camera's own motion report that SurvNG did not validate makes nothing on its own. **Exclude motion-only incidents** (`integration_notifications.exclude_motion`) keeps motion incidents out of Home Assistant and MQTT notifications.
+Where zones overlap, ignoring wins for what it ignores. An Ignore zone without **Exclude from EMA** ignores objects only; give it Exclude from EMA to ignore its motion too. A camera's own motion report that SurvNG did not validate makes nothing on its own. **Exclude motion-only incidents** (`integration_notifications.exclude_motion`) keeps motion incidents out of Home Assistant and MQTT notifications.
 
 ## Stationary objects and scene context
 
@@ -107,7 +107,7 @@ While the effective **Parked and fixed objects** value is `off`, the other three
 
 **When a learned object is just sitting there** decides whether proven scene context may establish incidents and alerts (`activity`) or not (`ignore`). **People standing or sitting still** applies only to the `person` label; an exempt person is still recorded as scene context.
 
-**Double-check a parked car before alerting** applies only while Parked and fixed objects is `enforce` and When a learned object is just sitting there is `ignore`. When the only support for an incident is a remembered parked vehicle at its own place, publication waits up to this many seconds for a clearer frame. A frame showing the vehicle still in place drops the incident (marked unconfirmed, unpublished zone alerts removed); a frame showing it leaving publishes at once; with no clearer frame it publishes when the time runs out. People, new arrivals, anything seen moving and incidents with any other support are never held. HomeKit motion still triggers at once. Each decision records the value it used.
+**Double-check a parked car before alerting** applies only while Parked and fixed objects is `enforce` and When a learned object is just sitting there is `ignore`. When the only support for an incident is a remembered parked vehicle at its own place, publication waits up to this many seconds for a clearer frame. A frame showing the vehicle still in place drops the incident (marked unconfirmed, unpublished zone alerts removed), and motion seen with it does not reopen it as a motion incident; a frame showing it leaving publishes at once; with no clearer frame it publishes when the time runs out. People, new arrivals, anything seen moving and incidents with any other support are never held. HomeKit motion still triggers at once. Each decision records the value it used.
 
 Stored evidence records `scene_context_memory_known_seconds`, `scene_context_min_known_seconds` and `scene_context_occlusion_match`.
 

@@ -324,8 +324,8 @@ def _confidence_admitted(
     )
     if zone_thresholds:
         uses_base = len(zone_values) < len(zone_thresholds) or not zone_required
-        candidates = zone_values + ([base] if base is not None and uses_base else [])
-        required = min(candidates) if candidates else None
+        # An unknown base threshold admits any score wherever it applies.
+        required = None if uses_base and base is None else min(zone_values + ([base] if uses_base else []))
     else:
         required = base
     if required is None:
@@ -1526,7 +1526,20 @@ def _evaluate_scene_establishment(
         )
         return result
 
-    if not zoned and (notice_activity is None or activity["status"] == "supported"):
+    # Named apart from the witness loop below, which binds its own `located`.
+    region_placement = _notice_motion_regions(notice, policy) if notice else None
+    if region_placement is not None:
+        zone["motion_regions"] = region_placement["regions"]
+        zone["motion_alignment_reliable"] = region_placement["alignment_reliable"]
+    # A notice that carries no motion placement (a manual test, an older
+    # adaptive or camera notice) on a camera whose zones restrict nothing is
+    # handled as before zones were snapshotted: it is the reason to look and
+    # stands for the incident itself. The rules table covers placed motion.
+    unplaced_notice = (
+        not restricting and isinstance(notice, dict) and camera_policy is None
+        and region_placement is None and notice.get("source") in {"camera", "motion"}
+    )
+    if (not zoned or unplaced_notice) and (notice_activity is None or activity["status"] == "supported"):
         if notice and result.get("status") != "supported" and camera_policy is not None:
             # A camera notice is a reason to look, not activity by itself.
             eligible_ids = [key for key, allowed in unrestricted_allowed.items() if allowed]
@@ -1551,11 +1564,6 @@ def _evaluate_scene_establishment(
             zone.update(establishment_eligible=True, reason="full_frame")
         return result
 
-    # Named apart from the witness loop below, which binds its own `located`.
-    region_placement = _notice_motion_regions(notice, policy) if notice else None
-    if region_placement is not None:
-        zone["motion_regions"] = region_placement["regions"]
-        zone["motion_alignment_reliable"] = region_placement["alignment_reliable"]
 
     def establish_from_motion_regions():
         # Validated motion where motion counts makes a motion incident when no
@@ -1623,7 +1631,16 @@ def _evaluate_scene_establishment(
         # established above), so movement that only ignored or ineligible
         # objects showed must not stop an eligible object verifying the notice.
         if notice:
-            eligible_ids = sorted(item["observation_id"] for item in interpretations if _admits_activity(item) and item["observation_id"])
+            # When only ignored or ineligible subjects were seen moving, that
+            # movement is theirs: an eligible box verifies the notice only if
+            # it was seen moving itself or explains the triggering motion.
+            moved_elsewhere = activity.get("status") == "supported"
+            correlated = set((notice_activity or {}).get("supporting_observation_ids") or [])
+            eligible_ids = sorted(
+                item["observation_id"] for item in interpretations
+                if _admits_activity(item) and item["observation_id"]
+                and (not moved_elsewhere or item.get("activity_role") == "active" or item["observation_id"] in correlated)
+            )
             if notice_activity is not None:
                 supporting = set(notice_activity["supporting_observation_ids"])
                 verified_ids = [identifier for identifier in eligible_ids if identifier in supporting]

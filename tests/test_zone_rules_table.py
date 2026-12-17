@@ -155,13 +155,30 @@ def test_an_ignored_mover_does_not_hide_a_qualifying_object():
                    motion_zone("Yard", "incident", 0.5, 1, ignore_motion=False), require=True)
     samples = physical(["car", "car"], [box(20, 40), box(40, 40)])
     samples[-1]["observations"].append({
-        "id": "person-standing", "label": "person", "confidence": 0.9, "box": box(100, 90),
+        "id": "person-walking", "label": "person", "confidence": 0.9, "box": box(100, 90),
         "detection_frame_width": 160, "detection_frame_height": 100, "captured_at_epoch": 1001,
-        "scene_track_key": "resident",
+        "scene_track_key": "visitor", "activity_role": "active",
     })
     decision = evaluate_scene_establishment(samples, policy=zones, notice={"source": "motion", "epoch": 1000})
     assert kind_of(decision) == "object"
-    assert decision["supporting_observation_ids"] == ["person-standing"]
+    assert decision["supporting_observation_ids"] == ["person-walking"]
+
+
+def test_an_ignored_mover_does_not_lend_its_movement_to_a_parked_box():
+    # The car moving on the ignored road is not the parked car's activity.
+    zones = policy(motion_zone("Road", "ignore", 0, 0.5, ignore_motion=False),
+                   motion_zone("Driveway", "incident", 0.5, 1, ignore_motion=False), require=True)
+    samples = physical(["car", "car"], [box(20, 40), box(40, 40)])
+    for sample in samples:
+        sample["observations"].append({
+            "id": f"parked-{sample['id']}", "label": "car", "confidence": 0.9, "box": box(100, 90),
+            "detection_frame_width": 160, "detection_frame_height": 100,
+            "captured_at_epoch": sample["captured_epoch"], "scene_track_key": "parked",
+        })
+    for notice in ({"source": "motion", "epoch": 1000},
+                   {"source": "camera", "epoch": 1000, "camera_admission": {
+                       "version": 1, "trigger_class": "generic_camera", "motion_validated": True}}):
+        assert kind_of(evaluate_scene_establishment(samples, policy=zones, notice=notice)) is None
 
 
 def test_an_object_below_its_threshold_counts_as_no_object():
@@ -252,3 +269,73 @@ def test_a_motion_incident_beside_an_ignored_object_is_motion_everywhere(tmp_pat
     assert manager.incident_notification_allowed(published) is False
     manager.config.integration_notifications.exclude_motion = False
     assert manager.incident_notification_allowed(published) is True
+
+
+@pytest.mark.parametrize("captured", [999.5, 1000.0, 1001.0])
+def test_a_qualifying_object_found_after_motion_makes_it_an_object_incident(tmp_path, captured):
+    # Motion establishes the event while its look is pending; the recorded
+    # pass then finds the person, even at a time no later than the motion.
+    import json
+    from datetime import datetime, timezone
+
+    from survng.app.events import EventStore
+    from tests.test_scene_zone_admission import restricting
+
+    store = EventStore(tmp_path)
+    qualification = {"status": "motion_qualification", "motion_qualification": {
+        "trigger_source": "camera", "establishment_zone_policy": restricting(),
+        "features": {"motion_regions": [[0.1, 0.6, 0.3, 0.9]]},
+        "camera_notice_admission": {"version": 1, "trigger_class": "generic_camera", "motion_validated": True},
+    }}
+    pending = {"status": "scene_observations", "observations": [], "coverage": {"sampled_frames": 1, "state": "pending"}}
+    event = store.add_event("gate", "motion", topic="RuleEngine/CellMotionDetector/Motion",
+                            created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(),
+                            objects_json=json.dumps([qualification, pending]))
+    assert store.scene_incident(event_id=event["id"])["kind"] == "motion"
+    person = {"label": "person", "confidence": 0.9, "box": {"x1": 20, "y1": 60, "x2": 40, "y2": 90},
+              "detection_frame_width": 160, "detection_frame_height": 100, "captured_at_epoch": captured,
+              "frame_source": "recorded_main", "temporal_consensus": True, "incident_eligible": True}
+    finished = {"status": "scene_observations", "observations": [person], "samples": [{
+        "id": "sample-finished", "camera_id": "gate", "captured_epoch": captured, "status": "complete",
+        "observations": [person], "metadata": {"source": "recorded_main", "frame_width": 160, "frame_height": 100,
+                                               "confirmation_complete": True, "activity_witnesses": []}}],
+        "coverage": {"sampled_frames": 1, "state": "sampled"}}
+    store.update_objects(event["id"], json.dumps([qualification, finished]))
+    incident = store.scene_incident(event_id=event["id"])
+    assert incident["kind"] == "object"
+    assert incident["establishment"]["reason"] != "eligible_zone_motion"
+
+
+def test_confidence_uses_the_threshold_that_applies_where_the_object_is():
+    from survng.app.scene_zone_admission import _confidence_admitted
+
+    car = {"label": "car", "confidence": 0.5}
+    base = {"confidence_threshold": 0.7}
+    assert _confidence_admitted(car, base) is False
+    # The lowest threshold of the zones that take it applies.
+    assert _confidence_admitted(car, base, [0.4, 0.9], zone_required=True) is True
+    assert _confidence_admitted(car, base, [0.6], zone_required=True) is False
+    # A zone without its own threshold uses the base one.
+    assert _confidence_admitted(car, base, [None, 0.6], zone_required=True) is False
+    # An unknown base threshold admits any score where it applies.
+    assert _confidence_admitted(car, {}, [None, 0.8], zone_required=True) is True
+    assert _confidence_admitted(car, {}, [0.8], zone_required=False) is True
+    assert _confidence_admitted(car, {}, [0.8], zone_required=True) is False
+
+
+@pytest.mark.parametrize("trigger_class", ["manual", "adaptive", None])
+@pytest.mark.parametrize("zoning", ["none", "full_frame_incident", "legacy"])
+def test_a_notice_without_placement_opens_an_incident_where_nothing_restricts(trigger_class, zoning):
+    # The Motion test button skips motion analysis, so its notice carries no
+    # regions; a camera that restricts nothing still opens an incident for it.
+    from tests.test_scene_zone_admission import bare_sample
+
+    zones = {"none": policy(require=False), "full_frame_incident": policy(zone("Yard", "incident", 0.5, 1), require=False),
+             "legacy": None}[zoning]
+    notice = {"source": "camera", "epoch": 1000, "features": {}}
+    if trigger_class:
+        notice["camera_admission"] = {"version": 1, "trigger_class": trigger_class}
+    decision = evaluate_scene_establishment(bare_sample(), policy=zones, notice=notice)
+    assert decision["status"] == "supported"
+    assert decision["reason"] == "admitted_camera_notice"
+    assert "incident_kind" not in decision
