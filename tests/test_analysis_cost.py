@@ -195,3 +195,34 @@ def test_status_snapshot_reports_cost_for_the_camera():
     assert snapshot["stages"]["tracking"]["decode_ms"] == 1234.568
     assert json.dumps(snapshot, allow_nan=False)
     assert _camera_snapshot({"id": "yard"})["analysis_cost"]["incident_views"] == 0
+
+
+def test_shareable_report_keeps_cost_and_drops_camera_identity():
+    from survng.app.analysis_cost import shareable_report
+
+    LEDGER.record_view("front-door")
+    LEDGER.record("front-door", "tracking", detector_calls=40, decode_ms=10.5)
+    LEDGER.record("back-yard", "confirmation", detector_calls=8)
+    status = {
+        "generated_at": "2026-12-17T14:00:00+00:00",
+        "process": {"instance_id": "abc", "uptime_seconds": 7200.0, "pid": 4242},
+        "tracking": {"settings": {"enabled": True, "analysis_mode": "eager"}},
+        "cameras": [
+            {**_camera_snapshot({"id": camera, "name": name, "detection_enabled": True})}
+            for camera, name in (("front-door", "Front Door"), ("back-yard", "Back Yard"))
+        ],
+    }
+    report = shareable_report(status)
+    text = json.dumps(report, allow_nan=False)
+    for private in ("front-door", "Front Door", "back-yard", "Back Yard", "4242"):
+        assert private not in text
+    assert [camera["camera"] for camera in report["cameras"]] == ["camera-01", "camera-02"]
+    assert report["cameras"][1]["stages"]["tracking"]["detector_calls"] == 40
+    assert report["analysis_mode"] == "eager"
+    assert report["incident_views"] == 1
+    assert report["totals"]["tracking"] == {
+        "passes": 1, "detector_calls": 40, "detector_ms": 0.0, "frames_decoded": 0,
+        "decode_processes": 0, "decode_ms": 10.5, "elapsed_ms": 0.0,
+    }
+    assert report["totals"]["confirmation"]["detector_calls"] == 8
+    assert shareable_report({})["cameras"] == []

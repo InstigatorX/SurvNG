@@ -115,3 +115,11 @@ CPU time. Counters reset when the process restarts, so use the root
 instance. Divide a stage's delta by the `incident_views` delta for a cost per
 view. On-demand analysis hides tracking cost until someone asks for it, so
 measure with **When to analyze extra details** set to **Automatically**.
+
+To share the numbers, run this with the service's Python environment. It keeps
+only the cost counters and numbers the cameras in id order, leaving their names
+and ids out:
+
+```bash
+./survngctl status --compact | scripts/analysis-cost-report.py > analysis-cost.json
+```

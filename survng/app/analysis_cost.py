@@ -106,3 +106,50 @@ def _amount(value: object) -> float:
 
 
 LEDGER = AnalysisCostLedger()
+
+
+def shareable_report(status: Mapping[str, Any]) -> dict[str, Any]:
+    """Reduce a runtime status snapshot to analysis cost, without camera names or ids."""
+    process = status.get("process") if isinstance(status.get("process"), Mapping) else {}
+    tracking = status.get("tracking") if isinstance(status.get("tracking"), Mapping) else {}
+    settings = tracking.get("settings") if isinstance(tracking.get("settings"), Mapping) else {}
+    cameras = sorted(
+        (camera for camera in status.get("cameras") or [] if isinstance(camera, Mapping)),
+        key=lambda camera: str(camera.get("id") or ""),
+    )
+    totals = {stage: dict.fromkeys(FIELDS, 0.0) for stage in STAGES}
+    rows = []
+    views = 0
+    for index, camera in enumerate(cameras, start=1):
+        cost = camera.get("analysis_cost") if isinstance(camera.get("analysis_cost"), Mapping) else {}
+        stages = cost.get("stages") if isinstance(cost.get("stages"), Mapping) else {}
+        row = {stage: {name: _amount((stages.get(stage) or {}).get(name)) for name in FIELDS} for stage in STAGES}
+        for stage in STAGES:
+            for name in FIELDS:
+                totals[stage][name] += row[stage][name]
+        camera_views = int(_amount(cost.get("incident_views")))
+        views += camera_views
+        rows.append({
+            "camera": f"camera-{index:02d}",
+            "detection_enabled": bool(camera.get("detection_enabled")),
+            "incident_views": camera_views,
+            "stages": _rounded(row),
+        })
+    return {
+        "schema": 1,
+        "generated_at": str(status.get("generated_at") or ""),
+        "instance_id": str(process.get("instance_id") or ""),
+        "uptime_seconds": _amount(process.get("uptime_seconds")),
+        "tracking_enabled": bool(settings.get("enabled")),
+        "analysis_mode": str(settings.get("analysis_mode") or ""),
+        "incident_views": views,
+        "totals": _rounded(totals),
+        "cameras": rows,
+    }
+
+
+def _rounded(stages: Mapping[str, Mapping[str, float]]) -> dict[str, dict[str, int | float]]:
+    return {
+        stage: {name: round(value, 3) if name.endswith("_ms") else int(value) for name, value in fields.items()}
+        for stage, fields in stages.items()
+    }
