@@ -117,7 +117,8 @@ class CrossCameraTraceTests(unittest.TestCase):
         self.assertEqual(appearance.call_args.kwargs["model_kind"], "person")
 
         trace()
-        self.assertNotIn("scene_object_id", appearance.call_args.kwargs)
+        self.assertEqual(appearance.call_args.kwargs["scene_object_id"], "")
+        self.assertEqual(appearance.call_args.kwargs["model_kind"], "")
 
     def test_shared_object_label_without_matching_face_is_context_only(self) -> None:
         anchor = _incident(

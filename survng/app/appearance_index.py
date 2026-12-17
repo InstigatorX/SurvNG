@@ -345,7 +345,7 @@ class AppearanceIndex:
                 where event_id = ? and embedding_size between 1 and ?
                   and typeof(embedding_blob) = 'blob' and length(embedding_blob) = embedding_size * 4
             """
-            args = [int(event_id), self.MAX_EMBEDDING_DIMENSIONS]
+            args: list[Any] = [int(event_id), self.MAX_EMBEDDING_DIMENSIONS]
             if track_id is not None:
                 anchor_sql += " and track_id = ?"
                 args.append(int(track_id))

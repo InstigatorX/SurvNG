@@ -160,20 +160,10 @@ def build_cross_camera_trace(
     appearance_index = getattr(manager, "appearance_index", None)
     if event_id and appearance_index is not None:
         try:
-            subject_filter = (
-                {
-                    "scene_object_id": subject_id,
-                    "model_kind": appearance_family(
-                        wanted_label,
-                        getattr(
-                            getattr(getattr(manager, "config", None), "detector", None),
-                            "tracking",
-                            None,
-                        ),
-                    ),
-                }
-                if subject_id
-                else {}
+            tracking = getattr(
+                getattr(getattr(manager, "config", None), "detector", None),
+                "tracking",
+                None,
             )
             appearance_matches = appearance_index.matches(
                 int(event_id),
@@ -181,7 +171,8 @@ def build_cross_camera_trace(
                 end_at=end.isoformat(),
                 cross_camera_only=True,
                 limit=100,
-                **subject_filter,
+                scene_object_id=subject_id,
+                model_kind=appearance_family(wanted_label, tracking) if subject_id else "",
             )
         except Exception:
             LOGGER.exception(

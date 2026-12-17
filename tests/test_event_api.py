@@ -261,7 +261,8 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertEqual([item["event_id"] for item in subject["matches"]], [8])
         self.assertEqual(matches.call_args_list[1].kwargs["scene_object_id"], "subject-car")
         self.assertEqual(matches.call_args_list[1].kwargs["model_kind"], "vehicle")
-        self.assertNotIn("scene_object_id", matches.call_args_list[0].kwargs)
+        self.assertEqual(matches.call_args_list[0].kwargs["scene_object_id"], "")
+        self.assertEqual(matches.call_args_list[0].kwargs["model_kind"], "")
         # A subject no ReID model describes has no family to share.
         self.assertEqual(other["matches"], [])
 

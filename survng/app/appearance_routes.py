@@ -605,18 +605,17 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
             anchor_families = _appearance_family_labels(event, tracking)
             # One subject of the event: only its vectors and its family link.
             subject_id = str(scene_object_id or "").strip()
-            subject_filter: dict[str, str] = {}
+            family = appearance_family(object_label, tracking) if subject_id else ""
             if subject_id:
-                family = appearance_family(object_label, tracking)
                 anchor_families &= {family}
-                subject_filter = {"scene_object_id": subject_id, "model_kind": family}
             visual_matches = active_manager.appearance_index.matches(
                 event_id,
                 start_at=(anchor_at - timedelta(hours=bounded_hours)).isoformat(),
                 end_at=(anchor_at + timedelta(hours=bounded_hours)).isoformat(),
                 cross_camera_only=True,
                 limit=100,
-                **subject_filter,
+                scene_object_id=subject_id,
+                model_kind=family,
             )
             temporal = active_manager.events.between(
                 (anchor_at - timedelta(seconds=window)).isoformat(),
