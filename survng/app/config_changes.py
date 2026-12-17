@@ -229,6 +229,17 @@ class ConfigChangeLog:
     def path(self) -> Path:
         return self._path_factory()
 
+    def seed(self, config: AppConfig) -> None:
+        """Diff the first save against the configuration loaded at startup.
+
+        Without this the first save diffs against the caller's live config,
+        and camera workers share and update parts of it before saving (a zone
+        edit reaches the worker first), so that change would go unrecorded.
+        """
+        with self._state_lock:
+            if self._last_saved is None:
+                self._last_saved = config.model_copy(deep=True)
+
     def record(self, previous: AppConfig | None, current: AppConfig) -> dict[str, Any] | None:
         """Append the differences between two configurations. Never raises."""
         try:
