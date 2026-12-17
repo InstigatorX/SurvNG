@@ -186,7 +186,7 @@ if ! command -v node >/dev/null 2>&1 || [ "$(node --version | cut -d. -f1)" != "
     aarch64) node_arch=arm64 ;;
     *) echo "This installer supports x86_64 and arm64." >&2; exit 1 ;;
   esac
-  curl -fsSL "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-${{node_arch}}.tar.xz" -o "$work/survng-node.tar.xz"
+  curl -fsSL "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-${{node_arch}}.tar.xz" -o "$work/survng-node.tar.xz"
   tar -xJf "$work/survng-node.tar.xz" -C /usr/local --strip-components=1
   rm -f "$work/survng-node.tar.xz"
 fi
