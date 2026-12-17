@@ -488,6 +488,9 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const selected = objects.find((object) => String(object.id) === String(selectedId)) || null;
   // A correction or a refresh can remove the selected object; then nothing is selected.
   const focusId = selected ? selectedId : null;
+  // The incident's own events are its frames in the trail, never candidates.
+  const incidentEventKey = (incident?.event_ids || (incident?.events || []).map((event) => event.id)).join(",");
+  const incidentEventIds = useMemo(() => (incidentEventKey ? incidentEventKey.split(",").map(Number) : []), [incidentEventKey]);
   const [startEpoch, endEpoch] = useMemo(() => {
     const start = epochOf(incident?.start_at) || Number(incident?.start_epoch);
     const end = epochOf(incident?.end_at) || Number(incident?.last_epoch);
@@ -838,7 +841,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
       relatedEventId: match.event_id,
       src: relatedIncidentThumbnailPath(match.event_id, 1280, 85),
       cameraId: match.camera_id,
-      epoch: epochOf(match.start_at || match.created_at),
+      epoch: match.epoch,
       frameLabel: "Related incident",
     });
   }
@@ -989,7 +992,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   selectObject(null);
                   sightingsHeadingRef.current?.focus({ preventScroll: true });
                 } : null}
-                anchorEventId={relatedAnchorId} cameraNameById={{ get: cameraName }} timeZone={zone}
+                anchorEventId={relatedAnchorId} incidentEventIds={incidentEventIds} startEpoch={startEpoch} endEpoch={endEpoch} cameraNameById={{ get: cameraName }} timeZone={zone}
                 selectedEventId={selectedFrame?.relatedEventId} onSelect={showRelated}
                 evidenceFrames={evidenceFrames} selectedEvidenceSrc={selectedFrame?.selectionSrc || selectedFrame?.src} onSelectEvidence={showFrame}>
                 {incident.continuity_uncertain ? <p className="story-muted small">Some sightings may show the same subject.</p> : null}

@@ -285,7 +285,7 @@ try {
   })) };
   await page.setViewportSize({ width: 1600, height: 1000 });
   await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents/incident-scene-1`);
-  await page.getByText(/^Evidence images/).click();
+  await page.locator(".story-sections").getByRole("button", { name: "Trail", exact: true }).click();
   for (const i of [1, 2]) {
     const image = page.locator(`.incident-detail-frames img[src*="/evidence/gallery-${i}/snapshot"]`);
     await image.waitFor();
