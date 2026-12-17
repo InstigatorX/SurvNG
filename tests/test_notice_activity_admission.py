@@ -52,9 +52,16 @@ def test_uncorrelated_notice_does_not_establish_even_with_high_confidence(source
         samples, policy=policy(zone("Entry", "incident", 0.5, 1)) if restricted else policy(require=False),
         notice=notice(source=source, region=OUTSIDE_ZONE_REGION),
     )
-    assert result["status"] == "pending"
-    assert result["reason"] == "object_not_motion_correlated"
     assert result["supporting_observation_ids"] == []
+    if restricted:
+        # The motion is outside the required incident zone: nothing.
+        assert result["status"] == "pending"
+        assert result["reason"] == "object_not_motion_correlated"
+    else:
+        # Full frame: the motion counts, the object did not cause it.
+        assert result["status"] == "supported"
+        assert result["reason"] == "eligible_zone_motion"
+        assert result["incident_kind"] == "motion"
     assert samples == original  # assessment must not rewrite raw acquisitions
 
 
@@ -134,9 +141,15 @@ def test_handler_and_durable_admission_agree_and_survive_restart(tmp_path, movin
 def test_unavailable_evidence_remains_unresolved():
     samples = [{"id": "failed", "camera_id": "gate", "captured_epoch": 1001,
                 "status": "failed", "observations": [], "metadata": {}}]
-    result = evaluate_scene_establishment(samples, policy=policy(require=False), notice=notice())
+    unplaced = {**notice(), "features": {}}
+    result = evaluate_scene_establishment(samples, policy=policy(require=False), notice=unplaced)
     assert result["status"] == "incomplete"
     assert result["reason"] == "source_evidence_unavailable"
+    # Validated, placed motion still makes a motion incident while the video
+    # check is unavailable; a later object upgrades it.
+    placed = evaluate_scene_establishment(samples, policy=policy(require=False), notice=notice())
+    assert placed["status"] == "supported"
+    assert placed["incident_kind"] == "motion"
 
 
 def test_full_frame_measured_activity_remains_sufficient():
@@ -145,7 +158,10 @@ def test_full_frame_measured_activity_remains_sufficient():
                 "metadata": {"validated_motion": True, "motion_source": "measured_pixels"}}]
     result = evaluate_scene_establishment(samples, policy=policy(require=False), notice=notice())
     assert result["status"] == "supported"
-    assert result["reason"] == "measured_motion"
+    assert result["incident_kind"] == "motion"
+    legacy = evaluate_scene_establishment(samples, policy=None, notice=notice())
+    assert legacy["reason"] == "measured_motion"
+    assert legacy["incident_kind"] == "motion"
 
 
 @pytest.mark.parametrize("entry", [False, True])
