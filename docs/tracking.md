@@ -12,6 +12,26 @@ Tracking follows each object through an incident after recorded confirmation. It
 
 Tracking works on bounded samples of the main recording, not on every source frame. Track IDs are local to one camera; identities across cameras are suggested for investigation only.
 
+## Subjects in an incident
+
+An incident lists each object once, as a subject, even though several sources report it: the trigger's own evidence, recorded tracking, detections too faint to track, and a new track after the tracker lost the object. New evidence continues a subject already in the incident, on the same camera and with the same label, when the subject was in that place at that time:
+
+- **Seen there.** A sighting of the subject within 2 seconds overlaps the new box by 65%. When the subject was sighted within 2 seconds both before and after, only the place between those two sightings counts.
+- **On its path.** The subject was hidden for at most 5 seconds and the new box is where the subject would be had it kept the speed of its last sightings. The box overlaps that place by 65%, or it is at least a third of the expected area and no further away than half the distance covered plus a quarter of the box's shorter side. Speed is read from two sightings at least a second apart. A path that has left the frame continues nothing.
+- **At rest.** The subject was at rest there at most 45 seconds earlier or later, and was not sighted anywhere else within 2 seconds. A subject is at rest when its own boxes over the last 1 to 10 seconds overlap by 70%.
+
+A glimpse is an untracked detection that became a subject by itself because nothing was known to be there yet. It is judged again as a tracked subject gains sightings: when the glimpse falls between two consecutive sightings of that subject and within 2 seconds of one of them, and, during the first 5 seconds of a subject that now has a path, when the glimpse lies in the 5 seconds before the subject was first seen. Nothing with a track or a second sighting is taken over this way.
+
+What stays separate:
+
+- A subject sighted elsewhere in the same frame is never joined. One analysis pass reports an object once a frame, so two new detections of one frame are never one subject.
+- Being seen there outranks the other two rules. When two subjects fit equally, or two new tracks of one frame fit one subject, the evidence stays a separate subject. A new track outranks an untracked detection of its frame.
+- A subject hidden for more than 5 seconds while moving comes back as a new subject. A subject seen once, or only within one second, has neither speed nor rest to continue from.
+- Subjects are not joined across a known gap in the recording, and corrected subjects are left as the administrator set them.
+- Evidence recorded as context rather than activity keeps its earlier rule for being seen there: an overlapping sighting within 45 seconds.
+
+An administrator can still say two sightings are the same object on the incident page.
+
 ## Trackers
 
 **Tracker implementation** (`implementation`) applies to new tracking sessions after a configuration reload.

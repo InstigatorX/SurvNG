@@ -5,6 +5,7 @@ associations and operator corrections are revisioned projections of that evidenc
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import math
@@ -265,6 +266,97 @@ def _overlap(a, b):
 # a stationary stretch of the same interval.
 VISIBLE_INTERVAL_MAX_GAP_SECONDS = 60.0
 STATIONARY_BOX_OVERLAP = 0.7
+
+# Evidence continues a subject already in its camera episode when the subject
+# was in the same place at that time. Sightings this close on either side are
+# direct evidence; between two of them the subject's place is interpolated.
+SUBJECT_MATCH_OVERLAP = 0.65
+SUBJECT_DIRECT_SECONDS = 2.0
+SUBJECT_SAME_FRAME_SECONDS = 0.01
+# A subject hidden for a few seconds is expected further along its own path:
+# where its recent speed would have carried it, at a comparable size, give or
+# take a share of the distance covered and of the box's shorter side. A
+# subject that barely moved is so expected where it was, not beside it.
+SUBJECT_PATH_SECONDS = 5.0
+SUBJECT_PATH_DRIFT = 0.5
+SUBJECT_PATH_SLACK = 0.25
+SUBJECT_PATH_AREA_RATIO = 1 / 3
+# Across a longer silence, up to the incident's quiet window, only a subject
+# that was at rest where the evidence now appears is continued. Moving
+# subjects end and begin at doors and frame edges, where a place proves
+# nothing.
+SUBJECT_REST_SECONDS = 45.0
+# Speed is read from two of the subject's own sightings at least this far
+# apart; rest also from the furthest one within the longer span.
+SUBJECT_HISTORY_MIN_SECONDS = 1.0
+SUBJECT_HISTORY_MAX_SECONDS = 10.0
+
+
+def _normalized_box(item):
+    box = item["box"]
+    w = float(item.get("detection_frame_width") or 1) or 1.0
+    h = float(item.get("detection_frame_height") or 1) or 1.0
+    return [float(box[k]) / (w if k.startswith("x") else h) for k in ("x1", "y1", "x2", "y2")]
+
+
+def _association_barrier(item):
+    """The end of the recording gap this evidence was acquired after, if any."""
+    try:
+        return float(item.get("association_after_epoch"))
+    except (TypeError, ValueError):
+        return float("-inf")
+
+
+def _box_between(before, after, fraction):
+    """The box a subject would have part-way between two of its sightings."""
+    try:
+        left, right = _normalized_box(before), _normalized_box(after)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {"box": dict(zip(("x1", "y1", "x2", "y2"),
+                            (a + (b - a) * fraction for a, b in zip(left, right))))}
+
+
+def _box_moved_on(edge, older, travelled):
+    """``edge`` carried on at the speed it had since ``older``, or None once out of frame.
+
+    ``travelled`` is the time since ``edge`` as a multiple of the time between
+    the two sightings; negative runs the path backwards. The size is kept.
+    """
+    try:
+        last, first = _normalized_box(edge), _normalized_box(older)
+    except (KeyError, TypeError, ValueError):
+        return None
+    dx = ((last[0] + last[2]) - (first[0] + first[2])) / 2 * travelled
+    dy = ((last[1] + last[3]) - (first[1] + first[3])) / 2 * travelled
+    x1, y1, x2, y2 = last[0] + dx, last[1] + dy, last[2] + dx, last[3] + dy
+    if not (0 <= (x1 + x2) / 2 <= 1 and 0 <= (y1 + y2) / 2 <= 1):
+        return None
+    return {"box": {"x1": x1, "y1": y1, "x2": x2, "y2": y2}}
+
+
+def _near_expected(item, edge, expected):
+    """Whether ``item`` is where ``expected`` puts the subject last sighted at ``edge``."""
+    if _overlap(item, expected) >= SUBJECT_MATCH_OVERLAP:
+        return True
+    try:
+        w = float(item.get("detection_frame_width") or 1) or 1.0
+        h = float(item.get("detection_frame_height") or 1) or 1.0
+        found, left, due = ([n * s for n, s in zip(_normalized_box(box), (w, h, w, h))]
+                            for box in (item, edge, expected))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if any(box[2] <= box[0] or box[3] <= box[1] for box in (found, due)):
+        return False
+    areas = sorted((box[2] - box[0]) * (box[3] - box[1]) for box in (found, due))
+    if areas[0] / areas[1] < SUBJECT_PATH_AREA_RATIO:
+        return False
+
+    def apart(a, b):
+        return math.hypot((a[0] + a[2] - b[0] - b[2]) / 2, (a[1] + a[3] - b[1] - b[3]) / 2)
+
+    slack = SUBJECT_PATH_SLACK * min(due[2] - due[0], due[3] - due[1])
+    return apart(found, due) <= SUBJECT_PATH_DRIFT * apart(left, due) + slack
 
 
 def _visible_state(previous, item):
@@ -726,6 +818,160 @@ class EventStoreSceneMixin:
         return bool(recording and recording==source
                     and original.get("frame_timestamp_exact") and item.get("frame_timestamp_exact"))
 
+    @staticmethod
+    def _scene_continued_subject(conn, episode_id, item, captured, *, activity, elsewhere=(), same_pass=(),
+                                 gaps=(), inferred=True):
+        """Return the one subject of this episode that ``item`` continues, else None.
+
+        A subject is somewhere else when it is named in ``elsewhere``, when
+        ``same_pass`` stored a sighting of it in this frame, or when its
+        sighting in this frame is not where ``item`` is. A sighting in this
+        frame at the place of ``item`` proves nothing either way: only a
+        shared source frame shows one detection reported twice. Otherwise a
+        subject matches when it was where ``item`` is at that time. Direct
+        evidence is a sighting next to ``item`` in time, or the place between
+        two such sightings. With
+        ``inferred`` a subject that is not bracketed by its own sightings
+        also matches further along its own path after a few hidden seconds,
+        or at rest in that place within the quiet window. Nothing is matched
+        across the end of a recording gap in ``gaps``. Direct evidence
+        outranks inference, and two matches of one kind are ambiguous: that
+        evidence stays a separate subject.
+        """
+        direct = SUBJECT_DIRECT_SECONDS if activity else SUBJECT_REST_SECONDS
+        barrier = _association_barrier(item)
+        payloads = {}
+
+        def payload(row):
+            if row["id"] not in payloads:
+                payloads[row["id"]] = json.loads(conn.execute(
+                    "select payload_json from scene_observations where id=?", (row["id"],)).fetchone()[0])
+            return payloads[row["id"]]
+
+        def overlaps(other):
+            return other is not None and _overlap(item, other) >= SUBJECT_MATCH_OVERLAP
+
+        def known(row):
+            # A sighting acquired after a gap says nothing of what came before it.
+            return payload(row) if captured > _association_barrier(payload(row)) else None
+
+        def history(edge, further):
+            # The sighting next to the silence, with one further from ``item``
+            # to read speed from and the furthest one to confirm rest.
+            older = far = None
+            for row in further:
+                spread = abs(row["captured_epoch"] - edge["captured_epoch"])
+                if spread > SUBJECT_HISTORY_MAX_SECONDS:
+                    break
+                if spread >= SUBJECT_HISTORY_MIN_SECONDS:
+                    older, far = older or row, row
+            return (edge, older, far) if older is not None and known(edge) is not None else None
+
+        def on_path(edge, older, far):
+            hidden = captured - edge["captured_epoch"]
+            if abs(hidden) > SUBJECT_PATH_SECONDS:
+                return False
+            expected = _box_moved_on(payload(edge), payload(older),
+                                     hidden / (edge["captured_epoch"] - older["captured_epoch"]))
+            return expected is not None and _near_expected(item, payload(edge), expected)
+
+        def rested(edge, older, far):
+            return overlaps(payload(edge)) and all(
+                _overlap(payload(edge), payload(row)) >= STATIONARY_BOX_OVERLAP
+                for row in {older["id"]: older, far["id"]: far}.values())
+
+        def matching(reach, infer):
+            # Only the few sightings that decide a match have their payload read.
+            rows = conn.execute(
+                "select o.id,o.object_id,o.captured_epoch,json_extract(o.payload_json,'$.label') as label "
+                "from scene_observations o join scene_objects s on s.id=o.object_id "
+                "where o.episode_id=? and o.captured_epoch between ? and ? "
+                "and s.association_locked=0 and s.label_override is null order by o.captured_epoch",
+                (episode_id, captured - reach, captured + reach)).fetchall()
+            sightings, apart, matches = {}, set(elsewhere), set()
+            for row in rows:
+                if row["object_id"] in apart:
+                    continue
+                if abs(row["captured_epoch"] - captured) <= SUBJECT_SAME_FRAME_SECONDS:
+                    # One pass reports an object once a frame; another pass may
+                    # report the same object in that frame with its own box.
+                    if row["id"] in same_pass or row["label"] != item["label"] or not overlaps(payload(row)):
+                        apart.add(row["object_id"])
+                elif (row["label"] == item["label"] and row["captured_epoch"] > barrier
+                      and not (gaps and any((row["captured_epoch"] <= end) != (captured <= end) for end in gaps))):
+                    sightings.setdefault(row["object_id"], []).append(row)
+            for object_id, seen in sightings.items():
+                if object_id in apart:
+                    continue
+                before = [row for row in seen if row["captured_epoch"] < captured]
+                after = [row for row in seen if row["captured_epoch"] > captured]
+                sides = ([(captured - before[-1]["captured_epoch"], before[-1], before[-2::-1])] if before else []) + (
+                    [(after[0]["captured_epoch"] - captured, after[0], after[1:])] if after else [])
+                near = [(gap, found) for gap, row, _ in sides if gap <= direct and (found := known(row)) is not None]
+                close = [(gap, found) for gap, found in near if gap <= SUBJECT_DIRECT_SECONDS]
+                bracketed = len(close) == 2
+                if bracketed:
+                    # Seen shortly before and after: it was between those two places.
+                    (gap_before, earlier), (gap_after, later) = close
+                    spots = [_box_between(earlier, later, gap_before / (gap_before + gap_after))]
+                else:
+                    spots = [found for _, found in near]
+                if any(overlaps(spot) for spot in spots):
+                    if not infer:
+                        matches.add(object_id)
+                    continue
+                if not infer or bracketed:
+                    continue
+                paths = [found for gap, row, further in sides
+                         if gap <= SUBJECT_REST_SECONDS and (found := history(row, further)) is not None]
+                if any(on_path(*found) for found in paths) or (not near and any(rested(*found) for found in paths)):
+                    matches.add(object_id)
+            return matches
+
+        # Most evidence continues a subject sighted moments ago; the wider
+        # search runs only when no sighting says where the subject was.
+        matches = matching(direct, False)
+        if not matches and inferred:
+            matches = matching(max(direct, SUBJECT_REST_SECONDS) + SUBJECT_HISTORY_MAX_SECONDS, True)
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    def _scene_claim_glimpses(self, conn, episode_id, observation_id, since, judge):
+        """Join the glimpses a subject's stored sighting shows to be that subject.
+
+        A glimpse is an untracked detection that is a subject by itself.
+        Stored before this subject was known to be there, it could not
+        continue it then. A glimpse that now falls between this sighting and
+        the subject's one before it, at ``since``, is judged again on direct
+        evidence. While this subject's path is new, the glimpses in the
+        seconds before it began are judged again in full. ``judge`` returns
+        the subject a stored sighting continues. Nothing with a track or a
+        second sighting is claimed: one sighting next to this subject says
+        nothing of where the rest of that one was, or will be.
+        """
+        sighting = conn.execute("select object_id,captured_epoch,json_extract(payload_json,'$.label') as label "
+                                "from scene_observations where id=?", (observation_id,)).fetchone()
+        object_id, captured, label = sighting["object_id"], sighting["captured_epoch"], sighting["label"]
+        # Only a glimpse within reach of either sighting can be direct evidence.
+        windows = [(since, captured, since + SUBJECT_DIRECT_SECONDS, captured - SUBJECT_DIRECT_SECONDS, False)
+                   ] if since < captured else []
+        began = conn.execute("select min(captured_epoch) from scene_observations where object_id=?",
+                             (object_id,)).fetchone()[0]
+        if began is not None and SUBJECT_HISTORY_MIN_SECONDS <= captured - began <= SUBJECT_PATH_SECONDS:
+            windows.append((began - SUBJECT_PATH_SECONDS, began, began, began, True))
+        for start, end, early, late, inferred in windows:
+            glimpses = conn.execute(
+                "select o.object_id,o.captured_epoch,o.payload_json from scene_observations o "
+                "where o.episode_id=? and o.captured_epoch>? and o.captured_epoch<? "
+                "and (o.captured_epoch<=? or o.captured_epoch>=?) and o.object_id!=? and o.track_key='' "
+                "and json_extract(o.payload_json,'$.label')=? "
+                "and not exists(select 1 from scene_observations x where x.object_id=o.object_id and x.id!=o.id) "
+                "order by o.captured_epoch desc",
+                (episode_id, start, end, early, late, object_id, label)).fetchall()
+            for glimpse in glimpses:
+                if judge(json.loads(glimpse["payload_json"]), glimpse["captured_epoch"], glimpse["object_id"],
+                         inferred) == object_id:
+                    self._scene_join_subjects(conn, object_id, glimpse["object_id"])
+
     def _scene_merge_shared_objects(self, conn, incident_id):
         # Overlapping episode windows may retain separate associations to one
         # acquired frame. Once the incidents merge, that shared frame supports
@@ -959,6 +1205,101 @@ class EventStoreSceneMixin:
         cover_observations = {}
         earliest = latest = at
         active_at = float(activity_epoch) if activity_epoch is not None else float(episode["last_activity_epoch"])
+        def captured_epoch(item):
+            absolute = item.get("captured_at_epoch", item.get("frame_captured_at_epoch",item.get("captured_at", item.get("snapshot_captured_at"))))
+            if absolute is None:
+                return at + float(item.get("offset_seconds",item.get("temporal_sample_offset_seconds",0)) or 0)
+            return _epoch(absolute, at)
+
+        def scene_track_key(item):
+            track = item.get("scene_track_key", item.get("track_id"))
+            return f"{event_id}:{track}" if track is not None else ""
+
+        # One pass reports an object once a frame, so the other new sightings
+        # of a frame are other subjects, whether stored yet or not. Evidence
+        # the event already held came from an earlier pass.
+        frames = []
+        for position, (_, item) in enumerate(candidates):
+            try:
+                if float(item.get("confidence") or 0) > 0:
+                    frames.append((captured_epoch(item), position, item))
+            except (ValueError, TypeError):
+                continue
+        frames.sort(key=lambda entry: entry[:2])
+        frame_epochs = [entry[0] for entry in frames]
+        gap_ends, claims, stored, disputed, earlier_pass, rival_subjects = [], [], set(), set(), {}, {}
+
+        def identify(item, captured):
+            source = observation_identity(camera_id, captured, item)
+            owner = conn.execute("select episode_id from scene_observations where id=?", (source,)).fetchone()
+            if owner and owner[0] != episode_id:
+                # The same acquired frame may be in overlapping episode
+                # windows. Each episode needs its own association to it.
+                return "observation-" + hashlib.sha256(_json([source, episode_id]).encode()).hexdigest()[:32], source
+            return source, source
+
+        def held_before(other):
+            if id(other) not in earlier_pass:
+                try:
+                    observation_id = identify(other, captured_epoch(other))[0]
+                except (ValueError, TypeError):
+                    return False
+                earlier_pass[id(other)] = observation_id not in stored and conn.execute(
+                    "select 1 from scene_observations where id=?", (observation_id,)).fetchone() is not None
+            return earlier_pass[id(other)]
+
+        def others_in_frame(captured, item=None):
+            return [other for _, _, other in frames[bisect.bisect_left(frame_epochs, captured - SUBJECT_SAME_FRAME_SECONDS):
+                                                    bisect.bisect_right(frame_epochs, captured + SUBJECT_SAME_FRAME_SECONDS)]
+                    if other is not item and not held_before(other)]
+
+        def subjects_in_frame(captured, item=None):
+            keys = sorted({key for other in others_in_frame(captured, item) if (key := scene_track_key(other))}
+                          - {scene_track_key(item) if item is not None else ""})
+            return {row[0] for start in range(0, len(keys), 500) for row in conn.execute(
+                "select object_id from scene_track_aliases where episode_id=? and track_key in (%s)"
+                % ",".join("?" * len(keys[start:start + 500])), (episode_id, *keys[start:start + 500]))}
+
+        def recording_gaps():
+            if not gap_ends:
+                gaps = list(json.loads(episode["coverage_json"]).get("gaps") or [])
+                job = conn.execute("select coverage_gaps_json from scene_analysis_jobs where episode_id=?",
+                                   (episode_id,)).fetchone()
+                gaps += json.loads(job["coverage_gaps_json"]) if job else []
+                gap_ends.append(sorted({float(gap["end_epoch"]) for gap in gaps
+                                        if isinstance(gap, dict) and isinstance(gap.get("end_epoch"), (int, float))}))
+            return gap_ends[0]
+
+        def continued_subject(evidence, captured, elsewhere, **how):
+            return self._scene_continued_subject(conn, episode_id, evidence, captured, elsewhere=elsewhere,
+                                                 same_pass=stored, gaps=recording_gaps(), **how)
+
+        def contested(item, captured, track_key, object_id):
+            # A new track outranks an untracked detection of its frame, and
+            # two new tracks that fit one subject are ambiguous.
+            frame = (object_id, bisect.bisect_left(frame_epochs, captured - SUBJECT_SAME_FRAME_SECONDS))
+            if frame in disputed:
+                return True
+            for other in others_in_frame(captured, item):
+                key = scene_track_key(other)
+                if (not key or key == track_key or other.get("label") != item.get("label")
+                        or conn.execute("select 1 from scene_track_aliases where episode_id=? and track_key=?",
+                                        (episode_id, key)).fetchone()):
+                    continue
+                if id(other) not in rival_subjects:
+                    # Judged once: each new track of the frame asks this of all the others.
+                    rival_subjects[id(other)] = continued_subject(
+                        other, captured_epoch(other), subjects_in_frame(captured, other), activity=activity)
+                if rival_subjects[id(other)] == object_id:
+                    if track_key:
+                        disputed.add(frame)
+                    return True
+            return False
+
+        def stored_sighting_continues(evidence, captured, object_id, inferred):
+            return continued_subject(evidence, captured, subjects_in_frame(captured) | {object_id},
+                                     activity=True, inferred=inferred)
+
         for index, item in candidates:
             try:
                 confidence = float(item.get("confidence") or 0)
@@ -966,24 +1307,14 @@ class EventStoreSceneMixin:
                 continue
             if not math.isfinite(confidence) or confidence <= 0:
                 continue
-            absolute = item.get("captured_at_epoch", item.get("frame_captured_at_epoch",item.get("captured_at", item.get("snapshot_captured_at"))))
-            captured = _epoch(absolute, at)
-            if absolute is None:
-                captured = at + float(item.get("offset_seconds",item.get("temporal_sample_offset_seconds",0)) or 0)
+            captured = captured_epoch(item)
             earliest = min(earliest, captured)
             latest = max(latest, captured)
-            track = item.get("scene_track_key", item.get("track_id"))
-            track_key = f"{event_id}:{track}" if track is not None else ""
+            track_key = scene_track_key(item)
             box = item.get("box")
             if isinstance(box,dict):
                 box={k:float(v) for k,v in box.items()}
-            observation_id = observation_identity(camera_id, captured, item)
-            source_observation_id = observation_id
-            owner=conn.execute("select episode_id from scene_observations where id=?",(observation_id,)).fetchone()
-            if owner and owner[0] != episode_id:
-                # The same acquired frame may be in overlapping episode
-                # windows. Each episode needs its own association to it.
-                observation_id="observation-"+hashlib.sha256(_json([source_observation_id,episode_id]).encode()).hexdigest()[:32]
+            observation_id, source_observation_id = identify(item, captured)
             item["source_observation_id"] = source_observation_id
             if index is not None:
                 cover_observations[index] = observation_id
@@ -1026,21 +1357,13 @@ class EventStoreSceneMixin:
                 retained=next(iter(shared_ids))
                 if previous is None or self._scene_join_subjects(conn,retained,previous["object_id"]):
                     previous=next(o for o in shared if o["object_id"]==retained)
+            claim_since = None
             if previous is None:
-                window = 2 if activity else 45
-                nearby = conn.execute("select o.* from scene_observations o join scene_objects s on s.id=o.object_id "
-                                      "where o.episode_id=? and o.captured_epoch between ? and ? "
-                                      "and abs(o.captured_epoch-?)<=? and s.association_locked=0 and s.label_override is null "
-                                      "and o.captured_epoch=(select max(n.captured_epoch) from scene_observations n where n.object_id=o.object_id) "
-                                      "order by o.captured_epoch desc limit 100",
-                                      (episode_id,captured-window-0.01,captured+window+0.01,captured,window)).fetchall()
-                matches = [o for o in nearby if json.loads(o["payload_json"]).get("label")==item["label"]
-                           and abs(o["captured_epoch"]-captured)>0.01
-                           and o["captured_epoch"]>float(item.get("association_after_epoch",float("-inf")))
-                           and _overlap(item,json.loads(o["payload_json"])) >= 0.65]
-                # Ambiguous association remains separate evidence.
-                if len({o["object_id"] for o in matches}) == 1:
-                    previous = matches[0]
+                continued = continued_subject(item, captured, subjects_in_frame(captured, item), activity=activity)
+                if continued is not None and not contested(item, captured, track_key, continued):
+                    previous = {"object_id": continued}
+            elif track_key and not shared_ids:
+                claim_since = previous["captured_epoch"]
             object_id = previous["object_id"] if previous else "object-"+uuid.uuid4().hex
             if previous is None:
                 label = str(item.get("label") or "")
@@ -1075,6 +1398,13 @@ class EventStoreSceneMixin:
             self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
                                         retrospective=retrospective)
             changed = True
+            stored.add(observation_id)
+            if claim_since is not None:
+                claims.append((observation_id, claim_since))
+        # Judged once the whole batch is stored, so that no subject is ahead
+        # of the others in its frame.
+        for observation_id, since in claims:
+            self._scene_claim_glimpses(conn, episode_id, observation_id, since, stored_sighting_continues)
         for index, cover in presentation:
             supporting_id = cover_observations.get(index)
             if supporting_id is None:

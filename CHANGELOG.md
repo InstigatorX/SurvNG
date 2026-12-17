@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **One object is no longer listed several times in an incident.** A vehicle
+  or person that passes behind cover for a few seconds is now kept as one
+  subject when it comes out where its own movement would have taken it, and
+  detections too faint to track join the subject they belong to, including
+  the first glimpses before tracking began. A parked vehicle or a person
+  standing still stays one subject when its track is lost and found again or
+  a later trigger of the same incident sees it. Something that was moving
+  and stayed hidden for more than 5 seconds still comes back as a new
+  subject. Incidents already stored are not regrouped; one still receiving
+  evidence follows the new rules from then on.
 - **One Trail on the incident page.** **Cross camera**, **Matches** and
   **Evidence images** are now a single **Trail** section in time order:
   sightings that may be the same subject before the incident, the incident's
