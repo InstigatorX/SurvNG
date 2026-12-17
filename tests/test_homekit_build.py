@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 from threading import Event
@@ -201,11 +202,18 @@ def test_hap_package_is_rebuilt_when_the_lock_pins_another(tmp_path):
     assert homekit_build.verify(root) is None
 
 
-def test_explicit_node_must_be_version_24(tmp_path, monkeypatch):
+@pytest.mark.parametrize("major", ["22", "25", "27", None])
+def test_explicit_node_must_be_a_supported_version(tmp_path, monkeypatch, major):
     root = _worker(tmp_path)
-    monkeypatch.setattr(homekit_build, "_node_major", lambda node: "22")
-    with pytest.raises(homekit_build.BuildError, match="is not Node.js 24"):
+    monkeypatch.setattr(homekit_build, "_node_major", lambda node: major)
+    with pytest.raises(homekit_build.BuildError, match="is not Node.js 24 or 26"):
         _build(root, FakeToolchain())
+
+
+@pytest.mark.parametrize("major", ["24", "26"])
+def test_node_24_and_26_are_accepted(tmp_path, monkeypatch, major):
+    monkeypatch.setattr(homekit_build, "_node_major", lambda node: major)
+    assert homekit_build.resolve_node(_worker(tmp_path), sys.executable) == str(Path(sys.executable).resolve())
 
 
 def test_cli_if_present_skips_checkouts_that_never_built(tmp_path, capsys):
@@ -324,7 +332,7 @@ def _auto_builder(root: Path, outcomes: list, clock: FakeClock) -> tuple[homekit
         if outcomes.pop(0):
             _build(root, FakeToolchain())
             return subprocess.CompletedProcess(command, 0, stdout="built", stderr="")
-        return subprocess.CompletedProcess(command, 1, stdout="", stderr="Node.js 24 was not found")
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="Node.js 24 or 26 was not found")
 
     builder = homekit_build.AutoBuilder(root, runner=runner, clock=clock, log=lambda _line: None,
         enabled=True, retry_seconds=60)
@@ -355,7 +363,7 @@ def test_auto_builder_backs_off_after_a_failure_and_force_retries(tmp_path):
     builder, commands = _auto_builder(root, [False, False, True], clock)
     builder.ensure(None)
     job = _settle(builder)
-    assert job["state"] == "failed" and "Node.js 24 was not found" in job["error"]
+    assert job["state"] == "failed" and "Node.js 24 or 26 was not found" in job["error"]
 
     assert builder.ensure(None) is False, "automatic retries wait for the backoff"
     assert builder.ensure(None, force=True) is True, "an operator retry starts immediately"

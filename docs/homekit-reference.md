@@ -10,7 +10,7 @@ Server settings are under **Admin → HomeKit**; per-camera settings are in the 
 | --- | --- | --- | --- |
 | **Enable HomeKit** | `homekit.enabled` | `false` | Runs the HomeKit worker; disabling keeps pairings |
 | **Server LAN IPv4 address** | `homekit.bind` | empty | LAN IPv4 address HomeKit accessories listen on; loopback, multicast and `0.0.0.0` are rejected. Required when enabled |
-| **Node.js 24 executable** | `homekit.node_path` | `node` | Node.js 24 used to run the worker |
+| **Node.js executable** | `homekit.node_path` | `node` | Node.js 24 or 26 used to run the worker |
 | **Streaming upload origin (optional)** | `homekit.ingest_origin` | empty | HTTPS origin (host and optional port only) that encoder nodes upload video to; empty uses the server's private LAN listener when available, otherwise the enrolled server URL |
 | **Enable HomeKit for this camera** | `cameras[].homekit.enabled` | `false` | Publish this camera as a HomeKit accessory |
 | **Allow software HEVC fallback** | `cameras[].homekit.allow_software_encoding` | `false` | Permit software HEVC when Intel QSV is unavailable |
@@ -30,12 +30,12 @@ Pairing identities live in `{database_dir or storage_dir}/homekit/`. Back this d
 
 ## Worker build
 
-The worker is built from `homekit-worker/` into `homekit-worker/.releases/current`. It needs Linux, Python 3.12 or later, Node.js 24, npm, `ffprobe`, and FFmpeg with `libx265`, `libopus`, AAC and MJPEG encoders.
+The worker is built from `homekit-worker/` into `homekit-worker/.releases/current`. It needs Linux, Python 3.12 or later, Node.js 24 or 26, npm, `ffprobe`, and FFmpeg with `libx265`, `libopus`, AAC and MJPEG encoders.
 
 - With HomeKit enabled or encoder nodes enrolled, SurvNG starts a background build at startup when the release is missing or stale. **Admin → HomeKit** shows progress and errors, with **Rebuild worker** or **Retry build**.
 - The product updater rebuilds the worker when the installation has built it before.
 - `SURVNG_HOMEKIT_AUTO_BUILD=0` turns automatic builds off. Build by hand with `python -m survng.app.homekit_build`, run in the SurvNG checkout as the service account.
-- `SURVNG_HOMEKIT_NODE` names the Node.js 24 executable when `homekit.node_path` does not.
+- `SURVNG_HOMEKIT_NODE` names the Node.js 24 or 26 executable when `homekit.node_path` does not.
 - A failed build leaves the previous release in place.
 
 SurvNG supervises the worker; do not start it by hand alongside SurvNG.

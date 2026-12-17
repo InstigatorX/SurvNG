@@ -65,8 +65,8 @@ async function downloadBundle(work) {
 }
 
 async function migrate() {
-  if (process.getuid() !== 0 || process.versions.node.split('.')[0] !== '24') {
-    throw new Error('Run as root on the encoder using Node.js 24.');
+  if (process.getuid() !== 0 || !['24', '26'].includes(process.versions.node.split('.')[0])) {
+    throw new Error('Run as root on the encoder using Node.js 24 or 26.');
   }
   const work = await mkdtemp(join(tmpdir(), 'survng-encoder-migration-'));
   try {
@@ -88,7 +88,7 @@ async function main() {
     await migrate();
     return;
   }
-  if (process.getuid() !== 0) throw new Error('Run as root on the encoder using Node.js 24.');
+  if (process.getuid() !== 0) throw new Error('Run as root on the encoder using Node.js 24 or 26.');
   const { stdout, stderr } = await run('flock', ['-n', '-E', '75', '/run/survng-homekit-encoder-migration.lock',
     process.execPath, fileURLToPath(import.meta.url), '--lock-held']);
   process.stdout.write(stdout);

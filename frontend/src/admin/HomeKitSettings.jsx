@@ -12,7 +12,7 @@ const ERROR_LABELS = {
   worker_not_built: "Build the HomeKit worker before enabling cameras.",
   worker_build_stale: "The HomeKit worker was built from a different checkout.",
   worker_dependencies_stale: "The HomeKit worker packages do not match its lockfile.",
-  node_24_required: "HomeKit requires Node.js 24. Set its executable path below.",
+  node_version_unsupported: "HomeKit requires Node.js 24 or 26. Set its executable path below.",
   encoder_unavailable: "FFmpeg needs HEVC encoding plus libopus, AAC, and MJPEG support.",
   encoder_offline: "The assigned encoder is offline. HomeKit stays on this server and is not using a local encoder.",
   encoder_waiting: "Waiting for the encoder to measure this camera.",
@@ -266,7 +266,7 @@ export function HomeKitSettings({ config, updateConfig, cameraId = "" }) {
     >
       <div className="settings-fields">
         <label>Server LAN IPv4 address<input value={settings.bind} placeholder="192.168.1.10" maxLength={64} required={settings.enabled} onChange={(event) => update("bind", event.target.value)} autoComplete="off" /><small>The address Apple devices use to reach this server.</small></label>
-        <label>Node.js 24 executable<input value={settings.node_path} placeholder="/usr/local/bin/node" maxLength={4096} onChange={(event) => update("node_path", event.target.value)} autoComplete="off" /><small>An absolute path, when the server’s default Node version differs.</small></label>
+        <label>Node.js executable<input value={settings.node_path} placeholder="/usr/local/bin/node" maxLength={4096} onChange={(event) => update("node_path", event.target.value)} autoComplete="off" /><small>An absolute path, when the server’s default Node version differs.</small></label>
       </div>
       <p className="settings-note">Cameras stay paired when HomeKit is off. HomeKit prefers verified Intel QSV HEVC encoding, and available capacity sets how many streams run at once. Set up each camera in <a href={appUrl("/admin?section=cameras")}>Camera settings</a>.</p>
     </SettingsCard>

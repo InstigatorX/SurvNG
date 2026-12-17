@@ -8,7 +8,7 @@ out of scope.
 
 ## Protocol lab: implementation and acceptance
 
-The isolated [synthetic worker](../../homekit-worker/README.md) uses Node.js 24,
+The isolated [synthetic worker](../../homekit-worker/README.md) uses Node.js 24 or 26,
 HAP-NodeJS `d0359d529de18ef318b09a74b71380a879023ec4`, and werift 0.29.4.
 It has no production camera input. Pairing state and controls are private, and
 status exposes allowlisted state without credentials, SDP, or transport keys.
@@ -101,7 +101,7 @@ The synthetic soak monitor was stopped at the user's request. Its partial
 capture was preserved; future soak validation will use real cameras.
 
 The admin sidebar now groups HomeKit under Integrations. The HomeKit section
-contains service enablement, LAN bind address and Node.js 24 path, camera
+contains service enablement, LAN bind address and Node.js path, camera
 enrollment, main/live source selection, camera audio, software encoder opt-in,
 object motion, runtime status, pairing code/QR, and an explicit pairing reset.
 Existing Cameras setup remains the place to add camera connections.
@@ -210,7 +210,7 @@ editing, reset confirmation, connection recovery, and narrow-screen layout.
 - Qualify spatial Home activity zones before emitting motion with zones active.
 
 Worker dependencies must be built using the pinned bootstrap process. SurvNG's
-service account needs Node.js 24, the documented FFmpeg encoders, private writable
+service account needs Node.js 24 or 26, the documented FFmpeg encoders, private writable
 state, and LAN access to Apple devices. The worker is an optional child of the
 existing SurvNG service; no separate systemd unit is needed. Loading this feature
 into an already-running service requires the normal application deployment. This

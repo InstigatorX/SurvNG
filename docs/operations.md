@@ -86,7 +86,7 @@ container, within the 60-second `stop_grace_period`. Avoid `docker kill` and
 | `SURVNG_REPO_ROOT` | server | Git checkout used by **Check for Updates** under **Admin → Server**. |
 | `SURVNG_UPDATE_HELPER` | server | Executable that **Update** runs instead of updating the checkout itself. Used to update a container install from a host-mounted script. |
 | `SURVNG_GIT_SHA` | server | Commit shown as the running version when there is no checkout, for example in an image. |
-| `SURVNG_HOMEKIT_NODE` | HomeKit build | Node.js 24 executable for the HomeKit worker. |
+| `SURVNG_HOMEKIT_NODE` | HomeKit build | Node.js 24 or 26 executable for the HomeKit worker. |
 | `SURVNG_HOMEKIT_AUTO_BUILD` | server | `0` stops SurvNG from building the HomeKit worker by itself. |
 | `OPENVINO_TELEMETRY_OPTOUT` | server, model installer | SurvNG sets this to `1` unless it is already set, which stops OpenVINO from reporting usage to Google Analytics. Set it to `0` to allow that reporting. OpenVINO treats only the exact value `1` as off. |
 | `SURVNG_UID`, `SURVNG_GID` | container | User and group the server runs as. Both zero or both non-zero. |

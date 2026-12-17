@@ -235,8 +235,9 @@ class CameraWorker:
                 self._state(state="blocked", error="bind_address_unavailable")
                 return
             version = subprocess.run([self.config.homekit.node_path, "--version"], capture_output=True, timeout=5, check=True)
-            if not version.stdout.startswith(b"v24."):
-                self._state(state="blocked", error="node_24_required")
+            major = version.stdout.decode("ascii", "replace").strip().removeprefix("v").split(".")[0]
+            if major not in homekit_build.SUPPORTED_NODE_MAJORS:
+                self._state(state="blocked", error="node_version_unsupported")
                 return
             encoders = subprocess.run([self.config.ffmpeg_path, "-hide_banner", "-encoders"], capture_output=True, timeout=5, check=True)
             if any(codec not in encoders.stdout for codec in (b"libopus", b"aac", b"mjpeg")):

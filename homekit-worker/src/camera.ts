@@ -26,7 +26,7 @@ async function main(): Promise<void> {
     remote?: boolean; feeds?: string; profile?: { width: number; height: number; tiers: Tier[]; resolutions: [number, number, number][] };
     encoding?: VideoEncoding;
   };
-  if (process.versions.node.split('.')[0] !== '24' || config.version !== 1) throw new Error('Node.js 24 and protocol v1 required');
+  if (!['24', '26'].includes(process.versions.node.split('.')[0]) || config.version !== 1) throw new Error('Node.js 24 or 26 and protocol v1 required');
   // Retain the inherited flock descriptor for this process lifetime. A new
   // supervisor cannot replace our sockets while we drain after parent EOF.
   if (!Number.isInteger(config.ownerFd) || config.ownerFd < 3 || !fstatSync(config.ownerFd).isFile()) throw new Error('missing owner lock');

@@ -502,7 +502,7 @@ def test_product_update_rebuilds_homekit_worker_without_failing_the_update(
             builds.append(cmd)
             assert kwargs["cwd"] == repo
             if build_exit:
-                return subprocess.CompletedProcess(command, 1, stdout="", stderr="Node.js 24 was not found")
+                return subprocess.CompletedProcess(command, 1, stdout="", stderr="Node.js 24 or 26 was not found")
             return subprocess.CompletedProcess(command, 0, stdout="HomeKit worker built (abc)\n", stderr="")
         return real_run(command, **kwargs)
 
@@ -523,7 +523,7 @@ def test_product_update_rebuilds_homekit_worker_without_failing_the_update(
         "--if-present", "--node", "/opt/node24/bin/node"]]
     warnings = status["job"].get("warnings") or []
     if build_exit:
-        assert len(warnings) == 1 and "need a current release" in warnings[0] and "Node.js 24" in warnings[0]
+        assert len(warnings) == 1 and "need a current release" in warnings[0] and "Node.js 24 or 26" in warnings[0]
     else:
         assert warnings == []
         assert "HomeKit worker built (abc)" in status["job"]["log"]

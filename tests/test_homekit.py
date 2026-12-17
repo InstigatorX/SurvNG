@@ -98,6 +98,40 @@ def test_worker_control_startup_and_health_deadlines(
     assert stops == [terminated_at]
 
 
+@pytest.mark.parametrize(
+    ("version", "expected_error"),
+    [
+        (b"v24.24.0\n", "encoder_unavailable"),
+        (b"v26.15.0\n", "encoder_unavailable"),
+        (b"v22.24.0\n", "node_version_unsupported"),
+        (b"v25.9.0\n", "node_version_unsupported"),
+        (b"v2.4.0\n", "node_version_unsupported"),
+        (b"", "node_version_unsupported"),
+    ],
+)
+def test_worker_preflight_accepts_node_24_and_26_only(tmp_path, monkeypatch, version, expected_error):
+    from survng.app import homekit
+
+    config = configuration(tmp_path)
+    service = HomeKitService(config, MediaSessionManager(), "test-generation", lambda _: True)
+    worker = CameraWorker(service, config, config.cameras[0])
+    monkeypatch.setattr(homekit, "socket", SimpleNamespace(
+        AF_INET=socket.AF_INET, SOCK_DGRAM=socket.SOCK_DGRAM, socket=MagicMock(),
+    ))
+    # FFmpeg without the required encoders stops preflight right after the Node.js check.
+    run = Mock(side_effect=[SimpleNamespace(stdout=version), SimpleNamespace(stdout=b"")])
+    monkeypatch.setattr(homekit, "subprocess", SimpleNamespace(
+        run=run, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError,
+    ))
+    try:
+        worker._run()
+    finally:
+        service.nodes.close()
+
+    assert worker.state["state"] == "blocked" and worker.state["error"] == expected_error
+    assert run.call_count == (2 if expected_error == "encoder_unavailable" else 1)
+
+
 def test_homekit_defaults_validation_and_stable_ports(tmp_path):
     assert not AppConfig().homekit.enabled
     assert not CameraHomeKitConfig().enabled
@@ -509,6 +543,51 @@ def test_ffmpeg_archive_ships_only_the_configured_tools(tmp_path):
     subprocess.run(["sh", "-n"], input=script, text=True, check=True)
 
 
+@pytest.mark.parametrize(
+    ("installed", "unpacked_node_is_first", "outcome"),
+    [
+        ("v24.24.0", True, "kept"),
+        ("v26.15.0", True, "kept"),
+        ("v22.24.0", True, "downloaded"),
+        ("v25.9.0", True, "downloaded"),
+        (None, True, "downloaded"),
+        # An older Node.js ahead of /usr/local/bin on PATH would run the encoder.
+        ("v22.24.0", False, "refused"),
+        (None, False, "refused"),
+    ],
+)
+def test_installer_keeps_node_24_or_26_and_otherwise_installs_node_26(tmp_path, installed, unpacked_node_is_first, outcome):
+    import shutil
+
+    script = install_script("https://fixture", "test-token")
+    start = script.index("node_major=")
+    block = script[start:script.index("\nfi\n", start) + len("\nfi\n")]
+    bin_dir = tmp_path / "commands"
+    bin_dir.mkdir()
+    (bin_dir / "cut").symlink_to(shutil.which("cut"))
+    unpack = f"printf '#!/bin/sh\\necho v26.15.0\\n' > '{bin_dir}/node'; chmod 755 '{bin_dir}/node'"
+    fakes = {"uname": "echo x86_64", "curl": 'echo "$2" >> "$FIXTURE/downloads"', "rm": "exit 0",
+        "chmod": f'exec {shutil.which("chmod")} "$@"', "tar": unpack if unpacked_node_is_first else "exit 0"}
+    if installed:
+        fakes["node"] = f"echo {installed}"
+    for name, body in fakes.items():
+        command = bin_dir / name
+        command.write_text("#!/bin/sh\n" + body + "\n")
+        command.chmod(0o755)
+    result = subprocess.run([shutil.which("sh"), "-eu"], input=f'work="{tmp_path}"\n' + block + "echo continued\n",
+        text=True, capture_output=True, env={"PATH": str(bin_dir), "FIXTURE": str(tmp_path)}, timeout=10)
+
+    log = tmp_path / "downloads"
+    if outcome == "kept":
+        assert result.returncode == 0 and result.stdout == "continued\n" and not log.exists()
+    else:
+        assert log.read_text().split() == ["https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.xz"]
+        if outcome == "downloaded":
+            assert result.returncode == 0 and result.stdout == "continued\n"
+        else:
+            assert result.returncode == 1 and result.stdout == "" and "another node comes first on PATH" in result.stderr
+
+
 @pytest.mark.parametrize("failure", [None, "enrollment", "enrollment-timeout", "agent", "ffmpeg", "runtime", "start"])
 def test_installer_verifies_pinned_bundle_before_enabling_service(tmp_path, failure):
     import shutil
@@ -671,7 +750,7 @@ def test_homekit_encoder_must_be_local_or_a_node_id():
         CameraHomeKitConfig(encoder="../other")
 
 
-@pytest.mark.skipif(os.environ.get("HKSV_CAMERA_RUNTIME_TESTS") != "1", reason="optional Node 24 lifecycle integration")
+@pytest.mark.skipif(os.environ.get("HKSV_CAMERA_RUNTIME_TESTS") != "1", reason="optional Node.js lifecycle integration")
 def test_real_workers_keep_identity_reconfigure_independently_and_reset(tmp_path):
     def until(predicate):
         deadline = time.monotonic() + 30

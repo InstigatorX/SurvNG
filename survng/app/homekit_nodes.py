@@ -180,15 +180,21 @@ trap 'exit 1' HUP INT TERM
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl xz-utils libdrm2
-if ! command -v node >/dev/null 2>&1 || [ "$(node --version | cut -d. -f1)" != "v24" ]; then
+node_major=$(command -v node >/dev/null 2>&1 && node --version | cut -d. -f1 || true)
+if [ "$node_major" != v24 ] && [ "$node_major" != v26 ]; then
   case "$(uname -m)" in
     x86_64) node_arch=x64 ;;
     aarch64) node_arch=arm64 ;;
     *) echo "This installer supports x86_64 and arm64." >&2; exit 1 ;;
   esac
-  curl -fsSL "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-${{node_arch}}.tar.xz" -o "$work/survng-node.tar.xz"
+  curl -fsSL "https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-${{node_arch}}.tar.xz" -o "$work/survng-node.tar.xz"
   tar -xJf "$work/survng-node.tar.xz" -C /usr/local --strip-components=1
   rm -f "$work/survng-node.tar.xz"
+  # The rest of this script and the service use the first node on PATH.
+  if [ "$(command -v node >/dev/null 2>&1 && node --version | cut -d. -f1 || true)" != v26 ]; then
+    echo "Node.js 26 was installed in /usr/local/bin, but another node comes first on PATH. Put /usr/local/bin first and run this again." >&2
+    exit 1
+  fi
 fi
 mkdir -m 0700 /opt/survng-homekit-node
 reserved=1
