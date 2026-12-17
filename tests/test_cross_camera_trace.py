@@ -106,11 +106,12 @@ class CrossCameraTraceTests(unittest.TestCase):
                 **subject,
             )
 
-        car = trace(object_label="car", scene_object_id="subject-car")
+        car = trace(object_label="car", scene_object_id="subject-car", track_id=4)
         # The incident's face belongs to its person, not to the car.
         self.assertEqual([(item["event_id"], item["match_strength"]) for item in car["matches"]], [(44, "context_candidate")])
         self.assertEqual(appearance.call_args.kwargs["scene_object_id"], "subject-car")
         self.assertEqual(appearance.call_args.kwargs["model_kind"], "vehicle")
+        self.assertEqual(appearance.call_args.kwargs["subject_track_id"], 4)
 
         person = trace(object_label="person", scene_object_id="subject-person")
         self.assertEqual([(item["event_id"], item["match_strength"]) for item in person["matches"]], [(43, "confirmed_identity")])

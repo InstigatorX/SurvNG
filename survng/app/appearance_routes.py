@@ -563,6 +563,7 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
         limit: int = 16,
         scene_object_id: str = "",
         object_label: str = "",
+        track_id: int | None = None,
     ) -> dict[str, Any]:
         bounded_hours = max(0.25, min(float(hours), 24.0 * 30.0))
         bounded_limit = max(1, min(int(limit), 100))
@@ -616,6 +617,7 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
                 limit=100,
                 scene_object_id=subject_id,
                 model_kind=family,
+                subject_track_id=track_id if subject_id else None,
             )
             temporal = active_manager.events.between(
                 (anchor_at - timedelta(seconds=window)).isoformat(),

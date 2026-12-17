@@ -807,6 +807,7 @@ class IncidentQueryService:
         object_label: str = "",
         face_name: str = "",
         scene_object_id: str = "",
+        track_id: int | None = None,
         time_zone: str = "America/New_York",
         limit: int = 12,
     ) -> dict[str, Any]:
@@ -820,6 +821,7 @@ class IncidentQueryService:
                 object_label=object_label,
                 face_name=face_name,
                 scene_object_id=scene_object_id,
+                track_id=track_id,
                 start_at=start_at,
                 end_at=end_at,
                 time_zone=time_zone,
@@ -1015,6 +1017,7 @@ def create_incident_query_router(
         object_label: str = "",
         face_name: str = "",
         scene_object_id: str = "",
+        track_id: int | None = None,
         time_zone: str = "America/New_York",
         limit: int = 12,
     ) -> dict[str, Any]:
@@ -1027,6 +1030,7 @@ def create_incident_query_router(
                 object_label=object_label,
                 face_name=face_name,
                 scene_object_id=scene_object_id,
+                track_id=track_id,
                 time_zone=time_zone,
                 limit=limit,
             )

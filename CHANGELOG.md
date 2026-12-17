@@ -13,8 +13,9 @@
 - **Follow one subject on the Trail.** Choose a sighting at the top of the
   Trail to trace only that person, vehicle or animal. Its own appearance and
   kind are searched, so a car is no longer linked through a person in the
-  same incident, and a face only links a person. Sightings recorded before
-  subjects were stored fall back to matching by kind.
+  same incident, and a face only links a person. Two people or two cars in
+  one incident are told apart by their tracks; where a sighting has no track
+  of its own, its kind is matched.
 - **HomeKit runs on Node.js 24 or 26.** It previously needed exactly 24.
   Servers and encoders already on 24 keep working. A new native install and
   a new encoder get Node.js 26. The setting is now named **Node.js

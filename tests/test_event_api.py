@@ -254,13 +254,15 @@ class EventApiSerializationTest(unittest.TestCase):
             patch.object(main.INCIDENT_QUERIES, "resolve_event", return_value=None),
         ):
             whole = handler(7)
-            subject = handler(7, scene_object_id="subject-car", object_label="car")
+            subject = handler(7, scene_object_id="subject-car", object_label="car", track_id=4)
             other = handler(7, scene_object_id="subject-dog", object_label="dog")
 
         self.assertEqual(sorted(item["event_id"] for item in whole["matches"]), [8, 9])
         self.assertEqual([item["event_id"] for item in subject["matches"]], [8])
         self.assertEqual(matches.call_args_list[1].kwargs["scene_object_id"], "subject-car")
         self.assertEqual(matches.call_args_list[1].kwargs["model_kind"], "vehicle")
+        self.assertEqual(matches.call_args_list[1].kwargs["subject_track_id"], 4)
+        self.assertIsNone(matches.call_args_list[0].kwargs["subject_track_id"])
         self.assertEqual(matches.call_args_list[0].kwargs["scene_object_id"], "")
         self.assertEqual(matches.call_args_list[0].kwargs["model_kind"], "")
         # A subject no ReID model describes has no family to share.

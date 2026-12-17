@@ -66,6 +66,7 @@ export function IncidentTrail({
   const anchor = Number.isInteger(Number(anchorId)) && Number(anchorId) > 0 ? Number(anchorId) : null;
   const sceneObjectId = subject?.id || "";
   const objectLabel = subject?.label || "";
+  const trackId = subject?.trackId ?? null;
 
   useEffect(() => {
     if (!anchor) {
@@ -75,9 +76,9 @@ export function IncidentTrail({
     const controller = new AbortController();
     setState({ loading: true, trace: null, related: null, errors: [] });
     Promise.allSettled([
-      loadJson(crossCameraTracePath(anchor, { time_zone: timeZone, scene_object_id: sceneObjectId, object_label: sceneObjectId ? objectLabel : "" }),
+      loadJson(crossCameraTracePath(anchor, { time_zone: timeZone, scene_object_id: sceneObjectId, object_label: sceneObjectId ? objectLabel : "", track_id: trackId }),
         controller.signal, "Cross-camera trace unavailable"),
-      loadJson(relatedIncidentsPath(anchor, 24, 16, sceneObjectId ? { sceneObjectId, objectLabel } : null),
+      loadJson(relatedIncidentsPath(anchor, 24, 16, sceneObjectId ? { sceneObjectId, objectLabel, trackId } : null),
         controller.signal, "Related incidents are unavailable."),
     ]).then(([trace, related]) => {
       if (controller.signal.aborted) return;
@@ -93,7 +94,7 @@ export function IncidentTrail({
       });
     });
     return () => controller.abort();
-  }, [anchor, timeZone, sceneObjectId, objectLabel]);
+  }, [anchor, timeZone, sceneObjectId, objectLabel, trackId]);
 
   const candidates = useMemo(() => mergeTrailCandidates({
     trace: state.trace, related: state.related, anchorEventId: anchor, incidentEventIds,

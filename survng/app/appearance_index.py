@@ -326,12 +326,14 @@ class AppearanceIndex:
         track_id: int | None = None,
         scene_object_id: str = "",
         model_kind: str = "",
+        subject_track_id: int | None = None,
     ) -> list[dict[str, Any]]:
         """Return strongest compatible incident matches without exposing vectors.
 
-        ``scene_object_id`` narrows the anchor to one subject's vectors on the
-        event. Vectors stored before subjects were recorded carry no subject,
-        so when none match, ``model_kind`` keeps the anchor to that family.
+        ``scene_object_id`` narrows the anchor to one subject of the event.
+        Only backfilled vectors name their subject; live tracking stores them
+        by track. So the anchor is the subject's own vectors when any exist,
+        else those of ``subject_track_id``, else all of ``model_kind``.
         """
         bounded_limit = max(1, min(int(limit), 100))
         best: dict[int, _Match] = {}
@@ -357,6 +359,13 @@ class AppearanceIndex:
             ).fetchone():
                 anchor_sql += " and scene_object_id = ?"
                 args.append(subject)
+            elif subject and subject_track_id is not None and connection.execute(
+                "select 1 from appearance_embeddings where event_id = ? and track_id = ?"
+                " and (? = '' or model_kind = ?) limit 1",
+                (int(event_id), int(subject_track_id), family, family),
+            ).fetchone():
+                anchor_sql += " and track_id = ? and (? = '' or model_kind = ?)"
+                args += [int(subject_track_id), family, family]
             elif family:
                 anchor_sql += " and model_kind = ?"
                 args.append(family)

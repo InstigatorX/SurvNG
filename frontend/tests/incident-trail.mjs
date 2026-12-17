@@ -60,15 +60,19 @@ assert.deepEqual(trailGroups({ candidates: [], frames: [], startEpoch: epoch(0),
 
 // Sightings that can be followed: each needs the event of its best observation.
 const subjects = trailSubjects([
-  { id: "a", label: "person", source_event_id: 5, observations: [{ event_id: 5, camera_id: "door" }, { event_id: 6, camera_id: "yard" }] },
-  { id: "b", label: "person", source_event_id: 7, observations: [{ event_id: 7, camera_id: "gate" }] },
+  { id: "a", label: "Mail carrier", source_event_id: 5, observations: [
+    { event_id: 5, camera_id: "door", label: "person", confidence: .4, track_id: 3 },
+    { event_id: 5, camera_id: "door", label: "person", confidence: .9, track_id: 12 },
+    { event_id: 6, camera_id: "yard", label: "person", confidence: .95, track_id: 1 }] },
+  { id: "b", label: "Mail carrier", source_event_id: 7, observations: [{ event_id: 7, camera_id: "gate", label: "person" }] },
   { id: "c", label: "car", source_event_id: null, observations: [] },
   { id: "d", label: "dog", source_event_id: 9 },
 ], (object) => object.label);
-assert.deepEqual(subjects.map((subject) => [subject.id, subject.name, subject.eventId, subject.eventIds, subject.cameraIds]), [
-  ["a", "person 1", 5, [5, 6], ["door", "yard"]],
-  ["b", "person 2", 7, [7], ["gate"]],
-  ["d", "dog", 9, [9], []],
+// The name is the reader's label; the search label and track are the detector's on that event.
+assert.deepEqual(subjects.map((subject) => [subject.id, subject.name, subject.label, subject.trackId, subject.eventId, subject.eventIds, subject.cameraIds]), [
+  ["a", "Mail carrier 1", "person", 12, 5, [5, 6], ["door", "yard"]],
+  ["b", "Mail carrier 2", "person", null, 7, [7], ["gate"]],
+  ["d", "dog", "dog", null, 9, [9], []],
 ]);
 assert.deepEqual(trailSubjects(null, String), []);
 

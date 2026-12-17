@@ -113,6 +113,7 @@ def build_cross_camera_trace(
     object_label: str = "",
     face_name: str = "",
     scene_object_id: str = "",
+    track_id: int | None = None,
     start_at: str = "",
     end_at: str = "",
     time_zone: str = "America/New_York",
@@ -121,7 +122,8 @@ def build_cross_camera_trace(
     """Build a bounded cross-camera investigation timeline around an anchor incident.
 
     With ``scene_object_id`` the trace follows that one subject of the anchor
-    event: its own appearance vectors, its label, and faces only for a person.
+    event: its own appearance vectors (or those of its ``track_id``), its
+    detector label as ``object_label``, and faces only for a person.
     """
     wanted_label = str(object_label or "").strip().lower()
     subject_id = str(scene_object_id or "").strip()
@@ -173,6 +175,7 @@ def build_cross_camera_trace(
                 limit=100,
                 scene_object_id=subject_id,
                 model_kind=appearance_family(wanted_label, tracking) if subject_id else "",
+                subject_track_id=track_id if subject_id else None,
             )
         except Exception:
             LOGGER.exception(

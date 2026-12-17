@@ -138,15 +138,24 @@ export const TRAIL_GROUPS = [
 export function trailSubjects(objects, nameOf) {
   const subjects = (Array.isArray(objects) ? objects : [])
     .filter((object) => object?.id != null && Number.isInteger(Number(object.source_event_id)) && Number(object.source_event_id) > 0)
-    .map((object) => ({
+    .map((object) => {
+      // The searches need what the detector saw on that event: a corrected
+      // label is the reader's word, and vectors are stored by track.
+      const best = (object.observations || [])
+        .filter((observation) => Number(observation?.event_id) === Number(object.source_event_id))
+        .sort((left, right) => Number(right.confidence || 0) - Number(left.confidence || 0))[0];
+      const trackId = best?.track_id;
+      return {
       id: String(object.id),
-      label: String(object.label || ""),
+      label: String(best?.label || object.label || "").toLowerCase(),
+      trackId: trackId != null && trackId !== "" && Number.isInteger(Number(trackId)) ? Number(trackId) : null,
       name: nameOf(object),
       eventId: Number(object.source_event_id),
       eventIds: [...new Set([object.source_event_id, ...(object.observations || []).map((observation) => observation?.event_id)]
         .map(Number).filter((id) => Number.isInteger(id) && id > 0))],
       cameraIds: [...new Set((object.observations || []).map((observation) => String(observation?.camera_id || "")).filter(Boolean))],
-    }));
+      };
+    });
   const total = new Map();
   for (const subject of subjects) total.set(subject.name, (total.get(subject.name) || 0) + 1);
   const seen = new Map();
