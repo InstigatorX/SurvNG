@@ -197,6 +197,67 @@ class AppearanceIndexTest(unittest.TestCase):
         self.assertTrue(all(item["anchor_track_id"] == 2 for item in matches))
         self.assertEqual(missing, [])
 
+    def test_scene_object_filters_anchor_to_one_subject(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            anchor = int(store.add_event("gate", "motion")["id"])
+            person_match = int(store.add_event("foyer", "motion")["id"])
+            car_match = int(store.add_event("driveway", "motion")["id"])
+            legacy = int(store.add_event("gate", "motion")["id"])
+            index = AppearanceIndex(store.db_path)
+            person = {"label": "person", "model_kind": "person", "model_fingerprint": "person-v1", "match_threshold": 0.8}
+            car = {"label": "car", "model_kind": "vehicle", "model_fingerprint": "vehicle-v1", "match_threshold": 0.8}
+            index.replace_event(anchor, "gate", [
+                {**person, "track_id": 1, "embedding": np.asarray([1.0, 0.0]), "scene_object_id": "subject-person"},
+                {**car, "track_id": 2, "embedding": np.asarray([1.0, 0.0]), "scene_object_id": "subject-car"},
+            ])
+            # Vectors stored before subjects were recorded name none.
+            index.replace_event(legacy, "gate", [
+                {**person, "track_id": 1, "embedding": np.asarray([1.0, 0.0])},
+                {**car, "track_id": 2, "embedding": np.asarray([1.0, 0.0])},
+            ])
+            index.replace_event(person_match, "foyer", [{**person, "track_id": 10, "embedding": np.asarray([1.0, 0.0])}])
+            index.replace_event(car_match, "driveway", [{**car, "track_id": 20, "embedding": np.asarray([1.0, 0.0])}])
+
+            def events(event_id, **subject):
+                return sorted(item["event_id"] for item in index.matches(event_id, **subject))
+
+            self.assertEqual(events(anchor), [person_match, car_match])
+            self.assertEqual(events(anchor, scene_object_id="subject-car", model_kind="vehicle"), [car_match])
+            self.assertEqual(events(anchor, scene_object_id="subject-person", model_kind="person"), [person_match])
+            # No vector names the subject: its model family stands in.
+            self.assertEqual(events(legacy, scene_object_id="subject-car", model_kind="vehicle"), [car_match])
+            # A subject with neither has no appearance; another's is not used.
+            self.assertEqual(events(legacy, scene_object_id="subject-dog"), [])
+
+    def test_subject_track_separates_live_tracked_subjects_of_one_family(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            anchor = int(store.add_event("gate", "motion")["id"])
+            first_match = int(store.add_event("foyer", "motion")["id"])
+            second_match = int(store.add_event("driveway", "motion")["id"])
+            index = AppearanceIndex(store.db_path)
+            person = {"label": "person", "model_kind": "person", "model_fingerprint": "person-v1", "match_threshold": 0.8}
+            # Live tracking stores vectors by track and names no subject.
+            index.replace_event(anchor, "gate", [
+                {**person, "track_id": 1, "embedding": np.asarray([1.0, 0.0])},
+                {**person, "track_id": 2, "embedding": np.asarray([0.0, 1.0])},
+            ])
+            index.replace_event(first_match, "foyer", [{**person, "track_id": 10, "embedding": np.asarray([1.0, 0.0])}])
+            index.replace_event(second_match, "driveway", [{**person, "track_id": 20, "embedding": np.asarray([0.0, 1.0])}])
+
+            def similar(**subject):
+                return [item["event_id"] for item in index.matches(anchor, scene_object_id="subject", model_kind="person", **subject)
+                        if item["visually_similar"]]
+
+            self.assertEqual(similar(subject_track_id=1), [first_match])
+            self.assertEqual(similar(subject_track_id=2), [second_match])
+            # A track with no vector on the event: the family stands in.
+            self.assertEqual(sorted(similar(subject_track_id=99)), [first_match, second_match])
+            self.assertEqual(sorted(similar()), [first_match, second_match])
+            # The track only narrows a subject; it does not filter on its own.
+            self.assertEqual(len(index.matches(anchor, subject_track_id=1)), 2)
+
     def test_oldest_exact_match_survives_more_than_ten_thousand_newer_vectors(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))

@@ -118,7 +118,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET | `/api/incidents`, `/api/incidents/feed` | Incident list; compact live feed |
 | GET | `/api/incidents/{incident_id}` | One incident |
 | GET | `/api/incidents/detail`, `/api/incidents/by-event/{event_id}` | Incident by its events |
-| GET | `/api/incidents/by-event/{event_id}/cross-camera-trace` | Cross-camera trace |
+| GET | `/api/incidents/by-event/{event_id}/cross-camera-trace` | Cross-camera trace. `scene_object_id` with the detector `object_label` and `track_id` follows one subject of the event |
 | GET | `/api/incidents/notification/{incident_id}` | Incident as sent in notifications |
 | GET, POST | `/api/incident-priority-rules` | List rules and configured camera zones, or create a rule (admin) |
 | PUT, DELETE | `/api/incident-priority-rules/{rule_id}` | Replace or delete a rule (admin) |
@@ -136,7 +136,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET | `/api/events`, `/api/events/{event_id}` | Raw events |
 | GET | `/api/events/{event_id}/snapshot.jpg`, `/thumbnail.jpg` | Evidence image; thumbnail (`object_focus`, `zoom`, `aspect_w`, `aspect_h`) |
 | GET | `/api/events/{event_id}/clip.mp4`, `/stream.m3u8` | Clip, and HLS around the event |
-| GET | `/api/events/{event_id}/related-incidents`, `/appearance-matches` | Nearby incidents; visual appearance matches |
+| GET | `/api/events/{event_id}/related-incidents`, `/appearance-matches` | Nearby incidents (`scene_object_id` with the detector `object_label` and `track_id` follows one subject of the event); visual appearance matches |
 | POST | `/api/events/{event_id}/detect` | Re-run detection on the event (admin) |
 | GET | `/api/observations`, `/api/observations/{record_id}`, `/api/observations/{sample_id}/snapshot` | Observations reached from Incidents |
 

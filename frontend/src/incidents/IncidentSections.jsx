@@ -38,7 +38,7 @@ export function SlidingPanel({ id, open, children, className = "" }) {
   </div>;
 }
 
-export function IncidentSections({ speech, expanded, onExpand, count, sightingsHeadingRef, onClear, anchorEventId, incidentEventIds, startEpoch, endEpoch, cameraNameById, timeZone, selectedEventId, onSelect, evidenceFrames, selectedEvidenceSrc, onSelectEvidence, children }) {
+export function IncidentSections({ speech, expanded, onExpand, count, sightingsHeadingRef, onClear, anchorEventId, incidentEventIds, startEpoch, endEpoch, cameraNameById, timeZone, selectedEventId, onSelect, trailSubjects, trailSubjectId, evidenceFrames, selectedEvidenceSrc, onSelectEvidence, children }) {
   const id = useId();
   const sections = [
     ...(speech ? [{ key: "speech", label: "Speech", content: speech }] : []),
@@ -46,7 +46,7 @@ export function IncidentSections({ speech, expanded, onExpand, count, sightingsH
     // What the incident's cameras saved, with what may be the same subject elsewhere.
     { key: "trail", label: "Trail", content: <IncidentTrail anchorEventId={anchorEventId} incidentEventIds={incidentEventIds}
       startEpoch={startEpoch} endEpoch={endEpoch} cameraNameById={cameraNameById} timeZone={timeZone}
-      selectedEventId={selectedEventId} onSelect={onSelect}
+      selectedEventId={selectedEventId} onSelect={onSelect} subjects={trailSubjects} initialSubjectId={trailSubjectId}
       frames={evidenceFrames} selectedFrameSrc={selectedEvidenceSrc} onSelectFrame={onSelectEvidence} /> },
   ];
 

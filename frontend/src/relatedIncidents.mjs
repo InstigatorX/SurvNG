@@ -11,11 +11,15 @@ export async function loadRelatedIncident(eventId, fetch) {
   return { ...event, representative_event_id: event.id, events: [event] };
 }
 
-export function relatedIncidentsPath(anchorEventId, hours = 24, limit = 16) {
+// `subject` follows one subject of the event: { sceneObjectId, objectLabel, trackId }.
+export function relatedIncidentsPath(anchorEventId, hours = 24, limit = 16, subject = null) {
   const eventId = Number(anchorEventId);
   const boundedHours = Math.max(1, Math.min(168, Number(hours) || 24));
   const boundedLimit = Math.max(1, Math.min(100, Number(limit) || 16));
-  return `/api/events/${eventId}/related-incidents?hours=${boundedHours}&limit=${boundedLimit}`;
+  const scope = subject?.sceneObjectId
+    ? `&${new URLSearchParams({ scene_object_id: String(subject.sceneObjectId), object_label: String(subject.objectLabel || ""),
+      ...(subject.trackId != null ? { track_id: String(subject.trackId) } : {}) })}` : "";
+  return `/api/events/${eventId}/related-incidents?hours=${boundedHours}&limit=${boundedLimit}${scope}`;
 }
 
 export function relatedIncidentThumbnailPath(eventId, width = 360, quality = 80) {

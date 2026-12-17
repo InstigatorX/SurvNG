@@ -224,6 +224,50 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertEqual(response["matches"][0]["sequence_delta_seconds"], 4.0)
         self.assertEqual(response["matches"][0]["incident_id"], "incident-gate-8")
 
+    def test_related_incidents_follow_one_subject_of_the_event(self) -> None:
+        both = json.dumps([{"label": "car"}, {"label": "person"}])
+        anchor = {"id": 7, "camera_id": "back-left", "created_at": "2026-08-05T21:52:05+00:00", "objects_json": both}
+        car = {"id": 8, "camera_id": "gate", "created_at": "2026-08-05T21:52:09+00:00",
+               "objects_json": json.dumps([{"label": "car"}])}
+        person = {"id": 9, "camera_id": "porch", "created_at": "2026-08-05T21:52:10+00:00",
+                  "objects_json": json.dumps([{"label": "person"}])}
+        app_config = AppConfig.model_validate({
+            "cameras": [
+                {"id": camera, "name": camera, "stream_url": f"rtsp://example.invalid/{camera}"}
+                for camera in ("back-left", "gate", "porch")
+            ],
+            "detector": {"tracking": {"vehicle_reid_labels": ["car"]}},
+        })
+        matches = Mock(return_value=[])
+        active_manager = SimpleNamespace(
+            events=SimpleNamespace(
+                get=lambda event_id: anchor if event_id == 7 else None,
+                between=Mock(return_value=[car, person, anchor]),
+            ),
+            appearance_index=SimpleNamespace(matches=matches),
+            config=app_config,
+        )
+        handler = main._appearance_route_bundle.handlers["event_related_incidents"]
+
+        with (
+            patch.object(main, "manager", active_manager),
+            patch.object(main.INCIDENT_QUERIES, "resolve_event", return_value=None),
+        ):
+            whole = handler(7)
+            subject = handler(7, scene_object_id="subject-car", object_label="car", track_id=4)
+            other = handler(7, scene_object_id="subject-dog", object_label="dog")
+
+        self.assertEqual(sorted(item["event_id"] for item in whole["matches"]), [8, 9])
+        self.assertEqual([item["event_id"] for item in subject["matches"]], [8])
+        self.assertEqual(matches.call_args_list[1].kwargs["scene_object_id"], "subject-car")
+        self.assertEqual(matches.call_args_list[1].kwargs["model_kind"], "vehicle")
+        self.assertEqual(matches.call_args_list[1].kwargs["subject_track_id"], 4)
+        self.assertIsNone(matches.call_args_list[0].kwargs["subject_track_id"])
+        self.assertEqual(matches.call_args_list[0].kwargs["scene_object_id"], "")
+        self.assertEqual(matches.call_args_list[0].kwargs["model_kind"], "")
+        # A subject no ReID model describes has no family to share.
+        self.assertEqual(other["matches"], [])
+
     def test_related_incidents_collapses_duplicate_route_observations(self) -> None:
         person_objects = json.dumps([{"label": "person", "incident_eligible": True}])
         anchor = {

@@ -24,6 +24,7 @@ import { ZoneLayer, drawableZones } from "../shared/evidence.jsx";
 import { depthReplayConfigured, replayModeAvailability, segmentReplayTracking } from "../objectTrackReplay.mjs";
 import { visualSearchObjects } from "../visualSearch.mjs";
 import { relatedIncidentThumbnailPath } from "../relatedIncidents.mjs";
+import { trailSubjects } from "../incidentTrail.mjs";
 import { IncidentSpeechPanel } from "./IncidentSpeech.jsx";
 import { CorrectPanel, ObjectCards, PathPanel, ObservedObjectsPanel } from "./IncidentStoryObjects.jsx";
 import { IncidentPeople } from "../people/IncidentPeople.jsx";
@@ -488,6 +489,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const selected = objects.find((object) => String(object.id) === String(selectedId)) || null;
   // A correction or a refresh can remove the selected object; then nothing is selected.
   const focusId = selected ? selectedId : null;
+  const subjects = useMemo(() => trailSubjects(objects, objectName), [objects]);
   // The incident's own events are its frames in the trail, never candidates.
   const incidentEventKey = (incident?.event_ids || (incident?.events || []).map((event) => event.id)).join(",");
   const incidentEventIds = useMemo(() => (incidentEventKey ? incidentEventKey.split(",").map(Number) : []), [incidentEventKey]);
@@ -992,6 +994,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   selectObject(null);
                   sightingsHeadingRef.current?.focus({ preventScroll: true });
                 } : null}
+                trailSubjects={subjects} trailSubjectId={focusId}
                 anchorEventId={relatedAnchorId} incidentEventIds={incidentEventIds} startEpoch={startEpoch} endEpoch={endEpoch} cameraNameById={{ get: cameraName }} timeZone={zone}
                 selectedEventId={selectedFrame?.relatedEventId} onSelect={showRelated}
                 evidenceFrames={evidenceFrames} selectedEvidenceSrc={selectedFrame?.selectionSrc || selectedFrame?.src} onSelectEvidence={showFrame}>

@@ -12,6 +12,8 @@
 .incident-detail-notice span { flex: 1; }
 .incident-detail-notice button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; }
 .incident-trail { display: grid; gap: 12px; }
+.incident-trail-subjects { display: flex; flex-wrap: wrap; gap: 6px; }
+.incident-trail-subjects .story-chip[aria-pressed="true"] { border-color: var(--accent); color: var(--text, inherit); background: color-mix(in srgb, var(--accent) 18%, transparent); }
 .incident-trail-group { display: grid; gap: 6px; }
 .incident-trail-group h3 { margin: 0; color: var(--muted); font-size: var(--text-xs); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
 .incident-trail-candidate > span:last-child { display: grid; gap: 2px; align-self: stretch; padding: 8px 12px; text-align: left; }
@@ -23,6 +25,9 @@
 /* Phones: each trail entry is one short row, picture beside its text. */
 @media (max-width: 640px) {
   .story-sections .incident-trail { gap: 8px; }
+  /* One row of subjects that scrolls sideways, not a wrapped block. */
+  .incident-trail-subjects { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .incident-trail-subjects .story-chip { flex: none; }
   .story-sections .incident-trail .incident-detail-frames { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .story-sections .incident-trail .incident-detail-frame { flex-direction: row; justify-content: flex-start; align-items: center; border-radius: 8px; text-align: left; }
   .story-sections .incident-trail .incident-detail-frame :is(img, .incident-detail-image-empty) { flex: none; width: 112px; }

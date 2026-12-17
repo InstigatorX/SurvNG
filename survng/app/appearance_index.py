@@ -324,8 +324,17 @@ class AppearanceIndex:
         cross_camera_only: bool = True,
         limit: int = 12,
         track_id: int | None = None,
+        scene_object_id: str = "",
+        model_kind: str = "",
+        subject_track_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Return strongest compatible incident matches without exposing vectors."""
+        """Return strongest compatible incident matches without exposing vectors.
+
+        ``scene_object_id`` narrows the anchor to one subject of the event.
+        Only backfilled vectors name their subject; live tracking stores them
+        by track. So the anchor is the subject's own vectors when any exist,
+        else those of ``subject_track_id``, else all of ``model_kind``.
+        """
         bounded_limit = max(1, min(int(limit), 100))
         best: dict[int, _Match] = {}
         with self._connect() as connection:
@@ -338,10 +347,32 @@ class AppearanceIndex:
                 where event_id = ? and embedding_size between 1 and ?
                   and typeof(embedding_blob) = 'blob' and length(embedding_blob) = embedding_size * 4
             """
-            args = [int(event_id), self.MAX_EMBEDDING_DIMENSIONS]
+            args: list[Any] = [int(event_id), self.MAX_EMBEDDING_DIMENSIONS]
             if track_id is not None:
                 anchor_sql += " and track_id = ?"
                 args.append(int(track_id))
+            subject = str(scene_object_id or "").strip()
+            family = str(model_kind or "").strip().lower()
+            if subject and connection.execute(
+                "select 1 from appearance_embeddings where event_id = ? and scene_object_id = ? limit 1",
+                (int(event_id), subject),
+            ).fetchone():
+                anchor_sql += " and scene_object_id = ?"
+                args.append(subject)
+            elif subject and subject_track_id is not None and connection.execute(
+                "select 1 from appearance_embeddings where event_id = ? and track_id = ?"
+                " and (? = '' or model_kind = ?) limit 1",
+                (int(event_id), int(subject_track_id), family, family),
+            ).fetchone():
+                anchor_sql += " and track_id = ? and (? = '' or model_kind = ?)"
+                args += [int(subject_track_id), family, family]
+            elif family:
+                anchor_sql += " and model_kind = ?"
+                args.append(family)
+            elif subject:
+                # A subject with no vector of its own and no ReID family has
+                # no appearance to compare; another subject's must not stand in.
+                anchor_sql += " and 0"
             # Close cursors before the connection even on cancellation. A
             # traceback retaining a partially read statement can pin the WAL.
             with closing(connection.execute(anchor_sql + " order by id", args)) as anchors:
