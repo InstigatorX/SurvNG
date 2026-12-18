@@ -776,3 +776,12 @@ def test_a_truck_beside_a_car_track_is_another_object(tmp_path):
     finish_tracking(store, event, track + trucks)
     assert any(subject["label"] == "car" and all(o.get("frame_source") == "recorded_main" for o in subject["observations"])
                for subject in subjects(store, event))
+
+
+def test_one_car_two_passes_reported_in_the_same_frames_still_joins_the_track(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [car(12.2, "recorded:A", 24.4), car(12.7, "recorded:A", 25.4),
+                        car(15.3, "recorded:B", 30.6), car(15.8, "recorded:B", 31.6),
+                        car(15.3, "demand:D", 30.7), car(15.8, "demand:D", 31.7)])
+    finish_tracking(store, event, car_track(event, [12.0 + 0.5 * step for step in range(10)], lambda t: 2 * t))
+    assert len(subjects(store, event)) == 1

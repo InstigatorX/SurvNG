@@ -1097,16 +1097,15 @@ class EventStoreSceneMixin:
         """
         tracked = {row[0] for row in conn.execute(
             "select distinct o.object_id from scene_observations o join scene_objects s on s.id=o.object_id "
-            "where o.episode_id=? and o.event_id=? and o.track_key!='' and s.association_locked=0 "
-            "and s.label_override is null and json_extract(o.payload_json,'$.frame_source')='tracking'",
-            (episode_id, event_id))}
+            "where o.episode_id=? and o.event_id=? and o.track_key like '%:tracking:%' "
+            "and s.association_locked=0 and s.label_override is null", (episode_id, event_id))}
         if not tracked:
             return False
         tracks = {}
         for object_id in tracked:
             rows = conn.execute(
-                "select captured_epoch,payload_json from scene_observations where object_id=? and track_key!='' "
-                "and json_extract(payload_json,'$.frame_source')='tracking' order by captured_epoch",
+                "select captured_epoch,payload_json from scene_observations where object_id=? "
+                "and track_key like '%:tracking:%' order by captured_epoch",
                 (object_id,)).fetchall()
             if len(rows) >= 2:
                 tracks[object_id] = [(row[0], json.loads(row[1])) for row in rows]
@@ -1135,6 +1134,19 @@ class EventStoreSceneMixin:
                     break
                 yield sightings[index]
 
+        def pass_of(track_key, item):
+            # The pass that reported a sighting: its key's namespace within
+            # the event (a tracking run keeps its run), else its frame source.
+            parts = str(track_key or "").split(":")
+            if len(parts) >= 4 and parts[1] == "tracking":
+                return ":".join(parts[:4])
+            if len(parts) >= 2 and parts[1]:
+                return ":".join(parts[:2])
+            return "untracked:" + str(item.get("frame_source") or "")
+
+        def tracking_pass(track_key, item):
+            return ":tracking:" in str(track_key or "") or item.get("frame_source") == "tracking"
+
         def kin(label, other):
             # Vehicle detections are labelled loosely: a truck beside a car track is a rival.
             return other == label or (label in EXPLAINED_VEHICLE_LABELS and other in EXPLAINED_VEHICLE_LABELS)
@@ -1155,19 +1167,20 @@ class EventStoreSceneMixin:
 
         def alone(object_id, subject, frame_epoch, track_item):
             # Any other detection of the tracking pass near the track there.
-            for _, other_id, _, _, other, _ in in_frame(frame_epoch):
-                if (other_id in (object_id, subject) or other.get("frame_source") != "tracking"
+            for _, other_id, _, other_key, other, _ in in_frame(frame_epoch):
+                if (other_id in (object_id, subject) or not tracking_pass(other_key, other)
                         or not kin(track_item.get("label"), other.get("label"))):
                     continue
                 if _overlap(other, track_item) >= EXPLAINED_RIVAL_OVERLAP:
                     return False
             return True
 
-        def single(observation_id, captured, item):
+        def single(observation_id, captured, track_key, item):
             # One pass reports an object once a frame: another detection of
             # the same pass beside this one there is a second object.
-            for other_id, _, _, _, other, _ in in_frame(captured):
-                if (other_id != observation_id and other.get("frame_source") == item.get("frame_source")
+            own = pass_of(track_key, item)
+            for other_id, _, _, other_key, other, _ in in_frame(captured):
+                if (other_id != observation_id and pass_of(other_key, other) == own
                         and kin(item.get("label"), other.get("label"))
                         and _overlap(other, item) >= EXPLAINED_RIVAL_OVERLAP):
                     return False
@@ -1178,16 +1191,16 @@ class EventStoreSceneMixin:
             reach = EXPLAINED_VEHICLE_SECONDS if label in EXPLAINED_VEHICLE_LABELS else EXPLAINED_OTHER_SECONDS
             times = [epoch for epoch, _ in track]
             for captured, track_key, item, corrected, observation_id in seen:
-                if (corrected or track_key and item.get("frame_source") == "tracking"
+                if (corrected or ":tracking:" in str(track_key or "")
                         or item.get("label") != label or item.get("frame_source") not in EXPLAINED_MAIN_SOURCES
-                        or not single(observation_id, captured, item)):
+                        or not single(observation_id, captured, track_key, item)):
                     return False
                 index = bisect.bisect_left(times, captured - SUBJECT_SAME_FRAME_SECONDS)
                 same = [entry for entry in track[index:] if abs(entry[0] - captured) <= SUBJECT_SAME_FRAME_SECONDS]
                 if same:
                     # The tracking pass reports an object once a frame: its
                     # other detection in that frame is another object.
-                    if item.get("frame_source") == "tracking":
+                    if tracking_pass(track_key, item):
                         return False
                     # Seen in a tracked frame: there, and nowhere else.
                     if not all(place(item, entry[1]) for entry in same):

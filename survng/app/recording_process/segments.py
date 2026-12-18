@@ -627,8 +627,9 @@ class SegmentPublisher:
                         # a segment), expect one as long after the last as the
                         # last was after the one before.
                         expected = self.sequence * seconds
-                        if (self.last_offset is not None and self.previous_offset is not None
-                                and self.last_offset >= expected):
+                        predicted = (self.last_offset is not None and self.previous_offset is not None
+                                     and self.last_offset >= expected)
+                        if predicted:
                             expected = self.last_offset + max(0.5, self.last_offset - self.previous_offset)
                         due = self.started + expected + self.clock.shift
                         # Long segments need enough lead to observe an early
@@ -636,7 +637,8 @@ class SegmentPublisher:
                         lead = max(0.25, 0.003 * seconds)
                         until = due - lead - time.monotonic()
                         if until > 0:
-                            delay = min(seconds, until)
+                            # A predicted cut can come sooner: keep checking.
+                            delay = min(0.5 if predicted else seconds, until)
                         elif -until <= lead + CUT_WATCH_SECONDS:
                             delay = CUT_POLL_SECONDS
                         else:
