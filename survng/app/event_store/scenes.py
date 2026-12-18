@@ -1142,10 +1142,15 @@ class EventStoreSceneMixin:
                 return ":".join(parts[:4])
             if len(parts) >= 2 and parts[1]:
                 return ":".join(parts[:2])
+            if tracking_pass(track_key, item):
+                return "tracking"
             return "untracked:" + str(item.get("frame_source") or "")
 
         def tracking_pass(track_key, item):
-            return ":tracking:" in str(track_key or "") or item.get("frame_source") == "tracking"
+            # Refinement always names its detections; a main-time detection
+            # without a key is the tracking pass's, untracked so far.
+            return (":tracking:" in str(track_key or "") or item.get("frame_source") == "tracking"
+                    or (not track_key and item.get("frame_source") == "recorded_main"))
 
         def kin(label, other):
             # Vehicle detections are labelled loosely: a truck beside a car track is a rival.

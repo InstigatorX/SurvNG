@@ -785,3 +785,18 @@ def test_one_car_two_passes_reported_in_the_same_frames_still_joins_the_track(tm
                         car(15.3, "demand:D", 30.7), car(15.8, "demand:D", 31.7)])
     finish_tracking(store, event, car_track(event, [12.0 + 0.5 * step for step in range(10)], lambda t: 2 * t))
     assert len(subjects(store, event)) == 1
+
+
+@pytest.mark.parametrize("source", ["recorded_main", "tracking"])
+def test_a_second_person_the_tracking_pass_saw_but_had_not_tracked_stays_separate(tmp_path, source):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(5.0, "recorded:Z", 70)])
+    track = [observation(11.0 + 0.5 * step, f"tracking:{event['id']}:run:1", 10, source=source) for step in range(6)]
+    beside = []
+    for second in (12.0, 12.5):
+        item = observation(second, None, 14, source=source)
+        del item["scene_track_key"]
+        beside.append(item)
+    finish_tracking(store, event, track + beside)
+    assert sorted(len(subject["observations"]) for subject in subjects(store, event)) == [1, 2, 6]
+
