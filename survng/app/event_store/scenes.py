@@ -325,6 +325,21 @@ SUBJECT_REST_SECONDS = 45.0
 # somewhere else.
 SUBJECT_SETTLED_OVERLAP = 0.5
 SUBJECT_ELSEWHERE_OVERLAP = 0.3
+# A dense track explains another subject's sightings when each one lies on the
+# track: tracked sightings close on both sides (vehicles move further between
+# samples), or one close side at the track's ends, with the box where the
+# track was. In the tracking frames around each sighting no other detection
+# of that label may be near the track: two objects there would be detected
+# twice. Only sightings timed by the main recording qualify; live sightings
+# carry the live stream's clock.
+EXPLAINED_VEHICLE_SECONDS = 0.6
+EXPLAINED_OTHER_SECONDS = 1.0
+EXPLAINED_END_SECONDS = 0.3
+EXPLAINED_AREA_RATIO = 0.6
+EXPLAINED_CENTRE_SHORT_SIDE = 0.25
+EXPLAINED_RIVAL_OVERLAP = 0.3
+EXPLAINED_VEHICLE_LABELS = frozenset({"car", "truck", "bus", "motorcycle", "bicycle", "vehicle"})
+EXPLAINED_MAIN_SOURCES = frozenset({"recorded_main", "tracking"})
 # Speed is read from two of the subject's own sightings at least this far
 # apart; rest also from the furthest one within the longer span.
 SUBJECT_HISTORY_MIN_SECONDS = 1.0
@@ -1063,6 +1078,133 @@ class EventStoreSceneMixin:
                 return False
         return self._scene_join_subjects(conn, rested, object_id)
 
+    def _scene_absorb_explained_subjects(self, conn, episode_id):
+        """Join subjects whose every sighting a dense track explains.
+
+        Refinement and other passes are grouped once, as they are stored,
+        against the sparse evidence of the moment. Tracking stored later shows
+        where its object was at every sample; a subject all of whose
+        sightings lie on one track, with that track alone there in the
+        tracking frames around them, is that object. Only the track's own
+        tracked sightings are judged against, a subject that fits more than
+        one track is left as it is, and so is one with a track of its own,
+        one an operator corrected, or one with a sighting timed by the live
+        stream. Judged once tracking of the event has finished, when the
+        other passes' evidence is complete too. Returns whether any subject
+        was joined.
+        """
+        tracked = {row[0] for row in conn.execute(
+            "select distinct o.object_id from scene_observations o join scene_objects s on s.id=o.object_id "
+            "where o.episode_id=? and o.track_key!='' and s.association_locked=0 and s.label_override is null "
+            "and json_extract(o.payload_json,'$.frame_source')='tracking'", (episode_id,))}
+        if not tracked:
+            return False
+        tracks = {}
+        for object_id in tracked:
+            rows = conn.execute(
+                "select captured_epoch,payload_json from scene_observations where object_id=? and track_key!='' "
+                "and json_extract(payload_json,'$.frame_source')='tracking' order by captured_epoch",
+                (object_id,)).fetchall()
+            if len(rows) >= 2:
+                tracks[object_id] = [(row[0], json.loads(row[1])) for row in rows]
+        if not tracks:
+            return False
+        low = min(track[0][0] for track in tracks.values()) - EXPLAINED_OTHER_SECONDS
+        high = max(track[-1][0] for track in tracks.values()) + EXPLAINED_OTHER_SECONDS
+        rows = conn.execute(
+            "select o.id,o.object_id,o.captured_epoch,o.track_key,o.payload_json,s.association_locked,s.label_override "
+            "from scene_observations o join scene_objects s on s.id=o.object_id "
+            "where o.episode_id=? and o.captured_epoch between ? and ?", (episode_id, low, high)).fetchall()
+        sightings = [(row["object_id"], row["captured_epoch"], row["track_key"], json.loads(row["payload_json"]),
+                      bool(row["association_locked"] or row["label_override"] is not None)) for row in rows]
+        candidates = {}
+        for object_id, captured, track_key, item, corrected in sightings:
+            if object_id not in tracks:
+                candidates.setdefault(object_id, []).append((captured, track_key, item, corrected))
+        by_frame = {}
+        for object_id, captured, _key, item, _corrected in sightings:
+            if item.get("frame_source") == "tracking":
+                by_frame.setdefault(round(captured, 2), []).append((object_id, item))
+
+        def place(item, expected):
+            if _overlap(item, expected) < SUBJECT_MATCH_OVERLAP:
+                return False
+            try:
+                a, b = _normalized_box(item), _normalized_box(expected)
+            except (KeyError, TypeError, ValueError):
+                return False
+            area_a, area_b = (a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1])
+            if min(area_a, area_b) <= 0 or min(area_a, area_b) / max(area_a, area_b) < EXPLAINED_AREA_RATIO:
+                return False
+            short = min(b[2] - b[0], b[3] - b[1])
+            distance = math.hypot((a[0] + a[2] - b[0] - b[2]) / 2, (a[1] + a[3] - b[1] - b[3]) / 2)
+            return distance <= EXPLAINED_CENTRE_SHORT_SIDE * short
+
+        def alone(object_id, subject, frame_epoch, track_item):
+            # Any other detection of the tracking pass near the track there.
+            for other_id, other in by_frame.get(round(frame_epoch, 2), []):
+                if other_id in (object_id, subject) or other.get("label") != track_item.get("label"):
+                    continue
+                if abs(float(other.get("captured_at_epoch") or frame_epoch) - frame_epoch) > SUBJECT_SAME_FRAME_SECONDS:
+                    continue
+                if _overlap(other, track_item) >= EXPLAINED_RIVAL_OVERLAP:
+                    return False
+            return True
+
+        def explains(object_id, track, subject, seen):
+            label = track[0][1].get("label")
+            reach = EXPLAINED_VEHICLE_SECONDS if label in EXPLAINED_VEHICLE_LABELS else EXPLAINED_OTHER_SECONDS
+            times = [epoch for epoch, _ in track]
+            for captured, track_key, item, corrected in seen:
+                if (corrected or track_key and item.get("frame_source") == "tracking"
+                        or item.get("label") != label or item.get("frame_source") not in EXPLAINED_MAIN_SOURCES):
+                    return False
+                index = bisect.bisect_left(times, captured - SUBJECT_SAME_FRAME_SECONDS)
+                same = [entry for entry in track[index:] if abs(entry[0] - captured) <= SUBJECT_SAME_FRAME_SECONDS]
+                if same:
+                    # The tracking pass reports an object once a frame: its
+                    # other detection in that frame is another object.
+                    if item.get("frame_source") == "tracking":
+                        return False
+                    # Seen in a tracked frame: there, and nowhere else.
+                    if not all(place(item, entry[1]) for entry in same):
+                        return False
+                    if not alone(object_id, subject, same[0][0], same[0][1]):
+                        return False
+                    continue
+                before = track[index - 1] if index > 0 else None
+                after = track[index] if index < len(track) else None
+                if before is not None and after is not None:
+                    if captured - before[0] > reach or after[0] - captured > reach:
+                        return False
+                    expected = _box_between(before[1], after[1], (captured - before[0]) / (after[0] - before[0]))
+                    frames = (before, after)
+                else:
+                    edge = before or after
+                    if edge is None or abs(edge[0] - captured) > EXPLAINED_END_SECONDS:
+                        return False
+                    expected, frames = edge[1], (edge,)
+                if expected is None or not place(item, expected):
+                    return False
+                if not all(alone(object_id, subject, epoch, frame_item) for epoch, frame_item in frames):
+                    return False
+            return True
+
+        joined = False
+        for subject, seen in candidates.items():
+            fits = [object_id for object_id, track in tracks.items()
+                    if track[0][0] - EXPLAINED_END_SECONDS <= min(entry[0] for entry in seen)
+                    and max(entry[0] for entry in seen) <= track[-1][0] + EXPLAINED_END_SECONDS
+                    and explains(object_id, track, subject, seen)]
+            if len(fits) != 1:
+                continue
+            # Every sighting of the subject, not only those in this window.
+            total = conn.execute("select count(*) from scene_observations where object_id=?", (subject,)).fetchone()[0]
+            if total != len(seen):
+                continue
+            joined = self._scene_join_subjects(conn, fits[0], subject) or joined
+        return joined
+
     def _scene_claim_glimpses(self, conn, episode_id, observation_id, since, judge):
         """Join the glimpses a subject's stored sighting shows to be that subject.
 
@@ -1530,6 +1672,11 @@ class EventStoreSceneMixin:
             self._scene_claim_glimpses(conn, episode_id, observation_id, since, stored_sighting_continues)
         for object_id in dict.fromkeys(settling):
             changed = self._scene_settle_subject(conn, object_id, settled_sighting_continues) or changed
+        finished = next((o.get("object_tracking", {}).get("state") for o in objects
+                         if isinstance(o, dict) and o.get("status") == "object_tracking"
+                         and isinstance(o.get("object_tracking"), dict)), None)
+        if finished in {"complete", "completed", "interrupted"}:
+            changed = self._scene_absorb_explained_subjects(conn, episode_id) or changed
         for index, cover in presentation:
             supporting_id = cover_observations.get(index)
             if supporting_id is None:

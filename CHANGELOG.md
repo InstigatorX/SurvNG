@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A finished track gathers the subjects it explains.** Sightings from
+  refinement and other passes were grouped once, as they were stored, against
+  sparse evidence, so one car could stay listed several times after tracking
+  followed it. When tracking finishes, a subject all of whose sightings lie on
+  one track, with nothing else of that label near the track in the frames
+  around them, now joins it. Live-stream sightings are left out for now: their
+  clock differs from the recording's.
 - **Recorded tracking can decode on the GPU, chosen per format.** Under
   **Tracking & ReID**, H.264 and H.265 cameras each have a choice: software
   (the default), GPU decode with CPU resizing (frames identical to software,

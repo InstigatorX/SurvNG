@@ -659,3 +659,93 @@ def test_distant_car_passing_behind_cover_is_one_subject(tmp_path):
         store.record_scene_observations(event["id"], batch)
     assert len(subjects(store, event)) == 1
 
+
+
+def car(second, key, x, *, source="recorded_main", **extra):
+    item = observation(second, key, x, source=source, **extra)
+    item["label"] = "car"
+    return item
+
+
+def finish_tracking(store, event, observations, state="complete"):
+    store.update_object_tracking(event["id"], {"state": state, "scene_observations": observations})
+
+
+def car_track(event, seconds, x_at, track=1, y=10):
+    return [car(second, f"tracking:{event['id']}:run:{track}", x_at(second), source="tracking", **({} if y == 10 else {}))
+            for second in seconds]
+
+
+def test_subjects_a_finished_track_explains_join_it(tmp_path):
+    store = EventStore(tmp_path)
+    # Refinement saw one car in two short bursts too far apart to connect.
+    event = add(store, [car(12.2, "recorded:A", 24.4), car(12.7, "recorded:A", 25.4),
+                        car(15.3, "recorded:B", 30.6), car(15.8, "recorded:B", 31.6)])
+    assert len(subjects(store, event)) == 2
+    # The track's first sightings continue the first burst; the second lies on its path.
+    finish_tracking(store, event, car_track(event, [12.0 + 0.5 * step for step in range(10)], lambda t: 2 * t))
+    assert len(subjects(store, event)) == 1
+
+
+def test_explained_subjects_join_only_once_tracking_has_finished(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [car(12.2, "recorded:A", 24.4), car(12.7, "recorded:A", 25.4),
+                        car(15.3, "recorded:B", 30.6), car(15.8, "recorded:B", 31.6)])
+    store.update_object_tracking(event["id"], {"state": "active", "scene_observations": car_track(
+        event, [12.0 + 0.5 * step for step in range(10)], lambda t: 2 * t)})
+    assert len(subjects(store, event)) == 2
+    finish_tracking(store, event, [])
+    assert len(subjects(store, event)) == 1
+
+
+def test_two_objects_the_tracking_pass_saw_apart_are_not_joined(tmp_path):
+    store = EventStore(tmp_path)
+    # Refinement's sightings fit the tracked person, but in the tracking frames
+    # around them the pass also detected someone else close beside them.
+    event = add(store, [observation(11.2, "recorded:A", 10), observation(11.7, "recorded:A", 10),
+                        observation(15.3, "recorded:B", 12), observation(15.8, "recorded:B", 12)])
+    seconds = [11.0 + 0.5 * step for step in range(12)]
+    tracked_items = [observation(second, f"tracking:{event['id']}:run:1", 10, source="tracking") for second in seconds]
+    beside = [glimpse(second, 17) for second in seconds if 15.0 <= second <= 16.0]
+    finish_tracking(store, event, tracked_items + beside)
+    assert any(all(o.get("frame_source") == "recorded_main" for o in subject["observations"])
+               for subject in subjects(store, event))
+
+
+def test_the_same_sightings_join_when_the_tracking_pass_saw_one_object(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(11.2, "recorded:A", 10), observation(11.7, "recorded:A", 10),
+                        observation(15.3, "recorded:B", 12), observation(15.8, "recorded:B", 12)])
+    seconds = [11.0 + 0.5 * step for step in range(12)]
+    finish_tracking(store, event, [observation(second, f"tracking:{event['id']}:run:1", 10, source="tracking")
+                                   for second in seconds])
+    assert len(subjects(store, event)) == 1
+
+
+def test_a_subject_seen_beyond_the_track_is_not_joined(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [car(12.2, "recorded:A", 24.4), car(12.7, "recorded:A", 25.4),
+                        car(15.3, "recorded:B", 30.6), car(15.8, "recorded:B", 31.6), car(17.6, "recorded:B", 35.2)])
+    finish_tracking(store, event, car_track(event, [12.0 + 0.5 * step for step in range(10)], lambda t: 2 * t))
+    # Its last sighting is past the end of the track.
+    assert len(subjects(store, event)) == 2
+
+
+def test_a_subject_off_the_track_or_seen_by_the_live_stream_is_not_joined(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [car(11.2, "recorded:A", 22.4), car(11.7, "recorded:A", 23.4),
+                        car(15.3, "recorded:B", 60), car(15.8, "recorded:B", 61)])
+    store.record_scene_observations(event["id"], [car(14.45, "live:L", 28.9, source="live_fast_path")])
+    assert len(subjects(store, event)) == 3
+    finish_tracking(store, event, car_track(event, [11.0 + 0.5 * step for step in range(12)], lambda t: 2 * t))
+    # Far off the track; the live sighting carries the live stream's clock.
+    assert len(subjects(store, event)) == 3
+
+
+def test_an_operator_correction_is_never_undone_by_a_finished_track(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [car(13.2, "recorded:A", 26.4), car(13.7, "recorded:A", 27.4)])
+    with store._connect() as conn:
+        conn.execute("update scene_objects set association_locked=1")
+    finish_tracking(store, event, car_track(event, [12.5 + 0.5 * step for step in range(6)], lambda t: 2 * t))
+    assert len(subjects(store, event)) == 2

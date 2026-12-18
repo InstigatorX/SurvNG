@@ -26,6 +26,7 @@ What stays separate:
 
 - A subject sighted elsewhere in the same frame is never joined. One analysis pass reports an object once a frame, so two new detections of one frame are never one subject.
 - Being seen there outranks the other two rules. When two subjects fit equally, or two new tracks of one frame fit one subject, the evidence stays a separate subject. A new track outranks an untracked detection of its frame.
+- Once tracking of an incident finishes, any other subject whose every sighting lies on one track is joined to it: each sighting has tracked sightings close on both sides (0.6 s for vehicles, 1 s otherwise; 0.3 s at the track's ends), its box is where the track was, and in the tracking frames around it no other detection of that label is near the track. A subject with a track of its own, one an operator corrected, one that fits two tracks, and one seen by the live stream (whose clock differs from the recording's) are left as they are.
 - A subject hidden for more than 5 seconds while moving comes back as a new subject. A subject seen once, or only within one second, has neither speed nor rest to continue from.
 - Subjects are not joined across a known gap in the recording, and corrected subjects are left as the administrator set them.
 - Evidence recorded as context rather than activity keeps its earlier rule for being seen there: an overlapping sighting within 45 seconds.
