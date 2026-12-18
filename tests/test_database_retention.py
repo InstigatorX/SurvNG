@@ -349,8 +349,9 @@ def test_motion_audit_sparse_pages_keep_delete_batches_and_recheck_links(tmp_pat
         if not batches:
             with store._connect() as conn:
                 conn.execute("update motion_audits set event_id=? where id=1", (linked,))
-        write(step, operation)
+        held = write(step, operation)
         batches.append(step["deleted"] - before)
+        return held
 
     monkeypatch.setattr(retention, "_write", attach_before_write)
     result = retention.run_once()
@@ -1173,7 +1174,7 @@ def test_acquisition_cursors_include_retired_cameras_and_preserve_cutoffs(tmp_pa
 def test_deleting_batches_shrink_while_they_hold_the_writer_long_and_grow_back(tmp_path, monkeypatch):
     store = EventStore(tmp_path)
     retention = _retention(store)
-    holds = iter([0.6, 0.6, 0.3, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01])
+    holds = iter([0.6, 0.6, 0.3, 0.12, 0.01, 0.2, 0.01, 0.01, 0.01, 0.01, 0.01])
     sizes = []
 
     def scripted(step, operation):
@@ -1193,8 +1194,9 @@ def test_deleting_batches_shrink_while_they_hold_the_writer_long_and_grow_back(t
     ids = list(range(2000))
     retention._write_batches("activity_decisions", step, ids, 500,
                              lambda conn, batch: conn.execute("delete", batch).rowcount)
-    # Halved after each long hold, then doubled back toward the stage limit.
-    assert sizes[:6] == [500, 250, 125, 62, 124, 248]
+    # Halved after each long hold, doubled back while well under the target,
+    # and kept while close to it.
+    assert sizes[:7] == [500, 250, 125, 62, 124, 248, 248]
     assert sum(sizes) == len(ids) == step["deleted"]
     # The next run of this stage starts from the size it reached.
     assert retention._batch_rows["activity_decisions"] <= 500
@@ -1231,6 +1233,10 @@ def test_the_job_yields_the_writer_at_least_as_long_as_it_held_it(tmp_path, monk
     held = retention._write({"eligible": 0, "deleted": 0}, lambda conn: time.sleep(0.2) or 0)
     assert held >= 0.2
     assert waits == [held]
+    # A very long hold yields for a bounded time.
+    waits.clear()
+    long = retention._write({"eligible": 0, "deleted": 0}, lambda conn: time.sleep(0.7) or 0)
+    assert long >= 0.7 and waits == [database_retention.MAX_YIELD_SECONDS]
     # A quick batch still pauses for the configured minimum.
     waits.clear()
     quick = retention._write({"eligible": 0, "deleted": 0}, lambda conn: 0)
