@@ -402,6 +402,8 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   // Replay analysis, zones and related incidents, from the old incident viewer.
   const [appConfig, setAppConfig] = useState(null);
   const [analysisMode, setAnalysisMode] = useState("clean");
+  // The Observed objects panel owns the incident's analysis; Tracks asks it to start.
+  const [trackAnalysis, setTrackAnalysis] = useState(null);
   const [depthLayer, setDepthLayer] = useState("both");
   const [analysisStats, setAnalysisStats] = useState(null);
   const [zonesVisible, setZonesVisible] = useState(false);
@@ -818,7 +820,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
     [incident, replaySegment?.cameraId, replaySegment?.episodeId, replaySegment?.start, replaySegment?.end]);
   const depthConfigured = depthReplayConfigured(appConfig);
   // A mode the current recording cannot show replays clean; the choice is kept for the next one.
-  const replayMode = replayModeAvailability(replayTracking?.object_tracking, depthConfigured)[analysisMode]?.enabled ? analysisMode : "clean";
+  const replayMode = replayModeAvailability(replayTracking?.object_tracking, depthConfigured, trackAnalysis?.state)[analysisMode]?.enabled ? analysisMode : "clean";
   const replayModeLabel = { tracks: "Tracks", ai: "AI detection", depth: "Depth" }[replayMode];
   const frameZones = drawableZones((appConfig?.cameras || []).find((camera) => camera.id === frameCamera)?.zones);
   const relatedAnchorId = Number(incident?.representative_event_id) || Number((incident?.events || [])[0]?.id) || null;
@@ -951,6 +953,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   {!playback ? <button type="button" className="story-play" disabled={!canPlay} onClick={startFollowing}>
                     <Play size={16} fill="currentColor" />{selected ? `Follow ${objectName(selected)}` : "Play incident"}</button> : null}
                   {canPlay ? <ReplayAnalysisControls tracking={replayTracking?.object_tracking} analysisMode={replayMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
+                    analysis={trackAnalysis?.state} onStartTracking={trackAnalysis?.start}
                     onAnalysisModeChange={(next) => { setAnalysisMode(next); setAnalysisStats(null); }} onDepthLayerChange={setDepthLayer} /> : null}
                   {!playback && <>
                     {frameZones.length ? <button type="button" aria-pressed={zonesVisible} onClick={() => setZonesVisible((visible) => !visible)}
@@ -967,7 +970,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                 <div className="story-technical-panel" role="region" aria-label="Technical details" tabIndex={0}>
                   <strong>Technical details</strong>
                   {canPlay && replayMode !== "clean" ? <div className="incident-replay-analysis story-analysis-stats">
-                    <ReplayAnalysisStats tracking={replayTracking?.object_tracking} analysisMode={replayMode} analysisStats={analysisStats} timeZone={zone} />
+                    <ReplayAnalysisStats tracking={replayTracking?.object_tracking} analysisMode={replayMode} analysisStats={analysisStats} timeZone={zone} analysis={trackAnalysis?.state} />
                   </div> : null}
                   <IncidentTechnicalDetails incident={incident} event={technicalEvent} imageSize={!playback && still.status === "ready" && imageSize?.src === still.src ? imageSize : null} timeZone={zone} />
                 </div>
@@ -977,7 +980,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
             </section>
             <div className="story-side-pane">
               <aside className="story-aside" aria-label="Incident details">
-                <ObservedObjectsPanel incident={incident} cameraName={cameraName} detections={displayedObjects()}
+                <ObservedObjectsPanel incident={incident} cameraName={cameraName} detections={displayedObjects()} onAnalysis={setTrackAnalysis}
                   onAnalysisDetail={(detail) => {
                     // A read that started before a correction must not put the old evidence back.
                     if (detail && !(Number(detail.revision) < Number(incidentRevisionRef.current || 0))) updateIncident(detail, currentId);

@@ -31,7 +31,7 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { recordedIncidentWindow, trackingCoverageAt, containedFrameTransform, incidentTrackFramesAt, incidentReplayTracking, incidentTrackingSource, playbackEpochAt, snapshotTrackOverview, storedObjectTracks, trackFrameAt, trackPathD } from "../objectTrackReplay.mjs";
+import { recordedIncidentWindow, trackingCoverageAt, containedFrameTransform, incidentTrackFramesAt, incidentReplayTracking, incidentTrackingSource, playbackEpochAt, tracksControlState, snapshotTrackOverview, storedObjectTracks, trackFrameAt, trackPathD } from "../objectTrackReplay.mjs";
 import { liveActivityEventId, liveActivityIncidentHref } from "../liveWorkspace.mjs";
 import { adjacentIncident, eventCoverEpoch, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentImageRenderRect, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentProgressiveImageWidth, incidentTrackingFrameSize, incidentZoomLayout, incidentTriggerLabel, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom } from "../incidentNavigation.mjs";
 import { appUrl, fetch } from "./api.js";
@@ -985,6 +985,9 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
   const [detectionDebug, setDetectionDebug] = useState(false);
   const [detectionDebugStats, setDetectionDebugStats] = useState(null);
   const [trackingVisible, setTrackingVisible] = useState(false);
+  // The incident's analysis status; Tracks asks it to start where nothing has run.
+  const [trackAnalysis, setTrackAnalysis] = useState(null);
+  const trackAnalysisControl = useRef(null);
   const [analysisToolsOpen, setAnalysisToolsOpen] = useState(false);
   const [previewToolsOpen, setPreviewToolsOpen] = useState(false);
   const [previewAnnotations, setPreviewAnnotations] = useState(false);
@@ -1382,20 +1385,31 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
       </div>
     </details>
   );
+  const tracksControl = tracksControlState(trackingEvent?.object_tracking, livePreview ? null : trackAnalysis);
+  const tracksBusy = tracksControl.running || trackingEvent?.object_tracking?.state === "active";
   const mediaTools = <>
     {(!livePreview || storedTracks.length > 0) ? <button
       type="button"
       className={`tile-control-button tracking-trail-toggle ${trackingVisible ? "active" : ""}`}
       onClick={() => {
         if (livePreview && !trackingVisible) setDetectionDebug(false);
+        if (!storedTracks.length && tracksControl.startable) {
+          // Stays chosen so the tracks show as soon as they are stored.
+          void trackAnalysisControl.current?.startUnanalyzed();
+          setTrackingVisible(true);
+          return;
+        }
         setTrackingVisible((visible) => !visible);
       }}
-      disabled={!storedTracks.length}
-      title={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}` : "No stored tracks for this event"}
-      aria-label={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracks` : "Stored object tracks unavailable"}
+      disabled={!(storedTracks.length || tracksControl.running || tracksControl.startable)}
+      aria-busy={tracksBusy ? true : undefined}
+      title={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}`
+        : tracksBusy ? "Tracking this recording; tracks appear when ready" : tracksControl.startable ? "Track the objects in this recording" : "No stored tracks for this event"}
+      aria-label={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracks`
+        : tracksBusy ? "Tracking in progress" : tracksControl.startable ? "Track the objects in this recording" : "Stored object tracks unavailable"}
       aria-pressed={trackingVisible}
     >
-      <ListTree size={16} /> Tracks
+      <ListTree size={16} /> {tracksBusy ? "Tracking…" : "Tracks"}
     </button> : null}
     {(!livePreview || previewCanPlay) ? <button
       type="button"
@@ -1562,7 +1576,7 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
           ) : null}
         </div>
         {!livePreview ? <div className="event-detail-body">
-          <IncidentAnalysisStatus key={event.incident_id || event.id} incidentId={event.incident_id} onDetail={(detail) => setCorrectedScene((current) => current?.id === detail.id && Number(current.revision) > Number(detail.revision) ? current : detail)} />
+          <IncidentAnalysisStatus key={event.incident_id || event.id} incidentId={event.incident_id} onState={setTrackAnalysis} controlRef={trackAnalysisControl} onDetail={(detail) => setCorrectedScene((current) => current?.id === detail.id && Number(current.revision) > Number(detail.revision) ? current : detail)} />
           <IncidentScenePanel key={event.incident_id || event.id} incident={event} timeZone={timeZone} canCorrectIncident={canCorrectIncident} onChanged={(detail) => { setCorrectedScene(detail); onRefresh?.(); }} onSelectEpisode={scenePlayback.select} onPlayScene={scenePlayback.playAll} activeEpisodeId={scenePlayback.episode?.episode_id} onNextEpisode={scenePlayback.hasNext ? scenePlayback.nextEpisode : null} onStopPlayback={scenePlayback.stop} />
           <IncidentSpeechPanel incident={event} timeZone={timeZone} />
           {diagnostics}

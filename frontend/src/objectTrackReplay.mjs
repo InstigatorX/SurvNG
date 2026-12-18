@@ -243,11 +243,22 @@ export function depthReplayConfigured(config) {
 }
 
 // Which replay modes the stored data allows, and why one cannot be used.
-export function replayModeAvailability(tracking, depthConfigured) {
-  const tracks = Boolean(tracking?.state || tracking?.tracks?.length);
+// What the Tracks control can do for a recording: replay stored tracks, ask
+// for tracking that has not run, or report that it is running. ``analysis`` is
+// the incident's analysis status, where one is offered.
+export function tracksControlState(tracking, analysis = null) {
+  const stored = Boolean(tracking?.state || tracking?.tracks?.length);
+  const status = analysis && !analysis.error ? analysis.status : "";
+  const running = status === "queued" || status === "running";
+  const startable = !running && Boolean(analysis?.episodes?.some((episode) => episode.can_start));
+  return { stored, running, startable, enabled: stored || running || startable };
+}
+
+export function replayModeAvailability(tracking, depthConfigured, analysis = null) {
+  const tracks = tracksControlState(tracking, analysis);
   return {
     clean: { enabled: true, reason: "" },
-    tracks: { enabled: tracks, reason: tracks ? "" : "No stored tracks for this recording" },
+    tracks: { enabled: tracks.enabled, reason: tracks.stored ? "" : tracks.running ? "Tracking this recording" : tracks.startable ? "Track the objects in this recording" : "No stored tracks for this recording" },
     ai: { enabled: true, reason: "" },
     depth: { enabled: Boolean(depthConfigured), reason: depthConfigured ? "" : "Enable depth estimation in Intelligence settings" },
   };

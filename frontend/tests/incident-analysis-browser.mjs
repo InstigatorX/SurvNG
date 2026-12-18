@@ -21,7 +21,7 @@ try {
   page.on("pageerror", (error) => errors.push(error.message));
   const event = { id: 41, camera_id: "gate", created_at: "2026-10-03T12:00:00Z", labels: ["person"], objects: [{ label: "person", confidence: .8 }], snapshot_path: "cover.webp" };
   const incident = { ...event, id: "scene-1", incident_id: "scene-1", revision: 1, summary: "Person at Gate.", representative_event_id: 41, event_ids: [41], events: [event], has_objects: true, start_epoch: 1791028800, last_epoch: 1791028810, start_at: event.created_at, end_at: "2026-10-03T12:00:10Z", episodes: [{ id: "ep-1", camera_id: "gate", start_at: event.created_at, end_at: "2026-10-03T12:00:10Z", event_ids: [41] }] };
-  let status = "deferred", posts = 0, statusError = false;
+  let status = "deferred", posts = 0, statusError = false, canStart = false, startPosts = 0;
   let autoReview = false, aiEnabled = true, reviewPosts = 0, cached = false, pendingOnce = false;
   const review = { incident_id: incident.incident_id, revision: 1, status: "ready", title: "Person pauses at the gate latch", summary: "A person approaches the gate at 2026-10-03T12:00:00Z.",
     key_events: ["At 2026-10-03T12:00:04Z the person pauses by the latch."], cross_camera: "A driveway view at 2026-10-03T11:59:58Z is a possible match.",
@@ -40,8 +40,11 @@ try {
         { status: aiEnabled ? "available" : "disabled", auto_generate: autoReview, revision: 1 } });
     }
     if (path.endsWith("/analysis")) {
-      if (route.request().method() === "POST") { posts++; status = "queued"; }
-      return route.fulfill({ status: statusError ? 503 : 200, json: { mode: "on_demand", enabled: true, status, episodes: [{ episode_id: "ep-1", camera_id: "gate", status }], remaining: 1 } });
+      if (route.request().method() === "POST") {
+        posts++; status = "queued";
+        if (new URL(route.request().url()).searchParams.get("start") === "true") startPosts++;
+      }
+      return route.fulfill({ status: statusError ? 503 : 200, json: { mode: "on_demand", enabled: true, status, episodes: [{ episode_id: "ep-1", camera_id: "gate", status, can_start: canStart && status === "unavailable" }], remaining: 1 } });
     }
     if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
     if (path.endsWith("/config")) return route.fulfill({ json: {} });
@@ -117,11 +120,47 @@ try {
   await page.locator(".story-chip", { hasText: "Gate analysis incomplete" }).waitFor();
   assert.equal(posts, terminalPosts, "partial work does not automatically restart");
 
+  // Tracks asks for tracking that has not run and says it is running.
+  status = "unavailable"; canStart = true;
+  await page.goto(`${origin}/incidents/incident-scene-1`);
+  const modes = page.getByRole("group", { name: "Replay analysis mode" });
+  const tracksButton = modes.locator("button").nth(1);
+  await page.locator(".story-chip", { hasText: "Gate not analyzed" }).waitFor();
+  await modes.getByRole("button", { name: "Tracks", exact: true }).waitFor();
+  assert.equal(await tracksButton.isEnabled(), true, "tracking that has not run can be asked for");
+  assert.equal(await tracksButton.getAttribute("title"), "Track the objects in this recording");
+  const beforeStart = startPosts;
+  await tracksButton.click();
+  await modes.getByRole("button", { name: "Tracks, tracking in progress" }).waitFor();
+  assert.equal(await tracksButton.innerText(), "Tracking…");
+  assert.equal(await tracksButton.getAttribute("aria-pressed"), "true", "Tracks stays chosen while tracking runs");
+  assert.equal(startPosts, beforeStart + 1, "one press starts the tracking once");
+  await page.locator(".story-chip", { hasText: "Gate analysis queued" }).waitFor();
+  status = "unavailable"; canStart = false;
+  await page.reload();
+  await modes.getByRole("button", { name: "Tracks", exact: true }).waitFor();
+  await page.locator(".story-technical").waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(await tracksButton.isDisabled(), true, "nothing stored and nothing to start");
+  const beforeOverlay = posts;
+
   status = "deferred";
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${origin}/incidents?incident_id=scene-1`);
   await page.locator(".event-overlay").getByText("Extra details queued", { exact: true }).waitFor();
-  assert.equal(posts, terminalPosts + 1, "mobile open overlay admits work");
+  assert.equal(posts, beforeOverlay + 1, "mobile open overlay admits work");
+  const overlayTracks = page.locator(".event-overlay .tracking-trail-toggle");
+  await overlayTracks.filter({ hasText: "Tracking…" }).waitFor();
+  assert.equal(await overlayTracks.getAttribute("aria-busy"), "true", "the overlay says tracking is running");
+  status = "unavailable"; canStart = true;
+  await page.reload();
+  await overlayTracks.filter({ hasText: "Tracks" }).waitFor();
+  await page.waitForFunction(() => !document.querySelector(".event-overlay .tracking-trail-toggle")?.disabled);
+  const overlayStarts = startPosts;
+  await overlayTracks.click();
+  await overlayTracks.filter({ hasText: "Tracking…" }).waitFor();
+  assert.equal(startPosts, overlayStarts + 1, "the overlay's Tracks starts tracking that has not run");
+  assert.equal(await overlayTracks.getAttribute("aria-pressed"), "true");
   assert.deepEqual(errors, []);
   console.log("Incident analysis desktop preview without work, detail playback independence, errors, partial results and mobile overlay checks passed");
 } finally { await browser.close(); await new Promise((resolve) => server.close(resolve)); }

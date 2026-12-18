@@ -73,7 +73,7 @@ export function ObjectCards({ objects, selectedId, cameraName, timeZone, identit
   </div>;
 }
 
-export function ObservedObjectsPanel({ children, incident, detections, cameraName, hidden = false, onAnalysisDetail = null }) {
+export function ObservedObjectsPanel({ children, incident, detections, cameraName, hidden = false, onAnalysisDetail = null, onAnalysis = null }) {
   const establishment = sceneEstablishmentText(incident?.establishment);
   const reviewable = establishment && establishment.status !== "established";
   // The analysis status says what each view is doing; the stored coverage is
@@ -105,6 +105,13 @@ export function ObservedObjectsPanel({ children, incident, detections, cameraNam
       setStarting(false);
     }
   }
+  // The replay's Tracks control starts the same request and shows its status.
+  const startRef = useRef(startAnalysis);
+  startRef.current = startAnalysis;
+  const reportRef = useRef(onAnalysis);
+  reportRef.current = onAnalysis;
+  useEffect(() => { reportRef.current?.({ state: analysis, start: () => startRef.current() }); }, [analysis]);
+  useEffect(() => () => { reportRef.current?.(null); }, []);
   // Once the row has been drawn again: back to a button that is still there,
   // or to the row. The answer reaches the chips a moment after the request
   // ends and can remove the button just focused, so this holds for a short
