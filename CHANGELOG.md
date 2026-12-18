@@ -25,8 +25,10 @@
 - **Recorded tracking decodes each recording once.** Tracking reads a
   recording in short windows, and every window decoded the file again from its
   preceding keyframe. One decode now reads up to 12 seconds ahead within the
-  file and the following windows use those frames. The frames tracking
-  analyzes, and their recorded-frame references, are unchanged.
+  file and the following windows use those frames. Consecutive windows now
+  continue one sampling grid, so on a camera whose frame rate is not a
+  multiple of the sampling rate a sample can land on the neighbouring source
+  frame; no sample is skipped or repeated.
 - **One object is no longer listed several times in an incident.** A vehicle
   or person that passes behind cover for a few seconds is now kept as one
   subject when it comes out where its own movement would have taken it, and

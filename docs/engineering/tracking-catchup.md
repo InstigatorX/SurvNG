@@ -28,8 +28,9 @@ Consecutive windows continue one sampling grid, as a single longer read would,
 where separate decodes started a new grid at each window; no sample is skipped
 or repeated. A window that starts before the retained samples, another rate or
 width, or a recording whose index start, size or modification time changed
-decodes again. The timeline holds at most one read-ahead per camera (about 25
-samples at the requested width), releases samples as reads move past them, and
+decodes again. The timeline holds at most one read-ahead per camera (12 seconds of
+samples at the requested width: 25 at the default 2 fps, about 60 at 5 fps,
+roughly 2.8 MB each at 1280 px), releases samples as reads move past them, and
 drops the remainder after `TRACKING_READ_AHEAD_IDLE_SECONDS` (30) without a
 read, on a capture restart, or when a decode fails or is stopped.
 Missing recording coverage gets a bounded opportunity to become available. A live
