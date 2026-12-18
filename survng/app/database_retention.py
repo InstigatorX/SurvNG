@@ -66,10 +66,15 @@ MOTION_AUDIT_SCAN_ROWS = 500
 BATCH_PAUSE_SECONDS = 0.05
 # Deleting batches hold the shared writer that live incidents also need. A
 # batch that held it longer than this halves the next one, down to
-# MIN_BATCH_ROWS; a quick one doubles it back toward its stage's limit. After
-# every batch the job yields the writer at least as long as it held it.
+# MIN_BATCH_ROWS; one well under it doubles it back toward its stage's limit.
+# After every batch the job yields the writer as long as it held it, up to
+# MAX_YIELD_SECONDS.
 WRITE_HOLD_TARGET_SECONDS = 0.25
+WRITE_HOLD_GROW_BELOW = 0.6
 MIN_BATCH_ROWS = 10
+# The yield is capped: a hold dominated by a slow commit or by waiting for
+# another writer says little about how long the next batch will hold.
+MAX_YIELD_SECONDS = 0.5
 STEPS = (
     "candidate_jobs",
     "activity_decisions",
@@ -686,17 +691,15 @@ class DatabaseRetention:
             elif not pending:
                 return
             ids, pending = pending[:SCAN_ROWS], pending[SCAN_ROWS:]
-            for batch in _chunks(ids, BATCH_ROWS):
-                paths: list[str] = []
+            for group in _chunks(ids, BATCH_ROWS):
 
-                def delete(conn: sqlite3.Connection, batch=batch, paths=paths) -> int:
+                def delete(conn: sqlite3.Connection, batch: Sequence[int]) -> int:
                     marks = _marks(batch)
                     owned = [str(row[0]) for row in conn.execute(
                         f"select snapshot_path from motion_audits where id in ({marks}) "
                         f"and created_at < ? and {unlinked} and snapshot_path != ''",
                         (*batch, cutoff),
                     )]
-                    paths.extend(owned)
                     claimed_at = _iso(self._clock())
                     conn.execute(
                         "create table if not exists media_deletion_work ("
@@ -719,7 +722,8 @@ class DatabaseRetention:
                         (*batch, cutoff),
                     ).rowcount
 
-                self._write(step, delete)
+                # The group's files are drained together once its rows are gone.
+                self._write_batches("motion_audits", step, group, BATCH_ROWS, delete)
                 self._drain_motion_deletions(result)
             if not rows:
                 return
@@ -942,7 +946,7 @@ class DatabaseRetention:
             held = self._write(step, lambda conn, batch=batch: operation(conn, batch))
             if held > WRITE_HOLD_TARGET_SECONDS:
                 rows = max(MIN_BATCH_ROWS, rows // 2)
-            elif held < WRITE_HOLD_TARGET_SECONDS / 4:
+            elif held < WRITE_HOLD_TARGET_SECONDS * WRITE_HOLD_GROW_BELOW:
                 rows = min(limit, rows * 2)
             self._batch_rows[key] = rows
 
@@ -963,9 +967,9 @@ class DatabaseRetention:
             # A row gained a foreign-key reference after it was selected;
             # skip this batch, the next run reconsiders it.
             step["skipped_batches"] = int(step.get("skipped_batches", 0)) + 1
-        # Yield the writer at least as long as it was held, so live work
+        # Yield the writer as long as it was held (capped), so live work
         # waiting behind the job gets its turn.
-        pause = max(self._pause_seconds, held) if self._pause_seconds else 0.0
+        pause = max(self._pause_seconds, min(held, MAX_YIELD_SECONDS)) if self._pause_seconds else 0.0
         if pause:
             self._stop.wait(pause)
         return held

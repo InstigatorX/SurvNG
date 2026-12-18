@@ -90,7 +90,7 @@ The same tab has **Database cleanup**, which removes working rows that no incide
 
 Changing the policy schedules a run about 10 minutes later; changing only `run_at` moves the next run.
 
-The run deletes in small transactions so live incidents are not held up behind it. A transaction that holds the database writer longer than 250 ms halves the next batch, down to 10 rows; quick ones grow it back. After each transaction the run waits at least as long as it held the writer.
+The run deletes in small transactions so live incidents are not held up behind it. A transaction that holds the database writer longer than 250 ms halves the next batch, down to 10 rows; ones well under it grow it back. This applies to every deleting stage, motion audits included. After each transaction the run waits as long as it held the writer, up to half a second.
 
 ## Database health
 
