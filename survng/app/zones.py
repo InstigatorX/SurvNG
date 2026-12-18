@@ -21,7 +21,9 @@ def zone_geometry_required(camera: CameraConfig, label: str, require_incident_zo
         required = require_incident_zone
     return any(
         zone.enabled and len(zone.points) >= 3 and (
-            (zone.behavior == "incident" and required)
+            # In full-frame mode an incident zone still decides its own
+            # classes: an unlisted object inside it is not admitted.
+            (zone.behavior == "incident" and (required or not _class_applies(zone, label)))
             or (zone.behavior == "ignore" and _class_applies(zone, label))
         )
         for zone in camera.zones
@@ -195,13 +197,20 @@ def apply_detection_zones(
         spatial_matches = [zone for zone in relevant if _point_in_polygon(x, y, zone)]
         spatial_ignored = any(zone.behavior == "ignore" for zone in spatial_matches)
         spatial_admitted = any(zone.behavior == "incident" for zone in spatial_matches)
+        # An incident zone that lists classes decides what counts inside it,
+        # even in full-frame mode: a car in a person-only Grass zone is not an
+        # object for that spot (its motion can still count).
+        unlisted = not spatial_admitted and any(
+            zone.behavior == "incident" and not _class_applies(zone, label) and _point_in_polygon(x, y, zone)
+            for zone in zones
+        )
         zone_required = (
             require_incident_zone
             if camera.require_incident_zone is None
             else camera.require_incident_zone
         )
         detected["spatial_zone_eligible"] = bool(
-            not spatial_ignored
+            not spatial_ignored and not unlisted
             and (spatial_admitted or not (zone_required and has_incident_zones))
         )
         # Preserve geometry independently of confidence. Temporal rescue uses
@@ -234,13 +243,14 @@ def apply_detection_zones(
             # In full-frame mode, a matching incident zone can admit an
             # object at its zone-specific threshold, while objects elsewhere
             # must still satisfy the detector's normal confidence threshold.
-            eligible = admitted or meets_default
+            eligible = admitted or (meets_default and not unlisted)
         zone_eligible = bool(not ignored and eligible)
         detected["incident_eligible"] = zone_eligible
         detected["zone_eligible"] = zone_eligible
         detected["zone_admission_reason"] = (
             "ignored_zone" if ignored else
             "incident_zone" if admitted else
+            "outside_incident_zone" if unlisted else
             "full_frame" if eligible else
             "outside_incident_zone" if zone_required and has_incident_zones else
             "below_confidence"

@@ -3,6 +3,7 @@
 // scene payload, so the view and its tests share one source of truth.
 import { incidentSceneObjects } from "./incidentScene.mjs";
 import { formatTimeOnly } from "./shared/format.js";
+import { kindHeadline } from "./incidentKind.mjs";
 
 const VEHICLES = new Set(["car", "truck", "bus", "motorcycle", "van", "vehicle", "boat", "bicycle", "suv", "pickup"]);
 
@@ -211,6 +212,7 @@ function clause(object, cameraName, person = "") {
 // Deterministic plain-language title from objects, cameras and zones.
 // A single recognized name stands in for the one person; an existing summary
 // is kept for incidents without observed objects (motion-only, historical).
+// A motion incident that saw objects that did not qualify says so first.
 export function incidentStoryTitle(incident, { cameraName, objects = storyObjects(incident), people = [], fallback = "" } = {}) {
   const certain = objects.filter((object) => object.kind !== "uncertain" && object.intervals.length);
   const persons = certain.filter((object) => object.kind === "person");
@@ -237,7 +239,7 @@ export function incidentStoryTitle(incident, { cameraName, objects = storyObject
   } else {
     text = `motion at ${cameraLabel(incident?.camera_id, cameraName)}`;
   }
-  return text.charAt(0).toUpperCase() + text.slice(1);
+  return kindHeadline(incident, text, objects.length > 0);
 }
 
 // Playback plan that follows one object: one segment per path step,
@@ -328,7 +330,8 @@ export function estimatedBox(object, cameraId, epoch) {
 // recorded analysis job is queued or deferred (not one that ended or failed).
 export function coverageChips(incident, cameraName) {
   const chips = [];
-  const hasObjects = Boolean(incident?.scene_objects?.length || incident?.labels?.length || incident?.has_objects);
+  // Seen objects count even in a motion incident: their analysis is expected.
+  const hasObjects = Boolean(incident?.kind === "object" || incident?.scene_objects?.length || incident?.labels?.length || incident?.has_objects);
   for (const episode of incident?.episodes || []) {
     const state = episode.coverage?.state;
     if (!state || ["sampled", "historical"].includes(state)) continue;

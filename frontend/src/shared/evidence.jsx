@@ -43,6 +43,7 @@ import { FisheyeView } from "./FisheyeView.jsx";
 import { useRuntimeState } from "./runtimeState.jsx";
 import { AI_DETECTION_SAMPLE_MS, advanceDebugDetectionTracks, debugDetectionIou, updateDebugDetectionTracks } from "../debugDetectionTracks.mjs";
 import { apiErrorDetail } from "./apiErrors.mjs";
+import { incidentActivityText, isObjectIncident, kindHeadline, motionIncidentWithObjects } from "../incidentKind.mjs";
 
 export function eventObjects(event) {
   return event.objects || [];
@@ -101,15 +102,21 @@ export function IncidentObjectIcon({ label, size = 14 }) {
   return <Icon size={size} strokeWidth={2.2} aria-hidden="true" />;
 }
 
-export function IncidentObjectBadges({ labels }) {
+// `incident` is given for an incident's own badges: a motion incident that saw
+// objects leads with a Motion badge, then the objects it saw.
+export function IncidentObjectBadges({ labels, incident = null }) {
   if (!labels.length) {
     return <span className="pill quiet object-icon-pill" aria-label="Motion only" title="Motion only"><Radar size={14} strokeWidth={2.2} aria-hidden="true" /></span>;
   }
-  return labels.slice(0, 3).map((label) => (
-    <span className="pill object-icon-pill" key={label} aria-label={label} title={label}>
-      <IncidentObjectIcon label={label} />
-    </span>
-  ));
+  const motion = motionIncidentWithObjects(incident, labels);
+  return <>
+    {motion ? <span className="pill quiet object-icon-pill" aria-label="Motion incident" title="Motion incident"><Radar size={14} strokeWidth={2.2} aria-hidden="true" /></span> : null}
+    {labels.slice(0, motion ? 2 : 3).map((label) => (
+      <span className="pill object-icon-pill" key={label} aria-label={label} title={label}>
+        <IncidentObjectIcon label={label} />
+      </span>
+    ))}
+  </>;
 }
 
 export function IncidentSourceDot({ trigger, className = "", onClick = null, ariaLabel = "", title = "" }) {
@@ -651,14 +658,13 @@ export function StoredTrackVideoOverlay({ videoRef, tracks, coordinateSize, wind
 function liveActivityLabel(incident) {
   if (incident.ai_title) return incident.ai_title;
   const labels = incidentLabels(incident).filter((label) => label !== "face");
-  if (!labels.length) return incident.speech ? "Speech" : incident.has_objects ? "Activity" : "Motion only";
+  if (!labels.length) return incident.speech ? "Speech" : isObjectIncident(incident, incident.has_objects) ? "Activity" : "Motion only";
   const names = labels.slice(0, 2).map((label) => {
     const sightings = incident.scene_objects?.filter((object) => object.label === label);
     const possible = sightings?.length && sightings.every(isUncertainObject);
     return `${possible ? "possible " : ""}${label.replaceAll("_", " ")}`;
   });
-  const text = names.join(" and ");
-  return text.charAt(0).toUpperCase() + text.slice(1) + (labels.length > names.length ? ` +${labels.length - names.length}` : "");
+  return kindHeadline(incident, names.join(" and ") + (labels.length > names.length ? ` +${labels.length - names.length}` : ""));
 }
 
 export function IncidentListItem({ incident, cameraName, timeZone, selected, thumbnailAnnotations, thumbnailObjectFocus = "off", thumbnailObjectFocusZoom = 1, onSelect, onOpenOverlay, livePreview = false, hud = false, thumbnailWidth = null, reviewed = null, reviewDisabled = false, onReviewChange = null, onExplainPriority = null, hudBadges = null, hudBadgesLabel = "" }) {
@@ -667,7 +673,7 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
   const eventId = liveActivityEventId(incident);
   const time = incident.start_at || incident.created_at;
   const fullTime = formatDateTime(time, timeZone);
-  const activityLabel = labels.length ? labels.join(", ") : "Motion only";
+  const activityLabel = incidentActivityText(incident, labels);
   return (
     <article className={`live-activity-item${livePreview ? " live-preview-row" : ""}${hud ? " with-hud" : ""}${hud && reviewed ? " is-reviewed" : ""}${selected ? " selected" : ""}`} aria-current={selected ? "true" : undefined}>
       <button type="button" className="live-activity-select" onClick={() => onSelect(incident)} aria-label={livePreview
@@ -676,14 +682,14 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
         </span>
         {hud ? <span className="sr-only">{activityLabel}</span> : <span className="live-activity-copy">
           {livePreview ? <strong className="live-preview-row-label">{liveActivityLabel(incident)}</strong>
-            : <span className="live-activity-kind"><IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} /><span className="sr-only">{activityLabel}</span></span>}
+            : <span className="live-activity-kind"><IncidentObjectBadges labels={labels} incident={incident} /><IncidentSpeechBadge speech={incident.speech} /><span className="sr-only">{activityLabel}</span></span>}
           <b>{cameraName}</b>
           <time dateTime={time} title={livePreview ? fullTime : undefined}>{livePreview ? formatTimeOnly(time, timeZone) : fullTime}</time>
         </span>}
       </button>
       {hud && <span className="incident-hud incident-hud-objects">
         {onExplainPriority && <PriorityBadge incident={incident} onExplain={onExplainPriority} />}
-        <IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}
+        <IncidentObjectBadges labels={labels} incident={incident} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}
       </span>}
       {hud && <a className="incident-hud incident-hud-where" href={appUrl(`/incidents/${encodeURIComponent(incident.incident_id || incident.id)}`)}
         aria-label={`Open incident at ${cameraName}, ${fullTime}`} title="Open incident">

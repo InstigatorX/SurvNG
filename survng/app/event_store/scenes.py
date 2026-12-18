@@ -20,6 +20,13 @@ from ..main_database import create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
 from ..scene_identity import observation_identity
 from ..motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
+from ..scene_zone_admission import (
+    DOORBELL_INCIDENT_REASONS,
+    MOTION_INCIDENT_REASONS,
+    SPEECH_INCIDENT_REASONS,
+    UNCLASSIFIED_INCIDENT_REASONS,
+    combined_incident_kind,
+)
 
 # Inclusive timings: projection and sample loading can run inside ingestion.
 SCENE_PROFILE_FIELDS = (
@@ -75,6 +82,30 @@ _DISPLAY_CONFIDENCE_SQL = (
     "(json_extract(o.payload_json,'$.confidence_threshold') is null or "
     "cast(json_extract(o.payload_json,'$.confidence') as real)>="
     "cast(json_extract(o.payload_json,'$.confidence_threshold') as real))"
+)
+
+
+def _sql_strings(values) -> str:
+    return ",".join("'" + value.replace("'", "''") + "'" for value in sorted(values))
+
+
+# scene_zone_admission.incident_kind as SQL, over a decision row ``d``.
+_DECISION_KIND_SQL = (
+    f"(case when d.reason in ({_sql_strings(UNCLASSIFIED_INCIDENT_REASONS)}) then null "
+    f"when d.reason in ({_sql_strings(MOTION_INCIDENT_REASONS)}) then 'motion' "
+    f"when d.reason in ({_sql_strings(SPEECH_INCIDENT_REASONS)}) then 'speech' "
+    f"when d.reason in ({_sql_strings(DOORBELL_INCIDENT_REASONS)}) then "
+    "case when json_array_length(coalesce(json_extract(d.evidence_json,'$.supporting_observation_ids'),'[]'))>0 "
+    "then 'object' else 'doorbell' end "
+    "else 'object' end)"
+)
+
+# The supported establishment decisions of incident ``i``.
+_INCIDENT_SUPPORTED_SQL = (
+    "select 1 from scene_episodes p join scene_event_membership m on m.episode_id=p.id "
+    "join scene_event_establishment x on x.event_id=m.event_id "
+    "join scene_activity_decisions d on d.id=x.decision_id "
+    "where p.incident_id=i.id and d.verdict='supported'"
 )
 
 
@@ -1581,6 +1612,28 @@ class EventStoreSceneMixin:
             "notifications_enabled": bool(a["notifications_enabled"]),
         } for a in alerts]
 
+    @staticmethod
+    def _scene_incident_kinds(conn, incident_ids):
+        """object / doorbell / speech / motion per incident, from its supported
+        establishment decisions. Incidents none of whose decisions say (evidence
+        from before establishment or zone policies) are absent; callers fall
+        back to whether the incident has labels."""
+        ids = list(incident_ids)
+        kinds = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for row in conn.execute(
+                "select p.incident_id," + _DECISION_KIND_SQL + " kind from scene_activity_decisions d "
+                "join scene_event_establishment x on x.decision_id=d.id "
+                "join scene_event_membership m on m.event_id=x.event_id "
+                "join scene_episodes p on p.id=m.episode_id "
+                f"where p.incident_id in ({placeholders}) and d.verdict='supported'", chunk,
+            ):
+                if row["kind"]:
+                    kinds.setdefault(row["incident_id"], set()).add(row["kind"])
+        return {incident_id: combined_incident_kind(values) for incident_id, values in kinds.items()}
+
     def _scene_payload(self, conn, incident_id, *, include_gallery=True):
         from ..incident_presenter import _event_row, _incident_row
         incident_id = self._scene_resolve(conn,incident_id)
@@ -1708,6 +1761,7 @@ class EventStoreSceneMixin:
         identities=[identity for r in conn.execute("select s.payload_json from scene_identities s join scene_event_membership m on m.event_id=s.event_id "
                                                   "join scene_episodes p on p.id=m.episode_id where p.incident_id=?",(incident_id,)) for identity in json.loads(r[0])]
         payload["establishment"] = self._scene_establishment(conn, incident_id)
+        payload["kind"] = self._scene_incident_kinds(conn, [incident_id]).get(incident_id) or ("object" if labels else "motion")
         payload.update(id=incident_id,incident_id=incident_id,revision=incident["revision"],schema_version=3,state=incident["state"],historical=bool(incident["historical"]),
                        start_at=_iso(incident["start_epoch"]),end_at=_iso(incident["end_epoch"]),start_epoch=incident["start_epoch"],last_epoch=incident["end_epoch"],
                        duration_seconds=incident["end_epoch"]-incident["start_epoch"],event_ids=[r["id"] for r in rows],
@@ -1970,7 +2024,14 @@ class EventStoreSceneMixin:
             args.extend(cameras)
         observed="select 1 from scene_observations o join scene_episodes p on p.id=o.episode_id where p.incident_id=i.id and " + _DISPLAY_CONFIDENCE_SQL
         if event_type in {"object","motion"}:
-            clauses.append(("not " if event_type=="motion" else "")+"exists("+observed+")")
+            # An object incident has a qualifying object (its establishment
+            # says so); anything else established is motion, doorbell or
+            # speech. Incidents from before establishment fall back to whether
+            # they have a displayable detection.
+            object_kind=("(exists("+_INCIDENT_SUPPORTED_SQL+" and "+_DECISION_KIND_SQL+"='object') or "
+                         "(not exists("+_INCIDENT_SUPPORTED_SQL+" and "+_DECISION_KIND_SQL+" is not null) "
+                         "and exists("+observed+")))")
+            clauses.append(("not " if event_type=="motion" else "")+object_kind)
         # A confidence floor asks for one displayable observation at or above it.
         # With labels selected, the same observation must satisfy both.
         floor=max(0.0,min(float(min_confidence or 0.0),1.0)) if event_type!="motion" else 0.0
@@ -2312,6 +2373,7 @@ class EventStoreSceneMixin:
             # Whether a person has looked at each incident; shown on its card.
             verdict_by={row["incident_id"]:row["verdict"] for row in conn.execute(
                 f"select incident_id,verdict from scene_incident_reviews where incident_id in ({placeholders})", ids)}
+            kind_by=self._scene_incident_kinds(conn, ids)
             event_rows=conn.execute(
                 "select p.incident_id,e.id,e.camera_id,e.kind,e.topic,e.created_at,e.snapshot_path,e.evidence_revision,e.objects_json "
                 "from events e join scene_event_membership m on m.event_id=e.id "
@@ -2438,7 +2500,7 @@ class EventStoreSceneMixin:
                 "labels":labels,
                 "zones":sorted(zones_by.get(incident_id, ())),
                 "has_objects":bool(labels),
-                "kind":"object" if labels else "motion",
+                "kind":kind_by.get(incident_id) or ("object" if labels else "motion"),
                 "trigger_source":trigger,
                 "review_verdict":verdict_by.get(incident_id),
                 "event_count":len(members),

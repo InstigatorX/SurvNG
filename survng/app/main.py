@@ -919,6 +919,8 @@ def reload_manager(
 
 
 CONFIG_CHANGE_LOG = ConfigChangeLog()
+# Before any camera worker exists to share and update the loaded config.
+CONFIG_CHANGE_LOG.seed(config)
 
 
 # Set when a saved change needs a manual restart (no supervisor restarted us).
