@@ -1,4 +1,5 @@
 import { resolveWorkspace } from "./workspaceNavigation.mjs";
+import { incidentKind } from "./incidentKind.mjs";
 
 function sameEventId(left, right) {
   if (left == null || right == null) return false;
@@ -145,8 +146,12 @@ export function incidentDetailQuery(incident) {
   }).toString();
 }
 
+// The list filter that shows this incident. The server files incidents by
+// kind: only object incidents are "object"; motion, doorbell and speech are
+// "motion", even with objects seen. Payloads without a kind go by objects.
 export function linkedIncidentEventFilter(incident) {
-  return Number(incident?.object_event_count || 0) > 0 || incident?.has_objects || incident?.kind === "object"
+  if (incidentKind(incident)) return incidentKind(incident) === "object" ? "object" : "motion";
+  return Number(incident?.object_event_count || 0) > 0 || incident?.has_objects
     ? "object"
     : "motion";
 }

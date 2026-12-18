@@ -45,6 +45,7 @@ import { IncidentRecordingPlayer, incidentRecordingBounds } from "./IncidentReco
 import { ReplayAnalysisControls, ReplayAnalysisStats } from "./IncidentReplayAnalysis.jsx";
 import { RelatedAppearanceIncidents } from "./RelatedIncidents.jsx";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
+import { isObjectIncident } from "../incidentKind.mjs";
 
 function evidenceSpanLabel(seconds) {
   if (!Number.isFinite(seconds) || seconds < 1) return "";
@@ -375,7 +376,7 @@ export function IncidentCard({ incident, faceNames = null, scenePlayback, timeZo
 
   return (
     <article
-      className={`incident-card ${hasDetectedObjects(incident) ? "has-objects" : ""} ${expanded ? "expanded" : ""} ${selected ? "selected" : ""}`}
+      className={`incident-card ${isObjectIncident(incident, hasDetectedObjects(incident)) ? "has-objects" : ""} ${expanded ? "expanded" : ""} ${selected ? "selected" : ""}`}
       aria-current={selected ? "true" : undefined}
       title={`${incident.camera_id} ${timeText}`}
     >
@@ -466,7 +467,7 @@ export function IncidentCard({ incident, faceNames = null, scenePlayback, timeZo
                   <time>{expanded ? previewTimeText : timeText}</time>
                 </div>
                 <div className="pill-row compact incident-labels">
-                  <IncidentObjectBadges labels={labels} />
+                  <IncidentObjectBadges labels={labels} incident={incident} />
                   <IncidentSpeechBadge speech={incident.speech} />
                   <FaceNameChips names={faceNames} />
                 </div>
