@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-- **Nightly database cleanup no longer holds up incidents.** It deleted in
-  fixed batches that could hold the database writer for over 1.5 seconds,
-  13 times in one run, delaying incidents arriving meanwhile. Batches now
-  shrink while they hold the writer longer than 250 ms and grow back when
-  quick, and the cleanup waits after each batch as long as it held the
-  writer, up to half a second.
 - **Recorded tracking can decode on the GPU, chosen per format.** Under
   **Tracking & ReID**, H.264 and H.265 cameras each have a choice: software
   (the default), GPU decode with CPU resizing (frames identical to software,
