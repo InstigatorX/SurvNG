@@ -70,7 +70,9 @@ BATCH_PAUSE_SECONDS = 0.05
 # After every batch the job yields the writer as long as it held it, up to
 # MAX_YIELD_SECONDS.
 WRITE_HOLD_TARGET_SECONDS = 0.25
-WRITE_HOLD_GROW_BELOW = 0.6
+# Half the target: a doubled batch then stays under it if hold time
+# grows no faster than rows, so sizes do not flip back and forth.
+WRITE_HOLD_GROW_BELOW = 0.5
 MIN_BATCH_ROWS = 10
 # The yield is capped: a hold dominated by a slow commit or by waiting for
 # another writer says little about how long the next batch will hold.
