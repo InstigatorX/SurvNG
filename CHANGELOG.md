@@ -8,7 +8,8 @@
   camera's main and live recordings could then disagree by over a second, so
   track boxes drawn over live-stream playback led or trailed the object. New
   segments are now watched for every 20 ms around their expected time, and
-  each stream's clock is kept within about 0.1 s either way.
+  each stream's clock is kept within about 0.1 s either way with the usual
+  10-second segments (within a second or two for very long segments).
 - **A finished track gathers the subjects it explains.** Sightings from
   refinement and other passes were grouped once, as they were stored, against
   sparse evidence, so one car could stay listed several times after tracking

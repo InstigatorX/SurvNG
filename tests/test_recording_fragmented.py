@@ -2064,6 +2064,20 @@ def test_clock_keeps_labels_within_a_tenth_of_a_second_of_delivery(speed, latenc
     assert worst < 0.1
 
 
+@pytest.mark.parametrize(("extra", "lasting", "followed"), [(1.0, 60, 0.1), (2.0, 300, 0.6)])
+def test_a_slow_disk_is_followed_only_by_a_fraction_of_its_delay(extra, lasting, followed):
+    clock = SegmentClock()
+    shifts = []
+    for cut in range(1, 361):
+        offset = cut * 10
+        late = extra if 1800 <= offset < 1800 + lasting else 0.0
+        shifts.append(clock.observe(offset, offset + 0.3 + late))
+    settled = shifts[150]
+    assert max(shifts[150:]) - settled < followed
+    # And it is undone once deliveries are prompt again.
+    assert abs(shifts[-1] - settled) < 0.05
+
+
 def test_index_failure_preserves_the_csv_and_retries_on_recovery(tmp_path):
     recorder = Recorder("ffmpeg", tmp_path)
     root = recorder._camera_dir("gate", "main")

@@ -46,8 +46,11 @@ CUT_WATCH_SECONDS = 2.0
 # this of each other, plus their difference in encoding and transport delay.
 CLOCK_DEAD_BAND = 0.04
 CLOCK_MAX_STEP = 0.25
-# Late deliveries are followed only once even the earliest of the recent cuts
-# is late, over at least this long, so a stall or a burst is not followed.
+# Late deliveries are followed only once the clock has this much history and
+# every recent cut is late, and no faster than CLOCK_MAX_RATE, so a stall or
+# a burst is not followed and a slow disk only by a fraction of its delay.
+# With 10 s cuts labels settle within about 0.1 s of delivery; with much
+# longer cuts, which are observed rarely, within a second or two.
 CLOCK_LATE_SPAN = 240.0
 CLOCK_RECENT_CUTS = 6
 CLOCK_CORRECTION_SECONDS = 29.0
@@ -88,8 +91,11 @@ class SegmentClock:
                 self.changed = elapsed
             elif span >= CLOCK_LATE_SPAN and errors[0] > CLOCK_DEAD_BAND:
                 # A slow media clock and delayed delivery look alike. Follow
-                # only a lag every recent cut shows, never one stall or burst.
-                self.shift += min(step, errors[0])
+                # only a lag every recent cut shows, never one stall or burst,
+                # and only as fast as a clock can plausibly drift: a slow disk
+                # for minutes is then followed by a fraction of its delay.
+                since = max(CLOCK_CORRECTION_SECONDS, elapsed - self.samples[-2][0])
+                self.shift += min(errors[0], CLOCK_MAX_RATE * since)
                 self.changed = elapsed
         return self.shift
 
@@ -126,6 +132,7 @@ class SegmentPublisher:
         self.started: float | None = None
         self.adjustments: deque[tuple[int, float]] = deque(maxlen=66)
         self.last_offset: float | None = None
+        self.previous_offset: float | None = None
         self.calibrated = -1
         self.next_timing_warning = -math.inf
         if create:
@@ -571,7 +578,7 @@ class SegmentPublisher:
             except BaseException:
                 self.cursor = cursor
                 raise
-            self.last_offset = offset
+            self.previous_offset, self.last_offset = self.last_offset, offset
             self.published_paths.append(target)
             self.sequence += 1
 
@@ -613,9 +620,17 @@ class SegmentPublisher:
                     # cut, and sleep between: an open is timed only as well as
                     # it is observed.
                     if self.started is None:
-                        delay = CUT_POLL_SECONDS
+                        delay = 0.1
                     else:
-                        due = self.started + self.sequence * seconds + self.clock.shift
+                        # Expect the next cut on the segment schedule. Once cuts
+                        # have fallen behind it (keyframes further apart than
+                        # a segment), expect one as long after the last as the
+                        # last was after the one before.
+                        expected = self.sequence * seconds
+                        if (self.last_offset is not None and self.previous_offset is not None
+                                and self.last_offset >= expected):
+                            expected = self.last_offset + max(0.5, self.last_offset - self.previous_offset)
+                        due = self.started + expected + self.clock.shift
                         # Long segments need enough lead to observe an early
                         # close across several successive clock samples.
                         lead = max(0.25, 0.003 * seconds)
