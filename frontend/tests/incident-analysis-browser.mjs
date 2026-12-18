@@ -44,7 +44,7 @@ try {
         posts++; status = "queued";
         if (new URL(route.request().url()).searchParams.get("start") === "true") startPosts++;
       }
-      return route.fulfill({ status: statusError ? 503 : 200, json: { mode: "on_demand", enabled: true, status, episodes: [{ episode_id: "ep-1", camera_id: "gate", status, can_start: canStart && status === "unavailable" }], remaining: 1 } });
+      return route.fulfill({ status: statusError ? 503 : 200, json: { mode: "on_demand", enabled: true, status, episodes: [{ episode_id: "ep-1", camera_id: "gate", status, can_start: (canStart && status === "unavailable") || status === "deferred" }], remaining: 1 } });
     }
     if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
     if (path.endsWith("/config")) return route.fulfill({ json: {} });
@@ -142,16 +142,22 @@ try {
   await page.locator(".story-technical").waitFor();
   await page.waitForTimeout(300);
   assert.equal(await tracksButton.isDisabled(), true, "nothing stored and nothing to start");
-  const beforeOverlay = posts;
-
-  status = "deferred";
+  // Opening the overlay starts nothing, on a phone as on a desktop: Tracks asks.
+  status = "deferred"; canStart = false;
   await page.setViewportSize({ width: 390, height: 844 });
+  const beforeOverlay = posts;
   await page.goto(`${origin}/incidents?incident_id=scene-1`);
-  await page.locator(".event-overlay").getByText("Extra details queued", { exact: true }).waitFor();
-  assert.equal(posts, beforeOverlay + 1, "mobile open overlay admits work");
   const overlayTracks = page.locator(".event-overlay .tracking-trail-toggle");
+  await overlayTracks.filter({ hasText: "Tracks" }).waitFor();
+  await page.waitForFunction(() => !document.querySelector(".event-overlay .tracking-trail-toggle")?.disabled);
+  await page.waitForTimeout(400);
+  assert.equal(posts, beforeOverlay, "opening the overlay admits no work");
+  assert.equal(await page.getByRole("button", { name: "Analyze extra details" }).count(), 0, "Tracks is the one way to ask");
+  await overlayTracks.click();
   await overlayTracks.filter({ hasText: "Tracking…" }).waitFor();
+  assert.equal(posts, beforeOverlay + 1, "one press admits the waiting work once");
   assert.equal(await overlayTracks.getAttribute("aria-busy"), "true", "the overlay says tracking is running");
+  assert.equal(await overlayTracks.getAttribute("aria-pressed"), "true");
   status = "unavailable"; canStart = true;
   await page.reload();
   await overlayTracks.filter({ hasText: "Tracks" }).waitFor();
@@ -160,7 +166,20 @@ try {
   await overlayTracks.click();
   await overlayTracks.filter({ hasText: "Tracking…" }).waitFor();
   assert.equal(startPosts, overlayStarts + 1, "the overlay's Tracks starts tracking that has not run");
-  assert.equal(await overlayTracks.getAttribute("aria-pressed"), "true");
+
+  // The desktop preview offers Tracks where tracking can be started, and starts nothing by itself.
+  status = "unavailable"; canStart = true;
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await page.goto(`${origin}/incidents?incident_id=scene-1`);
+  const previewTracks = page.getByRole("dialog", { name: "Incident preview" }).locator(".tracking-trail-toggle");
+  await page.getByRole("dialog", { name: "Incident preview" }).locator("summary", { hasText: "Tools" }).click();
+  await previewTracks.waitFor();
+  const previewStarts = startPosts, previewPosts = posts;
+  await page.waitForTimeout(400);
+  assert.equal(posts, previewPosts, "the desktop preview still admits nothing when opened");
+  await previewTracks.click();
+  await previewTracks.filter({ hasText: "Tracking…" }).waitFor();
+  assert.equal(startPosts, previewStarts + 1, "the preview's Tracks starts tracking that has not run");
   assert.deepEqual(errors, []);
-  console.log("Incident analysis desktop preview without work, detail playback independence, errors, partial results and mobile overlay checks passed");
+  console.log("Incident analysis desktop preview without work, detail playback independence, errors, partial results and Tracks on the page, overlay and preview checks passed");
 } finally { await browser.close(); await new Promise((resolve) => server.close(resolve)); }

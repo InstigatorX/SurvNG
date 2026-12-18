@@ -6,6 +6,9 @@
   whose recording has not been tracked, **Tracks** (on the incident page and
   in the incident overlay) was disabled. It now asks for the tracking, reads
   **Tracking…** while that runs, and shows the tracks when they are stored.
+  Opening the incident overlay no longer starts tracking by itself: pressing
+  **Tracks** is the one way to ask, including under **Tools** in the desktop
+  incident preview. Tracks stays on when the recording starts playing.
 - **OpenCV's thread pool is bounded.** OpenCV started a worker thread per
   core in the main process; on a 20-core host that pool used nearly half the
   process's CPU and caused about 500,000 context switches per second for no
