@@ -1183,9 +1183,11 @@ class EventStoreSceneMixin:
         def single(observation_id, captured, track_key, item):
             # One pass reports an object once a frame: another detection of
             # the same pass beside this one there is a second object.
+            # A sighting with no key could be any pass's: assume the same.
             own = pass_of(track_key, item)
             for other_id, _, _, other_key, other, _ in in_frame(captured):
-                if (other_id != observation_id and pass_of(other_key, other) == own
+                if (other_id != observation_id
+                        and (not track_key or not other_key or pass_of(other_key, other) == own)
                         and kin(item.get("label"), other.get("label"))
                         and _overlap(other, item) >= EXPLAINED_RIVAL_OVERLAP):
                     return False

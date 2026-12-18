@@ -800,3 +800,16 @@ def test_a_second_person_the_tracking_pass_saw_but_had_not_tracked_stays_separat
     finish_tracking(store, event, track + beside)
     assert sorted(len(subject["observations"]) for subject in subjects(store, event)) == [1, 2, 6]
 
+
+@pytest.mark.parametrize("offset", [3, 4])
+def test_a_person_refinement_left_unnamed_beside_another_is_never_joined(tmp_path, offset):
+    store = EventStore(tmp_path)
+    batch = []
+    for second in (11.2, 11.7, 12.2):
+        unnamed = observation(second, None, 10 + offset)
+        del unnamed["scene_track_key"]
+        batch += [observation(second, "recorded:A", 10), unnamed]
+    event = add(store, batch)
+    finish_tracking(store, event, [tracked(event, 11.0 + 0.5 * step, 10) for step in range(6)])
+    assert len(subjects(store, event)) == 3
+
