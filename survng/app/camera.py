@@ -1144,12 +1144,8 @@ class CameraWorker:
                     capture_generation=frame.generation,
                     lifecycle_generation=lifecycle_generation,
                 )
-                # Keep timestamped live history for bridging open main segments.
-                self._remember_tracking_frame(
-                    frame.image,
-                    frame.captured_at_epoch,
-                    source="live",
-                )
+                # Tracking reads the main stream only: live frames carry the
+                # live stream's clock and are not kept for its catch-up.
                 detector_config = self.motion_object_detector.detector.config
                 discovery_interval = detector_config.scene_discovery_interval_seconds
                 discovery_heartbeat = detector_config.scene_discovery_heartbeat_seconds

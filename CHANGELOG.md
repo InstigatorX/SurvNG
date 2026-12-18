@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **The main recording is the incident's record of what was where.** The
+  quick check on the live stream still decides alerts, but its sightings no
+  longer add duplicate subjects: one the main recording shows at that time is
+  left out of the subject list, and live sightings no longer stop a finished
+  track from gathering a subject. A live-only subject the main recording does
+  not cover stays listed. Tracking now reads only the main stream.
 - **A camera's two recordings keep the same time.** Each recording stream
   timed its segments by when it saw them open, looking only every half
   second, and corrected a lagging clock only once it was a second behind. A

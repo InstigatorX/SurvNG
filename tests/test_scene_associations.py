@@ -731,15 +731,48 @@ def test_a_subject_seen_beyond_the_track_is_not_joined(tmp_path):
     assert len(subjects(store, event)) == 2
 
 
-def test_a_subject_off_the_track_or_seen_by_the_live_stream_is_not_joined(tmp_path):
+def test_a_subject_off_the_track_is_not_joined(tmp_path):
     store = EventStore(tmp_path)
     event = add(store, [car(11.2, "recorded:A", 22.4), car(11.7, "recorded:A", 23.4),
                         car(15.3, "recorded:B", 60), car(15.8, "recorded:B", 61)])
-    store.record_scene_observations(event["id"], [car(14.45, "live:L", 28.9, source="live_fast_path")])
-    assert len(subjects(store, event)) == 3
     finish_tracking(store, event, car_track(event, [11.0 + 0.5 * step for step in range(12)], lambda t: 2 * t))
-    # Far off the track; the live sighting carries the live stream's clock.
-    assert len(subjects(store, event)) == 3
+    assert len(subjects(store, event)) == 2
+
+
+def test_a_live_only_subject_the_main_recording_covers_is_left_out_of_the_list(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [car(11.2, "recorded:A", 22.4), car(11.7, "recorded:A", 23.4)])
+    # The live check's clock is off: its box is not where the track was at its time.
+    store.record_scene_observations(event["id"], [car(14.45, "live:L", 40, source="live_fast_path")])
+    finish_tracking(store, event, car_track(event, [11.0 + 0.5 * step for step in range(12)], lambda t: 2 * t))
+    incident = store.scene_incident(event_id=event["id"])
+    assert len(incident["scene_objects"]) == 1
+    (covered,) = incident["covered_live_subjects"]
+    assert covered["covered_by"] == incident["scene_objects"][0]["id"]
+    assert [o["frame_source"] for o in covered["observations"]] == ["live_fast_path"]
+
+
+def test_a_live_only_subject_the_main_recording_does_not_cover_stays_listed(tmp_path):
+    store = EventStore(tmp_path)
+    # The alert saw a person the main recording's passes never found.
+    event = add(store, [car(11.2, "recorded:A", 22.4), car(11.7, "recorded:A", 23.4)])
+    store.record_scene_observations(event["id"], [observation(20.0, "live:P", 50, source="live_fast_path"),
+                                                  car(30.0, "live:C", 50, source="live_fast_path")])
+    finish_tracking(store, event, car_track(event, [11.0 + 0.5 * step for step in range(6)], lambda t: 2 * t))
+    incident = store.scene_incident(event_id=event["id"])
+    assert sorted(subject["label"] for subject in incident["scene_objects"]) == ["car", "car", "person"]
+    assert incident["covered_live_subjects"] == []
+
+
+def test_live_sightings_go_along_with_a_subject_the_track_explains(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [car(12.2, "recorded:A", 24.4), car(12.7, "recorded:A", 25.4),
+                        car(15.3, "recorded:B", 30.6), car(15.8, "recorded:B", 31.6)])
+    # A live sighting joined the second burst's subject when stored, off the track's path.
+    store.record_scene_observations(event["id"], [car(16.2, "recorded:B", 40, source="live_fast_path")])
+    finish_tracking(store, event, car_track(event, [12.0 + 0.5 * step for step in range(10)], lambda t: 2 * t))
+    (subject,) = subjects(store, event)
+    assert "live_fast_path" in {o["frame_source"] for o in subject["observations"]}
 
 
 def test_an_operator_correction_is_never_undone_by_a_finished_track(tmp_path):

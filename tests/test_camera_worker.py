@@ -980,7 +980,8 @@ class CameraWorkerTest(unittest.TestCase):
                 worker.lifecycle.set_detection_enabled(False)
                 disabled.set()
 
-            with patch.object(worker.tracking_frames, "remember", side_effect=remember):
+            # Any work inside the admitted callback: here, handing the frame to motion.
+            with patch.object(worker.motion_runtime, "submit_frame", side_effect=remember):
                 capture = threading.Thread(target=worker._capture_frame, args=(frame,))
                 toggle = threading.Thread(target=disable)
                 capture.start()
@@ -3634,3 +3635,17 @@ class CameraWorkerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_live_frames_are_not_kept_for_tracking(tmp_path):
+    camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
+    worker = make_worker(camera, tmp_path)
+    frame = CapturedFrame(
+        source="live", image=np.zeros((90, 160, 3), dtype=np.uint8),
+        captured_at_epoch=100.0, captured_at_monotonic=50.0,
+        captured_at_iso="1970-01-01T00:01:40+00:00",
+        width=160, height=90, sequence=1,
+    )
+    with patch.object(worker.motion_runtime, "submit_frame"):
+        worker._capture_frame(frame)
+    assert list(worker.tracking_frames.live_frames) == []

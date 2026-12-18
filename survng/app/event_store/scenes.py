@@ -340,6 +340,13 @@ EXPLAINED_CENTRE_SHORT_SIDE = 0.25
 EXPLAINED_RIVAL_OVERLAP = 0.3
 EXPLAINED_VEHICLE_LABELS = frozenset({"car", "truck", "bus", "motorcycle", "bicycle", "vehicle"})
 EXPLAINED_MAIN_SOURCES = frozenset({"recorded_main", "tracking"})
+# The live stream drives alerts; the main recording is the incident's record
+# of what was where. A subject seen only by the live stream is left out of the
+# incident's subject list while the main recording shows an object of that
+# label within this long of each of its sightings. One the main recording
+# does not cover stays listed, so nothing an alert saw disappears.
+LIVE_SOURCES = frozenset({"live_fast_path", "live_discovery"})
+LIVE_COVER_SECONDS = 1.0
 # Speed is read from two of the subject's own sightings at least this far
 # apart; rest also from the furthest one within the longer span.
 SUBJECT_HISTORY_MIN_SECONDS = 1.0
@@ -486,6 +493,49 @@ LIVE_SUPERSEDED_SQL = (
     "group by o.object_id,json_remove(d.payload_json,'$.label') order by o.object_id,max(o.captured_epoch)"
 )
 
+
+
+def _without_covered_live_subjects(subjects):
+    """Leave out subjects only the live stream saw, where the main recording shows them.
+
+    Returns the subjects to list and the ones left out, each of those with
+    ``covered_by``: the listed subject whose main-recording sightings cover the
+    most of its sightings. The sightings stay stored and alert decisions keep
+    naming them.
+    """
+    def epoch(observation):
+        return _epoch(observation["captured_at"])
+
+    main = {}
+    for subject in subjects:
+        for observation in subject["observations"]:
+            if observation.get("frame_source") in EXPLAINED_MAIN_SOURCES:
+                main.setdefault((subject["label"], observation["camera_id"]), []).append((epoch(observation), subject["id"]))
+    for entries in main.values():
+        entries.sort()
+    kept, covered = [], []
+    for subject in subjects:
+        observations = subject["observations"]
+        if (not observations or subject.get("association_corrected")
+                or any(observation.get("frame_source") not in LIVE_SOURCES for observation in observations)):
+            kept.append(subject)
+            continue
+        votes = {}
+        for observation in observations:
+            entries = main.get((subject["label"], observation["camera_id"]), [])
+            at = epoch(observation)
+            start = bisect.bisect_left(entries, (at - LIVE_COVER_SECONDS, ""))
+            near = {owner for when, owner in entries[start:] if when <= at + LIVE_COVER_SECONDS and owner != subject["id"]}
+            if not near:
+                votes = None
+                break
+            for owner in near:
+                votes[owner] = votes.get(owner, 0) + 1
+        if not votes:
+            kept.append(subject)
+            continue
+        covered.append({**subject, "covered_by": max(sorted(votes), key=lambda owner: votes[owner])})
+    return kept, covered
 
 class EventStoreSceneMixin:
 
@@ -1088,8 +1138,10 @@ class EventStoreSceneMixin:
         tracking frames around them, is that object. Only the track's own
         tracked sightings are judged against, a subject that fits more than
         one track is left as it is, and so is one with a track of its own,
-        one an operator corrected, or one with a sighting timed by the live
-        stream. A sighting with another detection of its own pass beside it
+        one an operator corrected. Only sightings timed by the main recording
+        are judged: live-stream sightings, on another clock, go along with
+        their subject, which needs at least one main-recording sighting. A
+        sighting with another detection of its own pass beside it
         in its frame is another object's neighbour, never explained. Judged
         once tracking of ``event_id`` has finished, against that event's
         tracks only, when the other passes' evidence is complete too.
@@ -1197,10 +1249,14 @@ class EventStoreSceneMixin:
             label = track[0][1].get("label")
             reach = EXPLAINED_VEHICLE_SECONDS if label in EXPLAINED_VEHICLE_LABELS else EXPLAINED_OTHER_SECONDS
             times = [epoch for epoch, _ in track]
+            judged = 0
             for captured, track_key, item, corrected, observation_id in seen:
-                if (corrected or ":tracking:" in str(track_key or "")
-                        or item.get("label") != label or item.get("frame_source") not in EXPLAINED_MAIN_SOURCES
-                        or not single(observation_id, captured, track_key, item)):
+                if corrected or ":tracking:" in str(track_key or "") or item.get("label") != label:
+                    return False
+                if item.get("frame_source") not in EXPLAINED_MAIN_SOURCES:
+                    continue
+                judged += 1
+                if not single(observation_id, captured, track_key, item):
                     return False
                 index = bisect.bisect_left(times, captured - SUBJECT_SAME_FRAME_SECONDS)
                 same = [entry for entry in track[index:] if abs(entry[0] - captured) <= SUBJECT_SAME_FRAME_SECONDS]
@@ -1231,13 +1287,16 @@ class EventStoreSceneMixin:
                     return False
                 if not all(alone(object_id, subject, epoch, frame_item) for epoch, frame_item in frames):
                     return False
-            return True
+            return judged > 0
 
         joined = False
         for subject, seen in candidates.items():
+            main = [entry[0] for entry in seen if entry[2].get("frame_source") in EXPLAINED_MAIN_SOURCES]
+            if not main:
+                continue
             fits = [object_id for object_id, track in tracks.items()
-                    if track[0][0] - EXPLAINED_END_SECONDS <= min(entry[0] for entry in seen)
-                    and max(entry[0] for entry in seen) <= track[-1][0] + EXPLAINED_END_SECONDS
+                    if track[0][0] - EXPLAINED_END_SECONDS <= min(main)
+                    and max(main) <= track[-1][0] + EXPLAINED_END_SECONDS
                     and explains(object_id, track, subject, seen)]
             if len(fits) != 1:
                 continue
@@ -1979,6 +2038,7 @@ class EventStoreSceneMixin:
             if len(strong_times)>=2:
                 subject["certainty"]="observed"
         scene_objects = list(grouped.values())
+        scene_objects, covered_live = _without_covered_live_subjects(scene_objects)
         # Object classes are worked out on read from the displayed observations
         # (docs/engineering/vehicle-classification-design.md); no score, so a cached
         # notification payload cannot go stale between revisions.
@@ -2040,6 +2100,12 @@ class EventStoreSceneMixin:
         alerts = [json.loads(r[0]) for r in conn.execute("select a.payload_json from scene_alert_decisions a join scene_event_membership m on m.event_id=a.event_id "
                                                       "join scene_episodes p on p.id=m.episode_id where p.incident_id=?",(incident_id,))]
         current_subjects = {o["id"]:o["object_id"] for o in observations}
+        # An alert on a sighting whose subject is left out of the list names
+        # the subject the main recording shows there.
+        for hidden in covered_live:
+            for observation in hidden["observations"]:
+                if observation["id"] in current_subjects:
+                    current_subjects[observation["id"]] = hidden["covered_by"]
         for event_decision in alerts:
             for decision in event_decision.get("objects",[]):
                 if decision.get("observation_id") in current_subjects:
@@ -2055,7 +2121,7 @@ class EventStoreSceneMixin:
                        ai_title=incident["ai_title"], ai_title_revision=incident["ai_title_revision"],
                        summary=_incident_display_summary(scene_objects),
                        continuity_uncertain=bool(uncertain_labels),activity=activity,coverage=coverage,alert_decisions=alerts,identities=identities,
-                       object_classes=object_classes)
+                       object_classes=object_classes, covered_live_subjects=covered_live)
         representative_event = next(
             (event for event in rows if int(event["id"]) == int(payload.get("representative_event_id") or 0)),
             None,
