@@ -7,6 +7,8 @@ import { RECORDED_DECODE_CODECS, RECORDED_DECODE_MODES, decodeTestRows, decodeTe
 export function RecordedDecodeSettings({ config, updateConfig, cameraName = (id) => id }) {
   const tracking = config.detector?.tracking || {};
   const [test, setTest] = useState(null);
+  const latest = useRef(null);
+  latest.current = test;
   const [error, setError] = useState("");
   const timer = useRef(null);
   const alive = useRef(true);
@@ -24,10 +26,10 @@ export function RecordedDecodeSettings({ config, updateConfig, cameraName = (id)
       if (!alive.current) return;
       setError(failure.message);
       // A run in progress keeps being followed after a failed read.
-      setTest((current) => {
-        if (current?.state === "running") timer.current = window.setTimeout(read, 5000);
-        return current;
-      });
+      if (latest.current?.state === "running") {
+        window.clearTimeout(timer.current);
+        timer.current = window.setTimeout(read, 5000);
+      }
     }
   }
 

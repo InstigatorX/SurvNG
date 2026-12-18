@@ -103,6 +103,9 @@ def _ffmpeg_sampled_video_frames(
     # faster under a full camera workload. A constituent file is used when the
     # decoder input itself is an ffconcat manifest.
     software_format = "yuv420p"
+    if codec_decode is None and hardware_acceleration and not hardware_scaling:
+        # A GPU decode matched to software must know the source's format.
+        codec_decode = {"": "gpu_decode"}
     if codec_decode is None:
         source_width, source_height, time_base_num, time_base_den, source_start = _ffprobe_video_metadata(
             probe_path or path,
@@ -111,7 +114,7 @@ def _ffmpeg_sampled_video_frames(
     else:
         source_width, source_height, time_base_num, time_base_den, source_start, codec, pixel_format = (
             _ffprobe_video_stream(probe_path or path, ffmpeg_path))
-        mode = codec_decode.get(codec, "software")
+        mode = codec_decode.get(codec, codec_decode.get("", "software"))
         if mode == "gpu_decode" and pixel_format not in GPU_DECODE_SOFTWARE_FORMATS:
             # 10-bit or other layouts: the GPU's 8-bit download would not be
             # the software frames, so these decode in software.
@@ -424,7 +427,7 @@ def _ffprobe_video_stream(
                 ffprobe_path,
                 "-v", "error",
                 "-select_streams", "v:0",
-                "-show_entries", "stream=codec_name,pix_fmt,width,height,time_base:format=start_time",
+                "-show_entries", "stream=codec_name,pix_fmt,color_range,width,height,time_base:format=start_time",
                 "-of", "json",
                 str(path),
             ],
@@ -452,6 +455,10 @@ def _ffprobe_video_stream(
                 # The decoder's own output format: yuvj420p where this FFmpeg
                 # reports full range that way, which a GPU decode must keep.
                 pixel_format = str(stream.get("pix_fmt") or "")
+                if pixel_format == "yuv420p" and stream.get("color_range") == "pc":
+                    # Full range flagged outside the bitstream: kept as
+                    # yuvj420p, which every FFmpeg converts without loss.
+                    pixel_format = "yuvj420p"
                 return width, height, time_base_num, max(1, time_base_den), start, codec, pixel_format
     except (json.JSONDecodeError, OSError, TypeError, ValueError, subprocess.TimeoutExpired):
         pass
