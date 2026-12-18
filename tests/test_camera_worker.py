@@ -1152,7 +1152,7 @@ class CameraWorkerTest(unittest.TestCase):
         self.assertEqual(sampled_clock, frame_clock)
         self.assertIsNone(stale)
 
-    def test_tracking_frame_falls_back_to_live_until_main_is_ready(self) -> None:
+    def test_tracking_frame_waits_for_main_instead_of_using_live(self) -> None:
         camera = CameraConfig(
             id="gate",
             name="Gate",
@@ -1171,17 +1171,11 @@ class CameraWorkerTest(unittest.TestCase):
                 "ensure_source",
                 return_value=SimpleNamespace(running=True),
             ) as ensure_source:
-                sample = worker._get_latest_tracking_frame_with_fallback()
+                sample = worker._get_latest_tracking_frame("main")
 
-        self.assertIsNotNone(sample)
-        sampled_frame, sampled_at, sampled_clock = sample
-        self.assertEqual(int(sampled_frame[0, 0, 0]), 7)
-        self.assertEqual(sampled_at, live_epoch)
-        self.assertEqual(sampled_clock, live_clock)
-        self.assertEqual(
-            [call.args[0] for call in ensure_source.call_args_list],
-            ["main", "live"],
-        )
+        # Asking starts the main stream; the live frame does not stand in.
+        self.assertIsNone(sample)
+        ensure_source.assert_called_once_with("main")
 
     def test_tracking_frame_switches_to_main_when_main_is_ready(self) -> None:
         camera = CameraConfig(
@@ -1214,7 +1208,7 @@ class CameraWorkerTest(unittest.TestCase):
                 "ensure_source",
                 return_value=SimpleNamespace(running=True),
             ) as ensure_source:
-                sample = worker._get_latest_tracking_frame_with_fallback()
+                sample = worker._get_latest_tracking_frame("main")
 
         self.assertIsNotNone(sample)
         sampled_frame, _, _ = sample

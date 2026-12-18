@@ -5,7 +5,6 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import cv2
@@ -41,25 +40,14 @@ def _service(
     )
 
 
-def test_latest_prefers_main_and_falls_back_with_original_timestamps() -> None:
+def test_latest_main_is_none_when_only_the_live_stream_has_a_frame() -> None:
     capture = Mock()
-    live = SimpleNamespace(
-        image=np.full((10, 20, 3), 7, dtype=np.uint8),
-        captured_at_epoch=100.0,
-        captured_at_monotonic=50.0,
-    )
-    capture.request_frame.side_effect = [None, live]
+    capture.request_frame.return_value = None
     service = _service(capture=capture)
 
-    sample = service.latest_with_fallback()
-
-    assert sample is not None
-    assert int(sample[0][0, 0, 0]) == 7
-    assert sample[1:] == (100.0, 50.0)
-    assert [call.args[0] for call in capture.request_frame.call_args_list] == [
-        "main",
-        "live",
-    ]
+    # Tracking reads the main stream only: no live frame stands in for it.
+    assert service.latest("main") is None
+    assert [call.args[0] for call in capture.request_frame.call_args_list] == ["main"]
 
 
 def test_buffer_sampling_is_bounded_resized_and_cleared() -> None:

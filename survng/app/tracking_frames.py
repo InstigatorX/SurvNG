@@ -182,10 +182,6 @@ class CameraFrameTimeline:
             return None
         return self.capture.request_frame(normalized)
 
-    def latest_with_fallback(self) -> tuple[np.ndarray, float, float] | None:
-        """Prefer main detail while using the continuously warm live stream."""
-        return self.latest("main") or self.latest("live")
-
     def remember(
         self,
         frame: np.ndarray,

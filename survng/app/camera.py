@@ -1270,13 +1270,6 @@ class CameraWorker:
     ) -> tuple[np.ndarray, float, float] | None:
         return self.tracking_frames.latest(source)
 
-    def _get_latest_tracking_frame_with_fallback(
-        self,
-    ) -> tuple[np.ndarray, float, float] | None:
-        return self._get_latest_tracking_frame("main") or self._get_latest_tracking_frame(
-            "live"
-        )
-
     def _remember_tracking_frame(
         self,
         frame: np.ndarray,

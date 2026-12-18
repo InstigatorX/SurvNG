@@ -67,7 +67,10 @@ from .types import (
 
 LOGGER = logging.getLogger("survng.app.object_tracking")
 TRACKING_STOP_TIMEOUT_SECONDS = 18.0
-TRACKING_CATCHUP_SETTLE_SECONDS = 5.0
+# How long catch-up waits at one cursor for media to be written: a segment
+# still open, plus finalization. Live tracking follows the main stream only,
+# so the seconds before its first main frame lie in such a segment too.
+TRACKING_CATCHUP_SETTLE_SECONDS = 15.0
 TRACKING_CATCHUP_RETRY_SECONDS = 0.25
 # Routine progress commits re-project the whole event under the shared store
 # lock. Space them by a multiple of their measured cost, bounded, so a long
@@ -1819,7 +1822,10 @@ class ObjectTrackingSession:
                 # for finalization (or deferred inference) at this same cursor.
                 if stalled_since is None:
                     stalled_since = time.monotonic()
-                settle_seconds = max(TRACKING_CATCHUP_SETTLE_SECONDS, 15.0) if self._recorded_window else TRACKING_CATCHUP_SETTLE_SECONDS
+                # Live tracking follows the main stream only, so the seconds
+                # before its first main frame lie in a segment still being
+                # written: wait for that segment as recorded tracking does.
+                settle_seconds = TRACKING_CATCHUP_SETTLE_SECONDS
                 if time.monotonic() - stalled_since >= settle_seconds:
                     coverage_failed(catchup_gap or max(target_epoch - captured_at, 0.0))
                     break

@@ -510,7 +510,11 @@ def _live_near(live, main):
         return False
     if _overlap(live, main) > 0:
         return True
-    # Within a box's width across and its height up or down.
+    # A person beside another is another person: only overlapping boxes count.
+    if live.get("label") not in EXPLAINED_VEHICLE_LABELS:
+        return False
+    # A vehicle moves further in the streams' clock difference: within a
+    # box's width across and its height up or down.
     dx = abs((a[0] + a[2] - b[0] - b[2]) / 2)
     dy = abs((a[1] + a[3] - b[1] - b[3]) / 2)
     return (dx <= LIVE_NEAR_SIDES * max(a[2] - a[0], b[2] - b[0])
@@ -538,6 +542,7 @@ def _without_covered_live_subjects(subjects):
                     (epoch(observation), subject["id"], observation))
     for entries in main.values():
         entries.sort(key=lambda entry: entry[0])
+    times = {key: [entry[0] for entry in entries] for key, entries in main.items()}
     kept, covered = [], []
     for subject in subjects:
         observations = subject["observations"]
@@ -547,9 +552,10 @@ def _without_covered_live_subjects(subjects):
             continue
         votes = {}
         for observation in observations:
-            entries = main.get((subject["label"], observation["camera_id"]), [])
+            key = (subject["label"], observation["camera_id"])
+            entries = main.get(key, [])
             at = epoch(observation)
-            start = bisect.bisect_left([entry[0] for entry in entries], at - LIVE_COVER_SECONDS)
+            start = bisect.bisect_left(times.get(key, []), at - LIVE_COVER_SECONDS)
             near = {owner for when, owner, other in entries[start:]
                     if when <= at + LIVE_COVER_SECONDS and owner != subject["id"] and _live_near(observation, other)}
             if not near:
