@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A camera's two recordings keep the same time.** Each recording stream
+  timed its segments by when it saw them open, looking only every half
+  second, and corrected a lagging clock only once it was a second behind. A
+  camera's main and live recordings could then disagree by over a second, so
+  track boxes drawn over live-stream playback led or trailed the object. New
+  segments are now watched for every 20 ms around their expected time, and
+  each stream's clock is kept within about 0.1 s either way.
 - **A finished track gathers the subjects it explains.** Sightings from
   refinement and other passes were grouped once, as they were stored, against
   sparse evidence, so one car could stay listed several times after tracking
