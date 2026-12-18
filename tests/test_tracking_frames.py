@@ -836,3 +836,30 @@ def test_windows_that_drift_off_the_grid_still_reuse_one_decode(tmp_path: Path) 
     assert gaps.min() > 0.25 and gaps.max() < 0.75 + 1e-6
     # One decode per twelve seconds of recording, not one per window.
     assert len(opened) <= 4
+
+
+def test_tracking_reads_recordings_with_the_configured_decode_per_codec(tmp_path: Path) -> None:
+    path = tmp_path / "segment.mp4"
+    path.write_bytes(b"segment")
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+    service = _service(recorder=recorder)
+    modes = {"h264": "software", "hevc": "software"}
+    service.recorded_decode = lambda: dict(modes)
+    calls: list[dict] = []
+
+    def decoded(_path, **kwargs):
+        calls.append(kwargs)
+        yield DecodedVideoFrame(kwargs["start_epoch"], np.zeros((4, 4, 3), dtype=np.uint8))
+
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=decoded):
+        service.read_recorded_frames(100.0, 101.0, 2.0, 640)
+        # Software everywhere decodes exactly as before: no codec probe options.
+        assert "codec_decode" not in calls[-1]
+        modes["hevc"] = "gpu_decode"
+        service.read_recorded_frames(100.0, 101.0, 2.0, 640)
+    # A changed choice is not served from the earlier decode.
+    assert len(calls) == 2
+    assert calls[-1]["codec_decode"] == {"hevc": "gpu_decode"}

@@ -1,5 +1,6 @@
 import { CameraHomeKitSettings, HomeKitSettings } from "./HomeKitSettings.jsx";
 import { WeatherSettings } from "./WeatherSettings.jsx";
+import { RecordedDecodeSettings } from "./RecordedDecodeSettings.jsx";
 import { SystemReviewPanel } from "./SystemReviewPanel.jsx";
 import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -4603,6 +4604,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
               <label className="compact-toggle"><input type="checkbox" checked={config.detector?.best_cover_pass_enabled ?? false} onChange={(event) => updateConfig(["detector", "best_cover_pass_enabled"], event.target.checked)} /><span>Pick the best cover after activity ends</span><small>Once an incident's activity window closes, samples it at a low rate and replaces the cover only with a clearly better view saved from the main recording. Works without tracking, including on-demand mode. Changes the picture only; no new alert is sent.</small></label>
               <label>Best cover frames<input type="number" min="1" max="60" step="1" value={config.detector?.best_cover_max_frames ?? 12} disabled={!(config.detector?.best_cover_pass_enabled ?? false)} onChange={(event) => updateConfig(["detector", "best_cover_max_frames"], Number(event.target.value))} /><small>Most frames checked per incident window; each runs object detection once.</small></label>
               <label>Tracking detail<select value={String(config.detector?.tracking?.sample_fps ?? 2)} onChange={(event) => updateConfig(["detector", "tracking", "sample_fps"], Number(event.target.value))}><option value="1">Lower CPU (1 frame/sec)</option><option value="2">Balanced (2 frames/sec)</option><option value="3">Smoother (3 frames/sec)</option><option value="5">Maximum detail (5 frames/sec)</option></select><small>OpenVINO runs once for every analyzed tracking frame.</small></label>
+              <RecordedDecodeSettings config={config} updateConfig={updateConfig} cameraName={(id) => (config.cameras || []).find((camera) => camera.id === id)?.name || id} />
               <div className="zone-class-field tracking-class-field">
                 <span>Do not track</span>
                 <details className="zone-class-dropdown">

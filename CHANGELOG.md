@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Recorded tracking can decode on the GPU, chosen per format.** Under
+  **Tracking & ReID**, H.264 and H.265 cameras each have a choice: software
+  (the default), GPU decode with CPU resizing (frames identical to software,
+  less CPU), or GPU decode and resizing (least CPU; pictures differ slightly
+  and the GPU is shared with object detection). **Test my system** measures
+  the options on recent recordings and suggests settings. See
+  [Tracking](docs/tracking.md#decoding-recordings-on-the-gpu).
 - **Tracking holds the database for less time.** Saving tracking progress on
   an incident analyzed on request re-read every observation of the incident
   once per decision, which took up to 2 seconds on a busy incident and held

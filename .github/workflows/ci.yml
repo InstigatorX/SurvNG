@@ -164,6 +164,7 @@ jobs:
             tests/test_incident_queries.py \
             tests/test_scene_zone_admission.py \
             tests/test_scene_live_superseded_query.py \
+            tests/test_decode_benchmark.py \
             tests/test_zone_rules_table.py \
             tests/test_incident_activity.py \
             tests/test_incident_ai_artifacts.py \

@@ -132,6 +132,47 @@ def test_hardware_attempt_is_always_followed_by_software(mode):
     assert scaled.download_filter.startswith("scale_vaapi=w=64:h=36:")
 
 
+@pytest.mark.parametrize("mode", ["qsv", "vaapi"])
+def test_decode_only_hardware_resizes_on_the_cpu_from_planar_frames(mode):
+    decode, cpu = recorded_decode_plans(mode, scale=(64, 36), hardware_scaling=False)
+    assert decode.backend == "vaapi-decode" and cpu == DecodePlan("cpu")
+    assert "vaapi" in decode.input_args and "qsv" not in decode.input_args
+    # NV12 to planar YUV is lossless; software then resizes exactly as it would.
+    assert decode.download_filter == "hwdownload,format=nv12,format=yuv420p"
+    assert decode.scales is False
+    assert recorded_decode_plans(mode, scale=(64, 36))[0].scales is True
+
+
+@pytest.mark.parametrize(("codec", "backends", "resize_on_cpu"), [
+    ("h264", ["vaapi-decode", "cpu"], True),
+    ("hevc", ["vaapi", "cpu"], False),
+    ("vp9", ["cpu"], True),
+])
+def test_sampler_chooses_the_decode_by_the_recording_codec(tmp_path, monkeypatch, codec, backends, resize_on_cpu):
+    monkeypatch.setattr(recorded_video_frames, "_ffprobe_video_stream",
+                        lambda path, ffmpeg_path: (128, 72, 1, 90000, 0.0, codec))
+    attempts = []
+
+    def run(command, *, plan, **_kwargs):
+        attempts.append((plan.backend, command[command.index("-vf") + 1]))
+        raise RuntimeError("decoder unavailable")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(recorded_video_frames, "_run_sampled_decoder", run)
+    segment = tmp_path / "segment.mp4"
+    segment.touch()
+    with pytest.raises(RuntimeError):
+        list(sampled_video_frames(
+            segment, start_epoch=0.0, sample_fps=1.0, duration_seconds=1.0, ffmpeg_path="ffmpeg",
+            maximum_width=64, codec_decode={"h264": "gpu_decode", "hevc": "gpu_decode_and_scale"},
+        ))
+    assert [backend for backend, _ in attempts] == backends
+    first = attempts[0][1]
+    assert ("scale=64:36," in first) == resize_on_cpu
+    if backends[0] == "vaapi-decode":
+        assert first.index("hwdownload") < first.index("showinfo@source") < first.index("scale=64:36")
+
+
 def test_every_command_carries_the_thread_limits_in_their_positions():
     plan = DecodePlan("hardware", ("-hwaccel", "vaapi"), "hwdownload,format=nv12")
     command = build_decode_command(
@@ -413,6 +454,22 @@ def test_sampler_and_exact_frame_agree_through_the_shared_decoder(clips):
         assert sample.captured_at == pytest.approx(50.0 + sample.reference.pts_seconds - 1.3)
         exact = video_frame_at_reference(sample.reference, ffmpeg_path=clips.ffmpeg, maximum_width=80)
         assert exact is not None and np.array_equal(exact.frame, sample.frame)
+
+
+@pytest.mark.parametrize("codec_decode", [{"h264": "gpu_decode"}, {"h264": "gpu_decode_and_scale"}])
+def test_gpu_decode_choice_gives_the_software_frames_where_the_gpu_cannot(clips, codec_decode):
+    def sample(**extra):
+        return list(sampled_video_frames(
+            clips.good, start_epoch=50.0, start_offset_seconds=1.3, sample_fps=2.0,
+            duration_seconds=2.0, ffmpeg_path=clips.ffmpeg, maximum_width=80, **extra,
+        ))
+
+    software = sample()
+    chosen = sample(codec_decode=codec_decode)
+    assert [frame.reference.pts for frame in chosen] == [frame.reference.pts for frame in software]
+    if not Path("/dev/dri").exists() or codec_decode["h264"] == "gpu_decode":
+        # Without a GPU the software fallback runs; GPU decode alone is exact anyway.
+        assert all(np.array_equal(a.frame, b.frame) for a, b in zip(chosen, software))
 
 
 def test_tracking_sampler_gives_up_on_a_decoder_that_stops_producing(tmp_path, monkeypatch):

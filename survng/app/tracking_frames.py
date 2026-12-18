@@ -89,12 +89,14 @@ class CameraFrameTimeline:
         recorder: TrackingRecorder,
         stop_event: threading.Event,
         sample_fps: Callable[[], float],
+        recorded_decode: Callable[[], dict[str, str]] = dict,
     ) -> None:
         self.camera = camera
         self.capture = capture
         self.recorder = recorder
         self.stop_event = stop_event
         self.sample_fps = sample_fps
+        self.recorded_decode = recorded_decode
         self._lock = threading.Lock()
         self._main_generation = 0
         self._live_generation = 0
@@ -338,6 +340,12 @@ class CameraFrameTimeline:
         self._read_ahead_timer = timer
         timer.start()
 
+    def _decode_options(self) -> dict[str, Any]:
+        """The configured recorded decode, per codec, as sampled-frame arguments."""
+        modes = {codec: mode for codec, mode in (self.recorded_decode() or {}).items() if mode != "software"}
+        # Software everywhere probes and decodes exactly as before.
+        return {"codec_decode": modes} if modes else {}
+
     def _row_samples(
         self,
         row: dict[str, Any],
@@ -358,10 +366,12 @@ class CameraFrameTimeline:
         instead of starting a new grid at each window.
         """
         interval = 1.0 / max(0.1, float(sample_fps))
+        decode = self._decode_options()
         try:
             stat = path.stat()
             identity: tuple[object, ...] = (
                 path, row_start, stat.st_size, stat.st_mtime_ns, sample_fps, frame_width,
+                tuple(sorted(decode.get("codec_decode", {}).items())),
             )
         except OSError:
             return
@@ -409,6 +419,7 @@ class CameraFrameTimeline:
             maximum_width=frame_width,
             start_offset_seconds=recording_video_lead(row) + max(0.0, cursor - row_start),
             probe_path=path,
+            **decode,
         ):
             if self.stop_event.is_set():
                 return
@@ -627,6 +638,7 @@ class CameraFrameTimeline:
                         maximum_width=frame_width,
                         start_offset_seconds=recording_video_lead(row) + max(0.0, sample_start - row_start),
                         probe_path=path,
+                        **self._decode_options(),
                     ):
                         captured_at, _frame = sample
                         if self.stop_event.is_set():

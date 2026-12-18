@@ -7,7 +7,7 @@ import queue
 import re
 import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +39,9 @@ def sampled_video_frames(
     concat_input: bool = False,
     probe_path: Path | None = None,
     hardware_acceleration: str | None = None,
+    hardware_scaling: bool = True,
+    codec_decode: Mapping[str, str] | None = None,
+    software_fallback: bool = True,
 ) -> Iterator[DecodedVideoFrame]:
     """Sample frames using ``start_epoch`` as the epoch at the seek point.
 
@@ -50,7 +53,15 @@ def sampled_video_frames(
     ``qsv`` or ``vaapi`` decodes and scales on the GPU (through VAAPI).
     Hardware pixels are not bit-identical to the software decode, so callers
     that re-decode an exact frame reference for pixel equality must leave it
-    unset. A hardware failure before the first frame retries in software.
+    unset, or pass ``hardware_scaling=False``: the GPU then only decodes and
+    the CPU resizes, which matches software decode byte for byte. A
+    hardware failure before the first frame retries in software.
+
+    ``codec_decode`` chooses by the file's codec instead (``h264``,
+    ``hevc``): ``software``, ``gpu_decode`` (GPU decode, CPU resize, the
+    same pixels as software) or ``gpu_decode_and_scale``. A codec it does not
+    name decodes in software. Without ``software_fallback`` a hardware
+    failure is raised instead of retried in software (for measuring).
     """
     if not ffmpeg_path:
         raise ValueError("ffmpeg_path is required for video frame sampling")
@@ -65,6 +76,9 @@ def sampled_video_frames(
         concat_input=concat_input,
         probe_path=probe_path,
         hardware_acceleration=hardware_acceleration,
+        hardware_scaling=hardware_scaling,
+        codec_decode=codec_decode,
+        software_fallback=software_fallback,
     )
 
 
@@ -80,14 +94,24 @@ def _ffmpeg_sampled_video_frames(
     concat_input: bool,
     probe_path: Path | None,
     hardware_acceleration: str | None = None,
+    hardware_scaling: bool = True,
+    codec_decode: Mapping[str, str] | None = None,
+    software_fallback: bool = True,
 ) -> Iterator[DecodedVideoFrame]:
     # ffprobe is isolated and substantially
     # faster under a full camera workload. A constituent file is used when the
     # decoder input itself is an ffconcat manifest.
-    source_width, source_height, time_base_num, time_base_den, source_start = _ffprobe_video_metadata(
-        probe_path or path,
-        ffmpeg_path,
-    )
+    if codec_decode is None:
+        source_width, source_height, time_base_num, time_base_den, source_start = _ffprobe_video_metadata(
+            probe_path or path,
+            ffmpeg_path,
+        )
+    else:
+        source_width, source_height, time_base_num, time_base_den, source_start, codec = _ffprobe_video_stream(
+            probe_path or path,
+            ffmpeg_path,
+        )
+        hardware_acceleration, hardware_scaling = decode_mode_arguments(codec_decode.get(codec, "software"))
     if source_width <= 0 or source_height <= 0:
         raise RuntimeError("comparison video dimensions are unavailable")
     output_width = max(2, min(source_width, max(64, int(maximum_width))))
@@ -110,15 +134,17 @@ def _ffmpeg_sampled_video_frames(
     plans = recorded_decode_plans(
         hardware_acceleration,
         scale=(output_width, output_height),
+        hardware_scaling=hardware_scaling,
     )
+    if not software_fallback and len(plans) > 1:
+        plans = plans[:-1]
     for index, plan in enumerate(plans):
-        # Source and sampled checksums must see system-memory frames. Hardware
-        # scales before download; software scales only the sampled frames.
-        video_filter = (
-            f"{trim},{plan.download_filter},{sampling},setpts=PTS-STARTPTS"
-            if plan.download_filter
-            else f"{trim},{sampling},scale={output_width}:{output_height},setpts=PTS-STARTPTS"
-        )
+        # Source and sampled checksums must see system-memory frames. GPU
+        # scaling happens before download; otherwise only the sampled frames
+        # are resized, on the CPU.
+        download = f"{plan.download_filter}," if plan.download_filter else ""
+        resize = "" if plan.scales else f"scale={output_width}:{output_height},"
+        video_filter = f"{trim},{download}{sampling},{resize}setpts=PTS-STARTPTS"
         command = build_decode_command(
             ffmpeg_path,
             path,
@@ -363,10 +389,26 @@ def _run_sampled_decoder(
         decoder.close()
 
 
+def decode_mode_arguments(mode: str) -> tuple[str | None, bool]:
+    """``hardware_acceleration`` and ``hardware_scaling`` for a decode mode."""
+    if mode == "gpu_decode":
+        return "vaapi", False
+    if mode == "gpu_decode_and_scale":
+        return "vaapi", True
+    return None, True
+
+
 def _ffprobe_video_metadata(
     path: Path,
     ffmpeg_path: str,
 ) -> tuple[int, int, int, int, float | None]:
+    return _ffprobe_video_stream(path, ffmpeg_path)[:5]
+
+
+def _ffprobe_video_stream(
+    path: Path,
+    ffmpeg_path: str,
+) -> tuple[int, int, int, int, float | None, str]:
     ffprobe_path = str(Path(ffmpeg_path).with_name("ffprobe"))
     try:
         result = subprocess.run(
@@ -374,7 +416,7 @@ def _ffprobe_video_metadata(
                 ffprobe_path,
                 "-v", "error",
                 "-select_streams", "v:0",
-                "-show_entries", "stream=width,height,time_base:format=start_time",
+                "-show_entries", "stream=codec_name,width,height,time_base:format=start_time",
                 "-of", "json",
                 str(path),
             ],
@@ -398,7 +440,8 @@ def _ffprobe_video_metadata(
             except (TypeError, ValueError):
                 start = None
             if width > 0 and height > 0:
-                return width, height, time_base_num, max(1, time_base_den), start
+                codec = str(stream.get("codec_name") or "")
+                return width, height, time_base_num, max(1, time_base_den), start, codec
     except (json.JSONDecodeError, OSError, TypeError, ValueError, subprocess.TimeoutExpired):
         pass
     raise RuntimeError("comparison video dimensions are unavailable")

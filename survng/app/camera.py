@@ -560,6 +560,7 @@ class CameraWorker:
             recorder=self.motion_object_detector.recorder,
             stop_event=self._stop,
             sample_fps=self.tracking_lifecycle.sample_fps,
+            recorded_decode=self.tracking_lifecycle.recorded_decode,
         )
         self.onvif = OnvifEventListener(
             camera,

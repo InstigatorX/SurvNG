@@ -92,6 +92,7 @@ from .semantic_routes import (
     create_semantic_router,
 )
 from .operations_routes import OperationsRouteDependencies, create_operations_router
+from .decode_benchmark import DecodeBenchmark
 from .support_bundle import SupportBundleDependencies, create_support_bundle_router
 from .product_update import ProductUpdateService
 from .system_telemetry import (
@@ -173,6 +174,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+DECODE_BENCHMARK = DecodeBenchmark()
 PRODUCT_UPDATE = ProductUpdateService(
     request_server_restart=lambda: _request_server_restart(),
     restart_unavailable_reason=lambda: _server_restart_unavailable_reason(),
@@ -1294,6 +1296,7 @@ app.include_router(
             storage_maintenance=STORAGE_MAINTENANCE,
             request_server_restart=_request_server_restart,
             product_update=PRODUCT_UPDATE,
+            decode_benchmark=DECODE_BENCHMARK,
         )
     )
 )

@@ -61,6 +61,8 @@ Sparse Identity association runs in this order: confirmed high-confidence matche
 | **Pick the best cover after activity ends** | `detector.best_cover_pass_enabled` | `false` | After the activity window closes, sample it at a low rate and replace the cover only with a clearly better main-recording view. No new alert is sent. |
 | **Best cover frames** | `detector.best_cover_max_frames` | `12` | Most frames checked per incident window |
 | **Tracking detail** | `sample_fps` | `2` | 1, 2, 3 or 5 frames per second, each run through the detector |
+| **Decode recordings: H.264 cameras** | `recorded_decode_h264` | `software` | How recorded tracking decodes H.264 recordings: `software`, `gpu_decode` or `gpu_decode_and_scale` (see below) |
+| **Decode recordings: H.265 (HEVC) cameras** | `recorded_decode_hevc` | `software` | The same for H.265 recordings. Other formats always decode in software |
 | **Do not track** | `excluded_labels` | `face` | Labels that get no track IDs |
 | **Maximum duration** | `max_session_seconds` | `15` | Seconds after the initial detection |
 | **Lost-object grace** | `lost_timeout_seconds` | `3` | Seconds an obstructed object is kept |
@@ -73,6 +75,16 @@ Sparse Identity association runs in this order: confirmed high-confidence matche
 | **Box match overlap** | `match_iou_threshold` | `0.20` | Overlap needed to keep an ID |
 | **Movement match distance** | `match_center_distance_ratio` | `0.65` | Reconnects nearby boxes when overlap changes quickly |
 | **Maximum tracks per incident** | `max_tracks_per_session` | `100` | Safety limit for noisy detector output |
+
+## Decoding recordings on the GPU
+
+Recorded tracking decodes the camera's main recording and resizes each analyzed frame to at most 1280 pixels wide. Each format, H.264 and H.265, has its own choice:
+
+- **Software (CPU).** The default.
+- **GPU decode, CPU resize** (`gpu_decode`). The GPU decodes through VAAPI and the CPU resizes. The frames are byte-identical to software, so tracking, covers and evidence images are unchanged. It saves CPU; on high-resolution H.264 it can take longer than software, because full-size frames are copied off the GPU.
+- **GPU decode and resize** (`gpu_decode_and_scale`). Least CPU and usually fastest, but the pictures differ slightly from software, and resizing runs on the same GPU engine as object detection, which slows detection while it runs.
+
+A GPU option falls back to software for a recording the GPU cannot decode. **Test my system**, under the two choices, decodes a recent recording of each format with each option (up to two cameras per format, largest first), checks the frames against software, and suggests settings. It suggests GPU decode only when the frames are identical and it is not slower, or much cheaper in CPU and only a little slower; it reports GPU resizing but never suggests it. The test runs in a separate process, takes up to a few minutes, and does not measure the effect on object detection.
 
 ## Memory use of Tracking detail
 
