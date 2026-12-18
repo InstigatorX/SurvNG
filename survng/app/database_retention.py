@@ -64,6 +64,12 @@ ACQUISITION_SCAN_ROWS = 1000
 # entire run of old audits is linked and none qualify for deletion.
 MOTION_AUDIT_SCAN_ROWS = 500
 BATCH_PAUSE_SECONDS = 0.05
+# Deleting batches hold the shared writer that live incidents also need. A
+# batch that held it longer than this halves the next one, down to
+# MIN_BATCH_ROWS; a quick one doubles it back toward its stage's limit. After
+# every batch the job yields the writer at least as long as it held it.
+WRITE_HOLD_TARGET_SECONDS = 0.25
+MIN_BATCH_ROWS = 10
 STEPS = (
     "candidate_jobs",
     "activity_decisions",
@@ -204,6 +210,8 @@ class DatabaseRetention:
         self._config = config
         self._clock = clock
         self._pause_seconds = pause_seconds
+        # Rows per deleting batch, by stage; adapts to how long batches hold the writer.
+        self._batch_rows: dict[str, int] = {}
         self._startup_delay_seconds = startup_delay_seconds
         # ``run_at`` is read in this zone; None means the host's local time.
         self._tz = tz
@@ -458,8 +466,7 @@ class DatabaseRetention:
             ids = [str(row[0]) for row in rows]
             step["eligible"] += len(ids)
             if not dry:
-                for batch in _chunks(ids, BATCH_ROWS):
-                    self._write(step, lambda conn, batch=batch: delete(conn, batch))
+                self._write_batches("candidate_jobs", step, ids, BATCH_ROWS, delete)
 
     def _referenced_decisions(self) -> set[str]:
         """Preselect decisions already named by an event or candidate."""
@@ -503,12 +510,11 @@ class DatabaseRetention:
             ]
             step["eligible"] += len(ids)
             if not dry:
-                for batch in _chunks(ids, BATCH_ROWS):
-                    self._write(step, lambda conn, batch=batch: conn.execute(
-                        f"delete from scene_activity_decisions where id in ({_marks(batch)}) "
-                        f"and {recheck}",
-                        batch,
-                    ).rowcount)
+                self._write_batches("activity_decisions", step, ids, BATCH_ROWS, lambda conn, batch: conn.execute(
+                    f"delete from scene_activity_decisions where id in ({_marks(batch)}) "
+                    f"and {recheck}",
+                    batch,
+                ).rowcount)
             if float(rows[-1][3]) >= newest:
                 return
 
@@ -596,8 +602,8 @@ class DatabaseRetention:
                 ids = [str(row[0]) for row in rows if row[2]]
                 step["eligible"] += len(ids)
                 if not dry:
-                    for batch in _chunks(ids, min(SAMPLE_BATCH_ROWS, BATCH_ROWS)):
-                        self._write(step, lambda conn, batch=batch: delete_sample_batch(conn, batch))
+                    self._write_batches("acquired_samples", step, ids, min(SAMPLE_BATCH_ROWS, BATCH_ROWS),
+                                        delete_sample_batch)
 
     def _acquired_observations(
         self, step: dict[str, int], cutoffs: dict[str, float], dry: bool,
@@ -629,12 +635,11 @@ class DatabaseRetention:
                 ids = [str(row[0]) for row in rows if row[2]]
                 step["eligible"] += len(ids)
                 if not dry:
-                    for batch in _chunks(ids, BATCH_ROWS):
-                        self._write(step, lambda conn, batch=batch: conn.execute(
-                            f"delete from acquired_observations as o where o.id in ({_marks(batch)}) "
-                            f"and o.captured_epoch < ? and {unlinked}",
-                            (*batch, cutoff),
-                        ).rowcount)
+                    self._write_batches("acquired_observations", step, ids, BATCH_ROWS, lambda conn, batch: conn.execute(
+                        f"delete from acquired_observations as o where o.id in ({_marks(batch)}) "
+                        f"and o.captured_epoch < ? and {unlinked}",
+                        (*batch, cutoff),
+                    ).rowcount)
 
     def _motion_audits(self, result: dict[str, Any], cutoffs: dict[str, float], dry: bool) -> None:
         step = result["steps"]["motion_audits"]
@@ -919,18 +924,51 @@ class DatabaseRetention:
                         named.update(str(row[0]) for row in conn.execute(query + clause, tuple(chunk)))
         return named
 
-    def _write(self, step: dict[str, int], operation: Callable[[MainDatabaseConnection], int]) -> None:
+    def _write_batches(
+        self,
+        stage: str,
+        step: dict[str, int],
+        ids: Sequence[Any],
+        limit: int,
+        operation: Callable[[MainDatabaseConnection, Sequence[Any]], int],
+    ) -> None:
+        """Delete ``ids`` in batches sized to keep each writer hold short."""
+        key = stage
+        offset = 0
+        while offset < len(ids):
+            rows = min(limit, self._batch_rows.get(key, limit))
+            batch = ids[offset:offset + rows]
+            offset += len(batch)
+            held = self._write(step, lambda conn, batch=batch: operation(conn, batch))
+            if held > WRITE_HOLD_TARGET_SECONDS:
+                rows = max(MIN_BATCH_ROWS, rows // 2)
+            elif held < WRITE_HOLD_TARGET_SECONDS / 4:
+                rows = min(limit, rows * 2)
+            self._batch_rows[key] = rows
+
+    def _write(self, step: dict[str, int], operation: Callable[[MainDatabaseConnection], int]) -> float:
+        """Run one deleting transaction; returns how long it held the writer."""
         self._check_stop()
+        held = 0.0
         try:
-            with self._events._lock, self._events._connect() as conn:
-                conn.execute("begin immediate")
-                step["deleted"] += max(0, int(operation(conn) or 0))
+            with self._events._lock:
+                started = time.monotonic()
+                try:
+                    with self._events._connect() as conn:
+                        conn.execute("begin immediate")
+                        step["deleted"] += max(0, int(operation(conn) or 0))
+                finally:
+                    held = time.monotonic() - started
         except sqlite3.IntegrityError:
             # A row gained a foreign-key reference after it was selected;
             # skip this batch, the next run reconsiders it.
             step["skipped_batches"] = int(step.get("skipped_batches", 0)) + 1
-        if self._pause_seconds:
-            self._stop.wait(self._pause_seconds)
+        # Yield the writer at least as long as it was held, so live work
+        # waiting behind the job gets its turn.
+        pause = max(self._pause_seconds, held) if self._pause_seconds else 0.0
+        if pause:
+            self._stop.wait(pause)
+        return held
 
     def _check_stop(self) -> None:
         if self._stop.is_set():
