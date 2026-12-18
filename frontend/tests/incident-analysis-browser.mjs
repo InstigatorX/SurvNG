@@ -21,7 +21,7 @@ try {
   page.on("pageerror", (error) => errors.push(error.message));
   const event = { id: 41, camera_id: "gate", created_at: "2026-10-03T12:00:00Z", labels: ["person"], objects: [{ label: "person", confidence: .8 }], snapshot_path: "cover.webp" };
   const incident = { ...event, id: "scene-1", incident_id: "scene-1", revision: 1, summary: "Person at Gate.", representative_event_id: 41, event_ids: [41], events: [event], has_objects: true, start_epoch: 1791028800, last_epoch: 1791028810, start_at: event.created_at, end_at: "2026-10-03T12:00:10Z", episodes: [{ id: "ep-1", camera_id: "gate", start_at: event.created_at, end_at: "2026-10-03T12:00:10Z", event_ids: [41] }] };
-  let status = "deferred", posts = 0, statusError = false, canStart = false, startPosts = 0;
+  let status = "deferred", posts = 0, statusError = false, canStart = false, startPosts = 0, refuseStart = false;
   let autoReview = false, aiEnabled = true, reviewPosts = 0, cached = false, pendingOnce = false;
   const review = { incident_id: incident.incident_id, revision: 1, status: "ready", title: "Person pauses at the gate latch", summary: "A person approaches the gate at 2026-10-03T12:00:00Z.",
     key_events: ["At 2026-10-03T12:00:04Z the person pauses by the latch."], cross_camera: "A driveway view at 2026-10-03T11:59:58Z is a possible match.",
@@ -41,7 +41,7 @@ try {
     }
     if (path.endsWith("/analysis")) {
       if (route.request().method() === "POST") {
-        posts++; status = "queued";
+        posts++; if (!refuseStart) status = "queued";
         if (new URL(route.request().url()).searchParams.get("start") === "true") startPosts++;
       }
       return route.fulfill({ status: statusError ? 503 : 200, json: { mode: "on_demand", enabled: true, status, episodes: [{ episode_id: "ep-1", camera_id: "gate", status, can_start: (canStart && status === "unavailable") || status === "deferred" }], remaining: 1 } });
@@ -180,6 +180,19 @@ try {
   await previewTracks.click();
   await previewTracks.filter({ hasText: "Tracking…" }).waitFor();
   assert.equal(startPosts, previewStarts + 1, "the preview's Tracks starts tracking that has not run");
+
+  // A press that finds nothing to start does not leave Tracks chosen and locked.
+  status = "unavailable"; canStart = false; refuseStart = true;
+  await page.goto(`${origin}/incidents?incident_id=scene-1`);
+  await page.getByRole("dialog", { name: "Incident preview" }).locator("summary", { hasText: "Tools" }).click();
+  await previewTracks.waitFor();
+  const refusedStarts = startPosts;
+  await previewTracks.click();
+  await page.waitForFunction(() => document.querySelector(".event-overlay .tracking-trail-toggle")?.disabled);
+  assert.equal(startPosts, refusedStarts + 1);
+  assert.equal(await previewTracks.getAttribute("aria-pressed"), "false", "nothing to show, so Tracks is not chosen");
+  assert.equal(await previewTracks.innerText(), "Tracks");
+  refuseStart = false;
   assert.deepEqual(errors, []);
   console.log("Incident analysis desktop preview without work, detail playback independence, errors, partial results and Tracks on the page, overlay and preview checks passed");
 } finally { await browser.close(); await new Promise((resolve) => server.close(resolve)); }

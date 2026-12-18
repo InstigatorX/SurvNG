@@ -16,9 +16,9 @@ const MODES = [
 // requests no incident analysis; AI and Depth run only while the recording plays.
 // Tracks asks for tracking where it has not run (``onStartTracking``) and shows
 // that it is running; ``analysis`` is the incident's analysis status.
-export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depthLayer = "both", depthConfigured = false, analysis = null, onStartTracking = null, onAnalysisModeChange, onDepthLayerChange }) {
-  const availability = replayModeAvailability(tracking, depthConfigured, onStartTracking ? analysis : null);
-  const tracks = tracksControlState(tracking, onStartTracking ? analysis : null);
+export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depthLayer = "both", depthConfigured = false, analysis = null, cameraId = null, onStartTracking = null, onAnalysisModeChange, onDepthLayerChange }) {
+  const availability = replayModeAvailability(tracking, depthConfigured, onStartTracking ? analysis : null, cameraId);
+  const tracks = tracksControlState(tracking, onStartTracking ? analysis : null, cameraId);
   const trackingBusy = tracks.running || tracking?.state === "active";
   function choose(mode) {
     if (mode === "tracks" && !tracks.stored && tracks.startable) onStartTracking?.();
@@ -40,8 +40,8 @@ export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depth
   </>;
 }
 
-export function ReplayAnalysisStats({ tracking, analysisMode, analysisStats, timeZone, analysis = null }) {
-  const waiting = analysisMode === "tracks" && !tracking && tracksControlState(tracking, analysis).running;
+export function ReplayAnalysisStats({ tracking, analysisMode, analysisStats, timeZone, analysis = null, cameraId = null }) {
+  const waiting = analysisMode === "tracks" && !tracking && tracksControlState(tracking, analysis, cameraId).running;
   const objectTracks = tracking?.tracks || [];
   const trackingWindowSeconds = Number(tracking?.window_end_epoch) - Number(tracking?.window_start_epoch);
   const analyzedSeconds = tracking?.analyzed_through

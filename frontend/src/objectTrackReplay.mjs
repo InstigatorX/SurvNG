@@ -245,17 +245,24 @@ export function depthReplayConfigured(config) {
 // Which replay modes the stored data allows, and why one cannot be used.
 // What the Tracks control can do for a recording: replay stored tracks, ask
 // for tracking that has not run, or report that it is running. ``analysis`` is
-// the incident's analysis status, where one is offered.
-export function tracksControlState(tracking, analysis = null) {
+// the incident's analysis status, where one is offered. With ``cameraId``,
+// only that camera's views of the incident count: another camera's work says
+// nothing about the recording shown.
+export function tracksControlState(tracking, analysis = null, cameraId = null) {
   const stored = Boolean(tracking?.state || tracking?.tracks?.length);
-  const status = analysis && !analysis.error ? analysis.status : "";
-  const running = status === "queued" || status === "running";
-  const startable = !running && Boolean(analysis?.episodes?.some((episode) => episode.can_start));
+  const all = Array.isArray(analysis?.episodes) ? analysis.episodes : [];
+  const own = cameraId ? all.filter((episode) => episode.camera_id === cameraId) : [];
+  // A status that names no view of this camera is read as the incident's.
+  const episodes = own.length ? own : all;
+  const working = (status) => status === "queued" || status === "running";
+  const running = Boolean(analysis) && !analysis.error
+    && (own.length ? own.some((episode) => working(episode.status)) : working(analysis.status));
+  const startable = !running && episodes.some((episode) => episode.can_start);
   return { stored, running, startable, enabled: stored || running || startable };
 }
 
-export function replayModeAvailability(tracking, depthConfigured, analysis = null) {
-  const tracks = tracksControlState(tracking, analysis);
+export function replayModeAvailability(tracking, depthConfigured, analysis = null, cameraId = null) {
+  const tracks = tracksControlState(tracking, analysis, cameraId);
   return {
     clean: { enabled: true, reason: "" },
     tracks: { enabled: tracks.enabled, reason: tracks.stored ? "" : tracks.running ? "Tracking this recording" : tracks.startable ? "Track the objects in this recording" : "No stored tracks for this recording" },

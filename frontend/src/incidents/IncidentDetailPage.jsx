@@ -21,7 +21,7 @@ import { IncidentTechnicalDetails } from "./IncidentTechnicalDetails.jsx";
 import { usePictureZoom } from "./usePictureZoom.js";
 import { useViewportQuery } from "../shared/hooks.js";
 import { ZoneLayer, drawableZones } from "../shared/evidence.jsx";
-import { depthReplayConfigured, replayModeAvailability, segmentReplayTracking } from "../objectTrackReplay.mjs";
+import { depthReplayConfigured, replayModeAvailability, segmentReplayTracking, tracksControlState } from "../objectTrackReplay.mjs";
 import { visualSearchObjects } from "../visualSearch.mjs";
 import { relatedIncidentThumbnailPath } from "../relatedIncidents.mjs";
 import { trailSubjects } from "../incidentTrail.mjs";
@@ -820,7 +820,12 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
     [incident, replaySegment?.cameraId, replaySegment?.episodeId, replaySegment?.start, replaySegment?.end]);
   const depthConfigured = depthReplayConfigured(appConfig);
   // A mode the current recording cannot show replays clean; the choice is kept for the next one.
-  const replayMode = replayModeAvailability(replayTracking?.object_tracking, depthConfigured, trackAnalysis?.state)[analysisMode]?.enabled ? analysisMode : "clean";
+  // Tracks is shown as chosen only with tracks to show or tracking under way:
+  // a recording that could merely be tracked replays clean until asked.
+  const replayTracks = tracksControlState(replayTracking?.object_tracking, trackAnalysis?.state, replaySegment?.cameraId);
+  const replayModeOffered = analysisMode === "tracks" ? replayTracks.stored || replayTracks.running
+    : replayModeAvailability(replayTracking?.object_tracking, depthConfigured)[analysisMode]?.enabled;
+  const replayMode = replayModeOffered ? analysisMode : "clean";
   const replayModeLabel = { tracks: "Tracks", ai: "AI detection", depth: "Depth" }[replayMode];
   const frameZones = drawableZones((appConfig?.cameras || []).find((camera) => camera.id === frameCamera)?.zones);
   const relatedAnchorId = Number(incident?.representative_event_id) || Number((incident?.events || [])[0]?.id) || null;
@@ -953,7 +958,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   {!playback ? <button type="button" className="story-play" disabled={!canPlay} onClick={startFollowing}>
                     <Play size={16} fill="currentColor" />{selected ? `Follow ${objectName(selected)}` : "Play incident"}</button> : null}
                   {canPlay ? <ReplayAnalysisControls tracking={replayTracking?.object_tracking} analysisMode={replayMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
-                    analysis={trackAnalysis?.state} onStartTracking={trackAnalysis?.start}
+                    analysis={trackAnalysis?.state} cameraId={replaySegment?.cameraId} onStartTracking={trackAnalysis?.start}
                     onAnalysisModeChange={(next) => { setAnalysisMode(next); setAnalysisStats(null); }} onDepthLayerChange={setDepthLayer} /> : null}
                   {!playback && <>
                     {frameZones.length ? <button type="button" aria-pressed={zonesVisible} onClick={() => setZonesVisible((visible) => !visible)}
@@ -970,7 +975,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                 <div className="story-technical-panel" role="region" aria-label="Technical details" tabIndex={0}>
                   <strong>Technical details</strong>
                   {canPlay && replayMode !== "clean" ? <div className="incident-replay-analysis story-analysis-stats">
-                    <ReplayAnalysisStats tracking={replayTracking?.object_tracking} analysisMode={replayMode} analysisStats={analysisStats} timeZone={zone} analysis={trackAnalysis?.state} />
+                    <ReplayAnalysisStats tracking={replayTracking?.object_tracking} analysisMode={replayMode} analysisStats={analysisStats} timeZone={zone} analysis={trackAnalysis?.state} cameraId={replaySegment?.cameraId} />
                   </div> : null}
                   <IncidentTechnicalDetails incident={incident} event={technicalEvent} imageSize={!playback && still.status === "ready" && imageSize?.src === still.src ? imageSize : null} timeZone={zone} />
                 </div>

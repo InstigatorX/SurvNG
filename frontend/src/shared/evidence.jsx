@@ -990,10 +990,20 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
   const trackAnalysisControl = useRef(null);
   // The preview reads no analysis status until Tracks is pressed there.
   const [previewTrackingAsked, setPreviewTrackingAsked] = useState(false);
-  useEffect(() => { setPreviewTrackingAsked(false); }, [sourceEvent?.id]);
+  // From the press until the first answer, which may be an error.
+  const [previewAnswerPending, setPreviewAnswerPending] = useState(false);
+  useEffect(() => {
+    setPreviewTrackingAsked(false);
+    setPreviewAnswerPending(false);
+    setTrackAnalysis(null);
+  }, [sourceEvent?.id]);
   useEffect(() => {
     if (previewTrackingAsked) void trackAnalysisControl.current?.startUnanalyzed();
   }, [previewTrackingAsked]);
+  const receiveTrackAnalysis = (next) => {
+    setTrackAnalysis(next);
+    if (next) setPreviewAnswerPending(false);
+  };
   const [analysisToolsOpen, setAnalysisToolsOpen] = useState(false);
   const [previewToolsOpen, setPreviewToolsOpen] = useState(false);
   const [previewAnnotations, setPreviewAnnotations] = useState(false);
@@ -1391,32 +1401,38 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
       </div>
     </details>
   );
-  const knownTracksControl = tracksControlState(trackingEvent?.object_tracking, trackAnalysis);
+  const knownTracksControl = tracksControlState(trackingEvent?.object_tracking, trackAnalysis, trackingEvent?.camera_id || null);
   // Before the preview has asked, whether tracking can start is not known: pressing finds out.
   const previewCanAsk = livePreview && !previewTrackingAsked && !storedTracks.length && Boolean(event.incident_id) && !loading;
   const tracksControl = previewCanAsk ? { ...knownTracksControl, startable: true } : knownTracksControl;
   const tracksBusy = tracksControl.running || trackingEvent?.object_tracking?.state === "active"
-    || (livePreview && previewTrackingAsked && !trackAnalysis && !storedTracks.length);
+    || (livePreview && previewAnswerPending && !storedTracks.length);
+  const tracksOffered = storedTracks.length > 0 || tracksBusy || tracksControl.startable;
+  // Nothing to show and nothing under way: Tracks does not stay chosen.
+  useEffect(() => {
+    if (trackingVisible && !tracksOffered) setTrackingVisible(false);
+  }, [trackingVisible, tracksOffered]);
   const mediaTools = <>
     {(!livePreview || storedTracks.length > 0 || tracksControl.running || tracksControl.startable || previewTrackingAsked) ? <button
       type="button"
       className={`tile-control-button tracking-trail-toggle ${trackingVisible ? "active" : ""}`}
       onClick={() => {
         if (livePreview && !trackingVisible) setDetectionDebug(false);
-        if (!storedTracks.length && tracksControl.startable) {
+        if (!trackingVisible && !storedTracks.length && tracksControl.startable) {
           // Stays chosen so the tracks show as soon as they are stored.
-          if (previewCanAsk) setPreviewTrackingAsked(true);
+          if (previewCanAsk) { setPreviewTrackingAsked(true); setPreviewAnswerPending(true); }
           else void trackAnalysisControl.current?.startUnanalyzed();
           setTrackingVisible(true);
           return;
         }
         setTrackingVisible((visible) => !visible);
       }}
-      disabled={!(storedTracks.length || tracksControl.running || tracksControl.startable)}
+      disabled={!tracksOffered}
       aria-busy={tracksBusy ? true : undefined}
       title={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}`
-        : tracksBusy ? "Tracking this recording; tracks appear when ready" : tracksControl.startable ? "Track the objects in this recording" : "No stored tracks for this event"}
-      aria-label={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracks`
+        : tracksBusy ? "Tracking this recording; tracks appear when ready" : trackAnalysis?.error ? `${trackAnalysis.error}${tracksControl.startable ? " Press to try again." : ""}`
+          : tracksControl.startable ? "Track the objects in this recording" : "No stored tracks for this event"}
+      aria-label={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracks${tracksBusy ? ", tracking in progress" : ""}`
         : tracksBusy ? "Tracking in progress" : tracksControl.startable ? "Track the objects in this recording" : "Stored object tracks unavailable"}
       aria-pressed={trackingVisible}
     >
@@ -1588,9 +1604,9 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
         </div>
         {/* Opening an incident starts nothing: Tracks is the way to ask for tracking.
             The preview reads no analysis status until Tracks is pressed there. */}
-        {livePreview && previewTrackingAsked && event.incident_id ? <div hidden><IncidentAnalysisStatus key={event.incident_id || event.id} incidentId={event.incident_id} autoStart={false} startButton={false} onState={setTrackAnalysis} controlRef={trackAnalysisControl} onDetail={(detail) => setCorrectedScene((current) => current?.id === detail.id && Number(current.revision) > Number(detail.revision) ? current : detail)} /></div> : null}
+        {livePreview && previewTrackingAsked && event.incident_id ? <div hidden><IncidentAnalysisStatus key={event.incident_id || event.id} incidentId={event.incident_id} autoStart={false} startButton={false} onState={receiveTrackAnalysis} controlRef={trackAnalysisControl} onDetail={(detail) => setCorrectedScene((current) => current?.id === detail.id && Number(current.revision) > Number(detail.revision) ? current : detail)} /></div> : null}
         {!livePreview ? <div className="event-detail-body">
-          <IncidentAnalysisStatus key={event.incident_id || event.id} incidentId={event.incident_id} autoStart={false} startButton={false} onState={setTrackAnalysis} controlRef={trackAnalysisControl} onDetail={(detail) => setCorrectedScene((current) => current?.id === detail.id && Number(current.revision) > Number(detail.revision) ? current : detail)} />
+          <IncidentAnalysisStatus key={event.incident_id || event.id} incidentId={event.incident_id} autoStart={false} startButton={false} onState={receiveTrackAnalysis} controlRef={trackAnalysisControl} onDetail={(detail) => setCorrectedScene((current) => current?.id === detail.id && Number(current.revision) > Number(detail.revision) ? current : detail)} />
           <IncidentScenePanel key={event.incident_id || event.id} incident={event} timeZone={timeZone} canCorrectIncident={canCorrectIncident} onChanged={(detail) => { setCorrectedScene(detail); onRefresh?.(); }} onSelectEpisode={scenePlayback.select} onPlayScene={scenePlayback.playAll} activeEpisodeId={scenePlayback.episode?.episode_id} onNextEpisode={scenePlayback.hasNext ? scenePlayback.nextEpisode : null} onStopPlayback={scenePlayback.stop} />
           <IncidentSpeechPanel incident={event} timeZone={timeZone} />
           {diagnostics}

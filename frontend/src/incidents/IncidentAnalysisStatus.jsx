@@ -20,7 +20,11 @@ export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail,
   // not at the next timed poll, so the page follows the work as it finishes.
   const working = !state?.error && (state?.status === "queued" || state?.status === "running");
   useAppEvents(({ type, data }) => {
-    if (type === "incident" && data?.reason === "on_demand_analysis") void viewer.current?.poll({ force: true });
+    if (type !== "incident" || data?.reason !== "on_demand_analysis") return;
+    // Another incident's work on a camera this one has no view of is not ours.
+    const cameras = (state?.episodes || []).map((episode) => episode.camera_id);
+    if (data.camera_id && cameras.length && !cameras.includes(data.camera_id)) return;
+    void viewer.current?.poll({ force: true });
   }, Boolean(incidentId) && working, ["incident"]);
   useEffect(() => {
     if (!controlRef) return undefined;
