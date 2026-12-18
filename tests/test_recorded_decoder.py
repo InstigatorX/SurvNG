@@ -192,6 +192,27 @@ def test_direct_gpu_decode_without_a_codec_choice_still_matches_the_source_forma
     assert "format=nv12,format=yuvj420p," in filters[0]
 
 
+@pytest.mark.parametrize("off", ["off", "auto", "none", ""])
+def test_hardware_that_is_not_on_stays_software_without_a_codec_choice(tmp_path, monkeypatch, off):
+    monkeypatch.setattr(recorded_video_frames, "_ffprobe_video_metadata",
+                        lambda path, ffmpeg_path: (128, 72, 1, 90000, 0.0))
+    backends = []
+
+    def run(command, *, plan, **_kwargs):
+        backends.append(plan.backend)
+        raise RuntimeError("decoder unavailable")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(recorded_video_frames, "_run_sampled_decoder", run)
+    segment = tmp_path / "segment.mp4"
+    segment.touch()
+    with pytest.raises(RuntimeError):
+        list(sampled_video_frames(segment, start_epoch=0.0, sample_fps=1.0, duration_seconds=1.0,
+                                  ffmpeg_path="ffmpeg", maximum_width=64,
+                                  hardware_acceleration=off, hardware_scaling=False))
+    assert backends == ["cpu"]
+
+
 def test_gpu_decode_is_refused_for_video_it_cannot_reproduce():
     with pytest.raises(ValueError):
         recorded_decode_plans("vaapi", scale=(64, 36), hardware_scaling=False, software_format="yuv420p10le")

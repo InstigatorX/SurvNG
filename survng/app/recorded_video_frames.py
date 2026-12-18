@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .ffmpeg_hw import qsv_enabled, vaapi_enabled
 from .recorded_decoder import (
     GPU_DECODE_SOFTWARE_FORMATS,
     DecodePlan,
@@ -103,7 +104,8 @@ def _ffmpeg_sampled_video_frames(
     # faster under a full camera workload. A constituent file is used when the
     # decoder input itself is an ffconcat manifest.
     software_format = "yuv420p"
-    if codec_decode is None and hardware_acceleration and not hardware_scaling:
+    if codec_decode is None and not hardware_scaling and (
+            vaapi_enabled(hardware_acceleration) or qsv_enabled(hardware_acceleration)):
         # A GPU decode matched to software must know the source's format.
         codec_decode = {"": "gpu_decode"}
     if codec_decode is None:
