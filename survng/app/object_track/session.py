@@ -72,8 +72,10 @@ TRACKING_CATCHUP_RETRY_SECONDS = 0.25
 # Routine progress commits re-project the whole event under the shared store
 # lock. Space them by a multiple of their measured cost, bounded, so a long
 # busy event cannot monopolize the store. Track transitions still persist.
+# Commits of 1-2 seconds were measured on busy events; a 5 second bound let
+# those hold the store a quarter of the time.
 TRACKING_PERSIST_COST_MULTIPLIER = 10.0
-TRACKING_PERSIST_MAX_INTERVAL_SECONDS = 5.0
+TRACKING_PERSIST_MAX_INTERVAL_SECONDS = 15.0
 # Small open-segment handoff gaps are expected; escalate only when large
 # or repeated, or when catch-up itself fails (exception path below).
 COVERAGE_GAP_WARNING_SECONDS = 10.0

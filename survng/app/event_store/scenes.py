@@ -444,6 +444,26 @@ def _scene_visible_intervals(evidence):
     return intervals
 
 
+# The live legacy outcomes of subjects whose explicit decisions all came from
+# retrospective analysis. The subjects are found in one pass over the event's
+# explicit decisions: asking per decision whether its subject has an explicit
+# one is quadratic in the event's observations, and recorded tracking adds
+# hundreds of observations to an event.
+LIVE_SUPERSEDED_SQL = (
+    "with explicit_subjects as ("
+    "select xo.object_id,max(r.decision_id is null) live "
+    "from scene_observation_decisions x join scene_observations xo on xo.id=x.observation_id "
+    "left join scene_retrospective_decisions r on r.decision_id=x.id "
+    "where xo.event_id=? and x.source='explicit' group by xo.object_id) "
+    "select o.object_id,d.payload_json,o.id observation_id,max(o.captured_epoch) "
+    "from scene_observation_decisions d join scene_observations o on o.id=d.observation_id "
+    "join explicit_subjects e on e.object_id=o.object_id and e.live=0 "
+    "where o.event_id=? and d.source!='explicit' "
+    "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id) "
+    "group by o.object_id,json_remove(d.payload_json,'$.label') order by o.object_id,max(o.captured_epoch)"
+)
+
+
 class EventStoreSceneMixin:
 
     def _init_scene_db(self):
@@ -1127,18 +1147,7 @@ class EventStoreSceneMixin:
             # retrospective analysis supplied the explicit ones, the live legacy
             # outcomes still decide notifications (the page does not show them).
             superseded = [{**json.loads(o["payload_json"]), "object_id": o["object_id"], "observation_id": o["observation_id"]}
-                          for o in conn.execute(
-                "select o.object_id,d.payload_json,o.id observation_id,max(o.captured_epoch) "
-                "from scene_observation_decisions d join scene_observations o on o.id=d.observation_id "
-                "where o.event_id=? and d.source!='explicit' "
-                "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id) "
-                "and exists(select 1 from scene_observation_decisions x join scene_observations xo on xo.id=x.observation_id "
-                "where xo.event_id=o.event_id and xo.object_id=o.object_id and x.source='explicit') "
-                "and not exists(select 1 from scene_observation_decisions x join scene_observations xo on xo.id=x.observation_id "
-                "where xo.event_id=o.event_id and xo.object_id=o.object_id and x.source='explicit' "
-                "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=x.id)) "
-                "group by o.object_id,json_remove(d.payload_json,'$.label') order by o.object_id,max(o.captured_epoch)",
-                (event_id,))]
+                          for o in conn.execute(LIVE_SUPERSEDED_SQL, (event_id, event_id))]
         alert_payload = {"event_id":event_id,"objects":alerts,"eligible":any(o["eligible"] for o in alerts)}
         if superseded:
             alert_payload["live_superseded_objects"] = superseded

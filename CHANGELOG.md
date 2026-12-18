@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Tracking holds the database for less time.** Saving tracking progress on
+  an incident analyzed on request re-read every observation of the incident
+  once per decision, which took up to 2 seconds on a busy incident and held
+  up other writes. That lookup is now one pass, and slow progress saves are
+  spaced up to 15 seconds apart instead of 5. The **Tracks** button also
+  follows the work as each step is stored instead of waiting for its next
+  timed check.
 - **Tracks starts tracking and says when it is running.** On an incident
   whose recording has not been tracked, **Tracks** (on the incident page and
   in the incident overlay) was disabled. It now asks for the tracking, reads
