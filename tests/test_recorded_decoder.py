@@ -143,6 +143,65 @@ def test_decode_only_hardware_resizes_on_the_cpu_from_planar_frames(mode):
     assert recorded_decode_plans(mode, scale=(64, 36))[0].scales is True
 
 
+@pytest.mark.parametrize("software_format", ["yuv420p", "yuvj420p"])
+def test_gpu_decode_download_reproduces_the_software_frames_for_either_range(tmp_path, software_format):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("FFmpeg unavailable")
+    # The GPU hands over NV12 tagged with the source range; model that on the CPU.
+    full = software_format == "yuvj420p"
+    raw, nv12 = tmp_path / "source.yuv", tmp_path / "gpu.nv12"
+    size = ["-s", "320x180", "-r", "10"]
+    subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10", "-t", "2",
+                    "-pix_fmt", software_format, "-f", "rawvideo", str(raw)], check=True, timeout=30)
+    subprocess.run([ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", software_format, *size, "-i", str(raw),
+                    "-vf", "scale=in_range=full:out_range=full" if full else "null",
+                    "-pix_fmt", "nv12", "-f", "rawvideo", str(nv12)], check=True, timeout=30)
+    plan = recorded_decode_plans("vaapi", scale=(160, 90), hardware_scaling=False,
+                                 software_format=software_format)[0]
+    after_download = plan.download_filter.removeprefix("hwdownload,")
+
+    def frames(*source, chain):
+        return subprocess.run([ffmpeg, "-v", "error", *source, "-vf", f"{chain}fps=2,scale=160:90",
+                               "-pix_fmt", "bgr24", "-f", "rawvideo", "-"], check=True, capture_output=True,
+                              timeout=30).stdout
+
+    software = frames("-f", "rawvideo", "-pix_fmt", software_format, *size, "-i", str(raw), chain="")
+    gpu = frames("-f", "rawvideo", "-pix_fmt", "nv12", "-color_range", "pc" if full else "tv", *size,
+                 "-i", str(nv12), chain=f"{after_download},")
+    assert software and gpu == software
+
+
+def test_gpu_decode_is_refused_for_video_it_cannot_reproduce():
+    with pytest.raises(ValueError):
+        recorded_decode_plans("vaapi", scale=(64, 36), hardware_scaling=False, software_format="yuv420p10le")
+
+
+@pytest.mark.parametrize(("pixel_format", "backends"), [
+    ("yuvj420p", ["vaapi-decode", "cpu"]),
+    ("yuv420p10le", ["cpu"]),
+])
+def test_sampler_decodes_in_software_what_gpu_decode_cannot_reproduce(tmp_path, monkeypatch, pixel_format, backends):
+    monkeypatch.setattr(recorded_video_frames, "_ffprobe_video_stream",
+                        lambda path, ffmpeg_path: (128, 72, 1, 90000, 0.0, "hevc", pixel_format))
+    attempts = []
+
+    def run(command, *, plan, **_kwargs):
+        attempts.append((plan.backend, command[command.index("-vf") + 1]))
+        raise RuntimeError("decoder unavailable")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(recorded_video_frames, "_run_sampled_decoder", run)
+    segment = tmp_path / "segment.mp4"
+    segment.touch()
+    with pytest.raises(RuntimeError):
+        list(sampled_video_frames(segment, start_epoch=0.0, sample_fps=1.0, duration_seconds=1.0,
+                                  ffmpeg_path="ffmpeg", maximum_width=64, codec_decode={"hevc": "gpu_decode"}))
+    assert [backend for backend, _ in attempts] == backends
+    if pixel_format == "yuvj420p":
+        assert "format=nv12,format=yuvj420p," in attempts[0][1]
+
+
 @pytest.mark.parametrize(("codec", "backends", "resize_on_cpu"), [
     ("h264", ["vaapi-decode", "cpu"], True),
     ("hevc", ["vaapi", "cpu"], False),
@@ -150,7 +209,7 @@ def test_decode_only_hardware_resizes_on_the_cpu_from_planar_frames(mode):
 ])
 def test_sampler_chooses_the_decode_by_the_recording_codec(tmp_path, monkeypatch, codec, backends, resize_on_cpu):
     monkeypatch.setattr(recorded_video_frames, "_ffprobe_video_stream",
-                        lambda path, ffmpeg_path: (128, 72, 1, 90000, 0.0, codec))
+                        lambda path, ffmpeg_path: (128, 72, 1, 90000, 0.0, codec, "yuv420p"))
     attempts = []
 
     def run(command, *, plan, **_kwargs):

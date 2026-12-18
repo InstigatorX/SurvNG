@@ -15,7 +15,7 @@ from survng.app.security import required_api_scope
 
 
 def _tested(software, gpu_decode=None, scaled=None):
-    modes = {"software": {"supported": True, **software}}
+    modes = {"software": {"supported": True, "frames": 20, **software}}
     modes["gpu_decode"] = gpu_decode or {"supported": False, "error": "No GPU render device was found."}
     if scaled is not None:
         modes["gpu_decode_and_scale"] = scaled
@@ -90,6 +90,39 @@ def test_a_gpu_that_fails_is_reported_unsupported_not_measured_in_software(clip,
     assert modes["software"]["supported"]
     assert modes["gpu_decode"]["supported"] is False and modes["gpu_decode"]["error"]
     assert modes["gpu_decode_and_scale"]["supported"] is False
+
+
+def test_ten_bit_video_is_reported_as_decoding_in_software_under_gpu_decode(clip, monkeypatch):
+    monkeypatch.setattr(decode_benchmark, "_probe", lambda path, ffmpeg_path: {
+        "codec": "hevc", "width": 320, "height": 180, "pixel_format": "yuv420p10le"})
+    monkeypatch.setattr(decode_benchmark, "_decode", lambda *args: {"wall_seconds": 1.0, "cpu_seconds": 1.0,
+                                                                     "frames": []})
+    result = run_measurements({"ffmpeg_path": clip.ffmpeg, "render_device": "/dev/dri/renderD128",
+                               "recordings": [{"camera_id": "gate", "path": str(clip.path)}]})
+    hevc = result["codecs"]["hevc"]
+    assert hevc["tested"][0]["modes"]["gpu_decode"]["supported"] is False
+    assert "decodes in software" in hevc["tested"][0]["modes"]["gpu_decode"]["error"]
+    assert hevc["suggested"] == "software"
+
+
+def test_no_frames_prove_nothing():
+    software = {"wall_seconds": 2.0, "cpu_seconds": 4.0, "frames": 0}
+    exact = {"supported": True, "identical": True, "wall_seconds": 1.0, "cpu_seconds": 1.0}
+    assert suggest(_tested(software, exact))[0] == "software"
+
+
+def test_an_unexpected_failure_ends_the_run_instead_of_leaving_it_running():
+    benchmark = DecodeBenchmark(timeout=5)
+
+    def broken():
+        raise TypeError("index unavailable")
+
+    benchmark.start(ffmpeg_path="ffmpeg", sample_fps=2.0, recordings=broken)
+    deadline = time.monotonic() + 5
+    while benchmark.status()["state"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    status = benchmark.status()
+    assert status["state"] == "failed" and "index unavailable" in status["error"]
 
 
 def test_the_test_runs_in_its_own_process_and_keeps_its_result(clip, monkeypatch):

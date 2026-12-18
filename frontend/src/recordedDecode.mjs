@@ -56,9 +56,11 @@ export function decodeTestRows(result, cameraName = (id) => id) {
 export function decodeTestSuggestions(result, tracking = {}) {
   return RECORDED_DECODE_CODECS.map(({ codec, field, label }) => {
     const entry = result?.codecs?.[codec];
-    const suggested = entry?.suggested || "software";
+    const tested = (entry?.tested || []).length;
     const current = tracking?.[field] || "software";
+    // A format the test could not try keeps what is set.
+    const suggested = tested ? entry?.suggested || "software" : current;
     return { codec, field, label, suggested, current, changed: suggested !== current,
-      supported: entry?.supported || [], notes: entry?.notes || [], tested: (entry?.tested || []).length };
+      supported: entry?.supported || [], notes: entry?.notes || [], tested };
   });
 }

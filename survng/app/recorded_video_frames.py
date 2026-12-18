@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from .recorded_decoder import (
+    GPU_DECODE_SOFTWARE_FORMATS,
     DecodePlan,
     StreamingDecode,
     build_decode_command,
@@ -101,17 +102,22 @@ def _ffmpeg_sampled_video_frames(
     # ffprobe is isolated and substantially
     # faster under a full camera workload. A constituent file is used when the
     # decoder input itself is an ffconcat manifest.
+    software_format = "yuv420p"
     if codec_decode is None:
         source_width, source_height, time_base_num, time_base_den, source_start = _ffprobe_video_metadata(
             probe_path or path,
             ffmpeg_path,
         )
     else:
-        source_width, source_height, time_base_num, time_base_den, source_start, codec = _ffprobe_video_stream(
-            probe_path or path,
-            ffmpeg_path,
-        )
-        hardware_acceleration, hardware_scaling = decode_mode_arguments(codec_decode.get(codec, "software"))
+        source_width, source_height, time_base_num, time_base_den, source_start, codec, pixel_format = (
+            _ffprobe_video_stream(probe_path or path, ffmpeg_path))
+        mode = codec_decode.get(codec, "software")
+        if mode == "gpu_decode" and pixel_format not in GPU_DECODE_SOFTWARE_FORMATS:
+            # 10-bit or other layouts: the GPU's 8-bit download would not be
+            # the software frames, so these decode in software.
+            mode = "software"
+        hardware_acceleration, hardware_scaling = decode_mode_arguments(mode)
+        software_format = pixel_format if mode == "gpu_decode" else software_format
     if source_width <= 0 or source_height <= 0:
         raise RuntimeError("comparison video dimensions are unavailable")
     output_width = max(2, min(source_width, max(64, int(maximum_width))))
@@ -135,6 +141,7 @@ def _ffmpeg_sampled_video_frames(
         hardware_acceleration,
         scale=(output_width, output_height),
         hardware_scaling=hardware_scaling,
+        software_format=software_format,
     )
     if not software_fallback and len(plans) > 1:
         plans = plans[:-1]
@@ -408,7 +415,8 @@ def _ffprobe_video_metadata(
 def _ffprobe_video_stream(
     path: Path,
     ffmpeg_path: str,
-) -> tuple[int, int, int, int, float | None, str]:
+) -> tuple[int, int, int, int, float | None, str, str]:
+    """Dimensions, time base, container start, codec and pixel format."""
     ffprobe_path = str(Path(ffmpeg_path).with_name("ffprobe"))
     try:
         result = subprocess.run(
@@ -416,7 +424,7 @@ def _ffprobe_video_stream(
                 ffprobe_path,
                 "-v", "error",
                 "-select_streams", "v:0",
-                "-show_entries", "stream=codec_name,width,height,time_base:format=start_time",
+                "-show_entries", "stream=codec_name,pix_fmt,width,height,time_base:format=start_time",
                 "-of", "json",
                 str(path),
             ],
@@ -441,7 +449,10 @@ def _ffprobe_video_stream(
                 start = None
             if width > 0 and height > 0:
                 codec = str(stream.get("codec_name") or "")
-                return width, height, time_base_num, max(1, time_base_den), start, codec
+                # The decoder's own output format: yuvj420p where this FFmpeg
+                # reports full range that way, which a GPU decode must keep.
+                pixel_format = str(stream.get("pix_fmt") or "")
+                return width, height, time_base_num, max(1, time_base_den), start, codec, pixel_format
     except (json.JSONDecodeError, OSError, TypeError, ValueError, subprocess.TimeoutExpired):
         pass
     raise RuntimeError("comparison video dimensions are unavailable")

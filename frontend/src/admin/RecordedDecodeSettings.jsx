@@ -21,7 +21,13 @@ export function RecordedDecodeSettings({ config, updateConfig, cameraName = (id)
       setError("");
       if (body.state === "running") timer.current = window.setTimeout(read, 2000);
     } catch (failure) {
-      if (alive.current) setError(failure.message);
+      if (!alive.current) return;
+      setError(failure.message);
+      // A run in progress keeps being followed after a failed read.
+      setTest((current) => {
+        if (current?.state === "running") timer.current = window.setTimeout(read, 5000);
+        return current;
+      });
     }
   }
 
@@ -78,20 +84,24 @@ export function RecordedDecodeSettings({ config, updateConfig, cameraName = (id)
       <ul className="recorded-decode-suggestions">
         {suggestions.map((item) => <li key={item.codec}>
           <strong>{item.label}: {recordedDecodeLabel(item.suggested)}</strong>
-          {item.changed ? ` (now ${recordedDecodeLabel(item.current)})` : " (already set)"}
+          {!item.tested ? " (not tested; kept as set)" : item.changed ? ` (now ${recordedDecodeLabel(item.current)})` : " (already set)"}
           {item.tested ? <> · supported here: {item.supported.map(recordedDecodeLabel).join(", ") || "none"}</> : null}
           {item.notes.map((note) => <small key={note}>{note}</small>)}
         </li>)}
       </ul>
-      {anyChange ? <button type="button" onClick={() => suggestions.forEach((item) => {
-        if (item.changed) updateConfig(["detector", "tracking", item.field], item.suggested);
-      })}>Use suggested settings</button> : null}
-      {rows.length ? <table className="recorded-decode-results">
+      {anyChange ? <div className="recorded-decode-test">
+        <button type="button" onClick={() => suggestions.forEach((item) => {
+          if (item.changed) updateConfig(["detector", "tracking", item.field], item.suggested);
+        })}>Use suggested settings</button>
+        <small>Fills in the choices above; save the settings to apply them.</small>
+      </div> : null}
+      {rows.length ? <div className="recorded-decode-results-scroll"><table className="recorded-decode-results">
+        <caption className="sr-only">Decode test results</caption>
         <thead><tr><th scope="col">Format</th><th scope="col">Recording</th><th scope="col">Option</th><th scope="col">Time</th><th scope="col">CPU</th><th scope="col">Against software</th><th scope="col">Frames</th></tr></thead>
         <tbody>{rows.map((row) => <tr key={row.key} className={row.supported ? "" : "unsupported"}>
           <td>{row.format}</td><td>{row.camera}</td><td>{row.mode}</td><td>{row.time}</td><td>{row.cpu}</td><td>{row.relative}</td><td>{row.frames}</td>
         </tr>)}</tbody>
-      </table> : null}
+      </table></div> : null}
     </> : null}
   </div>;
 }

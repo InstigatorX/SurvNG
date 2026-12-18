@@ -74,12 +74,21 @@ def _decode(path: Path, ffmpeg_path: str, mode: str, sample_fps: float) -> dict[
     }
 
 
-def _measure_recording(path: Path, ffmpeg_path: str, sample_fps: float, gpu: bool) -> dict[str, Any]:
+def _measure_recording(path: Path, ffmpeg_path: str, sample_fps: float, gpu: bool,
+                       pixel_format: str = "yuv420p") -> dict[str, Any]:
+    from .recorded_decoder import GPU_DECODE_SOFTWARE_FORMATS
+
     results: dict[str, Any] = {}
     software_frames = None
     for mode in MODES:
         if mode != "software" and not gpu:
             results[mode] = {"supported": False, "error": "No GPU render device was found."}
+            continue
+        if mode == "gpu_decode" and pixel_format not in GPU_DECODE_SOFTWARE_FORMATS:
+            # Tracking decodes these in software under this setting.
+            results[mode] = {"supported": False, "error": (
+                f"{pixel_format or 'This'} video cannot be decoded on the GPU with the same frames as "
+                "software; with this setting it decodes in software.")}
             continue
         try:
             _decode(path, ffmpeg_path, mode, sample_fps)  # Warm the file cache and the driver.
@@ -97,7 +106,8 @@ def _measure_recording(path: Path, ffmpeg_path: str, sample_fps: float, gpu: boo
                 frame.reference.pts for frame in software_frames]
             psnr = [_psnr(a.frame, b.frame) for a, b in zip(frames, software_frames)]
             entry["same_timestamps"] = same_times
-            entry["identical"] = same_times and all(value == math.inf for value in psnr)
+            # No frames prove nothing either way.
+            entry["identical"] = bool(frames) and same_times and all(value == math.inf for value in psnr)
             finite = [value for value in psnr if value != math.inf]
             entry["lowest_psnr_db"] = round(min(finite), 1) if finite else None
         results[mode] = entry
@@ -108,10 +118,10 @@ def _probe(path: Path, ffmpeg_path: str) -> dict[str, Any] | None:
     from .recorded_video_frames import _ffprobe_video_stream
 
     try:
-        width, height, _num, _den, _start, codec = _ffprobe_video_stream(path, ffmpeg_path)
+        width, height, _num, _den, _start, codec, pixel_format = _ffprobe_video_stream(path, ffmpeg_path)
     except RuntimeError:
         return None
-    return {"codec": codec, "width": width, "height": height}
+    return {"codec": codec, "width": width, "height": height, "pixel_format": pixel_format}
 
 
 def _ratio(value: float, base: float) -> float:
@@ -122,6 +132,8 @@ def suggest(tested: list[dict[str, Any]]) -> tuple[str, list[str]]:
     """The suggested mode for one codec's measurements, with the reasons."""
     if not tested:
         return "software", ["No recent recording in this format was found, so it was not tested."]
+    if not all(item["modes"].get("software", {}).get("frames") for item in tested):
+        return "software", ["A recording could not be decoded in software, so nothing could be compared."]
     notes: list[str] = []
     exact = [item["modes"].get("gpu_decode", {}) for item in tested]
     if not all(entry.get("supported") for entry in exact):
@@ -135,7 +147,8 @@ def suggest(tested: list[dict[str, Any]]) -> tuple[str, list[str]]:
                  f"and {wall:.0%} of the time per decode.")
     scaled = [item["modes"].get("gpu_decode_and_scale", {}) for item in tested]
     if all(entry.get("supported") for entry in scaled):
-        low = min((entry.get("lowest_psnr_db") or math.inf) for entry in scaled)
+        lows = [entry.get("lowest_psnr_db") for entry in scaled]
+        low = min((value for value in lows if value is not None), default=math.inf)
         scaled_wall = max(_ratio(e["wall_seconds"], item["modes"]["software"]["wall_seconds"])
                           for e, item in zip(scaled, tested))
         notes.append(
@@ -168,9 +181,9 @@ def run_measurements(request: dict[str, Any]) -> dict[str, Any]:
         chosen = sorted(items, key=lambda entry: entry["width"] * entry["height"], reverse=True)
         tested = []
         for item in chosen[:RECORDINGS_PER_CODEC]:
-            modes = _measure_recording(Path(item["path"]), ffmpeg_path, sample_fps, gpu)
+            modes = _measure_recording(Path(item["path"]), ffmpeg_path, sample_fps, gpu, item["pixel_format"])
             tested.append({"camera_id": item["camera_id"], "width": item["width"], "height": item["height"],
-                           "modes": modes})
+                           "pixel_format": item["pixel_format"], "modes": modes})
         mode, notes = suggest(tested)
         codecs[codec] = {"tested": tested, "suggested": mode, "notes": notes,
                          "supported": [m for m in MODES if tested and all(
@@ -205,12 +218,17 @@ class DecodeBenchmark:
             self._state = {"state": "running", "started_at": time.time()}
         request = {"ffmpeg_path": ffmpeg_path, "sample_fps": sample_fps,
                    "render_device": _render_device(), "recordings": []}
-        thread = threading.Thread(target=self._run, args=(request, recordings), name="decode-benchmark",
-                                  daemon=True)
-        thread.start()
+        try:
+            threading.Thread(target=self._run, args=(request, recordings), name="decode-benchmark",
+                             daemon=True).start()
+        except RuntimeError:
+            with self._lock:
+                self._state = {"state": "idle"}
+            raise
         return self.status()
 
     def _run(self, request: dict[str, Any], recordings: Callable[[], Iterable[dict[str, Any]]]) -> None:
+        result: dict[str, Any] = {"state": "failed", "error": "The test stopped."}
         try:
             request["recordings"] = list(recordings())
             completed = subprocess.run(
@@ -224,12 +242,13 @@ class DecodeBenchmark:
             result = {"state": "complete", **json.loads(completed.stdout)}
         except subprocess.TimeoutExpired:
             result = {"state": "failed", "error": f"The test did not finish within {self._timeout:.0f} seconds."}
-        except (OSError, RuntimeError, ValueError) as error:
+        except Exception as error:  # noqa: BLE001 - any failure must end the run, never leave it running
             LOGGER.warning("decode test failed: %s", error)
-            result = {"state": "failed", "error": str(error)[:300]}
-        with self._lock:
-            started = self._state.get("started_at")
-            self._state = {**result, "started_at": started, "finished_at": time.time()}
+            result = {"state": "failed", "error": str(error)[:300] or type(error).__name__}
+        finally:
+            with self._lock:
+                started = self._state.get("started_at")
+                self._state = {**result, "started_at": started, "finished_at": time.time()}
 
 
 def recent_main_recordings(workers: dict[str, Any], *, now: float | None = None,

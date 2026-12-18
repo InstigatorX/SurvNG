@@ -33,5 +33,8 @@ assert.deepEqual(suggestions.map((item) => [item.field, item.suggested, item.cur
   ["recorded_decode_hevc", "gpu_decode", "software", true],
 ]);
 assert.equal(decodeTestSuggestions(null)[0].tested, 0);
+// A format with no recent recording keeps what is set; the button must not reset it.
+const untested = decodeTestSuggestions({ codecs: { hevc: { suggested: "software", tested: [] } } }, { recorded_decode_hevc: "gpu_decode" });
+assert.deepEqual([untested[1].suggested, untested[1].changed], ["gpu_decode", false]);
 assert.equal(recordedDecodeLabel("unknown"), "Software (CPU)");
 console.log("recorded decode settings tests passed");

@@ -999,6 +999,7 @@ a.button {
 .recorded-decode-test { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin-top: 0.5rem; }
 .recorded-decode-suggestions { margin: 0.5rem 0; padding-left: 1.1rem; }
 .recorded-decode-suggestions small { display: block; }
+.recorded-decode-results-scroll { overflow-x: auto; }
 .recorded-decode-results { width: 100%; margin-top: 0.5rem; border-collapse: collapse; font-size: 0.85em; }
 .recorded-decode-results th, .recorded-decode-results td { padding: 0.25rem 0.5rem; text-align: left; border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.25)); }
 .recorded-decode-results tr.unsupported td { opacity: 0.65; }
