@@ -347,6 +347,11 @@ EXPLAINED_MAIN_SOURCES = frozenset({"recorded_main", "tracking"})
 # does not cover stays listed, so nothing an alert saw disappears.
 LIVE_SOURCES = frozenset({"live_fast_path", "live_discovery"})
 LIVE_COVER_SECONDS = 1.0
+# Where the main recording must show it: the live box near a main box of
+# that subject within LIVE_COVER_SECONDS (the streams' clocks differ by a few
+# tenths of a second, so the object may have moved): overlapping, or centres
+# within this many box widths across and box heights up or down.
+LIVE_NEAR_SIDES = 1.0
 # Speed is read from two of the subject's own sightings at least this far
 # apart; rest also from the furthest one within the longer span.
 SUBJECT_HISTORY_MIN_SECONDS = 1.0
@@ -495,13 +500,32 @@ LIVE_SUPERSEDED_SQL = (
 
 
 
+def _live_near(live, main):
+    """Whether a live sighting's box is near a main-recording box of the same object."""
+    if live.get("frame_geometry_trusted") is False:
+        return False
+    try:
+        a, b = _normalized_box(live), _normalized_box(main)
+    except (KeyError, TypeError, ValueError):
+        return False
+    if _overlap(live, main) > 0:
+        return True
+    # Within a box's width across and its height up or down.
+    dx = abs((a[0] + a[2] - b[0] - b[2]) / 2)
+    dy = abs((a[1] + a[3] - b[1] - b[3]) / 2)
+    return (dx <= LIVE_NEAR_SIDES * max(a[2] - a[0], b[2] - b[0])
+            and dy <= LIVE_NEAR_SIDES * max(a[3] - a[1], b[3] - b[1]))
+
+
 def _without_covered_live_subjects(subjects):
     """Leave out subjects only the live stream saw, where the main recording shows them.
 
-    Returns the subjects to list and the ones left out, each of those with
-    ``covered_by``: the listed subject whose main-recording sightings cover the
-    most of its sightings. The sightings stay stored and alert decisions keep
-    naming them.
+    A live sighting is covered by a listed subject of the same label on the
+    same camera with a main-recording sighting within LIVE_COVER_SECONDS whose
+    box is near it. A subject is left out only when every one of its
+    sightings is covered. Returns the subjects to list and the ones left out,
+    each with ``covered_by``: the subject covering most of its sightings. The
+    sightings stay stored and alert decisions keep naming them.
     """
     def epoch(observation):
         return _epoch(observation["captured_at"])
@@ -510,9 +534,10 @@ def _without_covered_live_subjects(subjects):
     for subject in subjects:
         for observation in subject["observations"]:
             if observation.get("frame_source") in EXPLAINED_MAIN_SOURCES:
-                main.setdefault((subject["label"], observation["camera_id"]), []).append((epoch(observation), subject["id"]))
+                main.setdefault((subject["label"], observation["camera_id"]), []).append(
+                    (epoch(observation), subject["id"], observation))
     for entries in main.values():
-        entries.sort()
+        entries.sort(key=lambda entry: entry[0])
     kept, covered = [], []
     for subject in subjects:
         observations = subject["observations"]
@@ -524,8 +549,9 @@ def _without_covered_live_subjects(subjects):
         for observation in observations:
             entries = main.get((subject["label"], observation["camera_id"]), [])
             at = epoch(observation)
-            start = bisect.bisect_left(entries, (at - LIVE_COVER_SECONDS, ""))
-            near = {owner for when, owner in entries[start:] if when <= at + LIVE_COVER_SECONDS and owner != subject["id"]}
+            start = bisect.bisect_left([entry[0] for entry in entries], at - LIVE_COVER_SECONDS)
+            near = {owner for when, owner, other in entries[start:]
+                    if when <= at + LIVE_COVER_SECONDS and owner != subject["id"] and _live_near(observation, other)}
             if not near:
                 votes = None
                 break
@@ -1254,6 +1280,12 @@ class EventStoreSceneMixin:
                 if corrected or ":tracking:" in str(track_key or "") or item.get("label") != label:
                     return False
                 if item.get("frame_source") not in EXPLAINED_MAIN_SOURCES:
+                    # A live sighting goes along only when it is near the
+                    # track around its time, allowing for the live clock.
+                    index = bisect.bisect_left(times, captured - LIVE_COVER_SECONDS)
+                    if not any(abs(epoch - captured) <= LIVE_COVER_SECONDS and _live_near(item, entry)
+                               for epoch, entry in track[index:index + 64]):
+                        return False
                     continue
                 judged += 1
                 if not single(observation_id, captured, track_key, item):
@@ -1941,6 +1973,8 @@ class EventStoreSceneMixin:
         for subject in payload.get("scene_objects",[]):
             evidence=subject["observations"]
             subject["observations"]=[max(evidence,key=lambda o:(o.get("snapshot_available",False),o.get("confidence",0)))] if evidence else []
+        # The detail lists what the main recording covered; notifications need none of it.
+        payload.pop("covered_live_subjects", None)
         return payload
 
     @staticmethod

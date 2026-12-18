@@ -374,7 +374,8 @@ class CameraWorker:
         self.tracking_lifecycle = ObjectTrackingLifecycle(
             camera=camera,
             factory=object_tracking_session_factory,
-            frame_provider=self._get_latest_tracking_frame_with_fallback,
+            # Main stream only: tracking's sightings are timed by its clock.
+            frame_provider=lambda: self._get_latest_tracking_frame("main"),
             catchup_frame_provider=self._recorded_tracking_frames,
             prewarm_frame_provider=lambda: self._get_latest_tracking_frame("main"),
             history=lambda: self.tracking_frames,

@@ -846,3 +846,35 @@ def test_a_person_refinement_left_unnamed_beside_another_is_never_joined(tmp_pat
     finish_tracking(store, event, [tracked(event, 11.0 + 0.5 * step, 10) for step in range(6)])
     assert len(subjects(store, event)) == 3
 
+
+def test_a_live_only_person_elsewhere_in_the_frame_stays_listed(tmp_path):
+    store = EventStore(tmp_path)
+    # The main passes saw one person; the live check also caught another, far away.
+    event = add(store, [observation(11.2, "recorded:A", 5), observation(11.7, "recorded:A", 5)])
+    store.record_scene_observations(event["id"], [observation(11.5, "live:P", 75, source="live_fast_path")])
+    finish_tracking(store, event, [tracked(event, 11.0 + 0.5 * step, 5) for step in range(6)])
+    incident = store.scene_incident(event_id=event["id"])
+    assert len(incident["scene_objects"]) == 2
+    assert incident["covered_live_subjects"] == []
+
+
+def test_a_live_sighting_of_another_object_keeps_its_subject_out_of_the_track(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [car(12.2, "recorded:A", 24.4), car(12.7, "recorded:A", 25.4),
+                        car(15.3, "recorded:B", 30.6), car(15.8, "recorded:B", 31.6)])
+    # A live sighting of a car far across the frame was grouped with the second burst.
+    store.record_scene_observations(event["id"], [car(16.2, "recorded:B", 80, source="live_fast_path")])
+    finish_tracking(store, event, car_track(event, [12.0 + 0.5 * step for step in range(10)], lambda t: 2 * t))
+    assert len(subjects(store, event)) == 2
+
+
+def test_notifications_carry_no_covered_live_subjects(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [car(11.2, "recorded:A", 22.4), car(11.7, "recorded:A", 23.4)])
+    store.record_scene_observations(event["id"], [car(14.45, "live:L", 40, source="live_fast_path")])
+    finish_tracking(store, event, car_track(event, [11.0 + 0.5 * step for step in range(12)], lambda t: 2 * t))
+    incident = store.scene_incident(event_id=event["id"])
+    with store._connect() as conn:
+        payload = store._build_scene_notification_payload(conn, incident["incident_id"])
+    assert "covered_live_subjects" not in payload
+
