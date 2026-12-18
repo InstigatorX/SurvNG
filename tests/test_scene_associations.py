@@ -749,3 +749,30 @@ def test_an_operator_correction_is_never_undone_by_a_finished_track(tmp_path):
         conn.execute("update scene_objects set association_locked=1")
     finish_tracking(store, event, car_track(event, [12.5 + 0.5 * step for step in range(6)], lambda t: 2 * t))
     assert len(subjects(store, event)) == 2
+
+
+@pytest.mark.parametrize("offset", [2, 3, 4])
+def test_two_people_refinement_saw_side_by_side_are_never_joined_by_a_track(tmp_path, offset):
+    store = EventStore(tmp_path)
+    # Refinement saw both people in its frames; the tracking pass saw only one.
+    batch = []
+    for second in (11.2, 11.7, 12.2):
+        batch += [observation(second, "recorded:A", 10), observation(second, "recorded:B", 10 + offset)]
+    event = add(store, batch)
+    finish_tracking(store, event, [tracked(event, 11.0 + 0.5 * step, 10) for step in range(6)])
+    assert len(subjects(store, event)) == 3
+
+
+def test_a_truck_beside_a_car_track_is_another_object(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [car(11.2, "recorded:A", 22.4), car(11.7, "recorded:A", 23.4),
+                        car(15.3, "recorded:B", 36.6), car(15.8, "recorded:B", 37.6)])
+    seconds = [11.0 + 0.5 * step for step in range(12)]
+    track = car_track(event, seconds, lambda t: 2 * t)
+    trucks = [dict(car(second, None, 2 * second + 6, source="tracking"), label="truck") for second in seconds
+              if 15.0 <= second <= 16.0]
+    for item in trucks:
+        del item["scene_track_key"]
+    finish_tracking(store, event, track + trucks)
+    assert any(subject["label"] == "car" and all(o.get("frame_source") == "recorded_main" for o in subject["observations"])
+               for subject in subjects(store, event))
