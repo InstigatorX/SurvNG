@@ -200,6 +200,71 @@ def test_subject_at_rest_continues_across_later_events_of_the_incident(tmp_path)
     assert len(subjects(store, first)) == 1
 
 
+def test_someone_leaving_where_another_stood_is_another_subject(tmp_path):
+    store = EventStore(tmp_path)
+    # One person stands by a door and goes in; later another comes out there and walks off.
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2, 3)])
+    store.record_scene_observations(event["id"], [tracked(event, second, x, track=2)
+                                                  for second, x in ((30, 10), (31, 40), (32, 70))])
+    assert len(subjects(store, event)) == 2
+
+
+def test_new_track_that_stays_where_a_subject_rested_resumes_it(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2, 3)])
+    store.record_scene_observations(event["id"], [tracked(event, 30, track=2)])
+    # One sighting proves nothing yet; staying put for a moment does.
+    assert len(subjects(store, event)) == 2
+    store.record_scene_observations(event["id"], [tracked(event, 31, track=2)])
+    assert len(subjects(store, event)) == 1
+    assert aliases(store)["1:tracking:1:run:2"] == aliases(store)["1:tracking:1:run:1"]
+
+
+def test_two_who_stay_where_a_subject_rested_long_ago_do_not_take_it(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2, 3)])
+    for second in (30, 31, 32):
+        store.record_scene_observations(event["id"], [tracked(event, second, 10, track=2),
+                                                      tracked(event, second, 12, track=3)])
+    assert len(subjects(store, event)) == 3
+
+
+@pytest.mark.parametrize("batches", [[[20, 22, 24, 26]], [[20], [22, 24, 26]], [[20, 20.5], [25.6]]])
+def test_new_track_staying_where_a_subject_rested_resumes_it_however_it_is_stored(tmp_path, batches):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2, 3)])
+    for batch in batches:
+        store.record_scene_observations(event["id"], [tracked(event, second, track=2) for second in batch])
+    assert len(subjects(store, event)) == 1
+
+
+def test_jittering_box_of_one_staying_where_a_subject_rested_still_resumes_it(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2, 3)])
+    # A small, distant car: its box shifts a few pixels between frames.
+    store.record_scene_observations(event["id"], [tracked(event, 20 + step, 10 + (4 if step % 3 == 2 else 0), track=2)
+                                                  for step in range(12)])
+    assert len(subjects(store, event)) == 1
+
+
+def test_subject_seen_elsewhere_meanwhile_is_not_resumed_by_one_staying_where_it_rested(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2, 3)])
+    store.record_scene_observations(event["id"], [tracked(event, second, 10, track=2) for second in (23, 24, 25)]
+                                    + [tracked(event, 25.5, 70)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_untracked_detection_where_a_subject_rested_long_ago_does_not_lead_a_walker_into_it(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2, 3)])
+    # First seen untracked where the other stood, then tracked walking off.
+    store.record_scene_observations(event["id"], [glimpse(20, 10)])
+    store.record_scene_observations(event["id"], [tracked(event, second, x, track=2)
+                                                  for second, x in ((20.5, 12), (21.5, 40), (22.5, 70))])
+    assert len(subjects(store, event)) == 2
+
+
 def test_lost_track_of_a_subject_at_rest_resumes_the_same_subject(tmp_path):
     store = EventStore(tmp_path)
     event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
@@ -381,7 +446,8 @@ def test_subject_another_pass_saw_elsewhere_in_the_frame_is_not_joined(tmp_path)
 def test_two_untracked_detections_of_one_frame_are_not_one_subject(tmp_path):
     store = EventStore(tmp_path)
     event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
-    store.record_scene_observations(event["id"], [glimpse(8, 10), glimpse(8, 11)])
+    # Within the hidden seconds, where one untracked detection continues the subject.
+    store.record_scene_observations(event["id"], [glimpse(5, 10), glimpse(5, 11)])
     assert len(subjects(store, event)) == 2
 
 
@@ -402,14 +468,14 @@ def test_sightings_under_a_second_apart_show_neither_rest_nor_speed(tmp_path):
 def test_two_new_tracks_in_one_frame_do_not_share_a_subject_at_rest(tmp_path):
     store = EventStore(tmp_path)
     event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
-    store.record_scene_observations(event["id"], [tracked(event, 8, 10, track=2), tracked(event, 8, 12, track=3)])
+    store.record_scene_observations(event["id"], [tracked(event, 5, 10, track=2), tracked(event, 5, 12, track=3)])
     assert len(subjects(store, event)) == 3
 
 
 def test_new_track_outranks_an_untracked_detection_of_its_frame(tmp_path):
     store = EventStore(tmp_path)
     event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
-    store.record_scene_observations(event["id"], [glimpse(8, 11), tracked(event, 8, 10, track=2)])
+    store.record_scene_observations(event["id"], [glimpse(5, 11), tracked(event, 5, 10, track=2)])
     assert len(subjects(store, event)) == 2
     assert aliases(store)["1:tracking:1:run:2"] == aliases(store)["1:tracking:1:run:1"]
 
@@ -435,7 +501,7 @@ def test_track_passing_a_subject_another_pass_saw_does_not_take_its_history(tmp_
 
 def test_track_passing_a_detection_at_a_parked_subject_does_not_take_the_subject(tmp_path):
     store = EventStore(tmp_path)
-    event = add(store, [observation(second) for second in (-6.2, -5.2, -4.2)] + [glimpse(1.25, 10)])
+    event = add(store, [observation(second) for second in (-3.2, -2.2, -1.2)] + [glimpse(1.25, 10)])
     assert len(subjects(store, event)) == 1
     store.record_scene_observations(event["id"], [tracked(event, second, x) for second, x in ((1, 2), (1.5, 18))])
     assert len(subjects(store, event)) == 2

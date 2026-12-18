@@ -313,10 +313,18 @@ SUBJECT_PATH_DRIFT = 0.5
 SUBJECT_PATH_SLACK = 0.25
 SUBJECT_PATH_AREA_RATIO = 1 / 3
 # Across a longer silence, up to the incident's quiet window, only a subject
-# that was at rest where the evidence now appears is continued. Moving
-# subjects end and begin at doors and frame edges, where a place proves
-# nothing.
+# that was at rest where the evidence now appears is continued, and only by
+# evidence that is at rest there too. Moving subjects end and begin at doors
+# and frame edges, where a place proves nothing: someone leaving where
+# another stood is not the one who stood. New moving evidence is judged so
+# within a few hidden seconds; past them, a new subject joins the one that
+# rested there once it has itself stayed put for a moment.
 SUBJECT_REST_SECONDS = 45.0
+# A new subject that joins the one at rest stays within this overlap of where
+# it began; the subject at rest, seen meanwhile below this other one, was
+# somewhere else.
+SUBJECT_SETTLED_OVERLAP = 0.5
+SUBJECT_ELSEWHERE_OVERLAP = 0.3
 # Speed is read from two of the subject's own sightings at least this far
 # apart; rest also from the furthest one within the longer span.
 SUBJECT_HISTORY_MIN_SECONDS = 1.0
@@ -871,7 +879,7 @@ class EventStoreSceneMixin:
 
     @staticmethod
     def _scene_continued_subject(conn, episode_id, item, captured, *, activity, elsewhere=(), same_pass=(),
-                                 gaps=(), inferred=True):
+                                 gaps=(), inferred=True, settled=False):
         """Return the one subject of this episode that ``item`` continues, else None.
 
         A subject is somewhere else when it is named in ``elsewhere``, when
@@ -885,11 +893,16 @@ class EventStoreSceneMixin:
         ``inferred`` a subject that is not bracketed by its own sightings
         also matches further along its own path after a few hidden seconds,
         or at rest in that place within the quiet window. Nothing is matched
-        across the end of a recording gap in ``gaps``. Direct evidence
+        across the end of a recording gap in ``gaps``. Rest is inferred across
+        the whole quiet window only for evidence known to be at rest: without
+        ``activity``. ``settled`` judges the first sighting of a subject that
+        has since stayed put, and only by rest beyond the hidden seconds.
+        Direct evidence
         outranks inference, and two matches of one kind are ambiguous: that
         evidence stays a separate subject.
         """
         direct = SUBJECT_DIRECT_SECONDS if activity else SUBJECT_REST_SECONDS
+        rest_reach = SUBJECT_REST_SECONDS if not activity else SUBJECT_PATH_SECONDS
         barrier = _association_barrier(item)
         payloads = {}
 
@@ -967,24 +980,88 @@ class EventStoreSceneMixin:
                     spots = [_box_between(earlier, later, gap_before / (gap_before + gap_after))]
                 else:
                     spots = [found for _, found in near]
+                if settled:
+                    # Only what the first look could not judge: rest beyond the
+                    # hidden seconds. Evidence stored since then decides nothing.
+                    # The subject that rested there before this one began.
+                    paths = [found for gap, row, further in sides[:1] if before
+                             and SUBJECT_PATH_SECONDS < gap <= SUBJECT_REST_SECONDS
+                             and (found := history(row, further)) is not None]
+                    if not near and any(rested(*found) for found in paths):
+                        matches.add(object_id)
+                    continue
                 if any(overlaps(spot) for spot in spots):
                     if not infer:
                         matches.add(object_id)
                     continue
                 if not infer or bracketed:
                     continue
-                paths = [found for gap, row, further in sides
+                paths = [(gap, found) for gap, row, further in sides
                          if gap <= SUBJECT_REST_SECONDS and (found := history(row, further)) is not None]
-                if any(on_path(*found) for found in paths) or (not near and any(rested(*found) for found in paths)):
+                if any(on_path(*found) for _, found in paths) or (
+                        not near and any(rested(*found) for gap, found in paths if gap <= rest_reach)):
                     matches.add(object_id)
             return matches
 
         # Most evidence continues a subject sighted moments ago; the wider
         # search runs only when no sighting says where the subject was.
-        matches = matching(direct, False)
+        matches = set() if settled else matching(direct, False)
         if not matches and inferred:
             matches = matching(max(direct, SUBJECT_REST_SECONDS) + SUBJECT_HISTORY_MAX_SECONDS, True)
         return next(iter(matches)) if len(matches) == 1 else None
+
+    def _scene_settle_subject(self, conn, object_id, judge):
+        """Join a new subject that has stayed put to the one that rested there.
+
+        Its first sighting is judged again as evidence at rest, once the
+        subject has been seen for a moment and every sighting of it is where
+        it began, against only the subject that rested there before. Nothing is joined when another subject of
+        that label stood in the same place in those seconds (two who came out
+        together are not told apart by where one stood), or when the rested
+        subject was seen elsewhere meanwhile. A subject that moved, or one an
+        operator corrected, is left as it is. ``judge`` returns the subject
+        that sighting continues. Returns whether it was joined.
+        """
+        subject = conn.execute("select association_locked,label_override from scene_objects where id=?",
+                               (object_id,)).fetchone()
+        if subject is None or subject["association_locked"] or subject["label_override"] is not None:
+            return False
+        bounds = conn.execute("select min(captured_epoch),max(captured_epoch) from scene_observations "
+                              "where object_id=?", (object_id,)).fetchone()
+        # Judged while the subject is new; its first seconds decide.
+        if bounds[0] is None or bounds[1] - bounds[0] < SUBJECT_HISTORY_MIN_SECONDS \
+                or bounds[1] - bounds[0] > SUBJECT_REST_SECONDS:
+            return False
+        # Every sighting so far must be where it began: one that stood a
+        # moment and walked off is not shown to be the one that rested there.
+        rows = conn.execute("select episode_id,captured_epoch,payload_json from scene_observations "
+                            "where object_id=? order by captured_epoch", (object_id,)).fetchall()
+        first, still = rows[0]["captured_epoch"], rows[-1]["captured_epoch"]
+        if still - first < SUBJECT_HISTORY_MIN_SECONDS:
+            return False
+        began = json.loads(rows[0]["payload_json"])
+        # A box that jitters stays; one that walks off soon overlaps where it
+        # began by less than half.
+        if any(_overlap(began, json.loads(row["payload_json"])) < SUBJECT_SETTLED_OVERLAP for row in rows[1:]):
+            return False
+        rested = judge(began, first, object_id)
+        if rested is None or rested == object_id:
+            return False
+        nearby = conn.execute(
+            "select object_id,payload_json from scene_observations where episode_id=? "
+            "and captured_epoch between ? and ? and object_id!=? "
+            "and json_extract(payload_json,'$.label')=?",
+            (rows[0]["episode_id"], first - SUBJECT_SAME_FRAME_SECONDS, still + SUBJECT_DIRECT_SECONDS,
+             object_id, began.get("label"))).fetchall()
+        for row in nearby:
+            overlap = _overlap(began, json.loads(row["payload_json"]))
+            if row["object_id"] == rested:
+                # Seen clearly elsewhere meanwhile; a jittering box is not.
+                if overlap < SUBJECT_ELSEWHERE_OVERLAP:
+                    return False
+            elif overlap >= SUBJECT_MATCH_OVERLAP:
+                return False
+        return self._scene_join_subjects(conn, rested, object_id)
 
     def _scene_claim_glimpses(self, conn, episode_id, observation_id, since, judge):
         """Join the glimpses a subject's stored sighting shows to be that subject.
@@ -1268,6 +1345,7 @@ class EventStoreSceneMixin:
         frames.sort(key=lambda entry: entry[:2])
         frame_epochs = [entry[0] for entry in frames]
         gap_ends, claims, stored, disputed, earlier_pass, rival_subjects = [], [], set(), set(), {}, {}
+        settling = []
 
         def identify(item, captured):
             source = observation_identity(camera_id, captured, item)
@@ -1335,6 +1413,10 @@ class EventStoreSceneMixin:
                         disputed.add(frame)
                     return True
             return False
+
+        def settled_sighting_continues(evidence, captured, object_id):
+            return continued_subject(evidence, captured, subjects_in_frame(captured) | {object_id},
+                                     activity=True, settled=True)
 
         def stored_sighting_continues(evidence, captured, object_id, inferred):
             return continued_subject(evidence, captured, subjects_in_frame(captured) | {object_id},
@@ -1439,12 +1521,15 @@ class EventStoreSceneMixin:
                                         retrospective=retrospective)
             changed = True
             stored.add(observation_id)
+            settling.append(object_id)
             if claim_since is not None:
                 claims.append((observation_id, claim_since))
         # Judged once the whole batch is stored, so that no subject is ahead
         # of the others in its frame.
         for observation_id, since in claims:
             self._scene_claim_glimpses(conn, episode_id, observation_id, since, stored_sighting_continues)
+        for object_id in dict.fromkeys(settling):
+            changed = self._scene_settle_subject(conn, object_id, settled_sighting_continues) or changed
         for index, cover in presentation:
             supporting_id = cover_observations.get(index)
             if supporting_id is None:
