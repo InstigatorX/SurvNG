@@ -684,7 +684,7 @@ h4.settings-group-title {
   font-size: var(--text-xs);
 }
 
-/* A long zone name shortens instead of running into its behaviour label. */
+/* A long zone name shortens instead of widening the list; its switches show below it. */
 .settings-grid .zone-list > button > span:not(.zone-swatch) {
   min-width: 0;
   overflow: hidden;

@@ -1253,7 +1253,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         <span>{displayedIncidentTotal} {displayedIncidentTotal === 1 ? "result" : "results"}</span>
         <output>{confidenceApplies && confidenceDraft > 0 ? `${confidenceDraft}%` : "Any"}</output>
       </div>
-      {!confidenceApplies ? <small>Motion-only incidents have no detection confidence.</small>
+      {!confidenceApplies ? <small>Motion incidents are listed at any confidence.</small>
         : eventFilter === "all" && confidenceDraft > 0 ? <small>Motion-only incidents are listed at any threshold.</small> : null}
     </section>
   );

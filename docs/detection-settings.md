@@ -38,11 +38,10 @@ Zones are `cameras[].zones[]`. Points are normalized to 0–1 of the frame. An o
 | Interface label | Key | Default | Meaning |
 | --- | --- | --- | --- |
 | **Name**, **Color** | `name`, `color` | | Display only |
-| **Behavior** | `behavior` | `incident` | `incident`, `ignore` or `none` (No object effect) |
+| **Motion** | `exclude_from_ema`, `motion_incidents` | Report | **Report** (both default); **Detect** (`motion_incidents: false`): motion still feeds visual motion analysis and helps find objects, but never opens a motion incident by itself; **Ignore** (`exclude_from_ema: true`): motion is removed from visual motion analysis and never makes a motion incident |
+| **Objects** | `behavior` | `incident` | **Report** (`incident`), **Ignore** (`ignore`) or **No Effect** (`none`) |
 | **Object Classes** | `object_classes` | empty (all) | Labels the zone applies to |
 | **Confidence** | `confidence_threshold` | none | Threshold for matching objects inside the zone, in place of the label's threshold |
-| **Exclude from EMA** | `exclude_from_ema` | `false` | Remove the polygon from visual motion analysis |
-| (config) | `motion_incidents` | `true` | `false` is **Detect only**: motion here still feeds visual motion analysis and helps find objects, but never opens a motion incident by itself |
 | **HA/MQTT Notifications** | `notifications_enabled` | `true` | Allow Home Assistant and MQTT incident notifications for this zone |
 | **Enabled** | `enabled` | `true` | Disabled zones are ignored |
 | (config only) | `min_depth_m`, `max_depth_m` | none | Optional depth band; an object in the zone outside the band is not admitted by it |
@@ -60,13 +59,13 @@ Zone changes are saved through `PUT /api/config/cameras/{id}/zones` and apply wi
 
 ### Object and motion incidents
 
-Each zone has two switches: whether **objects** count (`behavior`: `incident` counts them, `ignore` does not, for its listed classes or all) and whether **motion** counts (`exclude_from_ema`). An incident's `kind` is:
+Each zone has two switches: whether **objects** count (**Objects**, `behavior`: `incident` counts them, `ignore` does not, for its listed classes or all) and whether **motion** counts (**Motion**, `exclude_from_ema`). Below, an Incident zone counts objects and an Ignore zone ignores them. An incident's `kind` is:
 
 - `object` when a qualifying object is present: eligible by the rules above, at or above its threshold, and moving rather than parked or standing still;
 - `motion` when SurvNG validated motion where motion counts, and no qualifying object explains it;
 - `doorbell` or `speech` for a doorbell press or speech with no qualifying object.
 
-Motion counts in Incident zones (whatever classes they list) and, in **Zones + Full Frame** mode or on a camera with no zones, everywhere else, including Ignore zones that ignore only objects. It never counts in a zone with **Exclude from EMA**, nor in a **Detect only** zone (`motion_incidents: false`), and not outside the Incident zones when an Incident zone is required. A motion area is placed by its bottom centre, like an object.
+Motion counts in Incident zones (whatever classes they list) and, in **Zones + Full Frame** mode or on a camera with no zones, everywhere else, including Ignore zones that ignore only objects. It never counts in a zone whose **Motion** is **Ignore** or **Detect**, and not outside the Incident zones when an Incident zone is required. A motion area is placed by its bottom centre, like an object.
 
 | Where | What | Result |
 | --- | --- | --- |
@@ -74,15 +73,15 @@ Motion counts in Incident zones (whatever classes they list) and, in **Zones + F
 | Ignore objects zone | an object it does not ignore | object incident, if eligible where it is |
 | Incident zone | motion alone, or an object it does not list | motion incident |
 | Incident zone | an object it lists | object incident |
-| Ignore motion zone (Exclude from EMA, objects counted) | motion alone | nothing |
+| Ignore motion zone (Motion Ignore, Objects Report) | motion alone | nothing |
 | Ignore motion zone | an object, found by motion elsewhere | object incident |
-| Detect only zone | motion alone, or an object it does not count | nothing |
-| Detect only zone | an object it counts, found by motion there or elsewhere | object incident |
+| Detect zone | motion alone, or an object it does not count | nothing |
+| Detect zone | an object it counts, found by motion there or elsewhere | object incident |
 | Ignore motion & objects zone | anything it ignores | nothing |
 | Outside zones, Zones + Full Frame or no zones | motion / an object | motion incident / object incident |
 | Outside zones, Zones required | anything | nothing |
 
-Where zones overlap, ignoring wins for what it ignores, and for motion Detect only wins over counting. Use Detect only where motion should help find objects but is too noisy to stand alone (a lawn in wind or snow); use Ignore for a spot that should never trigger at all (a pulsing light). An Ignore zone without **Exclude from EMA** ignores objects only; give it Exclude from EMA to ignore its motion too. A camera's own motion report that SurvNG did not validate makes nothing on its own. **Exclude motion-only incidents** (`integration_notifications.exclude_motion`) keeps motion incidents out of Home Assistant and MQTT notifications.
+Where zones overlap, ignoring wins for what it ignores, and for motion Detect wins over Report. Use **Detect** where motion should help find objects but is too noisy to stand alone (a lawn in wind or snow); use **Ignore** for a spot that should never trigger at all (a pulsing light). A zone whose **Objects** is **Ignore** still counts its motion; set its **Motion** to **Ignore** as well to ignore both. A camera's own motion report that SurvNG did not validate makes nothing on its own. **Exclude motion-only incidents** (`integration_notifications.exclude_motion`) keeps motion incidents out of Home Assistant and MQTT notifications.
 
 ## Stationary objects and scene context
 
@@ -114,7 +113,7 @@ While the effective **Parked and fixed objects** value is `off`, the other three
 
 Stored evidence records `scene_context_memory_known_seconds`, `scene_context_min_known_seconds` and `scene_context_occlusion_match`.
 
-Fixed zones remain independent: an **Ignore** zone affects only its matching classes, while **Exclude from EMA** removes all visual motion in the polygon, because EMA has no class information.
+Fixed zones remain independent: a zone with **Objects** set to **Ignore** affects only its matching classes, while **Motion** set to **Ignore** removes all visual motion in the polygon, because EMA has no class information.
 
 ## Depth estimation
 
