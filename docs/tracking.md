@@ -51,7 +51,7 @@ Sparse Identity association runs in this order: confirmed high-confidence matche
 - freezes gallery updates while boxes heavily overlap;
 - prunes completed tracks older than `reid_max_age_seconds`;
 - with **Entity relink after long gaps** (or the **Person retention** profile), gives a new tracklet the same `entity_id` after long-gap ReID recovery, without claiming the trajectory was continuous.
-  Nothing else reads that `entity_id` unless **Show relinked objects as one on the incident** is on: then an incident lists the new tracklet as the same object, provided no nearby sighting already explains it, the earlier track ended first, and the object was not seen anywhere else within a second of the new tracklet. The object then shows "Linked by appearance" with the gap.
+  Nothing else reads that `entity_id` unless **Show relinked objects as one on the incident** is on: then an incident lists the new tracklet as the same object, provided no nearby sighting already explains it, the earlier track ended first, its object was not seen anywhere else from the end of the earlier track until a second after the new tracklet, and no operator correction covers it. A sighting stored later that shows the object elsewhere in that time separates the tracklet again. The object then shows "Linked by appearance" with the gap. The setting decides whether tracking records links; turning it off does not undo links in incidents already tracked.
 
 ## Settings
 
@@ -61,7 +61,7 @@ Sparse Identity association runs in this order: confirmed high-confidence matche
 | **Tracker implementation** | `implementation` | `survng_sparse_identity` | See above |
 | **Retention profile** | `tracking_profile` | `default` | `person_retention` raises the floors of lost-object grace (5 s), lost appearance memory (30 s) and appearance similarity (0.72), and turns on entity relink |
 | **Entity relink after long gaps** | `entity_relink_enabled` | `false` | See above |
-| **Show relinked objects as one on the incident** | `entity_relink_joins_objects` | `false` | Off by default because a wrong appearance link can hide a second person. Applies to tracking runs started after it is turned on. |
+| **Show relinked objects as one on the incident** | `entity_relink_joins_objects` | `false` | Off by default because a wrong appearance link can hide a second person. Needs Sparse Identity, ReID and entity relink. Applies to tracking runs started after it is turned on; links already made stay. |
 | **When to analyze extra details** | `analysis_mode` | `eager` | `on_demand` (experimental) defers detailed recorded tracking until someone selects **Analyze** on the incident; alert verification and recording are unchanged |
 | **Pick the best cover after activity ends** | `detector.best_cover_pass_enabled` | `false` | After the activity window closes, sample it at a low rate and replace the cover only with a clearly better main-recording view. No new alert is sent. |
 | **Best cover frames** | `detector.best_cover_max_frames` | `12` | Most frames checked per incident window |

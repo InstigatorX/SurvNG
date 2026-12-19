@@ -940,8 +940,9 @@ def test_tracking_stamps_reid_relinks_only_when_incidents_may_follow_them(tmp_pa
             update = tracker.update
 
             def relinked(*inner, **kwargs):
-                # As if every tracklet had been recognised as track 1.
-                return [{**item, "entity_relink": {"source_track_id": 1, "entity_id": 1, "gap_seconds": 7.0,
+                # As if every tracklet had been recognised as track 2, itself
+                # relinked to track 1: the link names the track it came from.
+                return [{**item, "entity_relink": {"source_track_id": 2, "entity_id": 1, "gap_seconds": 7.0,
                                                    "similarity": .9}} for item in update(*inner, **kwargs)]
             tracker.update = relinked
             return tracker
@@ -962,7 +963,7 @@ def test_tracking_stamps_reid_relinks_only_when_incidents_may_follow_them(tmp_pa
                                 if json.loads(row[0]).get("frame_source") in {"tracking", "recorded_main"}]
     assert stamped[False] and not any("reid_relink" in item for item in stamped[False])
     links = [item["reid_relink"] for item in stamped[True]]
-    assert links and all(link["track_key"].rsplit(":", 1)[1] == "1" and link["track_key"].startswith("tracking:")
+    assert links and all(link["track_key"].rsplit(":", 1)[1] == "2" and link["track_key"].startswith("tracking:")
                          and (link["gap_seconds"], link["similarity"]) == (7.0, .9) for link in links)
     assert {link["track_key"].rsplit(":", 1)[0] for link in links} == {
         item["scene_track_key"].rsplit(":", 1)[0] for item in stamped[True]}

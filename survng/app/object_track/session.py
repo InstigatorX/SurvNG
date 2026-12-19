@@ -1351,7 +1351,7 @@ class ObjectTrackingSession:
                             # track of this pass. Scene grouping decides whether
                             # the incident may follow that and records why.
                             observation["reid_relink"] = {
-                                "track_key": f"tracking:{event_id}:{self._scene_run_key}:{int(relink['entity_id'])}",
+                                "track_key": f"tracking:{event_id}:{self._scene_run_key}:{int(relink['source_track_id'])}",
                                 "gap_seconds": float(relink.get("gap_seconds") or 0.0),
                                 "similarity": float(relink.get("similarity") or 0.0),
                             }

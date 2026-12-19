@@ -306,7 +306,8 @@ SUBJECT_DIRECT_SECONDS = 2.0
 SUBJECT_SAME_FRAME_SECONDS = 0.01
 # With ``entity_relink_joins_objects`` a tracklet that ReID recognised as an
 # earlier track of its own pass continues that track's subject, unless the
-# subject was seen anywhere else this close to the new tracklet's first box.
+# subject was seen anywhere else from the end of that track until this long
+# after the tracklet. Evidence that arrives later undoes the join.
 RELINK_ELSEWHERE_SECONDS = 1.0
 # A subject hidden for a few seconds is expected further along its own path:
 # where its recent speed would have carried it, at a comparable size, give or
@@ -939,6 +940,66 @@ class EventStoreSceneMixin:
         if "scene_object_id" in columns:
             conn.execute(JOIN_SUBJECT_EMBEDDINGS_SQL,(retained,duplicate))
         return True
+
+    def _scene_undo_contradicted_appearance_joins(self, conn, episode_id, object_ids):
+        """Separate again a tracklet joined only by appearance once its subject
+        is seen elsewhere between the earlier track's end and the tracklet's.
+
+        Sightings stored after the join (another pass, a later batch) can show
+        two places at once. The tracklet takes along the sightings that it
+        alone explains: those of track keys entirely beside its boxes.
+        """
+        changed = False
+        for object_id in dict.fromkeys(object_ids):
+            if conn.execute("select 1 from scene_objects where id=? and (association_locked or label_override is not null)",
+                            (object_id,)).fetchone():
+                continue  # An operator's correction outranks this check.
+            joins = conn.execute(
+                "select track_key,json_extract(payload_json,'$.joined_by_appearance.source_last_epoch') as since "
+                "from scene_observations where object_id=? and json_extract(payload_json,'$.joined_by_appearance') is not null",
+                (object_id,)).fetchall()
+            for join in joins:
+                key = join["track_key"]
+                tracklet = conn.execute("select id,captured_epoch,payload_json from scene_observations "
+                                        "where object_id=? and track_key=? order by captured_epoch", (object_id, key)).fetchall()
+                if not tracklet:
+                    continue
+                boxes = [(row["captured_epoch"], json.loads(row["payload_json"])) for row in tracklet]
+
+                def beside(epoch, payload):
+                    # Overlaps the tracklet's box nearest in time, within a second of it.
+                    near = min(boxes, key=lambda box: abs(box[0] - epoch))
+                    return abs(near[0] - epoch) <= RELINK_ELSEWHERE_SECONDS and _overlap(near[1], payload) >= SUBJECT_MATCH_OVERLAP
+
+                since = float(join["since"]) if join["since"] is not None else boxes[0][0] - RELINK_ELSEWHERE_SECONDS
+                end = boxes[-1][0] + RELINK_ELSEWHERE_SECONDS
+                others = conn.execute("select id,track_key,captured_epoch,payload_json from scene_observations "
+                                      "where object_id=? and track_key!=? and captured_epoch>? and captured_epoch<=?",
+                                      (object_id, key, since, end)).fetchall()
+                if all(beside(row["captured_epoch"], json.loads(row["payload_json"])) for row in others):
+                    continue
+                moving, keys = [row["id"] for row in tracklet], [key]
+                for other_key in {row["track_key"] for row in others if row["track_key"]}:
+                    rows = conn.execute("select captured_epoch,payload_json from scene_observations where object_id=? and track_key=?",
+                                        (object_id, other_key)).fetchall()
+                    if all(beside(row["captured_epoch"], json.loads(row["payload_json"])) for row in rows):
+                        keys.append(other_key)
+                moving += [row["id"] for row in others if row["track_key"] in keys[1:]
+                           or (not row["track_key"] and beside(row["captured_epoch"], json.loads(row["payload_json"])))]
+                separated = "object-" + uuid.uuid4().hex
+                conn.execute("insert into scene_objects(id,episode_id,facet_label) values(?,?,?)",
+                             (separated, episode_id, str(boxes[0][1].get("label") or "")))
+                for start in range(0, len(moving), 500):
+                    chunk = moving[start:start + 500]
+                    conn.execute("update scene_observations set object_id=? where id in (%s)" % ",".join("?" * len(chunk)),
+                                 (separated, *chunk))
+                conn.execute("update scene_observations set payload_json=json_remove(payload_json,'$.joined_by_appearance') "
+                             "where object_id=? and track_key=?", (separated, key))
+                conn.execute("update scene_track_aliases set object_id=? where episode_id=? and object_id=? and track_key in (%s)"
+                             % ",".join("?" * len(keys)), (separated, episode_id, object_id, *keys))
+                self._scene_remap_appearance(conn, [object_id])
+                changed = True
+        return changed
 
     @staticmethod
     def _scene_remap_appearance(conn, object_ids):
@@ -1736,16 +1797,19 @@ class EventStoreSceneMixin:
             object_id = source["object_id"]
             if object_id in subjects_in_frame(captured, item):
                 return None
+            # Seen anywhere but here since the earlier track ended: the
+            # subject did not need this tracklet to explain where it went.
             for other in conn.execute(
                     "select payload_json from scene_observations where episode_id=? and object_id=? "
-                    "and captured_epoch between ? and ?",
-                    (episode_id, object_id, captured - RELINK_ELSEWHERE_SECONDS, captured + RELINK_ELSEWHERE_SECONDS)):
+                    "and captured_epoch>? and captured_epoch<=?",
+                    (episode_id, object_id, source["captured_epoch"], captured + RELINK_ELSEWHERE_SECONDS)):
                 if _overlap(item, json.loads(other[0])) < SUBJECT_MATCH_OVERLAP:
                     return None
             if contested(item, captured, track_key, object_id):
                 return None
             item["joined_by_appearance"] = {
                 "track_key": source_track,
+                "source_last_epoch": float(source["captured_epoch"]),
                 "gap_seconds": float(relink.get("gap_seconds") or 0.0),
                 "similarity": float(relink.get("similarity") or 0.0),
             }
@@ -1868,6 +1932,7 @@ class EventStoreSceneMixin:
                          and isinstance(o.get("object_tracking"), dict)), None)
         if finished in {"complete", "completed", "interrupted"}:
             changed = self._scene_absorb_explained_subjects(conn, episode_id, event_id) or changed
+        changed = self._scene_undo_contradicted_appearance_joins(conn, episode_id, settling) or changed
         for index, cover in presentation:
             supporting_id = cover_observations.get(index)
             if supporting_id is None:

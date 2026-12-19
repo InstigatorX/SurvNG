@@ -935,3 +935,45 @@ def test_relinked_tracklet_does_not_hide_a_second_object(tmp_path, case):
     # The returning tracklet stays its own object.
     assert all(sighting["box"]["x1"] < 70 for sighting in first["observations"])
     assert not any(subject.get("appearance_joins") for subject in found)
+
+
+@pytest.mark.parametrize("order", ["before", "after"])
+def test_relink_is_refused_or_undone_when_the_subject_stayed_put(tmp_path, order):
+    # Refinement still sees the first person at the gate while the tracklet
+    # walks elsewhere: whichever is stored first, they are two people.
+    store = EventStore(tmp_path)
+    event = add(store, [observation(0)])
+    store.record_scene_observations(event["id"], [tracked(event, second) for second in (.5, 1, 2, 3)])
+    stayed = [observation(13.5), observation(16.5)]
+    back = [relinked(event, second, x) for second, x in ((15, 70), (16, 72), (17, 74))]
+    for batch in ((stayed, back) if order == "before" else (back, stayed)):
+        store.record_scene_observations(event["id"], batch)
+    found = subjects(store, event)
+    assert len(found) == 2
+    assert not any(subject.get("appearance_joins") for subject in found)
+    returning = next(subject for subject in found if subject["first_seen_at"].endswith(":00:15+00:00"))
+    assert all(sighting["box"]["x1"] >= 70 for sighting in returning["observations"])
+    if order == "after":
+        # The separated tracklet keeps its own track: replay leaves it apart.
+        store.record_scene_observations(event["id"], back)
+        assert len(subjects(store, event)) == 2
+
+
+def test_relink_joins_only_where_the_tracklet_explains_other_passes(tmp_path):
+    # Refinement sees the returning person beside the tracklet: one person.
+    _, found = walked_out_and_back(EventStore(tmp_path), lambda event: [
+        relinked(event, second, x) for second, x in ((15, 70), (16, 72), (17, 74))] + [observation(16.5, "recorded:B", 73)])
+    assert len(found) == 1
+    assert len(found[0]["appearance_joins"]) == 1
+
+
+def test_relink_never_joins_an_operator_corrected_subject(tmp_path):
+    def lock(event):
+        with store._connect() as conn:
+            conn.execute("update scene_objects set association_locked=1")
+        return []
+    store = EventStore(tmp_path)
+    _, found = walked_out_and_back(store, lambda event: [
+        relinked(event, second, x) for second, x in ((15, 70), (16, 72), (17, 74))], lock)
+    assert len(found) == 2
+    assert not any(subject.get("appearance_joins") for subject in found)
