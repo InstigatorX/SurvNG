@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Queued face name syncs are noticed right after boot.** The face capture
+  pass skipped its first check for queued name syncs when the machine had been
+  up for less than a minute.
 - **One Trail on the incident page.** **Cross camera**, **Matches** and
   **Evidence images** are now a single **Trail** section in time order:
   sightings that may be the same subject before the incident, the incident's
