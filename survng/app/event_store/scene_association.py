@@ -103,6 +103,31 @@ def same_clock(a, b):
     return {clock_class(a), clock_class(b)} != {"main", "live"}
 
 
+def untrusted_live(payload):
+    """A live sighting whose frame is not known to show what the main recording shows.
+
+    Its box is not evidence of a place in the main recording's frame: it
+    may attach to a subject seen within the direct window, but it never
+    extends a subject the main recording saw beyond that window, and it never
+    shows that such a subject was elsewhere when a main sighting is judged.
+    Against other live sightings it is in their own frame and counts as usual.
+    """
+    return clock_class(payload) == "live" and payload.get("frame_geometry_trusted") is False
+
+
+def same_frame_evidence(new, stored):
+    """Whether a stored sighting stamped in ``new``'s frame shows where its subject was then.
+
+    Across the two clocks one timestamp is not one instant, so such a
+    sighting is only a place seen about then. An untrusted live sighting is
+    the exception: a main-recording sighting at its stamp still says where
+    that subject was. Its own box cannot place it beside that subject, and
+    without this a live sighting of one person continues another person's
+    subject when that person stood there just before and after.
+    """
+    return same_clock(new, stored) or (untrusted_live(new) and clock_class(stored) == "main")
+
+
 def tracked(key):
     return ":tracking:" in str(key or "")
 
@@ -204,6 +229,23 @@ def join_verdict(left, right, *, locked=False):
     for one, other in ((left, right), (right, left)):
         if next(_off_tracks(one, tracks_of(other)), None) is not None:
             return OFF_TRACK
+    return ""
+
+
+def assignment_verdict(sighting, subject):
+    """Why one new sighting cannot join a subject; ``""`` when it can.
+
+    ``subject`` is the subject's sightings around the new one's time: within
+    ``OTHER_REACH_SECONDS`` decides everything. The new sighting may not show
+    two places at one instant with the subject, nor lie between two samples
+    of one of its tracks away from it. A single sighting is never a track,
+    so the reverse test has nothing to judge.
+    """
+    subject = list(subject)
+    if next(_same_instant_conflicts([sighting], subject), None) is not None:
+        return SAME_INSTANT
+    if next(_off_tracks([sighting], tracks_of(subject)), None) is not None:
+        return OFF_TRACK
     return ""
 
 

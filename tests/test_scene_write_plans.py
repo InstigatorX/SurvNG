@@ -18,9 +18,11 @@ from survng.app.event_store.incident_priority import _supporting_subjects
 from survng.app.event_store.scene_acquisition import REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL
 from survng.app.event_store.scenes import (
     JOIN_SUBJECT_ALIASES_SQL,
+    EPISODE_UNTRUSTED_LIVE_SQL,
     JOIN_SUBJECT_EMBEDDINGS_SQL,
     JOIN_SUBJECT_SIGHTINGS_SQL,
     JOIN_SUBJECT_SPAN_SQL,
+    SUBJECT_NOT_LIVE_SQL,
 )
 
 
@@ -101,6 +103,20 @@ def test_subject_join_check_seeks_each_subject_by_time(tmp_path: Path) -> None:
         ), steps
     assert any("captured_epoch>? AND captured_epoch<?" in step
                for step in _plan(store.db_path, JOIN_SUBJECT_SIGHTINGS_SQL, ("a", 1.0, 2.0)))
+
+
+def test_untrusted_live_lookup_reads_one_episode(tmp_path: Path) -> None:
+    """Asked once a projection: whether the continuation judge needs each sighting's trust flag."""
+    store = EventStore(tmp_path)
+    steps = _plan(store.db_path, EPISODE_UNTRUSTED_LIVE_SQL, ("episode",))
+    assert steps and all(step.startswith("SEARCH ") and "(episode_id=?)" in step for step in steps), steps
+
+
+def test_live_only_subject_lookup_reads_one_subject(tmp_path: Path) -> None:
+    """Asked of a candidate subject when untrusted live geometry is involved."""
+    store = EventStore(tmp_path)
+    steps = _plan(store.db_path, SUBJECT_NOT_LIVE_SQL, ("subject",))
+    assert steps and all(step.startswith("SEARCH ") and "(object_id=?)" in step for step in steps), steps
 
 
 def test_acquisition_refresh_still_fills_only_missing_snapshots(tmp_path: Path) -> None:

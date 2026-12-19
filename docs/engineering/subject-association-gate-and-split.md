@@ -6,6 +6,7 @@ Status:
 
 - Revision 1 was reviewed independently (verdict: sound with changes; 2 blockers, 6 majors; no code claim refuted). This revision answers every finding. [Changes since revision 1](#changes-since-revision-1) lists them.
 - One part is implemented with this revision: [slice 1a, cleared part](#migration-order). Everything else is a proposal.
+- The held part of slice 1a is implemented after the owner's decisions of 2026-12-19, on branch `claude/subject-association-gate` on top of d10265cc. [Held part of slice 1a](#held-part-of-slice-1a-implementation-and-replay) records what was built, the replay, the cost and what turned out different from this note. It has been reviewed independently and the review's fixes are applied.
 - The implemented part was reviewed independently (verdict: ready to commit with minor changes; no correctness bug found). Its findings are applied; [Changes after the code review](#changes-after-the-code-review) lists them. The review also found blockers for slice 3, listed in [Slice 3 blockers](#slice-3-blockers).
 - The owner answered the open questions on 2026-12-19 and accepted every recommendation. [Open questions for the owner](#open-questions-for-the-owner) records the decisions. The body of the note still states the options as they were weighed.
 - This is Tier 4 work under `AGENTS.md`. The revised note needs a second review before slice 3.
@@ -123,10 +124,11 @@ Rules:
 - `frame_timestamp_exact` false: the timestamp is used as given, in V2 and V3 as J does today. The audit counts a violation that involves an inexact timestamp separately, so the next live test shows whether inexact main timestamps produce false vetoes. How often main timestamps are inexact is not known. `[review]`
 - `_live_near` is used only where it is used today: hiding, and live sightings that go along with their subject in path 8 (later in the repair). It is not a gate rule: for people it accepts any overlap above zero, which is too loose for a match, and it fails for a walking person seen 1 s apart, which is too strict for a veto. `[review]`
 
-For path 4 (held, see slice 1a held part), the proposed rule is:
+For path 4 (held part of slice 1a, now implemented; see [Held part of slice 1a](#held-part-of-slice-1a-implementation-and-replay) for what it changed), the rule was proposed as:
 
 - A stored sighting of the other clock class is never same-frame evidence. It cannot show that a subject is "elsewhere in this frame", and it is skipped by the 0.65 same-frame test.
 - Across classes, a stored sighting can still be the place a new sighting is matched to, under the existing direct, path and rest rules, with timestamps as given. The clock difference (up to about 1 s) is inside the 2-second direct window.
+- As implemented, one exception: a new live sighting with untrusted geometry is still compared with main sightings in its frame. That is the replacement the condition below asks for.
 - Cost to check before adopting it: today the same-frame test can also stop a live sighting of one person from continuing a subject of another person who is seen by the main recording at that timestamp. Removing it across clocks removes that protection along with the false refusals. Live-involved duplicates were 68 of 88 in the previous test and 31 of 57 in this one `[review]`, so this rule decides many cases either way. It needs a replay on page data before it is implemented.
 - Condition: this same-frame test is what keeps the three T08 pairs of different people apart today (see [Effect of the cleared part](#effect-of-the-cleared-part-on-the-tests-merges)). A path 4 that tells the clocks apart must ship with a replacement for it: V4, or a geometry-trust check in the continuation judge. A store test fixes the result that must survive (`test_untrusted_live_sighting_beside_a_tracked_person_stays_its_own_subject`).
 
@@ -138,8 +140,8 @@ Each invariant has a check that can be run on a stored incident or in a test. "M
 | --- | --- | --- | --- |
 | I1 | One place at one instant. In an unlocked subject, two sightings on one camera within 0.01 s, of comparable clock classes, overlap by at least 0.5, whatever their labels. | `audit_subjects`: pair scan per subject. | 2 violations `[page data]` |
 | I2 | On its own track. In an unlocked subject, a main sighting bracketed by the samples of one of the subject's tracks within reach (0.6 s vehicles, 1 s otherwise) overlaps the interpolated track box by at least 0.3. | `audit_subjects`: per sighting against each track of its subject. | 8 violations of 312 `[page data]` |
-| I3 | Untrusted live geometry is not positional evidence. (a) A stored untrusted live sighting is never the place that a main subject is extended from beyond the direct window, never links two main subjects, and never vetoes. (b) Strict form: an untrusted live sighting is never itself matched by place. | Gate unit tests; refusal counters. | (a) broken in path 4 `[code]`. (b) is an owner decision with a visible cost: open question 1. |
-| I4 | Live and main clocks are never treated as the same instant ([Clocks and sources](#clocks-and-sources)). | Gate unit tests; regression case from T05. | Broken in J at 7a22645 (closed by the cleared part of slice 1a) and in path 4 (held) |
+| I3 | Untrusted live geometry is not positional evidence. (a) A stored untrusted live sighting is never the place that a main subject is extended from beyond the direct window, never links two main subjects, and never vetoes. (b) Strict form: an untrusted live sighting is never itself matched by place. | Gate unit tests; refusal counters. | (a) broken in path 4 at 7a22645 `[code]`; holds in path 4 with the held part of slice 1a, after its review. Its scope is the relation to main subjects (any sighting not on the live clock): a stored untrusted live sighting is no place for a new main sighting of such a subject, and for a new live sighting a place, or one end of an interpolated place, only within the direct window, never extended along a path or by rest; it never vetoes a main sighting. Live against live is one image space and is not restricted: a stored untrusted live sighting in a new live sighting's frame still shows that its subject was elsewhere, V2 compares two live boxes, and a live-only subject is judged for a new live sighting as before. For a new main sighting, a live-only subject's untrusted live sightings within the direct window are its place when it has no other (the live check saw the object first). (b) not adopted (owner: option (a) of question 1). |
+| I4 | Live and main clocks are never treated as the same instant ([Clocks and sources](#clocks-and-sources)). | Gate unit tests; regression case from T05. | Broken in J at 7a22645 (closed by the cleared part of slice 1a) and in path 4 (closed by the held part, with the exception for untrusted live sightings) |
 | I5 | Operator corrections stand. No automatic join or move takes a stored sighting into or out of a locked subject, or changes a label override. A new sighting may still follow its key's alias into a subject the operator associated, as today; a new sighting is never assigned by place to a locked subject, as today. | The write primitives refuse and count; tests compare a locked subject's sightings before and after every automatic pass. | Holds, by separate checks in each path |
 | I6 | One writer. Only the join and move primitives, the insert of a new sighting, and (until slice 2) the three operator statements change `scene_observations.object_id`. | Two static tests scan the SQL text in the package's string literals, one for writes of `object_id` and one for writes of `scene_track_aliases`, and name the functions allowed to hold them. They are a tripwire, not a guarantee: a statement built at run time, or a spelling the pattern does not know, passes unseen. | 4 update statements and the insert, reached from 13 paths `[code]`. The static tests exist from the cleared part of slice 1a. |
 | I7 | Side tables follow. After any join or move: each alias names a subject that holds at least one sighting of its key in the episode; no demoted key has an alias; each embedding with an observation id names that observation's subject. Alert entries of every affected event are current after the next drain of the projection worker, not necessarily at commit. | Audit: SQL counts that must be zero (slice 2). The number of keys whose sightings lie in two subjects is reported, not required to be zero. | Alert entries of other events stay stale until their next projection `[code]` |
@@ -189,10 +191,10 @@ Vetoes for an automatic join of two subjects:
 
 V1 to V3 are implemented in `_scene_join_subjects` (cleared part of slice 1a).
 
-Held, for assignments of a new sighting (paths 1, 2 and 4):
+For assignments of a new sighting (paths 1, 2 and 4), implemented with the held part of slice 1a as `assignment_verdict`:
 
 - The same V2 and V3 with "one side" being the single new sighting. V1 does not apply to an assignment by alias (I5).
-- V4 (I3a): a stored untrusted live sighting is skipped wherever a path looks for the place a subject was, beyond the direct window. Its exact scope depends on open question 1.
+- V4 (I3a): a stored untrusted live sighting is skipped wherever a path looks for the place a subject was, beyond the direct window. Its exact scope, as implemented, is in [Held part of slice 1a](#held-part-of-slice-1a-implementation-and-replay).
 
 A veto returns a reason code. The store keeps cumulative counts by reason ([Observability](#observability)). No per-decision log line.
 
@@ -362,6 +364,7 @@ Revision and notification:
   - `refused_<reason>_pairs`: each pair of subjects once per reason, whichever of the two was proposed as retained. The pairs are remembered in a set of at most 4,096 entries. When it is full it is emptied and `refused_pair_resets` goes up by one; pairs seen before a reset can then be counted again, so with resets above zero the pair counts are upper bounds.
 - `joined` counts joins made. All counts include the verdicts of a transaction that later rolls back.
 - `./survngctl status` shows them as `databases.scene_association`, an allowlisted entry of these eight integer counts only. Implemented with the cleared part of slice 1a.
+- The held part adds two counts to that entry: `refused_assignment_same_instant_attempts` and `refused_assignment_off_track_attempts`, the new sightings refused a subject they were sent to by key, shared frame or continuation. The continuation judge also runs for rivals, glimpses and settling, so these count verdicts, not sightings. There is no pair memory for them.
 - There is no memo of refused pairs within a transaction. It would save repeated verdicts, but a subject that is later emptied by a join passes the check today, and a memo would have to be invalidated for that; the saving is not measured.
 - The audit: `audit_subjects` is a pure function over plain sighting records. `EventStore.scene_subject_audit(incident_id)` reads one incident on a read connection and returns the violations; it serves tests and an owner-run check. A live test has no database access and no new HTTP route, so it runs `audit_subjects` on the saved incident pages, as this note's page-data figures were made. That is a lower bound, because the page leaves out sightings below the display threshold.
 
@@ -377,7 +380,7 @@ Budget and pass conditions. "T08-size batch" means a synthetic episode of about 
 | Step | Where | Budget | Status |
 | --- | --- | --- | --- |
 | Gate on join (cleared part of 1a) | Inside the projecting transaction | Time inside `_scene_join_subjects`, summed over one transaction of the T08-size batch, at most 10 ms above the 7a22645 baseline. A join of two concurrent 500-sighting subjects not slower than the baseline. | Met. `[measured]`: 1 to 3 ms added per transaction (see below). Two concurrent 500-sighting subjects: 25 to 29 ms before and 3 to 5 ms after when the join is refused; 34 to 37 ms before and 12 to 13 ms after when it is made. |
-| Gate on assignment (held part of 1a) | Inside | One range lookup on `(object_id, captured_epoch)` per new non-tracking sighting sent to an existing subject. At most 10 ms added per T08-size batch. None for tracking-key alias assignment. | To be measured with the slice |
+| Gate on assignment (held part of 1a) | Inside | One range lookup on `(object_id, captured_epoch)` per new non-tracking sighting sent to an existing subject. At most 10 ms added per T08-size batch. None for tracking-key alias assignment. | At the budget. `[measured]`: see [Cost of the held part](#cost-of-the-held-part). Paths 1 and 2: 0.9 to 1.2 ms per refinement transaction (44 lookups), none in tracking batches. Continuation judge after the review fixes, paired by round: 4 to 7 ms added to a T08-size mid-run transaction and 5 to 11 ms to a finishing one with trusted live geometry; 1 to 7 ms with untrusted live geometry. Whole-transaction medians vary by more between rounds. |
 | Side tables on join and move (slice 2) | Inside | No alert rebuild for other events inside projecting transactions: the trigger drops their state, as today, and the drain rebuilds once per event. At most 10 ms added per T08-size batch. | To be measured with the slice |
 | Repair, compute (slice 3) | Outside the lock, one read transaction | One read of the episode's sightings in the tracks' window and one pass in Python. Path 8 already does this read inside the lock. | `[inferred]`: tens of ms for T08's size |
 | Repair, apply (slice 3) | Inside, one short transaction | One update per moved sighting, one grouped alias rebuild, embedding remap per affected subject, alert rebuild per affected event. Under 250 ms for T08's size (77 moves). | To be measured with the slice |
@@ -434,7 +437,7 @@ Each slice is one reviewable change with its own pass condition. Slices 1 and 2 
 | Slice | Change | Pass condition |
 | --- | --- | --- |
 | 1a, cleared now | `scene_association.py` with `join_verdict` and `audit_subjects`; `_scene_join_subjects` (paths 3 and 5 to 10) asks it: V1, V2 with the clock rule, V3; its lookup is indexed; cumulative counters and their status entry; `scene_subject_audit`; static test for I6. | New unit tests pass. Regression cases for the cross-clock false veto and for a join against the other side's track fail at 7a22645 and pass after. Existing scene suites pass unchanged, or each changed assertion is listed. Cost within the budget above. The replay below states how many of the test's merges the new checks would block. |
-| 1a, held pending owner decision | The gate on assignments: paths 2 and 4, and path 1 for non-tracking keys; V4; the cross-clock rule in path 4. Needs open questions 1 and 7, the attribution of mid-run transactions, and a replay of the path 4 rule. | Regression cases for the alias conflict with a refinement key and for the untrusted live place pass. Subject-count regression: live sighting first, then refinement, on a camera with untrusted geometry, gives the count the owner chose. Cost within budget. |
+| 1a, held part (implemented after the owner's decisions; reviewed, review fixes applied) | The gate on assignments: paths 2 and 4, and path 1 for non-tracking keys; V4; the cross-clock rule in path 4. Needs open questions 1 and 7, the attribution of mid-run transactions, and a replay of the path 4 rule. | Regression cases for the alias conflict with a refinement key and for the untrusted live place pass. Subject-count regression: live sighting first, then refinement, on a camera with untrusted geometry, gives the count the owner chose. Cost within budget. Met, with the cost at the budget's edge for finishing transactions; see [Held part of slice 1a](#held-part-of-slice-1a-implementation-and-replay). |
 | 1b, held | Demand tracking judged by the rule the owner chooses (open question 2). No change to glimpse claims. | The doorway case passes in demand mode for trusted and untrusted live sightings. Subject-count regression: a stationary subject, tracked on demand with one large batch and with small batches, stays one subject. `tests/test_demand_tracking_notifications.py` passes unchanged. |
 | 2 | `_scene_move_sightings`; demoted keys and their use in paths 1 and 5 and in `contested()`; operator associate and separate routed through the primitives; a dirty-events queue for alert state, rebuilt by the drain ([Alert rebuilds in slice 2](#alert-rebuilds-in-slice-2)); classifier ignore marks per open question 9. No automatic caller of move yet. Needs open question 12. | Operator tests pass unchanged. After a drain the queue is empty and no event of the incident has stale alert decisions; the revision moved at most once per incident; no outbox row was written by the drain. I7 audit is zero after every correction in tests and after a drain. A separated, unlocked key survives replay through every entry point. Cost within budget. |
 | 3 | `repair_plan`, the job table, the trigger, the drain, the guarded apply, the eligibility pin. Path 8 stays where it is. Blocked by the items in [Slice 3 blockers](#slice-3-blockers), which include the second review and open questions 5, 6 and 8. | Every non-tracked main sighting that is on tracks of exactly one unlocked subject is in that subject. The I1 and I2 audits are zero for a non-tracked sighting against its own subject's tracks. Sightings left on no track are counted and reported, not required to be zero. I8 and I9 tests pass in both modes. Apply within budget. Live test: the mixed subjects of the listed classes are 0 on new incidents apart from the stated limits; wrong hides still 0. |
@@ -456,6 +459,88 @@ So the cleared part prevents neither wrong merge of the test. What it changes on
 - 39 pairs are refused before and after the change.
 - 5 pairs are newly refused, all by V3. Each pairs a subject of person A with a subject of person B in T08 (ground truth from `[report]`). These refusals are right, should a path propose the join.
 - 6 pairs were refused at 7a22645 only because a live box and a main box at one timestamp were apart, and are no longer refused. 3 are one vehicle (T02, T05, T06): the false veto this change removes. 3 are two different people in T08, each through a live-only single sighting with untrusted geometry. The old comparison was not valid across clocks, but it would have stopped those three joins had a path proposed them. The code review of this slice ran 12 store scenarios and found no path at this commit that joins these three pairs. `[review]` What keeps them apart today is path 4's same-frame test, which is blind to clocks; the old join veto was redundant for them. The held part of slice 1a makes path 4 tell the clocks apart and so removes that protection: it must ship with a replacement (V4, or a geometry-trust check in the continuation judge). Open question 11.
+
+## Held part of slice 1a: implementation and replay
+
+Implemented on branch `claude/subject-association-gate` on top of d10265cc, after the owner's decisions on questions 1 (a), 7 and 11 (a). Independently reviewed ("ready with minor changes"); the fixes are listed in [Changes after the review of the held part](#changes-after-the-review-of-the-held-part).
+
+### What was built
+
+- `scene_association.py`: `assignment_verdict(sighting, subject)` applies V2 and V3 to one sighting against one subject's sightings in the join window, and `untrusted_live()` / `same_frame_evidence()` classify sightings for path 4.
+- Path 1 (alias): a refinement or other non-tracking key whose subject fails `assignment_verdict` is not used. The sighting is judged as if it had no key: by path 2, then path 4, and `contested()` gets no key. The alias row stays with its subject and the sighting keeps its key. A tracking key always follows its track.
+- Path 2 (shared frame, assignment branch): the same verdict on the retained subject; a refused sighting goes on to path 4.
+- Path 4 (`_scene_continued_subject`): every candidate is gated by `assignment_verdict` before the ambiguity test, so a vetoed candidate leaves the continuation to the other. A same-frame row is evidence against a candidate only when the clocks match, or when the new sighting is untrusted live and the stored row is main (the Q11 replacement). V4, against a subject that holds any sighting not on the live clock: a stored untrusted live sighting more than 2 s away is not a place; within 2 s it is a direct place for a live sighting, and no place for a main sighting. It is never used for inference. A new untrusted live sighting is judged against such a subject on direct evidence within 2 s only: no inferred place and no 45 s demand window. A live-only subject (`SUBJECT_NOT_LIVE_SQL` finds no other sighting) is judged as before for a new live sighting; for a new main sighting its untrusted live sightings within 2 s are its place when it has no other.
+- Counters `refused_assignment_same_instant_attempts` and `refused_assignment_off_track_attempts` in the status allowlist.
+
+### Interpretations and differences from this note
+
+1. A cross-clock row stamped in the sighting's frame still counts as the nearest place, as before. Taking the sighting's own clock first was tried and dropped: on T09 a single live sighting 1 s away outranked main sightings on both sides and lost two correct attachments. So the clock rule in path 4 removes the same-frame veto across clocks but changes few places for moving objects.
+2. The Q11 replacement is the untrusted-live same-frame check. For the T08 pair nearest-place semantics alone already keep the two apart, because the main sighting in the frame is also the nearest place. The guard decides where that sighting is not a place for the live box, such as a tracked car labelled truck in that one frame; a store test covers that case.
+3. Live against live with untrusted geometry is still compared, as today: same-frame evidence, V2, places within 2 s, and path and rest for live-only subjects.
+4. The trusted variant of the doorway case is not covered; it belongs to slice 1b. The demand activity rule is unchanged apart from the untrusted live item above.
+5. A live sighting that arrives first can still take a main subject within 2 s, as question 1 (a) accepts.
+6. Two existing exact-dict assertions in `tests/test_scene_association_gate.py` gained the new counters. `test_refined_movement_can_connect_already_known_identity` in `tests/test_scene_history_extent.py` gives each event one sighting: its second sighting put a second box into the frame of the motion helper's own sighting, a real two-places conflict the new path 1 gate refuses.
+
+### Attribution of mid-run transactions
+
+cProfile of a synthetic 512-sighting running batch, held tree, about 450 ms profiled `[measured]`: sample acquisition 32 %; `_scene_project` 60 % (recording-link reasons 63 ms, possibly inflated by missing synthetic files; glimpse claims 59 ms; settle 30 ms; statements 25 ms; joins 24 ms; continuation of new sightings 23 ms; identification 15 ms); acquired context 7 %. The baseline profile has the same shape. Path 4 is a small part of the transaction; the gate is not where mid-run time goes.
+
+### Replay of the page data
+
+Store replay of the ten runs through the real code of each tree, in the reconstructed arrival order `[replay]`. The simulation lacks below-threshold sightings, the real arrival order and the live activity decisions, so its counts differ from the pages; compare the two trees, not tree and page.
+
+| Run | Page, before → after | Baseline | Held, as reviewed | Held, after review fixes |
+| --- | --- | --- | --- | --- |
+| T01 | 2 → 2 | 8 → 4 | 8 → 4 | 8 → 4 |
+| T02 | 3 → 3 | 4 → 3 | 4 → 3 | 4 → 3 |
+| T03 | 2 → 1 | 4 → 2 | 4 → 2 | 4 → 2 |
+| T04 | 3 → 2 | 2 → 2 | 2 → 2 | 2 → 2 |
+| T05 | 6 → 11 | 8 → 10 | 8 → 10 | 8 → 10 |
+| T06 | 3 → 10 | 7 → 9 | 7 → 9 | 7 → 9 |
+| T07 | 1 → 2 | 1 → 2 | 1 → 2 | 1 → 2 |
+| T08 | 45 → 40 | 62 → 47 | 63 → 48 | 66 → 50 |
+| T09 | 14 → 10 | 17 → 13 | 17 → 13 | 17 → 13 |
+| T10 | 8 → 3 | 6 → 2 | 6 → 2 | 6 → 2 |
+| Total listed | 87 → 84 | 119 → 94 | 120 → 95 | 123 → 97 |
+
+Hidden counts are the same in every tree. Mixed subjects after tracking: 8 (baseline), 7, 7; misplaced sightings 17, 16, 16. The rows below compare the baseline with the held part after the review fixes.
+
+- Wrong merge (b), T09, prevented: the untrusted live sighting of A at +104.61 s no longer gives track 2 a place to continue from 38.8 s later in demand mode.
+- Wrong merge (a), T08, not prevented: the refinement sighting of A at +184.04 s lies on track 18 at its time and stays with B's subject. Slice 3.
+- Correct merge blocked, T08: B's subject of +197.04 to +198.84 s (3 refinement, 1 live) is no longer joined to B's subject of +201.23 to +227.96 s. The baseline joined them by extending from an untrusted live sighting 2.4 s earlier. The live test kept them apart as well.
+- Changed by review fix 1, T08 (A's subject, all of it A apart from the 2 swapped boxes): before tracking, the refinement sighting of A at +102.90 s took A's subject through its untrusted live sighting at +101.11 s, 2.9 s after that subject's last main sighting; it was the only such step in T08 and T09. Without it A's refinement sightings of +99.00 to +157.08 s stay 4 subjects before tracking (66 listed, not 63), and 2 of them stay apart from A's track after it (50, not 48):
+  - the 19 sightings of +120.06 to +157.08 s (17 of A, the 2 swapped boxes of B): the T08 S2 → S1 merge, which the owner accepted to lose (question 7). The join check refuses it off track (2 pairs). The held part as reviewed had already merged them through the live step, so its replay did not show it.
+  - 5 sightings of A, +99.00 to +101.10 s (3 refinement, 2 untrusted live): a further correct merge blocked. Path 8 does not take this subject although its main sightings lie on A's track (IoU 0.96 to 0.99) and its live boxes are near it too (IoU 0.97 and 1.0). The cause: `_live_near` refuses every untrusted live sighting outright, so path 8, which absorbs a subject all or nothing, never takes a subject that holds one. With that refusal disabled in a scratch copy, the replay absorbs it. `[review]`
+- Review fix 2 changes nothing on the page data: the replay with and without it groups T08 and T09 identically.
+- Neutral moves: one live sighting of B at +243.10 s (T08) moves between two subjects of B; the untrusted live sighting of B at +67.91 s (T09), live-only in the live test, now joins B's subject, probably because the glimpse claim judges it by direct evidence only (inferred).
+- Assignment refusals: 0 in the T08 and T09 replays. On the final pages only the T08 S2 → S1 merge holds sightings the gate would refuse (+148.15 s off track, +157.08 s same instant, the 2 swapped boxes), the same merge the cleared part refuses. No untrusted live sighting of a gone subject lies more than 2 s from the target's main sightings.
+
+### Cost of the held part
+
+`[measured]`, the join-cost scenario, rounds of 7 interleaved with the baseline. Medians of the time inside the continuation judge per transaction:
+
+| Transaction | Baseline judge | Held, as reviewed | Held, after review fixes |
+| --- | --- | --- | --- |
+| Refinement, paths 1 and 2 | | 0.9 to 1.1 ms for 44 lookups | 0.9 to 1.2 ms for 44 lookups |
+| Mid-run, trusted camera | 63 to 70 ms | 64 to 73 ms | 67 to 71 ms (baseline 63 to 66 in the same rounds) |
+| Finishing, trusted camera | 82 to 98 ms | 91 to 101 ms | 90 to 98 ms (baseline 82 to 87 in the same rounds) |
+| Mid-run, untrusted camera | 61 to 72 ms | 38 to 44 ms | 63 to 68 ms (baseline 61 to 63) |
+| Finishing, untrusted camera | 81 to 103 ms | 63 to 70 ms | 88 ms (baseline 81 to 83) |
+
+Paired by round, the held part adds 4 to 7 ms to a mid-run judge and 5 to 11 ms to a finishing judge on a camera with trusted geometry; whole-transaction medians move by more than that between rounds on this host, so the upper end is at the budget rather than clearly inside it. The assignment check itself is 2 verdicts in a finishing transaction (under 0.1 ms); the rest is the reworked row and side handling of the judge. Tracking batches make no path 1 or 2 lookups.
+
+The untrusted camera lost the advantage of the reviewed version: a new untrusted live sighting again runs the wide inferred search (review fix 2), for live-only subjects. To keep that inside the budget, the trust flag is read only for sightings without a tracking key (`case when ... not like '%:tracking:%'`): a plain `json_extract` of the flag on every row cost 4 to 12 ms more. The live-only lookup (`SUBJECT_NOT_LIVE_SQL`, one indexed lookup per candidate subject, remembered for the call) runs only when an untrusted live sighting is judged, or when a live place would decide a main sighting's match.
+
+`EPISODE_UNTRUSTED_LIVE_SQL` runs once per projection when the batch itself holds no untrusted live sighting. It reads every sighting of the episode without a tracking key, with one JSON read each, and stops at the first untrusted one: 1.1 to 1.4 ms per lookup at 5 000 rows, 7.3 ms at 20 000 rows with half of them untracked `[review]`. A tracking-heavy episode reads far fewer. It is not bounded to the judge's window: glimpse claims and settling judge stored sightings outside the batch's time span, so one window for the projection is not known in advance, and a lookup per judge call would cost more than this one.
+
+### Changes after the review of the held part
+
+1. A main sighting no longer takes a subject the main recording saw through that subject's untrusted live sighting: the fallback place applies only to live-only subjects. Store tests for the reviewer's two cases (a main subject carried 3 s by a live box; a glimpse and a track linked only through a live box) give 2 subjects; baseline and the reviewed version give 1.
+2. Path and rest inference are restored between a live sighting and a live-only subject, untrusted or not; the restriction stays for subjects the main recording saw. Store test: three untrusted live boxes of one walker continue to a fourth 3 s later (reviewed version: 2 subjects; baseline and now: 1).
+3. The motion fixture is unchanged from d10265cc; `test_refined_movement_can_connect_already_known_identity` gives each event one sighting instead.
+4. Store test for the Q11 guard where it decides: a tracked car labelled truck in the one frame at the live stamp. With the guard 3 subjects (1, 1 and 7 sightings, as the baseline); with only the clock check the live box joins the track (1 and 8).
+5. The I3 row, `docs/tracking.md` and this section state the live-against-live behaviour.
+6. Nits: a subject proposed by path 1, path 2 and path 4 for one sighting is judged and counted once (`judged` / `verdicts`; store test with the vetoed subject's own key); the comment on `ASSIGNMENT_REFUSALS` no longer says operator associations keep receiving their keys' sightings; the episode lookup's cost is recorded above.
 
 ## Slice 3 blockers
 
@@ -503,9 +588,10 @@ Regression tests through the store, one per failure class, each shown to fail be
 | A track that switches person after a gap, with each person's own track beside it. Asserts the bound: no join with either person's subject. | T08 wrong merge | 1a cleared (documents the limit) |
 | Locked and relabelled subjects are untouched by every automatic join. | I5 | 1a cleared, 3 |
 | A finished track's subject also holds a second track that was elsewhere; a subject the first track explains is not joined (V3 reached through path 8). | Review of the cleared part | 1a cleared |
-| A person tracked on the main recording, and a keyless live sighting with untrusted geometry elsewhere at the same stamp, where the person stood just before and after: 2 subjects. | Open question 11 | 1a cleared; must still pass after the held part |
-| A refinement key jumps to another place; a track of the first object follows. The subject must not hold two boxes at one instant. | T08 S1, T09 S2 | 1a held for a refinement sighting arriving second, 3 for a tracked sighting arriving second |
-| Live sighting first, then refinement, on a camera with untrusted geometry: subject count. | Review finding 1 | 1a held |
+| A person tracked on the main recording, and a keyless live sighting with untrusted geometry elsewhere at the same stamp, where the person stood just before and after: 2 subjects. | Open question 11 | 1a cleared; passes after the held part, also when the person's subject holds untrusted live sightings of its own there |
+| A refinement key jumps to another place; a track of the first object follows. The subject must not hold two boxes at one instant. | T08 S1, T09 S2 | 1a held for a refinement sighting arriving second (added, in a tracked frame and between two), 3 for a tracked sighting arriving second |
+| Live sighting first, then refinement, on a camera with untrusted geometry: subject count. | Review finding 1 | 1a held (added) |
+| An untrusted live sighting is not the place a demand track begins from (38.5 s), nor the place a subject is extended from by path, and it never makes a subject somewhere else. A vetoed candidate leaves the continuation to the other. | V4, path 4 veto order | 1a held (added) |
 | A lone live sighting at a doorway, and a demand-tracked person who entered there 38 s earlier. Trusted and untrusted variants. | T09 wrong merge | 1b |
 | A stationary subject tracked on demand, in one large batch and in small batches: subject count. | Review finding 4 | 1b |
 | One refinement key spans two cars seconds apart; each car then gets a track. Each car's sightings end on its own subject, and replay keeps them there. | T05 S4, T06 S4 | 3 |
@@ -526,7 +612,8 @@ Live validation after slices 1, 3 and 4 repeats the method of the build test on 
 ## Risks
 
 - False vetoes add duplicates. The 0.3 threshold of V3 has one correct sighting at 0.34 in the test data, so the margin is thin. The counters and the next live test decide whether it holds.
-- The clock rule removes a comparison that was invalid but sometimes protective (open question 11). If a path proposes a join between a person's subject and another person's untrusted live-only sighting, the join check no longer refuses it. No path at this commit proposes it in the 12 scenarios the code review ran `[review]`; the protection that remains is in path 4 and is itself due to change in the held part of slice 1a.
+- The clock rule removes a comparison that was invalid but sometimes protective (open question 11). If a path proposes a join between a person's subject and another person's untrusted live-only sighting, the join check no longer refuses it. No path at this commit proposes it in the 12 scenarios the code review ran `[review]`. With the held part, path 4 keeps comparing an untrusted live sighting with main sightings in its frame, and a main sighting stamped in the frame is in any case the nearest place there.
+- Held part: when an untrusted live sighting arrives first and a track's first sample comes within 2 s at its place, the two are joined, as option (a) of question 1 accepts; the track then follows its alias. A wrong attachment of this kind remains possible.
 - The repair replay omitted the neighbour and rival tests. The implemented rule keeps them and will move fewer sightings than 173.
 - Tracks are the anchors. A wrong track makes wrong moves that look justified. The effect is bounded as described, not removed.
 - The eligibility pin rests on a reading of `_scene_alert_enabled` and the entry rebuild, not on a test, and the code review found it incomplete (slice 3 blockers 1 and 2). Slice 3 must prove it with tests in both modes before any automatic move is enabled.

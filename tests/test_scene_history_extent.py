@@ -49,8 +49,9 @@ def test_simultaneous_identity_sightings_do_not_auto_connect(tmp_path):
 
 def test_refined_movement_can_connect_already_known_identity(tmp_path):
     store=EventStore(tmp_path)
-    first=event(store,observations=[sample(1000),sample(1001)])
-    second=event(store,at=1020,camera="drive",observations=[sample(1020),sample(1021)])
+    # One sighting each: the motion recorded below is the person's movement.
+    first=event(store,observations=[sample(1000)])
+    second=event(store,at=1020,camera="drive",observations=[sample(1020)])
     identity=[{"identity_id":3,"status":"confirmed"}]
     store.update_scene_identities(first["id"],identity)
     store.update_scene_identities(second["id"],identity)

@@ -178,6 +178,42 @@ def test_audit_marks_violations_that_rest_on_an_inexact_timestamp():
     assert report["inexact"] == 2
 
 
+# What a new sighting may join.
+
+def test_assignment_refuses_a_sighting_that_puts_the_subject_in_two_places():
+    subject = [sighting(5, 10, key="7:recorded:S")]
+    assert gate.assignment_verdict(sighting(5.005, 16), subject) == ""
+    assert gate.assignment_verdict(sighting(5.005, 17), subject) == gate.SAME_INSTANT
+    # Another frame, another camera, or the other clock: no instant to compare.
+    assert gate.assignment_verdict(sighting(5.02, 70), subject) == ""
+    assert gate.assignment_verdict(sighting(5, 70, camera="yard"), subject) == ""
+    assert gate.assignment_verdict(sighting(5, 70, source="live_fast_path", frame_geometry_trusted=False), subject) == ""
+
+
+@pytest.mark.parametrize("x,refusal", [(20, ""), (21, gate.OFF_TRACK)])
+def test_assignment_refuses_a_main_sighting_off_the_subjects_track(x, refusal):
+    subject = track([(0, 10), (1, 10)], subject="b")
+    assert gate.assignment_verdict(sighting(0.5, x), subject) == refusal
+    # The live clock may be a second off, and a sighting of the track's own key is the track.
+    assert gate.assignment_verdict(sighting(0.5, 70, source="live_fast_path"), subject) == ""
+    assert gate.assignment_verdict(sighting(0.5, 70, key=TRACK, source="tracking"), subject) == ""
+
+
+def test_an_untrusted_live_sighting_is_only_judged_against_main_sightings_in_its_frame():
+    untrusted = sighting(5, source="live_fast_path", frame_geometry_trusted=False).payload
+    trusted = sighting(5, source="live_discovery", frame_geometry_trusted=True).payload
+    main, unnamed = sighting(5).payload, sighting(5, source=None).payload
+    assert gate.untrusted_live(untrusted) and not gate.untrusted_live(trusted)
+    assert not gate.untrusted_live({**main, "frame_geometry_trusted": False})
+    # Its own clock, or one not named, as always.
+    for new, stored in ((main, main), (trusted, untrusted), (untrusted, trusted), (main, unnamed), (unnamed, trusted)):
+        assert gate.same_frame_evidence(new, stored)
+    # Across clocks only a main sighting against an untrusted live one says where that subject was.
+    assert gate.same_frame_evidence(untrusted, main)
+    for new, stored in ((trusted, main), (main, trusted), (main, untrusted)):
+        assert not gate.same_frame_evidence(new, stored)
+
+
 # Through the store.
 
 def observation(second, key="recorded:R", x=10, source="recorded_main", **extra):
@@ -223,7 +259,8 @@ def test_two_main_boxes_apart_at_one_instant_still_refuse_the_join(tmp_path):
     assert store.scene_association_counts() == {
         "joined": 0, "refused_locked_attempts": 0, "refused_locked_pairs": 0,
         "refused_same_instant_attempts": 2, "refused_same_instant_pairs": 1,
-        "refused_off_track_attempts": 0, "refused_off_track_pairs": 0, "refused_pair_resets": 0}
+        "refused_off_track_attempts": 0, "refused_off_track_pairs": 0, "refused_pair_resets": 0,
+        "refused_assignment_same_instant_attempts": 0, "refused_assignment_off_track_attempts": 0}
 
 
 def test_shared_frame_does_not_join_a_subject_that_is_off_the_track_elsewhere(tmp_path):
@@ -264,6 +301,189 @@ def test_untrusted_live_sighting_beside_a_tracked_person_stays_its_own_subject(t
     store.update_object_tracking(event["id"], {"state": "complete", "scene_observations": tracked_person})
     store.record_scene_observations(event["id"], [live])
     assert sorted(len(item["observations"]) for item in store.scene_incident(event_id=event["id"])["scene_objects"]) == [1, 8]
+
+
+def live(second, x=10, trusted=False, source="live_fast_path", **extra):
+    """A keyless live-check sighting on the live stream's clock."""
+    item = observation(second, None, x, source, frame_geometry_trusted=trusted, **extra)
+    del item["scene_track_key"], item["recording_path"]
+    return item
+
+
+def subject_sizes(store, event):
+    return sorted(len(item["observations"]) for item in store.scene_incident(event_id=event["id"])["scene_objects"])
+
+
+@pytest.mark.parametrize("jump,refusal", [(2, "same_instant"), (1.25, "off_track")])
+def test_a_refinement_key_that_jumps_away_from_the_track_does_not_take_the_track_subject(tmp_path, jump, refusal):
+    # The key's first sighting is on the track; its next one is where the
+    # track was not, in a tracked frame or between two tracked frames. It is
+    # judged as if it had no key, and replay leaves it there.
+    store = EventStore(tmp_path)
+    event = add(store, [observation(-30, "recorded:seed", 80)])
+    store.record_scene_observations(event["id"], [observation(t / 2, "tracking:T", source="tracking") for t in range(7)])
+    refinement = [observation(0.25, "recorded:R"), observation(jump, "recorded:R", 70)]
+    store.record_scene_observations(event["id"], refinement)
+    current = store.scene_incident(event_id=event["id"])
+    assert subject_sizes(store, event) == [1, 1, 8]
+    report = store.scene_subject_audit(current["id"])
+    assert report["same_instant"] == [] and report["off_track"] == []
+    assert store.scene_association_counts()[f"refused_assignment_{refusal}_attempts"] == 1
+    # The alias stays with the subject that holds the key's first sighting.
+    with store._connect() as conn:
+        track_subject = conn.execute("select object_id from scene_track_aliases where track_key like '%tracking:T'").fetchone()[0]
+    assert subject_of(store, "recorded:R") == track_subject
+    store.record_scene_observations(event["id"], refinement)
+    assert subject_sizes(store, event) == [1, 1, 8]
+    assert store.scene_subject_audit(current["id"])["same_instant"] == []
+
+
+@pytest.mark.parametrize("key", ["recorded:N", "recorded:B"])
+def test_a_vetoed_candidate_leaves_the_continuation_to_the_other(tmp_path, key):
+    # Two subjects were where the new sighting is; one of them holds a track
+    # that was elsewhere then. That one cannot take it, so it is not
+    # ambiguous between the two. With that subject's key, the alias and the
+    # continuation propose it twice; it is judged and counted once.
+    store = EventStore(tmp_path)
+    event = add(store, [observation(-300, "recorded:seed", 40)])
+    other = [sighting(0.3, key="7:recorded:A", subject="a"), sighting(0.8, key="7:recorded:A", subject="a")]
+    off = track([(0, 70), (1, 70)], subject="b") + [sighting(0.45, key="7:recorded:B", subject="b"),
+                                                     sighting(0.55, key="7:recorded:B", subject="b")]
+    with store._connect() as conn:
+        stored_subject(conn, event, other), stored_subject(conn, event, off)
+        conn.execute("insert into scene_track_aliases select episode_id,?,'b' from scene_objects where id='b'",
+                     (f"{event['id']}:recorded:B",))
+    store.record_scene_observations(event["id"], [observation(0.5, key)])
+    with store._connect() as conn:
+        assert conn.execute("select object_id from scene_observations where captured_epoch=?",
+                            (BASE + 0.5,)).fetchone()[0] == "a"
+    assert store.scene_association_counts()["refused_assignment_off_track_attempts"] == 1
+
+
+def test_untrusted_live_sighting_is_not_the_place_a_demand_track_begins_from(tmp_path):
+    # The live check saw someone at a doorway; a track stored on demand begins
+    # there 38.5 s earlier and walks off. The demand rule's 45 s of direct
+    # evidence (slice 1b) no longer reaches an untrusted live place.
+    store = EventStore(tmp_path)
+    event = add(store, [live(40, 10)])
+    walker = [observation(1.5 + t / 2, "tracking:T", 10 + 3 * t, source="tracking") for t in range(10)]
+    store.record_scene_observations(event["id"], walker, activity=False)
+    assert subject_sizes(store, event) == [1, 10]
+
+
+def test_untrusted_live_sighting_is_not_the_place_a_subject_is_extended_from(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(0, "recorded:A"), observation(1, "recorded:A")])
+    # Within the direct window it may attach to the subject seen there.
+    store.record_scene_observations(event["id"], [live(2, 14)])
+    assert subject_sizes(store, event) == [3]
+    # Carried on from the live box at the speed since the subject's last main
+    # sighting, it would be here 4 s later. The main recording says it stood still.
+    store.record_scene_observations(event["id"], [observation(6, "recorded:B", 30)])
+    assert subject_sizes(store, event) == [1, 3]
+
+
+def test_untrusted_live_sighting_never_hides_where_the_main_recording_saw_the_subject(tmp_path):
+    # Stamped on another clock and placed in a frame whose geometry is not
+    # known to match, a live box of the subject away from the new sighting
+    # does not make that subject somewhere else.
+    store = EventStore(tmp_path)
+    event = add(store, [observation(-300, "recorded:seed", 40)])
+    seen = [sighting(4.5, 70, key="7:recorded:A"), sighting(5.5, 70, key="7:recorded:A"),
+            sighting(5, 40, key="", source="live_fast_path", frame_geometry_trusted=False)]
+    with store._connect() as conn:
+        stored_subject(conn, event, seen)
+    store.record_scene_observations(event["id"], [observation(5, "recorded:B", 70)])
+    assert subject_of(store, "recorded:B") == "a"
+
+
+def test_untrusted_live_sighting_stays_out_of_a_person_who_also_has_live_sightings_there(tmp_path):
+    # The T08 shape: the person's subject holds untrusted live sightings of
+    # its own just before and after, where the new live box is; its main
+    # recording puts it elsewhere at that stamp. Two subjects, as before the
+    # continuation told the clocks apart. Both the main sighting in the frame
+    # (still compared with an untrusted live one) and the nearest place
+    # (that same sighting, stamped in the frame) say so.
+    store = EventStore(tmp_path)
+    event = add(store, [observation(-300, "recorded:seed", 10)])
+    person = track([(3, 70), (3.5, 70), (4, 70), (4.5, 70), (5, 40), (5.5, 70), (6, 70)])
+    person += [sighting(t, 70, key="", source="live_fast_path", frame_geometry_trusted=False) for t in (4.6, 5.4)]
+    with store._connect() as conn:
+        stored_subject(conn, event, person)
+    store.record_scene_observations(event["id"], [live(5, 70)])
+    assert subject_sizes(store, event) == [1, 1, 9]
+
+
+def test_untrusted_live_sighting_does_not_carry_a_main_subject_past_the_direct_window(tmp_path):
+    # The live box may attach to the subject the main recording saw 1.5 s
+    # earlier, but it is not that subject's place for a main sighting 1.5 s
+    # later: the main recording last saw the subject 3 s before that.
+    store = EventStore(tmp_path)
+    event = add(store, [observation(1, "recorded:A", 12)])
+    store.record_scene_observations(event["id"], [live(2.5, 12)])
+    assert subject_sizes(store, event) == [2]
+    store.record_scene_observations(event["id"], [observation(4, "recorded:B", 12)])
+    assert subject_sizes(store, event) == [1, 2]
+
+
+def test_untrusted_live_sighting_does_not_link_a_glimpse_to_a_track(tmp_path):
+    # A glimpse, a live box 1.8 s later, and a track starting 0.3 s after
+    # that, all in one place: the glimpse and the track meet only through
+    # the live box, so they stay two subjects.
+    store = EventStore(tmp_path)
+    event = add(store, [observation(8.2, "recorded:G", 10)])
+    store.record_scene_observations(event["id"], [live(10, 10)])
+    store.record_scene_observations(event["id"], [
+        observation(10.3 + t / 2, f"tracking:{event['id']}:run:1", 10, source="tracking") for t in range(6)])
+    subjects = store.scene_incident(event_id=event["id"])["scene_objects"]
+    assert len(subjects) == 2
+    assert not any({"recorded_main", "tracking"} <= {o["frame_source"] for o in item["observations"]}
+                   for item in subjects)
+
+
+def test_untrusted_live_sightings_of_one_object_follow_each_other_along_its_path(tmp_path):
+    # Live against live is one image space, whatever its geometry against
+    # the main recording: the live check's later box continues the object's
+    # path from its earlier ones, 3 s on.
+    store = EventStore(tmp_path)
+    event = add(store, [live(0, 10), live(0.5, 13), live(1, 16)])
+    assert subject_sizes(store, event) == [3]
+    store.record_scene_observations(event["id"], [live(4, 34)])
+    assert subject_sizes(store, event) == [4]
+
+
+def test_main_sighting_in_the_frame_keeps_an_untrusted_live_box_off_a_track_whose_class_flickers(tmp_path):
+    # In the one tracked frame at the live stamp the car is labelled a truck,
+    # elsewhere. Only the main sighting of that frame, read against the
+    # untrusted live box despite the clocks (same_frame_evidence), shows the
+    # car was not where the box is; the car's places before and after are.
+    store = EventStore(tmp_path)
+    event = add(store, [observation(-300, "recorded:seed", 10)])
+    key = f"tracking:{event['id']}:run:1"
+    car = [observation(second, key, x, source="tracking", label="car")
+           for second, x in ((3, 70), (3.5, 70), (4, 70), (4.5, 70), (5.5, 70), (6, 70))]
+    car.append(observation(5, key, 40, source="tracking", label="truck"))
+    store.record_scene_observations(event["id"], car)
+    store.record_scene_observations(event["id"], [live(5, 70, label="car")])
+    assert subject_sizes(store, event) == [1, 1, 7]
+
+
+def test_live_sightings_on_a_camera_with_untrusted_geometry_keep_todays_subject_count(tmp_path):
+    # Owner's decision (question 1, option a): an untrusted live sighting may
+    # attach by place within the direct window, in either arrival order. Two
+    # people, each seen first by the live check, then by refinement, then by
+    # the live check again: two subjects, each holding its live sightings.
+    store = EventStore(tmp_path)
+    event = add(store, [live(5, 10), live(5.3, 70)])
+    store.record_scene_observations(event["id"], [
+        observation(4.6, "recorded:A", 10), observation(5.1, "recorded:A", 11), observation(5.6, "recorded:A", 12),
+        observation(4.7, "recorded:B", 70), observation(5.2, "recorded:B", 70), observation(5.7, "recorded:B", 70)])
+    store.record_scene_observations(event["id"], [live(6.1, 13)])
+    store.record_scene_observations(event["id"], [live(6.4, 71, source="live_discovery")])
+    subjects = store.scene_incident(event_id=event["id"])["scene_objects"]
+    assert sorted(sorted(o["frame_source"] for o in item["observations"]) for item in subjects) == [
+        ["live_discovery", "live_fast_path", "recorded_main", "recorded_main", "recorded_main"],
+        ["live_fast_path", "live_fast_path", "recorded_main", "recorded_main", "recorded_main"]]
 
 
 def test_finished_track_does_not_take_a_subject_that_is_off_another_of_its_tracks(tmp_path):
@@ -393,7 +613,8 @@ def test_status_shows_only_the_allowlisted_join_counts():
     assert snapshot["scene_association"] == {
         "joined": 3, "refused_locked_attempts": 0, "refused_locked_pairs": None,
         "refused_same_instant_attempts": 7, "refused_same_instant_pairs": 2,
-        "refused_off_track_attempts": None, "refused_off_track_pairs": None, "refused_pair_resets": None}
+        "refused_off_track_attempts": None, "refused_off_track_pairs": None, "refused_pair_resets": None,
+        "refused_assignment_same_instant_attempts": None, "refused_assignment_off_track_attempts": None}
     assert _database_snapshot({}, None, object())["scene_association"] == {}
 
 
@@ -489,3 +710,17 @@ def test_writer_scan_finds_split_formatted_and_aliased_statements(tmp_path):
         ("rogue.py", "move"), ("rogue.py", "store"), ("rogue.py", "renamed"), ("rogue.py", "replaced")}
     assert _writers(tmp_path, ALIAS_WRITE) == {
         ("rogue.py", "<module>"), ("rogue.py", "replaced"), ("rogue.py", "repointed")}
+
+
+@pytest.mark.parametrize("activity", [True, False])
+def test_untrusted_live_is_not_inferred_onto_a_main_subject(tmp_path, activity):
+    """An untrusted live box joins a main subject only within the direct window (I3a)."""
+    store = EventStore(tmp_path)
+    event = add(store, [observation(-300, "recorded:seed", 80)])
+    # A main track that stood still at x=10 for 2 s, then ended.
+    store.record_scene_observations(
+        event["id"], [observation(t / 2, "tracking:T", 10, source="tracking") for t in range(5)])
+    # 4 s later an untrusted live box where it stood: rest (eager) or the 45 s
+    # demand window would otherwise take it into the track's subject.
+    store.record_scene_observations(event["id"], [live(6.0, 10)], activity=activity)
+    assert subject_sizes(store, event) == [1, 1, 5]
