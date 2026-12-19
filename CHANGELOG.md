@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Find similar stays on the incident page after Track.** A person or
+  vehicle in the incident snapshot keeps its **Find similar** button when
+  refinement or tracking later sees it more confidently. Previously the more
+  confident sighting replaced the snapshot box the search needs, so the button
+  disappeared. Someone seen only by tracking still has no snapshot box to
+  search with.
 - **One Trail on the incident page.** **Cross camera**, **Matches** and
   **Evidence images** are now a single **Trail** section in time order:
   sightings that may be the same subject before the incident, the incident's
