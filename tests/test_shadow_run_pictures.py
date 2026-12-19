@@ -295,3 +295,26 @@ def test_a_quiet_camera_releases_its_frames_by_age():
     assert any(summary.payload is not None for summary in cam.history)
     feed.engine.tick(T0 + 40)  # no further looks on this camera
     assert all(summary.payload is None for summary in cam.history)
+
+
+def test_a_failed_prune_never_writes_records_twice(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from survng.app.shadow_run.runtime import ShadowRuntime
+
+    manager = SimpleNamespace(database_dir=tmp_path, workers={}, detector=None, camera_fleet=None,
+                              state_events=None, events=None)
+    runtime = ShadowRuntime(manager, ShadowSettings(picture_max_bytes=1_000))
+    runtime.store.prune_pictures = Mock(side_effect=OSError("disk"))
+    runtime.engine.trigger("door", T0)
+    runtime.engine.records.append({
+        "type": "picture", "stretch_id": "s", "camera": "door", "slot": "first", "key": "first", "reason": "",
+        "t": T0, "seq": 1, "source": "live", "width": 1, "height": 1, "light": "colour", "detections": [],
+        "payload": b"j" * 5_000,
+    })
+    runtime._flush()  # the write succeeds; the prune after it fails
+    runtime._flush()
+    assert runtime.store.rows("select count(*) n from shadow_triggers")[0]["n"] == 1
+    assert runtime._unwritten == []
+    assert runtime.ledger.totals()["loop_error"]["failed"] >= 1  # counted (and retried on the next flush)

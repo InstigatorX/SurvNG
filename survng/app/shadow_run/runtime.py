@@ -689,9 +689,6 @@ class ShadowRuntime:
         self._unwritten = []
         try:
             self.store.write(records)
-            if self._picture_bytes_since_prune > self.settings.picture_max_bytes * PRUNE_AFTER_SHARE:
-                # Enforce the byte cap near write time, not only on the timer.
-                self._prune_pictures(time.time())
         except Exception:
             # Keep them for the next flush; past the bound, drop the oldest
             # and count them so a lost stretch never goes unnoticed.
@@ -703,6 +700,10 @@ class ShadowRuntime:
                         Path(dropped["path"]).unlink(missing_ok=True)  # never leave an orphan file
             self._unwritten = records[overflow:]
             raise
+        if self._picture_bytes_since_prune > self.settings.picture_max_bytes * PRUNE_AFTER_SHARE:
+            # Enforce the byte cap near write time, not only on the timer. Its
+            # own guard: a failed prune must never re-queue written records.
+            self._guard("pictures", lambda: self._prune_pictures(time.time()))
 
     def camera_facts(self) -> dict[str, Any]:
         sub_stream: dict[str, str] = {}
