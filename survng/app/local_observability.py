@@ -950,6 +950,7 @@ _RETENTION_FILE_FAILURE_REASONS = (
 _SHADOW_RUN_STAGES = (
     "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
+    "picture", "picture_bytes", "picture_prune",
 )
 _SHADOW_RUN_COUNTS = ("cameras", "open_stretches", "open_incidents", "open_gaps")
 _SHADOW_RUN_SUMMARY_COUNTS = (

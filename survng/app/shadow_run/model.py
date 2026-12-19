@@ -28,9 +28,12 @@ class Detection:
     zone: str | None = None
     reporting: bool = True
     zone_checked: bool = True
+    # 0..1, from the frame's pixels inside the box (runtime); 1.0 when unknown.
+    sharpness: float = 1.0
 
     def to_record(self) -> dict[str, Any]:
         return {
+            "sharpness": round(float(self.sharpness), 3),
             "label": self.label,
             "confidence": round(float(self.confidence), 4),
             "box": [round(value, 5) for value in self.box],
@@ -51,6 +54,7 @@ class Detection:
             zone=record.get("zone") or None,
             reporting=bool(record.get("reporting", True)),
             zone_checked=bool(record.get("zone_checked", True)),
+            sharpness=float(record.get("sharpness", 1.0)),
         )
 
 
@@ -78,6 +82,8 @@ class Look:
     late: bool = False
     crop: bool = False
     extra: dict[str, Any] = field(default_factory=dict, compare=False)
+    # The analysed frame, encoded, for a picture (runtime only; never stored).
+    payload: Any = field(default=None, compare=False, repr=False)
 
     def to_record(self) -> dict[str, Any]:
         return {

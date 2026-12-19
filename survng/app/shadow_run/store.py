@@ -134,18 +134,45 @@ class ShadowStore:
         except BaseException:
             self.ledger.restore(pending)
             raise
+        for record in records:
+            replaced = record.pop("_replaced_path", None)
+            if replaced:
+                Path(replaced).unlink(missing_ok=True)
 
     @staticmethod
     def _apply(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
         kind = record.get("type")
         if kind == "look":
             conn.execute(
-                "insert into shadow_looks values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "insert into shadow_looks (camera, t, seq, stream, status, outcome, source, width, height, light, "
+                "motion, late, crop, stretch_id, detections_json, role, present_json) "
+                "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (record["camera"], record["t"], record["seq"], record["stream"], record["status"],
                  record.get("outcome", ""), record["source"], record["width"], record["height"],
                  record["light"], int(record["motion"]), int(record["late"]), int(record["crop"]),
-                 record.get("stretch_id"), _json(record["detections"])),
+                 record.get("stretch_id"), _json(record["detections"]), record.get("role") or "",
+                 _json(record.get("present") or [])),
             )
+        elif kind == "picture":
+            old = conn.execute(
+                "select path from shadow_pictures where stretch_id=? and key=?", (record["stretch_id"], record["key"]),
+            ).fetchone()
+            if old is not None and not record.get("replace"):
+                return  # written once; only Last (and an overwritten Middle) is replaced
+            conn.execute(
+                "insert into shadow_pictures (stretch_id, camera, slot, key, reason, t, seq, source, width, height, "
+                "light, detections_json, path, bytes, written_t) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "on conflict(stretch_id, key) do update set slot=excluded.slot, reason=excluded.reason, "
+                "t=excluded.t, seq=excluded.seq, source=excluded.source, width=excluded.width, "
+                "height=excluded.height, light=excluded.light, detections_json=excluded.detections_json, "
+                "path=excluded.path, bytes=excluded.bytes, written_t=excluded.written_t",
+                (record["stretch_id"], record["camera"], record["slot"], record["key"], record.get("reason") or "",
+                 record["t"], record["seq"], record.get("source") or "", int(record.get("width") or 0),
+                 int(record.get("height") or 0), record.get("light") or "", _json(record.get("detections") or []),
+                 record.get("path"), int(record.get("bytes") or 0), time.time()),
+            )
+            if old is not None and old[0] and old[0] != record.get("path"):
+                record["_replaced_path"] = old[0]
         elif kind == "trigger":
             conn.execute("insert into shadow_triggers values (?,?,?,?)",
                          (record["camera"], record["t"], record.get("source") or "", int(bool(record.get("absorbed")))))
@@ -228,6 +255,42 @@ class ShadowStore:
                 conn.execute(f"delete from {table} where {column} < ?", (before_t,))
             conn.execute("delete from shadow_ledger where hour < ?", (int(before_t // 3600),))
         self._write(apply)
+
+    def prune_pictures(self, before_t: float, max_bytes: int) -> tuple[int, int]:
+        """Delete pictures older than ``before_t``, then the oldest beyond ``max_bytes``."""
+        def apply(conn: sqlite3.Connection) -> list[str]:
+            doomed = [row[0] for row in conn.execute("select path from shadow_pictures where t < ?", (before_t,))]
+            conn.execute("delete from shadow_pictures where t < ?", (before_t,))
+            total = conn.execute("select coalesce(sum(bytes), 0) from shadow_pictures").fetchone()[0]
+            if total > max_bytes:
+                for row_id, path, size in conn.execute("select id, path, bytes from shadow_pictures order by t").fetchall():
+                    if total <= max_bytes:
+                        break
+                    conn.execute("delete from shadow_pictures where id=?", (row_id,))
+                    doomed.append(path)
+                    total -= size
+            return [path for path in doomed if path]
+
+        paths = self._write(apply)
+        freed = 0
+        for path in paths:
+            try:
+                freed += Path(path).stat().st_size
+                Path(path).unlink()
+            except OSError:
+                pass
+        return len(paths), freed
+
+    def picture(self, picture_id: int) -> sqlite3.Row | None:
+        rows = self.rows("select * from shadow_pictures where id=?", (int(picture_id),))
+        return rows[0] if rows else None
+
+    def set_verdict(self, pair_key: str, verdict: str, note: str) -> None:
+        self._write(lambda conn: conn.execute(
+            "insert into shadow_verdicts values (?,?,?,?) on conflict(pair_key) do update set "
+            "verdict=excluded.verdict, note=excluded.note, updated_t=excluded.updated_t",
+            (pair_key, verdict, note, time.time()),
+        ))
 
     def save_report(self, day: str, report: dict[str, Any]) -> None:
         self._write(lambda conn: conn.execute(

@@ -123,6 +123,8 @@ def build_report(
         (int(start // 3600), int(end // 3600) + 1),
     )
     windows = q("select count(*) n from shadow_windows where t>=? and t<?", (start, end))
+    pictures = q("select count(*) n, coalesce(sum(bytes), 0) b from shadow_pictures where t>=? and t<?", (start, end))
+    pictures_total = q("select count(*) n, coalesce(sum(bytes), 0) b from shadow_pictures")
 
     report: dict[str, Any] = {
         "day": day.isoformat(),
@@ -176,6 +178,12 @@ def build_report(
             for r in ledger
         },
         "cameras": camera_facts or {},
+        "pictures": {
+            "written": pictures[0]["n"] if pictures else 0,
+            "bytes": pictures[0]["b"] if pictures else 0,
+            "kept_total": pictures_total[0]["n"] if pictures_total else 0,
+            "kept_bytes": pictures_total[0]["b"] if pictures_total else 0,
+        },
     }
     report["comparison"] = compare(real, normal, settings.recall_slack_s)
     return report
@@ -256,6 +264,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Movement: {r['movement']['recorded']} rows ({r['movement']['share']:.0%} of stretches).",
         f"- Would-be sounds by camera: {r['would_be_sounds']['by_camera']}.",
         f"- Busiest camera-hour: {r['busiest_camera_hour']}.",
+        f"- Pictures: {r['pictures']['written']} written ({r['pictures']['bytes']} bytes); "
+        f"{r['pictures']['kept_total']} kept in all ({r['pictures']['kept_bytes']} bytes).",
         "",
     ]
     if r["could_not_look"]:

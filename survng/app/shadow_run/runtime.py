@@ -18,6 +18,7 @@ on a small pool so a slow admission never blocks the other cameras.
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import threading
 import time
@@ -25,6 +26,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
+import cv2
 import numpy as np
 
 from ..detector import detection_failure
@@ -62,6 +64,7 @@ REPORT_AFTER_MIDNIGHT_S = 300.0
 STAGES = (
     "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
+    "picture", "picture_bytes", "picture_prune",
 )
 
 
@@ -112,6 +115,7 @@ class ShadowRuntime:
         self.ledger = Ledger()
         self.store = ShadowStore(manager.database_dir, self.ledger)
         self.report_dir = manager.database_dir / "shadow-run-reports"
+        self.picture_dir = manager.database_dir / "shadow-run-pictures"
         self.engine = ShadowEngine(self.settings)
         self.planner = LookPlanner(self.settings)
         self._log = _RateLimitedLog()
@@ -401,10 +405,15 @@ class ShadowRuntime:
                     extra = [d for d in extra if self.settings.kind_of(d.label)]
                     crop_hit = bool(extra)
                     detections.extend(extra)
+        payload = None
+        if status == LOOK_OK and self.settings.pictures_enabled:
+            detections = [_with_sharpness(d, image, self.settings.sharpness_ref) for d in detections]
+            payload = _encode_picture(image, self.settings.picture_long_edge, self.settings.picture_jpeg_quality)
         look = Look(
             camera=job.camera, t=job.t, seq=job.seq, stream=job.stream, status=status, source=job.source,
             width=width, height=height, light=frame_light(image), detections=tuple(detections),
             motion=motion, late=(time.time() - job.t) > self.settings.late_after_s, crop=crop,
+            payload=payload,
         )
         return look, crop_hit
 
@@ -556,8 +565,36 @@ class ShadowRuntime:
         self.engine.gap_end(camera, end)
 
     # --------------------------------------------------------- persistence
+    def _write_pictures(self, records: list[dict[str, Any]]) -> None:
+        """Write each chosen picture's file (atomic rename); records keep only the path."""
+        for record in records:
+            if record.get("type") != "picture" or "payload" not in record:
+                continue
+            payload = record.pop("payload")
+            if not isinstance(payload, (bytes, bytearray)):
+                continue
+            started = time.monotonic()
+            day = datetime.fromtimestamp(float(record["t"])).strftime("%Y-%m-%d")
+            folder = self.picture_dir / day
+            name = f"{_safe(record['stretch_id'])}-{record['key']}-{int(record['seq'])}.jpg"
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                tmp = folder / f".{name}.tmp"
+                tmp.write_bytes(payload)
+                os.replace(tmp, folder / name)
+            except OSError as error:
+                self.ledger.add("picture", count=0, failed=1)
+                self._log("picture", "shadow picture not written: %s", type(error).__name__)
+                continue
+            record["path"] = str(folder / name)
+            record["bytes"] = len(payload)
+            self.ledger.add("picture", t=float(record["t"]), seconds=time.monotonic() - started)
+            self.ledger.add("picture_bytes", t=float(record["t"]), count=len(payload))
+
     def _flush(self) -> None:
-        records = self._unwritten + self.engine.drain()
+        fresh = self.engine.drain()
+        self._write_pictures(fresh)
+        records = self._unwritten + fresh
         self._unwritten = []
         try:
             self.store.write(records)
@@ -604,6 +641,12 @@ class ShadowRuntime:
             return
         self.write_report(yesterday)
         self.store.prune(now - self.settings.store_keep_days * 86400)
+        removed, freed = self.store.prune_pictures(
+            now - self.settings.picture_keep_days * 86400, self.settings.picture_max_bytes,
+        )
+        self.ledger.add("picture_prune", count=removed, seconds=0.0)
+        if freed:
+            self.ledger.add("picture_bytes", count=-freed)
 
     def write_report(self, day: date) -> dict[str, Any]:
         started = time.monotonic()
@@ -651,6 +694,38 @@ class ShadowRuntime:
                 "last_report_day": self._last_report_day or "",
                 "last_error": self._last_error,
             }
+
+
+def _safe(value: Any) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(value))[:120]
+
+
+def _encode_picture(image: np.ndarray, long_edge: int, quality: int) -> bytes | None:
+    """The analysed frame as a JPEG, long edge at most ``long_edge``; no boxes burned in."""
+    height, width = image.shape[:2]
+    scale = min(1.0, float(long_edge) / max(1, max(width, height)))
+    frame = image
+    if scale < 1.0:
+        frame = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))), interpolation=cv2.INTER_AREA)
+    ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    return encoded.tobytes() if ok else None
+
+
+def _with_sharpness(det: Detection, image: np.ndarray, reference: float) -> Detection:
+    """Sharpness 0..1 from the Laplacian variance of the box crop."""
+    height, width = image.shape[:2]
+    x1, y1, x2, y2 = det.box
+    crop = image[int(y1 * height):max(int(y1 * height) + 1, int(y2 * height)),
+                 int(x1 * width):max(int(x1 * width) + 1, int(x2 * width))]
+    if crop.size == 0:
+        return det
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    if max(gray.shape) > 160:
+        factor = 160.0 / max(gray.shape)
+        gray = cv2.resize(gray, (max(1, int(gray.shape[1] * factor)), max(1, int(gray.shape[0] * factor))))
+    variance = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    sharpness = max(0.05, min(1.0, variance / max(1.0, reference)))
+    return Detection(det.label, det.confidence, det.box, det.zone, det.reporting, det.zone_checked, sharpness)
 
 
 def _epoch(value: Any) -> float:
