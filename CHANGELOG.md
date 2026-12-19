@@ -11,6 +11,12 @@
   best cover selection moved to **Object Detection**, and appearance
   fingerprints for untracked incidents moved to **Smart Search**. No setting
   changed what it does or its name in the configuration.
+- **Nightly database cleanup no longer holds up incidents.** It deleted in
+  fixed batches that could hold the database writer for over 1.5 seconds,
+  13 times in one run, delaying incidents arriving meanwhile. Batches now
+  shrink while they hold the writer longer than 250 ms and grow back when
+  quick, and the cleanup waits after each batch as long as it held the
+  writer, up to half a second.
 - **Queued face name syncs are noticed right after boot.** The face capture
   pass skipped its first check for queued name syncs when the machine had been
   up for less than a minute.
