@@ -1148,6 +1148,7 @@ class CameraWorker:
                     frame.image,
                     frame.captured_at_epoch,
                     source="live",
+                    sequence=frame.sequence,
                 )
                 detector_config = self.motion_object_detector.detector.config
                 discovery_interval = detector_config.scene_discovery_interval_seconds
@@ -1285,8 +1286,12 @@ class CameraWorker:
         captured_at: float,
         *,
         source: str = "main",
+        sequence: int | None = None,
     ) -> None:
-        self.tracking_frames.remember(frame, captured_at, source=source)
+        if sequence is None:
+            self.tracking_frames.remember(frame, captured_at, source=source)
+        else:
+            self.tracking_frames.remember(frame, captured_at, source=source, sequence=sequence)
 
     def _recorded_tracking_frames(
         self,

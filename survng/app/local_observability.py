@@ -945,6 +945,73 @@ _RETENTION_FILE_FAILURE_REASONS = (
 )
 
 
+# Mirrors ``shadow_run.runtime.STAGES``; kept local so the status client does
+# not import the shadow run.
+_SHADOW_RUN_STAGES = (
+    "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
+    "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
+    "trigger_lost", "trigger_queue_full",
+)
+_SHADOW_RUN_COUNTS = ("cameras", "open_stretches", "open_incidents", "open_gaps")
+_SHADOW_RUN_SUMMARY_COUNTS = (
+    "triggers", "looks_run", "looks_shed", "looks_repeated", "stretches", "follow_ons", "incidents",
+    "would_be_sounds", "would_be_ai_calls", "movement_unrecorded", "departures_reappeared",
+)
+
+
+def _shadow_run_summary(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    day = str(raw.get("day") or "")
+    result: dict[str, Any] = {
+        "day": day if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) else None,
+        **{name: int(_number(raw.get(name))) for name in _SHADOW_RUN_SUMMARY_COUNTS},
+        "movement_share": round(min(1.0, max(0.0, _number(raw.get("movement_share")))), 3),
+    }
+    for name in ("real_incidents", "real_incidents_missed"):
+        value = raw.get(name)
+        result[name] = None if value is None else int(_number(value))
+    built = str(raw.get("built_at") or "")
+    # When the digest was built (it is refreshed, not live): ISO time or None.
+    result["built_at"] = built if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}([+-]\d{2}:\d{2}|Z)?", built) else None
+    return result
+
+
+def _shadow_run_snapshot(config: Any, service: Any) -> dict[str, Any]:
+    """Shadow run ledger and daily summary; ``enabled`` alone when it is off."""
+    configured = bool(getattr(getattr(config, "shadow_run", None), "enabled", False))
+    status_source = getattr(service, "status", None)
+    if not callable(status_source):
+        return {"enabled": configured, "running": False}
+    try:
+        raw = status_source()
+    except Exception as error:
+        LOGGER.debug("shadow run status unavailable (%s)", type(error).__name__)
+        return {"enabled": configured, "running": False}
+    if not isinstance(raw, dict):
+        return {"enabled": configured, "running": False}
+    ledger = raw.get("ledger") if isinstance(raw.get("ledger"), dict) else {}
+    device = raw.get("device")
+    day = str(raw.get("last_report_day") or "")
+    snapshot: dict[str, Any] = {
+        "enabled": configured,
+        "running": bool(raw.get("running")),
+        "device": device if device in {"cpu", "gpu"} else None,
+        **{name: int(_number(raw.get(name))) for name in _SHADOW_RUN_COUNTS},
+        "ledger": {
+            stage: _numeric_fields(ledger.get(stage), ("count", "seconds", "shed", "failed"))
+            for stage in _SHADOW_RUN_STAGES
+            if isinstance(ledger.get(stage), dict)
+        },
+        "today": _shadow_run_summary(raw.get("today")),
+        "last_report": _shadow_run_summary(raw.get("last_report")),
+        "last_report_day": day if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) else None,
+    }
+    if raw.get("last_error"):
+        snapshot["last_error"] = _motion_identifier(raw.get("last_error")) or "error"
+    return snapshot
+
+
 def _retention_run_at(value: object) -> str | None:
     """The configured ``HH:MM`` run time, or None for anything else."""
     text = str(value or "")
@@ -1141,6 +1208,7 @@ def build_runtime_status(
         "database_retention": _database_retention_snapshot(
             getattr(manager, "database_retention", None)
         ),
+        "shadow_run": _shadow_run_snapshot(config, getattr(manager, "shadow_run", None)),
         "speech": _speech_snapshot(raw_speech),
         "databases": databases,
         "cameras": cameras,

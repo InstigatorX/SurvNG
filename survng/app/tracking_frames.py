@@ -81,6 +81,9 @@ class CameraFrameTimeline:
         # Main-stream history (existing callers/tests use ``frames``).
         self.frames: deque[tuple[float, np.ndarray]] = deque(maxlen=size)
         self.live_frames: deque[tuple[float, np.ndarray]] = deque(maxlen=size)
+        # Capture sequence per retained live sample, keyed by its epoch. Kept
+        # beside ``live_frames`` so that tuple shape and its readers are unchanged.
+        self._live_sequences: dict[float, int] = {}
         self._last_main_sample_epoch = 0.0
         self._last_live_sample_epoch = 0.0
         self._boundaries: deque[_TimelineBoundary] = deque(maxlen=16)
@@ -124,6 +127,7 @@ class CameraFrameTimeline:
                 # an already-running session can finish truthfully at it.
                 if source is None:
                     self.live_frames.clear()
+                    self._live_sequences.clear()
                 self._last_live_sample_epoch = 0.0
                 self._boundaries.append(
                     _TimelineBoundary(boundary_at, reason, "live")
@@ -136,8 +140,32 @@ class CameraFrameTimeline:
             self._live_generation += 1
             self.frames = deque(self.frames, maxlen=size)
             self.live_frames = deque(self.live_frames, maxlen=size)
+            retained = {epoch for epoch, _frame in self.live_frames}
+            self._live_sequences = {
+                epoch: seq for epoch, seq in self._live_sequences.items() if epoch in retained
+            }
             self._last_main_sample_epoch = 0.0
             self._last_live_sample_epoch = 0.0
+
+    def live_frame_near(
+        self, epoch: float, max_delta: float,
+    ) -> tuple[float, np.ndarray, int | None] | None:
+        """Read-only: the retained live sample nearest ``epoch``.
+
+        Returns ``(captured_at, frame, capture_sequence)`` or None when no
+        sample lies within ``max_delta`` seconds. The frame is the stored
+        (at most 640 px wide) sample and must not be modified.
+        """
+        with self._lock:
+            best: tuple[float, np.ndarray] | None = None
+            for captured_at, frame in self.live_frames:
+                if abs(captured_at - epoch) <= max_delta and (
+                    best is None or abs(captured_at - epoch) < abs(best[0] - epoch)
+                ):
+                    best = (captured_at, frame)
+            if best is None:
+                return None
+            return best[0], best[1], self._live_sequences.get(best[0])
 
     def latest(
         self,
@@ -165,6 +193,7 @@ class CameraFrameTimeline:
         captured_at: float,
         *,
         source: str = "main",
+        sequence: int | None = None,
     ) -> None:
         """Retain a timestamped sample for open-segment catch-up bridging.
 
@@ -204,6 +233,13 @@ class CameraFrameTimeline:
                 ):
                     return
                 self.live_frames.append((captured_at, stored))
+                if sequence is not None:
+                    self._live_sequences[captured_at] = int(sequence)
+                    if len(self._live_sequences) > 2 * (self.live_frames.maxlen or 1):
+                        retained = {epoch for epoch, _frame in self.live_frames}
+                        self._live_sequences = {
+                            epoch: seq for epoch, seq in self._live_sequences.items() if epoch in retained
+                        }
             else:
                 if (
                     generation != self._main_generation
