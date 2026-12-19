@@ -468,6 +468,21 @@ def test_main_sighting_in_the_frame_keeps_an_untrusted_live_box_off_a_track_whos
     assert subject_sizes(store, event) == [1, 1, 7]
 
 
+@pytest.mark.parametrize("activity", [True, False])
+def test_untrusted_live_boxes_chained_less_than_two_seconds_apart_do_not_lengthen_a_main_subject(tmp_path, activity):
+    # Owner's decision: the 2 s window caps the subject's span too. The first
+    # live box is 1.9 s from a main sighting and attaches; the later ones are
+    # only near each other, so they make a subject of their own.
+    store = EventStore(tmp_path)
+    event = add(store, [observation(0, "recorded:A", 10), observation(0.5, "recorded:A", 10)])
+    for second, x in ((2.4, 11), (4.3, 12), (6.2, 13), (8.1, 14)):
+        store.record_scene_observations(event["id"], [live(second, x)], activity=activity)
+    subjects = store.scene_incident(event_id=event["id"])["scene_objects"]
+    assert sorted(sorted(o["frame_source"] for o in item["observations"]) for item in subjects) == [
+        ["live_fast_path", "live_fast_path", "live_fast_path"],
+        ["live_fast_path", "recorded_main", "recorded_main"]]
+
+
 def test_live_sightings_on_a_camera_with_untrusted_geometry_keep_todays_subject_count(tmp_path):
     # Owner's decision (question 1, option a): an untrusted live sighting may
     # attach by place within the direct window, in either arrival order. Two

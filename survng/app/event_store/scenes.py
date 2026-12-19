@@ -1112,7 +1112,9 @@ class EventStoreSceneMixin:
         new main-recording sighting it is a place only of a live-only subject
         (the live check saw the object first) with no other place in the
         window. A new untrusted live sighting is matched to such a subject by
-        direct evidence only. Between a live sighting and a live-only subject
+        direct evidence only, and only within the direct window of one of its
+        sightings not on the live clock: its other live sightings do not
+        lengthen it. Between a live sighting and a live-only subject
         everything is in the live stream's own frame, and nothing is
         restricted. A subject the new sighting cannot join
         (``assignment_verdict``, read on ``camera`` with the sighting's
@@ -1242,6 +1244,12 @@ class EventStoreSceneMixin:
                 # An untrusted live sighting reaches a subject the main
                 # recording saw only by direct evidence.
                 direct_only = untrusted_item and not live_only(object_id)
+                if direct_only and not any(
+                        abs(row["captured_epoch"] - captured) <= SUBJECT_DIRECT_SECONDS
+                        and clock_class(payload(row)) != "live" for row in seen):
+                    # Only next to where the main recording saw it: a chain of
+                    # live boxes never carries that subject further.
+                    continue
                 near, bracketed, spots = direct_evidence(sides_of(seen) if live_item and doubtful else inferable_sides,
                                                          SUBJECT_DIRECT_SECONDS if direct_only else direct)
                 if not near and not live_item and doubtful:
