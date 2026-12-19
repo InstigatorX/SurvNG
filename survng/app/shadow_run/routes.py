@@ -151,23 +151,30 @@ def _picture_payload(row: Any) -> dict[str, Any]:
     }
 
 
-def picture_rank(picture: dict[str, Any]) -> tuple[int, float]:
-    """Cover choice: best person, then animal, then vehicle (in zone, not at a spot)."""
+def picture_rank(picture: dict[str, Any], strong: float = 0.45, floor: float = 0.25) -> tuple[int, int, float]:
+    """Cover choice: strong detections first, then person, animal, vehicle (in zone, not at a spot).
+
+    A faint person must not outrank a clearly seen vehicle.
+    """
     if picture["slot"] in ("before", "after"):
-        return (0, 0.0)
-    best = (0, 0.0)
+        return (0, 0, 0.0)
+    best = (0, 0, 0.0)
     for det in picture["detections"]:
-        if det.get("at_spot") or not det.get("in_zone", True) or float(det.get("confidence") or 0) < 0.25:
+        confidence = float(det.get("confidence") or 0)
+        if det.get("at_spot") or not det.get("in_zone", True) or confidence < floor:
             continue
         box = det.get("box") or [0, 0, 0, 0]
         area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
-        best = max(best, (KIND_RANK.get(det.get("kind"), 0), float(det.get("confidence") or 0) * min(area, 0.1)))
+        best = max(best, (int(confidence >= strong), KIND_RANK.get(det.get("kind"), 0), confidence * min(area, 0.1)))
     return best
 
 
-def cover_picture(pictures: list[dict[str, Any]]) -> dict[str, Any] | None:
-    ranked = [p for p in pictures if p["available"] and picture_rank(p) > (0, 0.0)]
-    return max(ranked, key=picture_rank) if ranked else None
+def cover_picture(pictures: list[dict[str, Any]], strong: float = 0.45, floor: float = 0.25) -> dict[str, Any] | None:
+    def rank(picture: dict[str, Any]) -> tuple[int, int, float]:
+        return picture_rank(picture, strong, floor)
+
+    ranked = [p for p in pictures if p["available"] and rank(p) > (0, 0, 0.0)]
+    return max(ranked, key=rank) if ranked else None
 
 
 def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
@@ -199,7 +206,10 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
         rows = store.rows(f"select * from shadow_pictures where stretch_id in ({marks}) order by t", tuple(stretch_ids))
         return [_picture_payload(row) for row in rows]
 
-    def incident_cards(store, stretches: list[dict[str, Any]], names: dict[str, str]) -> dict[str, dict[str, Any]]:
+    def incident_cards(store, stretches: list[dict[str, Any]], names: dict[str, str],
+                       settings: Any = None) -> dict[str, dict[str, Any]]:
+        strong = float(getattr(settings, "strong_confidence", 0.45))
+        floor = float(getattr(settings, "floor_confidence", 0.25))
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for stretch in stretches:
             if stretch["incident_id"] and not stretch["movement"]:
@@ -229,7 +239,7 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
                 status = "incomplete"
             else:
                 status = ""
-            cover = cover_picture([p for s in members for p in by_stretch.get(s["id"], [])])
+            cover = cover_picture([p for s in members for p in by_stretch.get(s["id"], [])], strong, floor)
             cards[incident_id] = {
                 "id": incident_id,
                 "start": members[0]["opened_t"],
@@ -298,7 +308,7 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
             "end": end,
             "cameras": [{"id": camera, "name": names.get(camera, camera)} for camera in cameras],
             "stretches": stretches,
-            "incidents": list(incident_cards(store, stretches, names).values()),
+            "incidents": list(incident_cards(store, stretches, names, active.settings).values()),
             "sounds": sounds,
             "parked": parked_bands(store, start, end),
             "gaps": gaps,
@@ -329,7 +339,7 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
         real_or_none = read_real_incidents(main_db, start, end)
         real = real_or_none or []
         pairs = pair_incidents(real, shadow_rows, active.settings)
-        cards = incident_cards(store, stretches, names)
+        cards = incident_cards(store, stretches, names, active.settings)
         attach_verdicts(pairs, store.verdicts())
         for pair in pairs:
             for side in pair["shadow"]:
@@ -407,7 +417,7 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
         return {
             "incident": {"id": rows[0]["id"], "start": rows[0]["start_t"], "closed": rows[0]["closed_t"],
                          "cameras": _loads(rows[0]["cameras_json"], [])},
-            "card": incident_cards(store, stretches, names).get(incident_id),
+            "card": incident_cards(store, stretches, names, active.settings).get(incident_id),
             "stretches": stretches,
             "sounds": sounds,
             "pictures": pictures_for(store, [s["id"] for s in stretches]),

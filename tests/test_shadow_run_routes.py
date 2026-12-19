@@ -182,6 +182,48 @@ def test_cover_ignores_faint_and_parked_boxes():
     assert cover_picture([faint_person, vehicle, parked])["id"] == 2
 
 
+def test_a_faint_person_never_outranks_a_clearly_seen_vehicle_for_the_cover():
+    from survng.app.shadow_run.routes import cover_picture
+
+    weak_person = {"id": 1, "slot": "middle", "available": True,
+                   "detections": [{"kind": "person", "confidence": 0.32, "box": [0.02, 0.62, 0.10, 0.92], "in_zone": True}]}
+    strong_vehicle = {"id": 2, "slot": "first", "available": True,
+                      "detections": [{"kind": "vehicle", "confidence": 0.97, "box": [0.1, 0.5, 0.4, 0.85], "in_zone": True}]}
+    strong_person = {"id": 3, "slot": "middle", "available": True,
+                     "detections": [{"kind": "person", "confidence": 0.8, "box": [0.5, 0.3, 0.6, 0.8], "in_zone": True}]}
+    assert cover_picture([weak_person, strong_vehicle])["id"] == 2
+    assert cover_picture([weak_person, strong_vehicle, strong_person])["id"] == 3  # then person first
+
+
+def test_gate_case_cover_shows_the_vehicle(tmp_path):
+    # The owner's Gate case: a car at 97% gone in seconds, then a faint person
+    # at a bush on and off. The cover is the car, not the empty driveway.
+    from tests.test_shadow_run_rules import Feed, _gate_case
+
+    feed = Feed()
+    _gate_case(feed)
+    records = feed.engine.drain()
+    for record in records:
+        if record["type"] == "picture":
+            record["payload"] = b"\xff\xd8jpeg"
+    store = replay_into_store([], tmp_path, ShadowSettings(), synthetic_pictures=False)
+    from survng.app.shadow_run.store import write_picture_files
+    write_picture_files(records, tmp_path / "shadow-run-pictures")
+    store.write(records)
+    manager = SimpleNamespace(shadow_run=_Runtime(tmp_path, store), events=SimpleNamespace(db_path=None))
+    config = AppConfig.model_validate({"shadow_run": {"enabled": True}})
+    app = FastAPI()
+    app.include_router(create_shadow_run_router(ShadowRunRouteDependencies(
+        get_config=lambda: config, get_manager=lambda: manager, manager_lock=threading.RLock())))
+    client = TestClient(app)
+    incident_id = store.rows("select id from shadow_incidents")[0]["id"]
+    body = client.get(f"/api/shadow-run/incidents/{incident_id}").json()
+    card = body["card"]
+    assert [part["kinds"] for part in card["parts"]] == [["vehicle"]]
+    cover = next(p for p in body["pictures"] if p["id"] == card["cover_picture_id"])
+    assert any(d["kind"] == "vehicle" and d["confidence"] >= 0.9 for d in cover["detections"])
+
+
 def test_pairing_rules_split_and_only_shadow():
     s = ShadowSettings()
     pairs = pair_incidents(
