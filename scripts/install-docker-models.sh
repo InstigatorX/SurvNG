@@ -141,6 +141,44 @@ note_step_failure() {
   INSTALL_FAILURES=1
 }
 
+# Run one install step so that any failing command inside it fails the step.
+# Calling a function as `step || handler` makes bash ignore `set -e` for every
+# command inside it, so a failed export would fall through to its success log.
+# A subshell with errexit, run outside a conditional context, keeps -e active.
+run_step() {
+  local label="$1"
+  shift
+  local rc=0
+  set +e
+  ( set -e; "$@" )
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 0 ]]; then
+    note_step_failure "$label"
+  fi
+}
+
+# `docker run --user UID:GID` with a UID absent from the image's /etc/passwd
+# leaves HOME=/ so pip, Hugging Face (including its Xet transfer cache) and
+# torch try to write /.cache and fail with permission errors. Keep every tool
+# cache on the writable cache volume when HOME is unusable or in the container.
+configure_tool_caches() {
+  if [[ "$IN_CONTAINER" -eq 1 || -z "${HOME:-}" || "${HOME}" == "/" || ! -w "${HOME}" ]]; then
+    export HOME="$CACHE_DIR/home"
+    export XDG_CACHE_HOME="$CACHE_DIR/xdg-cache"
+    export XDG_CONFIG_HOME="$CACHE_DIR/xdg-config"
+    export PIP_CACHE_DIR="$CACHE_DIR/pip"
+    export TORCH_HOME="$CACHE_DIR/torch"
+    export YOLO_CONFIG_DIR="$CACHE_DIR/ultralytics"
+    export MPLCONFIGDIR="$CACHE_DIR/matplotlib"
+    mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$PIP_CACHE_DIR" \
+      "$TORCH_HOME" "$YOLO_CONFIG_DIR" "$MPLCONFIGDIR"
+  fi
+  # Hub downloads already use $CACHE_DIR/hf; keep Xet logs/chunks beside them.
+  export HF_HOME="${HF_HOME:-$CACHE_DIR/hf}"
+  mkdir -p "$HF_HOME"
+}
+
 run_installer_container() {
   need_cmd docker
   local models_host config_host cache_host
@@ -878,6 +916,7 @@ if [[ -z "$CACHE_DIR" ]]; then
 fi
 CACHE_DIR="$(absolute_path "$CACHE_DIR")"
 mkdir -p "$MODELS_DIR" "$CACHE_DIR"
+configure_tool_caches
 
 log "SurvNG Docker model installer"
 log "  models: $MODELS_DIR  (container /models)"
@@ -889,25 +928,25 @@ log "Person ReID is Apache-2.0. Vehicle ReID is MIT. These are not in GHCR."
 log "Attributions: docker/model-installer/THIRD_PARTY_MODELS.md"
 
 if [[ "$DO_DETECTOR" -eq 1 ]]; then
-  install_detector || note_step_failure "detector export"
+  run_step "detector export" install_detector
 fi
 if [[ "$DO_DEPTH" -eq 1 ]]; then
-  install_depth || note_step_failure "depth export"
+  run_step "depth export" install_depth
 fi
 if [[ "$DO_PERSON_REID" -eq 1 ]]; then
-  install_person_reid || note_step_failure "person ReID download"
+  run_step "person ReID download" install_person_reid
 fi
 if [[ "$DO_VEHICLE_REID" -eq 1 ]]; then
-  install_vehicle_reid || note_step_failure "vehicle ReID download"
+  run_step "vehicle ReID download" install_vehicle_reid
 fi
 if [[ "$DO_SEMANTIC" -eq 1 ]]; then
-  install_semantic || note_step_failure "MobileCLIP2-B export"
+  run_step "MobileCLIP2-B export" install_semantic
 fi
 if [[ "$DO_SPEECH" -eq 1 ]]; then
-  install_speech || note_step_failure "speech model install"
+  run_step "speech model install" install_speech
 fi
 
-ensure_models_readable || note_step_failure "model permission fix"
+run_step "model permission fix" ensure_models_readable
 
 if [[ "$WRITE_CONFIG" -eq 1 ]]; then
   if ! patch_config; then

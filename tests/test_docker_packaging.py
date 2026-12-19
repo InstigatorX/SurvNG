@@ -213,6 +213,69 @@ class DockerPackagingTest(unittest.TestCase):
         self.assertIn("quantize=16", text)
         self.assertNotIn("resolve_survng_root", text)
 
+    @staticmethod
+    def _installer_functions(*names: str) -> str:
+        """Extract top-level shell functions from the installer without running it."""
+        lines = (ROOT / "scripts" / "install-docker-models.sh").read_text(encoding="utf-8").splitlines()
+        chunks: list[str] = []
+        for name in names:
+            start = lines.index(f"{name}() {{")
+            end = lines.index("}", start)
+            chunks.append("\n".join(lines[start : end + 1]))
+        return "\n".join(chunks)
+
+    def test_install_step_failure_inside_function_is_reported(self) -> None:
+        # Regression: `install_semantic || note_step_failure` disabled set -e
+        # inside the step, so a failed export still logged success.
+        script = "\n".join(
+            [
+                "set -euo pipefail",
+                "INSTALL_FAILURES=0",
+                "err() { printf '%s\\n' \"$*\" >&2; }",
+                self._installer_functions("note_step_failure", "run_step"),
+                "failing_step() { false; echo 'step reported success'; }",
+                "passing_step() { echo 'passing step ran'; }",
+                'run_step "failing" failing_step',
+                'run_step "passing" passing_step',
+                'echo "failures=$INSTALL_FAILURES"',
+            ]
+        )
+        completed = subprocess.run(
+            ["bash", "-c", script], check=True, capture_output=True, text=True
+        )
+        self.assertNotIn("step reported success", completed.stdout)
+        self.assertIn("passing step ran", completed.stdout)
+        self.assertIn("failures=1", completed.stdout)
+        self.assertIn("FAILED: failing", completed.stderr)
+
+    def test_installer_keeps_tool_caches_off_unwritable_home(self) -> None:
+        # Regression: `docker run --user UID` leaves HOME=/ and pip/HF/Xet
+        # wrote to /.cache, failing the MobileCLIP2 download.
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            cache.mkdir()
+            script = "\n".join(
+                [
+                    "set -euo pipefail",
+                    f"CACHE_DIR={cache}",
+                    "IN_CONTAINER=1",
+                    "HOME=/",
+                    "unset HF_HOME",
+                    self._installer_functions("configure_tool_caches"),
+                    "configure_tool_caches",
+                    'printf "%s\\n" "$HOME" "$XDG_CACHE_HOME" "$PIP_CACHE_DIR" "$HF_HOME"',
+                ]
+            )
+            completed = subprocess.run(
+                ["bash", "-c", script], check=True, capture_output=True, text=True
+            )
+            paths = completed.stdout.split()
+            self.assertEqual(len(paths), 4)
+            for value in paths:
+                self.assertTrue(value.startswith(str(cache)), value)
+                self.assertTrue(Path(value).is_dir(), value)
+            self.assertEqual(paths[3], str(cache / "hf"))
+
     def test_install_docker_models_runs_with_packaged_config_tooling_without_repo_checkout(self) -> None:
         script = ROOT / "scripts" / "install-docker-models.sh"
         with tempfile.TemporaryDirectory() as tmp:
