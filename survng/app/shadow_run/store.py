@@ -128,11 +128,15 @@ class ShadowStore:
 
     # ----------------------------------------------------------- writes
     def _write(self, fn) -> Any:
-        """Run ``fn(conn)`` in one immediate transaction; measure lock wait and hold."""
+        """Run ``fn(conn)`` in one immediate transaction; measure lock wait and hold.
+
+        The lock wait counts every wait the writer really incurs: for the
+        in-process writer lock and for SQLite's write lock.
+        """
+        asked = time.monotonic()
         with self._lock:
             conn = self._connect()
             try:
-                asked = time.monotonic()
                 conn.execute("begin immediate")
                 got = time.monotonic()
                 try:
@@ -271,7 +275,7 @@ class ShadowStore:
         ))
 
     def load_state(self, key: str) -> Any:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute("select value from shadow_state where key=?", (key,)).fetchone()
         conn.close()
         return json.loads(row[0]) if row else None
@@ -346,7 +350,10 @@ class ShadowStore:
 
     # ------------------------------------------------------------ reads
     def rows(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
-        with self._lock, self._connect() as conn:
-            result = conn.execute(sql, params).fetchall()
-        conn.close()
-        return result
+        """A read on its own connection. The file is in WAL mode, so readers
+        never wait for the writer's lock and the writer never waits for them."""
+        conn = self._connect()
+        try:
+            return conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()

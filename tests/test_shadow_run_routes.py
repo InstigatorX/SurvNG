@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import sys
 import threading
+import time
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -242,6 +243,30 @@ def test_verdict_is_stored_in_the_shadow_database_only(seeded):
     client.post("/api/shadow-run/verdicts", json={"pair_key": pair["key"], "verdict": "clear"})
     assert client.get("/api/shadow-run/pairs", params={"day": "2026-12-18"}).json()["pairs"][0]["verdict"] is None
     assert client.post("/api/shadow-run/verdicts", json={"pair_key": "nothex", "verdict": "shadow"}).status_code == 422
+
+
+def test_page_reads_never_wait_for_the_writer_and_lock_waits_are_counted(tmp_path):
+    from survng.app.shadow_run.store import ShadowStore
+
+    store = ShadowStore(tmp_path)
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with store._lock:
+            held.set()
+            release.wait(2)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    held.wait(2)
+    started = time.monotonic()
+    store.rows("select count(*) from shadow_looks")  # a page read while the writer lock is held
+    assert time.monotonic() - started < 0.5
+    threading.Timer(0.3, release.set).start()
+    store.write([])  # the loop's write waits for the in-process lock: that wait is counted
+    holder.join()
+    assert store.ledger.totals()["store_lock_wait"]["seconds"] >= 0.2
 
 
 def test_live_lists_open_stretches_with_their_first_picture(seeded):

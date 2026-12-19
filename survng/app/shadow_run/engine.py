@@ -402,6 +402,12 @@ class ShadowEngine:
                         self._emit("window", camera=cam.camera, t=window.end, start=window.start, outcome="nothing")
         for chooser in list(self.pictures.values()):
             self.records.extend(chooser.resolve(now))
+        for cam in self.cameras.values():
+            # Frames held for a Before/After pick are released by age even on a
+            # camera that has gone quiet (no new look would release them).
+            for old in cam.history:
+                if old.payload is not None and now - old.t > s.picture_frame_memory_s:
+                    old.payload = None
         for incident in list(self.incidents):
             sound = release_pending(incident, now=now, settings=s)
             if sound is not None:

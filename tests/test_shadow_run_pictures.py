@@ -237,3 +237,61 @@ def test_restart_mid_stretch_keeps_pictures_already_written(tmp_path):
     store.interrupt_open(T0 + 5)
     after = store.rows("select slot from shadow_pictures order by id")
     assert after == before
+
+
+# ------------------------------------------------- review regressions
+def _picture_row(store, tmp_path, key, t, size):
+    path = tmp_path / f"{key}.jpg"
+    path.write_bytes(b"x" * size)
+    store.write([{"type": "picture", "stretch_id": key, "camera": "c", "slot": "first", "key": "first",
+                  "reason": "", "t": t, "seq": 1, "source": "live", "width": 1, "height": 1, "light": "colour",
+                  "detections": [], "path": str(path), "bytes": size}])
+    return path
+
+
+def test_prune_pictures_by_age(tmp_path):
+    store = ShadowStore(tmp_path)
+    old = _picture_row(store, tmp_path, "old", T0 - 30 * 86400, 10)
+    new = _picture_row(store, tmp_path, "new", T0, 10)
+    removed, freed = store.prune_pictures(T0 - 21 * 86400, 10**9)
+    assert (removed, freed) == (1, 10)
+    assert not old.exists() and new.exists()
+    assert [r["stretch_id"] for r in store.rows("select stretch_id from shadow_pictures")] == ["new"]
+
+
+def test_prune_pictures_by_size_drops_the_oldest_first(tmp_path):
+    store = ShadowStore(tmp_path)
+    paths = [_picture_row(store, tmp_path, f"p{i}", T0 + i, 100) for i in range(5)]
+    removed, freed = store.prune_pictures(T0 - 86400, 250)
+    assert (removed, freed) == (3, 300)
+    assert [p.exists() for p in paths] == [False, False, False, True, True]
+
+
+def test_byte_cap_is_enforced_near_write_time_not_only_by_the_daily_report(tmp_path):
+    from types import SimpleNamespace
+
+    from survng.app.shadow_run.runtime import ShadowRuntime
+
+    manager = SimpleNamespace(database_dir=tmp_path, workers={}, detector=None, camera_fleet=None,
+                              state_events=None, events=None)
+    runtime = ShadowRuntime(manager, ShadowSettings(picture_max_bytes=30_000))
+    for i in range(6):
+        runtime.engine.records.append({
+            "type": "picture", "stretch_id": f"s{i}", "camera": "c", "slot": "first", "key": "first",
+            "reason": "", "t": T0 + i, "seq": i + 1, "source": "live", "width": 1, "height": 1,
+            "light": "colour", "detections": [], "payload": b"j" * 10_000,
+        })
+        runtime._flush()
+    total = runtime.store.rows("select coalesce(sum(bytes), 0) b from shadow_pictures")[0]["b"]
+    assert total <= 30_000
+    assert runtime.ledger.totals()["picture_prune"]["count"] >= 3
+
+
+def test_a_quiet_camera_releases_its_frames_by_age():
+    feed = Feed()
+    for i in range(10):
+        feed.look("yard", T0 + i * 0.5)  # empty looks; their frames are held for a Before pick
+    cam = feed.engine.camera("yard")
+    assert any(summary.payload is not None for summary in cam.history)
+    feed.engine.tick(T0 + 40)  # no further looks on this camera
+    assert all(summary.payload is None for summary in cam.history)

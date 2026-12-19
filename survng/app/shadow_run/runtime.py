@@ -61,6 +61,10 @@ LOG_EVERY_SECONDS = 300.0
 OPTIONAL_WAIT_S = 0.65
 # Records kept for a retry when the shadow store cannot be written.
 MAX_UNWRITTEN_RECORDS = 50_000
+# Pictures are pruned on this timer, and also once new picture bytes since
+# the last prune exceed this share of the byte cap.
+PICTURE_PRUNE_SECONDS = 600.0
+PRUNE_AFTER_SHARE = 0.01
 REPORT_AFTER_MIDNIGHT_S = 300.0
 
 STAGES = (
@@ -149,6 +153,7 @@ class ShadowRuntime:
         self._last_error = ""
         self._running = False
         self._unwritten: list[dict[str, Any]] = []
+        self._picture_bytes_since_prune = 0
         self._live: dict[str, Any] = {"stretches": [], "incidents": [], "at": 0.0}
         self._counts = {"open_stretches": 0, "open_incidents": 0, "open_gaps": 0, "cameras": 0}
 
@@ -227,7 +232,7 @@ class ShadowRuntime:
 
     # ---------------------------------------------------------------- loop
     def _run(self) -> None:
-        last = {"flush": 0.0, "health": 0.0, "state": time.monotonic(), "today": 0.0, "device": time.monotonic(), "report": 0.0}
+        last = {"pictures": 0.0, "flush": 0.0, "health": 0.0, "state": time.monotonic(), "today": 0.0, "device": time.monotonic(), "report": 0.0}
         while not self._stop.wait(LOOP_SECONDS):
             mono = time.monotonic()
             now = time.time()
@@ -253,6 +258,9 @@ class ShadowRuntime:
             if mono - last["state"] >= STATE_SECONDS:
                 last["state"] = mono
                 self._guard("state", lambda: self.store.save_state("engine", self.engine.export_state()))
+            if mono - last["pictures"] >= PICTURE_PRUNE_SECONDS:
+                last["pictures"] = mono
+                self._guard("pictures", lambda: self._prune_pictures(now))
             if mono - last["report"] >= 60.0:
                 last["report"] = mono
                 self._guard("report", lambda: self._daily(now))
@@ -670,6 +678,9 @@ class ShadowRuntime:
         failed = write_picture_files(records, self.picture_dir, self.ledger)
         if failed:
             self._log("picture", "shadow picture(s) not written: %d", failed)
+        self._picture_bytes_since_prune += sum(
+            int(record.get("bytes") or 0) for record in records if record.get("type") == "picture"
+        )
 
     def _flush(self) -> None:
         fresh = self.engine.drain()
@@ -678,6 +689,9 @@ class ShadowRuntime:
         self._unwritten = []
         try:
             self.store.write(records)
+            if self._picture_bytes_since_prune > self.settings.picture_max_bytes * PRUNE_AFTER_SHARE:
+                # Enforce the byte cap near write time, not only on the timer.
+                self._prune_pictures(time.time())
         except Exception:
             # Keep them for the next flush; past the bound, drop the oldest
             # and count them so a lost stretch never goes unnoticed.
@@ -724,10 +738,15 @@ class ShadowRuntime:
             return
         self.write_report(yesterday)
         self.store.prune(now - self.settings.store_keep_days * 86400)
+
+    def _prune_pictures(self, now: float) -> None:
+        """Age and size limits for pictures: on their own timer and near write time."""
+        started = time.monotonic()
         removed, freed = self.store.prune_pictures(
             now - self.settings.picture_keep_days * 86400, self.settings.picture_max_bytes,
         )
-        self.ledger.add("picture_prune", count=removed, seconds=0.0)
+        self._picture_bytes_since_prune = 0
+        self.ledger.add("picture_prune", count=removed, seconds=time.monotonic() - started)
         if freed:
             self.ledger.add("picture_bytes", count=-freed)
 
