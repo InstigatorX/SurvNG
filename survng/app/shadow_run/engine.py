@@ -701,7 +701,7 @@ class ShadowEngine:
             cam.spots.status_of(spot_id) == STANDING for spot_id in stretch.vehicle_spot_ids
         )
         for kind, facts in stretch.kinds.items():
-            if reason == "bound":
+            if reason == "bound" and facts.present_now:
                 stretch.end_facts[kind] = "still going"
             elif reason == "interrupted":
                 stretch.end_facts[kind] = "interrupted"
@@ -709,6 +709,7 @@ class ShadowEngine:
                 stretch.end_facts[kind] = "parked"
             else:
                 stretch.end_facts[kind] = f"no longer seen in {facts.last_zone or 'view'}"
+            # At the bound only the kinds still present go on into the follow-on.
             facts.present_now = False if reason != "bound" else facts.present_now
         if stretch.recorded and not stretch.movement:
             stretch.would_describe = self._would_describe(cam, stretch)

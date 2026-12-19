@@ -723,3 +723,20 @@ def test_replay_from_records_reproduces_the_run():
     again = replay(inputs)
     assert [r["id"] for r in again.records if r["type"] == "stretch"] == \
         [r["id"] for r in feed.engine.records if r["type"] == "stretch"]
+
+
+# -------------------------------------------- live day 1
+def test_at_the_bound_a_kind_gone_minutes_earlier_ends_with_its_own_fact():
+    feed = Feed()
+    feed.look("yard", T0, car(), person())
+    feed.look("yard", T0 + 0.5, car(), person())
+    t = T0 + 1
+    while t < T0 + 605:  # the car is gone at once, the person stays
+        feed.look("yard", t, person())
+        t += 2
+    closed = feed.stretches(closed=True)[0]
+    assert closed["end_reason"] == "bound"
+    assert closed["kinds"]["person"]["end"] == "still going"
+    assert closed["kinds"]["vehicle"]["end"] == "no longer seen in Driveway"
+    follow = feed.engine.stretch_open("yard")
+    assert follow.follow_on and set(follow.kinds) == {"person"}
