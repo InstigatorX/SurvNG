@@ -12,6 +12,7 @@ the ``store_lock_wait`` and ``store_write`` stages.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -24,6 +25,44 @@ from ..schema_bootstrap import schema_bootstrap
 from ..schema_migrations import migrate_schema, preflight_schema
 
 FILE_NAME = "shadow-run.sqlite3"
+
+
+def _safe(value: Any) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(value))[:120]
+
+
+def write_picture_files(records: list[dict[str, Any]], picture_dir: Path, ledger: "Ledger | None" = None) -> int:
+    """Write each chosen picture's file (atomic rename); records keep only the path.
+
+    Returns how many could not be written.
+    """
+    failed = 0
+    for record in records:
+        if record.get("type") != "picture" or "payload" not in record:
+            continue
+        payload = record.pop("payload")
+        if not isinstance(payload, (bytes, bytearray)):
+            continue
+        started = time.monotonic()
+        day = time.strftime("%Y-%m-%d", time.localtime(float(record["t"])))
+        folder = Path(picture_dir) / day
+        name = f"{_safe(record['stretch_id'])}-{record['key']}-{int(record['seq'])}.jpg"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp = folder / f".{name}.tmp"
+            tmp.write_bytes(payload)
+            os.replace(tmp, folder / name)
+        except OSError:
+            failed += 1
+            if ledger is not None:
+                ledger.add("picture", count=0, failed=1)
+            continue
+        record["path"] = str(folder / name)
+        record["bytes"] = len(payload)
+        if ledger is not None:
+            ledger.add("picture", t=float(record["t"]), seconds=time.monotonic() - started)
+            ledger.add("picture_bytes", t=float(record["t"]), count=len(payload))
+    return failed
 
 
 def _json(value: Any) -> str:
@@ -151,7 +190,7 @@ class ShadowStore:
                  record.get("outcome", ""), record["source"], record["width"], record["height"],
                  record["light"], int(record["motion"]), int(record["late"]), int(record["crop"]),
                  record.get("stretch_id"), _json(record["detections"]), record.get("role") or "",
-                 _json(record.get("present") or [])),
+                 _json({"kinds": record.get("present") or [], "at_spot": int(record.get("at_spot") or 0)})),
             )
         elif kind == "picture":
             old = conn.execute(
@@ -286,6 +325,9 @@ class ShadowStore:
         return rows[0] if rows else None
 
     def set_verdict(self, pair_key: str, verdict: str, note: str) -> None:
+        if verdict == "clear":
+            self._write(lambda conn: conn.execute("delete from shadow_verdicts where pair_key=?", (pair_key,)))
+            return
         self._write(lambda conn: conn.execute(
             "insert into shadow_verdicts values (?,?,?,?) on conflict(pair_key) do update set "
             "verdict=excluded.verdict, note=excluded.note, updated_t=excluded.updated_t",

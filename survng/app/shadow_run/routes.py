@@ -1,0 +1,419 @@
+"""Read-only API for the shadow run comparison page (administrators only).
+
+Every route answers 404 while ``shadow_run.enabled`` is off and 503 while it
+is on but the shadow run is not running. The prefix is administrator-only in
+``security.required_api_scope``. Routes read the shadow database and, read-
+only, today's incident windows for comparison. The one write is the owner's
+verdict on a pair, stored in the shadow database.
+
+Today's system does not record when it sent an alert, so there is nothing to
+compare would-be sounds with; ``alerts_sent`` is always null and says why.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from ..image_cache import revalidated_image_response
+from ..manager_access import ManagerAccessCoordinator, manager_generation_lease
+from .pairs import pair_incidents
+from .pictures import KIND_RANK
+from .report import build_report, day_bounds, read_real_incidents, summary
+
+ALERTS_NOTE = "Today's system does not record when it sent an alert, so only would-be sounds are shown."
+
+
+class VerdictRequest(BaseModel):
+    pair_key: str = Field(pattern=r"^[0-9a-f]{16}$")
+    verdict: str = Field(pattern=r"^(shadow|today|unsure|clear)$")
+    note: str = Field(default="", max_length=500)
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowRunRouteDependencies:
+    get_config: Callable[[], Any]
+    get_manager: Callable[[], Any]
+    manager_lock: threading.RLock | None = None
+    manager_access: ManagerAccessCoordinator | None = None
+
+
+def _day(value: str | None) -> date:
+    if not value:
+        return date.today()
+    try:
+        return date.fromisoformat(value)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="day must be YYYY-MM-DD") from error
+
+
+def _loads(text: str | None, default: Any) -> Any:
+    try:
+        return json.loads(text) if text else default
+    except (TypeError, ValueError):
+        return default
+
+
+def stretch_status(record: dict[str, Any]) -> str:
+    """The design's words: "still going" or "incomplete" (or nothing)."""
+    if record.get("closed_t") is None or record.get("end_reason") == "bound":
+        return "still going"
+    if record.get("end_reason") == "interrupted" or int(record.get("paused_looks") or 0) > 0:
+        return "incomplete"
+    return ""
+
+
+def _stretch_payload(row: Any) -> dict[str, Any]:
+    record = _loads(row["record_json"], {})
+    return {
+        "id": row["id"],
+        "camera": row["camera"],
+        "incident_id": row["incident_id"],
+        "opened_t": row["opened_t"],
+        "closed_t": row["closed_t"],
+        "last_presence_t": row["last_presence_t"],
+        "movement": bool(row["movement"]),
+        "follow_on": bool(row["follow_on"]),
+        "chain_id": row["chain_id"],
+        "end_reason": row["end_reason"],
+        "would_describe": None if row["would_describe"] is None else bool(row["would_describe"]),
+        "zone_not_checked": bool(row["zone_not_checked"]),
+        "fact_line": row["fact_line"],
+        "kinds": record.get("kinds") or {},
+        "doorbell": bool(record.get("doorbell")),
+        "open_rule": record.get("open_rule") or "",
+        "opening_looks": record.get("opening_looks") or [],
+        "joined_by": record.get("joined_by") or "",
+        "facts": record.get("facts") or [],
+        "looks": int(record.get("looks") or 0),
+        "paused_looks": int(record.get("paused_looks") or 0),
+        "status": stretch_status({**record, "closed_t": row["closed_t"], "end_reason": row["end_reason"]}),
+    }
+
+
+def _picture_payload(row: Any) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "stretch_id": row["stretch_id"],
+        "camera": row["camera"],
+        "slot": row["slot"],
+        "key": row["key"],
+        "reason": row["reason"],
+        "t": row["t"],
+        "seq": row["seq"],
+        "source": row["source"],
+        "width": row["width"],
+        "height": row["height"],
+        "light": row["light"],
+        "detections": _loads(row["detections_json"], []),
+        "available": bool(row["path"]),
+    }
+
+
+def picture_rank(picture: dict[str, Any]) -> tuple[int, float]:
+    """Cover choice: best person, then animal, then vehicle (in zone, not at a spot)."""
+    if picture["slot"] in ("before", "after"):
+        return (0, 0.0)
+    best = (0, 0.0)
+    for det in picture["detections"]:
+        if det.get("at_spot") or not det.get("in_zone", True):
+            continue
+        box = det.get("box") or [0, 0, 0, 0]
+        area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+        best = max(best, (KIND_RANK.get(det.get("kind"), 0), float(det.get("confidence") or 0) * min(area, 0.1)))
+    return best
+
+
+def cover_picture(pictures: list[dict[str, Any]]) -> dict[str, Any] | None:
+    ranked = [p for p in pictures if p["available"] and picture_rank(p) > (0, 0.0)]
+    return max(ranked, key=picture_rank) if ranked else None
+
+
+def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
+    router = APIRouter(prefix="/api/shadow-run")
+
+    def runtime() -> tuple[Any, Any, dict[str, str]]:
+        config = deps.get_config()
+        if not getattr(getattr(config, "shadow_run", None), "enabled", False):
+            raise HTTPException(status_code=404, detail="Shadow run is off")
+        with manager_generation_lease(deps.manager_access, deps.manager_lock, deps.get_manager) as manager:
+            active = getattr(manager, "shadow_run", None)
+            main_db = getattr(getattr(manager, "events", None), "db_path", None)
+        if active is None:
+            raise HTTPException(status_code=503, detail="Shadow run is not running")
+        names = {camera.id: camera.name for camera in getattr(config, "cameras", ()) or ()}
+        return active, main_db, names
+
+    def stretches_between(store, start: float, end: float) -> list[dict[str, Any]]:
+        rows = store.rows(
+            "select * from shadow_stretches where opened_t < ? and coalesce(closed_t, ?) >= ? order by opened_t",
+            (end, time.time(), start),
+        )
+        return [_stretch_payload(row) for row in rows]
+
+    def pictures_for(store, stretch_ids: list[str]) -> list[dict[str, Any]]:
+        if not stretch_ids:
+            return []
+        marks = ",".join("?" for _ in stretch_ids)
+        rows = store.rows(f"select * from shadow_pictures where stretch_id in ({marks}) order by t", tuple(stretch_ids))
+        return [_picture_payload(row) for row in rows]
+
+    def incident_cards(store, stretches: list[dict[str, Any]], names: dict[str, str]) -> dict[str, dict[str, Any]]:
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for stretch in stretches:
+            if stretch["incident_id"] and not stretch["movement"]:
+                grouped[stretch["incident_id"]].append(stretch)
+        pictures = pictures_for(store, [s["id"] for s in stretches if s["incident_id"] in grouped])
+        by_stretch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for picture in pictures:
+            by_stretch[picture["stretch_id"]].append(picture)
+        cards = {}
+        for incident_id, members in grouped.items():
+            members.sort(key=lambda s: s["opened_t"])
+            parts: list[dict[str, Any]] = []
+            for stretch in members:
+                kinds = [k for k in ("vehicle", "person", "animal") if k in stretch["kinds"]]
+                existing = next((p for p in parts if p["camera"] == stretch["camera"]), None)
+                if existing is None:
+                    parts.append({"camera": stretch["camera"], "camera_name": names.get(stretch["camera"], stretch["camera"]),
+                                  "kinds": kinds, "doorbell": stretch["doorbell"]})
+                else:
+                    existing["kinds"] += [k for k in kinds if k not in existing["kinds"]]
+            closed = [s["closed_t"] for s in members if s["closed_t"] is not None]
+            statuses = {s["status"] for s in members}
+            status = "still going" if "still going" in statuses else ("incomplete" if "incomplete" in statuses else "")
+            cover = cover_picture([p for s in members for p in by_stretch.get(s["id"], [])])
+            cards[incident_id] = {
+                "id": incident_id,
+                "start": members[0]["opened_t"],
+                "end": max(closed) if closed and status != "still going" else None,
+                "parts": parts,
+                "status": status,
+                "stretch_ids": [s["id"] for s in members],
+                "cover_picture_id": cover["id"] if cover else None,
+                "follow_ons": sum(1 for s in members if s["follow_on"]),
+            }
+        return cards
+
+    def parked_bands(store, start: float, end: float) -> list[dict[str, Any]]:
+        rows = store.rows(
+            "select camera, t, event, spot_json from shadow_spot_events where t < ? and t >= ? order by t",
+            (end, start - 3 * 86400),
+        )
+        open_bands: dict[tuple[str, int], dict[str, Any]] = {}
+        bands = []
+        for row in rows:
+            spot = _loads(row["spot_json"], {})
+            if spot.get("kind") != "vehicle":
+                continue
+            key = (row["camera"], int(spot.get("id") or 0))
+            if row["event"] == "promoted" and spot.get("status") == "standing":
+                open_bands[key] = {"camera": row["camera"], "start": float(spot.get("became_t") or row["t"]),
+                                   "end": None, "box": (spot.get("boxes") or {}).get("colour") or next(iter((spot.get("boxes") or {}).values()), None),
+                                   "ended_by": None}
+            elif row["event"] in ("departed", "forgotten") and key in open_bands:
+                band = open_bands.pop(key)
+                band["end"] = row["t"]
+                band["ended_by"] = row["event"]
+                bands.append(band)
+        bands.extend(open_bands.values())
+        return [b for b in bands if (b["end"] is None or b["end"] >= start) and b["start"] < end]
+
+    @router.get("/day")
+    def get_day(day: str | None = Query(default=None)) -> dict[str, Any]:
+        active, main_db, names = runtime()
+        selected = _day(day)
+        start, end = day_bounds(selected)
+        store = active.store
+        stretches = stretches_between(store, start, end)
+        sounds = [
+            {"t": row["t"], "incident_id": row["incident_id"], "causes": _loads(row["causes_json"], [])}
+            for row in store.rows("select * from shadow_sounds where t>=? and t<? order by t", (start, end))
+        ]
+        gaps = [
+            {"camera": row["camera"], "start": row["start_t"], "end": row["end_t"], "reason": row["reason"]}
+            for row in store.rows(
+                "select * from shadow_gaps where start_t < ? and coalesce(end_t, ?) >= ? order by start_t",
+                (end, time.time(), start),
+            )
+        ]
+        real = read_real_incidents(main_db, start, end)
+        today = [{"incident_id": i, "camera": c, "start": s, "end": e} for i, c, s, e in (real or [])]
+        report = build_report(store, selected, active.settings, real=real)
+        cameras = sorted(
+            set(names) | {s["camera"] for s in stretches} | {t["camera"] for t in today} | {g["camera"] for g in gaps}
+        )
+        return {
+            "day": selected.isoformat(),
+            "start": start,
+            "end": end,
+            "cameras": [{"id": camera, "name": names.get(camera, camera)} for camera in cameras],
+            "stretches": stretches,
+            "incidents": list(incident_cards(store, stretches, names).values()),
+            "sounds": sounds,
+            "parked": parked_bands(store, start, end),
+            "gaps": gaps,
+            "today": today,
+            "today_available": real is not None,
+            "totals": {
+                **summary(report),
+                "today_incidents": report["comparison"].get("real_incidents") if report["comparison"].get("available") else None,
+                "shadow_incidents": report["incidents"]["opened"],
+                "alerts_sent": None,
+                "alerts_note": ALERTS_NOTE,
+                "pictures": report["pictures"],
+            },
+        }
+
+    @router.get("/pairs")
+    def get_pairs(day: str | None = Query(default=None)) -> dict[str, Any]:
+        active, main_db, names = runtime()
+        selected = _day(day)
+        start, end = day_bounds(selected)
+        store = active.store
+        stretches = stretches_between(store, start, end)
+        now = time.time()
+        shadow_rows = [
+            (s["incident_id"], s["camera"], s["opened_t"], s["closed_t"] or now)
+            for s in stretches if s["incident_id"] and not s["movement"]
+        ]
+        real = read_real_incidents(main_db, start, end) or []
+        pairs = pair_incidents(real, shadow_rows, active.settings)
+        cards = incident_cards(store, stretches, names)
+        verdicts = {
+            row["pair_key"]: {"verdict": row["verdict"], "note": row["note"], "updated_t": row["updated_t"]}
+            for row in store.rows("select * from shadow_verdicts")
+        }
+        for pair in pairs:
+            pair["verdict"] = verdicts.get(pair["key"])
+            for side in pair["shadow"]:
+                side["card"] = cards.get(side["id"])
+        s = active.settings
+        return {
+            "day": selected.isoformat(),
+            "pairs": pairs,
+            "today_available": bool(real) or read_real_incidents(main_db, start, end) is not None,
+            "thresholds": {
+                "pair_slack_s": s.pair_slack_s,
+                "pair_duration_ratio": s.pair_duration_ratio,
+                "pair_duration_min_diff_s": s.pair_duration_min_diff_s,
+            },
+        }
+
+    @router.get("/stretches/{stretch_id}")
+    def get_stretch(stretch_id: str) -> dict[str, Any]:
+        active, _main_db, names = runtime()
+        store = active.store
+        rows = store.rows("select * from shadow_stretches where id=?", (stretch_id,))
+        if not rows:
+            raise HTTPException(status_code=404, detail="No such stretch")
+        stretch = _stretch_payload(rows[0])
+        until = stretch["closed_t"] or time.time()
+        looks = [
+            {
+                "t": row["t"], "seq": row["seq"], "status": row["status"], "outcome": row["outcome"],
+                "source": row["source"], "crop": bool(row["crop"]), "late": bool(row["late"]),
+                "motion": bool(row["motion"]), "light": row["light"], "role": row["role"],
+                "present": _loads(row["present_json"], {}).get("kinds", []) if row["present_json"].startswith("{") else _loads(row["present_json"], []),
+                "at_spot": int(_loads(row["present_json"], {}).get("at_spot", 0)) if row["present_json"].startswith("{") else 0,
+                "detections": _loads(row["detections_json"], []),
+                "in_stretch": row["stretch_id"] == stretch_id,
+                "opening": [row["t"], row["seq"]] in [list(item) for item in stretch["opening_looks"]],
+            }
+            for row in store.rows(
+                "select * from shadow_looks where camera=? and t >= ? and t <= ? order by t, seq",
+                (stretch["camera"], stretch["opened_t"] - 12.0, until + 2.0),
+            )
+        ]
+        siblings = [
+            _stretch_payload(row) for row in store.rows(
+                "select * from shadow_stretches where incident_id=? and id != ? order by opened_t",
+                (stretch["incident_id"], stretch_id),
+            )
+        ] if stretch["incident_id"] else []
+        return {
+            "stretch": stretch,
+            "camera_name": names.get(stretch["camera"], stretch["camera"]),
+            "looks": looks,
+            "pictures": pictures_for(store, [stretch_id]),
+            "siblings": siblings,
+        }
+
+    @router.get("/incidents/{incident_id}")
+    def get_incident(incident_id: str) -> dict[str, Any]:
+        active, _main_db, names = runtime()
+        store = active.store
+        rows = store.rows("select * from shadow_incidents where id=?", (incident_id,))
+        if not rows:
+            raise HTTPException(status_code=404, detail="No such incident")
+        stretches = [
+            _stretch_payload(row)
+            for row in store.rows("select * from shadow_stretches where incident_id=? order by opened_t", (incident_id,))
+        ]
+        sounds = [
+            {"t": row["t"], "causes": _loads(row["causes_json"], [])}
+            for row in store.rows("select * from shadow_sounds where incident_id=? order by t", (incident_id,))
+        ]
+        return {
+            "incident": {"id": rows[0]["id"], "start": rows[0]["start_t"], "closed": rows[0]["closed_t"],
+                         "cameras": _loads(rows[0]["cameras_json"], [])},
+            "card": incident_cards(store, stretches, names).get(incident_id),
+            "stretches": stretches,
+            "sounds": sounds,
+            "pictures": pictures_for(store, [s["id"] for s in stretches]),
+        }
+
+    @router.get("/pictures/{picture_id}")
+    def get_picture(picture_id: int, request: Request):
+        active, _main_db, _names = runtime()
+        row = active.store.picture(picture_id)
+        if row is None or not row["path"]:
+            raise HTTPException(status_code=404, detail="No such picture")
+        root = Path(active.picture_dir).resolve()
+        path = Path(row["path"]).resolve()
+        if root not in path.parents or not path.is_file():
+            raise HTTPException(status_code=404, detail="No such picture")
+        return revalidated_image_response(path, "image/jpeg", request)
+
+    @router.get("/live")
+    def get_live() -> dict[str, Any]:
+        active, _main_db, names = runtime()
+        live = active.live()
+        stretches = live.get("stretches") or []
+        firsts = {}
+        ids = [s["id"] for s in stretches]
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            for row in active.store.rows(
+                f"select id, stretch_id from shadow_pictures where key='first' and path is not null and stretch_id in ({marks})",
+                tuple(ids),
+            ):
+                firsts[row["stretch_id"]] = row["id"]
+        for stretch in stretches:
+            stretch["camera_name"] = names.get(stretch["camera"], stretch["camera"])
+            stretch["first_picture_id"] = firsts.get(stretch["id"])
+            stretch["status"] = stretch_status(stretch)
+        return {"at": live.get("at"), "stretches": stretches, "incidents": live.get("incidents") or [],
+                "running": bool(active.status().get("running"))}
+
+    @router.post("/verdicts")
+    def post_verdict(body: VerdictRequest) -> dict[str, Any]:
+        active, _main_db, _names = runtime()
+        active.store.set_verdict(body.pair_key, body.verdict, body.note.strip())
+        return {"pair_key": body.pair_key, "verdict": None if body.verdict == "clear" else body.verdict,
+                "note": body.note.strip(), "updated_t": time.time()}
+
+    return router
+
+
+__all__ = ["create_shadow_run_router", "ShadowRunRouteDependencies", "stretch_status"]

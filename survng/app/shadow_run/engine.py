@@ -264,6 +264,7 @@ class ShadowEngine:
         self._role = ""
         self._role_stretch: str | None = None
         self._role_present: set[str] = set()
+        self._role_at_spot = 0
 
     # ------------------------------------------------------------------ api
     def camera(self, camera: str) -> CameraState:
@@ -373,7 +374,9 @@ class ShadowEngine:
             self._role = "paused" if outcome != "counted" and stretch is not None else ("skipped" if outcome != "counted" else "window")
         record["role"] = self._role
         record["present"] = sorted(self._role_present)
+        record["at_spot"] = self._role_at_spot
         self._role_present = set()
+        self._role_at_spot = 0
         self.records.append(record)
         return outcome
 
@@ -523,6 +526,7 @@ class ShadowEngine:
         cam.history.append(summary)
         while cam.history and look.t - cam.history[0].t > HISTORY_S:
             cam.history.popleft()
+        self._role_at_spot = sum(1 for det in summary.frame_dets if det["at_spot"])
         if len(cam.history) > s.picture_frame_memory:
             cam.history[-1 - s.picture_frame_memory].payload = None  # bound frames held
         self._role_present = set(summary.present)

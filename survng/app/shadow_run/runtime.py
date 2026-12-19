@@ -18,7 +18,6 @@ on a small pool so a slow admission never blocks the other cameras.
 from __future__ import annotations
 
 import logging
-import os
 import queue
 import threading
 import time
@@ -43,7 +42,7 @@ from .model import LIGHT_COLOUR, LIGHT_INFRARED, LOOK_FAILED, LOOK_OK, LOOK_SHED
 from .report import read_real_incidents, summary, write_report, build_report
 from .schedule import LIVE, RING, LookPlanner, PlannedLook
 from .settings import ShadowSettings
-from .store import Ledger, ShadowStore
+from .store import Ledger, ShadowStore, write_picture_files
 
 LOGGER = logging.getLogger(__name__)
 
@@ -138,6 +137,7 @@ class ShadowRuntime:
         self._last_error = ""
         self._running = False
         self._unwritten: list[dict[str, Any]] = []
+        self._live: dict[str, Any] = {"stretches": [], "incidents": [], "at": 0.0}
         self._counts = {"open_stretches": 0, "open_incidents": 0, "open_gaps": 0, "cameras": 0}
 
     # ------------------------------------------------------------ lifecycle
@@ -566,30 +566,9 @@ class ShadowRuntime:
 
     # --------------------------------------------------------- persistence
     def _write_pictures(self, records: list[dict[str, Any]]) -> None:
-        """Write each chosen picture's file (atomic rename); records keep only the path."""
-        for record in records:
-            if record.get("type") != "picture" or "payload" not in record:
-                continue
-            payload = record.pop("payload")
-            if not isinstance(payload, (bytes, bytearray)):
-                continue
-            started = time.monotonic()
-            day = datetime.fromtimestamp(float(record["t"])).strftime("%Y-%m-%d")
-            folder = self.picture_dir / day
-            name = f"{_safe(record['stretch_id'])}-{record['key']}-{int(record['seq'])}.jpg"
-            try:
-                folder.mkdir(parents=True, exist_ok=True)
-                tmp = folder / f".{name}.tmp"
-                tmp.write_bytes(payload)
-                os.replace(tmp, folder / name)
-            except OSError as error:
-                self.ledger.add("picture", count=0, failed=1)
-                self._log("picture", "shadow picture not written: %s", type(error).__name__)
-                continue
-            record["path"] = str(folder / name)
-            record["bytes"] = len(payload)
-            self.ledger.add("picture", t=float(record["t"]), seconds=time.monotonic() - started)
-            self.ledger.add("picture_bytes", t=float(record["t"]), count=len(payload))
+        failed = write_picture_files(records, self.picture_dir, self.ledger)
+        if failed:
+            self._log("picture", "shadow picture(s) not written: %d", failed)
 
     def _flush(self) -> None:
         fresh = self.engine.drain()
@@ -671,6 +650,11 @@ class ShadowRuntime:
 
     # ---------------------------------------------------------------- status
     def _update_counts(self) -> None:
+        live_stretches = [
+            cam.stretch.to_record() for cam in self.engine.cameras.values()
+            if cam.stretch is not None and cam.stretch.recorded
+        ]
+        live_incidents = [incident.to_record() for incident in self.engine.incidents]
         counts = {
             "open_stretches": sum(1 for cam in self.engine.cameras.values() if cam.stretch is not None),
             "open_incidents": len(self.engine.incidents),
@@ -679,6 +663,12 @@ class ShadowRuntime:
         }
         with self._status_lock:
             self._counts = counts
+            self._live = {"stretches": live_stretches, "incidents": live_incidents, "at": time.time()}
+
+    def live(self) -> dict[str, Any]:
+        """Open shadow stretches and incidents, as of the last second."""
+        with self._status_lock:
+            return dict(self._live)
 
     def status(self) -> dict[str, Any]:
         """Allowlisted, in-memory state for the observability snapshot."""
@@ -694,10 +684,6 @@ class ShadowRuntime:
                 "last_report_day": self._last_report_day or "",
                 "last_error": self._last_error,
             }
-
-
-def _safe(value: Any) -> str:
-    return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(value))[:120]
 
 
 def _encode_picture(image: np.ndarray, long_edge: int, quality: int) -> bytes | None:
