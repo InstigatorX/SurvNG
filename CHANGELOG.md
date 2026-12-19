@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Nightly database cleanup no longer holds up incidents.** It deleted in
+  fixed batches that could hold the database writer for over 1.5 seconds,
+  13 times in one run, delaying incidents arriving meanwhile. Batches now
+  shrink while they hold the writer longer than 250 ms and grow back when
+  quick, and the cleanup waits after each batch as long as it held the
+  writer, up to half a second.
 - **One Trail on the incident page.** **Cross camera**, **Matches** and
   **Evidence images** are now a single **Trail** section in time order:
   sightings that may be the same subject before the incident, the incident's
