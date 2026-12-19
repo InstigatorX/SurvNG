@@ -680,6 +680,13 @@ class ShadowEngine:
         self._emit("stretch", **stretch.to_record())
 
     def _close(self, cam: CameraState, stretch: Stretch, t: float, reason: str) -> None:
+        if reason == "bound" and (
+            stretch.last_presence_t is None or t - stretch.last_presence_t > self.settings.close_quiet_s
+        ):
+            # Nothing was seen in the last 30 s before the bound (looks were
+            # shed or failed, e.g. the feed stalled): close without "still
+            # going" and start no follow-on, rather than chain on blindly.
+            reason = "bound_unseen"
         stretch.closed_t = t
         stretch.end_reason = reason
         parked = stretch.parked or any(

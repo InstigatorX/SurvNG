@@ -210,6 +210,23 @@ def test_ten_minutes_closes_still_going_and_starts_a_follow_on_at_once():
     assert follow.incident_id == closed[0]["incident_id"]
 
 
+def test_no_follow_on_when_nothing_was_seen_before_the_bound():
+    feed = Feed()
+    _open_person(feed)
+    t = T0 + 0.5
+    while t < T0 + 300:  # seen for five minutes
+        feed.look("door", t, person())
+        t += 2
+    while t < T0 + 590:  # then the feed stalls: every look fails
+        feed.look("door", t, status="failed")
+        t += 2
+    feed.engine.tick(T0 + 601)
+    closed = feed.stretches(closed=True)
+    assert len(closed) == 1 and closed[0]["end_reason"] == "bound_unseen"
+    assert closed[0]["kinds"]["person"]["end"] == "no longer seen in Front door"
+    assert feed.engine.stretch_open("door") is None
+
+
 def test_at_least_n_is_the_highest_count_reached_in_two_frames():
     feed = Feed()
     two = (person(box=PERSON), person(box=(0.1, 0.1, 0.2, 0.5)))
