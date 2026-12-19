@@ -326,6 +326,26 @@ def _event_store_locks_snapshot(event_store: object) -> dict[str, Any]:
     return {name: _lock_histograms_snapshot(raw.get(name)) for name in ("events", "jobs")}
 
 
+_SCENE_ASSOCIATION_FIELDS = (
+    "joined",
+    "refused_locked_attempts", "refused_locked_pairs",
+    "refused_same_instant_attempts", "refused_same_instant_pairs",
+    "refused_off_track_attempts", "refused_off_track_pairs",
+    "refused_pair_resets",
+)
+
+
+def _scene_association_snapshot(event_store: object) -> dict[str, Any]:
+    """Subject joins made and refused since the process started.
+
+    Attempts count every refusal, pairs each pair of subjects once a reason.
+    """
+    counts = getattr(event_store, "scene_association_counts", None)
+    if not callable(counts):
+        return {}
+    return _numeric_fields(counts(), _SCENE_ASSOCIATION_FIELDS)
+
+
 def _database_snapshot(
     raw: object,
     write_lock: object,
@@ -354,6 +374,7 @@ def _database_snapshot(
         "slow_transactions": _slow_sites_snapshot(raw.get("slow_transactions")),
         "subsecond_transactions": _slow_sites_snapshot(raw.get("subsecond_transactions")),
         "event_store_locks": _event_store_locks_snapshot(event_store),
+        "scene_association": _scene_association_snapshot(event_store),
     }
 
 

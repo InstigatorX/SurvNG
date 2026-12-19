@@ -15,6 +15,16 @@ from copy import deepcopy
 from functools import wraps
 from datetime import datetime, timezone
 from .incident_priority import LEVELS as PRIORITY_LEVELS, activity_and_candidates, priority_fields
+from .scene_association import (
+    OTHER_REACH_SECONDS as JOIN_REACH_SECONDS,
+    REFUSALS as JOIN_REFUSALS,
+    Sighting,
+    audit_subjects,
+    box_between as _box_between,
+    join_verdict,
+    normalized_box as _normalized_box,
+    overlap as _overlap,
+)
 from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
@@ -134,6 +144,21 @@ def _incident_display_summary(objects):
 # held the main write lock for 3-4 s per subject join in production.
 JOIN_SUBJECT_ALIASES_SQL = "update scene_track_aliases set object_id=? where object_id=?"
 JOIN_SUBJECT_EMBEDDINGS_SQL = "update appearance_embeddings set scene_object_id=? where scene_object_id=?"
+# The join check reads each subject where the other was seen too. Both seek
+# scene_observation_object: comparing every sighting of one subject with every
+# sighting of the other grew with the product of two tracks' lengths.
+JOIN_SUBJECT_SPAN_SQL = (
+    "select (select min(captured_epoch) from scene_observations where object_id=?),"
+    "(select max(captured_epoch) from scene_observations where object_id=?)"
+)
+JOIN_SUBJECT_SIGHTINGS_SQL = (
+    "select id,object_id,camera_id,captured_epoch,track_key,payload_json from scene_observations "
+    "where object_id=? and captured_epoch between ? and ?"
+)
+# A refused pair is proposed again on every replay of its event, so refusals
+# are also counted once a pair and reason. The memory of pairs is bounded:
+# when full it starts again, and later pairs may be counted a second time.
+JOIN_REFUSED_PAIRS_MAX = 4096
 
 def filter_values(value):
     """The values of a multi-value filter: comma separated, any of them matches.
@@ -277,20 +302,6 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
     }
 
 
-def _overlap(a, b):
-    try:
-        aa, bb = a["box"], b["box"]
-        def normalized(box, item):
-            w, h = float(item.get("detection_frame_width") or 1), float(item.get("detection_frame_height") or 1)
-            return [float(box[k]) / (w if k.startswith("x") else h) for k in ("x1", "y1", "x2", "y2")]
-        ax, ay, ar, ab = normalized(aa, a)
-        bx, by, br, bb = normalized(bb, b)
-        area = max(0, min(ar, br) - max(ax, bx)) * max(0, min(ab, bb) - max(ay, by))
-        return area / max(1e-10, (ar-ax)*(ab-ay)+(br-bx)*(bb-by)-area)
-    except (KeyError, TypeError, ValueError):
-        return 0.0
-
-
 # A visible interval is a run of one object's observations on one camera
 # episode. Sampling is sparse, so a longer silence starts a new interval rather
 # than drawing presence nobody observed. Consecutive boxes that barely move are
@@ -358,29 +369,12 @@ SUBJECT_HISTORY_MIN_SECONDS = 1.0
 SUBJECT_HISTORY_MAX_SECONDS = 10.0
 
 
-def _normalized_box(item):
-    box = item["box"]
-    w = float(item.get("detection_frame_width") or 1) or 1.0
-    h = float(item.get("detection_frame_height") or 1) or 1.0
-    return [float(box[k]) / (w if k.startswith("x") else h) for k in ("x1", "y1", "x2", "y2")]
-
-
 def _association_barrier(item):
     """The end of the recording gap this evidence was acquired after, if any."""
     try:
         return float(item.get("association_after_epoch"))
     except (TypeError, ValueError):
         return float("-inf")
-
-
-def _box_between(before, after, fraction):
-    """The box a subject would have part-way between two of its sightings."""
-    try:
-        left, right = _normalized_box(before), _normalized_box(after)
-    except (KeyError, TypeError, ValueError):
-        return None
-    return {"box": dict(zip(("x1", "y1", "x2", "y2"),
-                            (a + (b - a) * fraction for a, b in zip(left, right))))}
 
 
 def _box_moved_on(edge, older, travelled):
@@ -912,22 +906,20 @@ class EventStoreSceneMixin:
             incident_id = alias[0]
         return None
 
-    @staticmethod
-    def _scene_join_subjects(conn, retained, duplicate):
+    def _scene_join_subjects(self, conn, retained, duplicate):
         if retained==duplicate:
             return True
         subjects=conn.execute("select id,association_locked,label_override from scene_objects where id in (?,?)",(retained,duplicate)).fetchall()
-        if len(subjects)!=2 or any(s["association_locked"] or s["label_override"] for s in subjects):
+        if len(subjects)!=2:
             return False
-        simultaneous=conn.execute(
-            "select a.payload_json as left_payload,b.payload_json as right_payload "
-            "from scene_observations a join scene_observations b on b.object_id=? "
-            "and b.camera_id=a.camera_id and abs(b.captured_epoch-a.captured_epoch)<=0.01 "
-            "where a.object_id=?",(duplicate,retained)).fetchall()
-        if any(_overlap(json.loads(pair["left_payload"]),json.loads(pair["right_payload"]))<0.5
-               for pair in simultaneous):
-            # A tracker switching between simultaneous people must not turn
-            # one shared frame into an association of their entire histories.
+        # A tracker switching between simultaneous people must not turn one
+        # shared frame into an association of their entire histories, and a
+        # sighting away from the other subject's track is not that object.
+        locked=any(s["association_locked"] or s["label_override"] is not None for s in subjects)
+        sides=([],[]) if locked else self._scene_join_sides(conn,retained,duplicate)
+        refusal=join_verdict(*sides,locked=locked)
+        self._scene_count_join(retained,duplicate,refusal)
+        if refusal:
             return False
         conn.execute("update scene_observations set object_id=? where object_id=?",(retained,duplicate))
         conn.execute(JOIN_SUBJECT_ALIASES_SQL,(retained,duplicate))
@@ -935,6 +927,62 @@ class EventStoreSceneMixin:
         if "scene_object_id" in columns:
             conn.execute(JOIN_SUBJECT_EMBEDDINGS_SQL,(retained,duplicate))
         return True
+
+    @staticmethod
+    def _scene_join_sides(conn, retained, duplicate):
+        """Each subject's sightings where the other was seen too: only there can they disagree."""
+        spans=[conn.execute(JOIN_SUBJECT_SPAN_SQL,(object_id,object_id)).fetchone() for object_id in (retained,duplicate)]
+        if any(span[0] is None for span in spans):
+            return [],[]
+        low=max(span[0] for span in spans)-JOIN_REACH_SECONDS
+        high=min(span[1] for span in spans)+JOIN_REACH_SECONDS
+        return tuple([Sighting(*row) for row in conn.execute(JOIN_SUBJECT_SIGHTINGS_SQL,(object_id,low,high))]
+                     for object_id in (retained,duplicate))
+
+    def _scene_count_join(self, retained, duplicate, refusal):
+        counts=self._scene_association_counts
+        name=(refusal+"_attempts") if refusal else "joined"
+        counts[name]=counts.get(name,0)+1
+        if not refusal:
+            return
+        # Either subject may be the one proposed as retained.
+        pair=(min(retained,duplicate),max(retained,duplicate),refusal)
+        if pair in self._scene_refused_pairs:
+            return
+        if len(self._scene_refused_pairs)>=JOIN_REFUSED_PAIRS_MAX:
+            self._scene_refused_pairs.clear()
+            counts["pair_resets"]=counts.get("pair_resets",0)+1
+        self._scene_refused_pairs.add(pair)
+        counts[refusal+"_pairs"]=counts.get(refusal+"_pairs",0)+1
+
+    def scene_association_counts(self):
+        """Subject joins made and refused, by reason, since this process started.
+
+        ``*_attempts`` counts verdicts: a refused pair is proposed again on
+        every replay of its event. ``*_pairs`` counts each pair of subjects
+        once a reason, until the bounded memory of pairs starts again
+        (``refused_pair_resets``). Both include the verdicts of a transaction
+        that later rolls back.
+        """
+        counts=dict(self._scene_association_counts)
+        return {"joined":counts.get("joined",0),
+                **{"refused_"+reason+kind:counts.get(reason+kind,0) for reason in JOIN_REFUSALS for kind in ("_attempts","_pairs")},
+                "refused_pair_resets":counts.get("pair_resets",0)}
+
+    def scene_subject_audit(self, incident_id):
+        """What the incident's unlocked subjects break: two places at one instant, a sighting off its own track.
+
+        Read-only. Every stored sighting is judged, including those the page
+        leaves out below the display threshold.
+        """
+        with self._connect() as conn:
+            incident_id=self._scene_resolve(conn,incident_id)
+            rows=conn.execute(
+                "select o.id,o.object_id,o.camera_id,o.captured_epoch,o.track_key,o.payload_json,"
+                "s.association_locked or s.label_override is not null "
+                "from scene_observations o join scene_episodes p on p.id=o.episode_id "
+                "join scene_objects s on s.id=o.object_id where p.incident_id=?",(incident_id,)).fetchall()
+        return audit_subjects([Sighting(*row[:6]) for row in rows],locked={row[1] for row in rows if row[6]})
 
     @staticmethod
     def _scene_remap_appearance(conn, object_ids):
