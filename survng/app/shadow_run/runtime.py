@@ -74,7 +74,7 @@ STAGES = (
     "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
     "picture", "picture_bytes", "picture_prune",
-    "trigger_lost", "trigger_queue_full",
+    "trigger_lost", "trigger_queue_full", "weak_ignored",
 )
 
 
@@ -159,6 +159,7 @@ class ShadowRuntime:
         self._unwritten: list[dict[str, Any]] = []
         self._picture_bytes_since_prune = 0
         self._live: dict[str, Any] = {"stretches": [], "incidents": [], "at": 0.0}
+        self._weak_ignored_counted = 0
         self._counts = {"open_stretches": 0, "open_incidents": 0, "open_gaps": 0, "cameras": 0}
 
     # ------------------------------------------------------------ lifecycle
@@ -687,6 +688,12 @@ class ShadowRuntime:
         )
 
     def _flush(self) -> None:
+        # Looks where a weak-only kind was ignored inside an open stretch (the
+        # accepted cost of "strong keeps it going"), counted per hour.
+        ignored = self.engine.counters["looks_weak_ignored"]
+        if ignored > self._weak_ignored_counted:
+            self.ledger.add("weak_ignored", count=ignored - self._weak_ignored_counted)
+            self._weak_ignored_counted = ignored
         fresh = self.engine.drain()
         self._write_pictures(fresh)
         records = self._unwritten + fresh

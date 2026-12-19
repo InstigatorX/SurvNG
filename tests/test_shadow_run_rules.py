@@ -723,3 +723,124 @@ def test_replay_from_records_reproduces_the_run():
     again = replay(inputs)
     assert [r["id"] for r in again.records if r["type"] == "stretch"] == \
         [r["id"] for r in feed.engine.records if r["type"] == "stretch"]
+
+
+# -------------------------------------------- strong keeps it going (live day 1)
+BUSH = (0.02, 0.62, 0.10, 0.92)  # lower left: a bush and fence read as a faint person
+
+
+def _gate_case(feed, t0=T0):
+    """The owner's Gate camera, 19 Dec 12:23: a car at 97% on two looks, gone in
+    seconds; then 'person 28%' / 'person 32%' on and off at the bush."""
+    feed.engine.trigger("gate", t0)
+    feed.look("gate", t0 - 2)
+    feed.look("gate", t0 - 1)
+    feed.look("gate", t0, car(0.97, zone="Drive"))
+    feed.look("gate", t0 + 0.5, car(0.97, zone="Drive"))
+    t, i = t0 + 1.0, 0
+    while feed.engine.stretch_open("gate") is not None and t < t0 + 1800:
+        weak = ("person", 0.28 if i % 2 else 0.32, BUSH, "Drive")
+        feed.look("gate", t, *((weak,) if i % 3 != 2 else ()))  # on and off
+        i += 1
+        t += 1.0 if t - t0 < 20 else 2.0
+    return t
+
+
+def test_weak_detections_at_one_place_do_not_keep_a_vehicle_incident_open():
+    feed = Feed()
+    _gate_case(feed)
+    stretches = feed.stretches()
+    assert len(stretches) == 1
+    stretch = stretches[0]
+    assert set(stretch["kinds"]) == {"vehicle"}  # the faint person never joined
+    assert stretch["end_reason"] == "quiet"
+    assert stretch["closed_t"] - (T0 + 0.5) == pytest.approx(30, abs=2.1)  # 30 s after the car was last seen
+    assert len(feed.sounds()) == 1  # the car only; no "count rise (person)" sound
+    assert feed.engine.counters["looks_weak_ignored"] > 10  # the cost, counted
+
+
+def test_a_weak_only_kind_never_joins_an_open_stretch_or_sounds():
+    feed = Feed()
+    _open_person(feed)
+    t = T0 + 0.5
+    for i in range(20):
+        t += 1
+        feed.look("door", t, person(), ("dog", 0.3, (0.1, 0.6, 0.2, 0.8), "Front door"))
+    stretch = feed.engine.stretch_open("door")
+    assert set(stretch.kinds) == {"person"}
+    assert len(feed.sounds()) == 1
+    feed.look("door", t + 1, person(), ("dog", 0.8, (0.1, 0.6, 0.2, 0.8), "Front door"))
+    assert set(feed.engine.stretch_open("door").kinds) == {"person", "animal"}  # strong: it joins
+
+
+def test_weak_looks_extend_only_near_a_strong_look_of_the_same_kind():
+    feed = Feed()
+    _open_person(feed)  # strong at T0 and T0+0.5
+    feed.look("door", T0 + 5, person(0.3))  # within 10 s of a strong look: present
+    assert feed.engine.stretch_open("door").last_presence_t == T0 + 5
+    feed.look("door", T0 + 12, person(0.3))  # weak again, 11.5 s after the last strong look
+    feed.look("door", T0 + 14, person(0.3))  # two weak looks no longer make presence
+    assert feed.engine.stretch_open("door").last_presence_t == T0 + 5
+
+
+def test_at_the_bound_a_kind_gone_minutes_earlier_ends_with_its_own_fact():
+    feed = Feed()
+    feed.look("yard", T0, car(), person())
+    feed.look("yard", T0 + 0.5, car(), person())
+    t = T0 + 1
+    while t < T0 + 605:  # the car is gone at once, the person stays
+        feed.look("yard", t, person())
+        t += 2
+    closed = feed.stretches(closed=True)[0]
+    assert closed["end_reason"] == "bound"
+    assert closed["kinds"]["person"]["end"] == "still going"
+    assert closed["kinds"]["vehicle"]["end"] == "no longer seen in Driveway"
+    follow = feed.engine.stretch_open("yard")
+    assert follow.follow_on and set(follow.kinds) == {"person"}
+
+
+def test_a_faint_box_that_never_moves_becomes_scenery_after_two_minutes():
+    memory = SpotMemory(ShadowSettings())
+    clock = 0.0
+    while clock <= 118:
+        memory.observe(t=T0 + clock, clock=clock, light="colour", loose=False,
+                       detections=[("person", BUSH)], confidences=[0.3])
+        clock += 2
+    assert memory.spots[0].status == PROVISIONAL
+    matches, _ = memory.observe(t=T0 + 122, clock=122, light="colour", loose=False,
+                                detections=[("person", BUSH)], confidences=[0.3])
+    assert memory.spots[0].status == STAYING and memory.spots[0].max_confidence < 0.45
+    # A subject that has been strong keeps the 30-minute rule.
+    strong = SpotMemory(ShadowSettings())
+    clock = 0.0
+    while clock <= 300:
+        strong.observe(t=T0 + clock, clock=clock, light="colour", loose=False,
+                       detections=[("person", PERSON)], confidences=[0.9 if clock == 0 else 0.3])
+        clock += 2
+    assert strong.spots[0].status == PROVISIONAL
+
+
+def test_once_the_faint_box_is_scenery_trigger_windows_open_nothing():
+    feed = Feed()
+    t = _gate_case(feed)
+    # Trigger windows go on looking at the bush; after about 2 minutes of looked
+    # time it is scenery and opens nothing more.
+    opened_before = len(feed.stretches())
+    for window in range(12):
+        t += 300
+        feed.engine.trigger("gate", t)
+        for offset, on in ((0, True), (0.5, True), (1, False), (3, True), (5, True), (8, True)):
+            feed.look("gate", t + offset, *((("person", 0.3, BUSH, "Drive"),) if on else ()))
+        watch, i = t + 9, 0
+        while feed.engine.stretch_open("gate") is not None and watch < t + 200:  # watched like the runtime does
+            feed.look("gate", watch, *((("person", 0.3, BUSH, "Drive"),) if i % 3 != 2 else ()))
+            watch, i = watch + 2, i + 1
+        feed.engine.tick(t + 250)
+    windows = [t - (11 - w) * 300 for w in range(12)]
+    early = [s for s in feed.stretches() if windows[0] <= s["opened_t"] < windows[7]]
+    late = [s for s in feed.stretches() if s["opened_t"] >= windows[7]]
+    # Before it is scenery, the unchanged "3 of 5 weak" opening rule still lets
+    # the bush open short false incidents on its own (reported to the owner).
+    assert early and all(s["closed_t"] - s["opened_t"] < 60 for s in early)
+    assert late == []  # after about 2 minutes of looked time: scenery, nothing opens
+    assert len(feed.stretches()) == opened_before + len(early)

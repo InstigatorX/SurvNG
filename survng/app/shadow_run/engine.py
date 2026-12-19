@@ -483,6 +483,7 @@ class ShadowEngine:
         matches, events = cam.spots.observe(
             t=look.t, clock=cam.clock, light=look.light, loose=loose,
             detections=[(item.kind, item.box) for item in boxes],
+            confidences=[item.confidence for item in boxes],
         )
         summary = LookSummary(
             t=look.t, seq=look.seq, source=look.source, light=look.light, motion=look.motion, kinds={},
@@ -514,12 +515,14 @@ class ShadowEngine:
             if not match.touching and item.confidence > kl.best_free:
                 kl.best_free = item.confidence
 
-        # Presence: 0.45 on this look, or 0.25 here and on another look within 10 s.
+        # Presence: strong on this look, or weak here within
+        # presence_pair_window_s of a look where the same kind was strong.
+        # Strong keeps it going; weak only helps, never on its own.
         for kind, kl in summary.kinds.items():
             if kl.best_any >= s.strong_confidence:
                 summary.present.add(kind)
             elif any(
-                old.best_any(kind) >= s.floor_confidence and look.t - old.t <= s.presence_pair_window_s
+                old.best_any(kind) >= s.strong_confidence and look.t - old.t <= s.presence_pair_window_s
                 for old in cam.history
             ):
                 summary.present.add(kind)
@@ -662,6 +665,16 @@ class ShadowEngine:
         s = self.settings
         stretch.looks += 1
         present = set(summary.present) | set(force)
+        for kind in list(present):
+            kl = summary.kinds.get(kind)
+            # A new kind joins an open stretch only on a strong detection
+            # (or as one of the kinds that opened it).
+            if kl is not None and kind not in stretch.kinds and kind not in force and kl.best_any < s.strong_confidence:
+                present.discard(kind)
+        ignored = {kind for kind in summary.kinds if kind not in present}
+        if ignored:
+            # The accepted cost: a weak-only kind no longer extends or joins.
+            self.counters["looks_weak_ignored"] += 1
         chooser = self.pictures.get(stretch.id)
         for kind in present:
             kl = summary.kinds.get(kind)
@@ -853,7 +866,7 @@ class ShadowEngine:
             cam.spots.status_of(spot_id) == STANDING for spot_id in stretch.vehicle_spot_ids
         )
         for kind, facts in stretch.kinds.items():
-            if reason == "bound":
+            if reason == "bound" and facts.present_now:
                 stretch.end_facts[kind] = "still going"
             elif reason == "interrupted":
                 stretch.end_facts[kind] = "interrupted"
@@ -861,6 +874,7 @@ class ShadowEngine:
                 stretch.end_facts[kind] = "parked"
             else:
                 stretch.end_facts[kind] = f"no longer seen in {facts.last_zone or 'view'}"
+            # At the bound only the kinds still present go on into the follow-on.
             facts.present_now = False if reason != "bound" else facts.present_now
         if stretch.recorded and not stretch.movement:
             stretch.would_describe = self._would_describe(cam, stretch)
