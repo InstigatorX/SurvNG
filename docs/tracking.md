@@ -12,6 +12,29 @@ Tracking follows each object through an incident after recorded confirmation. It
 
 Tracking works on bounded samples of the main recording, not on every source frame. Track IDs are local to one camera; identities across cameras are suggested for investigation only.
 
+## Subjects in an incident
+
+An incident lists each object once, as a subject, even though several sources report it: the trigger's own evidence, recorded tracking, detections too faint to track, and a new track after the tracker lost the object. New evidence continues a subject already in the incident, on the same camera and with the same label, when the subject was in that place at that time:
+
+- **Seen there.** A sighting of the subject within 2 seconds overlaps the new box by 65%. When the subject was sighted within 2 seconds both before and after, only the place between those two sightings counts.
+- **On its path.** The subject was hidden for at most 5 seconds and the new box is where the subject would be had it kept the speed of its last sightings. The box overlaps that place by 65%, or it is at least a third of the expected area and no further away than half the distance covered plus a quarter of the box's shorter side. Speed is read from two sightings at least a second apart. A path that has left the frame continues nothing.
+- **At rest.** The subject was at rest there, and was not sighted anywhere else within 2 seconds. A subject is at rest when its own boxes over the last 1 to 10 seconds overlap by 70%. New evidence continues it this way within 5 seconds. Up to 45 seconds earlier or later, the new evidence must be at rest there too: a new subject that begins where another rested is joined to it once it has stayed there for at least a second (every box overlapping where it began by half or more), provided no one else stood in that place meanwhile and the subject at rest was not seen elsewhere. Someone who walks off from where another stood, at a door for example, stays a separate subject.
+
+A glimpse is an untracked detection that became a subject by itself because nothing was known to be there yet. It is judged again as a tracked subject gains sightings: when the glimpse falls between two consecutive sightings of that subject and within 2 seconds of one of them, and, during the first 5 seconds of a subject that now has a path, when the glimpse lies in the 5 seconds before the subject was first seen. Nothing with a track or a second sighting is taken over this way.
+
+What stays separate:
+
+- A subject sighted elsewhere in the same frame is never joined. One analysis pass reports an object once a frame, so two new detections of one frame are never one subject.
+- Being seen there outranks the other two rules. When two subjects fit equally, or two new tracks of one frame fit one subject, the evidence stays a separate subject. A new track outranks an untracked detection of its frame.
+- Once tracking of an incident finishes, any other subject whose every sighting lies on one track is joined to it: each sighting has tracked sightings close on both sides (0.6 s for vehicles, 1 s otherwise; 0.3 s at the track's ends), its box is where the track was, and in the tracking frames around it no other detection of that label is near the track. Only its sightings from the main recording are judged; its live-stream sightings, timed by another clock, go along with it. A subject with a track of its own, one an operator corrected, and one that fits two tracks are left as they are.
+- The live stream drives alerts; the main recording is the incident's record of what was where. A subject only the live stream saw is left out of the subject list when the main recording shows an object of that label on the same camera, near it in the frame (overlapping, or within a box's width across and height up or down), within 1 second of each of its sightings. Its sightings stay stored and alert decisions name the subject that covers them. A live-only subject the main recording does not cover stays listed, so nothing an alert saw disappears.
+- Tracking reads only the main stream: while an incident is live it follows main-stream frames (starting the main stream if needed), and live frames are no longer kept to bridge a main segment that is still being written.
+- A subject hidden for more than 5 seconds while moving comes back as a new subject. A subject seen once, or only within one second, has neither speed nor rest to continue from.
+- Subjects are not joined across a known gap in the recording, and corrected subjects are left as the administrator set them.
+- Evidence recorded as context rather than activity keeps its earlier rule for being seen there: an overlapping sighting within 45 seconds.
+
+An administrator can still say two sightings are the same object on the incident page.
+
 ## Trackers
 
 **Tracker implementation** (`implementation`) applies to new tracking sessions after a configuration reload.
@@ -28,6 +51,7 @@ Sparse Identity association runs in this order: confirmed high-confidence matche
 - freezes gallery updates while boxes heavily overlap;
 - prunes completed tracks older than `reid_max_age_seconds`;
 - with **Entity relink after long gaps** (or the **Person retention** profile), gives a new tracklet the same `entity_id` after long-gap ReID recovery, without claiming the trajectory was continuous.
+  Nothing else reads that `entity_id` unless **Show relinked objects as one on the incident** is on: then tracking records the link, and the incident page lists the new tracklet as the earlier object when no position evidence placed the tracklet, both come from the same tracking run with the same label, no operator correction covers either, and the earlier object was seen nowhere after its track ended. This is decided each time the incident is shown, so a sighting that arrives later and shows the earlier object elsewhere separates them again. The stored objects stay separate. The object shows "Linked by appearance" with the gap. Turning the setting off stops recording new links; links in incidents already tracked stay.
 
 ## Settings
 
@@ -37,10 +61,13 @@ Sparse Identity association runs in this order: confirmed high-confidence matche
 | **Tracker implementation** | `implementation` | `survng_sparse_identity` | See above |
 | **Retention profile** | `tracking_profile` | `default` | `person_retention` raises the floors of lost-object grace (5 s), lost appearance memory (30 s) and appearance similarity (0.72), and turns on entity relink |
 | **Entity relink after long gaps** | `entity_relink_enabled` | `false` | See above |
+| **Show relinked objects as one on the incident** | `entity_relink_joins_objects` | `false` | Off by default because a wrong appearance link can hide a second person. Needs Sparse Identity, ReID and entity relink. Applies to tracking runs started after it is turned on; links already made stay. |
 | **When to analyze extra details** | `analysis_mode` | `eager` | `on_demand` (experimental) defers detailed recorded tracking until someone selects **Analyze** on the incident; alert verification and recording are unchanged |
 | **Pick the best cover after activity ends** | `detector.best_cover_pass_enabled` | `false` | After the activity window closes, sample it at a low rate and replace the cover only with a clearly better main-recording view. No new alert is sent. |
 | **Best cover frames** | `detector.best_cover_max_frames` | `12` | Most frames checked per incident window |
 | **Tracking detail** | `sample_fps` | `2` | 1, 2, 3 or 5 frames per second, each run through the detector |
+| **Decode recordings: H.264 cameras** | `recorded_decode_h264` | `software` | How recorded tracking decodes H.264 recordings: `software`, `gpu_decode` or `gpu_decode_and_scale` (see below) |
+| **Decode recordings: H.265 (HEVC) cameras** | `recorded_decode_hevc` | `software` | The same for H.265 recordings. Other formats always decode in software |
 | **Do not track** | `excluded_labels` | `face` | Labels that get no track IDs |
 | **Maximum duration** | `max_session_seconds` | `15` | Seconds after the initial detection |
 | **Lost-object grace** | `lost_timeout_seconds` | `3` | Seconds an obstructed object is kept |
@@ -53,6 +80,16 @@ Sparse Identity association runs in this order: confirmed high-confidence matche
 | **Box match overlap** | `match_iou_threshold` | `0.20` | Overlap needed to keep an ID |
 | **Movement match distance** | `match_center_distance_ratio` | `0.65` | Reconnects nearby boxes when overlap changes quickly |
 | **Maximum tracks per incident** | `max_tracks_per_session` | `100` | Safety limit for noisy detector output |
+
+## Decoding recordings on the GPU
+
+Recorded tracking decodes the camera's main recording and resizes each analyzed frame to at most 1280 pixels wide. Each format, H.264 and H.265, has its own choice:
+
+- **Software (CPU).** The default.
+- **GPU decode, CPU resize** (`gpu_decode`). The GPU decodes through VAAPI and the CPU resizes. The frames are byte-identical to software, so tracking, covers and evidence images are unchanged. It saves CPU; on high-resolution H.264 it can take longer than software, because full-size frames are copied off the GPU. 10-bit and other formats it cannot reproduce exactly decode in software under this choice.
+- **GPU decode and resize** (`gpu_decode_and_scale`). Least CPU and usually fastest, but the pictures differ slightly from software, and resizing runs on the same GPU engine as object detection, which slows detection while it runs.
+
+A GPU option falls back to software for a recording the GPU cannot decode. **Test my system**, under the two choices, decodes a recent recording of each format with each option (up to two cameras per format, largest first), checks the frames against software, and suggests settings. It suggests GPU decode only when the frames are identical and it is not slower, or much cheaper in CPU and only a little slower; it reports GPU resizing but never suggests it. The test runs in a separate process, takes up to a few minutes, and does not measure the effect on object detection.
 
 ## Memory use of Tracking detail
 

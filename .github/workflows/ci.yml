@@ -123,6 +123,7 @@ jobs:
             tests/test_proxy.py \
             tests/test_ffmpeg_input.py \
             tests/test_worker_topology.py \
+            tests/test_opencv_thread_cap.py \
             tests/test_recording_path_indexes.py \
             tests/test_volume_identity.py \
             tests/test_database_retention.py \
@@ -162,6 +163,8 @@ jobs:
             tests/test_incident_reviews.py \
             tests/test_incident_queries.py \
             tests/test_scene_zone_admission.py \
+            tests/test_scene_live_superseded_query.py \
+            tests/test_decode_benchmark.py \
             tests/test_zone_rules_table.py \
             tests/test_incident_activity.py \
             tests/test_incident_ai_artifacts.py \

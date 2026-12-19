@@ -84,6 +84,8 @@ class SceneIncidentTest(unittest.TestCase):
             gallery.assert_not_called()
         detail.pop("evidence_images")
         detail.pop("priority_candidates")
+        # Notifications leave out what the main recording covered.
+        detail.pop("covered_live_subjects")
         self.assertEqual(payload, detail)
 
     def test_notification_snapshot_reads_signature_and_roster_together(self):
