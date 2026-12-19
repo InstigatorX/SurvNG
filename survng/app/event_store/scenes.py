@@ -574,31 +574,35 @@ def _without_covered_live_subjects(subjects):
         covered.append({**subject, "covered_by": max(sorted(votes), key=lambda owner: votes[owner])})
     return kept, covered
 
-def _with_appearance_joins(grouped):
+def _with_appearance_joins(grouped, stored):
     """List a tracklet that ReID recognised after a gap as the earlier object.
 
-    ``grouped`` maps stored subject ids to subjects whose observations are in
-    time order. Decided on read from what is stored now, so evidence that
-    arrives later changes it at once and nothing needs undoing. A subject
-    follows its link only when its own first sighting carries ``reid_relink``
-    (no position evidence placed it), names one other subject of the same
-    tracking pass and label, neither is corrected by an operator, the earlier
-    object was not seen after that track ended, and this subject was first
-    seen after that. Returns the subjects to list and the joined ids.
+    ``grouped`` maps stored subject ids to the listed subjects, their visible
+    observations in time order. ``stored`` maps every stored subject id of
+    the incident to all its ``(epoch, payload)`` sightings in time order,
+    hidden ones included: position evidence the list does not show still
+    counts. Decided on read from what is stored now, so evidence that arrives
+    later changes it at once and nothing needs undoing. A subject follows its
+    link only when its own first stored sighting carries ``reid_relink`` (no
+    position evidence placed it), names one other subject of the same
+    tracking pass and label, neither is corrected by an operator, and the
+    earlier object was not seen after that track ended, bar a sample within
+    RELINK_SAMPLE_SECONDS beside its last box, nor after the tracklet began.
+    A joined subject keeps each stored part in ``_parts`` so that its visible
+    intervals do not bridge the gap. Returns the subjects to list and the
+    joined ids.
     """
-    def epoch(observation):
-        return _epoch(observation["captured_at"])
-
     owners = {}
-    for subject_id, subject in grouped.items():
-        for observation in subject["observations"]:
-            if observation.get("scene_track_key"):
-                owners.setdefault(str(observation["scene_track_key"]), set()).add(subject_id)
+    for subject_id, sightings in stored.items():
+        for _, payload in sightings:
+            if payload.get("scene_track_key"):
+                owners.setdefault(str(payload["scene_track_key"]), set()).add(subject_id)
     candidates = sorted(
-        (epoch(subject["observations"][0]), subject_id) for subject_id, subject in grouped.items()
-        if subject["observations"] and isinstance(subject["observations"][0].get("reid_relink"), dict)
-        and not subject["association_corrected"])
-    joined = {}
+        (sightings[0][0], subject_id) for subject_id, sightings in stored.items()
+        if subject_id in grouped and grouped[subject_id]["observations"]
+        and isinstance(sightings[0][1].get("reid_relink"), dict)
+        and not grouped[subject_id]["association_corrected"])
+    joined, evidence = {}, {subject_id: list(sightings) for subject_id, sightings in stored.items()}
 
     def root(subject_id):
         while subject_id in joined:
@@ -607,41 +611,46 @@ def _with_appearance_joins(grouped):
 
     for start, subject_id in candidates:
         subject = grouped[subject_id]
-        first = subject["observations"][0]
+        first = stored[subject_id][0][1]
         relink = first["reid_relink"]
         key, source_key = str(first.get("scene_track_key") or ""), str(relink.get("track_key") or "")
         if (not key.startswith("tracking:") or not source_key.startswith("tracking:") or key == source_key
                 or key.rsplit(":", 1)[0] != source_key.rsplit(":", 1)[0]):
             continue
         targets = {root(owner) for owner in owners.get(source_key, ())} - {subject_id}
-        if len(targets) != 1:
+        if len(targets) != 1 or next(iter(targets)) not in grouped:
             continue
-        target = grouped[next(iter(targets))]
+        target_id = next(iter(targets))
+        target = grouped[target_id]
         if target["association_corrected"] or target["label"] != subject["label"]:
             continue
-        track = [observation for observation in target["observations"] if observation.get("scene_track_key") == source_key]
+        track = [(at, payload) for at, payload in evidence[target_id] if payload.get("scene_track_key") == source_key]
         if not track:
             continue
-        last = track[-1]
-        ended = epoch(last)
-        later = [observation for observation in target["observations"] if epoch(observation) > ended]
-        if any(epoch(observation) > ended + RELINK_SAMPLE_SECONDS or _overlap(observation, last) < SUBJECT_MATCH_OVERLAP
-               for observation in later):
+        ended, last = track[-1]
+        later = [(at, payload) for at, payload in evidence[target_id] if at > ended]
+        if any(at > ended + RELINK_SAMPLE_SECONDS or _overlap(payload, last) < SUBJECT_MATCH_OVERLAP
+               for at, payload in later):
             continue
-        if start <= max([ended] + [epoch(observation) for observation in later]):
+        if start <= max([ended] + [at for at, _ in later]):
             continue
-        target["observations"] = sorted(target["observations"] + subject["observations"], key=epoch)
+        parts = target.pop("_parts", None) or [target["observations"]]
+        target["_parts"] = parts + [subject["observations"]]
+        target["observations"] = sorted(target["observations"] + subject["observations"],
+                                        key=lambda observation: _epoch(observation["captured_at"]))
         target["first_seen_at"] = target["observations"][0]["captured_at"]
         target["last_seen_at"] = target["observations"][-1]["captured_at"]
-        if subject["confidence"] > target["confidence"]:
-            target.update(confidence=subject["confidence"], source_event_id=subject.get("source_event_id"),
-                          object_index=subject.get("object_index"))
+        target["confidence"] = max(target["confidence"], subject["confidence"])
+        if not isinstance(target.get("object_index"), int) and isinstance(subject.get("object_index"), int):
+            # Find similar needs a box on an event's own picture.
+            target.update(source_event_id=subject.get("source_event_id"), object_index=subject["object_index"])
         if subject["certainty"] == "observed":
             target["certainty"] = "observed"
         target.setdefault("appearance_joins", []).append({
-            "at": first["captured_at"], "gap_seconds": float(relink.get("gap_seconds") or 0.0),
+            "at": subject["observations"][0]["captured_at"], "gap_seconds": float(relink.get("gap_seconds") or 0.0),
             "similarity": float(relink.get("similarity") or 0.0)})
-        joined[subject_id] = target["id"]
+        evidence[target_id] = sorted(evidence[target_id] + evidence[subject_id], key=lambda sighting: sighting[0])
+        joined[subject_id] = target_id
     return {subject_id: subject for subject_id, subject in grouped.items() if subject_id not in joined}, \
         {subject_id: root(subject_id) for subject_id in joined}
 
@@ -2121,9 +2130,10 @@ class EventStoreSceneMixin:
                                     "from scene_observations o join scene_objects s on s.id=o.object_id "
                                     "join scene_episodes p on p.id=o.episode_id where p.incident_id=? order by o.captured_epoch,o.id",(incident_id,)).fetchall()
         visible, decoded = [], []
-        grouped = {}
+        grouped, stored = {}, {}
         for row in observations:
             raw = json.loads(row["payload_json"])
+            stored.setdefault(row["object_id"], []).append((row["captured_epoch"], raw))
             if not _display_confidence(raw):
                 continue
             visible.append(row)
@@ -2147,11 +2157,18 @@ class EventStoreSceneMixin:
             if row["label_override"] or item.get("historical_track_confirmed") or (item.get("confidence_provenance") != "track_summary" and float(item.get("confidence") or 0)>=float(item.get("scene_confirmation_threshold", .45)) and int(item.get("temporal_observations") or item.get("track_observations") or 1)>=2):
                 subject["certainty"] = "observed"
         observations = visible
-        grouped, appearance_joined = _with_appearance_joins(grouped)
+        grouped, appearance_joined = _with_appearance_joins(grouped, stored)
         episode_by_observation = {row["id"]: row["episode_id"] for row in observations}
         for subject in grouped.values():
             subject["observation_count"]=len(subject["observations"])
-            subject["visible_intervals"]=_scene_visible_intervals([(episode_by_observation[o["id"]], o) for o in subject["observations"]])
+            parts = subject.pop("_parts", None)
+            if parts:
+                # A subject joined by appearance was not seen across the gap.
+                subject["visible_intervals"]=sorted((interval for part in parts for interval in
+                                                     _scene_visible_intervals([(episode_by_observation[o["id"]], o) for o in part])),
+                                                    key=lambda interval: _epoch(interval["start_at"]))
+            else:
+                subject["visible_intervals"]=_scene_visible_intervals([(episode_by_observation[o["id"]], o) for o in subject["observations"]])
             strong_times = {o["captured_at"] for o in subject["observations"] if o.get("confidence_provenance") != "track_summary" and float(o.get("confidence") or 0)>=float(o.get("scene_confirmation_threshold", .45))}
             if len(strong_times)>=2:
                 subject["certainty"]="observed"

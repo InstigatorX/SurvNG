@@ -1008,3 +1008,40 @@ def test_relink_chain_lists_one_object_and_alerts_name_it(tmp_path):
     incident = store.scene_incident(event_id=event["id"])
     named = {item["object_id"] for decision in incident["alert_decisions"] for item in decision.get("objects", [])}
     assert named == {found[0]["id"]}
+
+
+def test_relink_counts_hidden_sightings_of_the_earlier_object(tmp_path):
+    # Low-confidence sightings are not listed, but still place the first
+    # person at the gate while the tracklet walks elsewhere.
+    _, found = walked_out_and_back(EventStore(tmp_path), lambda event: [
+        relinked(event, second, x) for second, x in ((15, 70), (16, 72), (17, 74))],
+        lambda event: [tracked(event, second, confidence=.3, confidence_threshold=.5, confidence_eligible=False)
+                       for second in (8, 12, 16)])
+    assert len(found) == 2
+    assert not any(subject.get("appearance_joins") for subject in found)
+
+
+def test_relink_claimed_twice_lists_only_the_first_claimant(tmp_path):
+    _, found = walked_out_and_back(EventStore(tmp_path), lambda event: [
+        relinked(event, second, x) for second, x in ((15, 70), (16, 72))]
+        + [relinked(event, second, x, track=8) for second, x in ((15.5, 40), (16.5, 42))])
+    assert len(found) == 2
+    assert sum(len(subject.get("appearance_joins") or []) for subject in found) == 1
+
+
+def test_relinked_object_is_not_drawn_across_the_gap(tmp_path):
+    _, found = walked_out_and_back(EventStore(tmp_path), lambda event: [
+        relinked(event, second, x) for second, x in ((15, 70), (16, 72))])
+    intervals = found[0]["visible_intervals"]
+    assert len(intervals) == 2
+    assert intervals[0]["end_at"].endswith(":00:03+00:00") and intervals[1]["start_at"].endswith(":00:15+00:00")
+
+
+def test_correcting_a_relinked_object_shows_both_parts_again(tmp_path):
+    store = EventStore(tmp_path)
+    event, found = walked_out_and_back(store, lambda event: [
+        relinked(event, second, x) for second, x in ((15, 70), (16, 72))])
+    assert len(found) == 1
+    with store._connect() as conn:
+        conn.execute("update scene_objects set association_locked=1 where id=?", (found[0]["id"],))
+    assert len(subjects(store, event)) == 2
