@@ -801,6 +801,129 @@ class CameraWorkerTest(unittest.TestCase):
             self.assertTrue(worker._effective_spatial_alignment["reliable"])
             self.assertEqual(worker._stream_alignment._failures, 0)
 
+    def _restart_alignment_worker(self, root: Path):
+        camera = CameraConfig(
+            id="gate",
+            name="Gate",
+            stream_url="rtsp://camera/main",
+            live_stream_url="rtsp://camera/sub",
+        )
+        worker = make_worker(camera, root)
+        worker._stop.clear()
+        live = CapturedFrame(
+            source="live",
+            image=np.zeros((8, 8, 3), dtype=np.uint8),
+            captured_at_epoch=1_000_000.0,
+            captured_at_monotonic=100.0,
+            captured_at_iso="2026-01-01T00:00:00+00:00",
+            width=8,
+            height=8,
+            sequence=1,
+        )
+        worker.capture = Mock()
+        worker.capture.request_frame = Mock(return_value=live)
+        worker._effective_spatial_alignment = {"mode": "auto", "reliable": False}
+        return worker
+
+    def test_restart_alignment_ignores_the_previous_process_segment(self) -> None:
+        # The previous process closed its last segment seconds before this one
+        # started. The scene changed before the first new segment closed, so
+        # that still fails on an unchanged view; it must not be scored.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            worker = self._restart_alignment_worker(root)
+            old, new = root / "old.mp4", root / "new.mp4"
+            old.touch()
+            new.touch()
+            started = 1_000_000.0
+            clock = {"now": started + 2.0}
+            old_row = {"path": str(old), "start_epoch": started - 4.0, "duration_seconds": 3.3}
+            new_row = {"path": str(new), "start_epoch": started + 7.0, "duration_seconds": 10.0}
+            lookups = {"n": 0}
+
+            def rows(*_args, **_kwargs):
+                lookups["n"] += 1
+                if lookups["n"] <= 5:
+                    return [old_row]
+                clock["now"] = started + 20.0
+                return [old_row, new_row]
+
+            stills = {old: 1, new: 2}
+            compared: list[int] = []
+
+            def estimate(_live, main):
+                compared.append(int(main[0, 0, 0]))
+                return None if main[0, 0, 0] == 1 else (1.0, 1.0, 0.0, 0.0)
+
+            worker._spatial_alignment_reference_after_epoch = started
+            recorder = worker.motion_object_detector.recorder
+            with (
+                patch("survng.app.camera.time.time", side_effect=lambda: clock["now"]),
+                patch("survng.app.camera.decode_recording_still",
+                      side_effect=lambda path, **_kw: np.full((8, 8, 3), stills[Path(path)], dtype=np.uint8)),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS", 0.0),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_POLL_SECONDS", 0.01),
+                patch.object(worker._stream_alignment, "_estimate", side_effect=estimate),
+                patch.object(recorder, "recording_rows", side_effect=rows),
+            ):
+                worker._run_startup_spatial_alignment(worker.runtime_state.generation)
+            self.assertGreater(lookups["n"], 5)
+            self.assertEqual(compared, [2, 2, 2])
+            self.assertTrue(worker._effective_spatial_alignment["reliable"])
+
+    def test_alignment_scores_a_failed_still_once_and_waits_for_the_next_segment(self) -> None:
+        # Lights changed after the first segment: its still fails against every
+        # later live frame. One strike, then the next segment calibrates.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            worker = self._restart_alignment_worker(root)
+            first, second = root / "first.mp4", root / "second.mp4"
+            first.touch()
+            second.touch()
+            started = 1_000_000.0
+            clock = {"now": started + 20.0}
+            first_row = {"path": str(first), "start_epoch": started + 7.0, "duration_seconds": 10.0}
+            second_row = {"path": str(second), "start_epoch": started + 17.0, "duration_seconds": 10.0}
+            lookups = {"n": 0}
+
+            def rows(*_args, **_kwargs):
+                lookups["n"] += 1
+                if lookups["n"] <= 8:
+                    return [first_row]
+                clock["now"] = started + 30.0
+                return [first_row, second_row]
+
+            stills = {first: 1, second: 2}
+            compared: list[int] = []
+
+            def estimate(_live, main):
+                compared.append(int(main[0, 0, 0]))
+                return None if main[0, 0, 0] == 1 else (1.0, 1.0, 0.0, 0.0)
+
+            worker._spatial_alignment_reference_after_epoch = started
+            recorder = worker.motion_object_detector.recorder
+            with (
+                patch("survng.app.camera.time.time", side_effect=lambda: clock["now"]),
+                patch("survng.app.camera.decode_recording_still",
+                      side_effect=lambda path, **_kw: np.full((8, 8, 3), stills[Path(path)], dtype=np.uint8)),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS", 0.0),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_POLL_SECONDS", 0.01),
+                patch.object(worker._stream_alignment, "_estimate", side_effect=estimate),
+                patch.object(recorder, "recording_rows", side_effect=rows),
+            ):
+                worker._run_startup_spatial_alignment(worker.runtime_state.generation)
+            self.assertGreater(lookups["n"], 8)
+            self.assertEqual(compared, [1, 2, 2, 2])
+            self.assertTrue(worker._effective_spatial_alignment["reliable"])
+            self.assertEqual(worker._stream_alignment._failures, 0)
+
+    def test_detection_on_bounds_the_reference_to_segments_after_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            worker = self._restart_alignment_worker(Path(temp_dir))
+            with patch("survng.app.camera.time.time", return_value=1_234.5):
+                worker._request_spatial_alignment_calibration(reason="detection_enabled")
+            self.assertEqual(worker._spatial_alignment_reference_after_epoch, 1_234.5)
+
     def test_startup_spatial_alignment_timeout_stays_checking(self) -> None:
         camera = CameraConfig(
             id="gate",
