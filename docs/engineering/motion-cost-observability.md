@@ -77,3 +77,86 @@ are unmeasured; collector self CPU alone does not establish overhead. Do not
 change motion policy during the attribution capture. These measurements can
 identify expensive operations but do not establish recall, recording continuity,
 or the CPU savings of a future optimization.
+
+## Incident analysis cost per stage
+
+`cameras[].analysis_cost` reports what each stage of incident analysis has
+spent on that camera since the process started. It is reporting only: each
+stage adds the counts and times its pass already measured.
+
+`incident_views` counts new camera views of incidents (one per camera per
+incident), the unit to divide by. `stages` has one row per stage, in the order
+an incident meets them:
+
+| Stage | Pass |
+|---|---|
+| `live` | The fresh live-frame check on a camera, motion, doorbell or speech notice. |
+| `discovery` | One scene discovery sample. |
+| `refinement` | Recorded refinement of a notice. A refinement resumed at a later stage is another pass. |
+| `confirmation` | Recorded confirmation of a discovery. |
+| `cover` | A recorded cover retry. |
+| `tracking` | One claim of recorded tracking (one processing budget), not one incident. |
+
+| Field | Meaning |
+|---|---|
+| `passes` | Completed passes. A pass that raised is not counted. |
+| `detector_calls` | Object detector requests, including ones shed or preempted and retried. |
+| `detector_ms` | Wall time inside those requests, including waiting for inference capacity. |
+| `frames_decoded` | Recorded frames decoded. Live frames are not decoded here and count zero. For `tracking`, only frames from recordings that the session used. |
+| `memory_frames` | `tracking` only: frames taken from the in-memory frame history (640 px, about 13 s at 2 fps) instead of a recording. They cost no decoder; a camera whose tracking keeps up with the live edge is served mostly from memory. |
+| `decode_processes` | Decoder launches: batch reads plus single-frame fallback reads. For `tracking`, recording files opened by its frame reads; each runs one probe and one decoder. |
+| `frame_reads` | `tracking` only: frame reads asked of the provider, including empty ones. At the live edge the session asks again every 0.25 s until the next frame exists, so reads well above `frames_decoded + memory_frames` divided by `max_catchup_frames_per_tick` (default 8) mean polling. |
+| `decode_ms` | Wall time reading recorded frames. |
+| `elapsed_ms` | Wall time of the whole pass, including waits for recordings and retries. |
+
+Not included: depth, appearance and face models, the cover check and evidence
+image reads at the end of tracking, the whole-episode cover pass and face
+capture. Times are wall time and overlap across cameras; do not read them as
+CPU time. Counters reset when the process restarts, so use the root
+`process.instance_id` as the series key and compare two snapshots from the same
+instance. Divide a stage's delta by the `incident_views` delta for a cost per
+view. On-demand analysis hides tracking cost until someone asks for it, so
+measure with **When to analyze extra details** set to **Automatically**.
+
+To share the numbers, run this with the service's Python environment. It keeps
+only the cost counters and numbers the cameras in id order, leaving their names
+and ids out:
+
+```bash
+./survngctl status --compact | scripts/analysis-cost-report.py > analysis-cost.json
+```
+
+### Live check against recorded refinement
+
+`cameras[].analysis_cost.live_vs_refinement` measures whether a live check that
+found nothing could have spared the recorded refinement. It changes nothing:
+every notice is still refined as before.
+
+Each refinement job is counted once, when it is durably complete. The job
+carries its notice's live outcome and the qualification the live decision
+annotated, so the two results belong to the same notice by construction, also
+across a restart. Rows are the live check, columns the refinement:
+
+| Live row | Meaning |
+|---|---|
+| `unavailable` | The live check reached no verdict: no fresh live frame (unavailable, stale or of invalid provenance) or the detector request failed. |
+| `nothing` | The live frame was checked and the decision kept no labeled detection. |
+| `something` | The decision kept at least one labeled detection. The detector is asked at the candidate floor (`event_candidate_confidence_threshold`), so every one is at or above it. Zone, alert confidence and activity eligibility are not required; a car in an ignore zone counts. |
+
+| Refinement column | Meaning |
+|---|---|
+| `nothing` | The refinement kept no scene evidence for the notice. |
+| `candidates` | It kept scene evidence, but its event belongs to no incident when the job completes. |
+| `incident` | It kept scene evidence and its event belongs to an incident that the parked double-check has not withdrawn. |
+
+The number that decides whether a live miss can skip refinement is
+`nothing.incident`: incidents that only the recording found. When the live
+check finds something it may establish the incident itself, so `something.incident`
+includes incidents the refinement only joined. `unclassified` counts completed
+jobs whose outcome could not be read (a job from before this change, or the
+incident lookup failed); they are not guessed. Refinements that fail, and
+replays coalesced into an existing job, are not counted. Reading the outcome
+costs one indexed read of the refined event per completed job, in the
+refinement worker after completion; the status snapshot reads only memory.
+
+The shareable report carries the same table per camera and in total.

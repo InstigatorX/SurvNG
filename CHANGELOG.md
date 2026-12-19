@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Recorded tracking decodes each recording once.** Tracking reads a
+  recording in short windows, and every window decoded the file again from its
+  preceding keyframe. One decode now reads up to 12 seconds ahead within the
+  file and the following windows use those frames. The frames tracking
+  analyzes, and their recorded-frame references, are unchanged.
+- **Live check against recorded refinement in the status snapshot.** Each
+  camera's `analysis_cost.live_vs_refinement` counts, per completed recorded
+  refinement, what the notice's live check found (no verdict, nothing,
+  something) against what the refinement found (nothing, candidates, an
+  incident), to judge whether a live miss could skip refinement. Reporting only;
+  see [Measuring motion processing cost](docs/engineering/motion-cost-observability.md).
+- **Recorded tracking decoder launches counted accurately.** The tracking row
+  of `analysis_cost` now counts the recording files it actually decoded as
+  `decode_processes` (it counted every frame read, including empty polls and
+  reads served from memory), reports frames taken from the in-memory history
+  as `memory_frames` instead of `frames_decoded`, and keeps the read count as
+  `frame_reads`. Reporting only.
+- **Incident analysis cost in the status snapshot.** `./survngctl status` now
+  reports, per camera, how many detector requests and recorded-frame decodes
+  each analysis stage made (live check, discovery, refinement, confirmation,
+  cover retry, tracking) and how many incident views they were spent on.
+  Reporting only; see
+  [Measuring motion processing cost](docs/engineering/motion-cost-observability.md).
 - **One Trail on the incident page.** **Cross camera**, **Matches** and
   **Evidence images** are now a single **Trail** section in time order:
   sightings that may be the same subject before the incident, the incident's

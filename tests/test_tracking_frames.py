@@ -557,3 +557,320 @@ def test_tracking_batch_uses_maintained_index_without_filesystem_discovery() -> 
     recorder.recording_rows_between.assert_called_once_with(
         "gate", 100.0, 102.0, source="main", discover_missing=False,
     )
+
+
+def test_tracking_read_counts_only_the_recording_files_it_opens(tmp_path: Path) -> None:
+    present = tmp_path / "present.mp4"
+    present.write_bytes(b"segment")
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(present), "start_epoch": 100.0, "end_epoch": 101.0},
+        {"path": str(tmp_path / "missing.mp4"), "start_epoch": 101.0, "end_epoch": 102.0},
+    ]
+    service = _service(recorder=recorder, sample_fps=2.0)
+    frame = np.zeros((10, 20, 3), dtype=np.uint8)
+    service.remember(frame, 101.5, source="main")
+
+    with patch(
+        "survng.app.tracking_frames.sampled_video_frames",
+        side_effect=lambda _path, **_kwargs: iter([DecodedVideoFrame(100.0, frame)]),
+    ) as sampled:
+        batch = service.read_recorded_frames(100.0, 102.0, 2.0, 640)
+
+    assert sampled.call_count == 1
+    assert batch.decoder_processes == 1
+    # Recorded frames are DecodedVideoFrame; the in-memory history is a plain tuple.
+    assert [type(sample) is DecodedVideoFrame for sample in batch] == [True, False]
+
+
+def test_tracking_read_served_from_memory_opens_no_decoder() -> None:
+    service = _service(sample_fps=2.0)
+    frame = np.zeros((10, 20, 3), dtype=np.uint8)
+    service.remember(frame, 100.0, source="main")
+
+    with patch("survng.app.tracking_frames.sampled_video_frames") as sampled:
+        batch = service.read_recorded_frames(100.0, 101.0, 2.0, 640)
+        empty = service.read_recorded_frames(101.0, 102.0, 2.0, 640)
+
+    sampled.assert_not_called()
+    assert (len(batch.frames), batch.decoder_processes) == (1, 0)
+    assert (len(empty.frames), empty.decoder_processes) == (0, 0)
+
+
+def _grid_decoder(opened: list[tuple[str, float, float]]):
+    """A stand-in decoder that samples a file on the requested window's grid."""
+
+    def decoded(path, *, start_epoch, sample_fps, duration_seconds, **_kwargs):
+        opened.append((path.name, start_epoch, duration_seconds))
+        interval = 1.0 / sample_fps
+        steps = int(round(duration_seconds / interval))
+        for step in range(steps):
+            captured_at = start_epoch + step * interval
+            image = np.full((4, 4, 3), int(captured_at * 2) % 251, dtype=np.uint8)
+            yield DecodedVideoFrame(captured_at, image)
+
+    return decoded
+
+
+def _windowed_reads(service: CameraFrameTimeline, start: float, end: float, window: float) -> list[float]:
+    """Read ``[start, end]`` the way a tracking session does, in short windows."""
+    interval = 0.5
+    seen: list[float] = []
+    cursor = start - interval
+    while cursor + interval < end:
+        read_start = cursor + interval
+        batch = service.read_recorded_frames(
+            read_start, min(end, read_start + window), 2.0, 640, after_epoch=cursor,
+        )
+        fresh = [sample[0] for sample in batch if sample[0] > cursor]
+        if not fresh:
+            break
+        seen.extend(fresh)
+        cursor = fresh[-1]
+    return seen
+
+
+def test_sequential_tracking_reads_decode_each_recording_once(tmp_path: Path) -> None:
+    first = tmp_path / "first.mp4"
+    second = tmp_path / "second.mp4"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    rows = [
+        {"path": str(first), "start_epoch": 100.0, "end_epoch": 110.0},
+        {"path": str(second), "start_epoch": 110.0, "end_epoch": 120.0},
+    ]
+    recorder = Mock()
+    recorder.recording_rows_between.side_effect = lambda _camera, start, end, **_kwargs: [
+        row for row in rows if row["start_epoch"] < end and row["end_epoch"] > start
+    ]
+    opened: list[tuple[str, float, float]] = []
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=_grid_decoder(opened)):
+        seen = _windowed_reads(_service(recorder=recorder), 100.0, 120.0, 4.0)
+        direct_opened: list[tuple[str, float, float]] = []
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=_grid_decoder(direct_opened)):
+        whole = [sample[0] for sample in _service(recorder=recorder).read_recorded_frames(100.0, 120.0, 2.0, 640)]
+
+    # The same samples as one uninterrupted read, with no gap or repeat.
+    assert seen == whole == [100.0 + step * 0.5 for step in range(40)]
+    assert [name for name, _start, _duration in opened] == ["first.mp4", "second.mp4"]
+
+
+def test_tracking_read_ahead_is_bounded_within_a_long_recording(tmp_path: Path) -> None:
+    path = tmp_path / "long.mp4"
+    path.write_bytes(b"long")
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 100.0, "end_epoch": 400.0},
+    ]
+    opened: list[tuple[str, float, float]] = []
+    service = _service(recorder=recorder)
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=_grid_decoder(opened)):
+        seen = _windowed_reads(service, 100.0, 130.0, 4.0)
+
+    assert seen == [100.0 + step * 0.5 for step in range(60)]
+    assert all(duration <= 12.0 + 1e-6 for _name, _start, duration in opened)
+    # Thirty seconds in four-second windows: one decode per twelve seconds.
+    assert len(opened) == 3
+
+
+def test_tracking_read_ahead_is_not_used_for_a_different_request(tmp_path: Path) -> None:
+    path = tmp_path / "segment.mp4"
+    path.write_bytes(b"segment")
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+    opened: list[tuple[str, float, float]] = []
+    service = _service(recorder=recorder)
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=_grid_decoder(opened)):
+        service.read_recorded_frames(102.0, 104.0, 2.0, 640)
+        # A repeat of the same window is served from the earlier decode.
+        repeat = service.read_recorded_frames(102.0, 104.0, 2.0, 640)
+        assert len(opened) == 1
+        assert [sample[0] for sample in repeat] == [102.0, 102.5, 103.0, 103.5]
+        # Before the decoded span, another width, another rate: each decodes.
+        service.read_recorded_frames(100.0, 101.0, 2.0, 640)
+        assert len(opened) == 2
+        service.read_recorded_frames(100.5, 101.0, 2.0, 1280)
+        assert len(opened) == 3
+        service.read_recorded_frames(101.0, 102.0, 1.0, 1280)
+        assert len(opened) == 4
+
+
+def test_failed_tracking_decode_leaves_no_read_ahead(tmp_path: Path) -> None:
+    path = tmp_path / "segment.mp4"
+    path.write_bytes(b"segment")
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+
+    def failing(_path, **_kwargs):
+        yield DecodedVideoFrame(100.0, np.zeros((4, 4, 3), dtype=np.uint8))
+        yield DecodedVideoFrame(105.0, np.zeros((4, 4, 3), dtype=np.uint8))
+        raise RuntimeError("decoder exited")
+
+    service = _service(recorder=recorder)
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=failing) as sampled:
+        batch = service.read_recorded_frames(100.0, 104.0, 2.0, 640)
+        assert [sample[0] for sample in batch] == [100.0]
+        assert service._read_ahead is None
+        service.read_recorded_frames(104.5, 108.0, 2.0, 640)
+    assert sampled.call_count == 2
+
+
+def test_idle_or_restarted_capture_releases_tracking_read_ahead(tmp_path: Path) -> None:
+    path = tmp_path / "segment.mp4"
+    path.write_bytes(b"segment")
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+    service = _service(recorder=recorder)
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=_grid_decoder([])):
+        service.read_recorded_frames(100.0, 104.0, 2.0, 640)
+        assert service._read_ahead is not None
+        # The release needs neither capture frames nor another read.
+        assert service._read_ahead_timer is not None
+        service._release_idle_read_ahead()
+        assert service._read_ahead is not None
+        service._read_ahead.used_at -= 31.0
+        service._release_idle_read_ahead()
+        assert service._read_ahead is None
+
+        service.read_recorded_frames(100.0, 104.0, 2.0, 640)
+        assert service._read_ahead is not None
+        service.clear("main")
+        assert service._read_ahead is None
+
+
+def test_read_ahead_samples_match_direct_decodes_of_a_real_recording(tmp_path: Path) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg unavailable")
+    path = tmp_path / "segment.mp4"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=20:duration=10",
+        "-c:v", "libx264", "-threads", "1", "-bf", "0", "-g", "200", str(path),
+    ], check=True, capture_output=True, timeout=30)
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+
+    def windows(service: CameraFrameTimeline, *, reuse: bool) -> list[DecodedVideoFrame]:
+        samples: list[DecodedVideoFrame] = []
+        cursor = 99.5
+        while cursor + 0.5 < 110.0:
+            if not reuse:
+                service._read_ahead = None
+            start = cursor + 0.5
+            batch = service.read_recorded_frames(start, min(110.0, start + 4.0), 2.0, 160, after_epoch=cursor)
+            fresh = [sample for sample in batch if sample[0] > cursor]
+            if not fresh:
+                break
+            samples.extend(fresh)
+            cursor = fresh[-1][0]
+        return samples
+
+    service = _service(recorder=recorder)
+    recorder.ffmpeg_path = ffmpeg
+    with patch(
+        "survng.app.tracking_frames.sampled_video_frames",
+        wraps=__import__("survng.app.tracking_frames", fromlist=["x"]).sampled_video_frames,
+    ) as sampled:
+        reused = windows(service, reuse=True)
+        reused_launches = sampled.call_count
+        direct = windows(service, reuse=False)
+        direct_launches = sampled.call_count - reused_launches
+
+    assert reused_launches == 1 < direct_launches
+    assert [sample.captured_at for sample in reused] == pytest.approx(
+        [sample.captured_at for sample in direct]
+    )
+    assert len(reused) >= 19
+    for kept, fresh in zip(reused, direct):
+        assert kept.reference.pts == fresh.reference.pts
+        assert np.array_equal(kept.frame, fresh.frame)
+    # A reused sample's reference still resolves to the same recorded frame.
+    late = reused[-1]
+    assert np.array_equal(service.recorded_frame_at(late.captured_at, 160, late.reference), late.frame)
+
+
+def test_earlier_window_after_read_ahead_moved_on_decodes_again(tmp_path: Path) -> None:
+    path = tmp_path / "segment.mp4"
+    path.write_bytes(b"segment")
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+    opened: list[tuple[str, float, float]] = []
+    service = _service(recorder=recorder)
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=_grid_decoder(opened)):
+        service.read_recorded_frames(100.0, 104.0, 2.0, 640)
+        service.read_recorded_frames(104.0, 108.0, 2.0, 640)
+        assert len(opened) == 1
+        # The samples before 104 were released; this must not be cut short.
+        earlier = service.read_recorded_frames(101.0, 105.0, 2.0, 640)
+
+    assert len(opened) == 2
+    assert [sample[0] for sample in earlier] == [101.0 + step * 0.5 for step in range(8)]
+
+
+def test_changed_recording_under_the_same_path_is_decoded_again(tmp_path: Path) -> None:
+    path = tmp_path / "segment.mp4"
+    path.write_bytes(b"segment")
+    rows = [{"path": str(path), "start_epoch": 100.0, "end_epoch": 110.0}]
+    recorder = Mock()
+    recorder.recording_rows_between.side_effect = lambda *_args, **_kwargs: list(rows)
+    opened: list[tuple[str, float, float]] = []
+    service = _service(recorder=recorder)
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=_grid_decoder(opened)):
+        service.read_recorded_frames(100.0, 104.0, 2.0, 640)
+        # The index corrects the file's start epoch.
+        rows[0] = {"path": str(path), "start_epoch": 100.2, "end_epoch": 110.2}
+        service.read_recorded_frames(104.0, 108.0, 2.0, 640)
+        assert len(opened) == 2
+        # The file itself is rewritten.
+        path.write_bytes(b"a longer segment")
+        service.read_recorded_frames(108.0, 110.0, 2.0, 640)
+    assert len(opened) == 3
+
+
+def test_windows_that_drift_off_the_grid_still_reuse_one_decode(tmp_path: Path) -> None:
+    """At 25 fps a half-second step is not a whole number of source frames."""
+    path = tmp_path / "long.mp4"
+    path.write_bytes(b"long")
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 100.0, "end_epoch": 400.0},
+    ]
+    opened: list[float] = []
+
+    def decoded(_path, *, start_epoch, sample_fps, duration_seconds, **_kwargs):
+        opened.append(start_epoch)
+        interval = 1.0 / sample_fps
+        for step in range(int(round(duration_seconds / interval))):
+            # Each sample lands on the next 40 ms source frame.
+            nominal = start_epoch + step * interval
+            captured_at = 100.0 + np.ceil(round((nominal - 100.0) / 0.04, 6)) * 0.04
+            if captured_at < start_epoch + duration_seconds:
+                yield DecodedVideoFrame(float(captured_at), np.zeros((4, 4, 3), dtype=np.uint8))
+
+    service = _service(recorder=recorder)
+    seen: list[float] = []
+    cursor = 99.5
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=decoded):
+        while cursor < 135.0:
+            start = cursor + 0.5
+            batch = service.read_recorded_frames(start, start + 4.0, 2.0, 640, after_epoch=cursor)
+            # A session keeps at most eight samples of a batch.
+            fresh = [sample[0] for sample in batch if sample[0] > cursor][:8]
+            assert fresh
+            seen.extend(fresh)
+            cursor = fresh[-1]
+
+    gaps = np.diff(seen)
+    assert gaps.min() > 0.25 and gaps.max() < 0.75 + 1e-6
+    # One decode per twelve seconds of recording, not one per window.
+    assert len(opened) <= 4

@@ -28,6 +28,13 @@ TRACKING_CATCHUP_SECONDS = 10.0
 TRACKING_CATCHUP_FRAME_WIDTH = 640
 # Bound for bridging an unfinalized main-segment tail from live history.
 TRACKING_OPEN_SEGMENT_BRIDGE_SECONDS = 12.0
+# A recorded read decodes from the file's preceding keyframe, so reading one
+# file in several short windows decodes its beginning again each time. Decode
+# up to this much past the requested window once and keep the surplus samples
+# for the next read of the same file.
+TRACKING_READ_AHEAD_SECONDS = 12.0
+# Unconsumed read-ahead samples are released after this long without a read.
+TRACKING_READ_AHEAD_IDLE_SECONDS = 30.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +42,20 @@ class _TimelineBoundary:
     captured_at: float
     reason: str
     source: str
+
+
+@dataclass(slots=True)
+class _ReadAhead:
+    """Samples one decode produced from a recording file, kept for later reads."""
+
+    # Path, the index row's start, file size and modification time, rate and
+    # width: any change means the samples no longer describe the request.
+    identity: tuple[object, ...]
+    # Samples are held for the file between these epochs.
+    decoded_from: float
+    decoded_through: float
+    frames: list[tuple[float, np.ndarray] | DecodedVideoFrame]
+    used_at: float
 
 
 class TrackingRecorder(Protocol):
@@ -85,6 +106,9 @@ class CameraFrameTimeline:
         self._last_live_sample_epoch = 0.0
         self._boundaries: deque[_TimelineBoundary] = deque(maxlen=16)
         self._last_main_rollover_at: float | None = None
+        # Owned by the single recorded reader; ``_lock`` guards replacement.
+        self._read_ahead: _ReadAhead | None = None
+        self._read_ahead_timer: threading.Timer | None = None
 
     @staticmethod
     def buffer_size(sample_fps: float) -> int:
@@ -110,6 +134,7 @@ class CameraFrameTimeline:
         """Clear retained history for ``main``, ``live``, or both when omitted."""
         boundary_at = time.time() if captured_at is None else captured_at
         with self._lock:
+            self._read_ahead = None
             if source in (None, "main"):
                 self._main_generation += 1
                 self.frames.clear()
@@ -291,6 +316,120 @@ class CameraFrameTimeline:
                 _TimelineBoundary(rollover_at, "recorder_epoch_changed", "main")
             )
 
+    def _release_idle_read_ahead(self) -> None:
+        """Drop a read-ahead no read has used lately; otherwise check again."""
+        with self._lock:
+            self._read_ahead_timer = None
+            ahead = self._read_ahead
+            if ahead is None:
+                return
+            remaining = ahead.used_at + TRACKING_READ_AHEAD_IDLE_SECONDS - time.monotonic()
+            if remaining <= 0.0 or self.stop_event.is_set():
+                self._read_ahead = None
+                return
+            self._arm_read_ahead_release(remaining)
+
+    def _arm_read_ahead_release(self, delay: float) -> None:
+        """Requires ``_lock``. Works without capture frames or further reads."""
+        if self._read_ahead_timer is not None:
+            return
+        timer = threading.Timer(max(0.05, delay), self._release_idle_read_ahead)
+        timer.daemon = True
+        self._read_ahead_timer = timer
+        timer.start()
+
+    def _row_samples(
+        self,
+        row: dict[str, Any],
+        path: Path,
+        row_start: float,
+        row_end: float,
+        sample_start: float,
+        sample_end: float,
+        sample_fps: float,
+        frame_width: int,
+        count_decoder: Callable[[], None],
+    ) -> Iterator[tuple[float, np.ndarray] | DecodedVideoFrame]:
+        """Samples of one recording file for ``[sample_start, sample_end)``.
+
+        Served from an earlier decode of the same file as far as that decode
+        reaches, then decoded, reading ahead within the file. Served samples
+        are the decoder's own, with exact frame references. Consecutive windows
+        therefore continue one sampling grid, as a single longer read would,
+        instead of starting a new grid at each window.
+        """
+        interval = 1.0 / max(0.1, float(sample_fps))
+        try:
+            stat = path.stat()
+            identity: tuple[object, ...] = (
+                path, row_start, stat.st_size, stat.st_mtime_ns, sample_fps, frame_width,
+            )
+        except OSError:
+            return
+        cursor = sample_start
+        with self._lock:
+            ahead = self._read_ahead
+        if (
+            ahead is not None
+            and ahead.identity == identity
+            and ahead.decoded_from <= sample_start + 1e-6
+            and ahead.decoded_through > sample_start + 1e-6
+        ):
+            ahead.used_at = time.monotonic()
+            # Reads only move forward. Release what precedes this window, and
+            # stop claiming to cover it.
+            ahead.frames = [
+                sample for sample in ahead.frames
+                if sample[0] > sample_start - interval
+            ]
+            ahead.decoded_from = max(ahead.decoded_from, sample_start)
+            served = [
+                sample for sample in ahead.frames
+                if sample[0] < sample_end - 1e-6
+            ]
+            cursor = ahead.decoded_through
+            if len(served) == len(ahead.frames):
+                # Nothing is left past this window.
+                with self._lock:
+                    if self._read_ahead is ahead:
+                        self._read_ahead = None
+            yield from served
+            if cursor >= sample_end - 1e-6:
+                return
+        with self._lock:
+            self._read_ahead = None
+        decode_end = min(row_end, max(sample_end, cursor + TRACKING_READ_AHEAD_SECONDS))
+        # One probe, then one decoder for this file.
+        count_decoder()
+        decoded: list[tuple[float, np.ndarray] | DecodedVideoFrame] = []
+        for sample in sampled_video_frames(
+            path,
+            start_epoch=cursor,
+            sample_fps=sample_fps,
+            duration_seconds=decode_end - cursor,
+            ffmpeg_path=self.recorder.ffmpeg_path,
+            maximum_width=frame_width,
+            start_offset_seconds=recording_video_lead(row) + max(0.0, cursor - row_start),
+            probe_path=path,
+        ):
+            if self.stop_event.is_set():
+                return
+            decoded.append(sample)
+            if sample[0] < sample_end - 1e-6:
+                yield sample
+        # Reached only when the decode ran to its end: a failed or abandoned
+        # one says nothing reliable about the rest of the file.
+        if decoded and decoded[-1][0] >= sample_end - 1e-6:
+            with self._lock:
+                self._read_ahead = _ReadAhead(
+                    identity=identity,
+                    decoded_from=cursor,
+                    decoded_through=decode_end,
+                    frames=decoded,
+                    used_at=time.monotonic(),
+                )
+                self._arm_read_ahead_release(TRACKING_READ_AHEAD_IDLE_SECONDS)
+
     def read_recorded_frames(
         self,
         start_epoch: float,
@@ -356,6 +495,12 @@ class CameraFrameTimeline:
                 )
             )
 
+        decoder_processes = 0
+
+        def count_decoder() -> None:
+            nonlocal decoder_processes
+            decoder_processes += 1
+
         def recorded_samples() -> Iterator[tuple[float, np.ndarray] | DecodedVideoFrame]:
             last_recorded_epoch = start_epoch - interval
             for row in rows:
@@ -372,15 +517,9 @@ class CameraFrameTimeline:
                 if not path.is_file():
                     continue
                 try:
-                    for sample in sampled_video_frames(
-                        path,
-                        start_epoch=sample_start,
-                        sample_fps=sample_fps,
-                        duration_seconds=duration,
-                        ffmpeg_path=self.recorder.ffmpeg_path,
-                        maximum_width=frame_width,
-                        start_offset_seconds=recording_video_lead(row) + max(0.0, sample_start - row_start),
-                        probe_path=path,
+                    for sample in self._row_samples(
+                        row, path, row_start, row_end, sample_start, sample_end,
+                        sample_fps, frame_width, count_decoder,
                     ):
                         captured_at, _frame = sample
                         if self.stop_event.is_set():
@@ -411,7 +550,9 @@ class CameraFrameTimeline:
         ):
             captured_at, _frame = sample
             if self.stop_event.is_set():
-                return TrackingFrameBatch(tuple(frames), last_epoch)
+                return TrackingFrameBatch(
+                    tuple(frames), last_epoch, decoder_processes=decoder_processes,
+                )
             if captured_at <= last_epoch + interval * 0.5:
                 continue
             if captured_at > readable_end + 1e-6:
@@ -424,6 +565,7 @@ class CameraFrameTimeline:
             covered_through,
             boundary.reason if boundary is not None else None,
             boundary.captured_at if boundary is not None else None,
+            decoder_processes=decoder_processes,
         )
 
     def recorded_frames(
