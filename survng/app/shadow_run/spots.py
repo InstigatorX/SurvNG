@@ -38,6 +38,8 @@ class Spot:
     # Looked-clock value when a vehicle box last overlapped this spot without
     # matching it: the place is not vacant while that keeps happening.
     last_overlap_clock: float | None = None
+    # The highest detector confidence this spot has been matched with.
+    max_confidence: float = 0.0
     # The first box seen per light mode. A spot's box may be refined, but only
     # while it still overlaps this anchor, so a spot never follows a subject.
     anchors: dict[str, Box] = field(default_factory=dict)
@@ -64,6 +66,7 @@ class Spot:
             "became_t": self.became_t,
             "away_seen": self.away_seen,
             "last_overlap_clock": self.last_overlap_clock,
+            "max_confidence": self.max_confidence,
             "anchors": {light: [round(v, 5) for v in box] for light, box in self.anchors.items()},
         }
 
@@ -94,6 +97,7 @@ class Spot:
             became_t=record.get("became_t"),
             away_seen=bool(record.get("away_seen")),
             last_overlap_clock=record.get("last_overlap_clock"),
+            max_confidence=float(record.get("max_confidence") or 0.0),
         )
 
 
@@ -146,6 +150,7 @@ class SpotMemory:
         light: str,
         loose: bool,
         detections: list[tuple[str, Box]],
+        confidences: list[float] | None = None,
     ) -> tuple[list[SpotMatch], list[SpotEvent]]:
         """Feed one counted look. ``detections`` are ``(kind, box)`` pairs.
 
@@ -187,6 +192,8 @@ class SpotMemory:
             spot.last_seen_t = t
             spot.last_seen_clock = clock
             spot.away_seen = False
+            if confidences is not None:
+                spot.max_confidence = max(spot.max_confidence, float(confidences[index]))
             matches[index] = SpotMatch(
                 spot_id=spot.id,
                 spot_status=spot.status,
@@ -223,6 +230,8 @@ class SpotMemory:
                 continue
             created = self._create(kind, box, light, t, clock)
             if created is not None:
+                if confidences is not None:
+                    created.max_confidence = float(confidences[index])
                 matches[index].spot_id = created.id
                 matches[index].spot_status = PROVISIONAL
 
@@ -237,7 +246,12 @@ class SpotMemory:
                         spot.status = STANDING
                         spot.became_t = t
                         events.append(SpotEvent("promoted", spot.to_record(), t))
-                    elif spot.kind != "vehicle" and in_place >= s.staying_after_s(spot.kind):
+                    elif spot.kind != "vehicle" and (
+                        in_place >= s.staying_after_s(spot.kind)
+                        # Never strong and still there: scenery, much sooner.
+                        or (confidences is not None and spot.max_confidence < s.strong_confidence
+                            and in_place >= s.weak_staying_after_s)
+                    ):
                         spot.status = STAYING
                         spot.became_t = t
                         events.append(SpotEvent("promoted", spot.to_record(), t))

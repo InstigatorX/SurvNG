@@ -102,6 +102,10 @@ class ShadowSettings:
     provisional_drop_unmatched_s: float = 60.0
     standing_forget_unseen_s: float = 7200.0
     person_staying_after_s: float = 1800.0
+    # A person or animal box that stays in one place and has never reached
+    # strong_confidence becomes "staying" (scenery) after this much looked
+    # time, e.g. a bush or fence that the detector reads as a faint person.
+    weak_staying_after_s: float = 120.0
     animal_staying_after_s: float = 300.0
     staying_forget_unseen_s: float = 300.0
     departure_unseen_s: float = 30.0

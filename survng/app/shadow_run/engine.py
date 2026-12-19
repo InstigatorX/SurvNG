@@ -440,6 +440,7 @@ class ShadowEngine:
         matches, events = cam.spots.observe(
             t=look.t, clock=cam.clock, light=look.light, loose=loose,
             detections=[(item.kind, item.box) for item in boxes],
+            confidences=[item.confidence for item in boxes],
         )
         summary = LookSummary(t=look.t, seq=look.seq, source=look.source, light=look.light, motion=look.motion, kinds={})
         for item, match in zip(boxes, matches):

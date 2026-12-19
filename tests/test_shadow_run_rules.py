@@ -740,3 +740,27 @@ def test_at_the_bound_a_kind_gone_minutes_earlier_ends_with_its_own_fact():
     assert closed["kinds"]["vehicle"]["end"] == "no longer seen in Driveway"
     follow = feed.engine.stretch_open("yard")
     assert follow.follow_on and set(follow.kinds) == {"person"}
+
+
+BUSH = (0.02, 0.62, 0.10, 0.92)  # lower left: a bush and fence read as a faint person
+
+
+def test_a_faint_box_that_never_moves_becomes_scenery_after_two_minutes():
+    memory = SpotMemory(ShadowSettings())
+    clock = 0.0
+    while clock <= 118:
+        memory.observe(t=T0 + clock, clock=clock, light="colour", loose=False,
+                       detections=[("person", BUSH)], confidences=[0.3])
+        clock += 2
+    assert memory.spots[0].status == PROVISIONAL
+    matches, _ = memory.observe(t=T0 + 122, clock=122, light="colour", loose=False,
+                                detections=[("person", BUSH)], confidences=[0.3])
+    assert memory.spots[0].status == STAYING and memory.spots[0].max_confidence < 0.45
+    # A subject that has been strong keeps the 30-minute rule.
+    strong = SpotMemory(ShadowSettings())
+    clock = 0.0
+    while clock <= 300:
+        strong.observe(t=T0 + clock, clock=clock, light="colour", loose=False,
+                       detections=[("person", PERSON)], confidences=[0.9 if clock == 0 else 0.3])
+        clock += 2
+    assert strong.spots[0].status == PROVISIONAL
