@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BellRing, CircleAlert, FlaskConical, Play, RefreshCw, Smartphone } from "lucide-react";
 import { appUrl, mediaUrl, recordingsHref } from "../shared/api.js";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
@@ -302,13 +302,15 @@ function StretchExplained({ stretchId, timeZone, cameraNames = {} }) {
 
 function PairExplained({ pair, cards, timeZone, focusStretch, cameraNames }) {
   const [incidents, setIncidents] = useState({});
+  const [errors, setErrors] = useState({});
   useEffect(() => {
     const controller = new AbortController();
     setIncidents({});
+    setErrors({});
     for (const side of pair.shadow) {
       shadowCall(`/api/shadow-run/incidents/${encodeURIComponent(side.id)}`, { signal: controller.signal })
         .then((body) => setIncidents((current) => ({ ...current, [side.id]: body })))
-        .catch(() => {});
+        .catch((error) => { if (!controller.signal.aborted) setErrors((current) => ({ ...current, [side.id]: error.message })); });
     }
     return () => controller.abort();
   }, [pair.key]);
@@ -327,6 +329,7 @@ function PairExplained({ pair, cards, timeZone, focusStretch, cameraNames }) {
             return (
               <div key={side.id} className="shadow-run-incident">
                 <p className="shadow-run-factline">{factLine(side.card, timeZone)}{statusText(side.card) ? ` · ${statusText(side.card)}` : ""}</p>
+                {errors[side.id] ? <Notice tone="bad">{errors[side.id]}</Notice> : (!detail ? <p className="muted">Loading…</p> : null)}
                 {detail?.sounds?.length ? <p className="muted"><BellRing size={12} /> Would sound at {detail.sounds.map((sound) => clockText(sound.t, timeZone)).join(", ")}</p> : null}
                 {(detail?.stretches || []).map((stretch) => <div key={stretch.id} className={stretch.id === focusStretch ? "shadow-run-focus" : ""}><StretchExplained stretchId={stretch.id} timeZone={timeZone} cameraNames={cameraNames} /></div>)}
               </div>
@@ -352,19 +355,31 @@ export function ShadowRunPage({ timeZone }) {
   const [selectedKey, setSelectedKey] = useState("");
   const [focusStretch, setFocusStretch] = useState("");
 
-  const load = useCallback(async (signal) => {
+  const loadController = useRef(null);
+  const load = useCallback(async (pollSignal) => {
+    // One load at a time: a newer load (a refresh, another day) cancels the older one.
+    loadController.current?.abort();
+    const controller = new AbortController();
+    loadController.current = controller;
+    pollSignal?.addEventListener?.("abort", () => controller.abort());
+    const signal = controller.signal;
     try {
       const [dayBody, pairBody] = await Promise.all([
         shadowCall(`/api/shadow-run/day?${dayQuery(day, timeZone)}`, { signal }),
         shadowCall(`/api/shadow-run/pairs?${dayQuery(day, timeZone)}`, { signal }),
       ]);
+      if (signal.aborted) return;
       setState({ day: dayBody, pairs: pairBody.pairs, thresholds: pairBody.thresholds });
       todayCards(day, timeZone, signal).then(setCards).catch(() => {});
     } catch (error) {
-      if (signal?.aborted) return;
-      setState((current) => ({ ...current, loading: false, error: error.message, off: error.off, forbidden: error.forbidden, notRunning: error.notRunning }));
+      if (signal.aborted) return;
+      setState((current) => (current.day && !error.off && !error.forbidden
+        // Keep what is shown (for instance during a restart) and say it is stale.
+        ? { ...current, staleError: error.message }
+        : { loading: false, error: error.message, off: error.off, forbidden: error.forbidden, notRunning: error.notRunning }));
     }
   }, [day, timeZone]);
+  useEffect(() => () => loadController.current?.abort(), []);
 
   useVisiblePolling(load, 60_000, true, { restartKey: day });
   useVisiblePolling(async (signal) => {
@@ -427,6 +442,7 @@ export function ShadowRunPage({ timeZone }) {
         <button type="button" className="nav-button" onClick={() => load()}><RefreshCw size={14} /> Refresh</button>
       </div>
       {state.error && !dayBody ? <Notice tone="bad">{state.error}</Notice> : null}
+      {state.staleError && dayBody ? <Notice tone="warn">Showing the last data loaded; the latest refresh failed: {state.staleError}</Notice> : null}
       {state.actionError ? <Notice tone="bad">{state.actionError}</Notice> : null}
       {!dayBody ? (state.error ? null : <p className="muted" aria-busy="true">Loading the day…</p>) : (
         <>

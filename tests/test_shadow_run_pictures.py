@@ -153,10 +153,48 @@ def test_movement_stretch_keeps_three():
 
 def test_doorbell_first_is_the_look_at_press_time():
     feed = Feed()
+    feed.look("door", T0 - 0.4)  # the look already in hand when the bell rings
+    feed.engine.doorbell("door", T0)
+    feed.look("door", T0 + 0.6)
+    first = [r for r in feed.pictures() if r["slot"] == "first"]
+    assert len(first) == 1 and first[0]["reason"] == "doorbell" and first[0]["payload"] == "frame-1"
+
+
+def test_doorbell_without_a_recent_look_takes_the_next_one():
+    feed = Feed()
     feed.engine.doorbell("door", T0)
     feed.look("door", T0 + 0.3)
     first = [r for r in feed.pictures() if r["slot"] == "first"]
-    assert first and first[0]["reason"] == "doorbell" and first[0]["detections"] == []
+    assert first and first[0]["payload"] == "frame-1" and first[0]["detections"] == []
+
+
+def test_follow_on_first_waits_for_a_look_with_a_subject():
+    feed = Feed()
+    t = T0
+    while t < T0 + 601:  # opened at T0+2, so the bound falls at T0+602
+        feed.look("yard", t, person())
+        t += 2
+    feed.engine.tick(T0 + 602.1)
+    follow = feed.engine.stretch_open("yard")
+    assert follow.follow_on
+    feed.look("yard", T0 + 602.5)  # empty look right after the hand-over
+    feed.look("yard", T0 + 604, person())
+    first = [r for r in feed.pictures(follow.id) if r["slot"] == "first"]
+    assert len(first) == 1 and first[0]["t"] == T0 + 604
+    assert first[0]["detections"][0]["kind"] == "person"
+
+
+def test_before_keeps_its_frame_at_a_high_look_rate():
+    feed = Feed()
+    t = T0 - 6
+    while t < T0:  # four empty looks a second before the subject appears
+        feed.look("door", t)
+        t += 0.25
+    feed.look("door", T0, person(0.3))
+    feed.look("door", T0 + 0.25, person(0.3))
+    feed.look("door", T0 + 0.5, person(0.3))
+    before = [r for r in feed.pictures() if r["slot"] == "before"]
+    assert before and before[0]["payload"] is not None and before[0]["t"] <= T0 - 2
 
 
 def test_pictures_can_be_turned_off():
@@ -164,6 +202,19 @@ def test_pictures_can_be_turned_off():
     feed.look("door", T0, person())
     feed.look("door", T0 + 1, person())
     assert feed.pictures() == []
+
+
+def test_a_duplicate_picture_never_leaves_an_orphan_file(tmp_path):
+    store = ShadowStore(tmp_path)
+    base = {"type": "picture", "stretch_id": "s", "camera": "c", "slot": "first", "key": "first", "reason": "",
+            "t": T0, "seq": 1, "source": "live", "width": 1, "height": 1, "light": "colour", "detections": []}
+    kept, spare = tmp_path / "a.jpg", tmp_path / "b.jpg"
+    kept.write_bytes(b"a")
+    spare.write_bytes(b"b")
+    store.write([dict(base, path=str(kept), bytes=1)])
+    store.write([dict(base, seq=2, path=str(spare), bytes=1)])  # not a replace: refused
+    assert kept.exists() and not spare.exists()
+    assert store.rows("select path from shadow_pictures")[0]["path"] == str(kept)
 
 
 def test_restart_mid_stretch_keeps_pictures_already_written(tmp_path):

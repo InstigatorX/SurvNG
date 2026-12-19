@@ -136,7 +136,7 @@ def picture_rank(picture: dict[str, Any]) -> tuple[int, float]:
         return (0, 0.0)
     best = (0, 0.0)
     for det in picture["detections"]:
-        if det.get("at_spot") or not det.get("in_zone", True):
+        if det.get("at_spot") or not det.get("in_zone", True) or float(det.get("confidence") or 0) < 0.25:
             continue
         box = det.get("box") or [0, 0, 0, 0]
         area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
@@ -305,7 +305,8 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
             (s["incident_id"], s["camera"], s["opened_t"], s["closed_t"] or now)
             for s in stretches if s["incident_id"] and not s["movement"]
         ]
-        real = read_real_incidents(main_db, start, end) or []
+        real_or_none = read_real_incidents(main_db, start, end)
+        real = real_or_none or []
         pairs = pair_incidents(real, shadow_rows, active.settings)
         cards = incident_cards(store, stretches, names)
         verdicts = {
@@ -320,7 +321,7 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
         return {
             "day": selected.isoformat(),
             "pairs": pairs,
-            "today_available": bool(real) or read_real_incidents(main_db, start, end) is not None,
+            "today_available": real_or_none is not None,
             "thresholds": {
                 "pair_slack_s": s.pair_slack_s,
                 "pair_duration_ratio": s.pair_duration_ratio,
@@ -407,7 +408,7 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
     def get_live() -> dict[str, Any]:
         active, _main_db, names = runtime()
         live = active.live()
-        stretches = live.get("stretches") or []
+        stretches = [dict(stretch) for stretch in live.get("stretches") or []]
         firsts = {}
         ids = [s["id"] for s in stretches]
         if ids:

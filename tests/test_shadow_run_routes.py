@@ -169,6 +169,18 @@ def test_pairs_classes(seeded):
     assert body["thresholds"]["pair_duration_ratio"] == 2.0
 
 
+def test_cover_ignores_faint_and_parked_boxes():
+    from survng.app.shadow_run.routes import cover_picture
+
+    faint_person = {"id": 1, "slot": "middle", "available": True,
+                    "detections": [{"kind": "person", "confidence": 0.1, "box": [0, 0, 0.5, 0.5], "in_zone": True}]}
+    vehicle = {"id": 2, "slot": "middle", "available": True,
+               "detections": [{"kind": "vehicle", "confidence": 0.9, "box": [0, 0, 0.5, 0.5], "in_zone": True}]}
+    parked = {"id": 3, "slot": "first", "available": True,
+              "detections": [{"kind": "person", "confidence": 0.9, "box": [0, 0, 0.5, 0.5], "in_zone": True, "at_spot": True}]}
+    assert cover_picture([faint_person, vehicle, parked])["id"] == 2
+
+
 def test_pairing_rules_split_and_only_shadow():
     s = ShadowSettings()
     pairs = pair_incidents(

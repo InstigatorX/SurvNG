@@ -146,8 +146,10 @@ class ShadowSettings:
     sharpness_ref: float = 200.0
     picture_keep_days: int = 21
     picture_max_bytes: int = 3_000_000_000
-    # Looks whose frame stays in memory for a Before/After pick.
-    picture_frame_memory: int = 12
+    # Frames kept in memory for a Before/After pick: the last this many
+    # seconds of looks, and never more than this many looks per camera.
+    picture_frame_memory_s: float = 25.0
+    picture_frame_memory: int = 30
 
     # --- Comparison page pairing ---------------------------------------------
     # Today's incident and a shadow incident pair when one of their cameras

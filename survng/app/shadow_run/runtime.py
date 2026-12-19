@@ -23,6 +23,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable
 
 import cv2
@@ -408,7 +409,8 @@ class ShadowRuntime:
         payload = None
         if status == LOOK_OK and self.settings.pictures_enabled:
             detections = [_with_sharpness(d, image, self.settings.sharpness_ref) for d in detections]
-            payload = _encode_picture(image, self.settings.picture_long_edge, self.settings.picture_jpeg_quality)
+            long_edge = min(1280, max(64, int(self.settings.picture_long_edge)))
+            payload = _encode_picture(image, long_edge, min(95, max(30, int(self.settings.picture_jpeg_quality))))
         look = Look(
             camera=job.camera, t=job.t, seq=job.seq, stream=job.stream, status=status, source=job.source,
             width=width, height=height, light=frame_light(image), detections=tuple(detections),
@@ -583,6 +585,9 @@ class ShadowRuntime:
             overflow = max(0, len(records) - MAX_UNWRITTEN_RECORDS)
             if overflow:
                 self.ledger.add("store_write", count=0, failed=overflow)
+                for dropped in records[:overflow]:
+                    if dropped.get("type") == "picture" and dropped.get("path"):
+                        Path(dropped["path"]).unlink(missing_ok=True)  # never leave an orphan file
             self._unwritten = records[overflow:]
             raise
 

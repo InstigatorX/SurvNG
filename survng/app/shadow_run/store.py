@@ -197,7 +197,10 @@ class ShadowStore:
                 "select path from shadow_pictures where stretch_id=? and key=?", (record["stretch_id"], record["key"]),
             ).fetchone()
             if old is not None and not record.get("replace"):
-                return  # written once; only Last (and an overwritten Middle) is replaced
+                # Written once; only Last (and an overwritten Middle) is replaced.
+                if record.get("path") and record.get("path") != old[0]:
+                    record["_replaced_path"] = record["path"]  # the unused new file goes
+                return
             conn.execute(
                 "insert into shadow_pictures (stretch_id, camera, slot, key, reason, t, seq, source, width, height, "
                 "light, detections_json, path, bytes, written_t) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "

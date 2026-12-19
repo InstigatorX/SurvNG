@@ -154,10 +154,16 @@ class StretchPictures:
             self.have_first = True
         return out
 
-    def doorbell_pending(self) -> None:
-        if not self.have_first:
-            self.first_pending = True
-            self.first_doorbell = True
+    def doorbell_first(self, at_press: Any | None) -> list[dict[str, Any]]:
+        """First for a doorbell press: the look at press time, else the next look."""
+        if self.have_first:
+            return []
+        if at_press is not None:
+            self.have_first = True
+            return [self._record(FIRST, FIRST, "doorbell", at_press)]
+        self.first_pending = True
+        self.first_doorbell = True
+        return []
 
     def promote(self, summary: Any) -> list[dict[str, Any]]:
         """A Movement stretch became a normal one on ``summary``."""
@@ -175,12 +181,14 @@ class StretchPictures:
         out: list[dict[str, Any]] = []
         if self.closed:
             return out
-        if self.first_pending:
+        rank = picture_rank(summary)
+        # A doorbell or Movement First may show nobody; any other First (a
+        # follow-on's) waits for a look with a present subject.
+        if self.first_pending and (self.first_doorbell or self.movement or rank > (0, 0.0)):
             self.first_pending = False
             self.have_first = True
             reason = "doorbell" if self.first_doorbell else ("movement" if self.movement else "confirmed")
             out.append(self._record(FIRST, FIRST, reason, summary))
-        rank = picture_rank(summary)
         if self.movement:
             pick = _Pick((1 if summary.motion else 0, summary.t), summary)
             for window in self.windows:

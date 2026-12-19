@@ -312,7 +312,9 @@ class ShadowEngine:
             if self.settings.pictures_enabled:
                 chooser = StretchPictures(self.settings, stretch.id, camera, t)
                 self.pictures[stretch.id] = chooser
-                chooser.doorbell_pending()
+                latest = cam.history[-1] if cam.history else None
+                at_press = latest if latest is not None and abs(t - latest.t) <= 2.0 else None
+                self.records.extend(chooser.doorbell_first(at_press))
         elif stretch.movement:
             self._promote(cam, stretch, t, kinds=())
             stretch.open_rule = "Movement promotion (doorbell)"
@@ -527,8 +529,14 @@ class ShadowEngine:
         while cam.history and look.t - cam.history[0].t > HISTORY_S:
             cam.history.popleft()
         self._role_at_spot = sum(1 for det in summary.frame_dets if det["at_spot"])
-        if len(cam.history) > s.picture_frame_memory:
-            cam.history[-1 - s.picture_frame_memory].payload = None  # bound frames held
+        # Bound the frames held: keep them for the last picture_frame_memory_s
+        # (enough for a Before at least 2 s ahead of the open window), and
+        # never more than picture_frame_memory looks.
+        for index, old in enumerate(cam.history):
+            if old.payload is None:
+                continue
+            if look.t - old.t > s.picture_frame_memory_s or len(cam.history) - index > s.picture_frame_memory:
+                old.payload = None
         self._role_present = set(summary.present)
 
         for event in events:
