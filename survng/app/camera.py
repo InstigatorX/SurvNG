@@ -71,6 +71,10 @@ SPATIAL_ALIGNMENT_REQUIRED_STABLE_SAMPLES = 3
 SPATIAL_ALIGNMENT_FAILURE_LIMIT = 3
 SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS = 3.0
 SPATIAL_ALIGNMENT_RECORDING_FINALIZE_GRACE_SECONDS = 2.0
+# Calibration compares live against a main still. An older still can be from
+# other lighting (day colour vs night IR) and fail on an unchanged view, so
+# calibration waits for a segment that closed this recently.
+SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS = 300.0
 LOGGER = logging.getLogger(__name__)
 
 
@@ -374,7 +378,8 @@ class CameraWorker:
         self.tracking_lifecycle = ObjectTrackingLifecycle(
             camera=camera,
             factory=object_tracking_session_factory,
-            frame_provider=self._get_latest_tracking_frame_with_fallback,
+            # Main stream only: tracking's sightings are timed by its clock.
+            frame_provider=lambda: self._get_latest_tracking_frame("main"),
             catchup_frame_provider=self._recorded_tracking_frames,
             prewarm_frame_provider=lambda: self._get_latest_tracking_frame("main"),
             history=lambda: self.tracking_frames,
@@ -560,6 +565,7 @@ class CameraWorker:
             recorder=self.motion_object_detector.recorder,
             stop_event=self._stop,
             sample_fps=self.tracking_lifecycle.sample_fps,
+            recorded_decode=self.tracking_lifecycle.recorded_decode,
         )
         self.onvif = OnvifEventListener(
             camera,
@@ -719,8 +725,13 @@ class CameraWorker:
         if bool(calibrated.get("reliable")) or str(calibrated.get("mode") or "") == "untrusted":
             self._spatial_alignment_recheck_armed = False
 
-    def _stable_recording_candidates(self) -> list[tuple[Path, float]]:
-        """Newest-first closed main recording paths with a seek offset."""
+    def _stable_recording_candidates(
+        self, *, max_age_seconds: float | None = None,
+    ) -> list[tuple[Path, float]]:
+        """Newest-first closed main recording paths with a seek offset.
+
+        ``max_age_seconds`` drops segments that ended longer ago than that.
+        """
         recorder = getattr(self.motion_object_detector, "recorder", None)
         if recorder is None:
             return []
@@ -748,6 +759,8 @@ class CameraWorker:
             end_epoch = float(row.get("end_epoch") or (start_epoch + duration))
             if end_epoch and now_epoch < end_epoch + SPATIAL_ALIGNMENT_RECORDING_FINALIZE_GRACE_SECONDS:
                 continue
+            if max_age_seconds is not None and (not end_epoch or now_epoch - end_epoch > max_age_seconds):
+                continue
             is_stable = getattr(recorder, "_recording_file_is_stable", None)
             if callable(is_stable):
                 try:
@@ -771,10 +784,16 @@ class CameraWorker:
         return str(getattr(recorder, "ffmpeg_path", "") or "ffmpeg")
 
     def _latest_stable_recording_still(self) -> np.ndarray | None:
-        """Return one still from the newest closed, playable main recording."""
+        """Return one still from a recently closed, playable main recording.
+
+        Returns None until such a segment exists, for example just after
+        recording is turned on, rather than using a still from hours ago.
+        """
         recorder = getattr(self.motion_object_detector, "recorder", None)
         ffmpeg_path = str(getattr(recorder, "ffmpeg_path", "") or "ffmpeg")
-        for path, seek in self._stable_recording_candidates():
+        for path, seek in self._stable_recording_candidates(
+            max_age_seconds=SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS,
+        ):
             if not self.motion_state.detection_enabled():
                 return None
             still = decode_recording_still(
@@ -893,7 +912,9 @@ class CameraWorker:
             return
         live = self._stream_alignment._frames.get("live")
         live_ok = _AutoStreamAlignment._frame_usable(live)
-        recording_ready = bool(self._stable_recording_candidates())
+        recording_ready = bool(self._stable_recording_candidates(
+            max_age_seconds=SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS,
+        ))
         if not (
             self._stream_alignment.streams_ready
             or live_ok
@@ -1143,13 +1164,8 @@ class CameraWorker:
                     capture_generation=frame.generation,
                     lifecycle_generation=lifecycle_generation,
                 )
-                # Keep timestamped live history for bridging open main segments.
-                self._remember_tracking_frame(
-                    frame.image,
-                    frame.captured_at_epoch,
-                    source="live",
-                    sequence=frame.sequence,
-                )
+                # Tracking reads the main stream only: live frames carry the
+                # live stream's clock and are not kept for its catch-up.
                 detector_config = self.motion_object_detector.detector.config
                 discovery_interval = detector_config.scene_discovery_interval_seconds
                 discovery_heartbeat = detector_config.scene_discovery_heartbeat_seconds
@@ -1273,25 +1289,14 @@ class CameraWorker:
     ) -> tuple[np.ndarray, float, float] | None:
         return self.tracking_frames.latest(source)
 
-    def _get_latest_tracking_frame_with_fallback(
-        self,
-    ) -> tuple[np.ndarray, float, float] | None:
-        return self._get_latest_tracking_frame("main") or self._get_latest_tracking_frame(
-            "live"
-        )
-
     def _remember_tracking_frame(
         self,
         frame: np.ndarray,
         captured_at: float,
         *,
         source: str = "main",
-        sequence: int | None = None,
     ) -> None:
-        if sequence is None:
-            self.tracking_frames.remember(frame, captured_at, source=source)
-        else:
-            self.tracking_frames.remember(frame, captured_at, source=source, sequence=sequence)
+        self.tracking_frames.remember(frame, captured_at, source=source)
 
     def _recorded_tracking_frames(
         self,

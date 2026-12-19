@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { depthReplayConfigured, replayModeAvailability, segmentReplayTracking, trackingCoverageLabel, containedFrameTransform, hlsPlaybackOffset, hlsProgramStartEpoch, incidentReplayTracking, incidentTrackingSource, playbackEpochAt, incidentTrackFramesAt, snapshotObjectTracks, snapshotTrackOverview, storedObjectTracks, trackFrameAt, trackPathD, withoutIsolatedTrackSpikes } from "../src/objectTrackReplay.mjs";
+import { depthReplayConfigured, replayModeAvailability, segmentReplayTracking, trackingCoverageLabel, tracksControlState, containedFrameTransform, hlsPlaybackOffset, hlsProgramStartEpoch, incidentReplayTracking, incidentTrackingSource, playbackEpochAt, incidentTrackFramesAt, snapshotObjectTracks, snapshotTrackOverview, storedObjectTracks, trackFrameAt, trackPathD, withoutIsolatedTrackSpikes } from "../src/objectTrackReplay.mjs";
 import { eventCoverEpoch } from "../src/incidentNavigation.mjs";
 
 const tracks = storedObjectTracks({ object_tracking: { tracks: [{
@@ -292,6 +292,31 @@ assert.equal(trackPathD([[0, 0], [3, 0], [3, 3]], 50), "M 0 0 L 2 0 Q 3 0 3 1 L 
   const all = replayModeAvailability(gate.object_tracking, true);
   assert.deepEqual([all.tracks.enabled, all.depth.enabled, all.tracks.reason, all.depth.reason], [true, true, "", ""]);
   assert.equal(replayModeAvailability({ state: "active", tracks: [] }, false).tracks.enabled, true, "tracking in progress can be shown");
+
+  // Tracking that has not run can be asked for; running tracking is shown.
+  const startable = { status: "unavailable", episodes: [{ camera_id: "gate", status: "unavailable", can_start: true }] };
+  assert.deepEqual(tracksControlState(null, startable), { stored: false, running: false, startable: true, enabled: true });
+  assert.match(replayModeAvailability(null, false, startable).tracks.reason, /Track the objects/);
+  for (const status of ["queued", "running"]) {
+    const working = { status, episodes: [{ camera_id: "gate", status, can_start: false }] };
+    assert.deepEqual(tracksControlState(null, working), { stored: false, running: true, startable: false, enabled: true });
+    assert.match(replayModeAvailability(null, false, working).tracks.reason, /Tracking this recording/);
+  }
+  const finished = { status: "unavailable", episodes: [{ camera_id: "gate", status: "unavailable", can_start: false }] };
+  assert.equal(tracksControlState(null, finished).enabled, false, "nothing to start and nothing stored");
+  assert.equal(tracksControlState(null, { ...startable, status: "running", error: "offline" }).running, false, "an error's status is not current");
+  assert.equal(tracksControlState(gate.object_tracking, null).stored, true);
+  // With a camera named, only its views of the incident count.
+  const twoViews = { status: "running", episodes: [
+    { camera_id: "gate", status: "running", can_start: false },
+    { camera_id: "door", status: "unavailable", can_start: true },
+    { camera_id: "yard", status: "complete", can_start: false },
+  ] };
+  assert.deepEqual(tracksControlState(null, twoViews, "gate"), { stored: false, running: true, startable: false, enabled: true });
+  assert.deepEqual(tracksControlState(null, twoViews, "door"), { stored: false, running: false, startable: true, enabled: true });
+  assert.equal(tracksControlState(null, twoViews, "yard").enabled, false, "another camera's work is not this recording's");
+  assert.equal(tracksControlState(null, twoViews, "elsewhere").running, true, "a camera the status does not name follows the incident");
+  assert.equal(replayModeAvailability(null, false, twoViews, "yard").tracks.enabled, false);
 
   assert.equal(depthReplayConfigured({ detector: { depth: { enabled: true, model_path: " /models/depth.xml " } } }), true);
   assert.equal(depthReplayConfigured({ detector: { depth: { enabled: true, model_path: "  " } } }), false);

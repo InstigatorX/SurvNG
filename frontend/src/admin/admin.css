@@ -995,3 +995,11 @@ a.button {
 .face-capture-seed-history summary { display: inline-flex; gap: 0.35rem; align-items: center; cursor: pointer; }
 .face-capture-seed-history ul { list-style: none; padding: 0; margin: 0.5rem 0 0; display: grid; gap: 0.4rem; }
 .face-capture-seed-history li { display: grid; gap: 0.1rem; font-size: 0.9em; }
+
+.recorded-decode-test { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin-top: 0.5rem; }
+.recorded-decode-suggestions { margin: 0.5rem 0; padding-left: 1.1rem; }
+.recorded-decode-suggestions small { display: block; }
+.recorded-decode-results-scroll { overflow-x: auto; }
+.recorded-decode-results { width: 100%; margin-top: 0.5rem; border-collapse: collapse; font-size: 0.85em; }
+.recorded-decode-results th, .recorded-decode-results td { padding: 0.25rem 0.5rem; text-align: left; border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.25)); }
+.recorded-decode-results tr.unsupported td { opacity: 0.65; }

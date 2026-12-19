@@ -143,6 +143,8 @@ class ShadowRuntime:
         self._state_thread: threading.Thread | None = None
         self._last_state_seq: int | None = None
         self._streams: dict[str, tuple[Any, str]] = {}
+        self._rings: dict[str, collections.deque] = {}
+        self._ring_sampled = 0.0
         self._gap_retries: list[tuple[str, str, Any, str, float]] = []
         self._inspector_cursor = 0
         self._gaps: dict[str, tuple[int | None, str]] = {}
@@ -242,6 +244,7 @@ class ShadowRuntime:
             mono = time.monotonic()
             now = time.time()
             for name, step in (
+                ("ring", lambda: self._sample_ring(mono)),
                 ("triggers", lambda: self._poll_triggers()),
                 ("collect", self._collect),
                 ("submit", lambda: self._submit(now)),
@@ -395,9 +398,8 @@ class ShadowRuntime:
         budget = max(0.0, self.settings.admission_budget_s - max(0.0, now - plan.due_t))
         force_crop = self._crop_left.get(plan.camera, 0) > 0 and self.engine.stretch_open(plan.camera) is None
         if plan.kind == RING:
-            ring = getattr(worker, "tracking_frames", None)
-            found = ring.live_frame_near(plan.target_t, self.settings.ring_max_delta_s) if ring is not None else None
-            if found is None or found[2] is None:
+            found = self._ring_frame_near(plan.camera, plan.target_t, stream)
+            if found is None:
                 self.ledger.add("ring_missing")
                 return None
             t, image, seq = found
@@ -409,6 +411,40 @@ class ShadowRuntime:
             return None
         return _Job(plan, frame.image, float(frame.captured_at_epoch), int(frame.sequence), stream, LIVE,
                     time.monotonic() + budget, force_crop)
+
+    def _sample_ring(self, now_mono: float) -> None:
+        """Keep the last few seconds of live frames per camera (the shadow run's own ring)."""
+        s = self.settings
+        if now_mono - self._ring_sampled < 1.0 / max(0.1, s.ring_fps):
+            return
+        self._ring_sampled = now_mono
+        depth = max(2, int(round(s.ring_fps * s.ring_seconds)) + 1)
+        for camera, worker in self._workers().items():
+            capture = getattr(worker, "capture", None)
+            frame = capture.latest("live") if capture is not None else None
+            if frame is None:
+                continue
+            ring = self._rings.setdefault(camera, collections.deque(maxlen=depth))
+            if ring.maxlen != depth:
+                ring = self._rings[camera] = collections.deque(ring, maxlen=depth)
+            sequence = int(frame.sequence)
+            if ring and ring[-1][2] == sequence:
+                continue
+            image = frame.image
+            height, width = image.shape[:2]
+            if width > s.ring_width:
+                scale = s.ring_width / width
+                image = cv2.resize(image, (s.ring_width, max(1, round(height * scale))), interpolation=cv2.INTER_AREA)
+            ring.append((float(frame.captured_at_epoch), image, sequence, self._stream_token(camera, capture)))
+
+    def _ring_frame_near(self, camera: str, target_t: float, stream: str) -> tuple[float, Any, int] | None:
+        best = None
+        for t, image, sequence, token in self._rings.get(camera, ()):
+            if token != stream or abs(t - target_t) > self.settings.ring_max_delta_s:
+                continue
+            if best is None or abs(t - target_t) < abs(best[0] - target_t):
+                best = (t, image, sequence)
+        return best
 
     def _stream_token(self, camera: str, capture: Any) -> str:
         """A token per capture object that never repeats, even if an id() is reused.

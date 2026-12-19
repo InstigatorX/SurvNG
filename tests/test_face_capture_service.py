@@ -666,9 +666,15 @@ def test_names_queued_elsewhere_are_noticed_by_the_capture_pass(tmp_path):
     service = _service(tmp_path, [])
     service._on_sync_queued = lambda: noticed.append(True)
     service.store.queue_identity_sync([3])  # e.g. by the offline seed
-    service._check_sync_queue()
-    service._check_sync_queue()  # within the minute: not again
-    assert noticed == [True]
+    # A machine up for a few seconds has a monotonic clock near zero.
+    clock = SimpleNamespace(monotonic=Mock(side_effect=[5.0, 20.0, 64.9, 65.0]))
+    with patch.object(service_module, "time", clock):
+        service._check_sync_queue()
+        service._check_sync_queue()  # within the minute: not again
+        service._check_sync_queue()
+        assert noticed == [True]
+        service._check_sync_queue()  # a minute after the first check
+    assert noticed == [True, True]
 
 
 def test_delayed_crop_unlink_still_hands_off_names_and_retries_when_idle(tmp_path, monkeypatch):
