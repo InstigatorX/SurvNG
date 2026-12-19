@@ -609,6 +609,43 @@ def test_a_parked_car_whose_box_keeps_failing_the_match_is_not_departed():
     assert not [r for r in feed.records("spot") if r["event"] == "departed"]
 
 
+def _two_parked_side_by_side():
+    a, b = (0.10, 0.60, 0.40, 0.95), (0.34, 0.60, 0.64, 0.95)  # IoU 0.11
+    memory = SpotMemory(ShadowSettings())
+    clock = 0.0
+    for _ in range(160):
+        memory.observe(t=T0 + clock, clock=clock, light="colour", loose=False,
+                       detections=[("vehicle", a), ("vehicle", b)])
+        clock += 2
+    assert {spot.status for spot in memory.spots} == {STANDING}
+    return memory, clock, a, b
+
+
+def test_a_neighbour_parked_beside_it_is_no_evidence_either_way():
+    # One really drives away while its neighbour stays: it departs.
+    memory, clock, a, b = _two_parked_side_by_side()
+    for dx in (0.15, 0.3, 0.45):
+        memory.observe(t=T0 + clock, clock=clock, light="colour", loose=False,
+                       detections=[("vehicle", (a[0] - dx, a[1], a[2] - dx, a[3])), ("vehicle", b)])
+        clock += 1
+    departed = []
+    for _ in range(30):
+        _, events = memory.observe(t=T0 + clock, clock=clock, light="colour", loose=False, detections=[("vehicle", b)])
+        departed += [e for e in events if e.kind == "departed"]
+        clock += 2
+    assert len(departed) == 1 and departed[0].spot["boxes"]["colour"] == [round(v, 5) for v in a]
+    # Nothing moves, one car is simply not seen for a while: nobody departs.
+    memory, clock, a, b = _two_parked_side_by_side()
+    memory.observe(t=T0 + clock, clock=clock, light="colour", loose=False, detections=[("vehicle", b)])
+    clock += 2
+    departed = []
+    for _ in range(20):
+        _, events = memory.observe(t=T0 + clock, clock=clock, light="colour", loose=False, detections=[])
+        departed += [e for e in events if e.kind == "departed"]
+        clock += 2
+    assert departed == []
+
+
 def test_a_vehicle_back_at_a_just_departed_place_is_counted():
     feed = Feed()
     t = _parked(feed)

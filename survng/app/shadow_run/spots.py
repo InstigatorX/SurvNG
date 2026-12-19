@@ -202,15 +202,18 @@ class SpotMemory:
                     matches[index].touching = True
                     break
 
-        # Departure evidence belongs to one spot: an unmatched vehicle box that
-        # overlaps that standing spot (the parked vehicle pulling out of its
-        # place). A passing car elsewhere in the frame says nothing about it.
+        # Departure evidence belongs to one spot: a vehicle box that overlaps
+        # that standing spot and is not itself explained by a standing or
+        # staying spot (unmatched, or matched to a provisional one): the parked
+        # vehicle pulling out of its place. A passing car elsewhere, or a
+        # neighbour parked beside it, says nothing about it.
         overlapping: dict[int, bool] = {}
         for spot in self.spots:
             if spot.kind != "vehicle" or spot.status != STANDING:
                 continue
             for index, (kind, box) in enumerate(detections):
-                if kind == "vehicle" and matches[index].spot_id != spot.id and iou(spot.box_for(light), box) > s.touch_iou:
+                if (kind == "vehicle" and matches[index].spot_status not in (STANDING, STAYING)
+                        and iou(spot.box_for(light), box) > s.touch_iou):
                     overlapping[spot.id] = True
                     break
 
