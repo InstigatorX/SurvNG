@@ -318,6 +318,92 @@ def test_records_survive_a_failed_store_write(tmp_path):
     assert runtime.store.rows("select count(*) n from shadow_triggers")[0]["n"] == 1
 
 
+def test_report_shows_unrecorded_movement_and_reappeared_departures(tmp_path):
+    store = ShadowStore(tmp_path)
+    store.write([
+        {"type": "window", "camera": "yard", "t": NOON, "outcome": "movement_unrecorded"},
+        {"type": "window", "camera": "yard", "t": NOON + 5, "outcome": "movement_unrecorded"},
+        {"type": "window", "camera": "yard", "t": NOON + 9, "outcome": "nothing"},
+        {"type": "spot", "camera": "drive", "t": NOON, "event": "departed", "fact": "gone", "spot": {}},
+        {"type": "spot", "camera": "drive", "t": NOON + 60, "event": "reappeared", "spot": {}},
+    ])
+    report = build_report(store, date(2026, 12, 18), ShadowSettings())
+    assert report["movement"]["unrecorded"] == 2 and report["movement"]["unrecorded_by_camera"] == {"yard": 2}
+    assert report["looks"]["empty_windows"] == 1
+    assert report["departures_reappeared"] == 1
+    assert summary(report)["movement_unrecorded"] == 2 and summary(report)["departures_reappeared"] == 1
+    assert "not counted in that share" in render_markdown(report)
+
+
+def test_lost_broker_events_and_inspector_gaps_are_counted(tmp_path):
+    from survng.app.state_events import StateEventBroker
+
+    broker = StateEventBroker(subscriber_queue_size=8)
+    manager = _manager(tmp_path, _Detector([]))
+    manager.state_events = broker
+    runtime = ShadowRuntime(manager)
+    runtime.start()
+    try:
+        runtime._stop.set()  # stop the loop; drive the drain thread by hand below
+        runtime._thread.join(timeout=5)
+        runtime._state_thread.join(timeout=5)
+        runtime._stop.clear()
+        subscriber = runtime._state_queue
+        for i in range(20):  # more than the subscriber queue holds: the broker drops the oldest
+            broker.publish("motion", {"camera_id": "door", "timestamp": NOON + i, "source": "visual_backup"})
+        drain = threading.Thread(target=runtime._drain_state_events, args=(broker, subscriber))
+        drain.start()
+        time.sleep(0.3)
+        broker.publish("motion", {"camera_id": "door", "timestamp": NOON + 30, "source": "visual_backup"})
+        time.sleep(0.3)
+        runtime._stop.set()
+        drain.join(timeout=3)
+        assert runtime.ledger.totals()["trigger_lost"]["count"] == 12
+        runtime._poll_triggers()
+        assert runtime.engine.counters["triggers"] == 9  # every event the broker still held
+        cursor = runtime._inspector_cursor
+        for _ in range(1003):  # more notices than the inspector keeps
+            ONVIF_INSPECTOR.record(camera_id="elsewhere", topic="t/Motion", normalized_topic="t/motion", active=True)
+        runtime._poll_triggers()
+        assert runtime.ledger.totals()["trigger_lost"]["count"] >= 12 + 3
+        assert runtime._inspector_cursor > cursor
+    finally:
+        runtime._thread = None
+        runtime._executor.shutdown(wait=True)
+
+
+def test_a_failed_gap_close_keeps_engine_and_store_in_step(tmp_path):
+    manager = _manager(tmp_path, _Detector([]))
+    runtime = ShadowRuntime(manager)
+    stale = time.monotonic() - 60
+    manager.workers["door"].capture.status = lambda: {"live_frame_monotonic": stale, "live_running": True}
+    runtime._health(NOON)
+    manager.workers["door"].capture.status = lambda: {"live_frame_monotonic": time.monotonic(), "live_running": True}
+    real_close = runtime.store.close_gap
+    runtime.store.close_gap = Mock(side_effect=sqlite3.OperationalError("locked"))
+    runtime._health(NOON + 30)
+    cam = runtime.engine.camera("door")
+    assert cam.gap_since is None and cam.gap_total == 30  # the engine's clock moves on
+    assert "door" not in runtime._gaps and runtime._gap_retries
+    runtime.store.close_gap = real_close
+    runtime._retry_gap_writes()
+    row = runtime.store.rows("select end_t from shadow_gaps")[0]
+    assert row["end_t"] == NOON + 30 and not runtime._gap_retries
+
+
+def test_a_replaced_capture_restarts_the_sequence_baseline(tmp_path):
+    manager = _manager(tmp_path, _Detector([]))
+    runtime = ShadowRuntime(manager)
+    worker = manager.workers["door"]
+    first = runtime._stream_token("door", worker.capture)
+    assert runtime._stream_token("door", worker.capture) == first
+    worker.capture = _Capture()  # a replacement capture service; its sequence restarts at 1
+    second = runtime._stream_token("door", worker.capture)
+    assert second != first
+    runtime.engine.look(Look(camera="door", t=NOON, seq=500, stream=first))
+    assert runtime.engine.look(Look(camera="door", t=NOON + 1, seq=1, stream=second)) == "counted"
+
+
 def test_untrusted_geometry_on_a_zoned_camera_is_flagged_not_zoned(tmp_path):
     camera = CameraConfig(
         id="door", name="Door", stream_url="rtsp://example.invalid/main",

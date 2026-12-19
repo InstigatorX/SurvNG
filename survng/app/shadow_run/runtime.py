@@ -17,10 +17,12 @@ on a small pool so a slow admission never blocks the other cameras.
 
 from __future__ import annotations
 
+import collections
 import logging
 import queue
 import threading
 import time
+import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -65,6 +67,7 @@ STAGES = (
     "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
     "picture", "picture_bytes", "picture_prune",
+    "trigger_lost", "trigger_queue_full",
 )
 
 
@@ -126,8 +129,16 @@ class ShadowRuntime:
         self._queued: dict[str, list[PlannedLook]] = {}
         self._crop_left: dict[str, int] = {}
         self._state_queue: queue.Queue | None = None
+        # Motion events are moved off the broker's bounded subscriber queue
+        # by a thread that does nothing else, into this local queue.
+        self._state_events: collections.deque = collections.deque()
+        self._state_events_lock = threading.Lock()
+        self._state_thread: threading.Thread | None = None
+        self._last_state_seq: int | None = None
+        self._streams: dict[str, tuple[Any, str]] = {}
+        self._gap_retries: list[tuple[str, str, Any, str, float]] = []
         self._inspector_cursor = 0
-        self._gaps: dict[str, tuple[int, str]] = {}
+        self._gaps: dict[str, tuple[int | None, str]] = {}
         self._shed_since: dict[str, float] = {}
         self._policies: dict[str, tuple[int, dict[str, Any]]] = {}
         self._cpu = True
@@ -164,12 +175,24 @@ class ShadowRuntime:
             self._inspector_cursor = 0
         broker = getattr(self.manager, "state_events", None)
         if broker is not None:
-            self._state_queue = broker.subscribe()
+            if callable(getattr(broker, "subscribe_with_cursor", None)):
+                # The cursor is the last event before this subscription, so a
+                # drop before the first delivered event is counted too.
+                self._state_queue, cursor = broker.subscribe_with_cursor()
+                self._last_state_seq = broker.sequence(cursor) if callable(getattr(broker, "sequence", None)) else None
+            else:
+                self._state_queue = broker.subscribe()
+            self._state_thread = threading.Thread(
+                target=self._drain_state_events, args=(broker, self._state_queue),
+                name="survng-shadow-triggers", daemon=True,
+            )
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="survng-shadow-look")
         self._stop.clear()
         self._running = True
         self._thread = threading.Thread(target=self._run, name="survng-shadow-run", daemon=True)
         self._thread.start()
+        if self._state_thread is not None:
+            self._state_thread.start()
 
     def stop(self) -> None:
         thread = self._thread
@@ -190,6 +213,9 @@ class ShadowRuntime:
         if broker is not None and self._state_queue is not None:
             broker.unsubscribe(self._state_queue)
             self._state_queue = None
+        if self._state_thread is not None:
+            self._state_thread.join(timeout=2)
+            self._state_thread = None
         now = time.time()
         try:
             self.engine.interrupt_all(now)
@@ -215,6 +241,8 @@ class ShadowRuntime:
             if mono - last["health"] >= HEALTH_SECONDS:
                 last["health"] = mono
                 self._guard("health", lambda: self._health(now))
+                if self._gap_retries:
+                    self._guard("gap_retry", self._retry_gap_writes)
                 self._guard("counts", self._update_counts)
             if mono - last["flush"] >= FLUSH_SECONDS:
                 last["flush"] = mono
@@ -261,6 +289,7 @@ class ShadowRuntime:
     def _poll_triggers(self) -> None:
         started = time.monotonic()
         workers = self._workers()
+        previous_cursor = self._inspector_cursor
         result = ONVIF_INSPECTOR.events_after(self._inspector_cursor, limit=1000)
         self._inspector_cursor = int(result.get("next") or self._inspector_cursor)
         for event in result.get("events") or ():
@@ -273,15 +302,18 @@ class ShadowRuntime:
                 self.ledger.add("doorbell")
             elif event.get("active") is True and event.get("classification"):
                 self._trigger(camera, t, f"onvif:{event.get('classification')}")
-        if self._state_queue is not None:
-            while True:
-                try:
-                    item = self._state_queue.get_nowait()
-                except queue.Empty:
-                    break
-                if item is None:
-                    self._state_queue = None
-                    break
+        events = result.get("events") or ()
+        if events:
+            # The inspector keeps the last 1000 notices; a jump in its sequence
+            # means notices aged out before this poll saw them.
+            first = int(events[0].get("seq") or 0)
+            if first > previous_cursor + 1 and previous_cursor > 0:
+                self.ledger.add("trigger_lost", count=first - previous_cursor - 1)
+        with self._state_events_lock:
+            pending = list(self._state_events)
+            self._state_events.clear()
+        if pending:
+            for item in pending:
                 if item.type != "motion" or not isinstance(item.data, dict):
                     continue
                 source = str(item.data.get("source") or "")
@@ -290,6 +322,28 @@ class ShadowRuntime:
                     continue  # ONVIF notices come from the inspector, unfiltered
                 self._trigger(camera, _epoch(item.data.get("timestamp")), f"motion:{source[:24]}")
         self.ledger.add("trigger", count=0, seconds=time.monotonic() - started)
+
+    def _drain_state_events(self, broker: Any, subscriber: queue.Queue) -> None:
+        """Move broker events into the local queue at once; count any the broker dropped."""
+        while not self._stop.is_set():
+            try:
+                if subscriber.maxsize and subscriber.qsize() >= subscriber.maxsize:
+                    self.ledger.add("trigger_queue_full")
+                item = subscriber.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item is None:
+                return
+            sequence = broker.sequence(item.id) if callable(getattr(broker, "sequence", None)) else None
+            if sequence is not None:
+                if self._last_state_seq is not None and sequence > self._last_state_seq + 1:
+                    # The broker dropped events for this subscriber (any type;
+                    # some may have been triggers). Counted, never silent.
+                    self.ledger.add("trigger_lost", count=sequence - self._last_state_seq - 1)
+                self._last_state_seq = sequence
+            if item.type == "motion":
+                with self._state_events_lock:
+                    self._state_events.append(item)
 
     def _trigger(self, camera: str, t: float, source: str) -> None:
         stretch = self.engine.stretch_open(camera)
@@ -324,7 +378,7 @@ class ShadowRuntime:
 
     def _frame_job(self, worker: Any, plan: PlannedLook, now: float) -> _Job | None:
         capture = getattr(worker, "capture", None)
-        stream = f"{id(capture):x}"
+        stream = self._stream_token(plan.camera, capture)
         budget = max(0.0, self.settings.admission_budget_s - max(0.0, now - plan.due_t))
         force_crop = self._crop_left.get(plan.camera, 0) > 0 and self.engine.stretch_open(plan.camera) is None
         if plan.kind == RING:
@@ -342,6 +396,18 @@ class ShadowRuntime:
             return None
         return _Job(plan, frame.image, float(frame.captured_at_epoch), int(frame.sequence), stream, LIVE,
                     time.monotonic() + budget, force_crop)
+
+    def _stream_token(self, camera: str, capture: Any) -> str:
+        """A token per capture object that never repeats, even if an id() is reused.
+
+        A replacement capture restarts its sequence at 1, so its looks need a
+        new baseline. The current capture is held, so its identity is stable.
+        """
+        held = self._streams.get(camera)
+        if held is None or held[0] is not capture:
+            held = (capture, uuid.uuid4().hex[:12])
+            self._streams[camera] = held
+        return held[1]
 
     def _detect(self, image: np.ndarray, deadline: float) -> tuple[list[dict[str, Any]], str]:
         detector = getattr(self.manager, "detector", None)
@@ -554,17 +620,50 @@ class ShadowRuntime:
         self.ledger.add("health", count=0, seconds=time.monotonic() - started)
 
     def _open_gap(self, camera: str, start: float, reason: str) -> None:
-        gap_id = self.store.open_gap(camera, start, reason)
-        self._gaps[camera] = (gap_id, reason)
+        # The engine (in memory) and the runtime's gap table change together;
+        # the store row follows, and is retried if its write fails.
         self.engine.gap(camera, start, None, reason)
         self.ledger.add("gap", t=start)
+        try:
+            gap_id: int | None = self.store.open_gap(camera, start, reason)
+        except Exception:
+            gap_id = None
+            self._gap_retries.append(("open", camera, None, reason, start))
+        self._gaps[camera] = (gap_id, reason)
 
     def _close_gap(self, camera: str, end: float) -> None:
         gap = self._gaps.pop(camera, None)
         if gap is None:
             return
-        self.store.close_gap(gap[0], end)
         self.engine.gap_end(camera, end)
+        gap_id, reason = gap
+        if gap_id is None:
+            # Its row was never written: record it complete, start and end.
+            for index, retry in enumerate(self._gap_retries):
+                if retry[0] == "open" and retry[1] == camera:
+                    self._gap_retries[index] = ("whole", camera, end, reason, retry[4])
+                    break
+            return
+        try:
+            self.store.close_gap(gap_id, end)
+        except Exception:
+            self._gap_retries.append(("close", camera, gap_id, reason, end))
+
+    def _retry_gap_writes(self) -> None:
+        retries, self._gap_retries = self._gap_retries, []
+        for index, (kind, camera, value, reason, t) in enumerate(retries):
+            try:
+                if kind == "close":
+                    self.store.close_gap(int(value), t)
+                elif kind == "whole":
+                    self.store.open_gap(camera, t, reason, end_t=float(value))
+                elif kind == "open":
+                    gap_id = self.store.open_gap(camera, t, reason)
+                    if camera in self._gaps and self._gaps[camera][0] is None:
+                        self._gaps[camera] = (gap_id, reason)
+            except Exception:
+                self._gap_retries.extend(retries[index:])
+                raise
 
     # --------------------------------------------------------- persistence
     def _write_pictures(self, records: list[dict[str, Any]]) -> None:

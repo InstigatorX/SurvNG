@@ -582,6 +582,60 @@ def test_kind_absent_for_five_minutes_sounds_again():
 
 
 # ------------------------------------------------- review regressions
+def _parked(feed, camera="drive"):
+    t = _car_arrives_and_parks(feed, camera)
+    assert any(r["event"] == "promoted" for r in feed.records("spot"))
+    return t
+
+
+def test_a_passing_car_elsewhere_never_departs_a_parked_one():
+    feed = Feed()
+    t = _parked(feed)
+    passing = (0.70, 0.10, 0.95, 0.30)  # far from the parked car's place
+    feed.engine.trigger("drive", t)
+    for i in range(40):  # the parked car is hidden (no box), a car passes elsewhere
+        feed.look("drive", t, car(box=shifted(passing, -0.01 * (i % 5))))
+        t += 2
+    assert not [r for r in feed.records("spot") if r["event"] == "departed"]
+
+
+def test_a_parked_car_whose_box_keeps_failing_the_match_is_not_departed():
+    feed = Feed()
+    t = _parked(feed)
+    nudged = (0.10, 0.62, 0.40, 0.97)  # overlaps its place but under IoU 0.5
+    for _ in range(40):
+        feed.look("drive", t, car(box=nudged))
+        t += 2
+    assert not [r for r in feed.records("spot") if r["event"] == "departed"]
+
+
+def test_a_vehicle_back_at_a_just_departed_place_is_counted():
+    feed = Feed()
+    t = _parked(feed)
+    for dx in (0.15, 0.3, 0.45):  # it pulls out of its place...
+        feed.look("drive", t, car(box=shifted(CAR, dx)))
+        t += 1
+    for _ in range(25):  # ...the place stays vacant...
+        feed.look("drive", t)
+        t += 2
+    assert [r for r in feed.records("spot") if r["event"] == "departed"]
+    feed.look("drive", t + 60, car())  # ...and a car is back there a minute later
+    reappeared = [r for r in feed.records("spot") if r["event"] == "reappeared"]
+    assert len(reappeared) == 1
+
+
+def test_unrecorded_movement_is_kept_for_the_report():
+    feed = Feed(ShadowEngine(ShadowSettings(movement_rows_per_camera_hour=1)))
+    t = T0 - (T0 % 3600) + 1
+    for _ in range(3):
+        feed.engine.trigger("yard", t)
+        feed.look("yard", t, motion=True)
+        feed.look("yard", t + 1, motion=True)
+        feed.engine.tick(t + 80)
+        t += 90
+    unrecorded = [r for r in feed.records("window") if r["outcome"] == "movement_unrecorded"]
+    assert len(unrecorded) == 2 and unrecorded[0]["camera"] == "yard"
+
 def test_spots_never_follow_a_slowly_moving_subject():
     feed = Feed()
     box = (0.10, 0.40, 0.20, 0.70)
