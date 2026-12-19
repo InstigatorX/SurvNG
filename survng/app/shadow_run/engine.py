@@ -317,11 +317,11 @@ class ShadowEngine:
             self._promote(cam, stretch, t, kinds=())
             stretch.open_rule = "Movement promotion (doorbell)"
             stretch.doorbell = True
-            chooser = self.pictures.get(stretch.id)
-            if chooser is not None:
-                chooser.movement = False
-                chooser.windows = []
-                chooser._plan_windows(t)
+            promoted = self.pictures.get(stretch.id)
+            if promoted is not None:
+                promoted.movement = False
+                promoted.windows = []
+                promoted._plan_windows(t)
         else:
             stretch.doorbell = True
         if verdict != "copy":

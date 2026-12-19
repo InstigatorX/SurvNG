@@ -13,7 +13,7 @@ import sqlite3
 import statistics
 import time
 from collections import Counter, defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, Callable
 
@@ -25,9 +25,11 @@ LOGGER = logging.getLogger(__name__)
 RealWindows = list[tuple[str, str, float, float]]  # (incident_id, camera, start, end)
 
 
-def day_bounds(day: date) -> tuple[float, float]:
-    start = datetime(day.year, day.month, day.day).timestamp()
-    end = datetime.combine(day + timedelta(days=1), datetime.min.time()).timestamp()
+def day_bounds(day: date, tz: tzinfo | None = None) -> tuple[float, float]:
+    """The day's start and end epochs, in ``tz`` (host-local time when None)."""
+    start = datetime(day.year, day.month, day.day, tzinfo=tz).timestamp()
+    following = day + timedelta(days=1)
+    end = datetime(following.year, following.month, following.day, tzinfo=tz).timestamp()
     return start, end
 
 
@@ -80,8 +82,9 @@ def build_report(
     *,
     real: RealWindows | None = None,
     camera_facts: dict[str, Any] | None = None,
+    tz: tzinfo | None = None,
 ) -> dict[str, Any]:
-    start, end = day_bounds(day)
+    start, end = day_bounds(day, tz)
     q = store.rows
 
     triggers = q("select camera, count(*) n, sum(absorbed) a from shadow_triggers where t>=? and t<? group by camera", (start, end))

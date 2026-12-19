@@ -58,6 +58,13 @@ def picture_rank(summary: Any) -> tuple[int, float]:
 class _Pick:
     rank: tuple[int, float]
     summary: Any
+    # The frame is kept with the pick: the engine drops frames from older
+    # look summaries to bound memory, so a pick must not rely on them.
+    payload: Any = None
+
+    def __post_init__(self) -> None:
+        if self.payload is None:
+            self.payload = getattr(self.summary, "payload", None)
 
 
 @dataclass
@@ -114,7 +121,8 @@ class StretchPictures:
         self.windows.append(_Window(previous, start + spare, f"{spare:g} s", "spare"))
 
     # ----------------------------------------------------------- records
-    def _record(self, slot: str, key: str, reason: str, summary: Any, *, replace: bool = False) -> dict[str, Any]:
+    def _record(self, slot: str, key: str, reason: str, summary: Any, *, replace: bool = False,
+                payload: Any = None) -> dict[str, Any]:
         return {
             "type": "picture",
             "stretch_id": self.stretch_id,
@@ -130,7 +138,7 @@ class StretchPictures:
             "height": int(getattr(summary, "height", 0) or 0),
             "light": summary.light,
             "detections": list(getattr(summary, "frame_dets", ()) or ()),
-            "payload": getattr(summary, "payload", None),
+            "payload": payload if payload is not None else getattr(summary, "payload", None),
         }
 
     # ------------------------------------------------------------- events
@@ -200,7 +208,7 @@ class StretchPictures:
         replace = self.last_seq is not None
         self.last_seq = best.summary.seq
         self.last_t = best.summary.t
-        return self._record(LAST, LAST, "final 5 s", best.summary, replace=replace)
+        return self._record(LAST, LAST, "final 5 s", best.summary, replace=replace, payload=best.payload)
 
     def resolve(self, now: float, *, closing: bool = False) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -224,12 +232,12 @@ class StretchPictures:
         if len(self.middles) < 3:
             key = f"{MIDDLE}-{len(self.middles) + 1}"
             self.middles.append(_Middle(key, kind))
-            return [self._record(MIDDLE, key, reason, pick.summary)]
+            return [self._record(MIDDLE, key, reason, pick.summary, payload=pick.payload)]
         if kind == "reserve":
             for slot in reversed(self.middles):
                 if slot.kind == "window":
                     slot.kind = "reserve"
-                    return [self._record(MIDDLE, slot.key, reason, pick.summary, replace=True)]
+                    return [self._record(MIDDLE, slot.key, reason, pick.summary, replace=True, payload=pick.payload)]
         self.dropped += 1
         return []
 

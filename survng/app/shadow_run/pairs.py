@@ -128,5 +128,5 @@ def pair_incidents(
             "today": [{"id": s.id, "start": s.start, "end": s.end, "cameras": s.cameras} for s in t_sides],
             "shadow": [{"id": s.id, "start": s.start, "end": s.end, "cameras": s.cameras} for s in s_sides],
         })
-    pairs.sort(key=lambda p: p["start"])
+    pairs.sort(key=lambda p: float(p["start"]))  # type: ignore[arg-type]
     return pairs

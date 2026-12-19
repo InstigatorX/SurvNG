@@ -122,6 +122,19 @@ def test_stretch_ending_at_the_ten_minute_bound():
     assert any(r["slot"] == "first" for r in feed.pictures(follow.id))  # its first look
 
 
+def test_every_picture_keeps_its_frame_even_after_memory_moves_on():
+    feed = Feed()
+    t = T0
+    while t < T0 + 120:  # far more looks than the frame memory holds
+        feed.look("yard", t, person())
+        t += 1
+    while feed.engine.stretch_open("yard") is not None:
+        feed.look("yard", t)
+        t += 2
+    pictures = feed.pictures()
+    assert pictures and all(r["payload"] == f"frame-{r['seq']}" for r in pictures)
+
+
 def test_movement_stretch_keeps_three():
     feed = Feed()
     feed.engine.trigger("yard", T0)

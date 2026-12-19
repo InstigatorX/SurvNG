@@ -164,6 +164,8 @@ def test_pairs_classes(seeded):
     assert classes == ["both", "longer", "merged", "only_today"]
     merged = next(p for p in body["pairs"] if p["class"] == "merged")
     assert len(merged["today"]) == 2 and merged["shadow"][0]["card"]["follow_ons"] == 2
+    # The chain's last part closed, so the incident is not "still going".
+    assert merged["shadow"][0]["card"]["status"] == "" and merged["shadow"][0]["card"]["end"] is not None
     assert body["thresholds"]["pair_duration_ratio"] == 2.0
 
 

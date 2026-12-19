@@ -19,6 +19,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,15 @@ class ShadowRunRouteDependencies:
     get_manager: Callable[[], Any]
     manager_lock: threading.RLock | None = None
     manager_access: ManagerAccessCoordinator | None = None
+
+
+def _zone(value: str | None):
+    if not value:
+        return None
+    try:
+        return ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise HTTPException(status_code=422, detail="time_zone must be an IANA time zone") from error
 
 
 def _day(value: str | None) -> date:
@@ -190,8 +200,14 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
                 else:
                     existing["kinds"] += [k for k in kinds if k not in existing["kinds"]]
             closed = [s["closed_t"] for s in members if s["closed_t"] is not None]
-            statuses = {s["status"] for s in members}
-            status = "still going" if "still going" in statuses else ("incomplete" if "incomplete" in statuses else "")
+            # The incident is still going only while one of its parts is open;
+            # a part that reached 10 minutes handed over to its follow-on.
+            if any(s["closed_t"] is None for s in members):
+                status = "still going"
+            elif any(s["status"] == "incomplete" for s in members):
+                status = "incomplete"
+            else:
+                status = ""
             cover = cover_picture([p for s in members for p in by_stretch.get(s["id"], [])])
             cards[incident_id] = {
                 "id": incident_id,
@@ -230,10 +246,11 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
         return [b for b in bands if (b["end"] is None or b["end"] >= start) and b["start"] < end]
 
     @router.get("/day")
-    def get_day(day: str | None = Query(default=None)) -> dict[str, Any]:
+    def get_day(day: str | None = Query(default=None), time_zone: str | None = Query(default=None)) -> dict[str, Any]:
         active, main_db, names = runtime()
         selected = _day(day)
-        start, end = day_bounds(selected)
+        tz = _zone(time_zone)
+        start, end = day_bounds(selected, tz)
         store = active.store
         stretches = stretches_between(store, start, end)
         sounds = [
@@ -249,9 +266,10 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
         ]
         real = read_real_incidents(main_db, start, end)
         today = [{"incident_id": i, "camera": c, "start": s, "end": e} for i, c, s, e in (real or [])]
-        report = build_report(store, selected, active.settings, real=real)
-        cameras = sorted(
-            set(names) | {s["camera"] for s in stretches} | {t["camera"] for t in today} | {g["camera"] for g in gaps}
+        report = build_report(store, selected, active.settings, real=real, tz=tz)
+        cameras: list[str] = sorted(
+            set(names) | {str(s["camera"]) for s in stretches} | {str(t["camera"]) for t in today}
+            | {str(g["camera"]) for g in gaps}
         )
         return {
             "day": selected.isoformat(),
@@ -276,10 +294,10 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
         }
 
     @router.get("/pairs")
-    def get_pairs(day: str | None = Query(default=None)) -> dict[str, Any]:
+    def get_pairs(day: str | None = Query(default=None), time_zone: str | None = Query(default=None)) -> dict[str, Any]:
         active, main_db, names = runtime()
         selected = _day(day)
-        start, end = day_bounds(selected)
+        start, end = day_bounds(selected, _zone(time_zone))
         store = active.store
         stretches = stretches_between(store, start, end)
         now = time.time()
