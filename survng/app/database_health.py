@@ -228,6 +228,7 @@ def _timings(domain: dict[str, Any], lock: Any = None) -> dict[str, Any]:
 class DatabaseHealth:
     def __init__(
         self, telemetry: TelemetryStore, recordings: Path, identity: Path | None, write_lock: Any = None,
+        *, optional: dict[str, Path] | None = None,
     ) -> None:
         self.telemetry = telemetry
         self._write_lock = write_lock
@@ -238,6 +239,8 @@ class DatabaseHealth:
             "face": root / "face-captures.sqlite3", "speech": root / "speech.sqlite3",
             "telemetry": telemetry.path, "ema": root / "ema-route-cache.sqlite3",
             "volume_identity": identity,
+            # Stores that exist only while their feature is on (the shadow run).
+            **{name: path for name, path in (optional or {}).items() if name in MIGRATIONS},
         }
         self._sample_hour: int | None = None
         self._lock = threading.Lock()
