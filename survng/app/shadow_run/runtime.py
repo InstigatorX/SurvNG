@@ -52,6 +52,9 @@ FLUSH_SECONDS = 1.0
 HEALTH_SECONDS = 1.0
 STATE_SECONDS = 60.0
 TODAY_SUMMARY_SECONDS = 600.0
+# After something the digest counts has changed (a trigger, a stretch opened
+# or closed, a would-be sound), rebuild it this soon, but never more often.
+TODAY_CHANGED_SECONDS = 30.0
 DEVICE_SECONDS = 10.0
 LOG_EVERY_SECONDS = 300.0
 # The supervisor's optional-work admission wait; a try is only made when it
@@ -140,6 +143,7 @@ class ShadowRuntime:
         self._cpu = True
         self._status_lock = threading.Lock()
         self._today: dict[str, Any] = {}
+        self._today_built_marker: tuple[int, ...] = ()
         self._last_report: dict[str, Any] = {}
         self._last_report_day: str | None = None
         self._last_error = ""
@@ -251,7 +255,7 @@ class ShadowRuntime:
             if mono - last["report"] >= 60.0:
                 last["report"] = mono
                 self._guard("report", lambda: self._daily(now))
-            if mono - last["today"] >= TODAY_SUMMARY_SECONDS:
+            if self._today_due(mono - last["today"]):
                 last["today"] = mono
                 self._guard("today", self._refresh_today)
 
@@ -718,12 +722,28 @@ class ShadowRuntime:
         self.ledger.add("report", seconds=time.monotonic() - started)
         return report
 
+    def _today_marker(self) -> tuple[int, ...]:
+        counters = self.engine.counters
+        closed = sum(value for key, value in counters.items() if key.startswith("stretches_closed_"))
+        return (counters["triggers"], counters["stretches_opened"], closed, counters["sounds"])
+
+    def _today_due(self, since_built: float) -> bool:
+        """Rebuild every 10 minutes, or 30 s after anything it counts has changed."""
+        if since_built >= TODAY_SUMMARY_SECONDS:
+            return True
+        return since_built >= TODAY_CHANGED_SECONDS and self._today_marker() != self._today_built_marker
+
     def _refresh_today(self) -> None:
+        marker = self._today_marker()
         self._flush()
         today = date.today()
         report = build_report(self.store, today, self.settings, real=None, camera_facts=None)
+        digest = summary(report)
+        # Say when it was built: the digest is a snapshot, not a live count.
+        digest["built_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        self._today_built_marker = marker
         with self._status_lock:
-            self._today = summary(report)
+            self._today = digest
 
     # ---------------------------------------------------------------- status
     def _update_counts(self) -> None:

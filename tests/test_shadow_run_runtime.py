@@ -404,6 +404,21 @@ def test_a_replaced_capture_restarts_the_sequence_baseline(tmp_path):
     assert runtime.engine.look(Look(camera="door", t=NOON + 1, seq=1, stream=second)) == "counted"
 
 
+def test_today_digest_says_when_it_was_built_and_refreshes_after_a_change(tmp_path):
+    runtime = ShadowRuntime(_manager(tmp_path, _Detector([])))
+    runtime._refresh_today()
+    built = runtime.status()["today"]["built_at"]
+    assert datetime.fromisoformat(built).tzinfo is not None
+    assert not runtime._today_due(31.0)  # nothing changed: no rebuild before 10 minutes
+    assert runtime._today_due(600.0)
+    runtime.engine.trigger("door", time.time())  # something it counts changed
+    assert not runtime._today_due(10.0)  # but not on every loop
+    assert runtime._today_due(31.0)
+    runtime._refresh_today()
+    assert runtime.status()["today"]["triggers"] == 1
+    assert not runtime._today_due(31.0)
+
+
 def test_untrusted_geometry_on_a_zoned_camera_is_flagged_not_zoned(tmp_path):
     camera = CameraConfig(
         id="door", name="Door", stream_url="rtsp://example.invalid/main",
@@ -474,8 +489,9 @@ def test_shadow_run_snapshot_is_allowlisted():
         "ledger": {"look": {"count": 5, "seconds": 0.2, "shed": 1, "failed": 0, "url": secret},
                    "unknown_stage": {"count": 1}},
         "today": {"day": "2026-12-18", "triggers": 4, "stretches": 2, "movement_share": 0.5, "real_incidents": None,
-                  "note": secret},
-        "last_report": {}, "last_report_day": secret, "last_error": "OperationalError", "stream": secret,
+                  "note": secret, "built_at": "2026-12-18T10:00:00+00:00"},
+        "last_report": {"day": "2026-12-17", "built_at": secret},
+        "last_report_day": secret, "last_error": "OperationalError", "stream": secret,
     }
     config = AppConfig.model_validate({"shadow_run": {"enabled": True}})
     status = build_runtime_status(config, SimpleNamespace(shadow_run=service), instance_id="one",
@@ -483,6 +499,8 @@ def test_shadow_run_snapshot_is_allowlisted():
     assert status["enabled"] and status["running"] and status["device"] == "gpu"
     assert status["ledger"] == {"look": {"count": 5, "seconds": 0.2, "shed": 1, "failed": 0}}
     assert status["today"]["triggers"] == 4 and status["today"]["real_incidents"] is None
+    assert status["today"]["built_at"] == "2026-12-18T10:00:00+00:00"
+    assert status["last_report"]["built_at"] is None
     assert status["last_report_day"] is None and status["last_error"] == "OperationalError"
     assert secret not in json.dumps(status)
 
