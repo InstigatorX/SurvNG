@@ -70,9 +70,10 @@ def test_contradictory_simultaneous_history_blocks_tracker_switch_fusion(tmp_pat
 def test_imprecise_different_provenance_does_not_establish_shared_frame(tmp_path):
     store = EventStore(tmp_path)
     event = add(store, [observation(t) for t in (0, 1, 2)])
+    # The track begins elsewhere, so only the frame at 0 could join the two.
     store.record_scene_observations(event["id"], [
-        observation(t, "tracking:T", source="tracking", frame_timestamp_exact=False)
-        for t in (-5, -4, 0, 3)
+        observation(t, "tracking:T", x, source="tracking", frame_timestamp_exact=False)
+        for t, x in ((-5, 70), (0, 10))
     ])
     assert len(store.scene_incident(event_id=event["id"])["scene_objects"]) == 2
 
@@ -135,7 +136,7 @@ def test_fusion_remaps_appearance_subject_reference(tmp_path):
     store = EventStore(tmp_path)
     event = add(store, [observation(t) for t in (0, 1, 2)])
     original = store.scene_incident(event_id=event["id"])["scene_objects"][0]["id"]
-    store.record_scene_observations(event["id"], [observation(-5, "tracking:T")])
+    store.record_scene_observations(event["id"], [observation(-5, "tracking:T", 70)])
     current = store.scene_incident(event_id=event["id"])
     duplicate = next(item for item in current["scene_objects"] if item["id"] != original)
     index = AppearanceIndex(store.db_path)
@@ -169,3 +170,426 @@ def test_missing_provenance_does_not_bridge_to_acquired_frames(tmp_path, differe
     else:
         store.record_scene_observations(event["id"], [tracked])
     assert len(store.scene_incident(event_id=event["id"])["scene_objects"]) == 2
+
+
+def subjects(store, event):
+    return store.scene_incident(event_id=event["id"])["scene_objects"]
+
+
+def tracked(event, second, x=10, track=1, **extra):
+    return observation(second, f"tracking:{event['id']}:run:{track}", x, source="tracking", **extra)
+
+
+def glimpse(second, x):
+    item = observation(second, None, x, source="tracking")
+    del item["scene_track_key"]
+    return item
+
+
+def test_subject_at_rest_continues_across_later_events_of_the_incident(tmp_path):
+    store = EventStore(tmp_path)
+    first = None
+    for number in range(6):
+        start = number * 25
+        event = store.add_event(
+            "gate", "motion", created_at=datetime.fromtimestamp(BASE + start, timezone.utc).isoformat(),
+            objects_json=json.dumps([{"status": "scene_observations",
+                                      "observations": [observation(start, f"recorded:{number}")]}]))
+        first = first or event
+        store.record_scene_observations(event["id"], [tracked(event, start + offset) for offset in (.25, 1.25, 2.25)])
+    assert len(subjects(store, first)) == 1
+
+
+def test_lost_track_of_a_subject_at_rest_resumes_the_same_subject(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, second, track=2) for second in (8, 9)])
+    assert len(subjects(store, event)) == 1
+
+
+def test_moving_subject_is_not_continued_where_it_was_last_seen(tmp_path):
+    store = EventStore(tmp_path)
+    # It walked to x=50 and left; someone appearing there later is not it.
+    event = add(store, [tracked({"id": 1}, second, x) for second, x in ((0, 10), (1, 30), (2, 50))])
+    store.record_scene_observations(event["id"], [tracked(event, 8, 50, track=2)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_single_sighting_is_not_evidence_of_rest(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, 0)])
+    store.record_scene_observations(event["id"], [tracked(event, 8, track=2)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_rest_does_not_continue_beyond_the_quiet_window(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, 50, track=2)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_two_subjects_at_rest_in_one_place_stay_ambiguous(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, x, track)
+                        for second in (0, 1, 2) for track, x in ((1, 10), (2, 12))])
+    store.record_scene_observations(event["id"], [tracked(event, 8, 11, track=3)])
+    assert len(subjects(store, event)) == 3
+
+
+def test_evidence_between_a_moving_subjects_sightings_joins_it(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, 10 + 40 * second) for second in (0, .5, 1, 1.5, 2)])
+    original = subjects(store, event)[0]["id"]
+    # Another pass sampled the same walk at different frames.
+    store.record_scene_observations(event["id"], [
+        observation(second, "recorded:late", 10 + 40 * second) for second in (.75, 1.25)])
+    current = subjects(store, event)
+    assert [item["id"] for item in current] == [original]
+
+
+def test_track_passing_through_earlier_evidence_joins_it(tmp_path):
+    store = EventStore(tmp_path)
+    # The trigger's own evidence arrives first; recorded tracking reaches it later.
+    event = add(store, [observation(second, "recorded:R", 10 + 40 * second) for second in (4, 5)])
+    original = subjects(store, event)[0]["id"]
+    store.record_scene_observations(event["id"], [
+        tracked(event, second, 10 + 40 * second) for second in (0, .5, 1, 1.5, 2, 2.5, 3, 3.5, 4.25, 4.75)])
+    current = subjects(store, event)
+    assert [item["id"] for item in current] == [original]
+    assert set(aliases(store).values()) == {original}
+
+
+def test_track_crossing_another_subjects_place_does_not_join_its_history(tmp_path):
+    store = EventStore(tmp_path)
+    # Both were in frame together and apart; one then passes where the other stood.
+    event = add(store, [tracked({"id": 1}, second, x, track)
+                        for second in (0, 1) for track, x in ((1, 10), (2, 70))])
+    store.record_scene_observations(event["id"], [tracked(event, 2, 10, track=2)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_coverage_boundary_still_separates_a_subject_at_rest(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, 8, track=2, association_after_epoch=BASE + 7)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_hidden_moving_subject_continues_along_its_path(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, 10 + 8 * second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, 5, 50, track=2)])
+    assert len(subjects(store, event)) == 1
+
+
+def test_new_track_off_a_moving_subjects_path_is_another_subject(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, 10 + 8 * second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, 5, 0, track=2)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_subject_whose_path_left_the_frame_is_not_continued(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, 70.4 + 4.8 * second) for second in (0, 1, 2)])
+    # Near where the path leads, but the path is out of the frame by then.
+    store.record_scene_observations(event["id"], [
+        tracked(event, 4.5, track=2, box={"x1": 85, "y1": 10, "x2": 100, "y2": 60})])
+    assert len(subjects(store, event)) == 2
+
+
+def test_small_box_on_a_subjects_path_is_another_subject(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, 10 + 8 * second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [
+        tracked(event, 5, track=2, box={"x1": 57, "y1": 30, "x2": 63, "y2": 40})])
+    assert len(subjects(store, event)) == 2
+
+
+def test_neighbour_of_a_subject_at_rest_is_not_on_its_path(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, 4.5, 40, track=2)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_track_arriving_where_another_subject_stood_stays_separate(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, second, x)
+                                                  for second, x in ((2.5, 70), (3, 40), (3.5, 10))])
+    assert len(subjects(store, event)) == 2
+
+
+def test_evidence_is_not_joined_where_a_subject_only_passed(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, 10 + 30 * second) for second in (0, 1, 2)])
+    # The subject was there at 0 s; by 0.9 s its own sightings put it elsewhere.
+    store.record_scene_observations(event["id"], [observation(.9, "recorded:S")])
+    assert len(subjects(store, event)) == 2
+
+
+def test_rest_is_not_inferred_for_a_subject_just_seen_elsewhere(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, x) for second, x in ((0, 10), (1, 10), (2, 10), (11, 40))])
+    store.record_scene_observations(event["id"], [observation(10, "recorded:S")])
+    assert len(subjects(store, event)) == 2
+
+
+def test_slow_drift_is_not_rest(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, 10 + 3 * second) for second in range(11)])
+    store.record_scene_observations(event["id"], [tracked(event, 28, 40, track=2)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_another_label_in_a_subjects_place_is_another_subject(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, 8, track=2, label="dog")])
+    assert len(subjects(store, event)) == 2
+
+
+def test_sighting_next_to_evidence_outranks_a_subject_at_rest(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, 6, 40, track=2)])
+    store.record_scene_observations(event["id"], [tracked(event, 7, 12, track=2)])
+    store.record_scene_observations(event["id"], [observation(8, "recorded:S", 11)])
+    assert len(subjects(store, event)) == 2
+    assert aliases(store)["1:recorded:S"] == aliases(store)["1:tracking:1:run:2"]
+
+
+def test_second_pass_over_the_same_frames_joins_the_subject(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(second) for second in (0, 1, 2)])
+    # Its boxes differ too much to be one detection reported twice.
+    store.record_scene_observations(event["id"], [observation(second, "tracking:T", 11, source="tracking")
+                                                  for second in (0, 1, 2)])
+    assert len(subjects(store, event)) == 1
+
+
+def test_subject_another_pass_saw_elsewhere_in_the_frame_is_not_joined(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, x) for second, x in ((0, 10), (1, 40))])
+    # Where the subject was a second ago, in a frame that shows it elsewhere.
+    store.record_scene_observations(event["id"], [observation(1, "recorded:S")])
+    assert len(subjects(store, event)) == 2
+
+
+def test_two_untracked_detections_of_one_frame_are_not_one_subject(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [glimpse(8, 10), glimpse(8, 11)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_new_track_listed_before_a_known_track_of_its_frame_is_not_that_subject(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, 3, 11, track=2), tracked(event, 3, 10, track=1)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_sightings_under_a_second_apart_show_neither_rest_nor_speed(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, .5)])
+    store.record_scene_observations(event["id"], [tracked(event, 8, track=2)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_two_new_tracks_in_one_frame_do_not_share_a_subject_at_rest(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, 8, 10, track=2), tracked(event, 8, 12, track=3)])
+    assert len(subjects(store, event)) == 3
+
+
+def test_new_track_outranks_an_untracked_detection_of_its_frame(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [glimpse(8, 11), tracked(event, 8, 10, track=2)])
+    assert len(subjects(store, event)) == 2
+    assert aliases(store)["1:tracking:1:run:2"] == aliases(store)["1:tracking:1:run:1"]
+
+
+def test_earlier_glimpse_between_a_tracks_sightings_joins_it(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [glimpse(1, 18)])
+    store.record_scene_observations(event["id"], [tracked(event, .25, 12)])
+    assert len(subjects(store, event)) == 2
+    for second, x in ((.75, 16), (1.25, 20)):
+        store.record_scene_observations(event["id"], [tracked(event, second, x)])
+    assert len(subjects(store, event)) == 1
+
+
+def test_track_passing_a_subject_another_pass_saw_does_not_take_its_history(tmp_path):
+    store = EventStore(tmp_path)
+    # One stands at the gate; the tracker follows only a walker who passes.
+    event = add(store, [observation(second) for second in (.25, 1.25, 2.25)])
+    store.record_scene_observations(event["id"], [tracked(event, second, -30 + 32 * second)
+                                                  for second in (0, .5, 1, 1.5, 2, 2.5)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_track_passing_a_detection_at_a_parked_subject_does_not_take_the_subject(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(second) for second in (-6.2, -5.2, -4.2)] + [glimpse(1.25, 10)])
+    assert len(subjects(store, event)) == 1
+    store.record_scene_observations(event["id"], [tracked(event, second, x) for second, x in ((1, 2), (1.5, 18))])
+    assert len(subjects(store, event)) == 2
+
+
+def test_track_found_again_elsewhere_does_not_take_the_subject_seen_there(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, 70) for second in (0, .5, 1)])
+    store.record_scene_observations(event["id"], [observation(second, "recorded:B")
+                                                  for second in (15.5, 16.5, 17.5, 18.5)])
+    store.record_scene_observations(event["id"], [tracked(event, 20)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_inside_out_box_on_a_subjects_path_is_another_subject(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, 10 + 8 * second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [
+        tracked(event, 5, track=2, box={"x1": 70, "y1": 60, "x2": 50, "y2": 10})])
+    assert len(subjects(store, event)) == 2
+
+
+def test_tracked_evidence_a_track_passes_is_not_taken_with_what_it_does_next(tmp_path):
+    store = EventStore(tmp_path)
+    # First seen where a walker turns back past it, it then stays while the walker goes on.
+    event = add(store, [tracked({"id": 1}, second, 8 + 32 * second) for second in (0, .5, 1)])
+    for batch in ([observation(1.25, "recorded:B", 30)], [tracked(event, 1.5, 20)],
+                  [observation(2.25, "recorded:B", 30)], [tracked(event, 2, 0)]):
+        store.record_scene_observations(event["id"], batch)
+    assert len(subjects(store, event)) == 2
+
+
+def test_untracked_detections_with_a_path_of_their_own_are_not_claimed(tmp_path):
+    store = EventStore(tmp_path)
+    # Someone stands where a walker's track crosses; never tracked, seen three times.
+    event = add(store, [glimpse(second, 40) for second in (.35, 1.25, 2.15)])
+    store.record_scene_observations(event["id"], [tracked(event, second, 32 * second)
+                                                  for second in (0, .5, 1, 1.5, 2, 2.5)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_untracked_detection_does_not_take_a_subject_two_new_tracks_dispute(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, 8, 10, track=2), tracked(event, 8, 12, track=3),
+                                                  glimpse(8, 11)])
+    assert len(subjects(store, event)) == 4
+
+
+def test_evidence_before_a_recording_gap_does_not_join_what_followed_it(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, association_after_epoch=BASE + 7) for second in (8, 9, 10)])
+    store.record_scene_observations(event["id"], [observation(second, "recorded:S") for second in (0, 1, 2)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_known_recording_gap_separates_evidence_that_does_not_name_it(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second) for second in (0, 1, 2)])
+    with store._connect() as conn:
+        coverage = json.loads(conn.execute("select coverage_json from scene_episodes").fetchone()[0])
+        coverage["gaps"] = [{"start_epoch": BASE + 4, "end_epoch": BASE + 7, "reason": "recording_unavailable"}]
+        conn.execute("update scene_episodes set coverage_json=?", (json.dumps(coverage),))
+    store.record_scene_observations(event["id"], [observation(8.5, "recorded:S")])
+    assert len(subjects(store, event)) == 2
+
+
+def test_path_is_not_followed_beyond_a_few_seconds(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, 10 + 4 * second) for second in (0, 1, 2)])
+    store.record_scene_observations(event["id"], [tracked(event, 10, 50, track=2)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_untracked_sighting_of_a_moving_subject_joins_it(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, 10 + 16 * second) for second in (0, 1, 2)])
+    untracked = observation(2.5, None, 50, source="tracking")
+    del untracked["scene_track_key"]
+    store.record_scene_observations(event["id"], [untracked])
+    assert len(subjects(store, event)) == 1
+
+
+def test_two_subjects_on_one_path_stay_ambiguous(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, x + 8 * second, track)
+                        for second in (0, 1, 2) for track, x in ((1, 10), (2, 13))])
+    store.record_scene_observations(event["id"], [tracked(event, 5, 51, track=3)])
+    assert len(subjects(store, event)) == 3
+
+
+def test_subject_at_rest_and_subject_on_its_path_stay_ambiguous(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, second, x, track)
+                        for second in (0, 1, 2) for track, x in ((1, 50), (2, 10 + 8 * second))])
+    store.record_scene_observations(event["id"], [tracked(event, 5, 50, track=3)])
+    assert len(subjects(store, event)) == 3
+
+
+def test_glimpse_before_a_subject_had_a_path_joins_it(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [glimpse(-1, 2), tracked({"id": 1}, 0, 10)])
+    assert len(subjects(store, event)) == 2
+    for second in (1, 2):
+        store.record_scene_observations(event["id"], [tracked(event, second, 10 + 8 * second)])
+    assert len(subjects(store, event)) == 1
+
+
+def test_glimpse_off_a_subjects_earlier_path_stays_separate(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [glimpse(-1, 40), tracked({"id": 1}, 0, 10)])
+    for second in (1, 2):
+        store.record_scene_observations(event["id"], [tracked(event, second, 10 + 8 * second)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_glimpse_on_two_subjects_earlier_paths_stays_ambiguous(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [glimpse(-1, 3)] + [tracked({"id": 1}, 0, x, track) for track, x in ((1, 10), (2, 13))])
+    for second in (1, 2):
+        store.record_scene_observations(event["id"], [tracked(event, second, x + 8 * second, track)
+                                                      for track, x in ((1, 10), (2, 13))])
+    assert len(subjects(store, event)) == 3
+
+
+def test_subject_with_its_own_path_is_not_claimed_as_a_glimpse(tmp_path):
+    store = EventStore(tmp_path)
+    # One walks left and is lost; another then runs right from near there.
+    event = add(store, [tracked({"id": 1}, second, 10 - 10 * second, track=1) for second in (-3, -2, -1)]
+                + [tracked({"id": 1}, 0, 50, track=2)])
+    for second in (1, 2):
+        store.record_scene_observations(event["id"], [tracked(event, second, 80, track=2)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_distant_car_passing_behind_cover_is_one_subject(tmp_path):
+    # Detections of one car crossing a 1280x562 night view behind trees and a
+    # brush pile: tracked for two seconds, hidden for three, glimpsed once
+    # below the tracker's confidence, then tracked again under a new id.
+    def car(second, confidence, x1, y1, x2, y2, track=None):
+        item = {"label": "car", "confidence": confidence, "captured_at_epoch": BASE + second,
+                "frame_source": "recorded_main", "frame_timestamp_exact": True,
+                "recording_path": "recordings/garage.mp4", "detection_frame_width": 1280,
+                "detection_frame_height": 562, "box": {"x1": x1, "y1": y1, "x2": x2, "y2": y2}}
+        if track is not None:
+            item["scene_track_key"] = f"tracking:1:run:{track}"
+        return item
+
+    store = EventStore(tmp_path)
+    event = add(store, [car(13.0, .65, 430, 272, 480, 308, 3), car(13.5, .66, 403, 276, 465, 310, 3)])
+    for batch in ([car(14.01, .61, 382, 280, 449, 316, 3)], [car(14.51, .65, 358, 284, 414, 319, 3)],
+                  [car(15.02, .51, 334, 287, 397, 321, 3)], [car(18.54, .43, 136, 310, 208, 346)],
+                  [car(20.0, .48, 22, 310, 126, 351, 4)], [car(20.51, .38, 26, 307, 95, 345, 4)],
+                  [car(21.52, .33, 0, 315, 30, 372, 4)]):
+        store.record_scene_observations(event["id"], batch)
+    assert len(subjects(store, event)) == 1
+
