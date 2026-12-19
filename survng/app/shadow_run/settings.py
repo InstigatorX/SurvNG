@@ -159,7 +159,20 @@ class ShadowSettings:
         for key, value in record.items():
             if key not in names:
                 continue
-            values[key] = tuple(value) if isinstance(value, list) else value
+            default = getattr(cls, key, None)
+            try:
+                if isinstance(default, bool):
+                    values[key] = bool(value)
+                elif isinstance(default, int):
+                    values[key] = int(value)
+                elif isinstance(default, float):
+                    values[key] = float(value)
+                elif isinstance(default, tuple):
+                    values[key] = tuple(value)
+                else:
+                    values[key] = value
+            except (TypeError, ValueError):
+                continue
         return replace(cls(), **values)
 
 

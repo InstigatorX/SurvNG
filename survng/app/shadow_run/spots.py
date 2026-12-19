@@ -182,9 +182,9 @@ class SpotMemory:
         for index, (kind, box) in enumerate(detections):
             if matches[index].spot_id is not None:
                 continue
-            spot = self._create(kind, box, light, t, clock)
-            if spot is not None:
-                matches[index].spot_id = spot.id
+            created = self._create(kind, box, light, t, clock)
+            if created is not None:
+                matches[index].spot_id = created.id
                 matches[index].spot_status = PROVISIONAL
 
         # Promotions for matched spots, aging for the rest.

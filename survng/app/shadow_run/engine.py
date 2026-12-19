@@ -221,12 +221,12 @@ class CameraState:
     last_credit: float = 0.0
     recent: deque[LookSummary] = field(default_factory=deque)
     history: deque[LookSummary] = field(default_factory=deque)
-    spots: SpotMemory | None = None
+    spots: SpotMemory = field(init=False)
     stretch: Stretch | None = None
     light: str | None = None
     light_switch_t: float | None = None
     sound_present: dict[str, float] = field(default_factory=dict)
-    doorbell: DoorbellFilter | None = None
+    doorbell: DoorbellFilter = field(init=False)
     window: Window | None = None
     movement_rows: dict[int, int] = field(default_factory=dict)
     chains: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -239,10 +239,8 @@ class CameraState:
         return t - down
 
     def __post_init__(self) -> None:
-        if self.spots is None:
-            self.spots = SpotMemory(self.settings)
-        if self.doorbell is None:
-            self.doorbell = DoorbellFilter(self.settings)
+        self.spots = SpotMemory(self.settings)
+        self.doorbell = DoorbellFilter(self.settings)
 
 
 class ShadowEngine:

@@ -1,0 +1,632 @@
+"""The thin adapter between SurvNG's upstream and the shadow rules.
+
+Upstream is read and called, never changed in behaviour:
+
+- triggers: ONVIF notices from the inspector buffer (polled) and local or
+  manual motion from the state event broker (subscribed);
+- frames: the camera's latest live frame (with its capture sequence) and the
+  2 fps / 640 px live ring for frames before a trigger;
+- detector: the lowest online workload (ENRICHMENT, never worker 0), retried
+  while shed until a 3 s admission budget runs out;
+- zones: the zone rule table, applied once per look at each foot point;
+- camera health: live frame age, capture running, camera enabled.
+
+One shadow thread owns the engine and every store write. Detector passes run
+on a small pool so a slow admission never blocks the other cameras.
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from typing import Any, Callable
+
+import numpy as np
+
+from ..detector import detection_failure
+from ..evidence_work import attributed_inference
+from ..onvif_inspector import ONVIF_INSPECTOR
+from ..scene_zone_admission import (
+    establishment_zone_policy,
+    interpret_establishment_observation,
+    interpret_motion_region,
+)
+from .engine import ShadowEngine
+from .geometry import clamp_box
+from .model import LIGHT_COLOUR, LIGHT_INFRARED, LOOK_FAILED, LOOK_OK, LOOK_SHED, Detection, Look
+from .report import read_real_incidents, summary, write_report, build_report
+from .schedule import LIVE, RING, LookPlanner, PlannedLook
+from .settings import ShadowSettings
+from .store import Ledger, ShadowStore
+
+LOGGER = logging.getLogger(__name__)
+
+LOOP_SECONDS = 0.1
+FLUSH_SECONDS = 1.0
+HEALTH_SECONDS = 1.0
+STATE_SECONDS = 60.0
+TODAY_SUMMARY_SECONDS = 600.0
+DEVICE_SECONDS = 10.0
+LOG_EVERY_SECONDS = 300.0
+REPORT_AFTER_MIDNIGHT_S = 300.0
+
+STAGES = (
+    "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
+    "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
+)
+
+
+def frame_light(image: np.ndarray) -> str:
+    """Colour or infrared, from the pixels alone (no upstream flag exists)."""
+    if image is None or image.ndim != 3 or image.shape[2] < 3:
+        return LIGHT_INFRARED
+    step = max(1, image.shape[1] // 64)
+    sample = image[::step, ::step, :3].astype(np.int16)
+    spread = sample.max(axis=2) - sample.min(axis=2)
+    return LIGHT_COLOUR if float((spread > 6).mean()) >= 0.02 else LIGHT_INFRARED
+
+
+class _RateLimitedLog:
+    def __init__(self) -> None:
+        self._last: dict[str, float] = {}
+
+    def __call__(self, key: str, message: str, *args: Any) -> None:
+        now = time.monotonic()
+        if now - self._last.get(key, -LOG_EVERY_SECONDS) >= LOG_EVERY_SECONDS:
+            self._last[key] = now
+            LOGGER.warning(message, *args)
+
+
+class _Job:
+    __slots__ = ("plan", "camera", "image", "t", "seq", "stream", "source", "deadline", "force_crop", "started")
+
+    def __init__(self, plan: PlannedLook, image, t, seq, stream, source, deadline, force_crop) -> None:
+        self.plan = plan
+        self.camera = plan.camera
+        self.image = image
+        self.t = t
+        self.seq = seq
+        self.stream = stream
+        self.source = source
+        self.deadline = deadline
+        self.force_crop = force_crop
+        self.started = time.monotonic()
+
+
+class ShadowRuntime:
+    """Started by the manager only when ``shadow_run.enabled`` is on."""
+
+    def __init__(self, manager: Any, settings: ShadowSettings | None = None, *, config_getter: Callable[[], Any] | None = None) -> None:
+        self.manager = manager
+        self.settings = settings or ShadowSettings()
+        self.config_getter = config_getter
+        self.ledger = Ledger()
+        self.store = ShadowStore(manager.database_dir, self.ledger)
+        self.report_dir = manager.database_dir / "shadow-run-reports"
+        self.engine = ShadowEngine(self.settings)
+        self.planner = LookPlanner(self.settings)
+        self._log = _RateLimitedLog()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._inflight: dict[str, tuple[_Job, Future]] = {}
+        self._queued: dict[str, list[PlannedLook]] = {}
+        self._crop_left: dict[str, int] = {}
+        self._state_queue: queue.Queue | None = None
+        self._inspector_cursor = 0
+        self._gaps: dict[str, tuple[int, str]] = {}
+        self._shed_since: dict[str, float] = {}
+        self._policies: dict[str, tuple[int, dict[str, Any]]] = {}
+        self._cpu = True
+        self._status_lock = threading.Lock()
+        self._today: dict[str, Any] = {}
+        self._last_report: dict[str, Any] = {}
+        self._last_report_day: str | None = None
+        self._last_error = ""
+        self._running = False
+        self._counts = {"open_stretches": 0, "open_incidents": 0, "open_gaps": 0, "cameras": 0}
+
+    # ------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        now = time.time()
+        self.engine.import_state(self.store.load_state("engine"))
+        self._last_report_day = self.store.load_state("last_report_day")
+        last = self.store.load_state("last_ledger_t")
+        interrupted = self.store.interrupt_open(now)
+        if interrupted:
+            LOGGER.info("shadow run closed %d stretch(es) left open as interrupted", interrupted)
+        for camera in self._workers():
+            if isinstance(last, (int, float)) and last < now:
+                self.store.open_gap(camera, float(last), "SurvNG restarting", end_t=now)
+                self.engine.gap(camera, float(last), now, "SurvNG restarting")
+            self.planner.startup_look(camera, now)
+        self._update_device()
+        try:
+            self._inspector_cursor = int(ONVIF_INSPECTOR.events_after(0, limit=1)["next"])
+        except Exception:  # pragma: no cover - defensive
+            self._inspector_cursor = 0
+        broker = getattr(self.manager, "state_events", None)
+        if broker is not None:
+            self._state_queue = broker.subscribe()
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="survng-shadow-look")
+        self._stop.clear()
+        self._running = True
+        self._thread = threading.Thread(target=self._run, name="survng-shadow-run", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        thread = self._thread
+        if thread is None:
+            return
+        self._stop.set()
+        thread.join(timeout=10)
+        self._thread = None
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor = None
+        broker = getattr(self.manager, "state_events", None)
+        if broker is not None and self._state_queue is not None:
+            broker.unsubscribe(self._state_queue)
+            self._state_queue = None
+        now = time.time()
+        try:
+            self.engine.interrupt_all(now)
+            self._flush()
+            self.store.save_state("engine", self.engine.export_state())
+        except Exception as error:
+            LOGGER.warning("shadow run could not save on stop: %s", type(error).__name__)
+        self._running = False
+
+    # ---------------------------------------------------------------- loop
+    def _run(self) -> None:
+        last = {"flush": 0.0, "health": 0.0, "state": time.monotonic(), "today": 0.0, "device": time.monotonic(), "report": 0.0}
+        while not self._stop.wait(LOOP_SECONDS):
+            mono = time.monotonic()
+            now = time.time()
+            for name, step in (
+                ("triggers", lambda: self._poll_triggers()),
+                ("collect", self._collect),
+                ("submit", lambda: self._submit(now)),
+                ("tick", lambda: self.engine.tick(now)),
+            ):
+                self._guard(name, step)
+            if mono - last["health"] >= HEALTH_SECONDS:
+                last["health"] = mono
+                self._guard("health", lambda: self._health(now))
+                self._guard("counts", self._update_counts)
+            if mono - last["flush"] >= FLUSH_SECONDS:
+                last["flush"] = mono
+                self._guard("flush", self._flush)
+            if mono - last["device"] >= DEVICE_SECONDS:
+                last["device"] = mono
+                self._guard("device", self._update_device)
+            if mono - last["state"] >= STATE_SECONDS:
+                last["state"] = mono
+                self._guard("state", lambda: self.store.save_state("engine", self.engine.export_state()))
+            if mono - last["report"] >= 60.0:
+                last["report"] = mono
+                self._guard("report", lambda: self._daily(now))
+            if mono - last["today"] >= TODAY_SUMMARY_SECONDS:
+                last["today"] = mono
+                self._guard("today", self._refresh_today)
+
+    def _guard(self, name: str, step: Callable[[], Any]) -> None:
+        try:
+            step()
+        except Exception as error:
+            self.ledger.add("loop_error", failed=1)
+            with self._status_lock:
+                self._last_error = type(error).__name__
+            self._log(name, "shadow run step %s failed: %s", name, type(error).__name__)
+
+    # ------------------------------------------------------------ upstream
+    def _workers(self) -> dict[str, Any]:
+        workers = getattr(self.manager, "workers", None) or {}
+        return dict(workers)
+
+    def _update_device(self) -> None:
+        detector = getattr(self.manager, "detector", None)
+        cpu = True
+        try:
+            status = detector.cached_object_status() if detector is not None else {}
+            device = str(status.get("loaded_device") or status.get("device") or "").upper()
+            fallback = bool(detector.isolation_status().get("fallback_active")) if detector is not None else False
+            cpu = (not device) or device.startswith("CPU") or fallback
+        except Exception:
+            cpu = True
+        self._cpu = cpu
+
+    def _poll_triggers(self) -> None:
+        started = time.monotonic()
+        workers = self._workers()
+        result = ONVIF_INSPECTOR.events_after(self._inspector_cursor, limit=1000)
+        self._inspector_cursor = int(result.get("next") or self._inspector_cursor)
+        for event in result.get("events") or ():
+            camera = str(event.get("camera_id") or "")
+            if camera not in workers:
+                continue
+            t = _epoch(event.get("received_at"))
+            if event.get("doorbell_press") is True:
+                self.engine.doorbell(camera, t)
+                self.ledger.add("doorbell")
+            elif event.get("active") is True and event.get("classification"):
+                self._trigger(camera, t, f"onvif:{event.get('classification')}")
+        if self._state_queue is not None:
+            while True:
+                try:
+                    item = self._state_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None:
+                    self._state_queue = None
+                    break
+                if item.type != "motion" or not isinstance(item.data, dict):
+                    continue
+                source = str(item.data.get("source") or "")
+                camera = str(item.data.get("camera_id") or "")
+                if source == "onvif" or camera not in workers:
+                    continue  # ONVIF notices come from the inspector, unfiltered
+                self._trigger(camera, _epoch(item.data.get("timestamp")), f"motion:{source[:24]}")
+        self.ledger.add("trigger", count=0, seconds=time.monotonic() - started)
+
+    def _trigger(self, camera: str, t: float, source: str) -> None:
+        stretch = self.engine.stretch_open(camera)
+        self.planner.on_trigger(
+            camera, t,
+            window_active=self.engine.window_active(camera) or camera in self._inflight,
+            stretch_open=stretch is not None,
+            cpu=self._cpu,
+        )
+        self.engine.trigger(camera, t, source)
+        self.ledger.add("trigger", t=t)
+
+    # ------------------------------------------------------------- looks
+    def _submit(self, now: float) -> None:
+        workers = self._workers()
+        for camera, worker in workers.items():
+            stretch = self.engine.stretch_open(camera)
+            due = self.planner.due(camera, now, stretch_opened_t=stretch.opened_t if stretch else None, cpu=self._cpu)
+            if due:
+                queued = self._queued.setdefault(camera, [])
+                queued.extend(due)
+                if stretch is not None and len(queued) > 2:
+                    del queued[:-2]  # watching never builds a backlog
+            pending = self._queued.get(camera)
+            if not pending or camera in self._inflight or self._executor is None:
+                continue
+            plan = pending.pop(0)
+            job = self._frame_job(worker, plan, now)
+            if job is None:
+                continue
+            self._inflight[camera] = (job, self._executor.submit(self._run_look, worker, job))
+
+    def _frame_job(self, worker: Any, plan: PlannedLook, now: float) -> _Job | None:
+        capture = getattr(worker, "capture", None)
+        stream = f"{id(capture):x}"
+        budget = max(0.0, self.settings.admission_budget_s - max(0.0, now - plan.due_t))
+        force_crop = self._crop_left.get(plan.camera, 0) > 0 and self.engine.stretch_open(plan.camera) is None
+        if plan.kind == RING:
+            ring = getattr(worker, "tracking_frames", None)
+            found = ring.live_frame_near(plan.target_t, self.settings.ring_max_delta_s) if ring is not None else None
+            if found is None or found[2] is None:
+                self.ledger.add("ring_missing")
+                return None
+            t, image, seq = found
+            return _Job(plan, image, t, int(seq), stream, RING, time.monotonic() + budget, force_crop)
+        frame = capture.latest("live") if capture is not None else None
+        if frame is None:
+            self.ledger.add("frame_missing")
+            self.engine.look(Look(camera=plan.camera, t=now, status=LOOK_FAILED, stream=stream))
+            return None
+        return _Job(plan, frame.image, float(frame.captured_at_epoch), int(frame.sequence), stream, LIVE,
+                    time.monotonic() + budget, force_crop)
+
+    def _detect(self, image: np.ndarray, deadline: float) -> tuple[list[dict[str, Any]], str]:
+        detector = getattr(self.manager, "detector", None)
+        if detector is None:
+            return [], LOOK_FAILED
+        with attributed_inference("shadow_run"):
+            while True:
+                objects = detector.detect_enrichment(image, confidence_threshold=self.settings.floor_confidence)
+                if detection_failure(objects):
+                    return [], LOOK_FAILED
+                deferred = any(isinstance(item, dict) and item.get("status") == "inference_deferred" for item in objects)
+                if not deferred:
+                    return [item for item in objects if isinstance(item, dict) and "box" in item], LOOK_OK
+                if time.monotonic() + 0.2 >= deadline:
+                    return [], LOOK_SHED
+                time.sleep(0.2)
+
+    def _run_look(self, worker: Any, job: _Job) -> tuple[Look, bool]:
+        """Detector thread: one pass (plus an optional crop pass) on one frame."""
+        image = job.image
+        height, width = image.shape[:2]
+        objects, status = self._detect(image, job.deadline)
+        camera_config = getattr(worker, "camera", None)
+        policy = self._policy(job.camera, camera_config)
+        trusted = self._geometry_trusted(worker)
+        motion, motion_box = self._motion(worker, job.t, policy)
+        detections = self._zoned(objects, width, height, policy, trusted, 0, 0, width, height)
+        crop_hit = False
+        crop = False
+        kinds_found = any(self.settings.kind_of(d.label) for d in detections)
+        if status == LOOK_OK and motion_box is not None and (not kinds_found or job.force_crop):
+            region = _crop_region(motion_box, width, height, self.settings.crop_margin)
+            if region is not None:
+                x1, y1, x2, y2 = region
+                crop_objects, crop_status = self._detect(np.ascontiguousarray(image[y1:y2, x1:x2]), job.deadline)
+                crop = True
+                if crop_status == LOOK_OK:
+                    extra = self._zoned(crop_objects, x2 - x1, y2 - y1, policy, trusted, x1, y1, width, height)
+                    extra = [d for d in extra if self.settings.kind_of(d.label)]
+                    crop_hit = bool(extra)
+                    detections.extend(extra)
+        look = Look(
+            camera=job.camera, t=job.t, seq=job.seq, stream=job.stream, status=status, source=job.source,
+            width=width, height=height, light=frame_light(image), detections=tuple(detections),
+            motion=motion, late=(time.time() - job.t) > self.settings.late_after_s, crop=crop,
+        )
+        return look, crop_hit
+
+    def _collect(self) -> None:
+        for camera, (job, future) in list(self._inflight.items()):
+            if not future.done():
+                continue
+            del self._inflight[camera]
+            try:
+                look, crop_hit = future.result()
+            except Exception as error:
+                self._log("look", "shadow look failed: %s", type(error).__name__)
+                look, crop_hit = Look(camera=camera, t=job.t, seq=job.seq, stream=job.stream, status=LOOK_FAILED), False
+            elapsed = time.monotonic() - job.started
+            self.ledger.add(
+                "look", t=look.t, seconds=elapsed,
+                shed=int(look.status == LOOK_SHED), failed=int(look.status == LOOK_FAILED),
+            )
+            if look.crop:
+                self.ledger.add("crop_pass", t=look.t)
+            if crop_hit:
+                self._crop_left[camera] = self.settings.crop_repeat_max
+            elif job.force_crop:
+                self._crop_left[camera] = max(0, self._crop_left.get(camera, 0) - 1)
+            if self.engine.stretch_open(camera) is None and not self.engine.window_active(camera):
+                self._crop_left.pop(camera, None)
+            started = time.monotonic()
+            self.engine.look(look)
+            self.ledger.add("engine", t=look.t, count=1, seconds=time.monotonic() - started)
+            self._detector_busy(camera, look)
+
+    def _detector_busy(self, camera: str, look: Look) -> None:
+        if look.status == LOOK_SHED:
+            since = self._shed_since.setdefault(camera, look.t)
+            if look.t - since >= self.settings.detector_busy_after_s and camera not in self._gaps:
+                self._open_gap(camera, since, "detector busy")
+        else:
+            self._shed_since.pop(camera, None)
+            gap = self._gaps.get(camera)
+            if gap is not None and gap[1] == "detector busy":
+                self._close_gap(camera, look.t)
+
+    # --------------------------------------------------------- zones etc.
+    def _policy(self, camera: str, camera_config: Any) -> dict[str, Any] | None:
+        if camera_config is None:
+            return None
+        cached = self._policies.get(camera)
+        if cached is not None and cached[0] == id(camera_config):
+            return cached[1]
+        try:
+            policy = establishment_zone_policy(camera_config)
+        except Exception:
+            return None
+        self._policies[camera] = (id(camera_config), policy)
+        return policy
+
+    @staticmethod
+    def _geometry_trusted(worker: Any) -> bool:
+        alignment = getattr(worker, "_effective_spatial_alignment", None)
+        return bool(alignment.get("reliable")) if isinstance(alignment, dict) else False
+
+    def _zoned(self, objects, width, height, policy, trusted, ox, oy, full_w, full_h) -> list[Detection]:
+        result: list[Detection] = []
+        for item in objects:
+            label = str(item.get("label") or "")
+            if self.settings.kind_of(label) is None:
+                continue
+            box = item.get("box") or {}
+            try:
+                x1, y1, x2, y2 = (float(box[k]) for k in ("x1", "y1", "x2", "y2"))
+            except (KeyError, TypeError, ValueError):
+                continue
+            full = {"x1": x1 + ox, "y1": y1 + oy, "x2": x2 + ox, "y2": y2 + oy}
+            normal = clamp_box((full["x1"] / full_w, full["y1"] / full_h, full["x2"] / full_w, full["y2"] / full_h))
+            if normal is None:
+                continue
+            zone, reporting, checked = None, True, True
+            if policy is not None:
+                outcome = interpret_establishment_observation(
+                    {"label": label, "box": full, "confidence": float(item.get("confidence") or 0.0),
+                     "frame_geometry_trusted": trusted},
+                    policy, frame_width=full_w, frame_height=full_h,
+                )
+                if not trusted and outcome.get("reason") == "insufficient_spatial_evidence":
+                    # Untrusted geometry on a zoned camera: never zoned silently.
+                    checked = False
+                else:
+                    reporting = bool(outcome.get("establishment_eligible"))
+                    names = outcome.get("zones") or []
+                    zone = str(names[0])[:64] if names else None
+            result.append(Detection(label=label, confidence=float(item.get("confidence") or 0.0), box=normal,
+                                    zone=zone, reporting=reporting, zone_checked=checked))
+        return result
+
+    def _motion(self, worker: Any, t: float, policy: dict[str, Any] | None) -> tuple[bool, tuple[float, float, float, float] | None]:
+        analysis = getattr(worker, "motion_analysis", None)
+        if analysis is None:
+            return False, None
+        try:
+            results = analysis.qualification_results_since(t - self.settings.motion_max_age_s)
+        except Exception:
+            return False, None
+        for captured_at, result in reversed(results):
+            if captured_at > t + 0.5:
+                continue
+            regions = (getattr(result, "features", None) or {}).get("motion_regions")
+            if not regions:
+                continue
+            box = clamp_box(regions[-1])
+            if box is None:
+                continue
+            reportable = bool(interpret_motion_region(box, policy).get("establishment_eligible")) if policy else True
+            return reportable, box
+        return False, None
+
+    # -------------------------------------------------------------- health
+    def _health(self, now: float) -> None:
+        started = time.monotonic()
+        fleet = getattr(self.manager, "camera_fleet", None)
+        for camera, worker in self._workers().items():
+            try:
+                enabled = bool(fleet.camera_enabled(camera)) if fleet is not None else True
+            except Exception:
+                enabled = True
+            capture = getattr(worker, "capture", None)
+            status = capture.status() if capture is not None else {}
+            mono = status.get("live_frame_monotonic")
+            age = time.monotonic() - float(mono) if isinstance(mono, (int, float)) and mono else float("inf")
+            stale = enabled and age > self.settings.gap_stale_after_s
+            gap = self._gaps.get(camera)
+            if stale and gap is None:
+                reason = "camera feed stalled" if status.get("live_running") else "camera waking"
+                self._open_gap(camera, now, reason)
+            elif not stale and gap is not None and gap[1] != "detector busy":
+                self._close_gap(camera, now)
+        self.ledger.add("health", count=0, seconds=time.monotonic() - started)
+
+    def _open_gap(self, camera: str, start: float, reason: str) -> None:
+        gap_id = self.store.open_gap(camera, start, reason)
+        self._gaps[camera] = (gap_id, reason)
+        self.engine.gap(camera, start, None, reason)
+        self.ledger.add("gap", t=start)
+
+    def _close_gap(self, camera: str, end: float) -> None:
+        gap = self._gaps.pop(camera, None)
+        if gap is None:
+            return
+        self.store.close_gap(gap[0], end)
+        self.engine.gap_end(camera, end)
+
+    # --------------------------------------------------------- persistence
+    def _flush(self) -> None:
+        records = self.engine.drain()
+        self.store.write(records)
+
+    def camera_facts(self) -> dict[str, Any]:
+        sub_stream: dict[str, str] = {}
+        unaligned = 0
+        for camera, worker in self._workers().items():
+            capture = getattr(worker, "capture", None)
+            try:
+                dims = ((capture.status() if capture is not None else {}).get("stream_dimensions") or {}).get("live") or {}
+                if dims.get("width") and dims.get("height"):
+                    sub_stream[camera] = f"{int(dims['width'])}x{int(dims['height'])}"
+            except Exception:
+                pass
+            config = getattr(worker, "camera", None)
+            zoned = any(
+                getattr(zone, "enabled", False) and len(getattr(zone, "points", ()) or ()) >= 3
+                for zone in (getattr(config, "zones", None) or ())
+            )
+            if zoned and not self._geometry_trusted(worker):
+                unaligned += 1
+        return {"sub_stream": sub_stream, "zoned_without_proven_alignment": unaligned}
+
+    def _real_reader(self, start: float, end: float):
+        events = getattr(self.manager, "events", None)
+        return read_real_incidents(getattr(events, "db_path", None), start, end)
+
+    def _daily(self, now: float) -> None:
+        today = datetime.fromtimestamp(now).date()
+        midnight = datetime.combine(today, datetime.min.time()).timestamp()
+        if now - midnight < REPORT_AFTER_MIDNIGHT_S:
+            return
+        yesterday = today - timedelta(days=1)
+        if self._last_report_day is not None and self._last_report_day >= yesterday.isoformat():
+            return
+        self.write_report(yesterday)
+        self.store.prune(now - self.settings.store_keep_days * 86400)
+
+    def write_report(self, day: date) -> dict[str, Any]:
+        started = time.monotonic()
+        self._flush()
+        report = write_report(
+            self.store, day, self.settings, self.report_dir,
+            real_reader=self._real_reader, camera_facts=self.camera_facts(),
+        )
+        self._last_report_day = day.isoformat()
+        self.store.save_state("last_report_day", self._last_report_day)
+        with self._status_lock:
+            self._last_report = summary(report)
+        self.ledger.add("report", seconds=time.monotonic() - started)
+        return report
+
+    def _refresh_today(self) -> None:
+        self._flush()
+        today = date.today()
+        report = build_report(self.store, today, self.settings, real=None, camera_facts=None)
+        with self._status_lock:
+            self._today = summary(report)
+
+    # ---------------------------------------------------------------- status
+    def _update_counts(self) -> None:
+        counts = {
+            "open_stretches": sum(1 for cam in self.engine.cameras.values() if cam.stretch is not None),
+            "open_incidents": len(self.engine.incidents),
+            "open_gaps": len(self._gaps),
+            "cameras": len(self._workers()),
+        }
+        with self._status_lock:
+            self._counts = counts
+
+    def status(self) -> dict[str, Any]:
+        """Allowlisted, in-memory state for the observability snapshot."""
+        with self._status_lock:
+            return {
+                "enabled": True,
+                "running": self._running and self._thread is not None,
+                "device": "cpu" if self._cpu else "gpu",
+                **self._counts,
+                "ledger": self.ledger.totals(),
+                "today": dict(self._today),
+                "last_report": dict(self._last_report),
+                "last_report_day": self._last_report_day or "",
+                "last_error": self._last_error,
+            }
+
+
+def _epoch(value: Any) -> float:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    return time.time()
+
+
+def _crop_region(box, width: int, height: int, margin: float) -> tuple[int, int, int, int] | None:
+    x1, y1, x2, y2 = box
+    mx, my = (x2 - x1) * margin, (y2 - y1) * margin
+    left = max(0, int((x1 - mx) * width))
+    top = max(0, int((y1 - my) * height))
+    right = min(width, int((x2 + mx) * width + 0.999))
+    bottom = min(height, int((y2 + my) * height + 0.999))
+    if right - left < 16 or bottom - top < 16:
+        return None
+    return left, top, right, bottom
