@@ -2338,7 +2338,7 @@ class EventStoreSceneMixin:
                                     "from scene_observations o join scene_objects s on s.id=o.object_id "
                                     "join scene_episodes p on p.id=o.episode_id where p.incident_id=? order by o.captured_epoch,o.id",(incident_id,)).fetchall()
         visible, decoded = [], []
-        grouped, stored = {}, {}
+        grouped, stored, anchors = {}, {}, {}
         for row in observations:
             raw = json.loads(row["payload_json"])
             stored.setdefault(row["object_id"], []).append((row["captured_epoch"], raw))
@@ -2361,7 +2361,15 @@ class EventStoreSceneMixin:
             subject["observations"].append(item)
             subject["last_seen_at"] = item["captured_at"]
             if float(item.get("confidence") or 0) > subject["confidence"]:
-                subject.update(confidence=float(item["confidence"]),source_event_id=row["event_id"],object_index=row["object_index"])
+                subject["confidence"] = float(item["confidence"])
+            # Find similar searches with a box on an event's own picture, so
+            # the subject points at its most confident sighting that has one.
+            # A more confident refinement or tracking sighting must not take
+            # that away; only a subject with no such box points elsewhere.
+            anchor = (row["object_index"] is not None, float(item.get("confidence") or 0))
+            if anchor > anchors.get(row["object_id"], (False, 0.0)):
+                anchors[row["object_id"]] = anchor
+                subject.update(source_event_id=row["event_id"],object_index=row["object_index"])
             if row["label_override"] or item.get("historical_track_confirmed") or (item.get("confidence_provenance") != "track_summary" and float(item.get("confidence") or 0)>=float(item.get("scene_confirmation_threshold", .45)) and int(item.get("temporal_observations") or item.get("track_observations") or 1)>=2):
                 subject["certainty"] = "observed"
         observations = visible

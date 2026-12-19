@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Find similar stays on the incident page after Track.** A person or
+  vehicle in the incident snapshot keeps its **Find similar** button when
+  refinement or tracking later sees it more confidently. Previously the more
+  confident sighting replaced the snapshot box the search needs, so the button
+  disappeared. Someone seen only by tracking still has no snapshot box to
+  search with.
 - **Nightly database cleanup no longer holds up incidents.** It deleted in
   fixed batches that could hold the database writer for over 1.5 seconds,
   13 times in one run, delaying incidents arriving meanwhile. Batches now
