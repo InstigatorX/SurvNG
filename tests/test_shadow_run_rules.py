@@ -1,0 +1,574 @@
+"""Shadow-run rules, written from the step 1 specification's wording."""
+
+from __future__ import annotations
+
+import itertools
+
+import pytest
+
+from survng.app.shadow_run.engine import ShadowEngine, replay
+from survng.app.shadow_run.geometry import iou, merge_same_kind
+from survng.app.shadow_run.model import LOOK_SHED, Detection, Look
+from survng.app.shadow_run.settings import ShadowSettings
+from survng.app.shadow_run.sounds import DoorbellFilter
+from survng.app.shadow_run.spots import PROVISIONAL, STANDING, STAYING, SpotMemory
+
+T0 = 1_800_000_000.0
+CAR = (0.10, 0.50, 0.40, 0.80)
+PERSON = (0.60, 0.30, 0.70, 0.70)
+
+
+class Feed:
+    """Drives one engine with looks on fresh capture sequences."""
+
+    def __init__(self, engine: ShadowEngine | None = None, stream: str = "s1") -> None:
+        self.engine = engine or ShadowEngine()
+        self.seq = itertools.count(1)
+        self.stream = stream
+
+    def look(self, camera, t, *dets, seq=None, light="colour", motion=False, status="ok", late=False):
+        detections = tuple(
+            Detection(label=label, confidence=conf, box=box, zone=zone, reporting=True)
+            for label, conf, box, zone in dets
+        )
+        return self.engine.look(Look(
+            camera=camera, t=t, seq=next(self.seq) if seq is None else seq, stream=self.stream,
+            light=light, detections=detections, motion=motion, status=status, late=late,
+        ))
+
+    def records(self, kind):
+        return [r for r in self.engine.records if r["type"] == kind]
+
+    def stretches(self, closed=None):
+        latest = {}
+        for r in self.records("stretch"):
+            latest[r["id"]] = r
+        values = list(latest.values())
+        if closed is not None:
+            values = [r for r in values if (r["closed_t"] is not None) == closed]
+        return values
+
+    def sounds(self):
+        return self.records("sound")
+
+
+def person(conf=0.8, box=PERSON, zone="Front door"):
+    return ("person", conf, box, zone)
+
+
+def car(conf=0.8, box=CAR, zone="Driveway"):
+    return ("car", conf, box, zone)
+
+
+def shifted(box, dx):
+    return (box[0] + dx, box[1], box[2] + dx, box[3])
+
+
+# --------------------------------------------------------------- geometry
+def test_same_kind_boxes_overlapping_at_iou_point_eight_merge_first():
+    class Item:
+        def __init__(self, kind, confidence, box):
+            self.kind, self.confidence, self.box = kind, confidence, box
+
+    a = Item("person", 0.6, (0.1, 0.1, 0.5, 0.5))
+    b = Item("person", 0.9, (0.11, 0.1, 0.51, 0.5))
+    c = Item("vehicle", 0.7, (0.11, 0.1, 0.51, 0.5))
+    kept = merge_same_kind([a, b, c], 0.8)
+    assert iou(a.box, b.box) >= 0.8
+    assert b in kept and c in kept and a not in kept
+
+
+def test_car_truck_and_bus_are_one_kind():
+    s = ShadowSettings()
+    assert {s.kind_of("car"), s.kind_of("truck"), s.kind_of("bus")} == {"vehicle"}
+    assert s.kind_of("dog") == "animal"
+    assert s.kind_of("chair") is None
+
+
+# ------------------------------------------------------------------- open
+def test_one_frame_opens_nothing():
+    feed = Feed()
+    feed.engine.trigger("door", T0)
+    feed.look("door", T0, person(0.95))
+    for offset in (0.5, 1.0, 3.0, 5.0, 8.0):
+        feed.look("door", T0 + offset)
+    feed.engine.tick(T0 + 20)
+    assert feed.stretches() == []
+    assert feed.sounds() == []
+
+
+def test_two_strong_frames_must_be_at_least_point_four_seconds_apart():
+    feed = Feed()
+    feed.look("door", T0, person(0.8))
+    feed.look("door", T0 + 0.2, person(0.8))
+    assert feed.engine.stretch_open("door") is None
+    feed.look("door", T0 + 0.6, person(0.8))
+    assert feed.engine.stretch_open("door") is not None
+
+
+def test_weak_boxes_need_three_of_five_looks():
+    feed = Feed()
+    feed.look("door", T0, person(0.3))
+    feed.look("door", T0 + 0.5, person(0.3))
+    assert feed.engine.stretch_open("door") is None
+    feed.look("door", T0 + 1.0)
+    feed.look("door", T0 + 3.0, person(0.3))
+    assert feed.engine.stretch_open("door") is not None
+
+
+def test_weak_boxes_outside_five_consecutive_looks_do_not_open():
+    feed = Feed()
+    feed.look("door", T0, person(0.3))
+    for i in range(1, 5):
+        feed.look("door", T0 + i)
+    feed.look("door", T0 + 5, person(0.3))
+    feed.look("door", T0 + 6, person(0.3))
+    assert feed.engine.stretch_open("door") is None
+
+
+def test_box_outside_reporting_zone_does_not_count():
+    feed = Feed()
+    for i in range(4):
+        feed.engine.look(Look(camera="door", t=T0 + i, seq=i + 1, detections=(
+            Detection("person", 0.9, PERSON, zone=None, reporting=False),)))
+    assert feed.engine.stretch_open("door") is None
+
+
+def test_doorbell_press_opens_at_once_and_sounds():
+    feed = Feed()
+    feed.engine.doorbell("door", T0)
+    stretch = feed.engine.stretch_open("door")
+    assert stretch is not None and stretch.doorbell
+    assert len(feed.sounds()) == 1
+
+
+# --------------------------------------------------------- extend / close
+def _open_person(feed, camera="door", t=T0):
+    feed.look(camera, t, person())
+    feed.look(camera, t + 0.5, person())
+    assert feed.engine.stretch_open(camera) is not None
+
+
+def test_weak_single_frame_after_subject_left_does_not_extend():
+    feed = Feed()
+    _open_person(feed)
+    last_presence = T0 + 0.5
+    t = last_presence
+    for _ in range(7):  # 14 s of empty looks
+        t += 2
+        feed.look("door", t)
+    t += 2
+    feed.look("door", t, person(0.3))  # nothing else within 10 s
+    stretch = feed.engine.stretch_open("door")
+    assert stretch is not None and stretch.last_presence_t == last_presence
+    while feed.engine.stretch_open("door") is not None and t < T0 + 120:
+        t += 2
+        feed.look("door", t)
+    closed = feed.stretches(closed=True)[0]
+    assert closed["end_reason"] == "quiet"
+    assert closed["closed_t"] == pytest.approx(last_presence + 30, abs=2.1)
+
+
+def test_frozen_or_repeated_frames_are_not_counted_as_quiet():
+    feed = Feed()
+    _open_person(feed)
+    frozen = next(feed.seq) - 1  # the last sequence a look used
+    for i in range(1, 61):
+        feed.look("door", T0 + 0.5 + i, seq=frozen)
+    for i in range(1, 30):
+        feed.look("door", T0 + 61 + i, status=LOOK_SHED)
+    stretch = feed.engine.stretch_open("door")
+    assert stretch is not None and stretch.quiet_s == 0
+    assert stretch.paused_looks >= 89
+    assert feed.engine.counters["looks_repeat"] == 60
+    t = T0 + 92
+    while feed.engine.stretch_open("door") is not None:
+        t += 2
+        feed.look("door", t)
+    assert t - (T0 + 92) == pytest.approx(30, abs=2.1)
+
+
+def test_new_capture_run_restarts_the_sequence_baseline():
+    engine = ShadowEngine()
+    engine.look(Look(camera="door", t=T0, seq=500, stream="a"))
+    assert engine.look(Look(camera="door", t=T0 + 1, seq=3, stream="a")) == "repeat"
+    assert engine.look(Look(camera="door", t=T0 + 2, seq=3, stream="b")) == "counted"
+
+
+def test_ten_minutes_closes_still_going_and_starts_a_follow_on_at_once():
+    feed = Feed()
+    t = T0
+    while t < T0 + 650:
+        feed.look("door", t, person())
+        t += 2
+    closed = feed.stretches(closed=True)
+    assert len(closed) == 1
+    assert closed[0]["end_reason"] == "bound"
+    assert closed[0]["kinds"]["person"]["end"] == "still going"
+    follow = feed.engine.stretch_open("door")
+    assert follow.follow_on and follow.opened_t == closed[0]["closed_t"]
+    assert follow.incident_id == closed[0]["incident_id"]
+
+
+def test_at_least_n_is_the_highest_count_reached_in_two_frames():
+    feed = Feed()
+    two = (person(box=PERSON), person(box=(0.1, 0.1, 0.2, 0.5)))
+    three = two + (person(box=(0.3, 0.1, 0.4, 0.5)),)
+    feed.look("door", T0, *two)
+    feed.look("door", T0 + 1, *three)  # three seen once only
+    feed.look("door", T0 + 2, *two)
+    stretch = feed.engine.stretch_open("door")
+    assert stretch.kinds["person"].at_least == 2
+
+
+def test_start_fact_appeared_needs_an_earlier_empty_frame_two_seconds_before():
+    feed = Feed()
+    feed.engine.trigger("door", T0)
+    feed.look("door", T0 - 2)  # ring frame, nobody
+    feed.look("door", T0 - 1)
+    feed.look("door", T0, person())
+    feed.look("door", T0 + 0.5, person())
+    assert feed.engine.stretch_open("door").kinds["person"].start_fact == "appeared in Front door"
+
+    other = Feed()
+    other.look("door", T0 - 2, person())
+    other.look("door", T0 - 1, person())
+    assert other.engine.stretch_open("door").kinds["person"].start_fact == "already in view"
+
+
+# ---------------------------------------------------------------- spots
+def test_spot_match_rules():
+    s = ShadowSettings()
+    memory = SpotMemory(s)
+    matches, _ = memory.observe(t=T0, clock=0, light="colour", loose=False, detections=[("vehicle", CAR)])
+    assert matches[0].spot_status == PROVISIONAL
+    inside = (0.07, 0.50, 0.23, 0.80)  # 81% inside, area ratio 0.53, IoU ~0.37
+    matches, _ = memory.observe(t=T0 + 1, clock=1, light="colour", loose=False, detections=[("vehicle", inside)])
+    assert matches[0].spot_id == 1
+    assert memory.spots[0].boxes["colour"] == CAR  # box moves only on an IoU 0.5 match
+    matches, _ = memory.observe(t=T0 + 2, clock=2, light="infrared", loose=False, detections=[("vehicle", CAR)])
+    assert matches[0].spot_id == 1 and "infrared" in memory.spots[0].boxes
+
+
+def test_each_spot_explains_at_most_one_detection_per_frame():
+    memory = SpotMemory(ShadowSettings())
+    memory.observe(t=T0, clock=0, light="colour", loose=False, detections=[("vehicle", CAR)])
+    matches, _ = memory.observe(t=T0 + 1, clock=1, light="colour", loose=False,
+                                detections=[("vehicle", CAR), ("vehicle", shifted(CAR, 0.01))])
+    assert [m.spot_id for m in matches].count(1) == 1
+
+
+def test_provisional_never_evicts_standing_and_full_memory_leaves_a_subject():
+    s = ShadowSettings(spots_max=2, spots_provisional_max=2)
+    memory = SpotMemory(s)
+    boxes = [(0.0, 0.0, 0.1, 0.1), (0.5, 0.5, 0.6, 0.6)]
+    clock = 0.0
+    for _ in range(160):
+        memory.observe(t=T0 + clock, clock=clock, light="colour", loose=False,
+                       detections=[("vehicle", b) for b in boxes])
+        clock += 2
+    assert {spot.status for spot in memory.spots} == {STANDING}
+    matches, _ = memory.observe(t=T0 + clock, clock=clock, light="colour", loose=False,
+                                detections=[("vehicle", (0.3, 0.3, 0.4, 0.4))])
+    assert matches[0].spot_id is None and not matches[0].masked
+
+
+def test_clocks_only_advance_with_looks():
+    s = ShadowSettings()
+    memory = SpotMemory(s)
+    memory.observe(t=T0, clock=0, light="colour", loose=False, detections=[("vehicle", CAR)])
+    memory.spots[0].status = STANDING
+    # Ten hours of wall time pass with no looks: the looked clock barely moves.
+    _, events = memory.observe(t=T0 + 36000, clock=4, light="colour", loose=False, detections=[])
+    assert events == [] and memory.spots
+
+
+def test_person_at_one_spot_for_thirty_minutes_becomes_staying():
+    memory = SpotMemory(ShadowSettings())
+    clock = 0.0
+    while clock <= 1800:
+        memory.observe(t=T0 + clock, clock=clock, light="colour", loose=False, detections=[("person", PERSON)])
+        clock += 2
+    assert memory.spots[0].status == STAYING
+
+
+# ------------------------------------------------------------ field cases
+def _car_arrives_and_parks(feed, camera="drive", t=T0, minutes=6.0):
+    feed.engine.trigger(camera, t)
+    feed.look(camera, t - 2)
+    feed.look(camera, t - 1)
+    end = t + minutes * 60
+    while t < end:
+        feed.look(camera, t, car())
+        t += 2
+    while feed.engine.stretch_open(camera) is not None:
+        feed.look(camera, t, car())
+        t += 2
+    return t
+
+
+def test_parked_car_closes_parked_and_does_not_re_raise_across_an_outage():
+    feed = Feed()
+    t = _car_arrives_and_parks(feed)
+    closed = feed.stretches(closed=True)
+    assert len(closed) == 1
+    assert closed[0]["kinds"]["vehicle"]["end"] == "parked"
+    assert closed[0]["kinds"]["vehicle"]["start"] == "appeared in Driveway"
+    assert 320 <= closed[0]["closed_t"] - closed[0]["opened_t"] <= 345
+    assert len(feed.sounds()) == 1
+
+    state = feed.engine.export_state()
+    after = Feed(ShadowEngine(), stream="s2")
+    after.engine.import_state(state)
+    back = t + 6 * 3600  # a six-hour outage
+    after.engine.gap("drive", t, back, "SurvNG restarting")
+    after.engine.trigger("drive", back)
+    for i in range(30):
+        after.look("drive", back + i, car(), light="infrared")
+    after.engine.tick(back + 200)
+    assert after.stretches() == []
+    assert after.sounds() == []
+
+
+def test_one_to_four_minute_drop_off_is_one_stretch_no_longer_seen():
+    feed = Feed()
+    feed.engine.trigger("drive", T0)
+    feed.look("drive", T0 - 2)
+    feed.look("drive", T0 - 1)
+    t = T0
+    while t < T0 + 150:
+        feed.look("drive", t, car())
+        t += 1 if t < T0 + 20 else 2
+    while feed.engine.stretch_open("drive") is not None:
+        feed.look("drive", t)
+        t += 2
+    closed = feed.stretches(closed=True)
+    assert len(closed) == 1
+    vehicle = closed[0]["kinds"]["vehicle"]
+    assert vehicle["start"] == "appeared in Driveway"
+    assert vehicle["end"] == "no longer seen in Driveway"
+
+
+def test_car_leaving_and_returning_within_two_hours_is_an_honest_arrival():
+    feed = Feed()
+    t = _car_arrives_and_parks(feed)
+    # The car pulls out: its box slides away from the spot, then is gone.
+    feed.engine.trigger("drive", t)
+    for dx in (0.15, 0.3, 0.45):
+        feed.look("drive", t, car(box=shifted(CAR, dx)))
+        t += 0.5
+    while feed.engine.stretch_open("drive") is not None or t < T0 + 3000:
+        feed.look("drive", t)
+        t += 2
+        if t > T0 + 4000:
+            break
+    departures = [r for r in feed.records("spot") if r["event"] == "departed"]
+    assert len(departures) == 1
+    assert "is no longer seen" in departures[0]["fact"]
+    sounds_before = len(feed.sounds())
+    # One hour later it comes back.
+    back = t + 3600
+    feed.engine.trigger("drive", back)
+    feed.look("drive", back - 2)
+    feed.look("drive", back - 1)
+    feed.look("drive", back, car())
+    feed.look("drive", back + 0.5, car())
+    stretch = feed.engine.stretch_open("drive")
+    assert stretch is not None
+    assert stretch.kinds["vehicle"].start_fact == "appeared in Driveway"
+    assert len(feed.sounds()) == sounds_before + 1
+
+
+def test_garden_afternoon_follow_ons_and_one_would_be_sound():
+    feed = Feed()
+    positions = [(0.1 + 0.1 * i, 0.3, 0.18 + 0.1 * i, 0.7) for i in range(6)]
+    t = T0
+    end = T0 + 3.5 * 3600
+    i = 0
+    while t < end:
+        feed.look("garden", t, person(box=positions[i % 6], zone="Back yard"))
+        i += 1
+        t += 2
+    while feed.engine.stretch_open("garden") is not None:
+        feed.look("garden", t)
+        t += 2
+    feed.engine.tick(t + 700)
+    stretches = feed.stretches(closed=True)
+    assert len(stretches) >= 7
+    assert sum(1 for s in stretches if s["follow_on"]) == len(stretches) - 1
+    assert len({s["incident_id"] for s in stretches}) == 1
+    assert len(feed.sounds()) == 1
+    described = [s for s in stretches if s["would_describe"]]
+    assert len(described) == 2  # the first part, then again after 2 hours
+
+
+def test_two_camera_delivery_joins_by_anchor():
+    feed = Feed()
+    feed.look("drive", T0, car())
+    feed.look("drive", T0 + 0.5, car())
+    feed.look("door", T0 + 5, person())
+    feed.look("door", T0 + 5.5, person())
+    drive = feed.engine.stretch_open("drive")
+    door = feed.engine.stretch_open("door")
+    assert door.incident_id == drive.incident_id
+    assert door.joined_by.startswith("drive")
+    assert len(feed.sounds()) == 1  # the second cause waits out the 10 s spacing
+    feed.engine.tick(T0 + 11)
+    assert len(feed.sounds()) == 2
+    assert feed.sounds()[1]["t"] == pytest.approx(T0 + 10.5)
+
+
+def test_join_within_sixty_seconds_of_a_subject_ceasing_to_be_seen():
+    feed = Feed()
+    _open_person(feed, "front")
+    t = T0 + 0.5
+    for _ in range(25):  # front stops seeing its subject at T0+0.5
+        t += 2
+        feed.look("front", t)
+    assert t - T0 > 30
+    front = feed.stretches(closed=True)[0]
+    assert front["camera"] == "front"
+    feed.look("side", T0 + 45, person())
+    feed.look("side", T0 + 45.5, person())
+    side = feed.engine.stretch_open("side")
+    assert side.incident_id == front["incident_id"]
+    assert "ceased person" in side.joined_by
+
+
+def test_unrelated_camera_during_long_open_stretch_does_not_join():
+    feed = Feed()
+    t = T0
+    while t < T0 + 240:
+        feed.look("garden", t, person(zone="Back yard"))
+        t += 2
+    feed.look("door", t, person())
+    feed.look("door", t + 0.5, person())
+    garden = feed.engine.stretch_open("garden")
+    door = feed.engine.stretch_open("door")
+    assert door.incident_id != garden.incident_id
+
+
+def test_same_camera_never_joins_its_own_earlier_stretch():
+    feed = Feed()
+    _open_person(feed)
+    t = T0 + 0.5
+    while feed.engine.stretch_open("door") is not None:
+        t += 2
+        feed.look("door", t)
+    first = feed.stretches(closed=True)[0]["incident_id"]
+    feed.look("door", t + 2, person())
+    feed.look("door", t + 2.5, person())
+    assert feed.engine.stretch_open("door").incident_id != first
+
+
+def test_restart_mid_stretch_closes_interrupted_and_does_not_sound_again():
+    feed = Feed()
+    _open_person(feed)
+    for i in range(1, 10):
+        feed.look("door", T0 + 0.5 + i, person())
+    stop = T0 + 10
+    state = feed.engine.export_state()
+    feed.engine.interrupt_all(stop)
+    closed = feed.stretches(closed=True)
+    assert closed[0]["end_reason"] == "interrupted"
+    assert len(feed.sounds()) == 1
+
+    after = Feed(ShadowEngine(), stream="s2")
+    after.engine.import_state(state)
+    start = stop + 40
+    after.engine.gap("door", stop, start, "SurvNG restarting")
+    after.look("door", start, person())  # the start-up look
+    after.look("door", start + 1, person())
+    assert after.engine.stretch_open("door") is not None
+    assert after.sounds() == []
+
+
+# -------------------------------------------------------------- Movement
+def test_movement_opens_when_window_ends_with_no_kind_and_motion_on_two_frames():
+    feed = Feed()
+    feed.engine.trigger("yard", T0)
+    feed.look("yard", T0, motion=True)
+    feed.look("yard", T0 + 0.5, motion=True)
+    feed.look("yard", T0 + 1)
+    feed.engine.tick(T0 + 10)
+    stretch = feed.engine.stretch_open("yard")
+    assert stretch is not None and stretch.movement
+    feed.engine.tick(T0 + 8 + 61)
+    closed = feed.stretches(closed=True)
+    assert closed[0]["movement"] and closed[0]["end_reason"] == "movement_end"
+    assert feed.sounds() == []
+
+
+def test_movement_promotes_under_the_same_id_when_a_kind_qualifies():
+    feed = Feed()
+    feed.engine.trigger("yard", T0)
+    feed.look("yard", T0, motion=True)
+    feed.look("yard", T0 + 1, motion=True)
+    feed.engine.tick(T0 + 10)
+    movement_id = feed.engine.stretch_open("yard").id
+    feed.look("yard", T0 + 12, person(zone="Yard"))
+    feed.look("yard", T0 + 13, person(zone="Yard"))
+    stretch = feed.engine.stretch_open("yard")
+    assert stretch.id == movement_id and not stretch.movement
+    assert stretch.incident_id is not None
+    assert len(feed.sounds()) == 1
+
+
+def test_movement_rows_capped_per_camera_hour():
+    feed = Feed(ShadowEngine(ShadowSettings(movement_rows_per_camera_hour=2)))
+    t = T0 - (T0 % 3600) + 1
+    for _ in range(4):
+        feed.engine.trigger("yard", t)
+        feed.look("yard", t, motion=True)
+        feed.look("yard", t + 1, motion=True)
+        feed.engine.tick(t + 70)
+        t += 80
+    assert len(feed.stretches()) == 2
+    assert feed.engine.counters["movement_unrecorded"] == 2
+
+
+def test_triggers_on_an_open_camera_are_absorbed():
+    feed = Feed()
+    _open_person(feed)
+    feed.engine.trigger("door", T0 + 2)
+    assert feed.engine.counters["triggers_absorbed"] == 1
+    assert len(feed.stretches()) == 1
+
+
+# ---------------------------------------------------------------- sounds
+def test_doorbell_copies_cooldown_and_rate():
+    bell = DoorbellFilter(ShadowSettings())
+    assert bell.press(0) == "sound"
+    assert bell.press(1) == "copy"
+    assert bell.press(10) == "cooldown"
+    verdicts = [bell.press(40 + 31 * i) for i in range(6)]
+    assert verdicts[:4] == ["sound"] * 4
+    assert "rate" in verdicts
+
+
+def test_kind_absent_for_five_minutes_sounds_again():
+    feed = Feed()
+    _open_person(feed)
+    t = T0 + 0.5
+    while feed.engine.stretch_open("door") is not None:
+        t += 2
+        feed.look("door", t)
+    feed.look("door", t + 60, person())
+    feed.look("door", t + 61, person())
+    assert len(feed.sounds()) == 1  # back within 5 minutes
+    while feed.engine.stretch_open("door") is not None:
+        t += 2
+        feed.look("door", t + 61)
+    feed.look("door", t + 500, person())
+    feed.look("door", t + 501, person())
+    assert len(feed.sounds()) == 2
+
+
+def test_replay_from_records_reproduces_the_run():
+    feed = Feed()
+    feed.engine.trigger("door", T0)
+    _open_person(feed)
+    inputs = [r for r in feed.engine.records if r["type"] in ("look", "trigger")]
+    again = replay(inputs)
+    assert [r["id"] for r in again.records if r["type"] == "stretch"] == \
+        [r["id"] for r in feed.engine.records if r["type"] == "stretch"]
