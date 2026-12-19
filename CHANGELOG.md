@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Tracking settings grouped by what they decide.** Under **Detection →
+  Tracking & ReID**, the **Tracking** card now starts with **Enable tracking**
+  and **When to track**, then quality and cost, then keeping one ID per object
+  (position and appearance memory side by side, with person and vehicle
+  appearance matching), with simultaneous-tracking limits and matching
+  thresholds collapsed below. Camera routes have an **Across cameras** card,
+  best cover selection moved to **Object Detection**, and appearance
+  fingerprints for untracked incidents moved to **Smart Search**. No setting
+  changed what it does or its name in the configuration.
 - **One Trail on the incident page.** **Cross camera**, **Matches** and
   **Evidence images** are now a single **Trail** section in time order:
   sightings that may be the same subject before the incident, the incident's

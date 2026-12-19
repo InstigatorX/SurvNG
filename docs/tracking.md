@@ -31,14 +31,16 @@ Sparse Identity association runs in this order: confirmed high-confidence matche
 
 ## Settings
 
+Under **Detection → Tracking & ReID**, the **Tracking** card groups the settings by what they decide: whether and when tracking runs, quality and cost, keeping one ID per object (position and appearance memory side by side, then person and vehicle appearance matching), and, collapsed, **Running at the same time** (mostly for automatic tracking) and **Advanced matching** (thresholds, models and devices). **Across cameras** holds the nearby-camera window and expected routes. Best cover selection is under **Object Detection**, and appearance fingerprints for untracked incidents under **Smart Search**.
+
 | Interface label | Key | Default | Meaning |
 | --- | --- | --- | --- |
-| **Enable core tracking** | `enabled` | `true` | Run tracking after recorded confirmation |
+| **Enable tracking** | `enabled` | `true` | Run tracking after recorded confirmation |
 | **Tracker implementation** | `implementation` | `survng_sparse_identity` | See above |
 | **Retention profile** | `tracking_profile` | `default` | `person_retention` raises the floors of lost-object grace (5 s), lost appearance memory (30 s) and appearance similarity (0.72), and turns on entity relink |
 | **Entity relink after long gaps** | `entity_relink_enabled` | `false` | See above |
-| **When to analyze extra details** | `analysis_mode` | `eager` | `on_demand` (experimental) defers detailed recorded tracking until someone selects **Analyze** on the incident; alert verification and recording are unchanged |
-| **Pick the best cover after activity ends** | `detector.best_cover_pass_enabled` | `false` | After the activity window closes, sample it at a low rate and replace the cover only with a clearly better main-recording view. No new alert is sent. |
+| **When to track** | `analysis_mode` | `eager` | **When Track is pressed on an incident** (`on_demand`) runs detailed recorded tracking only when someone presses **Tracks** on the incident; alert verification and recording are unchanged |
+| **Pick the best cover after activity ends** (Object Detection, **Incident cover**) | `detector.best_cover_pass_enabled` | `false` | After the activity window closes, sample it at a low rate and replace the cover only with a clearly better main-recording view. No new alert is sent. |
 | **Best cover frames** | `detector.best_cover_max_frames` | `12` | Most frames checked per incident window |
 | **Tracking detail** | `sample_fps` | `2` | 1, 2, 3 or 5 frames per second, each run through the detector |
 | **Do not track** | `excluded_labels` | `face` | Labels that get no track IDs |
@@ -74,9 +76,9 @@ Each camera keeps 12 seconds of catch-up frames, at 640 pixels wide, for its mai
 | **Vehicle appearance similarity** | `vehicle_reid_match_threshold` | `0.80` | |
 | **Maximum appearance checks** | `reid_max_embeddings_per_frame` | `8` | Combined person and vehicle ReID work per frame |
 | **Refresh appearance every** | `reid_refresh_interval_frames` | `8` | Matched samples between refreshes |
-| **Recover missed appearance evidence** | `deferred_reid_enabled` | `true` | Use the saved incident image when full tracking finished or was skipped |
+| **Fingerprint untracked incidents from their saved image** (Smart Search, **Appearance search for untracked incidents**) | `deferred_reid_enabled` | `true` | Use the saved incident image when full tracking finished or was skipped |
 | **Recovery delay** | `deferred_reid_delay_seconds` | `20` | Wait for stronger tracking evidence first |
-| **Nearby-camera window** | `related_sequence_window_seconds` | `30` | Seconds either side used for sequence candidates |
+| **Nearby-camera window** (**Across cameras**) | `related_sequence_window_seconds` | `30` | Seconds either side used for sequence candidates |
 
 Appearance signatures also feed the durable appearance index, related-incident suggestions and cross-camera investigation.
 
