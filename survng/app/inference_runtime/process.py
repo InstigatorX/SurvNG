@@ -130,10 +130,14 @@ def _inference_worker_main(
         from .worker_topology import apply_inference_thread_limits
 
         # Pin BLAS/OMP/OpenVINO pools before importing engines that create Core().
-        apply_inference_thread_limits(
+        thread_limits = apply_inference_thread_limits(
             role=role,
             object_worker_count=config.effective_object_worker_count(),
         )
+        from ..opencv_threads import limit_opencv_threads
+
+        # Large-frame resizing and the OpenCV detector fallback use this pool.
+        limit_opencv_threads(int(thread_limits["threads"]))
         capture_engine = None
         if role == "object":
             from ..detector import OpenVinoDetector

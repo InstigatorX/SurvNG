@@ -66,6 +66,9 @@ class SparseIdentityObjectTracker(HybridObjectTracker):
     def __init__(self, config: ObjectTrackingConfig, high_confidence_threshold: float) -> None:
         super().__init__(config, high_confidence_threshold)
         self._entity_aliases: dict[int, int] = {}
+        # Why a relinked tracklet carries its entity: the track it was
+        # recognised as, how long that track was out of sight, and the score.
+        self._entity_relinks: dict[int, dict[str, float | int]] = {}
         self._co_occluded_until: dict[int, float] = {}
         self._provisional_hits: dict[int, int] = {}
         self._galleries: dict[int, list[np.ndarray]] = {}
@@ -94,6 +97,9 @@ class SparseIdentityObjectTracker(HybridObjectTracker):
             if track is None:
                 continue
             item["entity_id"] = int(getattr(track, "entity_id", track.track_id))
+            relink = self._entity_relinks.get(track.track_id)
+            if relink is not None:
+                item["entity_relink"] = dict(relink)
         return tracked
 
     def _associate(
@@ -527,7 +533,7 @@ class SparseIdentityObjectTracker(HybridObjectTracker):
             ranked.sort(reverse=True)
             if len(ranked) >= 2 and ranked[0][0] - ranked[1][0] < self.config.reid_top_two_margin:
                 continue
-            _similarity, source_id, source = ranked[0]
+            similarity, source_id, source = ranked[0]
             # Birth a new tracklet that inherits the entity ID (not the trajectory).
             if len(self._tracks) + len(self._completed) >= self.config.max_tracks_per_session:
                 continue
@@ -557,6 +563,12 @@ class SparseIdentityObjectTracker(HybridObjectTracker):
             if track.appearance is not None:
                 self._galleries.setdefault(track.track_id, []).append(track.appearance.copy())
             self._entity_aliases[track.track_id] = track.entity_id
+            self._entity_relinks[track.track_id] = {
+                "source_track_id": int(source_id),
+                "entity_id": int(track.entity_id),
+                "gap_seconds": round(float(captured_at - source.last_seen), 3),
+                "similarity": round(float(similarity), 4),
+            }
             self._provisional_hits[track.track_id] = self.config.reid_provisional_hits
             self._next_track_id += 1
             assignments[index] = track.track_id

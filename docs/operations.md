@@ -99,7 +99,9 @@ The systemd unit and `compose.yaml` also set `MALLOC_ARENA_MAX=4`,
 `MALLOC_MMAP_THRESHOLD_=1048576`, `OPENBLAS_NUM_THREADS=1` and
 `OPENCV_OPENCL_RUNTIME=disabled`. They limit memory held by decoder threads,
 return freed video frames to the system, avoid idle numeric thread pools, and
-keep OpenCV from opening the GPU.
+keep OpenCV from opening the GPU. SurvNG limits OpenCV to one thread in the
+main process and to each inference worker's thread budget; set
+`OPENCV_FOR_THREADS_NUM` to choose the number yourself.
 
 ## Local status: survngctl
 
