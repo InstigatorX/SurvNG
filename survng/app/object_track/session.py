@@ -1345,6 +1345,16 @@ class ObjectTrackingSession:
                         observation["scene_track_key"] = f"tracking:{event_id}:{self._scene_run_key}:{detected['track_id']}"
                         observation["track_id"] = detected["track_id"]
                         observation["track_state"] = detected.get("track_state")
+                        relink = detected.get("entity_relink")
+                        if relink and getattr(self.config, "entity_relink_joins_objects", False):
+                            # ReID recognised this new tracklet as an earlier
+                            # track of this pass. Scene grouping decides whether
+                            # the incident may follow that and records why.
+                            observation["reid_relink"] = {
+                                "track_key": f"tracking:{event_id}:{self._scene_run_key}:{int(relink['entity_id'])}",
+                                "gap_seconds": float(relink.get("gap_seconds") or 0.0),
+                                "similarity": float(relink.get("similarity") or 0.0),
+                            }
                         history = histories.get(int(detected["track_id"]))
                         if history and self._frame_width and self._frame_height:
                             annotate_box_history_motion(

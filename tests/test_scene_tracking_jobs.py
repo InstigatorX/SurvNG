@@ -929,3 +929,40 @@ def test_rewound_preroll_progress_is_not_replaced_by_old_analysis_time(tmp_path)
         retained=conn.execute('select * from scene_analysis_jobs').fetchone()
         assert retained['cursor_epoch'] is None
         assert retained['analyzed_epoch']==1000
+
+
+def test_tracking_stamps_reid_relinks_only_when_incidents_may_follow_them(tmp_path):
+    def relinking(session):
+        create = session.tracker_registry.create
+
+        def wrapped(*args):
+            tracker = create(*args)
+            update = tracker.update
+
+            def relinked(*inner, **kwargs):
+                # As if every tracklet had been recognised as track 1.
+                return [{**item, "entity_relink": {"source_track_id": 1, "entity_id": 1, "gap_seconds": 7.0,
+                                                   "similarity": .9}} for item in update(*inner, **kwargs)]
+            tracker.update = relinked
+            return tracker
+        session.tracker_registry.create = wrapped
+        return session
+
+    stamped = {}
+    for enabled in (False, True):
+        store = EventStore(tmp_path / str(enabled))
+        event = create_event(store, 1000)
+        store.enqueue_scene_tracking(event["id"], 1000, 1002)
+        job = store.claim_scene_tracking("gate", "relink-worker")
+        session = relinking(make_session(store))
+        session.config.entity_relink_joins_objects = enabled
+        run_job(session, job, "relink-worker")
+        with store._connect() as conn:
+            stamped[enabled] = [json.loads(row[0]) for row in conn.execute("select payload_json from scene_observations")
+                                if json.loads(row[0]).get("frame_source") in {"tracking", "recorded_main"}]
+    assert stamped[False] and not any("reid_relink" in item for item in stamped[False])
+    links = [item["reid_relink"] for item in stamped[True]]
+    assert links and all(link["track_key"].rsplit(":", 1)[1] == "1" and link["track_key"].startswith("tracking:")
+                         and (link["gap_seconds"], link["similarity"]) == (7.0, .9) for link in links)
+    assert {link["track_key"].rsplit(":", 1)[0] for link in links} == {
+        item["scene_track_key"].rsplit(":", 1)[0] for item in stamped[True]}

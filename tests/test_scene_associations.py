@@ -878,3 +878,60 @@ def test_notifications_carry_no_covered_live_subjects(tmp_path):
         payload = store._build_scene_notification_payload(conn, incident["incident_id"])
     assert "covered_live_subjects" not in payload
 
+
+
+def relinked(event, second, x, track=7, source="run:1", **extra):
+    return tracked(event, second, x, track=track, reid_relink={
+        "track_key": f"tracking:{event['id']}:{source}", "gap_seconds": 12.0, "similarity": .82}, **extra)
+
+
+def walked_out_and_back(store, back, before=()):
+    # A person tracked at the gate is out of view for twelve seconds, then
+    # comes back somewhere position alone cannot connect.
+    event = add(store, [observation(0)])
+    store.record_scene_observations(event["id"], [tracked(event, second) for second in (.5, 1, 2, 3)])
+    if before:
+        store.record_scene_observations(event["id"], list(before(event)))
+    store.record_scene_observations(event["id"], back(event))
+    return event, subjects(store, event)
+
+
+def test_relinked_tracklet_stays_separate_unless_tracking_stamped_it(tmp_path):
+    _, found = walked_out_and_back(EventStore(tmp_path), lambda event: [
+        tracked(event, second, x, track=7) for second, x in ((15, 70), (16, 72), (17, 74))])
+    assert len(found) == 2
+    assert not any(subject.get("appearance_joins") for subject in found)
+
+
+def test_relinked_tracklet_continues_its_subject_and_says_so(tmp_path):
+    _, found = walked_out_and_back(EventStore(tmp_path), lambda event: [
+        relinked(event, second, x) for second, x in ((15, 70), (16, 72), (17, 74))])
+    assert len(found) == 1
+    assert found[0]["observation_count"] == 8
+    assert [(join["gap_seconds"], join["similarity"]) for join in found[0]["appearance_joins"]] == [(12.0, .82)]
+
+
+@pytest.mark.parametrize("case", ["seen_elsewhere", "other_pass", "other_label", "explained_by_position"])
+def test_relinked_tracklet_does_not_hide_a_second_object(tmp_path, case):
+    before = None
+    extra = {}
+    source = "run:1"
+    if case == "seen_elsewhere":
+        # Another pass still sees the first person at the gate as the tracklet begins.
+        before = lambda event: [observation(15.2)]
+    elif case == "other_pass":
+        # Track 1 of another pass is someone else, elsewhere.
+        before = lambda event: [observation(second, f"tracking:{event['id']}:other:1", 40, source="tracking")
+                                for second in (3.5, 4, 4.5)]
+        source = "other:1"
+    elif case == "other_label":
+        extra = {"label": "dog"}
+    else:
+        # Someone was standing where the tracklet begins: position decides.
+        before = lambda event: [tracked(event, second, 70, track=3) for second in (13, 14)]
+    _, found = walked_out_and_back(EventStore(tmp_path), lambda event: [
+        relinked(event, second, x, source=source, **extra) for second, x in ((15, 70), (16, 72), (17, 74))], before)
+    first = next(subject for subject in found if subject["first_seen_at"].endswith(":00:00+00:00"))
+    # The returning tracklet stays its own object.
+    assert all(sighting["box"]["x1"] < 70 for sighting in first["observations"])
+    assert not any(subject.get("appearance_joins") for subject in found)

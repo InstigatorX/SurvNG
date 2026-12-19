@@ -6,7 +6,7 @@ import { recordingPreviewUrl } from "../shared/mediaUrls.js";
 import { IncidentObjectIcon } from "../shared/evidence.jsx";
 import { sceneEstablishmentText, sceneObjectDetection } from "../incidentScene.mjs";
 import {
-  analysisChips, canFindSimilar, coverageChips, cropBackgroundStyle, epochOf, objectBestObservation, objectName, objectPath,
+  analysisChips, appearanceJoinNote, canFindSimilar, coverageChips, cropBackgroundStyle, epochOf, objectBestObservation, objectName, objectPath,
   objectSummary, observationSnapshotUrl,
 } from "../incidentStory.mjs";
 import { SlidingPanel } from "./IncidentSections.jsx";
@@ -184,6 +184,7 @@ export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCor
         {step.note ? <p className="story-step-note">{step.note}</p> : null}
       </li>)}
     </ol> : null}
+    {appearanceJoinNote(object) ? <p className="story-muted small" title="Tracking lost this one and started a new ID. ReID judged the new ID to look the same, so this incident shows them as one. Turn this off under Tracking if it joins the wrong things.">{appearanceJoinNote(object)}</p> : null}
     {similar ? <VisualSimilarIncidents active anchorEventId={Number(object.source_event_id)} objectIndex={object.object_index} objectLabel={object.label}
       trackId={objectBestObservation(object)?.track_id ?? null} anchorAt={object.first_seen_at || objectBestObservation(object)?.captured_at || null}
       cameraNameById={{ get: cameraName }} timeZone={timeZone}

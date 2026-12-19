@@ -304,6 +304,10 @@ STATIONARY_BOX_OVERLAP = 0.7
 SUBJECT_MATCH_OVERLAP = 0.65
 SUBJECT_DIRECT_SECONDS = 2.0
 SUBJECT_SAME_FRAME_SECONDS = 0.01
+# With ``entity_relink_joins_objects`` a tracklet that ReID recognised as an
+# earlier track of its own pass continues that track's subject, unless the
+# subject was seen anywhere else this close to the new tracklet's first box.
+RELINK_ELSEWHERE_SECONDS = 1.0
 # A subject hidden for a few seconds is expected further along its own path:
 # where its recent speed would have carried it, at a comparable size, give or
 # take a share of the distance covered and of the box's shorter side. A
@@ -1706,6 +1710,47 @@ class EventStoreSceneMixin:
             return continued_subject(evidence, captured, subjects_in_frame(captured) | {object_id},
                                      activity=True, inferred=inferred)
 
+        def relinked_subject(item, captured, track_key):
+            # The tracker stamps ``reid_relink`` only when the operator lets
+            # incidents follow it. The earlier track must be of the same pass,
+            # label and subject state, have ended before this one began, and
+            # its subject must not be seen elsewhere around this moment: a
+            # wrong appearance join would hide a second person.
+            relink = item.get("reid_relink")
+            if not track_key or not isinstance(relink, dict):
+                return None
+            source_track = str(relink.get("track_key") or "")
+            source_key = scene_track_key({"scene_track_key": source_track})
+            if (not source_track.startswith("tracking:") or source_key == track_key
+                    or source_key.rsplit(":", 1)[0] != track_key.rsplit(":", 1)[0]):
+                return None
+            source = conn.execute(
+                "select o.object_id,o.captured_epoch,json_extract(o.payload_json,'$.label') as label "
+                "from scene_track_aliases a join scene_observations o on o.object_id=a.object_id "
+                "and o.episode_id=a.episode_id and o.track_key=a.track_key "
+                "join scene_objects s on s.id=o.object_id "
+                "where a.episode_id=? and a.track_key=? and s.association_locked=0 and s.label_override is null "
+                "order by o.captured_epoch desc limit 1", (episode_id, source_key)).fetchone()
+            if source is None or source["label"] != item.get("label") or source["captured_epoch"] >= captured:
+                return None
+            object_id = source["object_id"]
+            if object_id in subjects_in_frame(captured, item):
+                return None
+            for other in conn.execute(
+                    "select payload_json from scene_observations where episode_id=? and object_id=? "
+                    "and captured_epoch between ? and ?",
+                    (episode_id, object_id, captured - RELINK_ELSEWHERE_SECONDS, captured + RELINK_ELSEWHERE_SECONDS)):
+                if _overlap(item, json.loads(other[0])) < SUBJECT_MATCH_OVERLAP:
+                    return None
+            if contested(item, captured, track_key, object_id):
+                return None
+            item["joined_by_appearance"] = {
+                "track_key": source_track,
+                "gap_seconds": float(relink.get("gap_seconds") or 0.0),
+                "similarity": float(relink.get("similarity") or 0.0),
+            }
+            return object_id
+
         for index, item in candidates:
             try:
                 confidence = float(item.get("confidence") or 0)
@@ -1768,6 +1813,10 @@ class EventStoreSceneMixin:
                 continued = continued_subject(item, captured, subjects_in_frame(captured, item), activity=activity)
                 if continued is not None and not contested(item, captured, track_key, continued):
                     previous = {"object_id": continued}
+                elif continued is None and (relinked := relinked_subject(item, captured, track_key)) is not None:
+                    # Position evidence outranks appearance: only a tracklet
+                    # no nearby sighting explains may follow its ReID link.
+                    previous = {"object_id": relinked}
             elif track_key and not shared_ids:
                 claim_since = previous["captured_epoch"]
             object_id = previous["object_id"] if previous else "object-"+uuid.uuid4().hex
@@ -2065,6 +2114,13 @@ class EventStoreSceneMixin:
                                                          "association_corrected":bool(row["association_locked"]),"continuity_uncertain":False})
             subject["observations"].append(item)
             subject["last_seen_at"] = item["captured_at"]
+            if isinstance(item.get("joined_by_appearance"), dict):
+                # Shown on the incident: this sighting continued the subject
+                # only because ReID recognised it after a gap.
+                join = item["joined_by_appearance"]
+                subject.setdefault("appearance_joins", []).append({
+                    "at": item["captured_at"], "gap_seconds": float(join.get("gap_seconds") or 0.0),
+                    "similarity": float(join.get("similarity") or 0.0)})
             if float(item.get("confidence") or 0) > subject["confidence"]:
                 subject.update(confidence=float(item["confidence"]),source_event_id=row["event_id"],object_index=row["object_index"])
             if row["label_override"] or item.get("historical_track_confirmed") or (item.get("confidence_provenance") != "track_summary" and float(item.get("confidence") or 0)>=float(item.get("scene_confirmation_threshold", .45)) and int(item.get("temporal_observations") or item.get("track_observations") or 1)>=2):
