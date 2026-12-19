@@ -52,6 +52,11 @@ STATE_SECONDS = 60.0
 TODAY_SUMMARY_SECONDS = 600.0
 DEVICE_SECONDS = 10.0
 LOG_EVERY_SECONDS = 300.0
+# The supervisor's optional-work admission wait; a try is only made when it
+# still fits inside the look's admission budget.
+OPTIONAL_WAIT_S = 0.65
+# Records kept for a retry when the shadow store cannot be written.
+MAX_UNWRITTEN_RECORDS = 50_000
 REPORT_AFTER_MIDNIGHT_S = 300.0
 
 STAGES = (
@@ -128,6 +133,7 @@ class ShadowRuntime:
         self._last_report_day: str | None = None
         self._last_error = ""
         self._running = False
+        self._unwritten: list[dict[str, Any]] = []
         self._counts = {"open_stretches": 0, "open_incidents": 0, "open_gaps": 0, "cameras": 0}
 
     # ------------------------------------------------------------ lifecycle
@@ -166,6 +172,11 @@ class ShadowRuntime:
             return
         self._stop.set()
         thread.join(timeout=10)
+        if thread.is_alive():
+            # Never touch the engine while its thread may still run.
+            LOGGER.warning("shadow run thread did not stop within 10 s")
+            self._running = False
+            return
         self._thread = None
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=True)
@@ -279,7 +290,7 @@ class ShadowRuntime:
         stretch = self.engine.stretch_open(camera)
         self.planner.on_trigger(
             camera, t,
-            window_active=self.engine.window_active(camera) or camera in self._inflight,
+            window_active=self.engine.window_active(camera),
             stretch_open=stretch is not None,
             cpu=self._cpu,
         )
@@ -333,6 +344,14 @@ class ShadowRuntime:
             return [], LOOK_FAILED
         with attributed_inference("shadow_run"):
             while True:
+                # Below every existing workload: never even join the optional
+                # queue while incident work or other optional work is waiting.
+                while self._device_busy(detector):
+                    if time.monotonic() + OPTIONAL_WAIT_S >= deadline or self._stop.is_set():
+                        return [], LOOK_SHED
+                    time.sleep(0.1)
+                if time.monotonic() + OPTIONAL_WAIT_S >= deadline:
+                    return [], LOOK_SHED
                 objects = detector.detect_enrichment(image, confidence_threshold=self.settings.floor_confidence)
                 if detection_failure(objects):
                     return [], LOOK_FAILED
@@ -342,6 +361,21 @@ class ShadowRuntime:
                 if time.monotonic() + 0.2 >= deadline:
                     return [], LOOK_SHED
                 time.sleep(0.2)
+
+    @staticmethod
+    def _device_busy(detector: Any) -> bool:
+        status_source = getattr(detector, "workload_status", None)
+        if not callable(status_source):
+            return False
+        try:
+            status = status_source()
+        except Exception:
+            return False
+        queue_state = status.get("optional_object_queue") or {}
+        return bool(
+            status.get("security_waiting") or status.get("security_active")
+            or status.get("offline_active") or int(queue_state.get("waiting") or 0) > 0
+        )
 
     def _run_look(self, worker: Any, job: _Job) -> tuple[Look, bool]:
         """Detector thread: one pass (plus an optional crop pass) on one frame."""
@@ -523,8 +557,18 @@ class ShadowRuntime:
 
     # --------------------------------------------------------- persistence
     def _flush(self) -> None:
-        records = self.engine.drain()
-        self.store.write(records)
+        records = self._unwritten + self.engine.drain()
+        self._unwritten = []
+        try:
+            self.store.write(records)
+        except Exception:
+            # Keep them for the next flush; past the bound, drop the oldest
+            # and count them so a lost stretch never goes unnoticed.
+            overflow = max(0, len(records) - MAX_UNWRITTEN_RECORDS)
+            if overflow:
+                self.ledger.add("store_write", count=0, failed=overflow)
+            self._unwritten = records[overflow:]
+            raise
 
     def camera_facts(self) -> dict[str, Any]:
         sub_stream: dict[str, str] = {}

@@ -29,7 +29,6 @@ from .sounds import DoorbellFilter, offer_cause, release_pending
 from .spots import STANDING, SpotMemory
 
 HISTORY_S = 60.0
-WINDOW_GRACE_S = 1.0
 
 
 def clock_text(t: float) -> str:
@@ -298,7 +297,8 @@ class ShadowEngine:
             stretch.doorbell = True
         else:
             stretch.doorbell = True
-        stretch.presses += 1
+        if verdict != "copy":
+            stretch.presses += 1
         if verdict == "sound":
             self._cause(cam, stretch, {"camera": camera, "kind": "doorbell", "t": t}, t)
 
@@ -323,14 +323,14 @@ class ShadowEngine:
         cam = self.camera(look.camera)
         if look.status in (LOOK_SHED, LOOK_FAILED):
             outcome = look.status
-            self._pause(cam)
+            self._pause(cam, look.t)
         else:
             if look.stream != cam.stream:
                 cam.stream = look.stream
                 cam.last_seq = None
             if cam.last_seq is not None and look.seq <= cam.last_seq:
                 outcome = "repeat"
-                self._pause(cam)
+                self._pause(cam, look.t)
             else:
                 cam.last_seq = look.seq
                 outcome = "counted"
@@ -355,7 +355,7 @@ class ShadowEngine:
                 elif not stretch.movement and now >= stretch.opened_t + stretch.max_s:
                     self._close(cam, stretch, stretch.opened_t + stretch.max_s, "bound")
             window = cam.window
-            if window is not None and now >= window.end + WINDOW_GRACE_S:
+            if window is not None and now >= window.end + s.window_grace_s:
                 cam.window = None
                 if cam.stretch is None and not window.opened:
                     if window.motion_looks >= s.movement_min_motion_looks:
@@ -416,7 +416,10 @@ class ShadowEngine:
     def _emit(self, kind: str, **fields: Any) -> None:
         self.records.append({"type": kind, **fields})
 
-    def _pause(self, cam: CameraState) -> None:
+    def _pause(self, cam: CameraState, t: float) -> None:
+        """A shed, repeated or failed look: its time is neither quiet nor looked."""
+        if cam.last_counted_t is not None and t > cam.last_counted_t:
+            cam.last_counted_t = t
         if cam.stretch is not None:
             cam.stretch.paused_looks += 1
 
@@ -465,7 +468,9 @@ class ShadowEngine:
                 summary.present.add(kind)
 
         cam.recent.append(summary)
-        while len(cam.recent) > s.open_window_looks:
+        while len(cam.recent) > s.open_window_looks or (
+            cam.recent and look.t - cam.recent[0].t > s.open_window_max_s
+        ):
             cam.recent.popleft()
         cam.history.append(summary)
         while cam.history and look.t - cam.history[0].t > HISTORY_S:

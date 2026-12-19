@@ -42,6 +42,12 @@ def test_trigger_buys_ring_and_live_looks():
     assert [p.target_t for p in planner.due("door", 100.0, stretch_opened_t=None, cpu=False)] == [98.0, 99.0, 100.0]
 
 
+def test_trigger_gets_a_full_window_even_with_a_start_up_look_queued():
+    planner = LookPlanner(ShadowSettings())
+    planner.startup_look("door", 99.0)
+    assert planner.on_trigger("door", 100.0, window_active=False, stretch_open=False, cpu=False) == 8
+
+
 def test_later_trigger_extends_with_spaced_looks_and_open_stretch_absorbs():
     planner = LookPlanner(ShadowSettings())
     planner.on_trigger("door", 100.0, window_active=False, stretch_open=False, cpu=False)
@@ -199,11 +205,14 @@ def test_replay_cli_reads_a_store_day_and_reruns_with_other_thresholds(tmp_path,
 class _Capture:
     def __init__(self) -> None:
         self.sequence = 0
+        self.base = time.time()
         self.image = np.full((360, 640, 3), (20, 120, 200), dtype=np.uint8)
 
     def latest(self, source):
         self.sequence += 1
-        return SimpleNamespace(image=self.image, captured_at_epoch=time.time(), sequence=self.sequence)
+        # Frames half a second apart, as a 2 fps sub-stream would give.
+        return SimpleNamespace(image=self.image, captured_at_epoch=self.base + 0.5 * self.sequence,
+                               sequence=self.sequence)
 
     def status(self):
         return {"live_frame_monotonic": time.monotonic(), "live_running": True,
@@ -257,7 +266,7 @@ def test_runtime_turns_an_onvif_trigger_into_looks_and_a_stretch(tmp_path):
                                normalized_topic="tns1:ruleengine/cellmotiondetector/motion", active=True)
         runtime._poll_triggers()
         assert runtime.engine.counters["triggers"] == 1
-        _drain(runtime, ahead=10.0)
+        _drain(runtime, ahead=2.0)
         stretch = runtime.engine.stretch_open("door")
         assert stretch is not None and "person" in stretch.kinds
         looks = [r for r in runtime.engine.records if r["type"] == "look"]
@@ -273,7 +282,7 @@ def test_runtime_turns_an_onvif_trigger_into_looks_and_a_stretch(tmp_path):
 def test_runtime_sheds_a_look_not_admitted_within_the_budget(tmp_path):
     deferred = {"status": "inference_deferred", "error": "deferred for device capacity"}
     detector = _Detector([deferred])
-    runtime = ShadowRuntime(_manager(tmp_path, detector), ShadowSettings(admission_budget_s=0.5))
+    runtime = ShadowRuntime(_manager(tmp_path, detector), ShadowSettings(admission_budget_s=1.5))
     runtime._executor = __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=1)
     try:
         runtime.planner.startup_look("door", time.time())
@@ -283,6 +292,30 @@ def test_runtime_sheds_a_look_not_admitted_within_the_budget(tmp_path):
         assert runtime.ledger.totals()["look"]["shed"] == 1
     finally:
         runtime._executor.shutdown(wait=True)
+
+
+def test_shadow_look_never_queues_while_incident_or_optional_work_waits(tmp_path):
+    person = {"label": "person", "confidence": 0.9, "box": {"x1": 1, "y1": 1, "x2": 50, "y2": 90}}
+    detector = _Detector([person])
+    detector.workload_status = lambda: {"security_waiting": 1, "optional_object_queue": {"waiting": 0}}
+    runtime = ShadowRuntime(_manager(tmp_path, detector), ShadowSettings(admission_budget_s=1.0))
+    objects, status = runtime._detect(np.zeros((10, 10, 3), dtype=np.uint8), time.monotonic() + 1.0)
+    assert (objects, status, detector.calls) == ([], "shed", 0)
+    detector.workload_status = lambda: {"security_waiting": 0, "optional_object_queue": {"waiting": 0}}
+    objects, status = runtime._detect(np.zeros((10, 10, 3), dtype=np.uint8), time.monotonic() + 1.0)
+    assert status == "ok" and detector.calls == 1
+
+
+def test_records_survive_a_failed_store_write(tmp_path):
+    runtime = ShadowRuntime(_manager(tmp_path, _Detector([])))
+    runtime.engine.trigger("door", NOON)
+    real_write = runtime.store.write
+    runtime.store.write = Mock(side_effect=sqlite3.OperationalError("locked"))
+    with pytest.raises(sqlite3.OperationalError):
+        runtime._flush()
+    runtime.store.write = real_write
+    runtime._flush()
+    assert runtime.store.rows("select count(*) n from shadow_triggers")[0]["n"] == 1
 
 
 def test_untrusted_geometry_on_a_zoned_camera_is_flagged_not_zoned(tmp_path):

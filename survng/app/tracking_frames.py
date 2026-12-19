@@ -127,6 +127,7 @@ class CameraFrameTimeline:
                 # an already-running session can finish truthfully at it.
                 if source is None:
                     self.live_frames.clear()
+                    self._live_sequences.clear()
                 self._last_live_sample_epoch = 0.0
                 self._boundaries.append(
                     _TimelineBoundary(boundary_at, reason, "live")
@@ -139,6 +140,10 @@ class CameraFrameTimeline:
             self._live_generation += 1
             self.frames = deque(self.frames, maxlen=size)
             self.live_frames = deque(self.live_frames, maxlen=size)
+            retained = {epoch for epoch, _frame in self.live_frames}
+            self._live_sequences = {
+                epoch: seq for epoch, seq in self._live_sequences.items() if epoch in retained
+            }
             self._last_main_sample_epoch = 0.0
             self._last_live_sample_epoch = 0.0
 

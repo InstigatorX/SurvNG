@@ -490,7 +490,7 @@ def test_movement_opens_when_window_ends_with_no_kind_and_motion_on_two_frames()
     feed.look("yard", T0, motion=True)
     feed.look("yard", T0 + 0.5, motion=True)
     feed.look("yard", T0 + 1)
-    feed.engine.tick(T0 + 10)
+    feed.engine.tick(T0 + 13)
     stretch = feed.engine.stretch_open("yard")
     assert stretch is not None and stretch.movement
     feed.engine.tick(T0 + 8 + 61)
@@ -504,10 +504,10 @@ def test_movement_promotes_under_the_same_id_when_a_kind_qualifies():
     feed.engine.trigger("yard", T0)
     feed.look("yard", T0, motion=True)
     feed.look("yard", T0 + 1, motion=True)
-    feed.engine.tick(T0 + 10)
+    feed.engine.tick(T0 + 13)
     movement_id = feed.engine.stretch_open("yard").id
-    feed.look("yard", T0 + 12, person(zone="Yard"))
-    feed.look("yard", T0 + 13, person(zone="Yard"))
+    feed.look("yard", T0 + 14, person(zone="Yard"))
+    feed.look("yard", T0 + 15, person(zone="Yard"))
     stretch = feed.engine.stretch_open("yard")
     assert stretch.id == movement_id and not stretch.movement
     assert stretch.incident_id is not None
@@ -562,6 +562,49 @@ def test_kind_absent_for_five_minutes_sounds_again():
     feed.look("door", t + 500, person())
     feed.look("door", t + 501, person())
     assert len(feed.sounds()) == 2
+
+
+# ------------------------------------------------- review regressions
+def test_spots_never_follow_a_slowly_moving_subject():
+    feed = Feed()
+    box = (0.10, 0.40, 0.20, 0.70)
+    t = T0
+    for i in range(420):  # a dog drifting 0.0006 per look crosses its own width
+        drift = 0.0006 * i
+        feed.look("yard", t, ("dog", 0.8, (box[0] + drift, box[1], box[2] + drift, box[3]), "Yard"))
+        t += 1
+    assert feed.engine.stretch_open("yard") is not None
+    assert all(spot.status != STAYING for spot in feed.engine.camera("yard").spots.spots)
+
+
+def test_looks_hours_apart_never_pair_to_open():
+    feed = Feed()
+    feed.look("door", T0, person(0.5))
+    feed.look("door", T0 + 6 * 3600, person(0.5))
+    assert feed.engine.stretch_open("door") is None
+    for i in range(3):
+        feed.look("door", T0 + 7 * 3600 + i * 3600, person(0.3))
+    assert feed.engine.stretch_open("door") is None
+
+
+def test_time_under_shed_looks_is_neither_quiet_nor_looked():
+    feed = Feed()
+    _open_person(feed)
+    t = T0 + 0.5
+    for _ in range(20):  # shed at +3.5 s, then a counted empty look 0.5 s later
+        feed.look("door", t + 3.5, status=LOOK_SHED)
+        feed.look("door", t + 4.0)
+        t += 4.0
+    stretch = feed.engine.stretch_open("door")
+    assert stretch is not None and stretch.quiet_s == pytest.approx(10.0)
+
+
+def test_doorbell_copies_are_not_counted_as_presses():
+    feed = Feed()
+    feed.engine.doorbell("door", T0)
+    feed.engine.doorbell("door", T0 + 1)
+    feed.engine.doorbell("door", T0 + 40)
+    assert feed.engine.stretch_open("door").presses == 2
 
 
 def test_replay_from_records_reproduces_the_run():

@@ -59,6 +59,11 @@ class ShadowSettings:
 
     # --- Stretch -------------------------------------------------------------
     open_window_looks: int = 5
+    # "Consecutive looks" only within this span: looks hours apart never pair.
+    open_window_max_s: float = 20.0
+    # A window's verdict waits this long after its last planned look, so a
+    # look still within its admission budget is not missed.
+    window_grace_s: float = 4.5
     open_strong_min_looks: int = 2
     open_strong_min_gap_s: float = 0.4
     open_weak_min_looks: int = 3

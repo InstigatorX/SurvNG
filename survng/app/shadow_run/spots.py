@@ -35,6 +35,13 @@ class Spot:
     status: str = PROVISIONAL
     became_t: float | None = None
     away_seen: bool = False
+    # The first box seen per light mode. A spot's box may be refined, but only
+    # while it still overlaps this anchor, so a spot never follows a subject.
+    anchors: dict[str, Box] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for light, box in self.boxes.items():
+            self.anchors.setdefault(light, box)
 
     def box_for(self, light: str) -> Box:
         if light in self.boxes:
@@ -53,6 +60,7 @@ class Spot:
             "status": self.status,
             "became_t": self.became_t,
             "away_seen": self.away_seen,
+            "anchors": {light: [round(v, 5) for v in box] for light, box in self.anchors.items()},
         }
 
     @classmethod
@@ -64,7 +72,13 @@ class Spot:
                 boxes[str(light)] = box
         if not boxes:
             return None
+        anchors = {}
+        for light, raw in (record.get("anchors") or {}).items():
+            box = clamp_box(raw)
+            if box is not None:
+                anchors[str(light)] = box
         return cls(
+            anchors=anchors,
             id=int(record["id"]),
             kind=str(record["kind"]),
             boxes=boxes,
@@ -150,10 +164,17 @@ class SpotMemory:
             used_spots.add(spot_index)
             spot = self.spots[spot_index]
             box = detections[index][1]
-            if light not in spot.boxes or exact or loose:
-                # Learn the first box for a light mode; otherwise a box only
-                # moves on an IoU match (or a loose refresh after a switch).
+            if light not in spot.boxes:
+                # Learn the first box for a light mode.
                 spot.boxes[light] = box
+                spot.anchors[light] = box
+            elif exact or loose:
+                # A box only moves on an IoU match (or a loose refresh after a
+                # light switch), and never away from where the spot began.
+                anchor = spot.anchors.setdefault(light, spot.boxes[light])
+                limit = s.spot_loose_iou if loose else s.spot_match_iou
+                if iou(anchor, box) >= limit:
+                    spot.boxes[light] = box
             spot.last_seen_t = t
             spot.last_seen_clock = clock
             spot.away_seen = False

@@ -46,13 +46,20 @@ class LookPlanner:
         s = self.settings
         queue = self.pending.setdefault(camera, [])
         added: list[PlannedLook] = []
-        if not window_active and not queue:
+        if not window_active:
+            # A fresh window, even if an unrelated look (say, the start-up
+            # look) is still queued; it only drops looks already planned.
             for offset in s.ring_offsets_s:
                 added.append(PlannedLook(t, t + offset, camera, RING))
             for offset in s.live_offsets_s:
                 added.append(PlannedLook(t + offset, t + offset, camera, LIVE))
             if cpu:
                 added = added[: s.cpu_window_max_passes]
+            planned = [(item.kind, item.target_t) for item in queue]
+            added = [
+                item for item in added
+                if not any(kind == item.kind and abs(target - item.target_t) < 0.25 for kind, target in planned)
+            ]
         else:
             planned_live = [item.target_t for item in queue if item.kind == LIVE]
             for offset in s.extend_offsets_s:
