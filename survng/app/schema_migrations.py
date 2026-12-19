@@ -174,6 +174,25 @@ SHADOW_RUN_SCHEMA = (
     "report_json text not null)",
 )
 
+# Every shadow table and the columns its owner reads and writes, so a
+# restored or damaged file is refused like any other store's.
+SHADOW_RUN_REQUIRED = (
+    ("shadow_looks", "camera t seq stream status outcome source width height light motion late crop stretch_id "
+     "detections_json"),
+    ("shadow_triggers", "camera t source absorbed"),
+    ("shadow_doorbells", "camera t verdict"),
+    ("shadow_stretches", "id camera incident_id opened_t closed_t last_presence_t movement follow_on chain_id "
+     "end_reason would_describe zone_not_checked fact_line record_json"),
+    ("shadow_incidents", "id start_t closed_t cameras_json stretches follow_ons"),
+    ("shadow_sounds", "t incident_id causes_json"),
+    ("shadow_spot_events", "camera t event fact spot_json"),
+    ("shadow_windows", "camera t outcome"),
+    ("shadow_gaps", "id camera start_t end_t reason"),
+    ("shadow_ledger", "hour stage count seconds shed failed"),
+    ("shadow_state", "key value"),
+    ("shadow_reports", "day written_t report_json"),
+)
+
 _SPEECH_FTS = Migration("rebuild and verify transcript search", sql=speech_fts.REPAIR)
 
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
@@ -395,6 +414,7 @@ _ADOPTED_REQUIREMENTS = {
     ("speech", 1): (("speech_metadata", "key value"),),
     ("telemetry", 1): (("telemetry_metadata", "key value"),),
     ("telemetry", 2): (("database_file_sizes", "hour domain size_bytes"),),
+    ("shadow", 1): SHADOW_RUN_REQUIRED,
 }
 
 # Two supported independent restores can lose optional, additive fields.

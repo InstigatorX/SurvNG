@@ -528,6 +528,11 @@ class AppManager:
         self.database_health = DatabaseHealth(
             self.telemetry, self.recorder.index_path, self.media_storage.volume_gate().store.path,
             self.database_write_lock,
+            # The shadow run's file is monitored only while the shadow run is on.
+            optional=(
+                {"shadow": self.database_dir / "shadow-run.sqlite3"}
+                if getattr(getattr(config, "shadow_run", None), "enabled", False) else None
+            ),
         )
         self.runtime_monitor = ApplicationRuntimeMonitor(
             sample_database_sizes=self.database_health.sample_sizes,
