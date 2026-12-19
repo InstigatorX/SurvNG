@@ -159,6 +159,7 @@ jobs:
         run: |
           scripts/run-tests.sh \
             tests/test_scene_incidents.py \
+            tests/test_scene_association_gate.py \
             tests/test_scene_visible_intervals.py \
             tests/test_incident_reviews.py \
             tests/test_incident_queries.py \

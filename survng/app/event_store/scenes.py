@@ -15,6 +15,24 @@ from copy import deepcopy
 from functools import wraps
 from datetime import datetime, timezone
 from .incident_priority import LEVELS as PRIORITY_LEVELS, activity_and_candidates, priority_fields
+from .scene_association import (
+    LIVE_CLOCK_SOURCES,
+    OTHER_REACH_SECONDS as JOIN_REACH_SECONDS,
+    OFF_TRACK as ASSIGNMENT_OFF_TRACK,
+    REFUSALS as JOIN_REFUSALS,
+    SAME_INSTANT as ASSIGNMENT_SAME_INSTANT,
+    Sighting,
+    assignment_verdict,
+    audit_subjects,
+    box_between as _box_between,
+    clock_class,
+    join_verdict,
+    normalized_box as _normalized_box,
+    overlap as _overlap,
+    same_frame_evidence,
+    tracked as _tracked,
+    untrusted_live,
+)
 from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
@@ -134,6 +152,39 @@ def _incident_display_summary(objects):
 # held the main write lock for 3-4 s per subject join in production.
 JOIN_SUBJECT_ALIASES_SQL = "update scene_track_aliases set object_id=? where object_id=?"
 JOIN_SUBJECT_EMBEDDINGS_SQL = "update appearance_embeddings set scene_object_id=? where scene_object_id=?"
+# The join check reads each subject where the other was seen too. Both seek
+# scene_observation_object: comparing every sighting of one subject with every
+# sighting of the other grew with the product of two tracks' lengths.
+JOIN_SUBJECT_SPAN_SQL = (
+    "select (select min(captured_epoch) from scene_observations where object_id=?),"
+    "(select max(captured_epoch) from scene_observations where object_id=?)"
+)
+JOIN_SUBJECT_SIGHTINGS_SQL = (
+    "select id,object_id,camera_id,captured_epoch,track_key,payload_json from scene_observations "
+    "where object_id=? and captured_epoch between ? and ?"
+)
+# Whether an episode holds a live sighting whose geometry is untrusted. Most
+# never do, and the continuation judge then reads no trust flag per sighting.
+EPISODE_UNTRUSTED_LIVE_SQL = (
+    "select 1 from scene_observations where episode_id=? and track_key not like '%:tracking:%' "
+    "and json_extract(payload_json,'$.frame_geometry_trusted')=0 limit 1"
+)
+# Whether a subject holds a sighting that is not on the live stream's clock: a
+# live-only subject is judged against a live sighting in the live stream's own
+# frame, whatever that frame's geometry.
+SUBJECT_NOT_LIVE_SQL = (
+    "select 1 from scene_observations where object_id=? "
+    "and coalesce(json_extract(payload_json,'$.frame_source'),'') not in (%s) limit 1"
+    % ",".join("'%s'" % source for source in sorted(LIVE_CLOCK_SOURCES))
+)
+# A refused pair is proposed again on every replay of its event, so refusals
+# are also counted once a pair and reason. The memory of pairs is bounded:
+# when full it starts again, and later pairs may be counted a second time.
+JOIN_REFUSED_PAIRS_MAX = 4096
+# A single new sighting is refused a subject for its place only (two places at
+# one instant, or off the subject's track), also a locked subject's: a lock
+# does not refuse it.
+ASSIGNMENT_REFUSALS = (ASSIGNMENT_SAME_INSTANT, ASSIGNMENT_OFF_TRACK)
 
 def filter_values(value):
     """The values of a multi-value filter: comma separated, any of them matches.
@@ -277,20 +328,6 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
     }
 
 
-def _overlap(a, b):
-    try:
-        aa, bb = a["box"], b["box"]
-        def normalized(box, item):
-            w, h = float(item.get("detection_frame_width") or 1), float(item.get("detection_frame_height") or 1)
-            return [float(box[k]) / (w if k.startswith("x") else h) for k in ("x1", "y1", "x2", "y2")]
-        ax, ay, ar, ab = normalized(aa, a)
-        bx, by, br, bb = normalized(bb, b)
-        area = max(0, min(ar, br) - max(ax, bx)) * max(0, min(ab, bb) - max(ay, by))
-        return area / max(1e-10, (ar-ax)*(ab-ay)+(br-bx)*(bb-by)-area)
-    except (KeyError, TypeError, ValueError):
-        return 0.0
-
-
 # A visible interval is a run of one object's observations on one camera
 # episode. Sampling is sparse, so a longer silence starts a new interval rather
 # than drawing presence nobody observed. Consecutive boxes that barely move are
@@ -363,29 +400,12 @@ SUBJECT_HISTORY_MIN_SECONDS = 1.0
 SUBJECT_HISTORY_MAX_SECONDS = 10.0
 
 
-def _normalized_box(item):
-    box = item["box"]
-    w = float(item.get("detection_frame_width") or 1) or 1.0
-    h = float(item.get("detection_frame_height") or 1) or 1.0
-    return [float(box[k]) / (w if k.startswith("x") else h) for k in ("x1", "y1", "x2", "y2")]
-
-
 def _association_barrier(item):
     """The end of the recording gap this evidence was acquired after, if any."""
     try:
         return float(item.get("association_after_epoch"))
     except (TypeError, ValueError):
         return float("-inf")
-
-
-def _box_between(before, after, fraction):
-    """The box a subject would have part-way between two of its sightings."""
-    try:
-        left, right = _normalized_box(before), _normalized_box(after)
-    except (KeyError, TypeError, ValueError):
-        return None
-    return {"box": dict(zip(("x1", "y1", "x2", "y2"),
-                            (a + (b - a) * fraction for a, b in zip(left, right))))}
 
 
 def _box_moved_on(edge, older, travelled):
@@ -1002,22 +1022,20 @@ class EventStoreSceneMixin:
             incident_id = alias[0]
         return None
 
-    @staticmethod
-    def _scene_join_subjects(conn, retained, duplicate):
+    def _scene_join_subjects(self, conn, retained, duplicate):
         if retained==duplicate:
             return True
         subjects=conn.execute("select id,association_locked,label_override from scene_objects where id in (?,?)",(retained,duplicate)).fetchall()
-        if len(subjects)!=2 or any(s["association_locked"] or s["label_override"] for s in subjects):
+        if len(subjects)!=2:
             return False
-        simultaneous=conn.execute(
-            "select a.payload_json as left_payload,b.payload_json as right_payload "
-            "from scene_observations a join scene_observations b on b.object_id=? "
-            "and b.camera_id=a.camera_id and abs(b.captured_epoch-a.captured_epoch)<=0.01 "
-            "where a.object_id=?",(duplicate,retained)).fetchall()
-        if any(_overlap(json.loads(pair["left_payload"]),json.loads(pair["right_payload"]))<0.5
-               for pair in simultaneous):
-            # A tracker switching between simultaneous people must not turn
-            # one shared frame into an association of their entire histories.
+        # A tracker switching between simultaneous people must not turn one
+        # shared frame into an association of their entire histories, and a
+        # sighting away from the other subject's track is not that object.
+        locked=any(s["association_locked"] or s["label_override"] is not None for s in subjects)
+        sides=([],[]) if locked else self._scene_join_sides(conn,retained,duplicate)
+        refusal=join_verdict(*sides,locked=locked)
+        self._scene_count_join(retained,duplicate,refusal)
+        if refusal:
             return False
         conn.execute("update scene_observations set object_id=? where object_id=?",(retained,duplicate))
         conn.execute(JOIN_SUBJECT_ALIASES_SQL,(retained,duplicate))
@@ -1025,6 +1043,90 @@ class EventStoreSceneMixin:
         if "scene_object_id" in columns:
             conn.execute(JOIN_SUBJECT_EMBEDDINGS_SQL,(retained,duplicate))
         return True
+
+    @staticmethod
+    def _scene_join_sides(conn, retained, duplicate):
+        """Each subject's sightings where the other was seen too: only there can they disagree."""
+        spans=[conn.execute(JOIN_SUBJECT_SPAN_SQL,(object_id,object_id)).fetchone() for object_id in (retained,duplicate)]
+        if any(span[0] is None for span in spans):
+            return [],[]
+        low=max(span[0] for span in spans)-JOIN_REACH_SECONDS
+        high=min(span[1] for span in spans)+JOIN_REACH_SECONDS
+        return tuple([Sighting(*row) for row in conn.execute(JOIN_SUBJECT_SIGHTINGS_SQL,(object_id,low,high))]
+                     for object_id in (retained,duplicate))
+
+    def _scene_count_join(self, retained, duplicate, refusal):
+        counts=self._scene_association_counts
+        name=(refusal+"_attempts") if refusal else "joined"
+        counts[name]=counts.get(name,0)+1
+        if not refusal:
+            return
+        # Either subject may be the one proposed as retained.
+        pair=(min(retained,duplicate),max(retained,duplicate),refusal)
+        if pair in self._scene_refused_pairs:
+            return
+        if len(self._scene_refused_pairs)>=JOIN_REFUSED_PAIRS_MAX:
+            self._scene_refused_pairs.clear()
+            counts["pair_resets"]=counts.get("pair_resets",0)+1
+        self._scene_refused_pairs.add(pair)
+        counts[refusal+"_pairs"]=counts.get(refusal+"_pairs",0)+1
+
+    def _scene_count_assignment(self, refusal):
+        # Every verdict that refused a new sighting a subject: the judge runs
+        # again for rivals, glimpses and settling, so these are attempts.
+        if refusal:
+            counts=self._scene_association_counts
+            counts["assignment_"+refusal]=counts.get("assignment_"+refusal,0)+1
+
+    def _scene_assignment_refusal(self, conn, object_id, item, captured, camera_id, track_key, judged=None):
+        """Why a new sighting may not go to ``object_id``; ``""`` when it may.
+
+        ``judged`` keeps this sighting's verdicts, so a subject proposed by
+        more than one path is judged and counted once.
+        """
+        if judged is not None and object_id in judged:
+            return judged[object_id]
+        nearby=[Sighting(*row) for row in conn.execute(
+            JOIN_SUBJECT_SIGHTINGS_SQL,(object_id,captured-JOIN_REACH_SECONDS,captured+JOIN_REACH_SECONDS))]
+        refusal=assignment_verdict(Sighting(None,None,camera_id,captured,track_key,item),nearby)
+        self._scene_count_assignment(refusal)
+        if judged is not None:
+            judged[object_id]=refusal
+        return refusal
+
+    def scene_association_counts(self):
+        """Subject joins made and refused, by reason, since this process started.
+
+        ``*_attempts`` counts verdicts: a refused pair is proposed again on
+        every replay of its event. ``*_pairs`` counts each pair of subjects
+        once a reason, until the bounded memory of pairs starts again
+        (``refused_pair_resets``). Both include the verdicts of a transaction
+        that later rolls back. ``refused_assignment_*_attempts`` counts new
+        sightings refused a subject they were sent to by key, shared frame or
+        continuation, including the continuation judge's verdicts for rivals,
+        glimpses and settling.
+        """
+        counts=dict(self._scene_association_counts)
+        return {"joined":counts.get("joined",0),
+                **{"refused_"+reason+kind:counts.get(reason+kind,0) for reason in JOIN_REFUSALS for kind in ("_attempts","_pairs")},
+                "refused_pair_resets":counts.get("pair_resets",0),
+                **{"refused_assignment_"+reason+"_attempts":counts.get("assignment_"+reason,0)
+                   for reason in ASSIGNMENT_REFUSALS}}
+
+    def scene_subject_audit(self, incident_id):
+        """What the incident's unlocked subjects break: two places at one instant, a sighting off its own track.
+
+        Read-only. Every stored sighting is judged, including those the page
+        leaves out below the display threshold.
+        """
+        with self._connect() as conn:
+            incident_id=self._scene_resolve(conn,incident_id)
+            rows=conn.execute(
+                "select o.id,o.object_id,o.camera_id,o.captured_epoch,o.track_key,o.payload_json,"
+                "s.association_locked or s.label_override is not null "
+                "from scene_observations o join scene_episodes p on p.id=o.episode_id "
+                "join scene_objects s on s.id=o.object_id where p.incident_id=?",(incident_id,)).fetchall()
+        return audit_subjects([Sighting(*row[:6]) for row in rows],locked={row[1] for row in rows if row[6]})
 
     @staticmethod
     def _scene_remap_appearance(conn, object_ids):
@@ -1064,9 +1166,9 @@ class EventStoreSceneMixin:
         return bool(recording and recording==source
                     and original.get("frame_timestamp_exact") and item.get("frame_timestamp_exact"))
 
-    @staticmethod
-    def _scene_continued_subject(conn, episode_id, item, captured, *, activity, elsewhere=(), same_pass=(),
-                                 gaps=(), inferred=True, settled=False):
+    def _scene_continued_subject(self, conn, episode_id, item, captured, *, activity, elsewhere=(), same_pass=(),
+                                 gaps=(), inferred=True, settled=False, camera="", key="", untrusted_places=True,
+                                 verdicts=None):
         """Return the one subject of this episode that ``item`` continues, else None.
 
         A subject is somewhere else when it is named in ``elsewhere``, when
@@ -1087,7 +1189,34 @@ class EventStoreSceneMixin:
         Direct evidence
         outranks inference, and two matches of one kind are ambiguous: that
         evidence stays a separate subject.
+
+        The live stream and the main recording stamp frames on two clocks. A
+        sighting of the other clock in this frame is only a place seen about
+        then, not this frame, except a main-recording sighting judged against
+        an untrusted live one (``same_frame_evidence``).
+
+        A live sighting whose geometry is untrusted is not a place in the main
+        recording's frame. Judged against a subject that holds any sighting
+        not on the live clock, such a sighting is a place only within the
+        direct window and is never extended along a path or by rest. For a
+        new main-recording sighting it is a place only of a live-only subject
+        (the live check saw the object first) with no other place in the
+        window. A new untrusted live sighting is matched to such a subject by
+        direct evidence only, and only within the direct window of one of its
+        sightings not on the live clock: its other live sightings do not
+        lengthen it. Between a live sighting and a live-only subject
+        everything is in the live stream's own frame, and nothing is
+        restricted. A subject the new sighting cannot join
+        (``assignment_verdict``, read on ``camera`` with the sighting's
+        ``key``; ``verdicts`` keeps those already given) is no candidate: it is
+        left out before the ambiguity test. Without ``untrusted_places`` the
+        episode is known to hold no untrusted live sighting, and no sighting is
+        checked for one.
         """
+        untrusted_item = untrusted_live(item)
+        live_item = clock_class(item) == "live"
+        verdicts = {} if verdicts is None else verdicts
+        not_live = {}
         direct = SUBJECT_DIRECT_SECONDS if activity else SUBJECT_REST_SECONDS
         rest_reach = SUBJECT_REST_SECONDS if not activity else SUBJECT_PATH_SECONDS
         barrier = _association_barrier(item)
@@ -1131,48 +1260,102 @@ class EventStoreSceneMixin:
                 _overlap(payload(edge), payload(row)) >= STATIONARY_BOX_OVERLAP
                 for row in {older["id"]: older, far["id"]: far}.values())
 
+        def sides_of(seen):
+            # The nearest sighting on each side, with the ones further out.
+            # A sighting of the other clock stamped in this frame counts as before.
+            before = [row for row in seen if row["captured_epoch"] <= captured]
+            after = [row for row in seen if row["captured_epoch"] > captured]
+            return ([(captured - before[-1]["captured_epoch"], before[-1], before[-2::-1])] if before else []), (
+                [(after[0]["captured_epoch"] - captured, after[0], after[1:])] if after else [])
+
+        def live_only(object_id):
+            if object_id not in not_live:
+                not_live[object_id] = conn.execute(SUBJECT_NOT_LIVE_SQL, (object_id,)).fetchone() is not None
+            return not not_live[object_id]
+
+        def direct_evidence(sides, limit=direct):
+            near = [(gap, found) for gap, row, _ in sum(sides, [])
+                    if gap <= limit and (found := known(row)) is not None]
+            close = [(gap, found) for gap, found in near if gap <= SUBJECT_DIRECT_SECONDS]
+            bracketed = len(close) == 2
+            if bracketed:
+                # Seen shortly before and after: it was between those two places.
+                (gap_before, earlier), (gap_after, later) = close
+                return near, True, [_box_between(earlier, later, gap_before / (gap_before + gap_after))]
+            return near, False, [found for _, found in near]
+
+        def admissible(object_id):
+            if object_id not in verdicts:
+                nearby = [Sighting(*row) for row in conn.execute(
+                    JOIN_SUBJECT_SIGHTINGS_SQL, (object_id, captured - JOIN_REACH_SECONDS, captured + JOIN_REACH_SECONDS))]
+                verdicts[object_id] = assignment_verdict(Sighting(None, None, camera, captured, key, item), nearby)
+                self._scene_count_assignment(verdicts[object_id])
+            return not verdicts[object_id]
+
         def matching(reach, infer):
             # Only the few sightings that decide a match have their payload read.
             rows = conn.execute(
-                "select o.id,o.object_id,o.captured_epoch,json_extract(o.payload_json,'$.label') as label "
+                "select o.id,o.object_id,o.captured_epoch,json_extract(o.payload_json,'$.label') as label,"
+                # A tracked sighting is on the main recording's clock: its flag is never read.
+                + ("case when o.track_key not like '%:tracking:%' "
+                   "then json_extract(o.payload_json,'$.frame_geometry_trusted') end" if untrusted_places else "null")
+                + " as trusted "
                 "from scene_observations o join scene_objects s on s.id=o.object_id "
                 "where o.episode_id=? and o.captured_epoch between ? and ? "
                 "and s.association_locked=0 and s.label_override is null order by o.captured_epoch",
                 (episode_id, captured - reach, captured + reach)).fetchall()
-            sightings, apart, matches = {}, set(elsewhere), set()
+            sightings, apart, matches, untrusted = {}, set(elsewhere), set(), {}
             for row in rows:
                 if row["object_id"] in apart:
                     continue
-                if abs(row["captured_epoch"] - captured) <= SUBJECT_SAME_FRAME_SECONDS:
+                if abs(row["captured_epoch"] - captured) <= SUBJECT_SAME_FRAME_SECONDS and (
+                        row["id"] in same_pass or same_frame_evidence(item, payload(row))):
                     # One pass reports an object once a frame; another pass may
                     # report the same object in that frame with its own box.
                     if row["id"] in same_pass or row["label"] != item["label"] or not overlaps(payload(row)):
                         apart.add(row["object_id"])
                 elif (row["label"] == item["label"] and row["captured_epoch"] > barrier
                       and not (gaps and any((row["captured_epoch"] <= end) != (captured <= end) for end in gaps))):
+                    # Only a live sighting carries the flag; the payload confirms it.
+                    if row["trusted"] == 0 and untrusted_live(payload(row)) and not (
+                            live_item and live_only(row["object_id"])):
+                        if abs(row["captured_epoch"] - captured) > SUBJECT_DIRECT_SECONDS:
+                            continue
+                        untrusted.setdefault(row["object_id"], []).append(row)
                     sightings.setdefault(row["object_id"], []).append(row)
             for object_id, seen in sightings.items():
                 if object_id in apart:
                     continue
-                before = [row for row in seen if row["captured_epoch"] < captured]
-                after = [row for row in seen if row["captured_epoch"] > captured]
-                sides = ([(captured - before[-1]["captured_epoch"], before[-1], before[-2::-1])] if before else []) + (
-                    [(after[0]["captured_epoch"] - captured, after[0], after[1:])] if after else [])
-                near = [(gap, found) for gap, row, _ in sides if gap <= direct and (found := known(row)) is not None]
-                close = [(gap, found) for gap, found in near if gap <= SUBJECT_DIRECT_SECONDS]
-                bracketed = len(close) == 2
-                if bracketed:
-                    # Seen shortly before and after: it was between those two places.
-                    (gap_before, earlier), (gap_after, later) = close
-                    spots = [_box_between(earlier, later, gap_before / (gap_before + gap_after))]
-                else:
-                    spots = [found for _, found in near]
+                # Untrusted live places never hide where the main recording saw
+                # the subject, and are never extended along a path or by rest.
+                doubtful = untrusted.get(object_id)
+                inferable = [row for row in seen if row not in doubtful] if doubtful else seen
+                inferable_sides = sides_of(inferable)
+                # An untrusted live sighting reaches a subject the main
+                # recording saw only by direct evidence.
+                direct_only = untrusted_item and not live_only(object_id)
+                if direct_only and not any(
+                        abs(row["captured_epoch"] - captured) <= SUBJECT_DIRECT_SECONDS
+                        and clock_class(payload(row)) != "live" for row in seen):
+                    # Only next to where the main recording saw it: a chain of
+                    # live boxes never carries that subject further.
+                    continue
+                near, bracketed, spots = direct_evidence(sides_of(seen) if live_item and doubtful else inferable_sides,
+                                                         SUBJECT_DIRECT_SECONDS if direct_only else direct)
+                if not near and not live_item and doubtful:
+                    # The live check saw it first: a main sighting may attach.
+                    first_seen = direct_evidence(sides_of(doubtful))[2]
+                    if any(overlaps(spot) for spot in first_seen) and live_only(object_id):
+                        spots = first_seen
+                if settled and direct_only:
+                    continue
                 if settled:
                     # Only what the first look could not judge: rest beyond the
                     # hidden seconds. Evidence stored since then decides nothing.
                     # The subject that rested there before this one began.
-                    paths = [found for gap, row, further in sides[:1] if before
-                             and SUBJECT_PATH_SECONDS < gap <= SUBJECT_REST_SECONDS
+                    before = inferable_sides[0]
+                    paths = [found for gap, row, further in before
+                             if SUBJECT_PATH_SECONDS < gap <= SUBJECT_REST_SECONDS
                              and (found := history(row, further)) is not None]
                     if not near and any(rested(*found) for found in paths):
                         matches.add(object_id)
@@ -1181,14 +1364,14 @@ class EventStoreSceneMixin:
                     if not infer:
                         matches.add(object_id)
                     continue
-                if not infer or bracketed:
+                if not infer or bracketed or direct_only:
                     continue
-                paths = [(gap, found) for gap, row, further in sides
+                paths = [(gap, found) for gap, row, further in sum(inferable_sides, [])
                          if gap <= SUBJECT_REST_SECONDS and (found := history(row, further)) is not None]
                 if any(on_path(*found) for _, found in paths) or (
                         not near and any(rested(*found) for gap, found in paths if gap <= rest_reach)):
                     matches.add(object_id)
-            return matches
+            return {object_id for object_id in matches if admissible(object_id)}
 
         # Most evidence continues a subject sighted moments ago; the wider
         # search runs only when no sighting says where the subject was.
@@ -1719,6 +1902,9 @@ class EventStoreSceneMixin:
         frames.sort(key=lambda entry: entry[:2])
         frame_epochs = [entry[0] for entry in frames]
         gap_ends, claims, stored, disputed, earlier_pass, rival_subjects = [], [], set(), set(), {}, {}
+        # A live sighting of this batch with untrusted geometry is stored as it
+        # goes and is then a place like the episode's own.
+        untrusted_places = [True] if any(untrusted_live(item) for _, item in candidates) else []
         settling = []
 
         def identify(item, captured):
@@ -1762,9 +1948,15 @@ class EventStoreSceneMixin:
                                         if isinstance(gap, dict) and isinstance(gap.get("end_epoch"), (int, float))}))
             return gap_ends[0]
 
+        def episode_untrusted_places():
+            if not untrusted_places:
+                untrusted_places.append(conn.execute(EPISODE_UNTRUSTED_LIVE_SQL, (episode_id,)).fetchone() is not None)
+            return untrusted_places[0]
+
         def continued_subject(evidence, captured, elsewhere, **how):
             return self._scene_continued_subject(conn, episode_id, evidence, captured, elsewhere=elsewhere,
-                                                 same_pass=stored, gaps=recording_gaps(), **how)
+                                                 same_pass=stored, gaps=recording_gaps(), camera=camera_id,
+                                                 untrusted_places=episode_untrusted_places(), **how)
 
         def contested(item, captured, track_key, object_id):
             # A new track outranks an untracked detection of its frame, and
@@ -1781,7 +1973,7 @@ class EventStoreSceneMixin:
                 if id(other) not in rival_subjects:
                     # Judged once: each new track of the frame asks this of all the others.
                     rival_subjects[id(other)] = continued_subject(
-                        other, captured_epoch(other), subjects_in_frame(captured, other), activity=activity)
+                        other, captured_epoch(other), subjects_in_frame(captured, other), activity=activity, key=key)
                 if rival_subjects[id(other)] == object_id:
                     if track_key:
                         disputed.add(frame)
@@ -1839,6 +2031,15 @@ class EventStoreSceneMixin:
                 previous = conn.execute("select o.* from scene_observations o join scene_track_aliases a on a.object_id=o.object_id "
                                         "where a.episode_id=? and o.episode_id=a.episode_id and a.track_key=? order by o.captured_epoch desc limit 1",
                                         (episode_id,track_key)).fetchone()
+            keyless, judged = False, {}
+            if previous is not None and not _tracked(track_key) and self._scene_assignment_refusal(
+                    conn, previous["object_id"], item, captured, camera_id, track_key, judged):
+                # A refinement key groups a few sparse samples and may name two
+                # objects. A sighting its subject cannot hold is judged as if
+                # it had no key; the alias stays with the subject that holds
+                # the key's other sightings. A track is kept whole: until a
+                # repair exists, a conflict with a track is the older sighting's.
+                previous, keyless = None, True
             # The widened range lets the episode/time index seek; abs() stays exact.
             shared=conn.execute("select o.* from scene_observations o join scene_objects s on s.id=o.object_id "
                                 "where o.episode_id=? and o.captured_epoch between ? and ? "
@@ -1851,12 +2052,15 @@ class EventStoreSceneMixin:
                 shared_ids.discard(previous["object_id"])
             if len(shared_ids)==1:
                 retained=next(iter(shared_ids))
-                if previous is None or self._scene_join_subjects(conn,retained,previous["object_id"]):
+                if (self._scene_join_subjects(conn,retained,previous["object_id"]) if previous is not None
+                        else not self._scene_assignment_refusal(conn, retained, item, captured, camera_id, track_key,
+                                                                judged)):
                     previous=next(o for o in shared if o["object_id"]==retained)
             claim_since = None
             if previous is None:
-                continued = continued_subject(item, captured, subjects_in_frame(captured, item), activity=activity)
-                if continued is not None and not contested(item, captured, track_key, continued):
+                continued = continued_subject(item, captured, subjects_in_frame(captured, item), activity=activity,
+                                              key=track_key, verdicts=judged)
+                if continued is not None and not contested(item, captured, "" if keyless else track_key, continued):
                     previous = {"object_id": continued}
             elif track_key and not shared_ids:
                 claim_since = previous["captured_epoch"]

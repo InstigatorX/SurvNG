@@ -540,6 +540,9 @@ class EventStore(
         self._scene_notification_cache = OrderedDict()
         self._scene_notification_cache_lock = threading.Lock()
         self._scene_notification_cache_bytes = 0
+        # Subject joins made and refused since start, counted inside scene writes.
+        self._scene_association_counts: dict[str, int] = {}
+        self._scene_refused_pairs: set[tuple[str, str, str]] = set()
         with schema_bootstrap(self.db_path):
             self._initialize_event_database()
         with schema_bootstrap(self.jobs_db_path):
