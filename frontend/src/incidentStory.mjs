@@ -436,6 +436,19 @@ export function cropBackgroundStyle(observation, aspect = 1, padding = 0.25) {
   };
 }
 
+// A subject that continued only because ReID recognised it after a gap says
+// so quietly, so a reader can judge that join for themselves.
+export function appearanceJoinNote(object) {
+  const joins = (Array.isArray(object?.appearance_joins) ? object.appearance_joins : [])
+    .filter((join) => Number.isFinite(Number(join?.gap_seconds)));
+  if (!joins.length) return "";
+  const longest = Math.max(...joins.map((join) => Number(join.gap_seconds)));
+  const gap = `${Math.max(1, Math.round(longest))} s`;
+  return joins.length === 1
+    ? `Linked by appearance: out of view for ${gap}, then recognised as the same one`
+    : `Linked by appearance ${joins.length} times: out of view for up to ${gap}`;
+}
+
 // Find similar starts from the object's own detection: its source event and
 // its index there. A sighting card and a click on its box both need this.
 export function canFindSimilar(object) {

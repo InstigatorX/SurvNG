@@ -238,7 +238,9 @@ try {
     await page.getByRole("checkbox", { name: "Hat" }).waitFor();
     harness.refuseAttributes = true;
     harness.statuses = ["mismatch"];
-    await page.getByRole("checkbox", { name: "Hat" }).check();
+    // click(), not check(): the refusal unticks the box again, and check()
+    // fails when that happens before it has confirmed the tick.
+    await page.getByRole("checkbox", { name: "Hat" }).click();
     await page.getByText("different Smart Search model").first().waitFor();
     await page.getByRole("checkbox", { name: "Hat" }).waitFor({ state: "detached" });
     assert.equal(harness.statusReads, 2, "one load, one re-check after the refusal");
@@ -375,7 +377,8 @@ try {
     await page.getByRole("checkbox", { name: "Hat" }).uncheck();
     await page.waitForFunction((expected) => { const params = new URL(location.href).searchParams; params.delete("days"); return `?${params}` === expected; }, "?camera=gate");
     harness.failWith503 = true;
-    await page.getByRole("checkbox", { name: "Hat" }).check();
+    // click(), not check(): the failed search unticks the box again (see above).
+    await page.getByRole("checkbox", { name: "Hat" }).click();
     await page.locator(".semantic-search-error").waitFor();
     assert.equal(await page.getByRole("button", { name: "Front Gate", exact: true }).getAttribute("aria-pressed"), "true");
     assert.deepEqual(harness.errors, []);
@@ -394,7 +397,8 @@ try {
     await page.waitForFunction(() => new URL(location.href).searchParams.get("attr") === "hat");
     harness.refuseAttributes = true;
     harness.statuses = ["nohat"];
-    await page.getByRole("checkbox", { name: "Male", exact: true }).check();
+    // click(), not check(): the refusal unticks the box again (see above).
+    await page.getByRole("checkbox", { name: "Male", exact: true }).click();
     await page.waitForFunction((expected) => { const params = new URL(location.href).searchParams; params.delete("days"); return `?${params}` === expected; }, "?q=red+car");
     assert.deepEqual(requests.at(-1), { query: "red car", camera_ids: [], attributes: [], limit: 100 });
     assert.deepEqual(harness.errors, []);

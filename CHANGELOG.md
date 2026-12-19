@@ -8,6 +8,79 @@
   confident sighting replaced the snapshot box the search needs, so the button
   disappeared. Someone seen only by tracking still has no snapshot box to
   search with.
+- **Optionally show relinked objects as one.** A new tracking setting,
+  **Show relinked objects as one on the incident** (off by default), lets an
+  incident treat a person or vehicle that ReID recognised after it was out of
+  view as the same object. The object shows a small "Linked by appearance"
+  note with how long it was out of view. Position evidence still wins, and the
+  link is shown only while the earlier object was seen nowhere after it was
+  lost; it is decided each time the incident is shown.
+- **The main recording is the incident's record of what was where.** The
+  quick check on the live stream still decides alerts, but its sightings no
+  longer add duplicate subjects: one the main recording shows at that time is
+  left out of the subject list, and live sightings no longer stop a finished
+  track from gathering a subject. A live-only subject the main recording does
+  not cover stays listed. Tracking now reads only the main stream.
+- **A camera's two recordings keep the same time.** Each recording stream
+  timed its segments by when it saw them open, looking only every half
+  second, and corrected a lagging clock only once it was a second behind. A
+  camera's main and live recordings could then disagree by over a second, so
+  track boxes drawn over live-stream playback led or trailed the object. New
+  segments are now watched for every 20 ms around their expected time, and
+  each stream's clock is kept within about 0.1 s either way with the usual
+  10-second segments (within a second or two for very long segments).
+- **A finished track gathers the subjects it explains.** Sightings from
+  refinement and other passes were grouped once, as they were stored, against
+  sparse evidence, so one car could stay listed several times after tracking
+  followed it. When tracking finishes, a subject all of whose sightings lie on
+  one track, with nothing else of that label near the track in the frames
+  around them, now joins it. Live-stream sightings are left out for now: their
+  clock differs from the recording's.
+- **Recorded tracking can decode on the GPU, chosen per format.** Under
+  **Tracking & ReID**, H.264 and H.265 cameras each have a choice: software
+  (the default), GPU decode with CPU resizing (frames identical to software,
+  less CPU), or GPU decode and resizing (least CPU; pictures differ slightly
+  and the GPU is shared with object detection). **Test my system** measures
+  the options on recent recordings and suggests settings. See
+  [Tracking](docs/tracking.md#decoding-recordings-on-the-gpu).
+- **Tracking holds the database for less time.** Saving tracking progress on
+  an incident analyzed on request re-read every observation of the incident
+  once per decision, which took up to 2 seconds on a busy incident and held
+  up other writes. That lookup is now one pass, and slow progress saves are
+  spaced up to 15 seconds apart instead of 5. The **Tracks** button also
+  follows the work as each step is stored instead of waiting for its next
+  timed check.
+- **Tracks starts tracking and says when it is running.** On an incident
+  whose recording has not been tracked, **Tracks** (on the incident page and
+  in the incident overlay) was disabled. It now asks for the tracking, reads
+  **Tracking…** while that runs, and shows the tracks when they are stored.
+  Opening the incident overlay no longer starts tracking by itself: pressing
+  **Tracks** is the one way to ask, including under **Tools** in the desktop
+  incident preview. Tracks stays on when the recording starts playing.
+- **OpenCV's thread pool is bounded.** OpenCV started a worker thread per
+  core in the main process; on a 20-core host that pool used nearly half the
+  process's CPU and caused about 500,000 context switches per second for no
+  gain on small per-camera frames. The main process now uses one OpenCV
+  thread and each inference worker its own thread budget. Set
+  `OPENCV_FOR_THREADS_NUM` to choose the number yourself.
+- **Recorded tracking decodes each recording once.** Tracking reads a
+  recording in short windows, and every window decoded the file again from its
+  preceding keyframe. One decode now reads up to 12 seconds ahead within the
+  file and the following windows use those frames. Consecutive windows now
+  continue one sampling grid, so on a camera whose frame rate is not a
+  multiple of the sampling rate a sample can land on the neighbouring source
+  frame; no sample is skipped or repeated.
+- **One object is no longer listed several times in an incident.** A vehicle
+  or person that passes behind cover for a few seconds is now kept as one
+  subject when it comes out where its own movement would have taken it, and
+  detections too faint to track join the subject they belong to, including
+  the first glimpses before tracking began. A parked vehicle or a person
+  standing still stays one subject when its track is lost and found again or
+  a later trigger of the same incident sees it, once the new sighting has
+  stayed put for a moment; someone walking off from where another stood
+  stays a separate subject. Something that was moving and stayed hidden for
+  more than 5 seconds still comes back as a new subject. Incidents already stored are not regrouped; one still receiving
+  evidence follows the new rules from then on.
 - **One Trail on the incident page.** **Cross camera**, **Matches** and
   **Evidence images** are now a single **Trail** section in time order:
   sightings that may be the same subject before the incident, the incident's

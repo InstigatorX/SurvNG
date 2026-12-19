@@ -156,19 +156,32 @@ class DecodePlan:
     backend: str
     input_args: tuple[str, ...] = ()
     download_filter: str = ""
+    # Whether ``download_filter`` also resizes to the requested scale.
+    scales: bool = False
+
+
+# Software pixel formats a GPU decode downloaded as NV12 reproduces exactly:
+# 8-bit 4:2:0, limited or full range. NV12 to these is a lossless repacking.
+GPU_DECODE_SOFTWARE_FORMATS = frozenset({"yuv420p", "yuvj420p"})
 
 
 def recorded_decode_plans(
     hardware_acceleration: str | None,
     *,
     scale: tuple[int, int] | None = None,
+    hardware_scaling: bool = True,
+    software_format: str = "yuv420p",
 ) -> tuple[DecodePlan, ...]:
     """Ordered attempts for one recorded decode; software is always last.
 
     Recorded decode stays software unless ``qsv`` or ``vaapi`` is explicit.
     With ``scale`` the GPU also resizes, and explicit QSV runs through VAAPI:
     scale_qsv re-times frames onto a 1/fps time base, which would break exact
-    source-PTS frame references.
+    source-PTS frame references. Without ``hardware_scaling`` the GPU only
+    decodes: frames are downloaded and converted to ``software_format``, the
+    pixel format software decode produces (``yuvj420p`` for full-range
+    video, so its range is kept), and resized on the CPU, so the pixels match
+    software exactly. Only 8-bit 4:2:0 sources can be matched this way.
     """
     plans: list[DecodePlan] = []
     if scale is None:
@@ -181,14 +194,20 @@ def recorded_decode_plans(
             ))
     elif qsv_enabled(hardware_acceleration) or vaapi_enabled(hardware_acceleration):
         width, height = scale
-        plans.append(DecodePlan(
-            "vaapi",
-            (
-                "-vaapi_device", dri_render_device(),
-                "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi",
-            ),
-            f"scale_vaapi=w={width}:h={height}:format=nv12,hwdownload,format=nv12",
-        ))
+        vaapi = (
+            "-vaapi_device", dri_render_device(),
+            "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi",
+        )
+        if hardware_scaling:
+            plans.append(DecodePlan(
+                "vaapi", vaapi,
+                f"scale_vaapi=w={width}:h={height}:format=nv12,hwdownload,format=nv12",
+                scales=True,
+            ))
+        else:
+            if software_format not in GPU_DECODE_SOFTWARE_FORMATS:
+                raise ValueError(f"GPU decode cannot match software for {software_format} video")
+            plans.append(DecodePlan("vaapi-decode", vaapi, f"hwdownload,format=nv12,format={software_format}"))
     plans.append(DecodePlan("cpu"))
     return tuple(plans)
 

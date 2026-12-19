@@ -99,6 +99,11 @@ class ObjectTrackingLifecycle:
     def sample_fps(self) -> float:
         return float(self._session.config.sample_fps)
 
+    def recorded_decode(self) -> dict[str, str]:
+        config = self._session.config
+        return {"h264": str(getattr(config, "recorded_decode_h264", "software")),
+                "hevc": str(getattr(config, "recorded_decode_hevc", "software"))}
+
     def status(self) -> dict[str, object]:
         return self._session.status()
 
