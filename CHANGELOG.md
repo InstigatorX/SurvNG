@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Nightly database cleanup no longer holds up incidents.** It deleted in
+  fixed batches that could hold the database writer for over 1.5 seconds,
+  13 times in one run, delaying incidents arriving meanwhile. Batches now
+  shrink while they hold the writer longer than 250 ms and grow back when
+  quick, and the cleanup waits after each batch as long as it held the
+  writer, up to half a second.
 - **HomeKit runs on Node.js 24 or 26.** It previously needed exactly 24.
   Servers and encoders already on 24 keep working. A new native install and
   a new encoder get Node.js 26. The setting is now named **Node.js
