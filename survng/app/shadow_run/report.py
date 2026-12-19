@@ -272,6 +272,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         f" {r['movement']['unrecorded_by_camera'] or ''}.".replace(" .", "."),
         f"- Would-be sounds by camera: {r['would_be_sounds']['by_camera']}.",
         f"- Busiest camera-hour: {r['busiest_camera_hour']}.",
+        f"- Looks where a weak-only kind was ignored inside an open stretch: "
+        f"{int((r['ledger'].get('weak_ignored') or {}).get('count') or 0)} (a faint real subject no longer extends "
+        "or joins an incident; this measures how often that happened).",
         "",
     ]
     if r["could_not_look"]:
@@ -337,6 +340,7 @@ def summary(report: dict[str, Any] | None) -> dict[str, Any]:
         "departures_reappeared": int(report.get("departures_reappeared", 0)),
         "would_be_sounds": int(report["would_be_sounds"]["total"]),
         "would_be_ai_calls": int(report["would_be_ai_calls"]),
+        "weak_ignored": int((report["ledger"].get("weak_ignored") or {}).get("count") or 0),
         "real_incidents": int(c["real_incidents"]) if c.get("available") else None,
         "real_incidents_missed": int(c["real_incidents_missed_by_shadow"]) if c.get("available") else None,
     }

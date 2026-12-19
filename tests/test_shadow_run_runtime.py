@@ -419,6 +419,19 @@ def test_today_digest_says_when_it_was_built_and_refreshes_after_a_change(tmp_pa
     assert not runtime._today_due(31.0)
 
 
+def test_weak_only_kinds_ignored_inside_open_stretches_are_counted_for_the_report(tmp_path):
+    runtime = ShadowRuntime(_manager(tmp_path, _Detector([])))
+    runtime.engine.counters["looks_weak_ignored"] += 7
+    runtime._flush()
+    runtime.engine.counters["looks_weak_ignored"] += 2
+    runtime._flush()
+    assert runtime.ledger.totals()["weak_ignored"]["count"] == 9
+    report = build_report(runtime.store, date.today(), ShadowSettings())
+    assert report["ledger"]["weak_ignored"]["count"] == 9
+    assert summary(report)["weak_ignored"] == 9
+    assert "weak-only kind was ignored inside an open stretch: 9" in render_markdown(report)
+
+
 def test_untrusted_geometry_on_a_zoned_camera_is_flagged_not_zoned(tmp_path):
     camera = CameraConfig(
         id="door", name="Door", stream_url="rtsp://example.invalid/main",
