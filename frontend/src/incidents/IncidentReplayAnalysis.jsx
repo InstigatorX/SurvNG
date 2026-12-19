@@ -1,6 +1,6 @@
 import React from "react";
 import { Activity, Layers, ListTree, Play } from "lucide-react";
-import { replayModeAvailability, trackingCoverageLabel } from "../objectTrackReplay.mjs";
+import { replayModeAvailability, trackingCoverageLabel, tracksControlState } from "../objectTrackReplay.mjs";
 import { formatTimeOnly } from "../shared/format.js";
 import { formatDepthMeters } from "../shared/evidence.jsx";
 
@@ -14,12 +14,21 @@ const MODES = [
 // How a recording replay is drawn: plain, with stored tracks, or with
 // detection (and depth) run on the frames as they play. Choosing a mode
 // requests no incident analysis; AI and Depth run only while the recording plays.
-export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depthLayer = "both", depthConfigured = false, onAnalysisModeChange, onDepthLayerChange }) {
-  const availability = replayModeAvailability(tracking, depthConfigured);
+// Tracks asks for tracking where it has not run (``onStartTracking``) and shows
+// that it is running; ``analysis`` is the incident's analysis status.
+export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depthLayer = "both", depthConfigured = false, analysis = null, cameraId = null, onStartTracking = null, onAnalysisModeChange, onDepthLayerChange }) {
+  const availability = replayModeAvailability(tracking, depthConfigured, onStartTracking ? analysis : null, cameraId);
+  const tracks = tracksControlState(tracking, onStartTracking ? analysis : null, cameraId);
+  const trackingBusy = tracks.running || tracking?.state === "active";
+  function choose(mode) {
+    if (mode === "tracks" && !tracks.stored && tracks.startable) onStartTracking?.();
+    onAnalysisModeChange?.(mode);
+  }
   return <>
     <div className="incident-analysis-modes" role="group" aria-label="Replay analysis mode">
       {MODES.map(({ mode, label, Icon, title }) => <button key={mode} type="button" className={analysisMode === mode ? "active" : ""} aria-pressed={analysisMode === mode}
-        aria-label={label} onClick={() => onAnalysisModeChange?.(mode)} disabled={!availability[mode].enabled} title={availability[mode].reason || title}><Icon size={14} aria-hidden="true" /><span>{label}</span></button>)}
+        aria-label={mode === "tracks" && trackingBusy ? "Tracks, tracking in progress" : label} aria-busy={mode === "tracks" && trackingBusy ? true : undefined}
+        onClick={() => choose(mode)} disabled={!availability[mode].enabled} title={availability[mode].reason || title}><Icon size={14} aria-hidden="true" /><span>{mode === "tracks" && trackingBusy ? "Tracking…" : label}</span></button>)}
     </div>
     {analysisMode === "depth" ? (
       <div className="incident-depth-layers" role="group" aria-label="Depth overlay layers">
@@ -31,17 +40,20 @@ export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depth
   </>;
 }
 
-export function ReplayAnalysisStats({ tracking, analysisMode, analysisStats, timeZone }) {
+export function ReplayAnalysisStats({ tracking, analysisMode, analysisStats, timeZone, analysis = null, cameraId = null }) {
+  const waiting = analysisMode === "tracks" && !tracking && tracksControlState(tracking, analysis, cameraId).running;
   const objectTracks = tracking?.tracks || [];
   const trackingWindowSeconds = Number(tracking?.window_end_epoch) - Number(tracking?.window_start_epoch);
   const analyzedSeconds = tracking?.analyzed_through
     ? Date.parse(tracking.analyzed_through) / 1000 - Number(tracking.window_start_epoch) : 0;
   return <>
+    {waiting ? <><progress className="incident-tracking-progress" aria-label="Tracking in progress" />
+      <small role="status">{analysis.status === "queued" ? "Tracking is waiting to start" : "Tracking this recording"} · tracks appear here when ready</small></> : null}
     {analysisMode === "tracks" && trackingWindowSeconds > 0 ? <progress
       className="incident-tracking-progress" aria-label="Tracking analysis coverage"
       max={trackingWindowSeconds} value={Math.max(0, Math.min(trackingWindowSeconds, analyzedSeconds))}
     /> : null}
-    {analysisMode === "tracks" ? <small>{trackingCoverageLabel(tracking)}{tracking?.analyzed_through ? ` · analyzed through ${formatTimeOnly(tracking.analyzed_through, timeZone)}` : ""} · {objectTracks.length} stored track{objectTracks.length === 1 ? "" : "s"} · {Number(tracking?.sample_fps || 0) || "?"} FPS</small> : null}
+    {analysisMode === "tracks" && !waiting ? <small>{trackingCoverageLabel(tracking)}{tracking?.analyzed_through ? ` · analyzed through ${formatTimeOnly(tracking.analyzed_through, timeZone)}` : ""} · {objectTracks.length} stored track{objectTracks.length === 1 ? "" : "s"} · {Number(tracking?.sample_fps || 0) || "?"} FPS</small> : null}
     {analysisMode === "ai" && analysisStats ? <small className={analysisStats.error ? "analysis-error" : ""}>{analysisStats.error || `${analysisStats.inferenceMs ?? "--"} ms · ${analysisStats.objects ?? 0} current objects`}</small> : null}
     {analysisMode === "depth" && analysisStats ? (
       <small className={analysisStats.error || analysisStats.depthError ? "analysis-error" : ""}>

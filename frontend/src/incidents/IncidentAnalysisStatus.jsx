@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check } from "lucide-react";
 import { fetch } from "../shared/api.js";
+import { useAppEvents } from "../shared/events.js";
 import { analysisLabel, createAnalysisRequester, createIncidentAnalysisViewer } from "../incidentAnalysis.mjs";
 import "./incident-analysis.css";
 
@@ -15,6 +16,16 @@ export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail,
   const stateHandler = useRef(onState);
   stateHandler.current = onState;
   useEffect(() => { stateHandler.current?.(state); }, [state]);
+  // Requested analysis announces each step it stores: read the status then,
+  // not at the next timed poll, so the page follows the work as it finishes.
+  const working = !state?.error && (state?.status === "queued" || state?.status === "running");
+  useAppEvents(({ type, data }) => {
+    if (type !== "incident" || data?.reason !== "on_demand_analysis") return;
+    // Another incident's work on a camera this one has no view of is not ours.
+    const cameras = (state?.episodes || []).map((episode) => episode.camera_id);
+    if (data.camera_id && cameras.length && !cameras.includes(data.camera_id)) return;
+    void viewer.current?.poll({ force: true });
+  }, Boolean(incidentId) && working, ["incident"]);
   useEffect(() => {
     if (!controlRef) return undefined;
     controlRef.current = { startUnanalyzed: () => viewer.current?.startUnanalyzed() ?? null };

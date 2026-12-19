@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   analysisChips, cardIdentities, coverageChips, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
-  layoutStoryLane, nearestObservation, objectKind, boxFindsSimilar, canFindSimilar, incidentAssistantContext, snapshotDownloadEvent, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
+  layoutStoryLane, nearestObservation, objectKind, boxFindsSimilar, canFindSimilar, appearanceJoinNote, incidentAssistantContext, snapshotDownloadEvent, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
 } from "../src/incidentStory.mjs";
 import { BASE, CAMERAS, queueFor, storyIncident } from "./fixtures/incident-story.mjs";
 
@@ -172,6 +172,13 @@ assert.equal(boxFindsSimilar(byLabel.dog), false, "an uncertain sighting's box o
 assert.equal(canFindSimilar({ ...byLabel.car, source_event_id: null }), false);
 assert.equal(canFindSimilar({ ...byLabel.car, object_index: undefined }), false);
 assert.equal(canFindSimilar(null), false);
+
+// A ReID-only join is noted quietly on the object; none, no note.
+assert.equal(appearanceJoinNote(byLabel.person), "");
+assert.equal(appearanceJoinNote({ appearance_joins: [{ gap_seconds: 12.4, similarity: 0.81 }] }),
+  "Linked by appearance: out of view for 12 s, then recognised as the same one");
+assert.equal(appearanceJoinNote({ appearance_joins: [{ gap_seconds: 6.2 }, { gap_seconds: 31.0 }] }),
+  "Linked by appearance 2 times: out of view for up to 31 s");
 
 // The snapshot download is the representative event's saved snapshot, only when there is one.
 assert.equal(snapshotDownloadEvent(incident), null, "no saved snapshot, nothing to download");

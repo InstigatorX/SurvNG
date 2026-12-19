@@ -169,7 +169,9 @@ class SparseIdentityTrackerTest(unittest.TestCase):
             lost_timeout_seconds=0.5,
             reid_spatial_gate_ratio=3.0,
         )
-        tracker.update([detection((10, 10, 40, 80), embedding=emb)], 10.0, confirm_new=True)
+        first = tracker.update([detection((10, 10, 40, 80), embedding=emb)], 10.0, confirm_new=True)
+        # A track that was never relinked carries no reason.
+        self.assertNotIn("entity_relink", first[0])
         tracker.update([], 11.0)
         self.assertIn(1, tracker._completed)
         result = tracker.update(
@@ -179,6 +181,12 @@ class SparseIdentityTrackerTest(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertNotEqual(result[0]["track_id"], 1)
         self.assertEqual(result[0]["entity_id"], 1)
+        relink = result[0]["entity_relink"]
+        self.assertEqual((relink["source_track_id"], relink["entity_id"]), (1, 1))
+        self.assertAlmostEqual(relink["gap_seconds"], 2.5)
+        self.assertGreater(relink["similarity"], 0.9)
+        # The relinked tracklet keeps its reason on every later sample.
+        self.assertEqual(tracker.update([detection((12, 12, 42, 82), embedding=emb)], 12.8)[0]["entity_relink"], relink)
 
     def test_geometry_keeps_ambiguous_match_when_reid_disabled(self) -> None:
         tracker = SparseIdentityObjectTracker(

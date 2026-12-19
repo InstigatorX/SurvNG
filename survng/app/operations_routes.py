@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .database_health import retention_summary
+from .decode_benchmark import DecodeBenchmark, recent_main_recordings
 from .manager import AppManager
 from .product_update import ProductUpdateService
 from .storage_maintenance import (
@@ -52,6 +53,7 @@ class OperationsRouteDependencies:
     storage_maintenance: StorageMaintenanceRunner
     request_server_restart: Callable[[], dict[str, Any]]
     product_update: ProductUpdateService
+    decode_benchmark: DecodeBenchmark | None = None
 
 
 def create_operations_router(deps: OperationsRouteDependencies) -> APIRouter:
@@ -150,6 +152,30 @@ def create_operations_router(deps: OperationsRouteDependencies) -> APIRouter:
     def restart_server() -> dict[str, Any]:
         try:
             return deps.request_server_restart()
+        except RuntimeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @router.get("/api/system/decode-test")
+    def decode_test_status() -> dict[str, Any]:
+        if deps.decode_benchmark is None:
+            raise HTTPException(status_code=404, detail="decode test unavailable")
+        return deps.decode_benchmark.status()
+
+    @router.post("/api/system/decode-test", status_code=202)
+    def start_decode_test() -> dict[str, Any]:
+        if deps.decode_benchmark is None:
+            raise HTTPException(status_code=404, detail="decode test unavailable")
+        with deps.manager_lock:
+            manager = deps.get_manager()
+            ffmpeg_path = manager.config.ffmpeg_path
+            sample_fps = float(manager.config.detector.tracking.sample_fps)
+            workers = dict(manager.workers)
+        try:
+            # The recording index is read on the test's own thread, not this request's.
+            return deps.decode_benchmark.start(
+                ffmpeg_path=ffmpeg_path, sample_fps=sample_fps,
+                recordings=lambda: recent_main_recordings(workers),
+            )
         except RuntimeError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 

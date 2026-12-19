@@ -6,7 +6,7 @@ import { recordingPreviewUrl } from "../shared/mediaUrls.js";
 import { IncidentObjectIcon } from "../shared/evidence.jsx";
 import { sceneEstablishmentText, sceneObjectDetection } from "../incidentScene.mjs";
 import {
-  analysisChips, canFindSimilar, coverageChips, cropBackgroundStyle, epochOf, objectBestObservation, objectName, objectPath,
+  analysisChips, appearanceJoinNote, canFindSimilar, coverageChips, cropBackgroundStyle, epochOf, objectBestObservation, objectName, objectPath,
   objectSummary, observationSnapshotUrl,
 } from "../incidentStory.mjs";
 import { SlidingPanel } from "./IncidentSections.jsx";
@@ -73,7 +73,7 @@ export function ObjectCards({ objects, selectedId, cameraName, timeZone, identit
   </div>;
 }
 
-export function ObservedObjectsPanel({ children, incident, detections, cameraName, hidden = false, onAnalysisDetail = null }) {
+export function ObservedObjectsPanel({ children, incident, detections, cameraName, hidden = false, onAnalysisDetail = null, onAnalysis = null }) {
   const establishment = sceneEstablishmentText(incident?.establishment);
   const reviewable = establishment && establishment.status !== "established";
   // The analysis status says what each view is doing; the stored coverage is
@@ -105,6 +105,13 @@ export function ObservedObjectsPanel({ children, incident, detections, cameraNam
       setStarting(false);
     }
   }
+  // The replay's Tracks control starts the same request and shows its status.
+  const startRef = useRef(startAnalysis);
+  startRef.current = startAnalysis;
+  const reportRef = useRef(onAnalysis);
+  reportRef.current = onAnalysis;
+  useEffect(() => { reportRef.current?.({ state: analysis, start: () => startRef.current() }); }, [analysis]);
+  useEffect(() => () => { reportRef.current?.(null); }, []);
   // Once the row has been drawn again: back to a button that is still there,
   // or to the row. The answer reaches the chips a moment after the request
   // ends and can remove the button just focused, so this holds for a short
@@ -177,6 +184,7 @@ export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCor
         {step.note ? <p className="story-step-note">{step.note}</p> : null}
       </li>)}
     </ol> : null}
+    {appearanceJoinNote(object) ? <p className="story-muted small" title="Tracking lost this one and started a new ID. ReID judged the new ID to look the same, so this incident shows them as one. Correcting this object shows the two parts separately again.">{appearanceJoinNote(object)}</p> : null}
     {similar ? <VisualSimilarIncidents active anchorEventId={Number(object.source_event_id)} objectIndex={object.object_index} objectLabel={object.label}
       trackId={objectBestObservation(object)?.track_id ?? null} anchorAt={object.first_seen_at || objectBestObservation(object)?.captured_at || null}
       cameraNameById={{ get: cameraName }} timeZone={timeZone}
