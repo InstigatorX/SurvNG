@@ -11,6 +11,9 @@
   best cover selection moved to **Object Detection**, and appearance
   fingerprints for untracked incidents moved to **Smart Search**. No setting
   changed what it does or its name in the configuration.
+- **Queued face name syncs are noticed right after boot.** The face capture
+  pass skipped its first check for queued name syncs when the machine had been
+  up for less than a minute.
 - **Optionally show relinked objects as one.** A new tracking setting,
   **Show relinked objects as one on the incident** (off by default), lets an
   incident treat a person or vehicle that ReID recognised after it was out of
