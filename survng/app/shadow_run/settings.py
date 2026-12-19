@@ -1,0 +1,166 @@
+"""Every shadow-run threshold in one place.
+
+All numbers are PROPOSED unless the comment says "measured". The shadow week
+exists to tune them. Each daily report records the values in force, so a
+report can always be read against the rules that produced it.
+
+Times are seconds. Confidences are detector scores in 0..1. Boxes are
+normalised to the analysed frame (0..1), so a threshold means the same on a
+640 px ring frame and on a full sub-stream frame.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, fields, replace
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ShadowSettings:
+    # --- Look schedule (one trigger on a camera with no open stretch) -------
+    # Ring frames before the trigger (taken from the 2 fps / 640 px ring).
+    ring_offsets_s: tuple[float, ...] = (-2.0, -1.0)
+    # Live frames after the trigger.
+    live_offsets_s: tuple[float, ...] = (0.0, 0.5, 1.0, 3.0, 5.0, 8.0)
+    # Offsets a later trigger adds while a window is already running.
+    extend_offsets_s: tuple[float, ...] = (3.0, 5.0, 8.0)
+    # Outside an open stretch a chattering camera gets at most one extra look
+    # per this many seconds.
+    chatter_spacing_s: float = 2.0
+    # A ring frame further than this from the planned time is not used.
+    ring_max_delta_s: float = 0.6
+    # Extra pass on a crop of the motion box when a look found no kind.
+    crop_repeat_max: int = 4
+    crop_margin: float = 0.15
+    # A motion analysis result older than this is not "the latest" for a look.
+    motion_max_age_s: float = 1.5
+
+    # --- Admission and cost --------------------------------------------------
+    # A look not admitted to the detector within this time is shed.
+    admission_budget_s: float = 3.0
+    # A look whose frame is older than this when its result arrives is late.
+    late_after_s: float = 3.0
+    # Measured: about 28 ms per detector pass on the reference GPU.
+    gpu_pass_ms_measured: float = 28.0
+    # CPU fallback limits.
+    cpu_window_max_passes: int = 5
+    cpu_watch_interval_s: float = 4.0
+
+    # --- Kinds and presence --------------------------------------------------
+    person_labels: tuple[str, ...] = ("person",)
+    vehicle_labels: tuple[str, ...] = ("car", "truck", "bus")
+    animal_labels: tuple[str, ...] = (
+        "dog", "cat", "bird", "horse", "sheep", "cow", "bear", "deer", "fox", "animal",
+    )
+    merge_iou: float = 0.8
+    floor_confidence: float = 0.25
+    strong_confidence: float = 0.45
+    presence_pair_window_s: float = 10.0
+
+    # --- Stretch -------------------------------------------------------------
+    open_window_looks: int = 5
+    open_strong_min_looks: int = 2
+    open_strong_min_gap_s: float = 0.4
+    open_weak_min_looks: int = 3
+    open_touch_min_looks: int = 4
+    open_touch_min_span_s: float = 5.0
+    watch_fast_interval_s: float = 1.0
+    watch_fast_for_s: float = 20.0
+    watch_slow_interval_s: float = 2.0
+    close_quiet_s: float = 30.0
+    stretch_max_s: float = 600.0
+    follow_on_max_s: float = 1800.0
+    # Looked-time credit: one counted look covers at most this much time.
+    looked_credit_cap_s: float = 4.0
+
+    # --- Movement ------------------------------------------------------------
+    movement_min_motion_looks: int = 2
+    movement_watch_s: float = 60.0
+    movement_rows_per_camera_hour: int = 6
+
+    # --- Incident (grouping) -------------------------------------------------
+    join_after_open_s: float = 30.0
+    join_after_ceased_s: float = 60.0
+    incident_join_age_s: float = 600.0
+    incident_max_stretches: int = 8
+
+    # --- Spots ---------------------------------------------------------------
+    spots_max: int = 16
+    spots_provisional_max: int = 4
+    spot_match_iou: float = 0.5
+    spot_match_containment: float = 0.8
+    spot_match_area_ratio: float = 0.5
+    spot_loose_iou: float = 0.3
+    spot_loose_containment: float = 0.6
+    light_switch_loose_s: float = 10.0
+    vehicle_standing_after_s: float = 300.0
+    provisional_drop_unmatched_s: float = 60.0
+    standing_forget_unseen_s: float = 7200.0
+    person_staying_after_s: float = 1800.0
+    animal_staying_after_s: float = 300.0
+    staying_forget_unseen_s: float = 300.0
+    departure_unseen_s: float = 30.0
+    # A box touches a spot when IoU with it is above this.
+    touch_iou: float = 0.05
+
+    # --- Would-be sounds -----------------------------------------------------
+    sound_absent_s: float = 300.0
+    staying_present_for_s: float = 30.0
+    doorbell_copy_s: float = 2.0
+    doorbell_cooldown_s: float = 30.0
+    doorbell_max_presses: int = 5
+    doorbell_rate_window_s: float = 300.0
+    sound_spacing_s: float = 10.0
+
+    # --- Could-not-look gaps -------------------------------------------------
+    gap_stale_after_s: float = 10.0
+    detector_busy_after_s: float = 10.0
+
+    # --- Would-be AI calls ---------------------------------------------------
+    follow_on_describe_every_s: float = 7200.0
+
+    # --- Recall comparison ---------------------------------------------------
+    recall_slack_s: float = 10.0
+    # Optional audit: re-check 1 in N rejected look windows.
+    audit_one_in: int = 20
+
+    # --- Ledger and storage --------------------------------------------------
+    ledger_flush_s: float = 60.0
+    store_keep_days: int = 30
+
+    extra: dict[str, Any] = field(default_factory=dict, compare=False)
+
+    def kind_of(self, label: str) -> str | None:
+        name = str(label or "").strip().lower()
+        if name in self.person_labels:
+            return "person"
+        if name in self.vehicle_labels:
+            return "vehicle"
+        if name in self.animal_labels:
+            return "animal"
+        return None
+
+    def staying_after_s(self, kind: str) -> float:
+        return self.animal_staying_after_s if kind == "animal" else self.person_staying_after_s
+
+    def as_record(self) -> dict[str, Any]:
+        """The values in force, for a report or a replay header."""
+        record = asdict(self)
+        record.pop("extra", None)
+        return record
+
+    @classmethod
+    def from_record(cls, record: dict[str, Any] | None) -> "ShadowSettings":
+        """Build settings from a (partial) record; unknown keys are ignored."""
+        if not record:
+            return cls()
+        names = {item.name for item in fields(cls)} - {"extra"}
+        values: dict[str, Any] = {}
+        for key, value in record.items():
+            if key not in names:
+                continue
+            values[key] = tuple(value) if isinstance(value, list) else value
+        return replace(cls(), **values)
+
+
+DEFAULT_SETTINGS = ShadowSettings()
