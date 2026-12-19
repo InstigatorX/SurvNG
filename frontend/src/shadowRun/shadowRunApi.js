@@ -1,5 +1,6 @@
 import { appUrl, fetch } from "../shared/api.js";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
+import { loadTodayCards } from "./todayCards.mjs";
 
 /** A JSON call to the shadow run API. Errors carry ``off``, ``forbidden`` or ``notRunning``. */
 export async function shadowCall(path, { method = "GET", body, signal } = {}) {
@@ -27,17 +28,7 @@ export function pictureUrl(pictureId) {
   return appUrl(`/api/shadow-run/pictures/${encodeURIComponent(pictureId)}`);
 }
 
-/** Today's incident cards for a day, from the existing incident search API. */
-export async function todayCards(day, timeZone, signal) {
-  const cards = new Map();
-  for (let page = 0; page < 5; page += 1) {
-    const params = new URLSearchParams({ day, compact: "true", limit: "100", offset: String(page * 100) });
-    if (timeZone) params.set("time_zone", timeZone);
-    const response = await fetch(`/api/incidents/search?${params}`, { signal });
-    if (!response.ok) break;
-    const payload = await response.json().catch(() => ({}));
-    for (const item of payload.items || []) cards.set(item.id || item.incident_id, item);
-    if ((payload.items || []).length < 100) break;
-  }
-  return cards;
+/** Today's incident cards for a day: ``{cards, error}`` (see todayCards.mjs). */
+export function todayCards(day, timeZone, signal) {
+  return loadTodayCards(fetch, day, timeZone, signal);
 }

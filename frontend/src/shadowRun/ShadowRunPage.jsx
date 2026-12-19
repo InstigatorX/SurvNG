@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BellRing, CircleAlert, FlaskConical, Play, RefreshCw, Smartphone } from "lucide-react";
-import { appUrl, mediaUrl, recordingsHref } from "../shared/api.js";
+import { appUrl, recordingsHref } from "../shared/api.js";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import {
   AGREEMENT,
@@ -28,6 +28,7 @@ import {
   todayIso,
 } from "../shadowRunView.mjs";
 import { pictureUrl, shadowCall, todayCards } from "./shadowRunApi.js";
+import { todayCardPicture, todayCardTitle } from "./todayCards.mjs";
 import "./shadowRun.css";
 
 const LANE_HEIGHT = 58;
@@ -184,13 +185,14 @@ function DayLanes({ day, pairs, zoomHour, timeZone, onSelectIncident }) {
   );
 }
 
-function TodayCard({ id, side, card, timeZone, cameraNames = {} }) {
-  const title = card?.ai_title || "Incident";
+function TodayCard({ id, side, card, timeZone, cameraNames = {}, cardsState = "ready" }) {
+  const picture = todayCardPicture(card);
   return (
     <article className="shadow-run-card today">
       <header><span className="shadow-run-side">Today</span><a href={appUrl(`/incidents/${encodeURIComponent(id)}`)}>Open in Incidents</a></header>
-      {card?.snapshot_url ? <img src={mediaUrl(card.snapshot_url)} alt="" loading="lazy" /> : null}
-      <strong>{title}</strong>
+      {picture ? <img src={picture} alt="" loading="lazy" />
+        : <div className="shadow-run-noimage">{cardsState === "loading" ? "loading…" : cardsState === "error" ? "picture not loaded" : "no picture"}</div>}
+      <strong>{todayCardTitle(card)}</strong>
       <span>{(side.cameras || []).map((camera) => cameraNames[camera] || camera).join(", ")} · {clockText(side.start, timeZone)} · {durationText(side.end - side.start)}</span>
     </article>
   );
@@ -224,7 +226,7 @@ function VerdictBar({ pair, onVerdict }) {
   );
 }
 
-function PairList({ pairs, cameras, cards, timeZone, selectedKey, onSelect, onVerdict }) {
+function PairList({ pairs, cameras, cards, cardsState, timeZone, selectedKey, onSelect, onVerdict }) {
   const [filters, setFilters] = useState({ kind: "all", camera: "", verdict: "any" });
   const shown = filterPairs(pairs, filters);
   return (
@@ -252,7 +254,7 @@ function PairList({ pairs, cameras, cards, timeZone, selectedKey, onSelect, onVe
             <span className="muted">{clockText(pair.start, timeZone)} · {pair.cameras.map((id) => cameras.find((c) => c.id === id)?.name || id).join(", ")}</span>
           </button>
           <div className="shadow-run-pair-sides">
-            <div>{pair.today.length ? pair.today.map((side) => <TodayCard key={side.id} id={side.id} side={side} card={cards.get(side.id)} timeZone={timeZone} cameraNames={Object.fromEntries(cameras.map((c) => [c.id, c.name]))} />) : <p className="muted">Today's system made no incident.</p>}</div>
+            <div>{pair.today.length ? pair.today.map((side) => <TodayCard key={side.id} id={side.id} side={side} card={cards.get(side.id)} timeZone={timeZone} cameraNames={Object.fromEntries(cameras.map((c) => [c.id, c.name]))} cardsState={cardsState} />) : <p className="muted">Today's system made no incident.</p>}</div>
             <div>{pair.shadow.length ? pair.shadow.map((side) => <ShadowCard key={side.id} side={side} timeZone={timeZone} />) : <p className="muted">The shadow run made no incident.</p>}</div>
           </div>
           <VerdictBar pair={pair} onVerdict={onVerdict} />
@@ -301,7 +303,7 @@ function StretchExplained({ stretchId, timeZone, cameraNames = {} }) {
   );
 }
 
-function PairExplained({ pair, cards, timeZone, focusStretch, cameraNames }) {
+function PairExplained({ pair, cards, cardsState, timeZone, focusStretch, cameraNames }) {
   const [incidents, setIncidents] = useState({});
   const [errors, setErrors] = useState({});
   useEffect(() => {
@@ -321,7 +323,7 @@ function PairExplained({ pair, cards, timeZone, focusStretch, cameraNames }) {
       <div className="shadow-run-explained-columns">
         <div>
           <h4>Today's system</h4>
-          {pair.today.length ? pair.today.map((side) => <TodayCard key={side.id} id={side.id} side={side} card={cards.get(side.id)} timeZone={timeZone} cameraNames={cameraNames} />) : <p className="muted">No incident.</p>}
+          {pair.today.length ? pair.today.map((side) => <TodayCard key={side.id} id={side.id} side={side} card={cards.get(side.id)} timeZone={timeZone} cameraNames={cameraNames} cardsState={cardsState} />) : <p className="muted">No incident.</p>}
         </div>
         <div>
           <h4>Shadow run</h4>
@@ -353,6 +355,7 @@ export function ShadowRunPage({ timeZone }) {
   const [live, setLive] = useState(null);
   const [liveError, setLiveError] = useState("");
   const [cards, setCards] = useState(new Map());
+  const [cardsState, setCardsState] = useState({ status: "loading", error: "" });
   const [selectedKey, setSelectedKey] = useState("");
   const [focusStretch, setFocusStretch] = useState("");
 
@@ -371,7 +374,14 @@ export function ShadowRunPage({ timeZone }) {
       ]);
       if (signal.aborted) return;
       setState({ day: dayBody, pairs: pairBody.pairs, thresholds: pairBody.thresholds });
-      todayCards(day, timeZone, signal).then(setCards).catch(() => {});
+      setCardsState({ status: "loading", error: "" });
+      todayCards(day, timeZone, signal)
+        .then(({ cards: found, error }) => {
+          if (signal.aborted) return;
+          setCards(found);
+          setCardsState({ status: error ? "error" : "ready", error });
+        })
+        .catch(() => {});  // aborted by a newer load
     } catch (error) {
       if (signal.aborted) return;
       setState((current) => (current.day && !error.off && !error.forbidden
@@ -456,10 +466,11 @@ export function ShadowRunPage({ timeZone }) {
             <DayLanes day={dayBody} pairs={pairs} zoomHour={zoomHour} timeZone={timeZone} onSelectIncident={selectIncident} />
           )}
           <h3 className="shadow-run-section-title">The differences</h3>
-          <PairList pairs={pairs} cameras={dayBody.cameras} cards={cards} timeZone={timeZone} selectedKey={selectedKey}
+          {cardsState.error ? <p className="muted shadow-run-cards-error" role="status">{cardsState.error} Times and cameras still come from the comparison.</p> : null}
+          <PairList pairs={pairs} cameras={dayBody.cameras} cards={cards} cardsState={cardsState.status} timeZone={timeZone} selectedKey={selectedKey}
             onSelect={(key) => { setSelectedKey(key === selectedKey ? "" : key); setFocusStretch(""); }} onVerdict={setVerdict} />
           <div id="shadow-run-explained">
-            {selected ? <PairExplained pair={selected} cards={cards} timeZone={timeZone} focusStretch={focusStretch}
+            {selected ? <PairExplained pair={selected} cards={cards} cardsState={cardsState.status} timeZone={timeZone} focusStretch={focusStretch}
               cameraNames={Object.fromEntries(dayBody.cameras.map((camera) => [camera.id, camera.name]))} /> : <p className="muted">Choose a pair (or a bar above) to see it explained.</p>}
           </div>
           {state.thresholds ? <p className="muted shadow-run-footnote">Pairs share a camera and overlapping time (±{state.thresholds.pair_slack_s} s). "Different shape" means split, merged, or one side at least {state.thresholds.pair_duration_ratio}× as long and {state.thresholds.pair_duration_min_diff_s} s longer.</p> : null}
