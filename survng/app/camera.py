@@ -71,6 +71,10 @@ SPATIAL_ALIGNMENT_REQUIRED_STABLE_SAMPLES = 3
 SPATIAL_ALIGNMENT_FAILURE_LIMIT = 3
 SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS = 3.0
 SPATIAL_ALIGNMENT_RECORDING_FINALIZE_GRACE_SECONDS = 2.0
+# Calibration compares live against a main still. An older still can be from
+# other lighting (day colour vs night IR) and fail on an unchanged view, so
+# calibration waits for a segment that closed this recently.
+SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS = 300.0
 LOGGER = logging.getLogger(__name__)
 
 
@@ -721,8 +725,13 @@ class CameraWorker:
         if bool(calibrated.get("reliable")) or str(calibrated.get("mode") or "") == "untrusted":
             self._spatial_alignment_recheck_armed = False
 
-    def _stable_recording_candidates(self) -> list[tuple[Path, float]]:
-        """Newest-first closed main recording paths with a seek offset."""
+    def _stable_recording_candidates(
+        self, *, max_age_seconds: float | None = None,
+    ) -> list[tuple[Path, float]]:
+        """Newest-first closed main recording paths with a seek offset.
+
+        ``max_age_seconds`` drops segments that ended longer ago than that.
+        """
         recorder = getattr(self.motion_object_detector, "recorder", None)
         if recorder is None:
             return []
@@ -750,6 +759,8 @@ class CameraWorker:
             end_epoch = float(row.get("end_epoch") or (start_epoch + duration))
             if end_epoch and now_epoch < end_epoch + SPATIAL_ALIGNMENT_RECORDING_FINALIZE_GRACE_SECONDS:
                 continue
+            if max_age_seconds is not None and (not end_epoch or now_epoch - end_epoch > max_age_seconds):
+                continue
             is_stable = getattr(recorder, "_recording_file_is_stable", None)
             if callable(is_stable):
                 try:
@@ -773,10 +784,16 @@ class CameraWorker:
         return str(getattr(recorder, "ffmpeg_path", "") or "ffmpeg")
 
     def _latest_stable_recording_still(self) -> np.ndarray | None:
-        """Return one still from the newest closed, playable main recording."""
+        """Return one still from a recently closed, playable main recording.
+
+        Returns None until such a segment exists, for example just after
+        recording is turned on, rather than using a still from hours ago.
+        """
         recorder = getattr(self.motion_object_detector, "recorder", None)
         ffmpeg_path = str(getattr(recorder, "ffmpeg_path", "") or "ffmpeg")
-        for path, seek in self._stable_recording_candidates():
+        for path, seek in self._stable_recording_candidates(
+            max_age_seconds=SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS,
+        ):
             if not self.motion_state.detection_enabled():
                 return None
             still = decode_recording_still(
@@ -895,7 +912,9 @@ class CameraWorker:
             return
         live = self._stream_alignment._frames.get("live")
         live_ok = _AutoStreamAlignment._frame_usable(live)
-        recording_ready = bool(self._stable_recording_candidates())
+        recording_ready = bool(self._stable_recording_candidates(
+            max_age_seconds=SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS,
+        ))
         if not (
             self._stream_alignment.streams_ready
             or live_ok

@@ -648,6 +648,39 @@ class CameraWorkerTest(unittest.TestCase):
             with patch.object(worker.motion_object_detector.recorder, "recording_rows", return_value=rows):
                 self.assertEqual(worker._stable_recording_candidates(), [(next_cut, 2.0), (first, 3.5)])
 
+    def test_alignment_waits_for_a_recent_main_segment_instead_of_a_stale_one(self) -> None:
+        # A still from hours ago can be daytime colour against night IR live,
+        # which fails ORB matching on an unchanged view and marks FOV untrusted.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            worker = make_worker(CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"), root)
+            stale = root / "stale.mp4"
+            fresh = root / "fresh.mp4"
+            stale.touch()
+            fresh.touch()
+            now = 1_000_000.0
+            stale_row = {"path": str(stale), "start_epoch": now - 40_000.0, "duration_seconds": 10.0}
+            fresh_row = {"path": str(fresh), "start_epoch": now - 15.0, "duration_seconds": 10.0}
+            recorder = worker.motion_object_detector.recorder
+            decoded: list[Path] = []
+
+            def decode(path, **_kwargs):
+                decoded.append(path)
+                return np.zeros((8, 8, 3), dtype=np.uint8)
+
+            with (
+                patch("survng.app.camera.time.time", return_value=now),
+                patch("survng.app.camera.decode_recording_still", side_effect=decode),
+            ):
+                with patch.object(recorder, "recording_rows", return_value=[stale_row]):
+                    self.assertIsNone(worker._latest_stable_recording_still())
+                    self.assertEqual(decoded, [])
+                    # Stream info still reports the newest segment, whatever its age.
+                    self.assertEqual(worker.latest_closed_main_recording(), stale)
+                with patch.object(recorder, "recording_rows", return_value=[stale_row, fresh_row]):
+                    self.assertIsNotNone(worker._latest_stable_recording_still())
+            self.assertEqual(decoded, [fresh])
+
     def test_startup_spatial_alignment_uses_recording_still(self) -> None:
         camera = CameraConfig(
             id="gate",
@@ -704,6 +737,69 @@ class CameraWorkerTest(unittest.TestCase):
                 ],
             )
             self.assertFalse(worker._spatial_alignment_startup_active)
+
+    def test_startup_alignment_spends_no_strike_until_a_fresh_segment_closes(self) -> None:
+        # Detection turned on at night after a day off: the only closed segment
+        # is a daytime still that would fail matching three times and mark the
+        # view untrusted. The attempt must wait for the first new segment.
+        camera = CameraConfig(
+            id="gate",
+            name="Gate",
+            stream_url="rtsp://camera/main",
+            live_stream_url="rtsp://camera/sub",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            worker = make_worker(camera, root)
+            worker._stop.clear()
+            stale, fresh = root / "stale.mp4", root / "fresh.mp4"
+            stale.touch()
+            fresh.touch()
+            now = 1_000_000.0
+            stale_row = {"path": str(stale), "start_epoch": now - 40_000.0, "duration_seconds": 10.0}
+            fresh_row = {"path": str(fresh), "start_epoch": now - 15.0, "duration_seconds": 10.0}
+            lookups = {"n": 0}
+
+            def rows(*_args, **_kwargs):
+                lookups["n"] += 1
+                return [stale_row] if lookups["n"] <= 5 else [stale_row, fresh_row]
+
+            day = np.full((8, 8, 3), 200, dtype=np.uint8)
+            night = np.zeros((8, 8, 3), dtype=np.uint8)
+            live = CapturedFrame(
+                source="live",
+                image=night,
+                captured_at_epoch=now,
+                captured_at_monotonic=100.0,
+                captured_at_iso="2026-01-01T00:00:00+00:00",
+                width=8,
+                height=8,
+                sequence=1,
+            )
+            worker.capture = Mock()
+            worker.capture.request_frame = Mock(return_value=live)
+            worker._effective_spatial_alignment = {"mode": "auto", "reliable": False}
+            compared: list[int] = []
+
+            def estimate(_live, main):
+                compared.append(int(main.mean()))
+                return None if main.mean() > 100 else (1.0, 1.0, 0.0, 0.0)
+
+            recorder = worker.motion_object_detector.recorder
+            with (
+                patch("survng.app.camera.time.time", return_value=now),
+                patch("survng.app.camera.decode_recording_still",
+                      side_effect=lambda path, **_kw: day if Path(path) == stale else night),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS", 0.0),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_POLL_SECONDS", 0.01),
+                patch.object(worker._stream_alignment, "_estimate", side_effect=estimate),
+                patch.object(recorder, "recording_rows", side_effect=rows),
+            ):
+                worker._run_startup_spatial_alignment(worker.runtime_state.generation)
+            self.assertGreater(lookups["n"], 5)
+            self.assertEqual(compared, [0, 0, 0])
+            self.assertTrue(worker._effective_spatial_alignment["reliable"])
+            self.assertEqual(worker._stream_alignment._failures, 0)
 
     def test_startup_spatial_alignment_timeout_stays_checking(self) -> None:
         camera = CameraConfig(
