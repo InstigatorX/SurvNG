@@ -95,14 +95,14 @@ def inputs(day: date) -> list[dict]:
 
     # 10:42 delivery: a van on the driveway, the driver at the front door.
     t0 = _at(day, 10, 42)
-    van = ("truck", 0.88, CAR, "Driveway")
+    van = ("truck", 0.88, [0.50, 0.40, 0.95, 0.90], "Driveway")
     b.window("driveway", t0, van)
     b.trigger("front_door", t0 + 20)
     b.look("front_door", t0 + 18, source="ring")
     door_person = ("person", 0.86, PERSON, "Porch")
     looks = sorted(
-        [("driveway", t) for t in [t0 + 2 + 2 * i for i in range(60)]]
-        + [("front_door", t) for t in [t0 + 20 + 2 * i for i in range(40)]],
+        [("driveway", t) for t in [t0 + 2 + 2 * i for i in range(80)]]
+        + [("front_door", t) for t in [t0 + 20 + 2 * i for i in range(50)]],
         key=lambda item: item[1],
     )
     for camera, t in looks:
