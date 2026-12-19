@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from ..analysis_cost import LEDGER as ANALYSIS_COST
 from ..config import CameraConfig, ObjectTrackingConfig
 from ..detector import detection_failure
 from ..domain_events import TrackingCompleted
@@ -266,6 +267,8 @@ class ObjectTrackingSession:
         self._analyzed_from: float | None = None
         self._seed_assignments: list[dict[str, Any]] = []
         self._processing_started_at = 0.0
+        self._detection_calls = 0
+        self._cost_pending = False
         self._processing_metrics: dict[str, int | float] = {}
         self._scene_coverage_gaps = []
         self._scene_boundary_epoch = None
@@ -985,6 +988,8 @@ class ObjectTrackingSession:
     ) -> None:
         self._scene_analysis_job = scene_analysis_job
         self._scene_run_key = uuid.uuid4().hex
+        # Set once this run has its own processing counters to report.
+        self._cost_pending = False
         wait_started = time.monotonic()
         acquired = self.limiter.acquire(blocking=False)
         if not acquired and self.config.capacity_wait_seconds > 0:
@@ -1090,6 +1095,8 @@ class ObjectTrackingSession:
                 "detection_ms": 0.0,
                 "tracker_update_ms": 0.0,
             }
+            self._detection_calls = 0
+            self._cost_pending = True
             self._last_analyzed_epoch = None
             self._frame_width = 0
             self._frame_height = 0
@@ -1248,6 +1255,7 @@ class ObjectTrackingSession:
                     return None if stop.is_set() or time.monotonic() >= self._deadline else False
                 finally:
                     self._processing_metrics["detection_ms"] += (time.monotonic() - detection_started) * 1000
+                    self._detection_calls += 1
                 if _inference_deferred(objects):
                     self._processing_metrics["inference_deferrals"] += 1
                     return False
@@ -1872,6 +1880,19 @@ class ObjectTrackingSession:
             )
             LOGGER.exception("object tracking failed for %s event %d", self.camera.id, event_id)
         finally:
+            if self._cost_pending:
+                self._cost_pending = False
+                metrics = self._processing_snapshot()
+                ANALYSIS_COST.record(
+                    self.camera.id,
+                    "tracking",
+                    detector_calls=self._detection_calls,
+                    detector_ms=metrics["detection_ms"],
+                    frames_decoded=metrics["frames_buffered"],
+                    decode_processes=metrics["decode_batches"],
+                    decode_ms=metrics["decode_ms"],
+                    elapsed_ms=metrics["elapsed_ms"],
+                )
             # Release retained images before admitting a queued replacement.
             pending_batch = None
             self._activity_previous_sample = None

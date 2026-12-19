@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Incident analysis cost in the status snapshot.** `./survngctl status` now
+  reports, per camera, how many detector requests and recorded-frame decodes
+  each analysis stage made (live check, discovery, refinement, confirmation,
+  cover retry, tracking) and how many incident views they were spent on.
+  Reporting only; see
+  [Measuring motion processing cost](docs/engineering/motion-cost-observability.md).
 - **One Trail on the incident page.** **Cross camera**, **Matches** and
   **Evidence images** are now a single **Trail** section in time order:
   sightings that may be the same subject before the incident, the incident's

@@ -13,6 +13,7 @@ import uuid
 from copy import deepcopy
 from functools import wraps
 from datetime import datetime, timezone
+from ..analysis_cost import LEDGER as ANALYSIS_COST
 from .incident_priority import LEVELS as PRIORITY_LEVELS, activity_and_candidates, priority_fields
 from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
@@ -980,6 +981,8 @@ class EventStoreSceneMixin:
                 conn.execute("insert into scene_episodes(id,incident_id,camera_id,start_epoch,end_epoch,last_activity_epoch,coverage_json) "
                              "values(?,?,?,?,?,?,?)", (episode_id,incident_id,camera_id,at,at,at,_json(coverage)))
                 self._note_scene_camera(conn, camera_id)
+                if not historical:
+                    ANALYSIS_COST.record_view(camera_id)
                 episode = conn.execute("select * from scene_episodes where id=?", (episode_id,)).fetchone()
             conn.execute("insert into scene_event_membership values(?,?)", (event_id,episode["id"]))
             conn.execute("insert or ignore into scene_aliases values(?,?)", (f"incident-{camera_id}-{event_id}", episode["incident_id"]))

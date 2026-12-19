@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from .analysis_cost import LEDGER as ANALYSIS_COST
 from .main_database import database_metrics_snapshot
 from .perf_samples import ACQUISITION_PROFILE_FIELDS
 from .runtime_metrics import EventLoopLagMonitor
@@ -390,6 +391,10 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
         ),
         "lifecycle_generation": _optional_number(lifecycle.get("generation")),
         "motion": _motion_snapshot(raw.get("motion_qualification"), tracking),
+        "analysis_cost": {
+            "incident_views": ANALYSIS_COST.views(str(raw.get("id") or "")),
+            "stages": ANALYSIS_COST.snapshot(str(raw.get("id") or "")),
+        },
         "spatial_alignment": {
             "mode": str(alignment.get("mode") or "untrusted"),
             "reliable": bool(alignment.get("reliable")),

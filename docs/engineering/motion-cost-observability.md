@@ -77,3 +77,49 @@ are unmeasured; collector self CPU alone does not establish overhead. Do not
 change motion policy during the attribution capture. These measurements can
 identify expensive operations but do not establish recall, recording continuity,
 or the CPU savings of a future optimization.
+
+## Incident analysis cost per stage
+
+`cameras[].analysis_cost` reports what each stage of incident analysis has
+spent on that camera since the process started. It is reporting only: each
+stage adds the counts and times its pass already measured.
+
+`incident_views` counts new camera views of incidents (one per camera per
+incident), the unit to divide by. `stages` has one row per stage, in the order
+an incident meets them:
+
+| Stage | Pass |
+|---|---|
+| `live` | The fresh live-frame check on a camera, motion, doorbell or speech notice. |
+| `discovery` | One scene discovery sample. |
+| `refinement` | Recorded refinement of a notice. A refinement resumed at a later stage is another pass. |
+| `confirmation` | Recorded confirmation of a discovery. |
+| `cover` | A recorded cover retry. |
+| `tracking` | One claim of recorded tracking (one processing budget), not one incident. |
+
+| Field | Meaning |
+|---|---|
+| `passes` | Completed passes. A pass that raised is not counted. |
+| `detector_calls` | Object detector requests, including ones shed or preempted and retried. |
+| `detector_ms` | Wall time inside those requests, including waiting for inference capacity. |
+| `frames_decoded` | Recorded frames decoded. Live frames are not decoded here and count zero. |
+| `decode_processes` | Decoder launches: batch reads plus single-frame fallback reads. For `tracking` it is decode batches; each launches at least one probe and one decoder per recording file. |
+| `decode_ms` | Wall time reading recorded frames. |
+| `elapsed_ms` | Wall time of the whole pass, including waits for recordings and retries. |
+
+Not included: depth, appearance and face models, the cover check and evidence
+image reads at the end of tracking, the whole-episode cover pass and face
+capture. Times are wall time and overlap across cameras; do not read them as
+CPU time. Counters reset when the process restarts, so use the root
+`process.instance_id` as the series key and compare two snapshots from the same
+instance. Divide a stage's delta by the `incident_views` delta for a cost per
+view. On-demand analysis hides tracking cost until someone asks for it, so
+measure with **When to analyze extra details** set to **Automatically**.
+
+To share the numbers, run this with the service's Python environment. It keeps
+only the cost counters and numbers the cameras in id order, leaving their names
+and ids out:
+
+```bash
+./survngctl status --compact | scripts/analysis-cost-report.py > analysis-cost.json
+```
