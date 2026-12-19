@@ -592,11 +592,14 @@ def _with_appearance_joins(grouped, stored):
     intervals do not bridge the gap. Returns the subjects to list and the
     joined ids.
     """
-    owners = {}
+    owners, claims = {}, {}
     for subject_id, sightings in stored.items():
         for _, payload in sightings:
             if payload.get("scene_track_key"):
                 owners.setdefault(str(payload["scene_track_key"]), set()).add(subject_id)
+            if isinstance(payload.get("reid_relink"), dict):
+                # Two subjects recognised as one earlier track: neither may claim it.
+                claims.setdefault(str(payload["reid_relink"].get("track_key") or ""), set()).add(subject_id)
     candidates = sorted(
         (sightings[0][0], subject_id) for subject_id, sightings in stored.items()
         if subject_id in grouped and grouped[subject_id]["observations"]
@@ -618,7 +621,7 @@ def _with_appearance_joins(grouped, stored):
                 or key.rsplit(":", 1)[0] != source_key.rsplit(":", 1)[0]):
             continue
         targets = {root(owner) for owner in owners.get(source_key, ())} - {subject_id}
-        if len(targets) != 1 or next(iter(targets)) not in grouped:
+        if len(targets) != 1 or next(iter(targets)) not in grouped or claims.get(source_key) != {subject_id}:
             continue
         target_id = next(iter(targets))
         target = grouped[target_id]
@@ -647,7 +650,8 @@ def _with_appearance_joins(grouped, stored):
         if subject["certainty"] == "observed":
             target["certainty"] = "observed"
         target.setdefault("appearance_joins", []).append({
-            "at": subject["observations"][0]["captured_at"], "gap_seconds": float(relink.get("gap_seconds") or 0.0),
+            "at": subject["observations"][0]["captured_at"], "observation_id": subject["observations"][0]["id"],
+            "gap_seconds": float(relink.get("gap_seconds") or 0.0),
             "similarity": float(relink.get("similarity") or 0.0)})
         evidence[target_id] = sorted(evidence[target_id] + evidence[subject_id], key=lambda sighting: sighting[0])
         joined[subject_id] = target_id
@@ -2211,6 +2215,7 @@ class EventStoreSceneMixin:
             per_camera = {}
             for observation in subject["observations"]:
                 per_camera.setdefault(observation["camera_id"], []).append(observation)
+            rejoined = {join["observation_id"] for join in subject.get("appearance_joins", ())}
             for camera_id, evidence in per_camera.items():
                 def note(kind, observation, **extra):
                     activity.append({"kind":kind,"object_id":subject["id"],"label":subject["label"],
@@ -2218,6 +2223,10 @@ class EventStoreSceneMixin:
                                      "observation_id":observation["id"],**extra})
                 note("appeared", evidence[0])
                 for previous, current in zip(evidence, evidence[1:]):
+                    if current["id"] in rejoined:
+                        # Back after a gap nobody saw: it appeared, it did not move there.
+                        note("appeared", current)
+                        continue
                     physical = current.get("source_observation_id", current["id"]) in supported_positions
                     if physical and previous.get("box") and current.get("box") and _overlap(previous,current)<.7:
                         note("changed_position", current)

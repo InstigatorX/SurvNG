@@ -1021,12 +1021,13 @@ def test_relink_counts_hidden_sightings_of_the_earlier_object(tmp_path):
     assert not any(subject.get("appearance_joins") for subject in found)
 
 
-def test_relink_claimed_twice_lists_only_the_first_claimant(tmp_path):
+def test_relink_claimed_twice_is_followed_by_neither(tmp_path):
+    # Two tracklets recognised as the same earlier person cannot both be them.
     _, found = walked_out_and_back(EventStore(tmp_path), lambda event: [
         relinked(event, second, x) for second, x in ((15, 70), (16, 72))]
         + [relinked(event, second, x, track=8) for second, x in ((15.5, 40), (16.5, 42))])
-    assert len(found) == 2
-    assert sum(len(subject.get("appearance_joins") or []) for subject in found) == 1
+    assert len(found) == 3
+    assert not any(subject.get("appearance_joins") for subject in found)
 
 
 def test_relinked_object_is_not_drawn_across_the_gap(tmp_path):
@@ -1045,3 +1046,23 @@ def test_correcting_a_relinked_object_shows_both_parts_again(tmp_path):
     with store._connect() as conn:
         conn.execute("update scene_objects set association_locked=1 where id=?", (found[0]["id"],))
     assert len(subjects(store, event)) == 2
+
+
+def test_relinked_object_reappears_in_the_activity_story(tmp_path):
+    store = EventStore(tmp_path)
+    event, found = walked_out_and_back(store, lambda event: [
+        relinked(event, second, x) for second, x in ((15, 70), (16, 72))])
+    activity = [(item["kind"], item["captured_at"][-11:-6]) for item in store.scene_incident(event_id=event["id"])["activity"]
+                if item["object_id"] == found[0]["id"]]
+    assert ("appeared", "00:15") in activity
+    assert not any(at == "00:15" and kind != "appeared" for kind, at in activity)
+
+
+def test_relink_claimed_by_an_unlisted_tracklet_too_is_not_followed(tmp_path):
+    # Another tracklet also recognised as track 1 was placed by position on
+    # someone else; the one left must not claim track 1 alone.
+    _, found = walked_out_and_back(EventStore(tmp_path), lambda event: [
+        relinked(event, second, x) for second, x in ((15, 70), (16, 72))]
+        + [relinked(event, second, 40, track=8) for second in (15.5, 16.5)],
+        lambda event: [tracked(event, second, 40, track=3) for second in (14, 14.5, 15)])
+    assert not any(subject.get("appearance_joins") for subject in found)
