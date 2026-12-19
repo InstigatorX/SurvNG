@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from survng.app.config import DatabaseRetentionConfig
+from survng.app import database_retention
 from survng.app.database_retention import DatabaseRetention
 from survng.app.events import EventStore
 
@@ -348,8 +349,9 @@ def test_motion_audit_sparse_pages_keep_delete_batches_and_recheck_links(tmp_pat
         if not batches:
             with store._connect() as conn:
                 conn.execute("update motion_audits set event_id=? where id=1", (linked,))
-        write(step, operation)
+        held = write(step, operation)
         batches.append(step["deleted"] - before)
+        return held
 
     monkeypatch.setattr(retention, "_write", attach_before_write)
     result = retention.run_once()
@@ -1132,8 +1134,9 @@ def test_sample_batches_bound_writer_work_and_recheck_new_links(tmp_path, monkey
             with store._connect() as conn:
                 conn.execute("insert into acquired_sample_events values (?, 1)", (ids[-1],))
         before = step["deleted"]
-        write(step, operation)
+        held = write(step, operation)
         sizes.append(step["deleted"] - before)
+        return held
 
     monkeypatch.setattr(retention, "_write", interleave)
     result = retention.run_once()
@@ -1166,3 +1169,75 @@ def test_acquisition_cursors_include_retired_cameras_and_preserve_cutoffs(tmp_pa
         "activity-boundary", "empty-boundary", "recent-failed", "recent-recorded",
     }
     assert _ids(store, "acquired_observations") == {"boundary"}
+
+
+def test_deleting_batches_shrink_while_they_hold_the_writer_long_and_grow_back(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    retention = _retention(store)
+    holds = iter([0.6, 0.6, 0.3, 0.12, 0.01, 0.2, 0.01, 0.01, 0.01, 0.01, 0.01])
+    sizes = []
+
+    def scripted(step, operation):
+        rows = []
+
+        class Recorder:
+            def execute(self, _sql, batch):
+                rows.extend(batch)
+                return type("Cursor", (), {"rowcount": len(batch)})()
+
+        step["deleted"] += operation(Recorder())
+        sizes.append(len(rows))
+        return next(holds)
+
+    monkeypatch.setattr(retention, "_write", scripted)
+    step = {"eligible": 0, "deleted": 0}
+    ids = list(range(2000))
+    retention._write_batches("activity_decisions", step, ids, 500,
+                             lambda conn, batch: conn.execute("delete", batch).rowcount)
+    # Halved after each long hold, doubled back while well under the target,
+    # and kept while close to it.
+    assert sizes[:7] == [500, 250, 125, 62, 124, 248, 248]
+    assert sum(sizes) == len(ids) == step["deleted"]
+    # The next run of this stage starts from the size it reached.
+    assert retention._batch_rows["activity_decisions"] <= 500
+
+
+def test_deleting_batches_never_shrink_below_the_floor(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    retention = _retention(store)
+    sizes = []
+
+    def slow(step, operation):
+        class Recorder:
+            def execute(self, _sql, batch):
+                sizes.append(len(batch))
+                return type("Cursor", (), {"rowcount": len(batch)})()
+
+        operation(Recorder())
+        return 5.0
+
+    monkeypatch.setattr(retention, "_write", slow)
+    retention._write_batches("acquired_samples", {"eligible": 0, "deleted": 0}, list(range(2000)), 250,
+                             lambda conn, batch: conn.execute("delete", batch).rowcount)
+    # Only the last, partial batch may be smaller.
+    assert min(sizes[:-1]) == database_retention.MIN_BATCH_ROWS == sizes[-2]
+    assert sum(sizes) == 2000
+
+
+def test_the_job_yields_the_writer_at_least_as_long_as_it_held_it(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    retention = _retention(store)
+    retention._pause_seconds = 0.05
+    waits = []
+    monkeypatch.setattr(retention._stop, "wait", lambda seconds: waits.append(seconds))
+    held = retention._write({"eligible": 0, "deleted": 0}, lambda conn: time.sleep(0.2) or 0)
+    assert held >= 0.2
+    assert waits == [held]
+    # A very long hold yields for a bounded time.
+    waits.clear()
+    long = retention._write({"eligible": 0, "deleted": 0}, lambda conn: time.sleep(0.7) or 0)
+    assert long >= 0.7 and waits == [database_retention.MAX_YIELD_SECONDS]
+    # A quick batch still pauses for the configured minimum.
+    waits.clear()
+    quick = retention._write({"eligible": 0, "deleted": 0}, lambda conn: 0)
+    assert quick < 0.05 and waits == [0.05]
