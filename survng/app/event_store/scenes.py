@@ -304,11 +304,11 @@ STATIONARY_BOX_OVERLAP = 0.7
 SUBJECT_MATCH_OVERLAP = 0.65
 SUBJECT_DIRECT_SECONDS = 2.0
 SUBJECT_SAME_FRAME_SECONDS = 0.01
-# With ``entity_relink_joins_objects`` a tracklet that ReID recognised as an
-# earlier track of its own pass continues that track's subject, unless the
-# subject was seen anywhere else from the end of that track until this long
-# after the tracklet. Evidence that arrives later undoes the join.
-RELINK_ELSEWHERE_SECONDS = 1.0
+# With ``entity_relink_joins_objects`` tracking stamps ``reid_relink`` on a
+# tracklet that ReID recognised as an earlier track of its pass. The incident
+# lists the two as one only while the earlier object was seen nowhere after
+# that track ended, give or take a later sample this close beside its last box.
+RELINK_SAMPLE_SECONDS = 1.0
 # A subject hidden for a few seconds is expected further along its own path:
 # where its recent speed would have carried it, at a comparable size, give or
 # take a share of the distance covered and of the box's shorter side. A
@@ -573,6 +573,78 @@ def _without_covered_live_subjects(subjects):
             continue
         covered.append({**subject, "covered_by": max(sorted(votes), key=lambda owner: votes[owner])})
     return kept, covered
+
+def _with_appearance_joins(grouped):
+    """List a tracklet that ReID recognised after a gap as the earlier object.
+
+    ``grouped`` maps stored subject ids to subjects whose observations are in
+    time order. Decided on read from what is stored now, so evidence that
+    arrives later changes it at once and nothing needs undoing. A subject
+    follows its link only when its own first sighting carries ``reid_relink``
+    (no position evidence placed it), names one other subject of the same
+    tracking pass and label, neither is corrected by an operator, the earlier
+    object was not seen after that track ended, and this subject was first
+    seen after that. Returns the subjects to list and the joined ids.
+    """
+    def epoch(observation):
+        return _epoch(observation["captured_at"])
+
+    owners = {}
+    for subject_id, subject in grouped.items():
+        for observation in subject["observations"]:
+            if observation.get("scene_track_key"):
+                owners.setdefault(str(observation["scene_track_key"]), set()).add(subject_id)
+    candidates = sorted(
+        (epoch(subject["observations"][0]), subject_id) for subject_id, subject in grouped.items()
+        if subject["observations"] and isinstance(subject["observations"][0].get("reid_relink"), dict)
+        and not subject["association_corrected"])
+    joined = {}
+
+    def root(subject_id):
+        while subject_id in joined:
+            subject_id = joined[subject_id]
+        return subject_id
+
+    for start, subject_id in candidates:
+        subject = grouped[subject_id]
+        first = subject["observations"][0]
+        relink = first["reid_relink"]
+        key, source_key = str(first.get("scene_track_key") or ""), str(relink.get("track_key") or "")
+        if (not key.startswith("tracking:") or not source_key.startswith("tracking:") or key == source_key
+                or key.rsplit(":", 1)[0] != source_key.rsplit(":", 1)[0]):
+            continue
+        targets = {root(owner) for owner in owners.get(source_key, ())} - {subject_id}
+        if len(targets) != 1:
+            continue
+        target = grouped[next(iter(targets))]
+        if target["association_corrected"] or target["label"] != subject["label"]:
+            continue
+        track = [observation for observation in target["observations"] if observation.get("scene_track_key") == source_key]
+        if not track:
+            continue
+        last = track[-1]
+        ended = epoch(last)
+        later = [observation for observation in target["observations"] if epoch(observation) > ended]
+        if any(epoch(observation) > ended + RELINK_SAMPLE_SECONDS or _overlap(observation, last) < SUBJECT_MATCH_OVERLAP
+               for observation in later):
+            continue
+        if start <= max([ended] + [epoch(observation) for observation in later]):
+            continue
+        target["observations"] = sorted(target["observations"] + subject["observations"], key=epoch)
+        target["first_seen_at"] = target["observations"][0]["captured_at"]
+        target["last_seen_at"] = target["observations"][-1]["captured_at"]
+        if subject["confidence"] > target["confidence"]:
+            target.update(confidence=subject["confidence"], source_event_id=subject.get("source_event_id"),
+                          object_index=subject.get("object_index"))
+        if subject["certainty"] == "observed":
+            target["certainty"] = "observed"
+        target.setdefault("appearance_joins", []).append({
+            "at": first["captured_at"], "gap_seconds": float(relink.get("gap_seconds") or 0.0),
+            "similarity": float(relink.get("similarity") or 0.0)})
+        joined[subject_id] = target["id"]
+    return {subject_id: subject for subject_id, subject in grouped.items() if subject_id not in joined}, \
+        {subject_id: root(subject_id) for subject_id in joined}
+
 
 class EventStoreSceneMixin:
 
@@ -940,66 +1012,6 @@ class EventStoreSceneMixin:
         if "scene_object_id" in columns:
             conn.execute(JOIN_SUBJECT_EMBEDDINGS_SQL,(retained,duplicate))
         return True
-
-    def _scene_undo_contradicted_appearance_joins(self, conn, episode_id, object_ids):
-        """Separate again a tracklet joined only by appearance once its subject
-        is seen elsewhere between the earlier track's end and the tracklet's.
-
-        Sightings stored after the join (another pass, a later batch) can show
-        two places at once. The tracklet takes along the sightings that it
-        alone explains: those of track keys entirely beside its boxes.
-        """
-        changed = False
-        for object_id in dict.fromkeys(object_ids):
-            if conn.execute("select 1 from scene_objects where id=? and (association_locked or label_override is not null)",
-                            (object_id,)).fetchone():
-                continue  # An operator's correction outranks this check.
-            joins = conn.execute(
-                "select track_key,json_extract(payload_json,'$.joined_by_appearance.source_last_epoch') as since "
-                "from scene_observations where object_id=? and json_extract(payload_json,'$.joined_by_appearance') is not null",
-                (object_id,)).fetchall()
-            for join in joins:
-                key = join["track_key"]
-                tracklet = conn.execute("select id,captured_epoch,payload_json from scene_observations "
-                                        "where object_id=? and track_key=? order by captured_epoch", (object_id, key)).fetchall()
-                if not tracklet:
-                    continue
-                boxes = [(row["captured_epoch"], json.loads(row["payload_json"])) for row in tracklet]
-
-                def beside(epoch, payload):
-                    # Overlaps the tracklet's box nearest in time, within a second of it.
-                    near = min(boxes, key=lambda box: abs(box[0] - epoch))
-                    return abs(near[0] - epoch) <= RELINK_ELSEWHERE_SECONDS and _overlap(near[1], payload) >= SUBJECT_MATCH_OVERLAP
-
-                since = float(join["since"]) if join["since"] is not None else boxes[0][0] - RELINK_ELSEWHERE_SECONDS
-                end = boxes[-1][0] + RELINK_ELSEWHERE_SECONDS
-                others = conn.execute("select id,track_key,captured_epoch,payload_json from scene_observations "
-                                      "where object_id=? and track_key!=? and captured_epoch>? and captured_epoch<=?",
-                                      (object_id, key, since, end)).fetchall()
-                if all(beside(row["captured_epoch"], json.loads(row["payload_json"])) for row in others):
-                    continue
-                moving, keys = [row["id"] for row in tracklet], [key]
-                for other_key in {row["track_key"] for row in others if row["track_key"]}:
-                    rows = conn.execute("select captured_epoch,payload_json from scene_observations where object_id=? and track_key=?",
-                                        (object_id, other_key)).fetchall()
-                    if all(beside(row["captured_epoch"], json.loads(row["payload_json"])) for row in rows):
-                        keys.append(other_key)
-                moving += [row["id"] for row in others if row["track_key"] in keys[1:]
-                           or (not row["track_key"] and beside(row["captured_epoch"], json.loads(row["payload_json"])))]
-                separated = "object-" + uuid.uuid4().hex
-                conn.execute("insert into scene_objects(id,episode_id,facet_label) values(?,?,?)",
-                             (separated, episode_id, str(boxes[0][1].get("label") or "")))
-                for start in range(0, len(moving), 500):
-                    chunk = moving[start:start + 500]
-                    conn.execute("update scene_observations set object_id=? where id in (%s)" % ",".join("?" * len(chunk)),
-                                 (separated, *chunk))
-                conn.execute("update scene_observations set payload_json=json_remove(payload_json,'$.joined_by_appearance') "
-                             "where object_id=? and track_key=?", (separated, key))
-                conn.execute("update scene_track_aliases set object_id=? where episode_id=? and object_id=? and track_key in (%s)"
-                             % ",".join("?" * len(keys)), (separated, episode_id, object_id, *keys))
-                self._scene_remap_appearance(conn, [object_id])
-                changed = True
-        return changed
 
     @staticmethod
     def _scene_remap_appearance(conn, object_ids):
@@ -1771,50 +1783,6 @@ class EventStoreSceneMixin:
             return continued_subject(evidence, captured, subjects_in_frame(captured) | {object_id},
                                      activity=True, inferred=inferred)
 
-        def relinked_subject(item, captured, track_key):
-            # The tracker stamps ``reid_relink`` only when the operator lets
-            # incidents follow it. The earlier track must be of the same pass,
-            # label and subject state, have ended before this one began, and
-            # its subject must not be seen elsewhere around this moment: a
-            # wrong appearance join would hide a second person.
-            relink = item.get("reid_relink")
-            if not track_key or not isinstance(relink, dict):
-                return None
-            source_track = str(relink.get("track_key") or "")
-            source_key = scene_track_key({"scene_track_key": source_track})
-            if (not source_track.startswith("tracking:") or source_key == track_key
-                    or source_key.rsplit(":", 1)[0] != track_key.rsplit(":", 1)[0]):
-                return None
-            source = conn.execute(
-                "select o.object_id,o.captured_epoch,json_extract(o.payload_json,'$.label') as label "
-                "from scene_track_aliases a join scene_observations o on o.object_id=a.object_id "
-                "and o.episode_id=a.episode_id and o.track_key=a.track_key "
-                "join scene_objects s on s.id=o.object_id "
-                "where a.episode_id=? and a.track_key=? and s.association_locked=0 and s.label_override is null "
-                "order by o.captured_epoch desc limit 1", (episode_id, source_key)).fetchone()
-            if source is None or source["label"] != item.get("label") or source["captured_epoch"] >= captured:
-                return None
-            object_id = source["object_id"]
-            if object_id in subjects_in_frame(captured, item):
-                return None
-            # Seen anywhere but here since the earlier track ended: the
-            # subject did not need this tracklet to explain where it went.
-            for other in conn.execute(
-                    "select payload_json from scene_observations where episode_id=? and object_id=? "
-                    "and captured_epoch>? and captured_epoch<=?",
-                    (episode_id, object_id, source["captured_epoch"], captured + RELINK_ELSEWHERE_SECONDS)):
-                if _overlap(item, json.loads(other[0])) < SUBJECT_MATCH_OVERLAP:
-                    return None
-            if contested(item, captured, track_key, object_id):
-                return None
-            item["joined_by_appearance"] = {
-                "track_key": source_track,
-                "source_last_epoch": float(source["captured_epoch"]),
-                "gap_seconds": float(relink.get("gap_seconds") or 0.0),
-                "similarity": float(relink.get("similarity") or 0.0),
-            }
-            return object_id
-
         for index, item in candidates:
             try:
                 confidence = float(item.get("confidence") or 0)
@@ -1877,10 +1845,6 @@ class EventStoreSceneMixin:
                 continued = continued_subject(item, captured, subjects_in_frame(captured, item), activity=activity)
                 if continued is not None and not contested(item, captured, track_key, continued):
                     previous = {"object_id": continued}
-                elif continued is None and (relinked := relinked_subject(item, captured, track_key)) is not None:
-                    # Position evidence outranks appearance: only a tracklet
-                    # no nearby sighting explains may follow its ReID link.
-                    previous = {"object_id": relinked}
             elif track_key and not shared_ids:
                 claim_since = previous["captured_epoch"]
             object_id = previous["object_id"] if previous else "object-"+uuid.uuid4().hex
@@ -1932,7 +1896,6 @@ class EventStoreSceneMixin:
                          and isinstance(o.get("object_tracking"), dict)), None)
         if finished in {"complete", "completed", "interrupted"}:
             changed = self._scene_absorb_explained_subjects(conn, episode_id, event_id) or changed
-        changed = self._scene_undo_contradicted_appearance_joins(conn, episode_id, settling) or changed
         for index, cover in presentation:
             supporting_id = cover_observations.get(index)
             if supporting_id is None:
@@ -2179,18 +2142,12 @@ class EventStoreSceneMixin:
                                                          "association_corrected":bool(row["association_locked"]),"continuity_uncertain":False})
             subject["observations"].append(item)
             subject["last_seen_at"] = item["captured_at"]
-            if isinstance(item.get("joined_by_appearance"), dict):
-                # Shown on the incident: this sighting continued the subject
-                # only because ReID recognised it after a gap.
-                join = item["joined_by_appearance"]
-                subject.setdefault("appearance_joins", []).append({
-                    "at": item["captured_at"], "gap_seconds": float(join.get("gap_seconds") or 0.0),
-                    "similarity": float(join.get("similarity") or 0.0)})
             if float(item.get("confidence") or 0) > subject["confidence"]:
                 subject.update(confidence=float(item["confidence"]),source_event_id=row["event_id"],object_index=row["object_index"])
             if row["label_override"] or item.get("historical_track_confirmed") or (item.get("confidence_provenance") != "track_summary" and float(item.get("confidence") or 0)>=float(item.get("scene_confirmation_threshold", .45)) and int(item.get("temporal_observations") or item.get("track_observations") or 1)>=2):
                 subject["certainty"] = "observed"
         observations = visible
+        grouped, appearance_joined = _with_appearance_joins(grouped)
         episode_by_observation = {row["id"]: row["episode_id"] for row in observations}
         for subject in grouped.values():
             subject["observation_count"]=len(subject["observations"])
@@ -2206,7 +2163,7 @@ class EventStoreSceneMixin:
         if scene_objects:
             by_object = {}
             for row in observations:
-                by_object.setdefault(row["object_id"], []).append(row)
+                by_object.setdefault(appearance_joined.get(row["object_id"], row["object_id"]), []).append(row)
             classified = self.scene_object_classifications(conn, by_object, {s["id"]: s["label"] for s in scene_objects})
             for subject in scene_objects:
                 if subject["id"] in classified:
@@ -2260,7 +2217,7 @@ class EventStoreSceneMixin:
                     "gaps":[g for p in episode_payloads for g in p["coverage"].get("gaps",[])]}
         alerts = [json.loads(r[0]) for r in conn.execute("select a.payload_json from scene_alert_decisions a join scene_event_membership m on m.event_id=a.event_id "
                                                       "join scene_episodes p on p.id=m.episode_id where p.incident_id=?",(incident_id,))]
-        current_subjects = {o["id"]:o["object_id"] for o in observations}
+        current_subjects = {o["id"]:appearance_joined.get(o["object_id"], o["object_id"]) for o in observations}
         # An alert on a sighting whose subject is left out of the list names
         # the subject the main recording shows there.
         for hidden in covered_live:

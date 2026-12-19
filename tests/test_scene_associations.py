@@ -911,7 +911,7 @@ def test_relinked_tracklet_continues_its_subject_and_says_so(tmp_path):
     assert [(join["gap_seconds"], join["similarity"]) for join in found[0]["appearance_joins"]] == [(12.0, .82)]
 
 
-@pytest.mark.parametrize("case", ["seen_elsewhere", "other_pass", "other_label", "explained_by_position"])
+@pytest.mark.parametrize("case", ["seen_elsewhere", "seen_in_gap", "other_pass", "other_label", "explained_by_position"])
 def test_relinked_tracklet_does_not_hide_a_second_object(tmp_path, case):
     before = None
     extra = {}
@@ -919,6 +919,9 @@ def test_relinked_tracklet_does_not_hide_a_second_object(tmp_path, case):
     if case == "seen_elsewhere":
         # Another pass still sees the first person at the gate as the tracklet begins.
         before = lambda event: [observation(15.2)]
+    elif case == "seen_in_gap":
+        # Refinement saw the first person still at the gate while tracking had lost them.
+        before = lambda event: [observation(10)]
     elif case == "other_pass":
         # Track 1 of another pass is someone else, elsewhere.
         before = lambda event: [observation(second, f"tracking:{event['id']}:other:1", 40, source="tracking")
@@ -977,3 +980,31 @@ def test_relink_never_joins_an_operator_corrected_subject(tmp_path):
         relinked(event, second, x) for second, x in ((15, 70), (16, 72), (17, 74))], lock)
     assert len(found) == 2
     assert not any(subject.get("appearance_joins") for subject in found)
+
+
+def test_relink_never_hides_someone_who_stayed_while_the_tracklet_walked_on(tmp_path):
+    # The returning tracklet is followed further by refinement; the first
+    # person is then seen still at the gate. The link no longer holds.
+    store = EventStore(tmp_path)
+    event, found = walked_out_and_back(store, lambda event: [
+        relinked(event, second, x) for second, x in ((15, 70), (16, 72), (17, 74))]
+        + [observation(second, "recorded:B", 74) for second in (17.5, 19, 22)])
+    assert len(found) == 1
+    store.record_scene_observations(event["id"], [observation(16)])
+    found = subjects(store, event)
+    assert len(found) == 2
+    assert not any(subject.get("appearance_joins") for subject in found)
+    stayed = next(subject for subject in found if any(sighting["box"]["x1"] == 10 for sighting in subject["observations"]))
+    assert all(sighting["box"]["x1"] == 10 for sighting in stayed["observations"])
+
+
+def test_relink_chain_lists_one_object_and_alerts_name_it(tmp_path):
+    store = EventStore(tmp_path)
+    event, found = walked_out_and_back(store, lambda event: [
+        relinked(event, second, x, alert_eligible=True, alert_reasons=[]) for second, x in ((15, 70), (16, 72))]
+        + [relinked(event, second, x, track=9, source="run:7") for second, x in ((40, 40), (41, 42))])
+    assert len(found) == 1
+    assert [join["at"][-11:-6] for join in found[0]["appearance_joins"]] == ["00:15", "00:40"]
+    incident = store.scene_incident(event_id=event["id"])
+    named = {item["object_id"] for decision in incident["alert_decisions"] for item in decision.get("objects", [])}
+    assert named == {found[0]["id"]}

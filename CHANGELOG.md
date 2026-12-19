@@ -6,9 +6,9 @@
   **Show relinked objects as one on the incident** (off by default), lets an
   incident treat a person or vehicle that ReID recognised after it was out of
   view as the same object. The object shows a small "Linked by appearance"
-  note with how long it was out of view. Position evidence still wins. No link
-  is made, and a link is undone, when the object was seen elsewhere between
-  losing it and the end of the returning track.
+  note with how long it was out of view. Position evidence still wins, and the
+  link is shown only while the earlier object was seen nowhere after it was
+  lost; it is decided each time the incident is shown.
 - **The main recording is the incident's record of what was where.** The
   quick check on the live stream still decides alerts, but its sightings no
   longer add duplicate subjects: one the main recording shows at that time is
