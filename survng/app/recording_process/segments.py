@@ -34,6 +34,29 @@ _ADJUSTMENT = struct.Struct(">Qd")
 _TIMING = struct.Struct(">Qddd")
 
 
+# How often a new segment is looked for around its expected open time, and
+# for how long after it. The clock below is only as precise as this: with
+# half-second polls every observation was late by up to half a second.
+CUT_POLL_SECONDS = 0.02
+CUT_WATCH_SECONDS = 2.0
+# The clock keeps each stream's labels within this of when its segments open,
+# early or late, correcting at most every CLOCK_CORRECTION_SECONDS by up to
+# CLOCK_MAX_STEP (more for long cuts, up to a CLOCK_MAX_RATE drift). Two
+# streams of one camera labelled independently then stay within about twice
+# this of each other, plus their difference in encoding and transport delay.
+CLOCK_DEAD_BAND = 0.04
+CLOCK_MAX_STEP = 0.25
+# Late deliveries are followed only once the clock has this much history and
+# every recent cut is late, and no faster than CLOCK_MAX_RATE, so a stall or
+# a burst is not followed and a slow disk only by a fraction of its delay.
+# With 10 s cuts labels settle within about 0.1 s of delivery; with much
+# longer cuts, which are observed rarely, within a second or two.
+CLOCK_LATE_SPAN = 240.0
+CLOCK_RECENT_CUTS = 6
+CLOCK_CORRECTION_SECONDS = 29.0
+CLOCK_MAX_RATE = 0.002
+
+
 class SegmentClock:
     """Bound drift by the earliest deliveries, never by remote file times."""
 
@@ -45,8 +68,8 @@ class SegmentClock:
     def observe(self, offset: float, elapsed: float) -> float:
         # A burst drained by a single poll is one clock observation. Delayed
         # publication can only move the observation later. Require multiple
-        # independent cuts. Correct up to 50 ms per minute, or a proportional
-        # step for cameras with cuts longer than a minute.
+        # independent cuts. Correct both ways, up to CLOCK_MAX_STEP a minute:
+        # early by the third-earliest error, late only by the earliest.
         if self.samples and elapsed - self.samples[-1][0] < 1:
             return self.shift
         if self.samples and elapsed - self.samples[-1][0] > 600:
@@ -54,17 +77,25 @@ class SegmentClock:
         self.samples.append((elapsed, elapsed - offset))
         while len(self.samples) > 6 and self.samples[0][0] < elapsed - 600:
             self.samples.popleft()
-        if elapsed - self.changed >= 59 and len(self.samples) >= 6:
-            errors = sorted(error - self.shift for _, error in self.samples)
+        if elapsed - self.changed >= CLOCK_CORRECTION_SECONDS and len(self.samples) >= 6:
+            # Judge by the latest cuts: under a steady drift, older samples
+            # describe the clock as it was minutes ago.
+            recent = [error - self.shift for _, error in list(self.samples)[-CLOCK_RECENT_CUTS:]]
+            # Long cuts are observed rarely: allow a step proportional to
+            # the time since the previous cut, up to a 0.2% rate.
+            step = max(CLOCK_MAX_STEP, (elapsed - self.samples[-2][0]) * CLOCK_MAX_RATE)
+            errors = sorted(recent)
             span = elapsed - self.samples[0][0]
-            step = min(0.25, max(0.05, span / (len(self.samples) - 1) / 1200))
-            if errors[2] < -0.05:
+            if errors[2] < -CLOCK_DEAD_BAND:
                 self.shift -= min(step, -errors[2])
                 self.changed = elapsed
-            elif span >= 480 and errors[0] > 1.0:
-                # A slow media clock and delayed delivery look alike. Only
-                # follow a persistent lag, leaving room for publisher jitter.
-                self.shift += step
+            elif span >= CLOCK_LATE_SPAN and errors[0] > CLOCK_DEAD_BAND:
+                # A slow media clock and delayed delivery look alike. Follow
+                # only a lag every recent cut shows, never one stall or burst,
+                # and only as fast as a clock can plausibly drift: a slow disk
+                # for minutes is then followed by a fraction of its delay.
+                since = max(CLOCK_CORRECTION_SECONDS, elapsed - self.samples[-2][0])
+                self.shift += min(errors[0], CLOCK_MAX_RATE * since)
                 self.changed = elapsed
         return self.shift
 
@@ -101,6 +132,7 @@ class SegmentPublisher:
         self.started: float | None = None
         self.adjustments: deque[tuple[int, float]] = deque(maxlen=66)
         self.last_offset: float | None = None
+        self.previous_offset: float | None = None
         self.calibrated = -1
         self.next_timing_warning = -math.inf
         if create:
@@ -546,7 +578,7 @@ class SegmentPublisher:
             except BaseException:
                 self.cursor = cursor
                 raise
-            self.last_offset = offset
+            self.previous_offset, self.last_offset = self.last_offset, offset
             self.published_paths.append(target)
             self.sequence += 1
 
@@ -584,16 +616,34 @@ class SegmentPublisher:
                         if not self._checkpoint_and_cleanup(queue):
                             defer()
                         return
-                    # Check promptly for the first open, then sleep until
-                    # near the expected next cut instead of polling at 10 Hz.
+                    # Watch closely for the first open and around each expected
+                    # cut, and sleep between: an open is timed only as well as
+                    # it is observed.
                     if self.started is None:
                         delay = 0.1
                     else:
-                        due = self.started + self.sequence * seconds + self.clock.shift
+                        # Expect the next cut on the segment schedule. Once cuts
+                        # have fallen behind it (keyframes further apart than
+                        # a segment), expect one as long after the last as the
+                        # last was after the one before.
+                        expected = self.sequence * seconds
+                        predicted = (self.last_offset is not None and self.previous_offset is not None
+                                     and self.last_offset >= expected)
+                        if predicted:
+                            expected = self.last_offset + max(0.5, self.last_offset - self.previous_offset)
+                        due = self.started + expected + self.clock.shift
                         # Long segments need enough lead to observe an early
                         # close across several successive clock samples.
                         lead = max(0.25, 0.003 * seconds)
-                        delay = min(seconds, max(0.5, due - time.monotonic() - lead))
+                        until = due - lead - time.monotonic()
+                        if until > 0:
+                            # A predicted cut can come sooner: keep checking.
+                            delay = min(0.5 if predicted else seconds, until)
+                        elif -until <= lead + CUT_WATCH_SECONDS:
+                            delay = CUT_POLL_SECONDS
+                        else:
+                            # A late or stalled camera: no need to spin.
+                            delay = 0.5
                 except (OSError, ValueError, OverflowError, sqlite3.Error) as error:
                     if exited:
                         raise
