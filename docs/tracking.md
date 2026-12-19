@@ -58,15 +58,17 @@ Sparse Identity association runs in this order: confirmed high-confidence matche
 
 ## Settings
 
+Under **Detection → Tracking & ReID**, the **Tracking** card groups the settings by what they decide: whether and when tracking runs, quality and cost, keeping one ID per object (position and appearance memory side by side, then person and vehicle appearance matching), and, collapsed, **Running at the same time** (mostly for automatic tracking) and **Advanced matching** (thresholds, models and devices). **Across cameras** holds the nearby-camera window and expected routes. Best cover selection is under **Object Detection**, and appearance fingerprints for untracked incidents under **Smart Search**.
+
 | Interface label | Key | Default | Meaning |
 | --- | --- | --- | --- |
-| **Enable core tracking** | `enabled` | `true` | Run tracking after recorded confirmation |
+| **Enable tracking** | `enabled` | `true` | Run tracking after recorded confirmation |
 | **Tracker implementation** | `implementation` | `survng_sparse_identity` | See above |
 | **Retention profile** | `tracking_profile` | `default` | `person_retention` raises the floors of lost-object grace (5 s), lost appearance memory (30 s) and appearance similarity (0.72), and turns on entity relink |
 | **Entity relink after long gaps** | `entity_relink_enabled` | `false` | See above |
-| **Show relinked objects as one on the incident** | `entity_relink_joins_objects` | `false` | Off by default because a wrong appearance link can hide a second person. Needs Sparse Identity, ReID and entity relink. Applies to tracking runs started after it is turned on; links already made stay. |
-| **When to analyze extra details** | `analysis_mode` | `eager` | `on_demand` (experimental) defers detailed recorded tracking until someone selects **Analyze** on the incident; alert verification and recording are unchanged |
-| **Pick the best cover after activity ends** | `detector.best_cover_pass_enabled` | `false` | After the activity window closes, sample it at a low rate and replace the cover only with a clearly better main-recording view. No new alert is sent. |
+| **Show relinked objects as one on the incident** (Tracking, **Keeping one ID per object**) | `entity_relink_joins_objects` | `false` | Off by default because a wrong appearance link can hide a second person. Needs Sparse Identity, ReID and entity relink. Applies to tracking runs started after it is turned on; links already made stay. |
+| **When to track** | `analysis_mode` | `eager` | **When Track is pressed on an incident** (`on_demand`) runs detailed recorded tracking only when someone presses **Tracks** on the incident; alert verification and recording are unchanged |
+| **Pick the best cover after activity ends** (Object Detection, **Incident cover**) | `detector.best_cover_pass_enabled` | `false` | After the activity window closes, sample it at a low rate and replace the cover only with a clearly better main-recording view. No new alert is sent. |
 | **Best cover frames** | `detector.best_cover_max_frames` | `12` | Most frames checked per incident window |
 | **Tracking detail** | `sample_fps` | `2` | 1, 2, 3 or 5 frames per second, each run through the detector |
 | **Decode recordings: H.264 cameras** | `recorded_decode_h264` | `software` | How recorded tracking decodes H.264 recordings: `software`, `gpu_decode` or `gpu_decode_and_scale` (see below) |
@@ -106,7 +108,7 @@ Each camera keeps 12 seconds of catch-up frames, at 640 pixels wide, for its mai
 | **Person ReID model** | `reid_model_path` | | OpenVINO whole-person embedding model. Face-recognition models are not compatible. |
 | **ReID device** | `reid_device` | `AUTO` | Runs in a separate inference worker |
 | **Appearance similarity** | `reid_match_threshold` | `0.70` | Higher reduces accidental joins but recovers fewer lost identities |
-| **Remember lost appearance** | `reid_max_age_seconds` | `30` | Seconds a lost person can recover the same ID |
+| **Remember lost appearance** | `reid_max_age_seconds` | `30` | Seconds ReID remembers how a lost person or vehicle looked. A match in that time gives back the old ID, or, with **Entity relink after long gaps**, a new ID linked to it |
 | **Vehicle ReID enabled** | `vehicle_reid_enabled` | `false` | Use vehicle appearance |
 | **Vehicle ReID model** | `vehicle_reid_model_path` | | Separate OpenVINO whole-vehicle model |
 | **Vehicle labels** | `vehicle_reid_labels` | `car`, `truck`, `bus`, `motorcycle` | Labels that use vehicle appearance |
@@ -114,9 +116,9 @@ Each camera keeps 12 seconds of catch-up frames, at 640 pixels wide, for its mai
 | **Vehicle appearance similarity** | `vehicle_reid_match_threshold` | `0.80` | |
 | **Maximum appearance checks** | `reid_max_embeddings_per_frame` | `8` | Combined person and vehicle ReID work per frame |
 | **Refresh appearance every** | `reid_refresh_interval_frames` | `8` | Matched samples between refreshes |
-| **Recover missed appearance evidence** | `deferred_reid_enabled` | `true` | Use the saved incident image when full tracking finished or was skipped |
+| **Fingerprint untracked incidents from their saved image** (Smart Search, **Appearance search for untracked incidents**) | `deferred_reid_enabled` | `true` | Use the saved incident image when full tracking finished or was skipped |
 | **Recovery delay** | `deferred_reid_delay_seconds` | `20` | Wait for stronger tracking evidence first |
-| **Nearby-camera window** | `related_sequence_window_seconds` | `30` | Seconds either side used for sequence candidates |
+| **Nearby-camera window** (**Across cameras**) | `related_sequence_window_seconds` | `30` | Seconds either side used for sequence candidates |
 
 Appearance signatures also feed the durable appearance index, related-incident suggestions and cross-camera investigation.
 
