@@ -376,10 +376,10 @@ export function ShadowRunPage({ timeZone }) {
       setState({ day: dayBody, pairs: pairBody.pairs, thresholds: pairBody.thresholds });
       setCardsState({ status: "loading", error: "" });
       todayCards(day, timeZone, signal)
-        .then(({ cards: found, error }) => {
+        .then(({ cards: found, error, total, truncated }) => {
           if (signal.aborted) return;
           setCards(found);
-          setCardsState({ status: error ? "error" : "ready", error });
+          setCardsState({ status: error ? "error" : "ready", error, total, loaded: found.size, truncated });
         })
         .catch(() => {});  // aborted by a newer load
     } catch (error) {
@@ -467,6 +467,7 @@ export function ShadowRunPage({ timeZone }) {
           )}
           <h3 className="shadow-run-section-title">The differences</h3>
           {cardsState.error ? <p className="muted shadow-run-cards-error" role="status">{cardsState.error} Times and cameras still come from the comparison.</p> : null}
+          {cardsState.truncated ? <p className="muted shadow-run-cards-error" role="status">This day has {cardsState.total} incidents in today's system; pictures and titles were loaded for the first {cardsState.loaded}. A card without a picture may simply be beyond that.</p> : null}
           <PairList pairs={pairs} cameras={dayBody.cameras} cards={cards} cardsState={cardsState.status} timeZone={timeZone} selectedKey={selectedKey}
             onSelect={(key) => { setSelectedKey(key === selectedKey ? "" : key); setFocusStretch(""); }} onVerdict={setVerdict} />
           <div id="shadow-run-explained">

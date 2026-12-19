@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 
 globalThis.window = { __SURVNG_BASE_PATH__: "/survng" };
 globalThis.document = { documentElement: { dataset: {} } };
-const { loadTodayCards, todayCardPicture, todayCardTitle } = await import("../src/shadowRun/todayCards.mjs");
+const { loadTodayCards, todayCardPicture, todayCardTitle, todayCardsQuery } = await import("../src/shadowRun/todayCards.mjs");
 const { eventThumbnailUrl } = await import("../src/shared/mediaUrls.js");
 
 // The same cover the Incidents page shows: with no snapshot_url it falls back
@@ -28,6 +28,11 @@ let result = await loadTodayCards(async (url) => { calls.push(url); return reply
 assert.equal(result.error, "");
 assert.equal(result.cards.get("incident-gate-1049"), noSnapshotUrl);
 assert.match(calls[0], /day=2026-12-19.*time_zone=UTC/);
+// Every kind of incident: the route's default ("motion") leaves out every
+// incident with a detected person, vehicle or animal.
+assert.equal(new URL(calls[0], "http://localhost").searchParams.get("event_type"), "all");
+assert.equal(todayCardsQuery("2026-12-19", "UTC", 2).get("offset"), "200");
+assert.equal(result.truncated, false);
 result = await loadTodayCards(async () => reply(500, {}), "2026-12-19", "UTC");
 assert.match(result.error, /could not be loaded \(HTTP 500\)/);
 result = await loadTodayCards(async () => { throw new TypeError("Failed to fetch"); }, "2026-12-19", "UTC");
@@ -40,5 +45,15 @@ assert.equal(result.cards.size, 0);  // empty is not an error
 const controller = new AbortController();
 controller.abort();
 await assert.rejects(loadTodayCards(async () => { throw new DOMException("aborted", "AbortError"); }, "2026-12-19", "UTC", controller.signal));
+
+// More incidents than the 5 pages of 100 that are loaded: said, not hidden.
+const many = (offset) => Array.from({ length: 100 }, (_, i) => ({ id: `incident-${offset + i}` }));
+result = await loadTodayCards(async (url) => {
+  const offset = Number(new URL(url, "http://localhost").searchParams.get("offset"));
+  return reply(200, { items: many(offset), total: 730 });
+}, "2026-12-19", "UTC");
+assert.equal(result.cards.size, 500);
+assert.equal(result.total, 730);
+assert.equal(result.truncated, true);
 
 console.log("shadow run today cards tests passed");

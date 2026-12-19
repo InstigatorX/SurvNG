@@ -321,3 +321,33 @@ def test_live_lists_open_stretches_with_their_first_picture(seeded):
     body = client.get("/api/shadow-run/live").json()
     assert body["stretches"][0]["first_picture_id"] is not None
     assert body["stretches"][0]["camera_name"] == "Driveway" and body["stretches"][0]["status"] == "still going"
+
+
+def test_todays_cards_search_returns_incidents_with_detected_objects(tmp_path):
+    """The shadow page asks the existing incident search with these parameters
+    (frontend/src/shadowRun/todayCards.mjs, todayCardsQuery). Incidents with a
+    detected object must come back: they are the ones that pair with shadow
+    incidents. Without event_type the route's default ("motion") leaves them out."""
+    import json as _json
+
+    from survng.app.events import EventStore
+    from survng.app.incident_queries import IncidentQueryDependencies, IncidentQueryService, create_incident_query_router
+
+    store = EventStore(tmp_path)
+    store.add_event("gate", "object", created_at="2026-12-19T10:49:00+00:00",
+                    objects_json=_json.dumps([{"label": "person", "confidence": 0.9}]))
+    store.add_event("downstairs", "motion", created_at="2026-12-19T10:58:00+00:00")
+    manager = SimpleNamespace(events=store, face_identity_observations=lambda _ids: [])
+    app = FastAPI()
+    app.include_router(create_incident_query_router(IncidentQueryDependencies(
+        get_manager=lambda: manager, manager_lock=threading.RLock()), IncidentQueryService()).router)
+    client = TestClient(app)
+    page = {"day": "2026-12-19", "event_type": "all", "compact": "true", "limit": "100", "offset": "0",
+            "time_zone": "UTC"}
+    body = client.get("/api/incidents/search", params=page).json()
+    assert body["total"] == 2
+    assert {item["camera_id"] for item in body["items"]} == {"gate", "downstairs"}
+    with_object = next(item for item in body["items"] if item["camera_id"] == "gate")
+    assert with_object["representative_event_id"] and "person" in with_object["labels"]
+    default = client.get("/api/incidents/search", params={k: v for k, v in page.items() if k != "event_type"}).json()
+    assert {item["camera_id"] for item in default["items"]} == {"downstairs"}  # why event_type=all is needed
