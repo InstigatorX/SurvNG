@@ -6194,10 +6194,10 @@ html.zone-vertex-dragging .zone-canvas-media circle {
 
 .zone-list>button {
   display: grid;
-  grid-template-columns: 12px minmax(0, 1fr) auto;
+  grid-template-columns: 12px minmax(0, 1fr);
   align-items: center;
   min-height: 36px;
-  gap: 8px;
+  gap: 2px 8px;
   text-align: left;
 }
 
@@ -6206,10 +6206,14 @@ html.zone-vertex-dragging .zone-canvas-media circle {
   background: var(--accent-soft);
 }
 
+/* What the zone does with motion and objects, under its name. */
 .zone-list small {
+  grid-column: 2;
+  overflow: hidden;
   color: var(--muted);
   font-size: var(--text-2xs);
-  text-transform: uppercase;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .zone-swatch {
@@ -6225,7 +6229,8 @@ html.zone-vertex-dragging .zone-canvas-media circle {
   gap: 8px;
 }
 
-.zone-field-behavior,
+.zone-field-motion,
+.zone-field-objects,
 .zone-class-field,
 .zone-field-confidence,
 .zone-toggle-stack,

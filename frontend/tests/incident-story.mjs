@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   analysisChips, cardIdentities, coverageChips, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
-  layoutStoryLane, nearestObservation, objectKind, boxFindsSimilar, canFindSimilar, incidentAssistantContext, snapshotDownloadEvent, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
+  layoutStoryLane, nearestObservation, objectKind, boxFindsSimilar, canFindSimilar, appearanceJoinNote, incidentAssistantContext, snapshotDownloadEvent, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
 } from "../src/incidentStory.mjs";
 import { BASE, CAMERAS, queueFor, storyIncident } from "./fixtures/incident-story.mjs";
 
@@ -30,6 +30,12 @@ assert.equal(incidentStoryTitle(incident, { cameraName, objects, people: ["Alex"
 assert.equal(incidentStoryTitle({ camera_id: "front-door", events: [] }, { cameraName }), "Motion at Front Door");
 assert.equal(incidentStoryTitle({ camera_id: "front-door", events: [] }, { cameraName, fallback: "Alex detected at Front Door." }), "Alex detected at Front Door.");
 assert.equal(incidentStoryTitle({ ...incident, scene_objects: [incident.scene_objects[2]] }, { cameraName }), "Possible dog in Lawn");
+// A motion incident shows the objects it saw, which did not qualify, as a motion incident's.
+assert.equal(incidentStoryTitle({ ...incident, kind: "motion" }, { cameraName, objects }), "Motion · car arrives, person walks to Front Door");
+assert.equal(incidentStoryTitle({ ...incident, kind: "motion", scene_objects: [incident.scene_objects[2]] }, { cameraName }), "Motion · possible dog in Lawn");
+assert.equal(incidentStoryTitle({ camera_id: "front-door", kind: "motion", events: [] }, { cameraName }), "Motion at Front Door");
+assert.equal(incidentStoryTitle({ ...incident, kind: "object" }, { cameraName, objects }), "Car arrives, person walks to Front Door");
+assert.equal(incidentStoryTitle({ ...incident, kind: "doorbell" }, { cameraName, objects }), "Car arrives, person walks to Front Door");
 const drivewayPerson = { ...byLabel.person, intervals: byLabel.person.intervals.slice(0, 1) };
 assert.equal(incidentStoryTitle(incident, { cameraName, objects: [drivewayPerson, { ...drivewayPerson, id: "second-track" }] }), "Person activity in Front Driveway");
 const fedex = { label: "FedEx", noun: "vehicle", status: "automatic" };
@@ -133,6 +139,10 @@ assert.deepEqual(coverageChips({ episodes: [{ camera_id: "front-door", coverage:
 const waiting = { camera_id: "side-yard", coverage: { state: "incomplete", reason: "analysis pending", gaps: [] } };
 assert.deepEqual(coverageChips({ episodes: [waiting] }, cameraName), []);
 assert.deepEqual(coverageChips({ labels: ["person"], episodes: [waiting] }, cameraName), [{ tone: "warn", text: "Side Yard analysis pending" }]);
+// An object incident expects analysis; a motion incident that saw a cat does too.
+assert.deepEqual(coverageChips({ kind: "object", episodes: [waiting] }, cameraName), [{ tone: "warn", text: "Side Yard analysis pending" }]);
+assert.deepEqual(coverageChips({ kind: "motion", labels: ["cat"], episodes: [waiting] }, cameraName), [{ tone: "warn", text: "Side Yard analysis pending" }]);
+assert.deepEqual(coverageChips({ kind: "motion", episodes: [waiting] }, cameraName), []);
 // Motion with recorded analysis queued is waiting on it like anything else.
 assert.deepEqual(coverageChips({ episodes: [{ camera_id: "side-yard", coverage: { state: "incomplete", reason: "recorded analysis queued", gaps: [] } }] }, cameraName),
   [{ tone: "warn", text: "Side Yard analysis pending" }]);
@@ -162,6 +172,13 @@ assert.equal(boxFindsSimilar(byLabel.dog), false, "an uncertain sighting's box o
 assert.equal(canFindSimilar({ ...byLabel.car, source_event_id: null }), false);
 assert.equal(canFindSimilar({ ...byLabel.car, object_index: undefined }), false);
 assert.equal(canFindSimilar(null), false);
+
+// A ReID-only join is noted quietly on the object; none, no note.
+assert.equal(appearanceJoinNote(byLabel.person), "");
+assert.equal(appearanceJoinNote({ appearance_joins: [{ gap_seconds: 12.4, similarity: 0.81 }] }),
+  "Linked by appearance: out of view for 12 s, then recognised as the same one");
+assert.equal(appearanceJoinNote({ appearance_joins: [{ gap_seconds: 6.2 }, { gap_seconds: 31.0 }] }),
+  "Linked by appearance 2 times: out of view for up to 31 s");
 
 // The snapshot download is the representative event's saved snapshot, only when there is one.
 assert.equal(snapshotDownloadEvent(incident), null, "no saved snapshot, nothing to download");

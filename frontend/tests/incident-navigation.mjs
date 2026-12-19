@@ -40,8 +40,15 @@ assert.equal(incidentDetailQuery(incidents[0]), "event_ids=101%2C102&gap_seconds
 assert.equal(incidentDetailQuery({ events: [{ id: 101 }, { id: 101 }, { id: "bad" }] }), "event_ids=101&gap_seconds=45");
 assert.equal(incidentDetailQuery({ events: [] }), "");
 assert.equal(linkedIncidentEventFilter({ kind: "motion", object_event_count: 0 }), "motion");
-assert.equal(linkedIncidentEventFilter({ kind: "motion", object_event_count: 1 }), "object");
+// The server files incidents by kind: a motion incident that saw an ignored cat is under Motion.
+assert.equal(linkedIncidentEventFilter({ kind: "motion", object_event_count: 1, has_objects: true }), "motion");
 assert.equal(linkedIncidentEventFilter({ kind: "object" }), "object");
+assert.equal(linkedIncidentEventFilter({ kind: "doorbell", has_objects: true }), "motion");
+assert.equal(linkedIncidentEventFilter({ kind: "speech" }), "motion");
+// Payloads without a kind go by whether objects were detected.
+assert.equal(linkedIncidentEventFilter({ object_event_count: 1 }), "object");
+assert.equal(linkedIncidentEventFilter({ has_objects: true }), "object");
+assert.equal(linkedIncidentEventFilter({ kind: "unknown" }), "motion");
 
 const mosaicEvents = incidentMosaicEvents({ events: [
   { id: 3, created_at: "2026-08-08T12:00:03Z" },

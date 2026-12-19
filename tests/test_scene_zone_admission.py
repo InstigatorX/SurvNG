@@ -288,29 +288,33 @@ def test_unverified_alignment_and_class_limited_zones_do_not_place_motion():
         notice=motion_notice([0.3, 0.1, 0.5, 0.4], alignment={"reliable": True, "scale_x": 1.0, "scale_y": 1.0, "offset_x": 0.0, "offset_y": 0.5}),
     )
     assert shifted["reason"] == "eligible_zone_motion"
+    # Motion counts in an incident zone whatever classes it lists.
     cars_only = policy(zone("Driveway", "incident", 0.5, 1, classes=["car"]), require=True)
-    assert evaluate_scene_establishment(bare_sample(), policy=cars_only, notice=motion_notice([0.3, 0.6, 0.5, 0.9]))["reason"] == "outside_incident_zone"
+    assert evaluate_scene_establishment(bare_sample(), policy=cars_only, notice=motion_notice([0.3, 0.6, 0.5, 0.9]))["reason"] == "eligible_zone_motion"
     people_ignore = policy(zone("People", "ignore", 0, 1, classes=["person"]), require=False)
     assert evaluate_scene_establishment(bare_sample(), policy=people_ignore, notice=motion_notice([0.3, 0.6, 0.5, 0.9]))["reason"] == "eligible_zone_motion"
     malformed = evaluate_scene_establishment(bare_sample(), policy=restricting(), notice=motion_notice([0.5, 0.6, 0.3, 0.9], ["x", 1, 2, 3]))
     assert malformed["reason"] == "insufficient_spatial_evidence"
 
 
-def test_full_frame_motion_regions_do_not_open_an_incident():
-    # Without a zone restriction every valid region is full-frame eligible.
-    # A correlation notice that nothing explains must stay unconfirmed.
+def test_full_frame_motion_regions_open_a_motion_incident():
+    # Without zones the whole frame counts, for motion as for objects. Motion
+    # that no qualifying object explains makes a motion incident.
     for zones in (policy(require=False), policy()):
-        pending = evaluate_scene_establishment(
+        motion = evaluate_scene_establishment(
             bare_sample(), policy=zones, notice=motion_notice([0.3, 0.6, 0.5, 0.9], correlation=True),
         )
-        assert pending["zone_interpretation"]["restricting"] is False
-        assert pending["status"] == "pending"
-        assert pending["reason"] == "awaiting_activity_confirmation"
+        assert motion["zone_interpretation"]["restricting"] is False
+        assert motion["status"] == "supported"
+        assert motion["reason"] == "eligible_zone_motion"
+        assert motion["incident_kind"] == "motion"
         uncorrelated = evaluate_scene_establishment(
             physical(["car"], [box(20, 80)], confidence=0.9),
             policy=zones, notice=motion_notice([0.7, 0.05, 0.9, 0.3], correlation=True),
         )
-        assert uncorrelated["reason"] == "object_not_motion_correlated"
+        assert uncorrelated["reason"] == "eligible_zone_motion"
+        assert uncorrelated["incident_kind"] == "motion"
+        assert uncorrelated["supporting_observation_ids"] == []
 
 
 def test_activity_witnesses_do_not_clobber_eligible_zone_motion():
@@ -468,7 +472,9 @@ def test_policy_snapshot_records_the_detector_threshold_without_alert_settings()
     assert stamped["confidence_threshold"] == 0.7
     assert stamped["class_confidence_thresholds"] == {"robot_lawnmower": 0.8}
     assert "notifications_enabled" not in json.dumps(stamped)
-    assert "confidence_threshold" not in stamped["zones"][0]
+    # The zone's own threshold and motion switch are part of admission.
+    assert stamped["zones"][0]["confidence_threshold"] == 0.2
+    assert stamped["zones"][0]["exclude_from_ema"] is False
     assert "confidence_threshold" not in establishment_zone_policy(camera)
 
 

@@ -1,5 +1,6 @@
 import { CameraHomeKitSettings, HomeKitSettings } from "./HomeKitSettings.jsx";
 import { WeatherSettings } from "./WeatherSettings.jsx";
+import { RecordedDecodeSettings } from "./RecordedDecodeSettings.jsx";
 import { SystemReviewPanel } from "./SystemReviewPanel.jsx";
 import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -65,6 +66,7 @@ import { logPayloadSignature } from "../pollingPolicy.mjs";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { motionAuditRegions } from "../motionAudit.mjs";
 import { clampZoneView, insertZonePointWithIndex, zoomZoneView } from "../zoneGeometry.mjs";
+import { ZONE_MOTION_OPTIONS, ZONE_OBJECT_OPTIONS, zoneObjectFieldsApply, zoneSummary, zoneSwitchPatch, zoneSwitches } from "../zoneSwitches.mjs";
 import { ADMIN_NAV_GROUPS, GENERAL_SECTION_LABELS, adminDestination, adminWorkspaceSearch, baselineCamerasAfterSave, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, readAdminSubsection, resolveAdminWorkspace, saveFailureMessage, telemetryDestinationGroup, telemetryLocationOptions } from "../adminWorkspace.mjs";
 import { appUrl, mediaUrl, fetch } from "../shared/api.js";
 import { MEDIA_STORAGE_ROLES, CAMERA_ADMIN_SECTIONS, TELEMETRY_ADMIN_SECTIONS, HEALTH_TELEMETRY_SECTIONS, GENERAL_ADMIN_SECTIONS, US_TIME_ZONES, THEMES } from "../shared/constants.js";
@@ -2503,7 +2505,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
                         <option value="">Use global ({(config.detector?.require_incident_zone ?? true) ? "Zones" : "Zones + Full Frame"})</option>
                         <option value="true">Zones</option>
                         <option value="false">Zones + Full Frame</option>
-                      </select><small>Ignore zones always suppress their matching object classes.</small></label>
+                      </select><small>Zones that ignore objects or motion apply in either mode.</small></label>
                       <StationarySettingsFields detector={config.detector} camera={selectedCamera} onChange={(field, value) => updateCamera(selectedCamera.id, [field], value)} />
                     </div> : null}
 
@@ -2692,6 +2694,8 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
   const gestureRef = useRef(null);
   const snapshotUrl = useMemo(() => appUrl(`/api/cameras/${camera.id}/zone-snapshot.jpg?source=live&t=${Date.now()}`), [camera.id]);
   const selectedZone = zones[selectedIndex] || null;
+  const selectedSwitches = zoneSwitches(selectedZone);
+  const objectFieldsApply = zoneObjectFieldsApply(selectedZone);
   viewRef.current = view;
 
   useEffect(() => {
@@ -2769,6 +2773,7 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
       confidence_threshold: null,
       behavior: "incident",
       exclude_from_ema: false,
+      motion_incidents: true,
       notifications_enabled: true,
       trigger: "bottom_center",
     }];
@@ -2952,7 +2957,7 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
                 <button type="button" key={`${zone.name}-${index}`} className={index === selectedIndex ? "active" : ""} onClick={() => setSelectedIndex(index)}>
                   <span className="zone-swatch" style={{ background: zone.color || "#22c55e" }} />
                   <span>{zone.name || `Zone ${index + 1}`}</span>
-                  <small>{zone.behavior === "none" ? "no object effect" : zone.behavior}{zone.exclude_from_ema ? " · EMA excluded" : ""}</small>
+                  <small>{zoneSummary(zone)}</small>
                 </button>
               ))}
               {!zones.length ? <div className="empty-state compact">No zones configured.</div> : null}
@@ -2964,11 +2969,12 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
               <div className="zone-fields">
                 <label className="zone-field-name">Name<input value={selectedZone.name || ""} onChange={(event) => replaceZone(selectedIndex, { name: event.target.value })} /></label>
                 <label className="zone-field-color">Color<input className="zone-color-input" type="color" value={selectedZone.color || "#22c55e"} onChange={(event) => replaceZone(selectedIndex, { color: event.target.value })} /></label>
-                <label className="zone-field-behavior">Behavior<select value={selectedZone.behavior || "incident"} onChange={(event) => replaceZone(selectedIndex, { behavior: event.target.value })}><option value="incident">Incident</option><option value="ignore">Ignore</option><option value="none">No object effect</option></select></label>
+                <label className="zone-field-motion" title="Report: validated motion here can make a motion incident when no object qualifies (with Incident eligibility set to Zones, only in zones that report objects). Detect: motion here still triggers detection and helps find objects, but never makes a motion incident by itself; use it where motion is noisy, like a lawn in wind or snow. Ignore: motion here never validates, triggers EMA or makes a motion incident, so objects here are found only through motion elsewhere; use it for a spot that should never trigger, like a pulsing light. Objects here always follow Objects.">Motion<select value={selectedSwitches.motion} onChange={(event) => replaceZone(selectedIndex, zoneSwitchPatch({ motion: event.target.value }))}>{ZONE_MOTION_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+                <label className="zone-field-objects" title="Report: the chosen classes here can make an object incident. Ignore: objects here never make an incident, even where another zone reports them; their movement can still count as motion. No Effect: this zone doesn't judge objects; other zones, or the rest of the picture, decide.">Objects<select value={selectedSwitches.objects} onChange={(event) => replaceZone(selectedIndex, zoneSwitchPatch({ objects: event.target.value }))}>{ZONE_OBJECT_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
                 <div className="zone-class-field">
                   <span>Object Classes</span>
-                  <details className={`zone-class-dropdown${selectedZone.behavior === "none" ? " disabled" : ""}`}>
-                    <summary>{selectedZone.behavior === "none" ? "Not used" : selectedZone.object_classes?.length ? selectedZone.object_classes.join(", ") : "All classes"}</summary>
+                  <details className={`zone-class-dropdown${objectFieldsApply ? "" : " disabled"}`}>
+                    <summary>{!objectFieldsApply ? "Not used" : selectedZone.object_classes?.length ? selectedZone.object_classes.join(", ") : "All classes"}</summary>
                     <div className="zone-class-menu">
                       <label>
                         <input type="checkbox" checked={!selectedZone.object_classes?.length} onChange={() => replaceZone(selectedIndex, { object_classes: [] })} />
@@ -2996,9 +3002,8 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
                     </div>
                   </details>
                 </div>
-                <label className="zone-field-confidence">Confidence<input type="number" min="0.01" max="0.99" step="0.01" placeholder={selectedZone.behavior === "none" ? "N/A" : "Global"} disabled={selectedZone.behavior === "none"} value={selectedZone.confidence_threshold ?? ""} onChange={(event) => replaceZone(selectedIndex, { confidence_threshold: event.target.value === "" ? null : Number(event.target.value) })} /></label>
+                <label className="zone-field-confidence">Confidence<input type="number" min="0.01" max="0.99" step="0.01" placeholder={objectFieldsApply ? "Global" : "N/A"} disabled={!objectFieldsApply} value={selectedZone.confidence_threshold ?? ""} onChange={(event) => replaceZone(selectedIndex, { confidence_threshold: event.target.value === "" ? null : Number(event.target.value) })} /></label>
                 <div className="zone-toggle-stack">
-                  <label title="Motion inside this zone will not validate or trigger EMA activity. Object incident rules remain unchanged."><input type="checkbox" checked={selectedZone.exclude_from_ema === true} onChange={(event) => replaceZone(selectedIndex, { exclude_from_ema: event.target.checked })} /> Exclude from EMA</label>
                   <label title="Allow Home Assistant and MQTT incident notifications for this zone."><input type="checkbox" checked={selectedZone.notifications_enabled !== false} onChange={(event) => replaceZone(selectedIndex, { notifications_enabled: event.target.checked })} /> HA/MQTT Notifications</label>
                   <label><input type="checkbox" checked={selectedZone.enabled !== false} onChange={(event) => replaceZone(selectedIndex, { enabled: event.target.checked })} /> Enabled</label>
                 </div>
@@ -4590,7 +4595,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
               <label>Stationary object policy<select value={config.motion_qualification?.stationary_object_tolerance || "balanced"} onChange={(event) => updateConfig(["motion_qualification", "stationary_object_tolerance"], event.target.value)}><option value="low">Light</option><option value="balanced">Standard</option><option value="high">Strong</option></select><small>Coordinates EMA background learning, stationary-motion scoring, and parked-object scene memory. Strong may ignore unusually slow or distant travel.</small></label>
               <StationarySettingsFields detector={config.detector} onChange={(field, value) => updateConfig(["detector", field], value)} />
             </div>
-            <p className="settings-note">Fixed areas stay explicit: Object Ignore zones suppress only their matching classes, and “Exclude from EMA” removes all visual motion in that polygon.</p>
+            <p className="settings-note">Fixed areas stay explicit: zones with Objects set to Ignore suppress only their chosen classes, and zones with Motion set to Ignore remove all visual motion in that polygon.</p>
           </SettingsCard> : null}
 
           {detectionSection === "tracking" ? <SettingsCard icon={Activity} title="Continuous tracking">
@@ -4599,6 +4604,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
               <label className="compact-toggle"><input type="checkbox" checked={config.detector?.best_cover_pass_enabled ?? false} onChange={(event) => updateConfig(["detector", "best_cover_pass_enabled"], event.target.checked)} /><span>Pick the best cover after activity ends</span><small>Once an incident's activity window closes, samples it at a low rate and replaces the cover only with a clearly better view saved from the main recording. Works without tracking, including on-demand mode. Changes the picture only; no new alert is sent.</small></label>
               <label>Best cover frames<input type="number" min="1" max="60" step="1" value={config.detector?.best_cover_max_frames ?? 12} disabled={!(config.detector?.best_cover_pass_enabled ?? false)} onChange={(event) => updateConfig(["detector", "best_cover_max_frames"], Number(event.target.value))} /><small>Most frames checked per incident window; each runs object detection once.</small></label>
               <label>Tracking detail<select value={String(config.detector?.tracking?.sample_fps ?? 2)} onChange={(event) => updateConfig(["detector", "tracking", "sample_fps"], Number(event.target.value))}><option value="1">Lower CPU (1 frame/sec)</option><option value="2">Balanced (2 frames/sec)</option><option value="3">Smoother (3 frames/sec)</option><option value="5">Maximum detail (5 frames/sec)</option></select><small>OpenVINO runs once for every analyzed tracking frame.</small></label>
+              <RecordedDecodeSettings config={config} updateConfig={updateConfig} cameraName={(id) => (config.cameras || []).find((camera) => camera.id === id)?.name || id} />
               <div className="zone-class-field tracking-class-field">
                 <span>Do not track</span>
                 <details className="zone-class-dropdown">
@@ -4628,6 +4634,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                 <label>Tracker implementation<select value={config.detector?.tracking?.implementation ?? "survng_sparse_identity"} onChange={(event) => updateConfig(["detector", "tracking", "implementation"], event.target.value)}><option value="survng_sparse_identity">Sparse Identity (default)</option><option value="survng_hybrid">Hybrid</option></select><small>Applies on config reload for new tracking sessions.</small></label>
                 <label>Retention profile<select value={config.detector?.tracking?.tracking_profile ?? "default"} onChange={(event) => updateConfig(["detector", "tracking", "tracking_profile"], event.target.value)}><option value="default">Default</option><option value="person_retention">Person retention</option></select><small>Person retention raises lost-track grace floors and enables entity relink. Enable person ReID separately.</small></label>
                 <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.entity_relink_enabled ?? false} onChange={(event) => updateConfig(["detector", "tracking", "entity_relink_enabled"], event.target.checked)} /><span>Entity relink after long gaps</span><small>Assigns a durable entity ID to a new tracklet after long-gap ReID recovery without pretending the trajectory stayed continuous.</small></label>
+                <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.entity_relink_joins_objects ?? false} disabled={(config.detector?.tracking?.implementation ?? "survng_sparse_identity") !== "survng_sparse_identity" || !((config.detector?.tracking?.reid_enabled ?? false) || (config.detector?.tracking?.vehicle_reid_enabled ?? false)) || (!(config.detector?.tracking?.entity_relink_enabled ?? false) && (config.detector?.tracking?.tracking_profile ?? "default") !== "person_retention")} onChange={(event) => updateConfig(["detector", "tracking", "entity_relink_joins_objects"], event.target.checked)} /><span>Show relinked objects as one on the incident</span><small>When entity relink recognises a person or vehicle that was out of view, the incident lists it once and notes that it was linked by appearance. Off by default: a wrong link can hide a second person. Needs Sparse Identity, ReID and entity relink. Incidents already tracked keep their links.</small></label>
                 <label>Confirm after detections<input type="number" min="1" max="10" step="1" value={config.detector?.tracking?.min_confirmations ?? 2} onChange={(event) => updateConfig(["detector", "tracking", "min_confirmations"], Number(event.target.value))} /><small>New objects found during an active session need this many matching observations. Incident-starting objects have already passed the event-frame confirmation above.</small></label>
                 <label>Tracking confidence floor<input type="number" min="0.01" max="0.95" step="0.01" value={config.detector?.tracking?.low_confidence_threshold ?? 0.25} onChange={(event) => updateConfig(["detector", "tracking", "low_confidence_threshold"], Number(event.target.value))} /><small>Allows an existing track to survive weaker detections without creating a new incident object.</small></label>
                 <label>Box match overlap<input type="number" min="0.05" max="0.9" step="0.05" value={config.detector?.tracking?.match_iou_threshold ?? 0.2} onChange={(event) => updateConfig(["detector", "tracking", "match_iou_threshold"], Number(event.target.value))} /><small>How much predicted and detected boxes must overlap to retain an ID.</small></label>

@@ -224,3 +224,46 @@ def test_zone_point_edits_are_one_change_and_users_are_named() -> None:
     users_before = {"web_auth": {"users": [{"id": "u1", "username": "alex", "role": "viewer"}]}}
     users_after = {"web_auth": {"users": [{"id": "u1", "username": "alex", "role": "admin"}]}}
     assert _labels(describe_changes(users_before, users_after)) == [("Web auth › Users › alex › Role", "viewer", "admin")]
+
+
+def test_first_zone_save_after_start_is_recorded(monkeypatch, tmp_path) -> None:
+    from survng.app import main
+    from survng.app.camera import CameraWorker
+
+    def zone(name: str, **fields) -> DetectionZone:
+        points = [{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 1}]
+        return DetectionZone(name=name, points=points, **fields)
+
+    loaded = _config(zones=[zone("Grass")])
+    log = ConfigChangeLog(lambda: tmp_path / "log.jsonl")
+    log.seed(loaded)  # As main does at import, before workers exist.
+    # Like AppManager at startup, the worker holds the live config's camera.
+    worker = SimpleNamespace(camera=loaded.cameras[0], _lifecycle_lock=threading.Lock(), motion_qualification=Mock())
+    manager = Mock(workers={"drive": worker})
+    manager.update_camera_zones.side_effect = lambda _camera_id, zones, _previous: CameraWorker.update_zones(worker, zones)
+    monkeypatch.setattr(main, "config", loaded)
+    monkeypatch.setattr(main, "save_config", Mock())
+    monkeypatch.setattr(main, "CONFIG_CHANGE_LOG", log)
+    router = create_config_router(ConfigRouteDependencies(
+        get_config=lambda: main.config,
+        get_manager=lambda: manager,
+        publish_config=lambda next_config: setattr(main, "config", next_config),
+        apply_config=Mock(),
+        reload_manager=Mock(),
+        save_config=main.save_config_with_history,
+        validate_config=Mock(),
+        lock=threading.RLock(),
+        probe_limiter=threading.BoundedSemaphore(1),
+    ))
+    put_zones = next(
+        route.endpoint for route in router.routes
+        if route.path == "/api/config/cameras/{camera_id}/zones" and "PUT" in route.methods
+    )
+
+    put_zones("drive", [zone("Grass"), zone("Xmas Tree")])
+    put_zones("drive", [zone("Grass", behavior="ignore"), zone("Xmas Tree")])
+
+    assert [_labels(entry["changes"]) for entry in log.recent()] == [
+        [("Driveway › Zones › Grass › Behavior", "incident", "ignore")],
+        [("Driveway › Zones › Xmas Tree", "not set", "added")],
+    ]

@@ -749,6 +749,9 @@ class AppManager:
         self._replay_restored_detection_watches()
 
     def _create_camera_worker(self, camera: CameraConfig) -> CameraWorker:
+        # The worker owns its settings: a live update such as a zone edit must
+        # not change the published configuration before it is saved.
+        camera = camera.model_copy(deep=True)
         motion_config = self.config.motion_qualification
         override = camera.motion_qualification
         graphs = resolve_motion_pipeline_graphs(motion_config, override)
@@ -1305,7 +1308,9 @@ class AppManager:
             return False
         worker.update_zones(zones)
         self.mqtt.remove_zone_discovery(camera_id, previous_zones, self.detector.labels)
-        self._mqtt_connected()
+        # The caller publishes the configuration only after saving it, so it
+        # still holds the previous zones.
+        self._mqtt_connected(applied_zones={camera_id: zones})
         return True
 
     def _mqtt_power_command(self, camera_id: str, turn_on: bool) -> bool:
@@ -1777,7 +1782,8 @@ class AppManager:
     def appearance_backfill(self) -> DeferredAppearanceBackfill:
         return self.inference.appearance_backfill
 
-    def _mqtt_connected(self) -> None:
+    def _mqtt_connected(self, *, applied_zones: dict[str, list[DetectionZone]] | None = None) -> None:
+        applied_zones = applied_zones or {}
         self.mqtt.publish_discovery([
             {
                 "id": camera.id,
@@ -1791,7 +1797,7 @@ class AppManager:
                         "enabled": zone.enabled,
                         "object_classes": zone.object_classes or self.detector.labels,
                     }
-                    for zone in camera.zones
+                    for zone in applied_zones.get(camera.id, camera.zones)
                 ],
             }
             for camera in self._unique_cameras()
@@ -1906,6 +1912,11 @@ class AppManager:
         if doorbell_started and camera is not None and camera.doorbell.notify == "always":
             # A press is a visitor at the door: notify whatever the video found.
             return True
+        if payload.get("kind") == "motion":
+            # No qualifying object established it: subjects seen beside the
+            # motion (ignored, below threshold, stationary) do not make it an
+            # object incident, so the motion-incident setting decides.
+            return not self.config.integration_notifications.exclude_motion
         rules = {zone.name: zone.notifications_enabled for zone in camera.zones} if camera else {}
         # Outcomes only analysis requested after the fact reached (a demand
         # job on recorded footage) are shown on the incident, never notified:

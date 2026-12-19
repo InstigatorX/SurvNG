@@ -148,6 +148,9 @@ class DetectionZone(BaseModel):
     max_depth_m: float | None = Field(default=None, ge=0.01, le=500.0)
     behavior: Literal["incident", "ignore", "none"] = "incident"
     exclude_from_ema: bool = False
+    # False is "Detect only": motion here still feeds motion analysis and helps
+    # find objects, but never opens a motion incident by itself.
+    motion_incidents: bool = True
     notifications_enabled: bool = True
     trigger: Literal["bottom_center"] = "bottom_center"
 
@@ -955,6 +958,14 @@ class ObjectTrackingConfig(BaseModel):
     stable_sample_fps: float = Field(default=0.75, ge=0.5, le=1.0)
     adaptive_stable_frames: int = Field(default=3, ge=1, le=30)
     max_catchup_frames_per_tick: int = Field(default=8, ge=1, le=120)
+    # How recorded tracking decodes H.264 and H.265 (HEVC) recordings; other
+    # codecs always decode in software. ``gpu_decode`` decodes on the GPU
+    # (VAAPI) and scales on the CPU: the frames are byte-identical to
+    # software. ``gpu_decode_and_scale`` also scales on the GPU: least CPU,
+    # but the pictures differ slightly and the GPU is shared with the
+    # detector. Either falls back to software when the GPU cannot decode.
+    recorded_decode_h264: Literal["software", "gpu_decode", "gpu_decode_and_scale"] = "software"
+    recorded_decode_hevc: Literal["software", "gpu_decode", "gpu_decode_and_scale"] = "software"
     persist_interval_seconds: float = Field(default=1.0, ge=0.0, le=60.0)
     max_session_seconds: float = Field(default=15.0, ge=3.0, le=120.0)
     recorded_processing_budget_seconds: float = Field(default=60.0, ge=3.0, le=300.0)
@@ -1001,6 +1012,9 @@ class ObjectTrackingConfig(BaseModel):
     sparse_buffer_iou_small: float = Field(default=0.08, ge=0.0, le=0.5)
     sparse_buffer_iou_large: float = Field(default=0.20, ge=0.0, le=0.8)
     entity_relink_enabled: bool = False
+    # Off by default: a wrong appearance join hides a second person, so an
+    # incident follows a relinked tracklet only when the operator asks.
+    entity_relink_joins_objects: bool = False
     ambiguity_min_person_tracks: int = Field(default=2, ge=1, le=32)
 
 

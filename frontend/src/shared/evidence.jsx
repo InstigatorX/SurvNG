@@ -31,7 +31,7 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { recordedIncidentWindow, trackingCoverageAt, containedFrameTransform, incidentTrackFramesAt, incidentReplayTracking, incidentTrackingSource, playbackEpochAt, snapshotTrackOverview, storedObjectTracks, trackFrameAt, trackPathD } from "../objectTrackReplay.mjs";
+import { recordedIncidentWindow, trackingCoverageAt, containedFrameTransform, incidentTrackFramesAt, incidentReplayTracking, incidentTrackingSource, playbackEpochAt, tracksControlState, snapshotTrackOverview, storedObjectTracks, trackFrameAt, trackPathD } from "../objectTrackReplay.mjs";
 import { liveActivityEventId, liveActivityIncidentHref } from "../liveWorkspace.mjs";
 import { adjacentIncident, eventCoverEpoch, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentImageRenderRect, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentProgressiveImageWidth, incidentTrackingFrameSize, incidentZoomLayout, incidentTriggerLabel, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom } from "../incidentNavigation.mjs";
 import { appUrl, fetch } from "./api.js";
@@ -43,6 +43,7 @@ import { FisheyeView } from "./FisheyeView.jsx";
 import { useRuntimeState } from "./runtimeState.jsx";
 import { AI_DETECTION_SAMPLE_MS, advanceDebugDetectionTracks, debugDetectionIou, updateDebugDetectionTracks } from "../debugDetectionTracks.mjs";
 import { apiErrorDetail } from "./apiErrors.mjs";
+import { incidentActivityText, isObjectIncident, kindHeadline, motionIncidentWithObjects } from "../incidentKind.mjs";
 
 export function eventObjects(event) {
   return event.objects || [];
@@ -101,15 +102,21 @@ export function IncidentObjectIcon({ label, size = 14 }) {
   return <Icon size={size} strokeWidth={2.2} aria-hidden="true" />;
 }
 
-export function IncidentObjectBadges({ labels }) {
+// `incident` is given for an incident's own badges: a motion incident that saw
+// objects leads with a Motion badge, then the objects it saw.
+export function IncidentObjectBadges({ labels, incident = null }) {
   if (!labels.length) {
     return <span className="pill quiet object-icon-pill" aria-label="Motion only" title="Motion only"><Radar size={14} strokeWidth={2.2} aria-hidden="true" /></span>;
   }
-  return labels.slice(0, 3).map((label) => (
-    <span className="pill object-icon-pill" key={label} aria-label={label} title={label}>
-      <IncidentObjectIcon label={label} />
-    </span>
-  ));
+  const motion = motionIncidentWithObjects(incident, labels);
+  return <>
+    {motion ? <span className="pill quiet object-icon-pill" aria-label="Motion incident" title="Motion incident"><Radar size={14} strokeWidth={2.2} aria-hidden="true" /></span> : null}
+    {labels.slice(0, motion ? 2 : 3).map((label) => (
+      <span className="pill object-icon-pill" key={label} aria-label={label} title={label}>
+        <IncidentObjectIcon label={label} />
+      </span>
+    ))}
+  </>;
 }
 
 export function IncidentSourceDot({ trigger, className = "", onClick = null, ariaLabel = "", title = "" }) {
@@ -651,14 +658,13 @@ export function StoredTrackVideoOverlay({ videoRef, tracks, coordinateSize, wind
 function liveActivityLabel(incident) {
   if (incident.ai_title) return incident.ai_title;
   const labels = incidentLabels(incident).filter((label) => label !== "face");
-  if (!labels.length) return incident.speech ? "Speech" : incident.has_objects ? "Activity" : "Motion only";
+  if (!labels.length) return incident.speech ? "Speech" : isObjectIncident(incident, incident.has_objects) ? "Activity" : "Motion only";
   const names = labels.slice(0, 2).map((label) => {
     const sightings = incident.scene_objects?.filter((object) => object.label === label);
     const possible = sightings?.length && sightings.every(isUncertainObject);
     return `${possible ? "possible " : ""}${label.replaceAll("_", " ")}`;
   });
-  const text = names.join(" and ");
-  return text.charAt(0).toUpperCase() + text.slice(1) + (labels.length > names.length ? ` +${labels.length - names.length}` : "");
+  return kindHeadline(incident, names.join(" and ") + (labels.length > names.length ? ` +${labels.length - names.length}` : ""));
 }
 
 export function IncidentListItem({ incident, cameraName, timeZone, selected, thumbnailAnnotations, thumbnailObjectFocus = "off", thumbnailObjectFocusZoom = 1, onSelect, onOpenOverlay, livePreview = false, hud = false, thumbnailWidth = null, reviewed = null, reviewDisabled = false, onReviewChange = null, onExplainPriority = null, hudBadges = null, hudBadgesLabel = "" }) {
@@ -667,7 +673,7 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
   const eventId = liveActivityEventId(incident);
   const time = incident.start_at || incident.created_at;
   const fullTime = formatDateTime(time, timeZone);
-  const activityLabel = labels.length ? labels.join(", ") : "Motion only";
+  const activityLabel = incidentActivityText(incident, labels);
   return (
     <article className={`live-activity-item${livePreview ? " live-preview-row" : ""}${hud ? " with-hud" : ""}${hud && reviewed ? " is-reviewed" : ""}${selected ? " selected" : ""}`} aria-current={selected ? "true" : undefined}>
       <button type="button" className="live-activity-select" onClick={() => onSelect(incident)} aria-label={livePreview
@@ -676,14 +682,14 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
         </span>
         {hud ? <span className="sr-only">{activityLabel}</span> : <span className="live-activity-copy">
           {livePreview ? <strong className="live-preview-row-label">{liveActivityLabel(incident)}</strong>
-            : <span className="live-activity-kind"><IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} /><span className="sr-only">{activityLabel}</span></span>}
+            : <span className="live-activity-kind"><IncidentObjectBadges labels={labels} incident={incident} /><IncidentSpeechBadge speech={incident.speech} /><span className="sr-only">{activityLabel}</span></span>}
           <b>{cameraName}</b>
           <time dateTime={time} title={livePreview ? fullTime : undefined}>{livePreview ? formatTimeOnly(time, timeZone) : fullTime}</time>
         </span>}
       </button>
       {hud && <span className="incident-hud incident-hud-objects">
         {onExplainPriority && <PriorityBadge incident={incident} onExplain={onExplainPriority} />}
-        <IncidentObjectBadges labels={labels} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}
+        <IncidentObjectBadges labels={labels} incident={incident} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}
       </span>}
       {hud && <a className="incident-hud incident-hud-where" href={appUrl(`/incidents/${encodeURIComponent(incident.incident_id || incident.id)}`)}
         aria-label={`Open incident at ${cameraName}, ${fullTime}`} title="Open incident">
@@ -979,6 +985,25 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
   const [detectionDebug, setDetectionDebug] = useState(false);
   const [detectionDebugStats, setDetectionDebugStats] = useState(null);
   const [trackingVisible, setTrackingVisible] = useState(false);
+  // The incident's analysis status; Tracks asks it to start where nothing has run.
+  const [trackAnalysis, setTrackAnalysis] = useState(null);
+  const trackAnalysisControl = useRef(null);
+  // The preview reads no analysis status until Tracks is pressed there.
+  const [previewTrackingAsked, setPreviewTrackingAsked] = useState(false);
+  // From the press until the first answer, which may be an error.
+  const [previewAnswerPending, setPreviewAnswerPending] = useState(false);
+  useEffect(() => {
+    setPreviewTrackingAsked(false);
+    setPreviewAnswerPending(false);
+    setTrackAnalysis(null);
+  }, [sourceEvent?.id]);
+  useEffect(() => {
+    if (previewTrackingAsked) void trackAnalysisControl.current?.startUnanalyzed();
+  }, [previewTrackingAsked]);
+  const receiveTrackAnalysis = (next) => {
+    setTrackAnalysis(next);
+    if (next) setPreviewAnswerPending(false);
+  };
   const [analysisToolsOpen, setAnalysisToolsOpen] = useState(false);
   const [previewToolsOpen, setPreviewToolsOpen] = useState(false);
   const [previewAnnotations, setPreviewAnnotations] = useState(false);
@@ -996,7 +1021,7 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
   useEffect(() => {
     if (scenePlayback.selection) {
       setManualDetection(null);
-      if (!livePreview) setTrackingVisible(false);
+      // Tracks stays as chosen: the tracks are for the recording about to play.
       setPlaybackBounds(null);
       setVideoActive(true);
     }
@@ -1376,20 +1401,42 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
       </div>
     </details>
   );
+  const knownTracksControl = tracksControlState(trackingEvent?.object_tracking, trackAnalysis, trackingEvent?.camera_id || null);
+  // Before the preview has asked, whether tracking can start is not known: pressing finds out.
+  const previewCanAsk = livePreview && !previewTrackingAsked && !storedTracks.length && Boolean(event.incident_id) && !loading;
+  const tracksControl = previewCanAsk ? { ...knownTracksControl, startable: true } : knownTracksControl;
+  const tracksBusy = tracksControl.running || trackingEvent?.object_tracking?.state === "active"
+    || (livePreview && previewAnswerPending && !storedTracks.length);
+  const tracksOffered = storedTracks.length > 0 || tracksBusy || tracksControl.startable;
+  // Nothing to show and nothing under way: Tracks does not stay chosen.
+  useEffect(() => {
+    if (trackingVisible && !tracksOffered) setTrackingVisible(false);
+  }, [trackingVisible, tracksOffered]);
   const mediaTools = <>
-    {(!livePreview || storedTracks.length > 0) ? <button
+    {(!livePreview || storedTracks.length > 0 || tracksControl.running || tracksControl.startable || previewTrackingAsked) ? <button
       type="button"
       className={`tile-control-button tracking-trail-toggle ${trackingVisible ? "active" : ""}`}
       onClick={() => {
         if (livePreview && !trackingVisible) setDetectionDebug(false);
+        if (!trackingVisible && !storedTracks.length && tracksControl.startable) {
+          // Stays chosen so the tracks show as soon as they are stored.
+          if (previewCanAsk) { setPreviewTrackingAsked(true); setPreviewAnswerPending(true); }
+          else void trackAnalysisControl.current?.startUnanalyzed();
+          setTrackingVisible(true);
+          return;
+        }
         setTrackingVisible((visible) => !visible);
       }}
-      disabled={!storedTracks.length}
-      title={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}` : "No stored tracks for this event"}
-      aria-label={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracks` : "Stored object tracks unavailable"}
+      disabled={!tracksOffered}
+      aria-busy={tracksBusy ? true : undefined}
+      title={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}`
+        : tracksBusy ? "Tracking this recording; tracks appear when ready" : trackAnalysis?.error ? `${trackAnalysis.error}${tracksControl.startable ? " Press to try again." : ""}`
+          : tracksControl.startable ? "Track the objects in this recording" : "No stored tracks for this event"}
+      aria-label={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracks${tracksBusy ? ", tracking in progress" : ""}`
+        : tracksBusy ? "Tracking in progress" : tracksControl.startable ? "Track the objects in this recording" : "Stored object tracks unavailable"}
       aria-pressed={trackingVisible}
     >
-      <ListTree size={16} /> Tracks
+      <ListTree size={16} /> {tracksBusy ? "Tracking…" : "Tracks"}
     </button> : null}
     {(!livePreview || previewCanPlay) ? <button
       type="button"
@@ -1555,8 +1602,11 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
             </div>
           ) : null}
         </div>
+        {/* Opening an incident starts nothing: Tracks is the way to ask for tracking.
+            The preview reads no analysis status until Tracks is pressed there. */}
+        {livePreview && previewTrackingAsked && event.incident_id ? <div hidden><IncidentAnalysisStatus key={event.incident_id || event.id} incidentId={event.incident_id} autoStart={false} startButton={false} onState={receiveTrackAnalysis} controlRef={trackAnalysisControl} onDetail={(detail) => setCorrectedScene((current) => current?.id === detail.id && Number(current.revision) > Number(detail.revision) ? current : detail)} /></div> : null}
         {!livePreview ? <div className="event-detail-body">
-          <IncidentAnalysisStatus key={event.incident_id || event.id} incidentId={event.incident_id} onDetail={(detail) => setCorrectedScene((current) => current?.id === detail.id && Number(current.revision) > Number(detail.revision) ? current : detail)} />
+          <IncidentAnalysisStatus key={event.incident_id || event.id} incidentId={event.incident_id} autoStart={false} startButton={false} onState={receiveTrackAnalysis} controlRef={trackAnalysisControl} onDetail={(detail) => setCorrectedScene((current) => current?.id === detail.id && Number(current.revision) > Number(detail.revision) ? current : detail)} />
           <IncidentScenePanel key={event.incident_id || event.id} incident={event} timeZone={timeZone} canCorrectIncident={canCorrectIncident} onChanged={(detail) => { setCorrectedScene(detail); onRefresh?.(); }} onSelectEpisode={scenePlayback.select} onPlayScene={scenePlayback.playAll} activeEpisodeId={scenePlayback.episode?.episode_id} onNextEpisode={scenePlayback.hasNext ? scenePlayback.nextEpisode : null} onStopPlayback={scenePlayback.stop} />
           <IncidentSpeechPanel incident={event} timeZone={timeZone} />
           {diagnostics}
