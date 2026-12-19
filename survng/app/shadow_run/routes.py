@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import date
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -39,6 +39,27 @@ class VerdictRequest(BaseModel):
     pair_key: str = Field(pattern=r"^[0-9a-f]{16}$")
     verdict: str = Field(pattern=r"^(shadow|today|unsure|clear)$")
     note: str = Field(default="", max_length=500)
+    # The pair's member incident ids (today's and shadow), so the verdict
+    # follows the pair when members join or leave.
+    members: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(default_factory=list, max_length=64)
+
+
+def attach_verdicts(pairs: list[dict[str, Any]], verdicts: list[dict[str, Any]]) -> None:
+    """Give each pair the newest verdict sharing a member (or its key) with it."""
+    for pair in pairs:
+        members = {side["id"] for side in pair["today"]} | {side["id"] for side in pair["shadow"]}
+        matches = [v for v in verdicts if v["pair_key"] == pair["key"] or members & set(v["members"])]
+        if not matches:
+            pair["verdict"] = None
+            continue
+        newest = max(matches, key=lambda v: v["updated_t"])
+        pair["verdict"] = {
+            "verdict": newest["verdict"], "note": newest["note"], "updated_t": newest["updated_t"],
+            # The pair's shape changed since it was judged.
+            "carried": newest["pair_key"] != pair["key"],
+            # Older verdicts on pairs that have since merged into this one.
+            "superseded": len(matches) - 1,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,12 +330,8 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
         real = real_or_none or []
         pairs = pair_incidents(real, shadow_rows, active.settings)
         cards = incident_cards(store, stretches, names)
-        verdicts = {
-            row["pair_key"]: {"verdict": row["verdict"], "note": row["note"], "updated_t": row["updated_t"]}
-            for row in store.rows("select * from shadow_verdicts")
-        }
+        attach_verdicts(pairs, store.verdicts())
         for pair in pairs:
-            pair["verdict"] = verdicts.get(pair["key"])
             for side in pair["shadow"]:
                 side["card"] = cards.get(side["id"])
         s = active.settings
@@ -347,7 +364,11 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
                 "at_spot": int(_loads(row["present_json"], {}).get("at_spot", 0)) if row["present_json"].startswith("{") else 0,
                 "detections": _loads(row["detections_json"], []),
                 "in_stretch": row["stretch_id"] == stretch_id,
-                "opening": [row["t"], row["seq"]] in [list(item) for item in stretch["opening_looks"]],
+                # Stored looks round t to 3 decimals; the stretch keeps it unrounded.
+                "opening": any(
+                    int(seq) == row["seq"] and abs(float(t) - row["t"]) < 0.002
+                    for t, seq in stretch["opening_looks"]
+                ),
             }
             for row in store.rows(
                 "select * from shadow_looks where camera=? and t >= ? and t <= ? order by t, seq",
@@ -428,9 +449,9 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
     @router.post("/verdicts")
     def post_verdict(body: VerdictRequest) -> dict[str, Any]:
         active, _main_db, _names = runtime()
-        active.store.set_verdict(body.pair_key, body.verdict, body.note.strip())
+        active.store.set_verdict(body.pair_key, body.verdict, body.note.strip(), body.members)
         return {"pair_key": body.pair_key, "verdict": None if body.verdict == "clear" else body.verdict,
-                "note": body.note.strip(), "updated_t": time.time()}
+                "note": body.note.strip(), "updated_t": time.time(), "carried": False, "superseded": 0}
 
     return router
 

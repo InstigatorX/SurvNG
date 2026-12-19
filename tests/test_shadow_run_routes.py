@@ -269,6 +269,49 @@ def test_page_reads_never_wait_for_the_writer_and_lock_waits_are_counted(tmp_pat
     assert store.ledger.totals()["store_lock_wait"]["seconds"] >= 0.2
 
 
+def test_a_verdict_follows_its_pair_when_members_change(seeded):
+    client, manager = _client(seeded)
+    store = manager.shadow_run.store
+    store.set_verdict("a" * 16, "shadow", "first look", ["incident-x", "i-y"])
+    from survng.app.shadow_run.routes import attach_verdicts
+
+    grown = [{"key": "b" * 16, "today": [{"id": "incident-x"}, {"id": "incident-z"}], "shadow": [{"id": "i-y"}]}]
+    attach_verdicts(grown, store.verdicts())
+    assert grown[0]["verdict"]["verdict"] == "shadow" and grown[0]["verdict"]["carried"] is True
+    # Two judged pairs merge: the newest mark shows, the older is counted as superseded.
+    store.set_verdict("c" * 16, "today", "", ["incident-z"])
+    attach_verdicts(grown, store.verdicts())
+    assert grown[0]["verdict"]["verdict"] == "today" and grown[0]["verdict"]["superseded"] == 1
+    # Marking the merged pair replaces both older verdicts.
+    store.set_verdict("b" * 16, "unsure", "", ["incident-x", "incident-z", "i-y"])
+    assert [v["pair_key"] for v in store.verdicts()] == ["b" * 16]
+    store.set_verdict("b" * 16, "clear", "", ["incident-x", "incident-z", "i-y"])
+    assert store.verdicts() == []
+
+
+def test_opening_looks_match_with_live_capture_times(tmp_path):
+    from survng.app.shadow_run.engine import ShadowEngine
+    from survng.app.shadow_run.model import Detection, Look
+
+    engine = ShadowEngine()
+    t0 = 1_797_590_520.123456  # a real receipt time, more than three decimals
+    for i, offset in enumerate((0.0, 0.512345, 1.034567)):
+        engine.look(Look(camera="driveway", t=t0 + offset, seq=i + 1,
+                         detections=(Detection("car", 0.9, (0.1, 0.5, 0.4, 0.8), "Driveway"),)))
+    store = replay_into_store([], tmp_path, ShadowSettings(), synthetic_pictures=False)
+    store.write(engine.drain())
+    stretch_id = store.rows("select id from shadow_stretches")[0]["id"]
+    manager = SimpleNamespace(shadow_run=_Runtime(tmp_path, store), events=SimpleNamespace(db_path=None))
+    config = AppConfig.model_validate({"shadow_run": {"enabled": True}})
+    app = FastAPI()
+    app.include_router(create_shadow_run_router(ShadowRunRouteDependencies(
+        get_config=lambda: config, get_manager=lambda: manager, manager_lock=threading.RLock())))
+    body = TestClient(app).get(f"/api/shadow-run/stretches/{stretch_id}").json()
+    # Still open: the rule is known from the first record on, not only at close.
+    assert body["stretch"]["closed_t"] is None and body["stretch"]["open_rule"] == "two strong frames (vehicle)"
+    assert sum(look["opening"] for look in body["looks"]) == 2
+
+
 def test_live_lists_open_stretches_with_their_first_picture(seeded):
     client, manager = _client(seeded)
     store = manager.shadow_run.store

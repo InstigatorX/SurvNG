@@ -298,6 +298,10 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
             ),
             sql=SHADOW_RUN_COMPARE_SCHEMA,
         ),
+        Migration(
+            "shadow run verdict members",
+            additions=(("shadow_verdicts", "members_json", "text not null default '[]'"),),
+        ),
     ),
     "telemetry": (_baseline(
         ("camera_metric_buckets", "camera_id sampled_at resolution_minutes expected available live_fps "

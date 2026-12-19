@@ -217,6 +217,7 @@ function VerdictBar({ pair, onVerdict }) {
         <button type="button" key={value} className={`nav-button${current === value ? " active" : ""}`} aria-pressed={current === value}
           onClick={() => onVerdict(pair, current === value ? "clear" : value, note)}>{label}</button>
       ))}
+      {pair.verdict?.carried ? <span className="muted shadow-run-carried">carried over: this pair changed shape since it was judged{pair.verdict.superseded ? ` (${pair.verdict.superseded} older verdict${pair.verdict.superseded === 1 ? "" : "s"} replaced on the next mark)` : ""}</span> : null}
       <input type="text" value={note} maxLength={500} placeholder="Note (optional)" aria-label="Note"
         onChange={(event) => setNote(event.target.value)} onBlur={() => current && note !== (pair.verdict?.note || "") && onVerdict(pair, current, note)} />
     </div>
@@ -396,7 +397,10 @@ export function ShadowRunPage({ timeZone }) {
 
   async function setVerdict(pair, verdict, note) {
     try {
-      const saved = await shadowCall("/api/shadow-run/verdicts", { method: "POST", body: { pair_key: pair.key, verdict, note } });
+      const saved = await shadowCall("/api/shadow-run/verdicts", {
+        method: "POST",
+        body: { pair_key: pair.key, verdict, note, members: [...pair.today, ...pair.shadow].map((side) => side.id) },
+      });
       setState((current) => ({
         ...current,
         pairs: current.pairs.map((item) => (item.key === pair.key ? { ...item, verdict: saved.verdict ? saved : null } : item)),

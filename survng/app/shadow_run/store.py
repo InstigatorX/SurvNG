@@ -331,15 +331,35 @@ class ShadowStore:
         rows = self.rows("select * from shadow_pictures where id=?", (int(picture_id),))
         return rows[0] if rows else None
 
-    def set_verdict(self, pair_key: str, verdict: str, note: str) -> None:
-        if verdict == "clear":
-            self._write(lambda conn: conn.execute("delete from shadow_verdicts where pair_key=?", (pair_key,)))
-            return
-        self._write(lambda conn: conn.execute(
-            "insert into shadow_verdicts values (?,?,?,?) on conflict(pair_key) do update set "
-            "verdict=excluded.verdict, note=excluded.note, updated_t=excluded.updated_t",
-            (pair_key, verdict, note, time.time()),
-        ))
+    def set_verdict(self, pair_key: str, verdict: str, note: str, members: list[str] | None = None) -> None:
+        """The owner's mark on a pair, remembered by the pair's member incidents.
+
+        A pair's members change as incidents close or join, so a verdict
+        follows any pair that still shares a member with it. Setting (or
+        clearing) a verdict replaces every older verdict that shares a member:
+        when two judged pairs merge, the owner's latest mark on the merged
+        pair is the one kept.
+        """
+        wanted = set(members or ())
+
+        def apply(conn: sqlite3.Connection) -> None:
+            for row in conn.execute("select pair_key, members_json from shadow_verdicts").fetchall():
+                if row[0] == pair_key or wanted & set(json.loads(row[1] or "[]")):
+                    conn.execute("delete from shadow_verdicts where pair_key=?", (row[0],))
+            if verdict != "clear":
+                conn.execute(
+                    "insert into shadow_verdicts (pair_key, verdict, note, updated_t, members_json) values (?,?,?,?,?)",
+                    (pair_key, verdict, note, time.time(), _json(sorted(wanted))),
+                )
+
+        self._write(apply)
+
+    def verdicts(self) -> list[dict[str, Any]]:
+        return [
+            {"pair_key": row["pair_key"], "verdict": row["verdict"], "note": row["note"],
+             "updated_t": row["updated_t"], "members": json.loads(row["members_json"] or "[]")}
+            for row in self.rows("select * from shadow_verdicts order by updated_t desc")
+        ]
 
     def save_report(self, day: str, report: dict[str, Any]) -> None:
         self._write(lambda conn: conn.execute(

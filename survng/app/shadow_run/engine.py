@@ -308,7 +308,6 @@ class ShadowEngine:
         stretch = cam.stretch
         if stretch is None:
             stretch = self._open(cam, t, doorbell=True)
-            stretch.open_rule = "doorbell"
             if self.settings.pictures_enabled:
                 chooser = StretchPictures(self.settings, stretch.id, camera, t)
                 self.pictures[stretch.id] = chooser
@@ -317,7 +316,6 @@ class ShadowEngine:
                 self.records.extend(chooser.doorbell_first(at_press))
         elif stretch.movement:
             self._promote(cam, stretch, t, kinds=())
-            stretch.open_rule = "Movement promotion (doorbell)"
             stretch.doorbell = True
             promoted = self.pictures.get(stretch.id)
             if promoted is not None:
@@ -560,8 +558,7 @@ class ShadowEngine:
             rules = self._open_rules(cam)
             opening = set(rules)
             if opening:
-                stretch = self._open(cam, look.t, kinds=opening)
-                self._note_rule(stretch, rules)
+                stretch = self._open(cam, look.t, kinds=opening, rules=rules)
                 if cam.window is not None:
                     cam.window.opened = True
                 self._role = "open"
@@ -573,8 +570,7 @@ class ShadowEngine:
             rules = self._open_rules(cam)
             opening = set(rules)
             if opening:
-                self._promote(cam, stretch, look.t, kinds=opening)
-                self._note_rule(stretch, rules, promoted=True)
+                self._promote(cam, stretch, look.t, kinds=opening, rules=rules)
                 self._role = "open"
                 chooser = self.pictures.get(stretch.id)
                 if chooser is not None:
@@ -776,9 +772,16 @@ class ShadowEngine:
         stretch.incident_id = incident.id
         self._emit("incident", **incident.to_record())
 
-    def _open(self, cam: CameraState, t: float, *, kinds: Iterable[str] = (), doorbell: bool = False) -> Stretch:
+    def _open(self, cam: CameraState, t: float, *, kinds: Iterable[str] = (), doorbell: bool = False,
+              rules: dict[str, tuple[str, list[LookSummary]]] | None = None) -> Stretch:
         stretch = self._new_stretch(cam, t)
         stretch.doorbell = doorbell
+        if rules:
+            # Before the first record is written, so an open stretch already
+            # says which rule and which looks opened it.
+            self._note_rule(stretch, rules)
+        elif doorbell:
+            stretch.open_rule = "doorbell"
         cam.stretch = stretch
         self.counters["stretches_opened"] += 1
         self._group(stretch, t)
@@ -808,8 +811,13 @@ class ShadowEngine:
                 self.pictures[stretch.id] = chooser
                 self.records.extend(chooser.open(None, None))
 
-    def _promote(self, cam: CameraState, stretch: Stretch, t: float, *, kinds: Iterable[str]) -> None:
+    def _promote(self, cam: CameraState, stretch: Stretch, t: float, *, kinds: Iterable[str],
+                 rules: dict[str, tuple[str, list[LookSummary]]] | None = None) -> None:
         """A kind qualified on a Movement stretch: it becomes a normal stretch."""
+        if rules:
+            self._note_rule(stretch, rules, promoted=True)
+        else:
+            stretch.open_rule = "Movement promotion (doorbell)"
         stretch.movement = False
         stretch.recorded = True
         stretch.promoted_t = t
