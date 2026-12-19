@@ -132,9 +132,9 @@ class ShadowRuntime:
         self._state_thread: threading.Thread | None = None
         self._last_state_seq: int | None = None
         self._streams: dict[str, tuple[Any, str]] = {}
-        self._gap_retries: list[tuple[str, Any, float | None, str, float]] = []
+        self._gap_retries: list[tuple[str, str, Any, str, float]] = []
         self._inspector_cursor = 0
-        self._gaps: dict[str, tuple[int, str]] = {}
+        self._gaps: dict[str, tuple[int | None, str]] = {}
         self._shed_since: dict[str, float] = {}
         self._policies: dict[str, tuple[int, dict[str, Any]]] = {}
         self._cpu = True

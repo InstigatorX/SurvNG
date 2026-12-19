@@ -478,10 +478,10 @@ class ShadowEngine:
 
         for event in events:
             self._spot_event(cam, event)
-        for item in cam.spots.reappeared:
+        for found in cam.spots.reappeared:
             self.counters["spots_reappeared"] += 1
-            self._emit("spot", camera=cam.camera, t=item["t"], event="reappeared",
-                       spot={"departed_spot": item["departed_spot"], "departed_t": item["departed_t"]})
+            self._emit("spot", camera=cam.camera, t=found["t"], event="reappeared",
+                       spot={"departed_spot": found["departed_spot"], "departed_t": found["departed_t"]})
         cam.spots.reappeared.clear()
 
         stretch = cam.stretch
