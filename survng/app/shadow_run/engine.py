@@ -478,6 +478,11 @@ class ShadowEngine:
 
         for event in events:
             self._spot_event(cam, event)
+        for item in cam.spots.reappeared:
+            self.counters["spots_reappeared"] += 1
+            self._emit("spot", camera=cam.camera, t=item["t"], event="reappeared",
+                       spot={"departed_spot": item["departed_spot"], "departed_t": item["departed_t"]})
+        cam.spots.reappeared.clear()
 
         stretch = cam.stretch
         if stretch is None:
@@ -663,7 +668,10 @@ class ShadowEngine:
             cam.movement_rows = {hour: rows + 1}
             self.counters["movement_opened"] += 1
         else:
+            # Watched, but beyond the hourly row cap: keep a trace so the
+            # report's Movement share can say how many it leaves out.
             self.counters["movement_unrecorded"] += 1
+            self._emit("window", camera=cam.camera, t=t, start=t, outcome="movement_unrecorded")
         cam.stretch = stretch
         if stretch.recorded:
             self._emit("stretch", **stretch.to_record())

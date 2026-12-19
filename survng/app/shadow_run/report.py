@@ -122,7 +122,12 @@ def build_report(
         "from shadow_ledger where hour>=? and hour<? group by stage",
         (int(start // 3600), int(end // 3600) + 1),
     )
-    windows = q("select count(*) n from shadow_windows where t>=? and t<?", (start, end))
+    windows = q("select count(*) n from shadow_windows where t>=? and t<? and outcome='nothing'", (start, end))
+    unrecorded = q(
+        "select camera, count(*) n from shadow_windows where t>=? and t<? and outcome='movement_unrecorded' "
+        "group by camera", (start, end),
+    )
+    reappeared = q("select count(*) n from shadow_spot_events where event='reappeared' and t>=? and t<?", (start, end))
 
     report: dict[str, Any] = {
         "day": day.isoformat(),
@@ -159,6 +164,9 @@ def build_report(
         "movement": {
             "recorded": len(movement),
             "share": round(len(movement) / len(stretches), 3) if stretches else 0.0,
+            # Watched beyond the hourly row cap and not in "recorded" or "share".
+            "unrecorded": sum(r["n"] for r in unrecorded),
+            "unrecorded_by_camera": {r["camera"]: r["n"] for r in unrecorded},
         },
         "would_be_sounds": {"total": len(sounds), "by_camera": dict(sounds_by_camera)},
         "would_be_ai_calls": sum(1 for r in normal if r["would_describe"]),
@@ -171,6 +179,8 @@ def build_report(
             for r in gaps
         ],
         "departures": [{"camera": r["camera"], "t": r["t"], "fact": r["fact"]} for r in departures],
+        # Departures followed by a vehicle at the same place within reappear_window_s.
+        "departures_reappeared": reappeared[0]["n"] if reappeared else 0,
         "ledger": {
             r["stage"]: {"count": r["count"], "seconds": round(r["seconds"] or 0.0, 3), "shed": r["shed"], "failed": r["failed"]}
             for r in ledger
@@ -242,6 +252,10 @@ def render_markdown(report: dict[str, Any]) -> str:
         ]
     else:
         lines += ["## Fast-look recall", "", "Today's incidents could not be read for this day.", ""]
+    lost = int((r["ledger"].get("trigger_lost") or {}).get("count") or 0)
+    if lost:
+        lines += [f"Note: {lost} upstream event(s) were lost before the shadow run saw them (counted, not misses "
+                  "of the rules); some may have been triggers.", ""]
     t, lk, st = r["triggers"], r["looks"], r["stretches"]
     lines += [
         "## Work",
@@ -253,7 +267,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Stretches: {st['opened']} (follow-ons {st['follow_ons']}, interrupted {st['interrupted']}, "
         f"zone not checked {st['zone_not_checked']}). Durations: {st['durations']}.",
         f"- Cameras per incident: {r['incidents']['cameras_per_incident']}.",
-        f"- Movement: {r['movement']['recorded']} rows ({r['movement']['share']:.0%} of stretches).",
+        f"- Movement: {r['movement']['recorded']} rows ({r['movement']['share']:.0%} of stretches); "
+        f"{r['movement']['unrecorded']} more watched beyond the hourly row cap and not counted in that share"
+        f" {r['movement']['unrecorded_by_camera'] or ''}.".replace(" .", "."),
         f"- Would-be sounds by camera: {r['would_be_sounds']['by_camera']}.",
         f"- Busiest camera-hour: {r['busiest_camera_hour']}.",
         "",
@@ -263,7 +279,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines += [f"- {g['camera']}: {g['reason']}, {g['gaps']} gap(s), {g['seconds']} s" for g in r["could_not_look"]]
         lines.append("")
     if r["departures"]:
-        lines += ["## Departures", ""]
+        lines += ["## Departures", "",
+                  f"- Followed by a vehicle at the same place within minutes: {r['departures_reappeared']} "
+                  "(possible false departures)."]
         lines += [f"- {d['camera']} {time.strftime('%H:%M', time.localtime(d['t']))}: {d['fact']}" for d in r["departures"]]
         lines.append("")
     cams = r.get("cameras") or {}
@@ -315,6 +333,8 @@ def summary(report: dict[str, Any] | None) -> dict[str, Any]:
         "follow_ons": int(report["stretches"]["follow_ons"]),
         "incidents": int(report["incidents"]["opened"]),
         "movement_share": float(report["movement"]["share"]),
+        "movement_unrecorded": int(report["movement"].get("unrecorded", 0)),
+        "departures_reappeared": int(report.get("departures_reappeared", 0)),
         "would_be_sounds": int(report["would_be_sounds"]["total"]),
         "would_be_ai_calls": int(report["would_be_ai_calls"]),
         "real_incidents": int(c["real_incidents"]) if c.get("available") else None,

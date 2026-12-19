@@ -318,6 +318,23 @@ def test_records_survive_a_failed_store_write(tmp_path):
     assert runtime.store.rows("select count(*) n from shadow_triggers")[0]["n"] == 1
 
 
+def test_report_shows_unrecorded_movement_and_reappeared_departures(tmp_path):
+    store = ShadowStore(tmp_path)
+    store.write([
+        {"type": "window", "camera": "yard", "t": NOON, "outcome": "movement_unrecorded"},
+        {"type": "window", "camera": "yard", "t": NOON + 5, "outcome": "movement_unrecorded"},
+        {"type": "window", "camera": "yard", "t": NOON + 9, "outcome": "nothing"},
+        {"type": "spot", "camera": "drive", "t": NOON, "event": "departed", "fact": "gone", "spot": {}},
+        {"type": "spot", "camera": "drive", "t": NOON + 60, "event": "reappeared", "spot": {}},
+    ])
+    report = build_report(store, date(2026, 12, 18), ShadowSettings())
+    assert report["movement"]["unrecorded"] == 2 and report["movement"]["unrecorded_by_camera"] == {"yard": 2}
+    assert report["looks"]["empty_windows"] == 1
+    assert report["departures_reappeared"] == 1
+    assert summary(report)["movement_unrecorded"] == 2 and summary(report)["departures_reappeared"] == 1
+    assert "not counted in that share" in render_markdown(report)
+
+
 def test_untrusted_geometry_on_a_zoned_camera_is_flagged_not_zoned(tmp_path):
     camera = CameraConfig(
         id="door", name="Door", stream_url="rtsp://example.invalid/main",

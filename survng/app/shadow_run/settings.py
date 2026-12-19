@@ -105,6 +105,9 @@ class ShadowSettings:
     animal_staying_after_s: float = 300.0
     staying_forget_unseen_s: float = 300.0
     departure_unseen_s: float = 30.0
+    # A new vehicle at a just-departed place within this time is reported
+    # as "reappeared" (a measure of false departures).
+    reappear_window_s: float = 300.0
     # A box touches a spot when IoU with it is above this.
     touch_iou: float = 0.05
 

@@ -35,6 +35,9 @@ class Spot:
     status: str = PROVISIONAL
     became_t: float | None = None
     away_seen: bool = False
+    # Looked-clock value when a vehicle box last overlapped this spot without
+    # matching it: the place is not vacant while that keeps happening.
+    last_overlap_clock: float | None = None
     # The first box seen per light mode. A spot's box may be refined, but only
     # while it still overlaps this anchor, so a spot never follows a subject.
     anchors: dict[str, Box] = field(default_factory=dict)
@@ -60,6 +63,7 @@ class Spot:
             "status": self.status,
             "became_t": self.became_t,
             "away_seen": self.away_seen,
+            "last_overlap_clock": self.last_overlap_clock,
             "anchors": {light: [round(v, 5) for v in box] for light, box in self.anchors.items()},
         }
 
@@ -89,6 +93,7 @@ class Spot:
             status=str(record.get("status") or PROVISIONAL),
             became_t=record.get("became_t"),
             away_seen=bool(record.get("away_seen")),
+            last_overlap_clock=record.get("last_overlap_clock"),
         )
 
 
@@ -114,6 +119,10 @@ class SpotMemory:
     settings: ShadowSettings
     spots: list[Spot] = field(default_factory=list)
     next_id: int = 1
+    # (t, box, spot id) of recent departures, and reappearances found since
+    # the engine last collected them.
+    recent_departures: list[tuple[float, Box, int]] = field(default_factory=list)
+    reappeared: list[dict[str, Any]] = field(default_factory=list)
 
     # -- matching -----------------------------------------------------------
     def _score(self, spot: Spot, box: Box, light: str, loose: bool) -> tuple[float, bool]:
@@ -193,11 +202,17 @@ class SpotMemory:
                     matches[index].touching = True
                     break
 
-        # A vehicle seen away from every standing spot (a moving vehicle).
-        vehicle_away = any(
-            kind == "vehicle" and matches[index].spot_status not in (STANDING,)
-            for index, (kind, _box) in enumerate(detections)
-        )
+        # Departure evidence belongs to one spot: an unmatched vehicle box that
+        # overlaps that standing spot (the parked vehicle pulling out of its
+        # place). A passing car elsewhere in the frame says nothing about it.
+        overlapping: dict[int, bool] = {}
+        for spot in self.spots:
+            if spot.kind != "vehicle" or spot.status != STANDING:
+                continue
+            for index, (kind, box) in enumerate(detections):
+                if kind == "vehicle" and matches[index].spot_id != spot.id and iou(spot.box_for(light), box) > s.touch_iou:
+                    overlapping[spot.id] = True
+                    break
 
         # New provisional spots for unmatched boxes.
         for index, (kind, box) in enumerate(detections):
@@ -231,10 +246,16 @@ class SpotMemory:
                     events.append(SpotEvent("dropped", spot.to_record(), t))
                     continue
             elif spot.status == STANDING:
-                if vehicle_away:
+                if overlapping.get(spot.id):
                     spot.away_seen = True
-                if spot.away_seen and unseen >= s.departure_unseen_s:
+                    spot.last_overlap_clock = clock
+                # Departed: a vehicle was seen leaving this place, and the place
+                # has been vacant (no matching or overlapping vehicle box) in
+                # every look of the last departure_unseen_s of looked time.
+                vacant = clock - max(spot.last_seen_clock, spot.last_overlap_clock or spot.last_seen_clock)
+                if spot.away_seen and vacant >= s.departure_unseen_s:
                     events.append(SpotEvent("departed", spot.to_record(), t))
+                    self.recent_departures.append((t, spot.box_for(light), spot.id))
                     continue
                 if unseen >= s.standing_forget_unseen_s:
                     events.append(SpotEvent("forgotten", spot.to_record(), t))
@@ -258,6 +279,16 @@ class SpotMemory:
             # Drop the provisional spot that has gone longest without a match.
             oldest = min(provisional, key=lambda spot: (spot.last_seen_clock, spot.first_seen_t))
             self.spots.remove(oldest)
+        if kind == "vehicle":
+            window = s.reappear_window_s
+            self.recent_departures = [d for d in self.recent_departures if t - d[0] <= window]
+            for departed_t, departed_box, departed_id in self.recent_departures:
+                if iou(departed_box, box) >= s.spot_match_iou:
+                    # A vehicle back at a place minutes after its "departure":
+                    # possibly a false departure. Counted so the week measures it.
+                    self.reappeared.append({"departed_spot": departed_id, "departed_t": departed_t, "t": t})
+                    self.recent_departures.remove((departed_t, departed_box, departed_id))
+                    break
         spot = Spot(
             id=self.next_id,
             kind=kind,
