@@ -29,6 +29,12 @@ class ShadowSettings:
     chatter_spacing_s: float = 2.0
     # A ring frame further than this from the planned time is not used.
     ring_max_delta_s: float = 0.6
+    # The shadow run keeps its own small ring of live frames for the looks
+    # before a trigger: this many per second, for this many seconds, at most
+    # ring_width px wide. (SurvNG's own live history is no longer kept.)
+    ring_fps: float = 2.0
+    ring_seconds: float = 4.0
+    ring_width: int = 640
     # Extra pass on a crop of the motion box when a look found no kind.
     crop_repeat_max: int = 4
     crop_margin: float = 0.15

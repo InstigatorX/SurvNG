@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware, GZipResponder, IdentityResponder
 from .static_assets import InterfaceStaticFiles
+from .opencv_threads import limit_opencv_threads
 
 from .weather import create_weather_router
 from .config import (
@@ -91,6 +92,7 @@ from .semantic_routes import (
     create_semantic_router,
 )
 from .operations_routes import OperationsRouteDependencies, create_operations_router
+from .decode_benchmark import DecodeBenchmark
 from .support_bundle import SupportBundleDependencies, create_support_bundle_router
 from .product_update import ProductUpdateService
 from .system_telemetry import (
@@ -124,6 +126,8 @@ config = load_config()
 # share it so a manager generation cannot publish a different stage set.
 MOTION_PIPELINE_REGISTRY = build_builtin_motion_registry()
 LOGGER = logging.getLogger(__name__)
+# One thread per camera already calls OpenCV; its per-core pool only spins.
+limit_opencv_threads(1)
 LOG_LINES: deque[dict] = deque(maxlen=1000)
 MANAGER_RELOAD_LOCK = threading.RLock()
 # Timed so the observability snapshot reports shared-writer wait/hold, and
@@ -170,6 +174,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+DECODE_BENCHMARK = DecodeBenchmark()
 PRODUCT_UPDATE = ProductUpdateService(
     request_server_restart=lambda: _request_server_restart(),
     restart_unavailable_reason=lambda: _server_restart_unavailable_reason(),
@@ -1291,6 +1296,7 @@ app.include_router(
             storage_maintenance=STORAGE_MAINTENANCE,
             request_server_restart=_request_server_restart,
             product_update=PRODUCT_UPDATE,
+            decode_benchmark=DECODE_BENCHMARK,
         )
     )
 )

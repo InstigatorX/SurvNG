@@ -25,7 +25,6 @@ from survng.app.shadow_run.runtime import ShadowRuntime, frame_light
 from survng.app.shadow_run.schedule import LIVE, RING, LookPlanner
 from survng.app.shadow_run.settings import ShadowSettings
 from survng.app.shadow_run.store import ShadowStore
-from survng.app.tracking_frames import CameraFrameTimeline
 
 NOON = datetime(2026, 12, 18, 12, 0, 0).timestamp()
 PERSON = (0.4, 0.2, 0.5, 0.8)
@@ -78,22 +77,25 @@ def test_open_stretch_is_watched_every_second_then_every_two():
 
 
 # ---------------------------------------------------------------- ring
-def test_live_ring_keeps_capture_sequence_without_changing_its_tuples():
-    timeline = CameraFrameTimeline(
-        camera=CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main"),
-        capture=Mock(), recorder=Mock(), stop_event=threading.Event(), sample_fps=lambda: 2.0,
-    )
-    frame = np.zeros((360, 1280, 3), dtype=np.uint8)
-    timeline.remember(frame, 100.0, source="live", sequence=41)
-    timeline.remember(frame, 100.5, source="live", sequence=43)
-    timeline.remember(frame, 101.0, source="live")
-    assert [epoch for epoch, _ in timeline.live_frames] == [100.0, 100.5, 101.0]
-    assert all(isinstance(item, tuple) and len(item) == 2 for item in timeline.live_frames)
-    found = timeline.live_frame_near(100.4, 0.6)
-    assert found[0] == 100.5 and found[2] == 43 and found[1].shape[1] == 640
-    assert timeline.live_frame_near(101.0, 0.1)[2] is None
-    assert timeline.live_frame_near(110.0, 0.6) is None
-
+def test_the_shadow_run_keeps_its_own_ring_of_live_frames(tmp_path):
+    # SurvNG no longer keeps live history for tracking, so the looks before a
+    # trigger come from the shadow run's own small ring.
+    manager = _manager(tmp_path, _Detector([]))
+    capture = manager.workers["door"].capture
+    capture.image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    runtime = ShadowRuntime(manager, ShadowSettings(ring_fps=2.0, ring_seconds=2.0))
+    for i in range(8):
+        runtime._sample_ring(100.0 + i * 0.5)
+    ring = runtime._rings["door"]
+    assert len(ring) == 5  # 2 s at 2 fps, plus one
+    assert all(image.shape[1] == 640 for _t, image, _seq, _token in ring)
+    stream = runtime._stream_token("door", capture)
+    t, image, seq = runtime._ring_frame_near("door", ring[1][0] + 0.1, stream)
+    assert (t, seq) == (ring[1][0], ring[1][2])
+    assert runtime._ring_frame_near("door", ring[-1][0] + 5, stream) is None
+    assert runtime._ring_frame_near("door", ring[1][0], "another-capture") is None
+    runtime._sample_ring(100.2 + 7 * 0.5)  # too soon after the last sample: nothing new
+    assert len(ring) == 5 and ring[-1][2] == 8
 
 # --------------------------------------------------------- store/report
 def _run_day(engine: ShadowEngine) -> None:

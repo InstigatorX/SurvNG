@@ -88,12 +88,18 @@ assert.equal(cameraSpeechDirty([{ id: "gate", speech: { enabled: true } }], [{ i
 assert.equal(cameraSpeechDirty([{ id: "gate", speech: { enabled: false }, name: "Renamed" }], [{ id: "gate", speech: { enabled: false }, name: "Gate" }]), false);
 assert.equal(cameraSpeechDirty([], []), false);
 assert.match(configPageSource, /\["speech", "Speech", Mic\]/);
-// The best-cover switch sits with the tracking analysis setting, off by default.
-const trackingBlock = configPageSource.match(/detectionSection === "tracking" \? <SettingsCard[\s\S]*?<\/SettingsCard> : null\}/);
+// Tracking settings open with the switch and when it runs; best cover has its
+// own card with object detection, off by default.
+const trackingBlock = configPageSource.match(/detectionSection === "tracking" \? <SettingsCard icon=\{Activity\} title="Tracking">[\s\S]*?<\/SettingsCard> : null\}/);
 assert.ok(trackingBlock, "tracking settings block exists");
-assert.match(trackingBlock[0], /analysis_mode[\s\S]*best_cover_pass_enabled/);
-assert.match(trackingBlock[0], /checked=\{config\.detector\?\.best_cover_pass_enabled \?\? false\}/);
-assert.match(trackingBlock[0], /updateConfig\(\["detector", "best_cover_max_frames"\], Number\(event\.target\.value\)\)/);
+assert.match(trackingBlock[0], /"tracking", "enabled"[\s\S]*analysis_mode[\s\S]*excluded_labels/);
+assert.doesNotMatch(trackingBlock[0], /best_cover_pass_enabled|deferred_reid_enabled|camera_transition_routes/);
+const coverBlock = configPageSource.match(/detectionSection === "object" \? <SettingsCard icon=\{Activity\} title="Incident cover">[\s\S]*?<\/SettingsCard> : null\}/);
+assert.ok(coverBlock, "incident cover card exists");
+assert.match(coverBlock[0], /checked=\{config\.detector\?\.best_cover_pass_enabled \?\? false\}/);
+assert.match(coverBlock[0], /updateConfig\(\["detector", "best_cover_max_frames"\], Number\(event\.target\.value\)\)/);
+assert.match(configPageSource, /detectionSection === "search" \? <SettingsCard icon=\{Activity\} title="Appearance search for untracked incidents">[\s\S]*?deferred_reid_enabled/);
+assert.match(configPageSource, /detectionSection === "tracking" \? <SettingsCard icon=\{Activity\} title="Across cameras">[\s\S]*?camera_transition_routes/);
 
 console.log("admin workspace tests passed");
 
