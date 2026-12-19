@@ -356,7 +356,10 @@ class CameraFrameTimeline:
                 )
             )
 
+        decoder_processes = 0
+
         def recorded_samples() -> Iterator[tuple[float, np.ndarray] | DecodedVideoFrame]:
+            nonlocal decoder_processes
             last_recorded_epoch = start_epoch - interval
             for row in rows:
                 if self.stop_event.is_set():
@@ -371,6 +374,8 @@ class CameraFrameTimeline:
                 path = Path(str(row.get("path") or ""))
                 if not path.is_file():
                     continue
+                # One probe, then one decoder for this file.
+                decoder_processes += 1
                 try:
                     for sample in sampled_video_frames(
                         path,
@@ -411,7 +416,9 @@ class CameraFrameTimeline:
         ):
             captured_at, _frame = sample
             if self.stop_event.is_set():
-                return TrackingFrameBatch(tuple(frames), last_epoch)
+                return TrackingFrameBatch(
+                    tuple(frames), last_epoch, decoder_processes=decoder_processes,
+                )
             if captured_at <= last_epoch + interval * 0.5:
                 continue
             if captured_at > readable_end + 1e-6:
@@ -424,6 +431,7 @@ class CameraFrameTimeline:
             covered_through,
             boundary.reason if boundary is not None else None,
             boundary.captured_at if boundary is not None else None,
+            decoder_processes=decoder_processes,
         )
 
     def recorded_frames(

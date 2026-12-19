@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Recorded tracking decoder launches counted accurately.** The tracking row
+  of `analysis_cost` now counts the recording files it actually decoded as
+  `decode_processes` (it counted every frame read, including empty polls and
+  reads served from memory), reports frames taken from the in-memory history
+  as `memory_frames` instead of `frames_decoded`, and keeps the read count as
+  `frame_reads`. Reporting only.
+- **Incident analysis cost in the status snapshot.** `./survngctl status` now
+  reports, per camera, how many detector requests and recorded-frame decodes
+  each analysis stage made (live check, discovery, refinement, confirmation,
+  cover retry, tracking) and how many incident views they were spent on.
+  Reporting only; see
+  [Measuring motion processing cost](docs/engineering/motion-cost-observability.md).
 - **One Trail on the incident page.** **Cross camera**, **Matches** and
   **Evidence images** are now a single **Trail** section in time order:
   sightings that may be the same subject before the incident, the incident's
