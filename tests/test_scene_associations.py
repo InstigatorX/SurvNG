@@ -172,6 +172,25 @@ def test_missing_provenance_does_not_bridge_to_acquired_frames(tmp_path, differe
     assert len(store.scene_incident(event_id=event["id"])["scene_objects"]) == 2
 
 
+def test_find_similar_keeps_the_snapshot_box_when_a_later_sighting_is_surer(tmp_path):
+    store = EventStore(tmp_path)
+    created = datetime.fromtimestamp(BASE, timezone.utc).isoformat()
+    event = store.add_event("gate", "motion", created_at=created,
+                            objects_json=json.dumps([observation(0, confidence=.8)]))
+    store.record_scene_observations(event["id"], [
+        observation(.5, f"tracking:{event['id']}:run:1", source="tracking", confidence=.95),
+        observation(1, f"tracking:{event['id']}:run:7", 70, source="tracking", confidence=.9)])
+    subjects = {s["object_index"]: s for s in store.scene_incident(event_id=event["id"])["scene_objects"]}
+    assert set(subjects) == {0, None}
+    # The person in the snapshot shows the surer confidence but still points
+    # at their snapshot box, which is what Find similar searches with.
+    assert subjects[0]["confidence"] == .95
+    assert subjects[0]["source_event_id"] == event["id"]
+    # Someone only tracking saw has no snapshot box to search with.
+    assert subjects[None]["confidence"] == .9
+    assert subjects[None]["source_event_id"] == event["id"]
+
+
 def subjects(store, event):
     return store.scene_incident(event_id=event["id"])["scene_objects"]
 
