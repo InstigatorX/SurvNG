@@ -328,9 +328,11 @@ install_cpu_torch() {
   local venv_dir="$1"
   # Export needs torch for Ultralytics/OpenCLIP, not CUDA. Default PyPI torch
   # pulls multi-GB NVIDIA wheels; pin the CPU index instead.
+  # torch 2.16 removed torch.jit.trace, which OpenVINO's PyTorch frontend
+  # (ov.convert_model with example_input) still calls through 2026.5.
   "$venv_dir/bin/python" -m pip install --upgrade pip >/dev/null
   "$venv_dir/bin/python" -m pip install \
-    'torch>=2.15.0,<3' \
+    'torch>=2.15.0,<2.16' \
     'torchvision>=0.29.2,<1' \
     --index-url https://download.pytorch.org/whl/cpu
 }
