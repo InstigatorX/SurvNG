@@ -88,6 +88,11 @@ const desktopIds = [...DESKTOP_PRIMARY_WORKSPACES, "admin"];
 // A viewer gets no link to the administrators' workspaces (Classifier, Admin).
 assert.deepEqual(desktopWorkspacesFor("admin"), desktopIds);
 assert.deepEqual(desktopWorkspacesFor("viewer"), ["live", "incidents", "timeline", "exports", "search", "people"]);
+// The shadow run comparison is linked only while the shadow run is on, and only for administrators.
+assert.deepEqual(desktopWorkspacesFor("admin", { shadowRun: false }), desktopIds);
+assert.deepEqual(desktopWorkspacesFor("admin", { shadowRun: true }), [...DESKTOP_PRIMARY_WORKSPACES, "shadow", "admin"]);
+assert.deepEqual(desktopWorkspacesFor("viewer", { shadowRun: true }), ["live", "incidents", "timeline", "exports", "search", "people"]);
+assert.equal(resolveWorkspace("/shadow-run")?.id, "shadow");
 assert.deepEqual(compactDesktopNavigation(desktopIds, "live"), {
   inline: ["live", "incidents", "timeline", "search", "admin"],
   overflow: ["exports", "people", "classifier"],

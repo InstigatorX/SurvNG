@@ -12,6 +12,7 @@ the ``store_lock_wait`` and ``store_write`` stages.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -24,6 +25,44 @@ from ..schema_bootstrap import schema_bootstrap
 from ..schema_migrations import migrate_schema, preflight_schema
 
 FILE_NAME = "shadow-run.sqlite3"
+
+
+def _safe(value: Any) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(value))[:120]
+
+
+def write_picture_files(records: list[dict[str, Any]], picture_dir: Path, ledger: "Ledger | None" = None) -> int:
+    """Write each chosen picture's file (atomic rename); records keep only the path.
+
+    Returns how many could not be written.
+    """
+    failed = 0
+    for record in records:
+        if record.get("type") != "picture" or "payload" not in record:
+            continue
+        payload = record.pop("payload")
+        if not isinstance(payload, (bytes, bytearray)):
+            continue
+        started = time.monotonic()
+        day = time.strftime("%Y-%m-%d", time.localtime(float(record["t"])))
+        folder = Path(picture_dir) / day
+        name = f"{_safe(record['stretch_id'])}-{record['key']}-{int(record['seq'])}.jpg"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp = folder / f".{name}.tmp"
+            tmp.write_bytes(payload)
+            os.replace(tmp, folder / name)
+        except OSError:
+            failed += 1
+            if ledger is not None:
+                ledger.add("picture", count=0, failed=1)
+            continue
+        record["path"] = str(folder / name)
+        record["bytes"] = len(payload)
+        if ledger is not None:
+            ledger.add("picture", t=float(record["t"]), seconds=time.monotonic() - started)
+            ledger.add("picture_bytes", t=float(record["t"]), count=len(payload))
+    return failed
 
 
 def _json(value: Any) -> str:
@@ -89,11 +128,15 @@ class ShadowStore:
 
     # ----------------------------------------------------------- writes
     def _write(self, fn) -> Any:
-        """Run ``fn(conn)`` in one immediate transaction; measure lock wait and hold."""
+        """Run ``fn(conn)`` in one immediate transaction; measure lock wait and hold.
+
+        The lock wait counts every wait the writer really incurs: for the
+        in-process writer lock and for SQLite's write lock.
+        """
+        asked = time.monotonic()
         with self._lock:
             conn = self._connect()
             try:
-                asked = time.monotonic()
                 conn.execute("begin immediate")
                 got = time.monotonic()
                 try:
@@ -134,18 +177,48 @@ class ShadowStore:
         except BaseException:
             self.ledger.restore(pending)
             raise
+        for record in records:
+            replaced = record.pop("_replaced_path", None)
+            if replaced:
+                Path(replaced).unlink(missing_ok=True)
 
     @staticmethod
     def _apply(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
         kind = record.get("type")
         if kind == "look":
             conn.execute(
-                "insert into shadow_looks values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "insert into shadow_looks (camera, t, seq, stream, status, outcome, source, width, height, light, "
+                "motion, late, crop, stretch_id, detections_json, role, present_json) "
+                "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (record["camera"], record["t"], record["seq"], record["stream"], record["status"],
                  record.get("outcome", ""), record["source"], record["width"], record["height"],
                  record["light"], int(record["motion"]), int(record["late"]), int(record["crop"]),
-                 record.get("stretch_id"), _json(record["detections"])),
+                 record.get("stretch_id"), _json(record["detections"]), record.get("role") or "",
+                 _json({"kinds": record.get("present") or [], "at_spot": int(record.get("at_spot") or 0)})),
             )
+        elif kind == "picture":
+            old = conn.execute(
+                "select path from shadow_pictures where stretch_id=? and key=?", (record["stretch_id"], record["key"]),
+            ).fetchone()
+            if old is not None and not record.get("replace"):
+                # Written once; only Last (and an overwritten Middle) is replaced.
+                if record.get("path") and record.get("path") != old[0]:
+                    record["_replaced_path"] = record["path"]  # the unused new file goes
+                return
+            conn.execute(
+                "insert into shadow_pictures (stretch_id, camera, slot, key, reason, t, seq, source, width, height, "
+                "light, detections_json, path, bytes, written_t) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "on conflict(stretch_id, key) do update set slot=excluded.slot, reason=excluded.reason, "
+                "t=excluded.t, seq=excluded.seq, source=excluded.source, width=excluded.width, "
+                "height=excluded.height, light=excluded.light, detections_json=excluded.detections_json, "
+                "path=excluded.path, bytes=excluded.bytes, written_t=excluded.written_t",
+                (record["stretch_id"], record["camera"], record["slot"], record["key"], record.get("reason") or "",
+                 record["t"], record["seq"], record.get("source") or "", int(record.get("width") or 0),
+                 int(record.get("height") or 0), record.get("light") or "", _json(record.get("detections") or []),
+                 record.get("path"), int(record.get("bytes") or 0), time.time()),
+            )
+            if old is not None and old[0] and old[0] != record.get("path"):
+                record["_replaced_path"] = old[0]
         elif kind == "trigger":
             conn.execute("insert into shadow_triggers values (?,?,?,?)",
                          (record["camera"], record["t"], record.get("source") or "", int(bool(record.get("absorbed")))))
@@ -202,7 +275,7 @@ class ShadowStore:
         ))
 
     def load_state(self, key: str) -> Any:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute("select value from shadow_state where key=?", (key,)).fetchone()
         conn.close()
         return json.loads(row[0]) if row else None
@@ -229,6 +302,65 @@ class ShadowStore:
             conn.execute("delete from shadow_ledger where hour < ?", (int(before_t // 3600),))
         self._write(apply)
 
+    def prune_pictures(self, before_t: float, max_bytes: int) -> tuple[int, int]:
+        """Delete pictures older than ``before_t``, then the oldest beyond ``max_bytes``."""
+        def apply(conn: sqlite3.Connection) -> list[str]:
+            doomed = [row[0] for row in conn.execute("select path from shadow_pictures where t < ?", (before_t,))]
+            conn.execute("delete from shadow_pictures where t < ?", (before_t,))
+            total = conn.execute("select coalesce(sum(bytes), 0) from shadow_pictures").fetchone()[0]
+            if total > max_bytes:
+                for row_id, path, size in conn.execute("select id, path, bytes from shadow_pictures order by t").fetchall():
+                    if total <= max_bytes:
+                        break
+                    conn.execute("delete from shadow_pictures where id=?", (row_id,))
+                    doomed.append(path)
+                    total -= size
+            return [path for path in doomed if path]
+
+        paths = self._write(apply)
+        freed = 0
+        for path in paths:
+            try:
+                freed += Path(path).stat().st_size
+                Path(path).unlink()
+            except OSError:
+                pass
+        return len(paths), freed
+
+    def picture(self, picture_id: int) -> sqlite3.Row | None:
+        rows = self.rows("select * from shadow_pictures where id=?", (int(picture_id),))
+        return rows[0] if rows else None
+
+    def set_verdict(self, pair_key: str, verdict: str, note: str, members: list[str] | None = None) -> None:
+        """The owner's mark on a pair, remembered by the pair's member incidents.
+
+        A pair's members change as incidents close or join, so a verdict
+        follows any pair that still shares a member with it. Setting (or
+        clearing) a verdict replaces every older verdict that shares a member:
+        when two judged pairs merge, the owner's latest mark on the merged
+        pair is the one kept.
+        """
+        wanted = set(members or ())
+
+        def apply(conn: sqlite3.Connection) -> None:
+            for row in conn.execute("select pair_key, members_json from shadow_verdicts").fetchall():
+                if row[0] == pair_key or wanted & set(json.loads(row[1] or "[]")):
+                    conn.execute("delete from shadow_verdicts where pair_key=?", (row[0],))
+            if verdict != "clear":
+                conn.execute(
+                    "insert into shadow_verdicts (pair_key, verdict, note, updated_t, members_json) values (?,?,?,?,?)",
+                    (pair_key, verdict, note, time.time(), _json(sorted(wanted))),
+                )
+
+        self._write(apply)
+
+    def verdicts(self) -> list[dict[str, Any]]:
+        return [
+            {"pair_key": row["pair_key"], "verdict": row["verdict"], "note": row["note"],
+             "updated_t": row["updated_t"], "members": json.loads(row["members_json"] or "[]")}
+            for row in self.rows("select * from shadow_verdicts order by updated_t desc")
+        ]
+
     def save_report(self, day: str, report: dict[str, Any]) -> None:
         self._write(lambda conn: conn.execute(
             "insert into shadow_reports values (?,?,?) on conflict(day) do update set "
@@ -238,7 +370,10 @@ class ShadowStore:
 
     # ------------------------------------------------------------ reads
     def rows(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
-        with self._lock, self._connect() as conn:
-            result = conn.execute(sql, params).fetchall()
-        conn.close()
-        return result
+        """A read on its own connection. The file is in WAL mode, so readers
+        never wait for the writer's lock and the writer never waits for them."""
+        conn = self._connect()
+        try:
+            return conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()

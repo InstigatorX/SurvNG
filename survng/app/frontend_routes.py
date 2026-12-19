@@ -90,6 +90,8 @@ def create_frontend_router(
         "people_page": ("/people", "index.html"),
         "classifier_page": ("/classifier", "index.html"),
         "property_page": ("/property", "index.html"),
+        # The app shell only; the page's data routes answer 404 while the shadow run is off.
+        "shadow_run_page": ("/shadow-run", "index.html"),
         "live_page": ("/live", "index.html"),
         "onvif_page": ("/onvif", "onvif.html"),
     }

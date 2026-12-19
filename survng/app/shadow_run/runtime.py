@@ -25,8 +25,10 @@ import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable
 
+import cv2
 import numpy as np
 
 from ..detector import detection_failure
@@ -43,7 +45,7 @@ from .model import LIGHT_COLOUR, LIGHT_INFRARED, LOOK_FAILED, LOOK_OK, LOOK_SHED
 from .report import read_real_incidents, summary, write_report, build_report
 from .schedule import LIVE, RING, LookPlanner, PlannedLook
 from .settings import ShadowSettings
-from .store import Ledger, ShadowStore
+from .store import Ledger, ShadowStore, write_picture_files
 
 LOGGER = logging.getLogger(__name__)
 
@@ -62,11 +64,16 @@ LOG_EVERY_SECONDS = 300.0
 OPTIONAL_WAIT_S = 0.65
 # Records kept for a retry when the shadow store cannot be written.
 MAX_UNWRITTEN_RECORDS = 50_000
+# Pictures are pruned on this timer, and also once new picture bytes since
+# the last prune exceed this share of the byte cap.
+PICTURE_PRUNE_SECONDS = 600.0
+PRUNE_AFTER_SHARE = 0.01
 REPORT_AFTER_MIDNIGHT_S = 300.0
 
 STAGES = (
     "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
+    "picture", "picture_bytes", "picture_prune",
     "trigger_lost", "trigger_queue_full",
 )
 
@@ -118,6 +125,7 @@ class ShadowRuntime:
         self.ledger = Ledger()
         self.store = ShadowStore(manager.database_dir, self.ledger)
         self.report_dir = manager.database_dir / "shadow-run-reports"
+        self.picture_dir = manager.database_dir / "shadow-run-pictures"
         self.engine = ShadowEngine(self.settings)
         self.planner = LookPlanner(self.settings)
         self._log = _RateLimitedLog()
@@ -149,6 +157,8 @@ class ShadowRuntime:
         self._last_error = ""
         self._running = False
         self._unwritten: list[dict[str, Any]] = []
+        self._picture_bytes_since_prune = 0
+        self._live: dict[str, Any] = {"stretches": [], "incidents": [], "at": 0.0}
         self._counts = {"open_stretches": 0, "open_incidents": 0, "open_gaps": 0, "cameras": 0}
 
     # ------------------------------------------------------------ lifecycle
@@ -226,7 +236,7 @@ class ShadowRuntime:
 
     # ---------------------------------------------------------------- loop
     def _run(self) -> None:
-        last = {"flush": 0.0, "health": 0.0, "state": time.monotonic(), "today": 0.0, "device": time.monotonic(), "report": 0.0}
+        last = {"pictures": 0.0, "flush": 0.0, "health": 0.0, "state": time.monotonic(), "today": 0.0, "device": time.monotonic(), "report": 0.0}
         while not self._stop.wait(LOOP_SECONDS):
             mono = time.monotonic()
             now = time.time()
@@ -252,6 +262,9 @@ class ShadowRuntime:
             if mono - last["state"] >= STATE_SECONDS:
                 last["state"] = mono
                 self._guard("state", lambda: self.store.save_state("engine", self.engine.export_state()))
+            if mono - last["pictures"] >= PICTURE_PRUNE_SECONDS:
+                last["pictures"] = mono
+                self._guard("pictures", lambda: self._prune_pictures(now))
             if mono - last["report"] >= 60.0:
                 last["report"] = mono
                 self._guard("report", lambda: self._daily(now))
@@ -471,10 +484,16 @@ class ShadowRuntime:
                     extra = [d for d in extra if self.settings.kind_of(d.label)]
                     crop_hit = bool(extra)
                     detections.extend(extra)
+        payload = None
+        if status == LOOK_OK and self.settings.pictures_enabled:
+            detections = [_with_sharpness(d, image, self.settings.sharpness_ref) for d in detections]
+            long_edge = min(1280, max(64, int(self.settings.picture_long_edge)))
+            payload = _encode_picture(image, long_edge, min(95, max(30, int(self.settings.picture_jpeg_quality))))
         look = Look(
             camera=job.camera, t=job.t, seq=job.seq, stream=job.stream, status=status, source=job.source,
             width=width, height=height, light=frame_light(image), detections=tuple(detections),
             motion=motion, late=(time.time() - job.t) > self.settings.late_after_s, crop=crop,
+            payload=payload,
         )
         return look, crop_hit
 
@@ -659,8 +678,18 @@ class ShadowRuntime:
                 raise
 
     # --------------------------------------------------------- persistence
+    def _write_pictures(self, records: list[dict[str, Any]]) -> None:
+        failed = write_picture_files(records, self.picture_dir, self.ledger)
+        if failed:
+            self._log("picture", "shadow picture(s) not written: %d", failed)
+        self._picture_bytes_since_prune += sum(
+            int(record.get("bytes") or 0) for record in records if record.get("type") == "picture"
+        )
+
     def _flush(self) -> None:
-        records = self._unwritten + self.engine.drain()
+        fresh = self.engine.drain()
+        self._write_pictures(fresh)
+        records = self._unwritten + fresh
         self._unwritten = []
         try:
             self.store.write(records)
@@ -670,8 +699,15 @@ class ShadowRuntime:
             overflow = max(0, len(records) - MAX_UNWRITTEN_RECORDS)
             if overflow:
                 self.ledger.add("store_write", count=0, failed=overflow)
+                for dropped in records[:overflow]:
+                    if dropped.get("type") == "picture" and dropped.get("path"):
+                        Path(dropped["path"]).unlink(missing_ok=True)  # never leave an orphan file
             self._unwritten = records[overflow:]
             raise
+        if self._picture_bytes_since_prune > self.settings.picture_max_bytes * PRUNE_AFTER_SHARE:
+            # Enforce the byte cap near write time, not only on the timer. Its
+            # own guard: a failed prune must never re-queue written records.
+            self._guard("pictures", lambda: self._prune_pictures(time.time()))
 
     def camera_facts(self) -> dict[str, Any]:
         sub_stream: dict[str, str] = {}
@@ -707,6 +743,17 @@ class ShadowRuntime:
             return
         self.write_report(yesterday)
         self.store.prune(now - self.settings.store_keep_days * 86400)
+
+    def _prune_pictures(self, now: float) -> None:
+        """Age and size limits for pictures: on their own timer and near write time."""
+        started = time.monotonic()
+        removed, freed = self.store.prune_pictures(
+            now - self.settings.picture_keep_days * 86400, self.settings.picture_max_bytes,
+        )
+        self._picture_bytes_since_prune = 0
+        self.ledger.add("picture_prune", count=removed, seconds=time.monotonic() - started)
+        if freed:
+            self.ledger.add("picture_bytes", count=-freed)
 
     def write_report(self, day: date) -> dict[str, Any]:
         started = time.monotonic()
@@ -747,6 +794,11 @@ class ShadowRuntime:
 
     # ---------------------------------------------------------------- status
     def _update_counts(self) -> None:
+        live_stretches = [
+            cam.stretch.to_record() for cam in self.engine.cameras.values()
+            if cam.stretch is not None and cam.stretch.recorded
+        ]
+        live_incidents = [incident.to_record() for incident in self.engine.incidents]
         counts = {
             "open_stretches": sum(1 for cam in self.engine.cameras.values() if cam.stretch is not None),
             "open_incidents": len(self.engine.incidents),
@@ -755,6 +807,12 @@ class ShadowRuntime:
         }
         with self._status_lock:
             self._counts = counts
+            self._live = {"stretches": live_stretches, "incidents": live_incidents, "at": time.time()}
+
+    def live(self) -> dict[str, Any]:
+        """Open shadow stretches and incidents, as of the last second."""
+        with self._status_lock:
+            return dict(self._live)
 
     def status(self) -> dict[str, Any]:
         """Allowlisted, in-memory state for the observability snapshot."""
@@ -770,6 +828,34 @@ class ShadowRuntime:
                 "last_report_day": self._last_report_day or "",
                 "last_error": self._last_error,
             }
+
+
+def _encode_picture(image: np.ndarray, long_edge: int, quality: int) -> bytes | None:
+    """The analysed frame as a JPEG, long edge at most ``long_edge``; no boxes burned in."""
+    height, width = image.shape[:2]
+    scale = min(1.0, float(long_edge) / max(1, max(width, height)))
+    frame = image
+    if scale < 1.0:
+        frame = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))), interpolation=cv2.INTER_AREA)
+    ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    return encoded.tobytes() if ok else None
+
+
+def _with_sharpness(det: Detection, image: np.ndarray, reference: float) -> Detection:
+    """Sharpness 0..1 from the Laplacian variance of the box crop."""
+    height, width = image.shape[:2]
+    x1, y1, x2, y2 = det.box
+    crop = image[int(y1 * height):max(int(y1 * height) + 1, int(y2 * height)),
+                 int(x1 * width):max(int(x1 * width) + 1, int(x2 * width))]
+    if crop.size == 0:
+        return det
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    if max(gray.shape) > 160:
+        factor = 160.0 / max(gray.shape)
+        gray = cv2.resize(gray, (max(1, int(gray.shape[1] * factor)), max(1, int(gray.shape[0] * factor))))
+    variance = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    sharpness = max(0.05, min(1.0, variance / max(1.0, reference)))
+    return Detection(det.label, det.confidence, det.box, det.zone, det.reporting, det.zone_checked, sharpness)
 
 
 def _epoch(value: Any) -> float:

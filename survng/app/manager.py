@@ -838,7 +838,9 @@ class AppManager:
             from .shadow_run.runtime import ShadowRuntime
             from .shadow_run.settings import ShadowSettings
 
-            runtime = ShadowRuntime(self, ShadowSettings.from_record(dict(settings_config.thresholds)))
+            record: dict[str, Any] = dict(settings_config.thresholds)
+            record["pictures_enabled"] = bool(settings_config.pictures)
+            runtime = ShadowRuntime(self, ShadowSettings.from_record(record))
             runtime.start()
             self.shadow_run = runtime
         except Exception as error:

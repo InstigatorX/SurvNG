@@ -498,6 +498,9 @@ class ShadowRunConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
+    # Save the frames the shadow run judged as small pictures (its own folder
+    # beside its database; pruned by age and size).
+    pictures: bool = True
     # Optional overrides of named thresholds from shadow_run/settings.py, for
     # tuning during the shadow week. Unknown names are ignored.
     thresholds: dict[str, float] = Field(default_factory=dict)

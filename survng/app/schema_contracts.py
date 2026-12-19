@@ -144,6 +144,11 @@ _TABLES = {
         "shadow_ledger": Table("hour stage", "stage", "hour count shed failed", "seconds"),
         "shadow_state": _METADATA,
         "shadow_reports": Table("day", "day report_json", "", "written_t"),
+        "shadow_pictures": Table(
+            "stretch_id key", "stretch_id camera slot key reason source light detections_json path",
+            "id seq width height bytes", "t written_t",
+        ),
+        "shadow_verdicts": Table("pair_key", "pair_key verdict note", "", "updated_t"),
     },
 }
 
