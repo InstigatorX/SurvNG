@@ -508,7 +508,10 @@ class CameraFrameTimeline:
                 )
             )
 
+        checked_tail = False
+
         def recorded_samples() -> Iterator[tuple[float, np.ndarray] | DecodedVideoFrame]:
+            nonlocal checked_tail
             last_recorded_epoch = start_epoch - interval
             for row in rows:
                 if self.stop_event.is_set():
@@ -523,20 +526,31 @@ class CameraFrameTimeline:
                 path = Path(str(row.get("path") or ""))
                 if not path.is_file():
                     continue
+                # A real frame can land just beyond the nominal sampling grid.
+                # Check within the same file, never across a recording boundary.
+                # Keep the extra sample private and require a successful decode.
+                probe_end = sample_end
+                if (boundary is None and after_epoch is not None and row_start <= after_epoch
+                        and row_end >= end_epoch and interval < end_epoch - after_epoch <= 1.5 * interval):
+                    probe_end = min(row_end, after_epoch + 1.5 * interval + 2e-6)
+                saw_next = False
                 try:
                     for sample in self._row_samples(
-                        row, path, row_start, row_end, sample_start, sample_end,
+                        row, path, row_start, row_end, sample_start, probe_end,
                         sample_fps, frame_width, after_epoch,
                     ):
                         captured_at, _frame = sample
                         if self.stop_event.is_set():
                             return
+                        if captured_at >= sample_end - 1e-6:
+                            saw_next = True
+                            continue
                         if captured_at <= last_recorded_epoch + interval * 0.5:
                             continue
-                        if captured_at > readable_end + 1e-6:
-                            break
                         last_recorded_epoch = captured_at
                         yield sample
+                    if saw_next and not self.stop_event.is_set():
+                        checked_tail = True
                 except RuntimeError as error:
                     LOGGER.warning(
                         "recorded tracking catch-up skipped %s/%s: %s",
@@ -567,7 +581,7 @@ class CameraFrameTimeline:
         with self._lock:
             if self._read_ahead is not None:
                 self._read_ahead.returned_epochs = tuple(sample[0] for sample in frames)
-        covered_through = frames[-1][0] if frames else start_epoch
+        covered_through = frames[-1][0] if frames else (end_epoch if checked_tail else start_epoch)
         # Only the unindexed tail can still be written. Allow one cut plus
         # the recorder's grace for indexing its just-closed predecessor.
         pending_from = None

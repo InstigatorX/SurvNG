@@ -315,6 +315,32 @@ def _measured_tracking_payload(job, owner, *, analyzed_through):
     }
 
 
+def test_tracking_rechecks_lease_after_reading_index_pages(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1045)
+    job = store.claim_scene_tracking("gate", "worker")
+    payload = _measured_tracking_payload(job, "worker", analyzed_through=1044)
+    prefetch = store._prefetch_tracking_pages
+
+    def replace_owner(conn, event_id, tracking):
+        prefetch(conn, event_id, tracking)
+        with store._connect() as other:
+            other.execute("update scene_analysis_jobs set lease_owner='new-worker' where episode_id=?",
+                          (job["episode_id"],))
+
+    monkeypatch.setattr(store, "_prefetch_tracking_pages", replace_owner)
+    with store._connect() as conn:
+        original = conn.execute("select objects_json from events where id=?", (event["id"],)).fetchone()[0]
+    result = store.update_object_tracking(event["id"], payload, None)
+    assert result["objects_json"] == original
+    assert all(store.scene_sample(sample["id"]) is None for sample in payload["scene_samples"])
+    with store._connect() as conn:
+        saved = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert saved["lease_owner"] == "new-worker"
+        assert saved["cursor_epoch"] == job["cursor_epoch"]
+
+
 @pytest.mark.parametrize("finished", [False, True])
 def test_tracking_extension_attaches_context_inside_the_new_window(tmp_path, finished):
     store = EventStore(tmp_path)
@@ -970,6 +996,67 @@ def test_scene_analysis_continues_after_recording_boundary(tmp_path):
     assert scene['coverage']['state']=='incomplete'
     assert scene['coverage']['gaps'][0]['reason']=='recorder_epoch_changed'
     assert EventStore(tmp_path).scene_incident(event_id=event['id'])['coverage']['gaps']==scene['coverage']['gaps']
+
+
+@pytest.mark.parametrize(("end", "tail", "last", "gaps"), [
+    (1000.799574089, "intact", 1000.45, 0),
+    (1000.799574089, "cold", 1000.45, 0),
+    (1000.8001, "intact", 1000.80, 0),
+    (1000.799574089, "missing", 1000.45, 1),
+    (1000.799574089, "truncated", 1000.45, 1),
+    (1000.799574089, "late", 1000.45, 1),
+])
+def test_checked_final_sample_just_outside_recorded_window(tmp_path, monkeypatch, end, tail, last, gaps):
+    from survng.app.tracking_frames import CameraFrameTimeline
+
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, end, deferred=True)
+    incident = store.scene_incident(event_id=event["id"])["id"]
+    store.request_incident_analysis(incident)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=end)
+    session = make_session(store, observations=[])
+    session.config = session.config.model_copy(update={"sample_fps": 3.0})
+    path = tmp_path / "clip.mp4"
+    path.touch()
+    recorder = Mock(segment_seconds=10)
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 1000.0, "end_epoch": 1010.0},
+    ]
+    timeline = CameraFrameTimeline(
+        camera=session.camera, capture=Mock(), recorder=recorder,
+        stop_event=threading.Event(), sample_fps=lambda: 3.0,
+    )
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    epochs = [1000.15, 1000.45]
+    if tail != "truncated":
+        epochs.append(1001.1 if tail == "late" else 1000.80)
+
+    def decode(path, *, start_epoch, **kwargs):
+        return ((pts, frame) for pts in epochs if pts >= start_epoch)
+
+    def read(start, end, fps, width, *, after_epoch=None):
+        if after_epoch == 1000.45:
+            if tail == "missing":
+                recorder.recording_rows_between.return_value = []
+            if tail == "cold":
+                timeline._read_ahead = None
+        return timeline.read_recorded_frames(start, end, fps, width, after_epoch=after_epoch)
+
+    monkeypatch.setattr("survng.app.tracking_frames.sampled_video_frames", decode)
+    session.catchup_frame_provider = read
+    run_job(session, job, "worker")
+    coverage = store.scene_incident(incident)["episodes"][0]["coverage"]
+    assert len(coverage["gaps"]) == gaps
+    assert coverage["state"] == ("incomplete" if gaps else "sampled")
+    with store._connect() as conn:
+        saved = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert (saved["analyzed_epoch"], saved["state"], saved["lease_owner"]) == (last, "complete", "")
+        if not gaps and end < 1000.8:
+            # If this job extends, the first frame beyond the old end is still due.
+            assert saved["cursor_epoch"] == last
+            following = read(last + 1 / 3, 1001.0, 3.0, 1280, after_epoch=last)
+            assert [pts for pts, _ in following] == [1000.80]
 
 
 def test_unavailable_old_window_is_a_gap_not_analyzed_empty_video(tmp_path):

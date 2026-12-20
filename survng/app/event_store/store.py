@@ -30,6 +30,7 @@ from ..retention_metrics import RetentionSample, RetentionTiming
 from .recording_links import RecordingLinks
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..object_motion import tracking_motion_promotions
+from ..scene_identity import observation_identity
 from ..schema_bootstrap import schema_bootstrap
 from ..schema_migrations import MEDIA_FAILURE_TABLE, migrate_schema
 from ..stationary_policy import policy_person_suppression
@@ -54,6 +55,30 @@ from .incident_reviews import EventStoreIncidentReviewMixin
 
 LOGGER = logging.getLogger(__name__)
 
+
+# Probe the same B-tree leaves that the checkpoint will read or split.
+# Even a new random ID needs a uniqueness lookup in each of these indexes.
+# The counts are discarded. CROSS JOIN keeps the bounded key set outermost.
+TRACKING_PAGES_SQL = """
+with samples as materialized (select value as id from json_each(:samples)),
+     observations as materialized (select value as id from json_each(:observations)),
+     decisions as materialized (select value as id from json_each(:decisions))
+select
+    (select count(*) from samples s cross join acquired_samples x on x.id=s.id),
+    (select count(*) from samples s cross join acquired_sample_observations x on x.sample_id=s.id),
+    (select count(*) from samples s cross join acquired_sample_episodes x on x.sample_id=s.id),
+    (select count(*) from samples s cross join acquired_sample_events x on x.sample_id=s.id),
+    (select count(*) from samples s cross join scene_activity_measurements x on x.sample_id=s.id),
+    (select count(*) from samples s cross join scene_candidate_seeds x on x.sample_id=s.id),
+    (select count(*) from observations o cross join acquired_observations x on x.id=o.id),
+    (select count(*) from observations o cross join acquired_sample_observations x on x.observation_id=o.id),
+    (select count(*) from observations o cross join scene_observations x on x.id=o.id),
+    (select count(*) from observations o cross join scene_observations x on x.source_observation_id=o.id),
+    (select count(*) from observations o cross join scene_observation_zones x on x.observation_id=o.id),
+    (select count(*) from observations o cross join scene_observation_decisions x on x.observation_id=o.id),
+    (select count(*) from decisions d cross join scene_observation_decisions x on x.id=d.id),
+    (select count(*) from decisions d cross join scene_retrospective_decisions x on x.decision_id=d.id)
+"""
 
 # Limit the in-memory part of a retention report across concurrent callers.
 # The original SQL remains available for large or nonstandard archives.
@@ -613,12 +638,17 @@ class EventStore(
 
     @contextmanager
     def _recording_write(
-        self, path: str, objects: Any,
+        self, path: str, objects: Any, *, prefetch: Callable[[MainDatabaseConnection], None] | None = None,
     ) -> Iterator[MainDatabaseConnection]:
         # Reserve before the probe, and keep ownership through SQLite commit
         # or rollback. Never take the event mutex while waiting for storage.
         with self._recordings.reserve(self._snapshot_gate(), path, objects) as verdicts:
-            with self._lock, self._connect() as conn:
+            with ExitStack() as scope:
+                if prefetch is None:
+                    scope.enter_context(self._lock)
+                    conn = scope.enter_context(self._connect())
+                else:
+                    conn = scope.enter_context(self._connect().bulk_writer(self._lock, prefetch))
                 conn.recording_verdicts = verdicts
                 yield conn
 
@@ -2713,6 +2743,40 @@ class EventStore(
         finally:
             self._release_snapshot_claims([(portable, claimed_at)])
 
+    def _prefetch_tracking_pages(self, conn, event_id, tracking):
+        """Read only hints from this batch. The writer validates the lease and every key again."""
+        job = tracking.get("scene_analysis_job")
+        samples = tracking.get("scene_samples")
+        if not isinstance(job, dict) or not isinstance(samples, list) or not samples:
+            return
+        owner = conn.execute(
+            "select camera_id from scene_analysis_jobs where episode_id=? and event_id=? "
+            "and lease_owner=? and state='running'",
+            (job.get("episode_id"), event_id, job.get("lease_owner")),
+        ).fetchall()
+        if not owner:
+            return
+        # Bound speculative work even for crowded frames and older callers.
+        keys = [s["id"] for s in samples[:100] if isinstance(s, dict) and isinstance(s.get("id"), str)]
+        observations, decisions = [], []
+        items = tracking.get("scene_observations")
+        for item in items[:100] if isinstance(items, list) else ():
+            if not isinstance(item, dict) or not item.get("label") or "captured_at_epoch" not in item:
+                continue
+            try:
+                observation = observation_identity(owner[0][0], item["captured_at_epoch"], item)
+                decision = self._scene_decision_row(observation, item)
+            except (TypeError, ValueError, OverflowError):
+                # Leave malformed input to normal validation after checking
+                # the current lease. The lease can expire during this read.
+                continue
+            observations.append(observation)
+            if decision:
+                decisions.append(decision[0])
+        conn.execute(TRACKING_PAGES_SQL, {
+            "samples": json.dumps(keys), "observations": json.dumps(observations), "decisions": json.dumps(decisions),
+        }).fetchall()
+
     def update_object_tracking(
         self,
         event_id: int,
@@ -2730,12 +2794,16 @@ class EventStore(
         tracking_json = json.dumps(
             {"status": "object_tracking", "object_tracking": saved_tracking}, separators=(",", ":"),
         )
-        with self._recording_write("", [tracking, tracked_objects]) as conn:
+
+        def prefetch(conn):
+            self._prefetch_tracking_pages(conn, event_id, saved_tracking)
+
+        with self._recording_write("", [tracking, tracked_objects], prefetch=prefetch) as conn:
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
             # The authorizer gates writer acquisition. Once owned, avoid
             # a Python callback for every column in each prepared statement.
-            conn.prepare_bulk_write()
+            conn.prepare_without_authorizer()
             row = conn.execute(
                 "select * from events where id = ?",
                 (event_id,),
