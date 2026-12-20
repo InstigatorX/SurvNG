@@ -432,6 +432,11 @@ def test_weak_only_kinds_ignored_inside_open_stretches_are_counted_for_the_repor
     assert report["ledger"]["weak_ignored"]["count"] == 9
     assert summary(report)["weak_ignored"] == 9
     assert "weak-only kind was ignored inside an open stretch: 9" in render_markdown(report)
+    runtime.engine.counters["weak_open_refused"] += 3
+    runtime._flush()
+    report = build_report(runtime.store, date.today(), ShadowSettings())
+    assert summary(report)["weak_open_refused"] == 3
+    assert "weak opening was refused at a place that never had a strong detection: 3" in render_markdown(report)
 
 
 def test_untrusted_geometry_on_a_zoned_camera_is_flagged_not_zoned(tmp_path):

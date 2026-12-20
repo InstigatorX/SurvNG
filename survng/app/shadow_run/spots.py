@@ -109,6 +109,9 @@ class SpotMatch:
     spot_status: str | None = None
     masked: bool = False
     touching: bool = False
+    # Matched to a place already seen on an earlier look that has never had a
+    # strong detection: a faint box sitting still there may not open anything.
+    weak_place: bool = False
 
 
 @dataclass
@@ -198,6 +201,10 @@ class SpotMemory:
                 spot_id=spot.id,
                 spot_status=spot.status,
                 masked=spot.status in (STANDING, STAYING),
+                # Decided after this match counted: a strong box here makes the
+                # place strong from now on. A spot created on this look is not
+                # yet "a place" (a moving faint subject makes a new one each look).
+                weak_place=confidences is not None and spot.max_confidence < s.strong_confidence,
             )
 
         # Boxes touching an established spot they did not match.

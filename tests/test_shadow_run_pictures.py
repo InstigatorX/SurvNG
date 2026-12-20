@@ -190,9 +190,10 @@ def test_before_keeps_its_frame_at_a_high_look_rate():
     while t < T0:  # four empty looks a second before the subject appears
         feed.look("door", t)
         t += 0.25
-    feed.look("door", T0, person(0.3))
-    feed.look("door", T0 + 0.25, person(0.3))
-    feed.look("door", T0 + 0.5, person(0.3))
+    # (A clearly seen person: a faint one standing still at a never-strong
+    # place opens nothing since the weak-opening change.)
+    feed.look("door", T0, person(0.8))
+    feed.look("door", T0 + 0.5, person(0.8))
     before = [r for r in feed.pictures() if r["slot"] == "before"]
     assert before and before[0]["payload"] is not None and before[0]["t"] <= T0 - 2
 

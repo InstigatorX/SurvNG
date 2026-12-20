@@ -54,6 +54,10 @@ class KindLook:
     best_free: float = 0.0  # qualifying and not touching an established spot
     best_any: float = 0.0  # qualifying, touching allowed (never masked)
     best_score: float = 0.0  # picture score: confidence x capped area x sharpness
+    # The same, leaving out boxes at a place that has never had a strong
+    # detection: the weak opening rules use these.
+    best_free_open: float = 0.0
+    best_any_open: float = 0.0
     count: int = 0
     zone: str | None = None
     zone_checked: bool = True
@@ -82,6 +86,14 @@ class LookSummary:
     def best_free(self, kind: str) -> float:
         item = self.kinds.get(kind)
         return item.best_free if item else 0.0
+
+    def best_free_open(self, kind: str) -> float:
+        item = self.kinds.get(kind)
+        return item.best_free_open if item else 0.0
+
+    def best_any_open(self, kind: str) -> float:
+        item = self.kinds.get(kind)
+        return item.best_any_open if item else 0.0
 
 
 @dataclass
@@ -218,6 +230,7 @@ class Window:
     end: float
     motion_looks: int = 0
     opened: bool = False
+    refused: bool = False
 
 
 @dataclass
@@ -514,6 +527,10 @@ class ShadowEngine:
                 kl.zone_checked = item.zone_checked
             if not match.touching and item.confidence > kl.best_free:
                 kl.best_free = item.confidence
+            if not match.weak_place:
+                kl.best_any_open = max(kl.best_any_open, item.confidence)
+                if not match.touching:
+                    kl.best_free_open = max(kl.best_free_open, item.confidence)
 
         # Presence: strong on this look, or weak here within
         # presence_pair_window_s of a look where the same kind was strong.
@@ -606,6 +623,7 @@ class ShadowEngine:
             return {}
         current = cam.recent[-1]
         result: dict[str, tuple[str, list[LookSummary]]] = {}
+        refused = False
         for kind in current.kinds:
             if current.best_any(kind) < s.floor_confidence:
                 continue
@@ -613,14 +631,37 @@ class ShadowEngine:
             if len(strong) >= s.open_strong_min_looks and strong[-1].t - strong[0].t >= s.open_strong_min_gap_s:
                 result[kind] = ("two strong frames", strong)
                 continue
-            weak = [look for look in cam.recent if look.best_free(kind) >= s.floor_confidence]
-            if len(weak) >= s.open_weak_min_looks:
-                result[kind] = ("3 of 5 weak", weak)
-                continue
-            touching = [look for look in cam.recent if look.best_any(kind) >= s.floor_confidence]
-            if len(touching) >= s.open_touch_min_looks and touching[-1].t - touching[0].t >= s.open_touch_min_span_s:
-                result[kind] = ("4 of 5 beside a spot", touching)
+            # The weak rules never count a faint box sitting at a place that has
+            # never had a strong detection (a bush read as a faint person).
+            rule = self._weak_rule(cam, kind, open_only=True)
+            if rule is not None:
+                result[kind] = rule
+            elif self._weak_rule(cam, kind, open_only=False) is not None:
+                refused = True
+        if refused and not result:
+            self._count_refusal(cam)
         return result
+
+    def _weak_rule(self, cam: CameraState, kind: str, *, open_only: bool) -> tuple[str, list[LookSummary]] | None:
+        """3 of 5 weak, or 4 of 5 over 5 s beside a spot: the rule and its looks, or None."""
+        s = self.settings
+        free = (lambda look: look.best_free_open(kind)) if open_only else (lambda look: look.best_free(kind))
+        anywhere = (lambda look: look.best_any_open(kind)) if open_only else (lambda look: look.best_any(kind))
+        weak = [look for look in cam.recent if free(look) >= s.floor_confidence]
+        if len(weak) >= s.open_weak_min_looks:
+            return ("3 of 5 weak", weak)
+        touching = [look for look in cam.recent if anywhere(look) >= s.floor_confidence]
+        if len(touching) >= s.open_touch_min_looks and touching[-1].t - touching[0].t >= s.open_touch_min_span_s:
+            return ("4 of 5 beside a spot", touching)
+        return None
+
+    def _count_refusal(self, cam: CameraState) -> None:
+        """A weak opening refused at a never-strong place: once per look window."""
+        if cam.window is not None:
+            if cam.window.refused:
+                return
+            cam.window.refused = True
+        self.counters["weak_open_refused"] += 1
 
     def _open_kinds(self, cam: CameraState) -> set[str]:
         return set(self._open_rules(cam))
