@@ -115,6 +115,13 @@ class EvidenceProjection:
                     project_context()
                 except Exception:
                     self._log_failure()
+            # Events whose sightings changed subject get current alert decisions.
+            refresh_alerts = getattr(self.events, "refresh_dirty_scene_alerts", None)
+            if callable(refresh_alerts):
+                try:
+                    refresh_alerts()
+                except Exception:
+                    self._log_failure()
             if now >= self._next_expiry:
                 self._next_expiry = now + 30.0
                 for name in ("expire_cover_requirements",):

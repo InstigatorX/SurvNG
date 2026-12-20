@@ -38,6 +38,11 @@ What stays separate:
 
 An administrator can still say two sightings are the same object on the incident page.
 
+- **Associate** makes the selected objects one. The object keeps each classifier's **Ignore** answer from any of them, except for a classifier it now has a tag for, and their appearance vectors go with it.
+- **Separate** moves the selected sightings to a new object. **Ignore** answers stay with the object they came from.
+- After any correction, the incident page and its notification show alert decisions for the corrected objects at once.
+- When subjects are joined automatically, the alert decisions of the incident's other events catch up within about a second, without a new notification.
+
 ## Trackers
 
 **Tracker implementation** (`implementation`) applies to new tracking sessions after a configuration reload.

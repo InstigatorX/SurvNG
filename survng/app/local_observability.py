@@ -333,11 +333,12 @@ _SCENE_ASSOCIATION_FIELDS = (
     "refused_off_track_attempts", "refused_off_track_pairs",
     "refused_pair_resets",
     "refused_assignment_same_instant_attempts", "refused_assignment_off_track_attempts",
+    "refused_move_locked_attempts",
 )
 
 
 def _scene_association_snapshot(event_store: object) -> dict[str, Any]:
-    """Subject joins made and refused, and new sightings refused a subject, since the process started.
+    """Subject joins made and refused, new sightings refused a subject, and refused moves, since the process started.
 
     Attempts count every refusal, pairs each pair of subjects once a reason.
     """

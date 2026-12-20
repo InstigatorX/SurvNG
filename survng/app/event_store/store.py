@@ -543,6 +543,8 @@ class EventStore(
         # Subject joins made and refused since start, counted inside scene writes.
         self._scene_association_counts: dict[str, int] = {}
         self._scene_refused_pairs: set[tuple[str, str, str]] = set()
+        # Whether object_classifier_ignored exists, once found (created after the scene tables).
+        self._scene_classifier_marks_table = False
         with schema_bootstrap(self.db_path):
             self._initialize_event_database()
         with schema_bootstrap(self.jobs_db_path):

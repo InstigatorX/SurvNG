@@ -377,8 +377,8 @@ Budget and pass conditions. "T08-size batch" means a synthetic episode of about 
 | --- | --- | --- | --- |
 | Gate on join (cleared part of 1a) | Inside the projecting transaction | Time inside `_scene_join_subjects`, summed over one transaction of the T08-size batch, at most 10 ms above the 7a22645 baseline. A join of two concurrent 500-sighting subjects not slower than the baseline. | Met. `[measured]`: 1 to 3 ms added per transaction (see below). Two concurrent 500-sighting subjects: 25 to 29 ms before and 3 to 5 ms after when the join is refused; 34 to 37 ms before and 12 to 13 ms after when it is made. |
 | Gate on assignment (held part of 1a) | Inside | One range lookup on `(object_id, captured_epoch)` per new non-tracking sighting sent to an existing subject. At most 10 ms added per T08-size batch. None for tracking-key alias assignment. | At the budget. `[measured]`: see [Cost of the held part](#cost-of-the-held-part). Paths 1 and 2: 0.9 to 1.2 ms per refinement transaction (44 lookups), none in tracking batches. Continuation judge after the review fixes, paired by round: 4 to 7 ms added to a T08-size mid-run transaction and 5 to 11 ms to a finishing one with trusted live geometry; 1 to 7 ms with untrusted live geometry. Whole-transaction medians vary by more between rounds. |
-| Side tables on join and move (slice 2) | Inside | No alert rebuild for other events inside projecting transactions: the trigger drops their state and queues them, and the drain rebuilds once per event. At most 5 ms added per T08-size batch, all slice 2 statements together. | To be measured with the slice ([Slice 2 design](#cost-slice-2)) |
-| Alert drain (slice 2) | Inside, its own transaction per incident | One `_scene_refresh_alerts` per queued event. At most 100 ms per drain transaction for the events a T08-size batch queues. | To be measured with the slice |
+| Side tables on join and move (slice 2) | Inside | No alert rebuild for other events inside projecting transactions: the trigger drops their state and queues them, and the drain rebuilds once per event. At most 5 ms added per T08-size batch, all slice 2 statements together. | Met, at the upper end. `[measured]`: about 4 ms per T08-size batch, of which about 3 ms is the trigger's queue insert ([Cost (slice 2)](#cost-slice-2)). |
+| Alert drain (slice 2) | Inside, its own transaction per incident | One `_scene_refresh_alerts` per queued event. At most 100 ms per drain transaction for the events a T08-size batch queues. | Met. `[measured]`: 10 queued events, median 10 ms, worst 19 ms ([Cost (slice 2)](#cost-slice-2)). |
 | Repair, compute (slice 3) | Outside the lock, one read transaction | One read of the episode's sightings and one pass in Python. Path 8 already does this read inside the lock. At most 150 ms for T08's size, 1 s for an episode of 20,000 sightings. | `[inferred]`: tens of ms for T08's size |
 | Repair, apply (slice 3) | Inside, one short transaction | Guard read, fresh alert baseline per affected event, one update per moved sighting, grouped alias rebuild, embedding remap per affected subject, alert rebuild, pin and notification check per affected event. Under 250 ms for T08's size (77 moves) in its first round; further rounds reported. Compute must not slow `update_object_tracking` by more than 10 % median, 20 % worst. | To be measured with the slice ([Slice 3 design](#cost-slice-3)) |
 
@@ -702,7 +702,7 @@ The marker must survive every path that projects stored sightings again. Each ge
 
 `correct_scene_incident` (3475 to 3586). The API, validation and errors do not change.
 
-- Associate (3549 to 3557): for each source, `_scene_join_subjects(conn, ids[0], source, authority="operator")`; then `ids[0]` is locked as today. Different from today, and listed in the pull request:
+- Associate (3549 to 3557): for each source, `_scene_join_subjects(conn, ids[0], source, authority="operator")`; then `ids[0]` is locked as today. The validation stays as it is (every id must be a subject of the incident, read from `scene_objects`), so the join always finds both rows and its `len(subjects)!=2` return is never taken: associate's behaviour and errors are unchanged `[built]`. Different from today, and listed in the pull request:
   - embeddings without an observation id move with the subject (`JOIN_SUBJECT_EMBEDDINGS_SQL`, 154, moves by subject id; today's `_scene_remap_appearance` leaves them behind);
   - classifier ignore marks are united;
   - a demoted key whose sightings come together regains its alias.
@@ -766,6 +766,24 @@ Inside projecting transactions, per T08-size batch, all slice 2 statements toget
 
 The drain runs in its own transaction: at most 100 ms for the events a T08-size batch queues. Operator corrections have no budget (operator-paced, rare), but the separate of 10 sightings in a T08-size episode is measured and reported. A plan test (`explain query plan`) for each new statement asserts the index it uses.
 
+Measured `[measured]`, on the development host while the live service was running. The scenario is the cleared part's T08-size batch, with its 44 refinement bursts spread over 11 events of one episode so that joins touch other events. That gives 45 subjects before tracking and 23 after, and 42 joins in the finishing `update_object_tracking` transaction. Those joins move rows 4,022 times; the episode ends with 589 sightings. Each statement inside the joins was timed in the transaction, 7 runs per tree, against 6252be5a:
+
+| Slice 2 statement, per T08-size transaction | Time |
+| --- | --- |
+| Queue insert in the trigger (4,022 moved rows) | about 3 ms: fastest run of the membership update 28.3 to 36.4 ms with it, 25.2 to 27.7 ms without it in the same tree, 24.7 to 26.2 ms at 6252be5a |
+| Ignore-mark check, 42 calls | 0.41 ms |
+| Demoted-key check (`limit 1` on an empty table), 42 calls | 0.31 ms |
+| Table check for the ignore marks, once | 0.04 ms |
+| Marker read, one per projection (2) | 0.01 ms |
+| Total | about 3.8 ms, inside the 5 ms budget |
+
+Whole-transaction medians did not separate: 416 to 434 ms with slice 2, 418 to 424 ms at 6252be5a, in three interleaved rounds. Medians of the time inside `_scene_join_subjects` were 2.8 to 6.2 ms higher than the baseline in the same rounds. Because the host was busy, the per-statement times above are the better estimate. The queue insert is most of the cost. If a larger batch takes it over budget, the fallback in [Risks](#risks) applies: one queue statement per join in the primitives, and the split queues its own events.
+
+- Drain: 10 events queued, one incident, one transaction. Median 9.8 to 10.3 ms per round, worst 18.5 ms.
+- Operator separate of 10 sightings from the largest subject (194 sightings), the whole `correct_scene_incident` call including the returned page. Median 29.8 to 32.8 ms per round, worst 40.6 ms.
+
+Scripts, kept outside the repository: `slice2_cost.py` (scenario, drain and separate), `join_sql.py` (time per statement inside the joins) and `trigger_cost.py`.
+
 ### Tests (slice 2)
 
 New file `tests/test_scene_subject_moves.py`, assigned to the pull-request scene group in the CI assignment that `scripts/verify-architecture.sh static` checks:
@@ -782,6 +800,11 @@ New file `tests/test_scene_subject_moves.py`, assigned to the pull-request scene
 - I7 audit is zero after each correction and drain above.
 - The static writer tests with their new sets; plan tests for every new statement.
 
+Changed assertions in existing suites `[built]`, all in `tests/test_scene_association_gate.py`:
+
+- the two exact-dict assertions of the counts (in `test_two_main_boxes_apart_at_one_instant_still_refuse_the_join` and `test_status_shows_only_the_allowlisted_join_counts`) gain `refused_move_locked_attempts`, which slice 2 registers (review S2-1);
+- the static writer sets, as listed in [Operator corrections](#operator-corrections).
+
 Existing suites, unchanged or with each changed assertion listed: `test_scene_incidents.py`, `test_scene_associations.py`, `test_scene_association_gate.py`, `test_scene_alert_decisions.py`, `test_scene_live_superseded_query.py`, `test_demand_tracking_notifications.py`, `test_object_classes_store.py`, `test_scene_write_plans.py`, `test_evidence_projection.py`, `test_scene_appearance_backfill.py`, and `scripts/verify-architecture.sh static`. The nightly-only ones are run by hand for the pull request ([Test plan](#test-plan)).
 
 ### Rollback (slice 2)
@@ -795,6 +818,26 @@ An older build creates its trigger with `create trigger if not exists` (846), so
 - The I7 audit is zero after every correction and drain in the tests.
 - A separated, unlocked key survives replay through every entry point.
 - Cost within the budgets above, measured with the T08-size batch and the drain.
+
+### As built (slice 2)
+
+Built on 6252be5a, uncommitted for review `[built]`. Where the build differs from the sections above:
+
+1. Counter. `_scene_move_sightings` counts `refused_move_locked_attempts`. Slice 2 registers it in `scene_association_counts()` and in the `databases.scene_association` allowlist (review S2-1). Slice 3's [Counters](#counters) lists it as coming from slice 2.
+2. Trigger recreation. The drop and the create run inside one `begin immediate` and `commit` in the schema script, so no move commits while the trigger is missing.
+3. Table checks. "Checked once and remembered" is remembered only once the table is found: the store rechecks `object_classifier_ignored`, and the index rechecks `scene_observations`, while the table is absent. Without this, a check made before `_init_object_class_db` would be wrong for the life of the store.
+4. Embeddings. Every inserted row uses `coalesce((select object_id from scene_observations where id=?), ?)`. A row without an observation id finds nothing and keeps the subject it was given, so the build has one statement, not two.
+5. Drain. An event in no episode is deleted in the same transaction and does not count towards `incidents`. The return value is the number of events refreshed. The drain and the operator corrections share one helper, `_scene_refresh_incident_alerts(conn, incident_id, notify=None)`.
+6. Split correction. The new incident's queued events are refreshed before its own `_scene_changed`, which runs inside the split branch. The original incident's events are refreshed before the final `_scene_changed`.
+7. Projection. `association_key` is also passed to the shared-frame assignment verdict (path 2), which the table above leaves out. The result is the same: the verdict reads the key only to match a tracking key, and tracking keys are never demoted.
+8. Separate's alias rebuild, one edge case. Suppose a key's alias names an affected subject while every sighting of the key is in one unaffected subject. `_scene_rebuild_corrected_aliases` deleted that alias; the rebuild now points it at the subject that holds the key. Such an alias already broke I7 before the correction.
+9. Replay tests, how three entry points are reached:
+   - `add_event` is tested as a new event of the episode. Keys are scoped to their event, so `add_event` projects an existing event again only when a recording is attached, through `_finish_evidence_commit`, and that path is tested through `objects_updated`.
+   - Identity connection is tested by calling `_connect_scene_incidents` directly. `update_scene_identities` reaches it only after its identity, activity and route checks.
+   - For the incident merge and the identity connection, the shared frame is made by setting another camera's sighting's `source_observation_id` to the first sighting of the moved half.
+10. `contested()` test. A detection of the frame with the demoted key is judged by place and joined the first half by rest. That is allowed: the key is demoted and judged without it. The test therefore asserts only that the detection is no rival and does not join the second half. A control test without the marker shows the rival effect.
+
+Existing suites that pass unchanged: `test_scene_incidents.py` (the operator correction tests), `test_scene_associations.py`, `test_scene_alert_decisions.py`, `test_scene_live_superseded_query.py`, `test_scene_write_plans.py`, `test_scene_appearance_backfill.py`, `test_scene_tracking_jobs.py`, every other `test_scene_*.py`, `test_demand_tracking_notifications.py`, `test_incident_analysis_demand.py`, `test_evidence_projection.py`, `test_object_classes_*.py`, `test_appearance_index.py`, `test_appearance_backfill*.py`, `test_local_observability*.py` and `test_camera_worker.py`. The suites with operator corrections, `test_incident_reviews.py`, `test_incident_ai_artifacts.py`, `test_incident_ai_review.py`, `test_scene_review_regressions.py` and `test_scene_zone_admission.py`, also pass unchanged. Only `test_scene_association_gate.py` changes, as listed in [Tests (slice 2)](#tests-slice-2).
 
 ## Slice 3 design
 
