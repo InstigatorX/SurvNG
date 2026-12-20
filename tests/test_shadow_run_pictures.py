@@ -339,3 +339,43 @@ def test_a_failed_prune_never_writes_records_twice(tmp_path):
     assert runtime._unwritten == []
     assert runtime.ledger.totals()["loop_error"]["failed"] >= 1  # counted (and retried on the next flush)
 
+
+def test_gate_0814_the_cover_shows_the_car_not_the_still_treetop_box():
+    # The owner's Gate camera, 20 Dec: the car leaves at 08:14:29; a tiny,
+    # confident "person" sits still in the treetops throughout (nobody was
+    # there). It must not win a picture or the cover.
+    import math
+    import random
+
+    from survng.app.shadow_run.routes import cover_picture
+
+    rng = random.Random(814)
+    treetop = (0.80, 0.01, 0.84, 0.05)
+
+    def tree():
+        if rng.random() > 0.7:
+            return ()
+        r, angle = 0.12 * 0.04 * rng.random() ** 0.5, rng.uniform(0, 2 * math.pi)
+        dx, dy = r * math.cos(angle), r * math.sin(angle)
+        return (("person", rng.uniform(0.28, 0.73), (treetop[0] + dx, treetop[1] + dy, treetop[2] + dx, treetop[3] + dy), "Drive"),)
+
+    feed = Feed()
+    t = T0
+    feed.engine.trigger("gate", t)
+    feed.look("gate", t - 2, *tree())
+    feed.look("gate", t - 1, *tree())
+    x = 0.0
+    while t <= T0 + 19:  # driving out
+        feed.look("gate", t, ("car", 0.9, shifted(CAR, x), "Drive"), *tree())
+        t, x = t + 1.0, x + 0.03
+    while feed.engine.stretch_open("gate") is not None and t < T0 + 900:
+        t += 2.0
+        feed.look("gate", t, *tree())
+    stretch = next(r for r in reversed(feed.engine.records) if r["type"] == "stretch")
+    assert set(stretch["kinds"]) == {"vehicle"} and stretch["closed_t"] - (T0 + 19) <= 32.1
+    kept = [dict(r, available=True) for r in feed.final(stretch["id"]).values()]
+    for picture in kept:
+        if picture["slot"] in ("first", "middle", "last"):
+            assert any(d["kind"] == "vehicle" for d in picture["detections"]), picture["slot"]
+    cover = cover_picture(kept, kinds=set(stretch["kinds"]))
+    assert cover is not None and any(d["kind"] == "vehicle" for d in cover["detections"])

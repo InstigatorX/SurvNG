@@ -84,6 +84,9 @@ class LookSummary:
     # Kinds whose boxes moved at least movement_min_heights from their
     # anchor on this look.
     moved: set[str] = field(default_factory=set)
+    # Kinds active in the stretch on this look (opening, or moving); pictures
+    # rank only these. None until the look is observed in a stretch.
+    active: set[str] | None = None
 
     def best_any(self, kind: str) -> float:
         item = self.kinds.get(kind)
@@ -414,6 +417,8 @@ class ShadowEngine:
         # This look would have opened under a weak rule but its faint box was
         # at a never-strong place (for the comparison page's explanation).
         record["weak_refused"] = self._role_refused
+        # A present kind on this look was ignored because it did not move.
+        record["still"] = bool(self._still_look) and outcome == "counted"
         record["spot_boxes"] = self._role_spot_boxes
         self._role_present = set()
         self._role_at_spot = 0
@@ -627,6 +632,7 @@ class ShadowEngine:
                 if cam.window is not None:
                     cam.window.opened = True
                 self._role = "open"
+                summary.active = set(opening)
                 self._open_pictures(cam, stretch, summary, opening)
                 self._observe(cam, stretch, summary, look, force=opening)
             else:
@@ -638,12 +644,14 @@ class ShadowEngine:
                 self._promote(cam, stretch, look.t, kinds=opening, rules=rules)
                 self._role = "open"
                 chooser = self.pictures.get(stretch.id)
+                summary.active = set(opening)
                 if chooser is not None:
                     self.records.extend(chooser.promote(summary))
                 self._observe(cam, stretch, summary, look, force=opening)
             else:
                 stretch.looks += 1
                 self._role = "watch"
+                summary.active = set()
                 chooser = self.pictures.get(stretch.id)
                 if chooser is not None:
                     self.records.extend(chooser.look(summary))
@@ -840,6 +848,7 @@ class ShadowEngine:
             for kind in sorted(active):
                 if kind in summary.kinds:
                     self._sound_check(cam, stretch, kind, summary, look)
+        summary.active = set(active)
         if chooser is not None:
             self.records.extend(chooser.look(summary))
         if active:

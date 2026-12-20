@@ -158,10 +158,13 @@ def _picture_payload(row: Any) -> dict[str, Any]:
     }
 
 
-def picture_rank(picture: dict[str, Any], strong: float = 0.45, floor: float = 0.25) -> tuple[int, int, float]:
+def picture_rank(picture: dict[str, Any], strong: float = 0.45, floor: float = 0.25,
+                 kinds: set[str] | None = None) -> tuple[int, int, float]:
     """Cover choice: strong detections first, then person, animal, vehicle (in zone, not at a spot).
 
-    A faint person must not outrank a clearly seen vehicle.
+    A faint person must not outrank a clearly seen vehicle. With ``kinds``,
+    only detections of the incident's kinds count, so a box of a kind that
+    never joined (a still detector error) cannot win the cover.
     """
     if picture["slot"] in ("before", "after"):
         return (0, 0, 0.0)
@@ -170,15 +173,18 @@ def picture_rank(picture: dict[str, Any], strong: float = 0.45, floor: float = 0
         confidence = float(det.get("confidence") or 0)
         if det.get("at_spot") or not det.get("in_zone", True) or confidence < floor:
             continue
+        if kinds is not None and det.get("kind") not in kinds:
+            continue
         box = det.get("box") or [0, 0, 0, 0]
         area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
         best = max(best, (int(confidence >= strong), KIND_RANK.get(det.get("kind"), 0), confidence * min(area, 0.1)))
     return best
 
 
-def cover_picture(pictures: list[dict[str, Any]], strong: float = 0.45, floor: float = 0.25) -> dict[str, Any] | None:
+def cover_picture(pictures: list[dict[str, Any]], strong: float = 0.45, floor: float = 0.25,
+                  kinds: set[str] | None = None) -> dict[str, Any] | None:
     def rank(picture: dict[str, Any]) -> tuple[int, int, float]:
-        return picture_rank(picture, strong, floor)
+        return picture_rank(picture, strong, floor, kinds)
 
     ranked = [p for p in pictures if p["available"] and rank(p) > (0, 0, 0.0)]
     return max(ranked, key=rank) if ranked else None
@@ -209,6 +215,7 @@ def _activity_look(row: Any, settings: Any) -> dict[str, Any]:
         "present": list(present.get("kinds") or []),
         "at_spot": int(present.get("at_spot") or 0),
         "weak_refused": bool(present.get("weak_refused")),
+        "still": bool(present.get("still")),
         "detections": detections,
     }
 
@@ -275,7 +282,8 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
                 status = "incomplete"
             else:
                 status = ""
-            cover = cover_picture([p for s in members for p in by_stretch.get(s["id"], [])], strong, floor)
+            cover = cover_picture([p for s in members for p in by_stretch.get(s["id"], [])], strong, floor,
+                                  {kind for s in members for kind in s["kinds"]})
             cards[incident_id] = {
                 "id": incident_id,
                 "start": members[0]["opened_t"],

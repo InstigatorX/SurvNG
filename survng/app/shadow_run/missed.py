@@ -9,7 +9,8 @@ this order:
 3. its looks saw nothing in zone at or above floor_confidence;
 4. a weak opening was refused at a place that never had a strong detection;
 5. what it saw was at a staying spot (scenery) or a parked place;
-6. otherwise, the opening rules were not met.
+6. what it saw did not move (activity, not presence);
+7. otherwise, the opening rules were not met.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ COULD_NOT_LOOK = "could_not_look"
 NOTHING_SEEN = "nothing_seen"
 WEAK_REFUSED = "weak_refused"
 AT_SPOT = "at_spot"
+STILL = "still"
 RULES_NOT_MET = "rules_not_met"
 
 REASON_TEXT = {
@@ -31,6 +33,7 @@ REASON_TEXT = {
     NOTHING_SEEN: "The shadow run's looks saw nothing in zone at or above {floor:.2f} confidence.",
     WEAK_REFUSED: "Only faint detections at a place that never had a clear one: the weak opening was refused.",
     AT_SPOT: "What the shadow run saw was at a staying spot or a parked place (treated as scenery).",
+    STILL: "What the shadow run saw did not move (at least {moved:.2f} of its height), so it opened nothing.",
     RULES_NOT_MET: "The shadow run saw something, but the opening rules were not met "
                    "(for example only one clear frame).",
 }
@@ -67,9 +70,12 @@ def explain_missed(
         return _reason(WEAK_REFUSED, settings, gaps)
     if all(all(det.get("at_spot") for det in qualifying(look)) for look in seen):
         return _reason(AT_SPOT, settings, gaps)
+    if any(look.get("still") for look in counted):
+        return _reason(STILL, settings, gaps)
     return _reason(RULES_NOT_MET, settings, gaps)
 
 
 def _reason(code: str, settings: ShadowSettings, gaps: list[dict[str, Any]]) -> dict[str, str]:
     reason = next((str(gap.get("reason") or "") for gap in gaps if gap.get("reason")), "camera feed stalled")
-    return {"code": code, "text": REASON_TEXT[code].format(reason=reason, floor=settings.floor_confidence)}
+    return {"code": code, "text": REASON_TEXT[code].format(reason=reason, floor=settings.floor_confidence,
+                                                           moved=settings.movement_min_heights)}

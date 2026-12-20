@@ -42,9 +42,14 @@ AFTER = "after"
 
 
 def picture_rank(summary: Any) -> tuple[int, float]:
-    """(kind rank, score) of a look's best present, non-spot subject; (0, 0) if none."""
+    """(kind rank, score) of a look's best active (else present), non-spot subject; (0, 0) if none.
+
+    In a stretch only the kinds active on the look count, so a kind in view
+    that is not moving (a detector error sitting still) never wins a picture.
+    """
     best = (0, 0.0)
-    for kind in getattr(summary, "present", ()) or ():
+    active = getattr(summary, "active", None)
+    for kind in (active if active is not None else getattr(summary, "present", ())) or ():
         kl = summary.kinds.get(kind)
         if kl is None or not kl.boxes:
             continue

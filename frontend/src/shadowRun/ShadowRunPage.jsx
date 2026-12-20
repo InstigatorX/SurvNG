@@ -301,7 +301,7 @@ function StretchExplained({ stretchId, timeZone, cameraNames = {} }) {
           );
         })}
       </div>
-      <p className="muted shadow-run-lookstrip-legend">Each tick is one look: green = subject present, outlined = used to open, dark = close, grey = nothing, amber = at a parked place, striped = shed or repeated.</p>
+      <p className="muted shadow-run-lookstrip-legend">Each tick is one look: green = subject present, outlined = used to open, dark = close, grey = nothing, amber = at a parked place or in view but not moving, striped = shed or repeated.</p>
     </div>
   );
 }
@@ -354,7 +354,7 @@ function MissedActivity({ range, timeZone, cameraNames = {} }) {
           <ol className="shadow-run-missed-looks">
             {looks.filter((look) => look.detections.length || look.outcome !== "counted" || look.weak_refused).map((look, index) => (
               <li key={`${look.t}-${look.seq}-${index}`}>
-                {clockText(look.t, timeZone)} · {look.role || look.outcome}{look.outcome !== "counted" ? ` (${look.outcome})` : ""}{look.weak_refused ? " · weak opening refused" : ""}
+                {clockText(look.t, timeZone)} · {look.role || look.outcome}{look.outcome !== "counted" ? ` (${look.outcome})` : ""}{look.weak_refused ? " · weak opening refused" : ""}{look.still ? " · not moving" : ""}
                 {look.detections.length ? `: ${look.detections.map((det) => detectionText(det, floor)).join("; ")}` : ""}
               </li>
             ))}

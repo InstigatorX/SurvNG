@@ -883,6 +883,17 @@ def _bush_windows(feed, t, windows=12):
     return t
 
 
+def test_a_look_that_ignored_a_kind_as_not_moving_says_so():
+    # The comparison page explains a missed pair from look rows.
+    feed = Feed()
+    for i in range(4):  # a confident box that never moves
+        feed.look("gate", T0 + i, person(0.8, zone="Drive"))
+    looks = feed.records("look")
+    assert feed.stretches() == []
+    assert [look["still"] for look in looks] == [False, True, True, True]
+    assert looks[-1]["role"] == "window"
+
+
 def test_the_look_that_refused_a_weak_opening_says_so():
     # The comparison page explains a missed pair from look rows; the refusal
     # must be on the look that made it, not only in a day counter.

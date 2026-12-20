@@ -189,6 +189,19 @@ def test_cover_ignores_faint_and_parked_boxes():
     assert cover_picture([faint_person, vehicle, parked])["id"] == 2
 
 
+def test_the_cover_counts_only_the_incidents_kinds():
+    # A confident "person" that never joined (it sat still in the treetops)
+    # must not win the cover of a car's incident.
+    from survng.app.shadow_run.routes import cover_picture
+
+    treetop = {"id": 1, "slot": "last", "available": True,
+               "detections": [{"kind": "person", "confidence": 0.73, "box": [0.80, 0.01, 0.84, 0.05], "in_zone": True}]}
+    car = {"id": 2, "slot": "first", "available": True,
+           "detections": [{"kind": "vehicle", "confidence": 0.9, "box": [0.1, 0.5, 0.4, 0.85], "in_zone": True}]}
+    assert cover_picture([treetop, car])["id"] == 1  # without the kinds, the person ranks first
+    assert cover_picture([treetop, car], kinds={"vehicle"})["id"] == 2
+
+
 def test_a_faint_person_never_outranks_a_clearly_seen_vehicle_for_the_cover():
     from survng.app.shadow_run.routes import cover_picture
 
@@ -460,8 +473,8 @@ def _det(kind="person", confidence=0.6, out_of_zone=False, at_spot=False):
     return {"kind": kind, "confidence": confidence, "out_of_zone": out_of_zone, "at_spot": at_spot}
 
 
-def _seen(*dets, refused=False):
-    return {"outcome": "counted", "detections": list(dets), "weak_refused": refused}
+def _seen(*dets, refused=False, still=False):
+    return {"outcome": "counted", "detections": list(dets), "weak_refused": refused, "still": still}
 
 
 @pytest.mark.parametrize("triggers, gaps, sweeps, looks, code", [
@@ -472,6 +485,7 @@ def _seen(*dets, refused=False):
      "nothing_seen"),
     ([{"t": 1}], [], [], [_seen(_det(confidence=0.3), refused=True)], "weak_refused"),
     ([], [], [{"t": 1}], [_seen(_det(at_spot=True), _det(confidence=0.1))], "at_spot"),
+    ([{"t": 1}], [], [], [_seen(_det(), still=True), _seen(_det())], "still"),
     ([{"t": 1}], [], [], [_seen(_det(at_spot=True)), _seen(_det())], "rules_not_met"),
 ])
 def test_why_no_stretch_opened(triggers, gaps, sweeps, looks, code):

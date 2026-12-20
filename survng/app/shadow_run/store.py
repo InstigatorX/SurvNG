@@ -196,6 +196,7 @@ class ShadowStore:
                  record.get("stretch_id"), _json(record["detections"]), record.get("role") or "",
                  _json({"kinds": record.get("present") or [], "at_spot": int(record.get("at_spot") or 0),
                         "weak_refused": bool(record.get("weak_refused")),
+                        "still": bool(record.get("still")),
                         "spot_boxes": record.get("spot_boxes") or []})),
             )
         elif kind == "picture":

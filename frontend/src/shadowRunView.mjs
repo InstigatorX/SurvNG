@@ -233,10 +233,11 @@ export function lookTick(look) {
   if (kinds.length) parts.push(kinds.join(", "));
   else if (found) parts.push(`${found} box${found === 1 ? "" : "es"}, none present`);
   else parts.push("nothing found");
+  if (look.role === "still" || look.still) parts.push("in view, not moving");
   if (look.at_spot) parts.push(`${look.at_spot} at a parked place`);
   if (look.source === "ring") parts.push("earlier frame");
   const tone = look.role === "open" ? "open" : look.role === "close" ? "close"
-    : kinds.length ? "present" : look.at_spot ? "spot" : "empty";
+    : kinds.length ? "present" : (look.at_spot || look.role === "still") ? "spot" : "empty";
   return { tone, label: parts.join(" · "), role: look.role || "" };
 }
 

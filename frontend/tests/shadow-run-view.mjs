@@ -108,6 +108,7 @@ assert.deepEqual(filterPairs(pairs, { verdict: "today" }).map((p) => p.key), ["b
 assert.deepEqual(lookTick({ outcome: "shed" }), { tone: "shed", label: "shed (detector busy)" });
 assert.equal(lookTick({ outcome: "repeat" }).tone, "repeat");
 assert.equal(lookTick({ outcome: "counted", role: "open", present: ["person"], detections: [{}] }).tone, "open");
+assert.deepEqual(lookTick({ outcome: "counted", role: "still", present: [], detections: [{}] }), { tone: "spot", label: "1 box, none present · in view, not moving", role: "still" });
 assert.match(lookTick({ outcome: "counted", role: "quiet", present: [], detections: [{}], at_spot: 1 }).label, /at a parked place/);
 assert.equal(lookTick({ outcome: "counted", role: "window", present: [], detections: [], source: "ring" }).label, "nothing found · earlier frame");
 
