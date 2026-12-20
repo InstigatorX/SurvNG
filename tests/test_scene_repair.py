@@ -309,6 +309,20 @@ def test_live_sightings_follow_when_every_main_sighting_goes_to_one_target():
     assert plan.counts["live_follow"] == 3
 
 
+def test_a_follower_of_another_kind_of_object_stays():
+    # Path 8 never sent a live sighting of another kind of object along with
+    # a track. Vehicle labels are loose, as everywhere in the gate: kin go along.
+    people = [sight("x", "A", 1.1, "1:recorded:R", 10), sight("x2", "A", 1.6, "1:recorded:R", 10),
+              sight("dog", "A", 2.0, "", 10, source="live_fast_path", label="dog"),
+              sight("person", "A", 2.1, "", 10, source="live_fast_path"), *walker()]
+    assert moves(repair_plan(data(people))) == {"x": "B", "x2": "B", "person": "B"}
+    cars = [sight("x", "A", 1.1, "1:recorded:R", 10, label="car"), sight("x2", "A", 1.6, "1:recorded:R", 10, label="car"),
+            sight("truck", "A", 2.0, "", 10, source="live_fast_path", label="truck"),
+            sight("person", "A", 2.1, "", 10, source="live_fast_path"),
+            *track("t", "B", steps(0.0, 3.0), lambda t: 10, RUN + "1", label="car")]
+    assert moves(repair_plan(data(cars))) == {"x": "B", "x2": "B", "truck": "B"}
+
+
 def test_live_sightings_stay_when_main_sightings_split_or_one_stays():
     stays = [sight("x", "A", 1.1, "1:recorded:R", 10), sight("x2", "A", 9.0, "1:recorded:S", 10),
              sight("l", "A", 2.0, "", 40, source="live_fast_path"), *walker()]
@@ -958,6 +972,26 @@ def test_the_off_switch_keeps_jobs_queued_until_it_is_turned_back_on(tmp_path):
     assert job(store)[0]["state"] == "done" and counts(store)["repair_applied"] == 1
     assert counts(store)["repair_enabled"] == 1
     assert subject_at(store, 1.0, 60) == track_subject(store, event, 2)
+
+
+def test_turning_the_repair_back_on_starts_the_wait_again(tmp_path):
+    # A job armed while the repair was off must not count that time towards
+    # the maximum wait and run while its analysis job still has a chunk queued.
+    store, event = refinement(tmp_path)
+    store.configure_scene_repair(enabled=False, max_sightings=5000)
+    chunk(store, event, scene_job(store, event), consumed=False)
+    with store._connect() as conn:
+        conn.execute("update scene_subject_repair_jobs set armed_at=armed_at-1300")
+    stale = job(store)[0]["armed_at"]
+    store.configure_scene_repair(enabled=True, max_sightings=5000)
+    armed = job(store)[0]["armed_at"]
+    assert armed > stale + 1200
+    assert repair_all(store, now=armed + 1) == []
+    # Only turning it on restarts the wait, not every poll that finds it on.
+    store.configure_scene_repair(enabled=True, max_sightings=5000)
+    assert job(store)[0]["armed_at"] == armed
+    [result] = repair_all(store, now=armed + 1201)
+    assert result["moved"] == 2 and counts(store)["repair_wait_expired"] == 1
 
 
 def test_an_episode_above_the_size_cap_is_not_computed(tmp_path, monkeypatch):

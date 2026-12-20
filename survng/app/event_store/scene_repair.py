@@ -152,9 +152,19 @@ class EventStoreSceneRepairMixin:
     # The repair thread's entry points.
 
     def configure_scene_repair(self, *, enabled, max_sightings):
-        """The worker's settings, for the drain's size cap and the status entry."""
+        """The worker's settings, for the drain's size cap and the status entry.
+
+        Turning the repair back on starts every queued job's wait again: a
+        job armed while it was off would otherwise count that time towards
+        the maximum wait and run while its analysis job still has chunks.
+        """
+        turned_on = bool(enabled) and not self._scene_repair_enabled
         self._scene_repair_enabled = bool(enabled)
         self._scene_repair_max_sightings = max(1, int(max_sightings))
+        if turned_on:
+            with self._lock, self._connect() as conn:
+                conn.execute("begin immediate")
+                conn.execute("update scene_subject_repair_jobs set armed_at=? where state='queued'", (time.time(),))
 
     def repair_pending_scene_subjects(self, *, now=None):
         """Repair one due episode; ``None`` when none is due.

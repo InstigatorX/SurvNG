@@ -430,6 +430,19 @@ EXPLAINED_CENTRE_SHORT_SIDE = 0.25
 EXPLAINED_RIVAL_OVERLAP = 0.3
 EXPLAINED_VEHICLE_LABELS = frozenset({"car", "truck", "bus", "motorcycle", "bicycle", "vehicle"})
 EXPLAINED_MAIN_SOURCES = frozenset({"recorded_main", "tracking"})
+# Path 8's reads of a tracked subject's samples, bounded to a window (slice 4).
+EXPLAINED_TRACK_WITHIN_SQL = (
+    "select captured_epoch,payload_json from scene_observations where object_id=? "
+    "and captured_epoch between ? and ? and track_key like '%:tracking:%' order by captured_epoch")
+EXPLAINED_TRACK_BEFORE_SQL = (
+    "select captured_epoch,payload_json from scene_observations where object_id=? "
+    "and captured_epoch<? and track_key like '%:tracking:%' order by captured_epoch desc limit 1")
+EXPLAINED_TRACK_AFTER_SQL = (
+    "select captured_epoch,payload_json from scene_observations where object_id=? "
+    "and captured_epoch>? and track_key like '%:tracking:%' order by captured_epoch limit 1")
+EXPLAINED_TRACK_FIRST_SQL = (
+    "select captured_epoch,payload_json from scene_observations where object_id=? "
+    "and track_key like '%:tracking:%' order by captured_epoch limit 1")
 # The live stream drives alerts; the main recording is the incident's record
 # of what was where. A subject seen only by the live stream is left out of the
 # incident's subject list while the main recording shows an object of that
@@ -1639,28 +1652,42 @@ class EventStoreSceneMixin:
         their subject, which needs at least one main-recording sighting. A
         sighting with another detection of its own pass beside it
         in its frame is another object's neighbour, never explained. Judged
-        once tracking of ``event_id`` has finished, against that event's
-        tracks only, when the other passes' evidence is complete too.
-        Returns whether any subject was joined.
+        once tracking of ``event_id`` has finished, when the other passes'
+        evidence is complete too, against the tracks of the subjects that
+        event's tracking stored. Only subjects lying wholly within path 8's
+        reach of that event's tracked span are judged, and what is read is
+        bounded to one more reach around it, so the cost does not grow with
+        the subjects' history; the repair places what lies beyond. Returns
+        whether any subject was joined.
         """
-        tracked = {row[0] for row in conn.execute(
-            "select distinct o.object_id from scene_observations o join scene_objects s on s.id=o.object_id "
+        spans = conn.execute(
+            "select o.object_id,min(o.captured_epoch),max(o.captured_epoch) "
+            "from scene_observations o join scene_objects s on s.id=o.object_id "
             "where o.episode_id=? and o.event_id=? and o.track_key like '%:tracking:%' "
-            "and s.association_locked=0 and s.label_override is null", (episode_id, event_id))}
-        if not tracked:
+            "and s.association_locked=0 and s.label_override is null group by o.object_id",
+            (episode_id, event_id)).fetchall()
+        if not spans:
             return False
-        tracks = {}
-        for object_id in tracked:
-            rows = conn.execute(
-                "select captured_epoch,payload_json from scene_observations where object_id=? "
-                "and track_key like '%:tracking:%' order by captured_epoch",
-                (object_id,)).fetchall()
+        # Bounded to the finishing event (slice 4): subjects are judged only
+        # when every sighting lies within path 8's reach of this event's
+        # tracked span, and everything a judgement there can read lies within
+        # a second reach. Each track keeps its nearest sample on either side,
+        # so a bracket, an end and the span test read as on the whole track.
+        inner = (min(row[1] for row in spans) - EXPLAINED_OTHER_SECONDS,
+                 max(row[2] for row in spans) + EXPLAINED_OTHER_SECONDS)
+        low, high = inner[0] - EXPLAINED_OTHER_SECONDS, inner[1] + EXPLAINED_OTHER_SECONDS
+        tracks, labels = {}, {}
+        for object_id, _, _ in spans:
+            before = conn.execute(EXPLAINED_TRACK_BEFORE_SQL, (object_id, low)).fetchall()
+            rows = before + conn.execute(EXPLAINED_TRACK_WITHIN_SQL, (object_id, low, high)).fetchall()
+            rows += conn.execute(EXPLAINED_TRACK_AFTER_SQL, (object_id, high)).fetchall()
             if len(rows) >= 2:
                 tracks[object_id] = [(row[0], json.loads(row[1])) for row in rows]
+                # A track is labelled by its first sample, wherever that is.
+                first = conn.execute(EXPLAINED_TRACK_FIRST_SQL, (object_id,)).fetchone() if before else rows[0]
+                labels[object_id] = json.loads(first[1]).get("label")
         if not tracks:
             return False
-        low = min(track[0][0] for track in tracks.values()) - EXPLAINED_OTHER_SECONDS
-        high = max(track[-1][0] for track in tracks.values()) + EXPLAINED_OTHER_SECONDS
         rows = conn.execute(
             "select o.id,o.object_id,o.captured_epoch,o.track_key,o.payload_json,s.association_locked,s.label_override "
             "from scene_observations o join scene_objects s on s.id=o.object_id "
@@ -1670,7 +1697,7 @@ class EventStoreSceneMixin:
                      for row in rows]
         candidates = {}
         for observation_id, object_id, captured, track_key, item, corrected in sightings:
-            if object_id not in tracks:
+            if object_id not in tracks and inner[0] <= captured <= inner[1]:
                 candidates.setdefault(object_id, []).append((captured, track_key, item, corrected, observation_id))
         # Every detection by frame, whichever pass reported it.
         frame_epochs = sorted((captured, index) for index, (_, _, captured, _, _, _) in enumerate(sightings))
@@ -1700,7 +1727,7 @@ class EventStoreSceneMixin:
                            ((other_id, other_key, other) for other_id, _, _, other_key, other, _ in in_frame(captured)))
 
         def explains(object_id, track, subject, seen):
-            label = track[0][1].get("label")
+            label = labels[object_id]
             reach = EXPLAINED_VEHICLE_SECONDS if label in EXPLAINED_VEHICLE_LABELS else EXPLAINED_OTHER_SECONDS
             times = [epoch for epoch, _ in track]
             judged = 0

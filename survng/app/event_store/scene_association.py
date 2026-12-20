@@ -699,8 +699,18 @@ def finalize_plan(data, proposals, frozen_events=frozenset()):
                 found[subject] = next(iter(targets))
         return found
 
-    def followers(subject):
-        return [s for s in index.by_subject[subject] if not index.is_main(s)]
+    # A follower goes along only with a target that has a track of its label,
+    # or of a kin one: path 8 never sent a live sighting of another kind of
+    # object along with a track.
+    labels = {}
+    for track in index.tracks:
+        if track.subject is not None:
+            labels.setdefault(track.subject, set()).add(track.label)
+
+    def followers(subject, target):
+        kinds = labels.get(target, ())
+        return [s for s in index.by_subject[subject] if not index.is_main(s)
+                and any(kin(label, s.payload.get("label")) for label in kinds)]
 
     # Fixed by the proposals: every sighting that may move into each target.
     potential = follow_sources(raw)
@@ -708,7 +718,7 @@ def finalize_plan(data, proposals, frozen_events=frozenset()):
     for observation_id, target in raw.items():
         incoming.setdefault(target, set()).add(observation_id)
     for subject, target in potential.items():
-        incoming.setdefault(target, set()).update(s.id for s in followers(subject))
+        incoming.setdefault(target, set()).update(s.id for s in followers(subject, target))
 
     def meets_incoming(sighting, target):
         members = incoming.get(target, ())
@@ -724,18 +734,18 @@ def finalize_plan(data, proposals, frozen_events=frozenset()):
 
     dropped = {o for o, target in raw.items() if meets_incoming(index.by_id[o], target)}
     blocked = {subject for subject, target in potential.items()
-               if any(meets_incoming(s, target) for s in followers(subject))}
+               if any(meets_incoming(s, target) for s in followers(subject, target))}
     while True:
         main = {o: target for o, target in raw.items() if o not in dropped and events.get(o) not in frozen}
         sources = {subject: target for subject, target in follow_sources(main).items() if subject not in blocked}
-        follow = {s.id: target for subject, target in sources.items() for s in followers(subject)
+        follow = {s.id: target for subject, target in sources.items() for s in followers(subject, target)
                   if events.get(s.id) not in frozen}
         moving = {**main, **follow}
         new_dropped = {o for o, target in main.items() if meets_stayer(index.by_id[o], target, moving)}
         # A follower that meets a sighting staying in its target holds back
         # all of its source's followers, frozen ones included.
         new_blocked = {subject for subject, target in sources.items()
-                       if any(meets_stayer(s, target, moving) for s in followers(subject))}
+                       if any(meets_stayer(s, target, moving) for s in followers(subject, target))}
         if not new_dropped and not new_blocked:
             break
         dropped |= new_dropped

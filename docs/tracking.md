@@ -48,7 +48,7 @@ Once tracking of a camera's part of the incident has finished, its untracked mai
 - A sighting that lies on the tracks of exactly one subject moves to that subject, using the same "on the track" test as the join above.
 - A sighting on no track follows the other sightings of its analysis key, when they all lie on one subject's tracks and the sighting is off none of them.
 - A sighting that its own subject's track shows was elsewhere leaves that subject: it goes to the one subject of its key's other detached sightings with no track of its own, or to a new subject.
-- Live-stream sightings go along with their subject when all of its main-recording sightings move to one subject.
+- Live-stream sightings go along with their subject when all of its main-recording sightings move to one subject that was tracked as the same kind of object (a live "truck" still goes with a tracked car, a live "dog" does not go with a tracked person).
 - Tracked sightings, subjects an administrator corrected and subjects that fit two tracks are left as they are.
 - With demand or eager analysis, the regrouping waits until that analysis has nothing left to run (at most 20 minutes), runs again when a late untracked sighting arrives (at most once every 10 seconds) and retries with backoff when the incident changed while it was being worked out.
 - **Regroup incident objects by their tracks** (`detector.tracking.scene_repair_enabled`, on by default) turns the regrouping off and on without a restart. While it is off, finished incidents wait, and they are regrouped once it is back on.
