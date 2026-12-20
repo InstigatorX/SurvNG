@@ -6,6 +6,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -183,6 +184,100 @@ def test_changing_phase_profile_during_write_preserves_commit(database):
     _assert_free_from_other_thread(lock)
     with connect() as conn:
         assert conn.execute("select value from t").fetchall() == [(1,)]
+
+
+class _Interval:
+    implementation = SimpleNamespace(name="cpython")
+
+    def __init__(self, value=.005):
+        self.value = value
+        self.changes = []
+
+    def getswitchinterval(self):
+        return self.value
+
+    def setswitchinterval(self, value):
+        self.changes.append(value)
+        # The CPython getter reports whole microseconds scaled back to seconds.
+        self.value = int(value * 1_000_000) * 1e-6
+
+
+def test_tracking_interval_preserves_another_owner_and_custom_settings(monkeypatch):
+    timer = _Interval()
+    monkeypatch.setattr(main_database, "sys", timer)
+    with main_database.tracking_statements():
+        assert timer.value < .005
+        with main_database.tracking_statements():
+            assert len(timer.changes) == 1
+        assert timer.value < .005
+        timer.value = .002
+    assert timer.value == .002
+    with main_database.tracking_statements():
+        assert timer.value == .002
+    timer.value = .005
+    timer._is_gil_enabled = lambda: False
+    with main_database.tracking_statements():
+        assert timer.value == .005
+    assert len(timer.changes) == 1
+
+
+def test_tracking_interval_restores_on_error_and_never_masks_the_writer(monkeypatch):
+    timer = _Interval()
+    monkeypatch.setattr(main_database, "sys", timer)
+    monkeypatch.setattr(main_database, "_INTERVAL_FAILURE_REPORTED", False)
+    with pytest.raises(ValueError, match="original"):
+        with main_database.tracking_statements():
+            assert timer.value < .005
+            raise ValueError("original")
+    assert timer.value == .005
+
+    def fail(value):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(timer, "setswitchinterval", fail)
+    with pytest.raises(ValueError, match="original"):
+        with main_database.tracking_statements():
+            raise ValueError("original")
+    assert main_database._INTERVAL_FAILURE_REPORTED
+    assert not main_database._TRACKING_INTERVAL_OWNER.locked()
+
+
+def test_recorded_tracking_interval_excludes_read_ahead_and_commit(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion")
+    timer = _Interval()
+    monkeypatch.setattr(main_database, "sys", timer)
+    connect = store._connect
+    prefetch = store._prefetch_tracking_pages
+    valid = store._scene_tracking_lease_valid
+    checks = []
+
+    def probe(conn, *args):
+        assert timer.value == .005 and not conn.in_transaction
+        checks.append("prefetch")
+        return prefetch(conn, *args)
+
+    def check(conn, event_id, payload):
+        assert conn.in_transaction and conn._writer_lock_held
+        checks.append("recorded" if timer.value < .005 else "ordinary")
+        return valid(conn, event_id, payload)
+
+    exit_connection = main_database.MainDatabaseConnection.__exit__
+
+    def close(conn, *args):
+        assert timer.value == .005
+        return exit_connection(conn, *args)
+
+    monkeypatch.setattr(store, "_prefetch_tracking_pages", probe)
+    monkeypatch.setattr(store, "_scene_tracking_lease_valid", check)
+    monkeypatch.setattr(main_database.MainDatabaseConnection, "__exit__", close)
+    # A stale lease exits before applying any tracking. It still restores.
+    store.update_object_tracking(event["id"], {"scene_analysis_job": {"episode_id": "missing"}})
+    store.update_object_tracking(event["id"], {"state": "active"})
+    assert checks == ["prefetch", "recorded", "prefetch", "ordinary"]
+    assert timer.value == .005
+    with connect() as conn:
+        assert conn.execute("select count(*) from events").fetchone()[0] == 1
 
 
 def test_domain_factories_are_labelled_and_bounded(tmp_path: Path) -> None:

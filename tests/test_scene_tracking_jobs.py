@@ -1391,7 +1391,7 @@ def test_checkpoint_never_treats_an_unfinished_context_page_as_claimed(tmp_path)
                             (episode,)).fetchone()[0] == 205
 
 
-def test_fresh_tracking_reads_each_frame_once_and_loads_unrelated_context(tmp_path, monkeypatch):
+def test_fresh_tracking_reuses_inserted_frames_and_loads_unrelated_context(tmp_path, monkeypatch):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     store.acquire_scene_sample(sample_id="other", camera_id="gate", captured_epoch=1000.2,
@@ -1440,7 +1440,7 @@ def test_fresh_tracking_reads_each_frame_once_and_loads_unrelated_context(tmp_pa
     assert metrics["last_projected_new_count"] == 40
     assert roles == [None] * 40
     assert reads.count("other") == 1
-    assert all(reads.count(s["id"]) == 1 for s in payload["scene_samples"])
+    assert not set(reads).intersection(s["id"] for s in payload["scene_samples"])
     with store._connect() as conn:
         assert conn.execute("select count(*) from acquired_sample_episodes where sample_id='other'").fetchone()[0] == 1
         assert conn.execute("select count(distinct object_id) from scene_observations "
@@ -1550,6 +1550,14 @@ def test_new_tracking_samples_match_individual_acquisition(tmp_path):
     payload["scene_observations"].pop(3)
     payload["scene_samples"][4]["metadata"]["activity_witnesses"] = [{"n": 2}, {"n": 1}, {"n": 2}]
     payload["scene_samples"][5]["status"] = "failed"
+    # Multiple boxes on one sample must come back in ledger order, including
+    # normalized JSON values and path fields independent of the input objects.
+    original = payload["scene_observations"][6]
+    for x in (80, 55, 35):
+        payload["scene_observations"].append({
+            **original, "box": {**original["box"], "x1": x, "x2": x + 10},
+            "zones": ("gate", "drive"), "scene_track_key": f"tracking:1:run:{x}",
+        })
     snapshots = []
     for batched in (False, True):
         root = tmp_path / str(batched)

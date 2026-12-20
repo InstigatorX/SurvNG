@@ -65,6 +65,40 @@ def _measurement_rows(sample_id, metadata):
         yield measurement_id, sample_id, _json(witness), time.time()
 
 
+def _fresh_tracking_payloads(samples, measurements, observations, links):
+    """Build the same payload as a ledger read, only for verified new rows.
+
+    The serialized fields are the values we just inserted. Decode them here
+    to preserve JSON normalization and keep the projection free to annotate
+    its own copies. Match the ledger's ordering and duplicate witness rules.
+    """
+    loaded = {}
+    for key, camera, captured, source, status, metadata, snapshot, recording, created in samples:
+        loaded[key] = {
+            "id": key, "camera_id": camera, "captured_epoch": captured, "source": source,
+            "status": status, "snapshot_path": snapshot, "recording_path": recording,
+            "created_at": created, "metadata": json.loads(metadata),
+            "observations": [], "observation_ids": [], "created": True,
+        }
+    witnesses = {}
+    for measurement, sample, payload, _ in measurements:
+        witnesses.setdefault(sample, {}).setdefault(measurement, payload)
+    for key, values in witnesses.items():
+        loaded[key]["metadata"]["activity_witnesses"] = [json.loads(values[mid]) for mid in sorted(values)]
+
+    def order(pair):
+        observation, _ = pair
+        return observation[2], observation[0]  # captured_epoch, id
+
+    for observation, (key, _) in sorted(zip(observations, links, strict=True), key=order):
+        oid, _, _, payload, snapshot, recording = observation
+        loaded[key]["observations"].append({
+            **json.loads(payload), "id": oid, "snapshot_path": snapshot, "recording_path": recording,
+        })
+        loaded[key]["observation_ids"].append(oid)
+    return loaded
+
+
 def _insert_rows(conn, statement, rows):
     # Bound parameters preserve exact REAL capture times. Stay under 999
     # variables even for the widest row (nine columns).
@@ -348,8 +382,7 @@ class EventStoreSceneAcquisitionMixin:
             _insert_rows(conn, "insert into acquired_observations values ", observations)
             _insert_rows(conn, "insert into acquired_sample_observations values ", links)
         with _acquisition_phase(conn, "readback"):
-            loaded = self._samples_by_id(conn, [row[0] for row in samples])
-            return {key: {**sample, "created": True} for key, sample in loaded.items()}
+            return _fresh_tracking_payloads(samples, measurements, observations, links)
 
     def _acquire_scene_sample(self, conn, *, sample_id, camera_id, captured_epoch, source, status,
                               observations, metadata=None, snapshot_path="", recording_path="",
