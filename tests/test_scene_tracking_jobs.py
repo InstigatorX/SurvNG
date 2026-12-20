@@ -938,10 +938,18 @@ def test_unavailable_old_window_is_a_gap_not_analyzed_empty_video(tmp_path):
         stop_event=threading.Event(), sample_fps=lambda: 2.0,
     )
     session.catchup_frame_provider = timeline.read_recorded_frames
+    session.update_event = Mock(wraps=session.update_event)
     run_job(session,job,'gap-worker')
     scene=store.scene_incident(event_id=event['id'])
     assert scene['coverage']['state']=='incomplete'
     assert scene['coverage']['gaps']
+    updates = [call.args[1] for call in session.update_event.call_args_list]
+    # Commit each new gap once, even with immediate persistence enabled.
+    checkpoints = [u["scene_cursor_epoch"] for u in updates
+                   if u["state"] == "active" and u["coverage_gaps"]]
+    # The last half-second advances the cursor without opening another gap.
+    assert checkpoints == [994.0, 998.5, 999.0]
+    assert updates[-1]["state"] == "complete"
     with store._connect() as conn:
         job=conn.execute('select * from scene_analysis_jobs').fetchone()
         assert job['cursor_epoch']==999
