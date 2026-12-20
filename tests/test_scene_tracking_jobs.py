@@ -315,15 +315,23 @@ def _measured_tracking_payload(job, owner, *, analyzed_through):
     }
 
 
-def test_tracking_extension_attaches_context_inside_the_new_window(tmp_path):
+@pytest.mark.parametrize("finished", [False, True])
+def test_tracking_extension_attaches_context_inside_the_new_window(tmp_path, finished):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     store.enqueue_scene_tracking(event["id"], 1000, 1045)
     job = store.claim_scene_tracking("gate", "worker")
     store.acquire_scene_sample(sample_id="later-context", camera_id="gate", captured_epoch=1070,
                                source="recorded_main", status="complete", observations=[])
-    store.update_object_tracking(event["id"], _measured_tracking_payload(job, "worker", analyzed_through=1044))
+    payload = _measured_tracking_payload(job, "worker", analyzed_through=1044)
+    if finished:
+        payload.update(state="complete", window_end_epoch=1089, scene_cursor_epoch=1089)
+    store.update_object_tracking(event["id"], payload)
     with store._connect() as conn:
+        state = conn.execute("select state from scene_analysis_jobs where episode_id=?", (job["episode_id"],)).fetchone()
+        assert state[0] == ("complete" if finished else "running")
+        cached = conn.execute("select 1 from scene_tracking_context where episode_id=?", (job["episode_id"],)).fetchone()
+        assert bool(cached) == (not finished)
         assert conn.execute("select end_epoch from scene_episodes where id=?",
                             (job["episode_id"],)).fetchone()[0] == 1089
         assert conn.execute("select 1 from acquired_sample_episodes where sample_id='later-context' "
@@ -652,9 +660,9 @@ def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_fram
     seen = []
     for checkpoint in checkpoints:
         epochs = [sample["captured_epoch"] for sample in checkpoint["scene_samples"]]
-        assert len(epochs) <= 48
+        assert len(epochs) <= 24
         sightings = checkpoint["scene_observations"]
-        assert len(sightings) <= 48
+        assert len(sightings) <= 24
         # A measurement can reference a previously saved witness frame.
         new = [at for at in epochs if at not in seen]
         assert [o["captured_at_epoch"] for o in sightings] == [at for at in new for _ in range(per_frame)]
@@ -1221,6 +1229,68 @@ def _tracking_frames(count, **extra):
         samples.append({"id": f"frame-{number}", "captured_epoch": at, "status": "complete",
                         "metadata": {"source": "recorded_main"}})
     return {"state": "active", "scene_samples": samples, "scene_observations": observations}
+
+
+def test_checkpoint_reuses_only_confirmed_context_links_and_forgets_them_on_finish(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1100)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=1100)
+    episode = job["episode_id"]
+    lease = {"episode_id": episode, "lease_owner": "worker"}
+
+    def save(**fields):
+        store.update_object_tracking(event["id"], {"state": "active", "scene_analysis_job": lease, **fields})
+
+    save(**_tracking_frames(40))
+
+    def known():
+        with store._connect() as conn:
+            row = conn.execute("select sample_ids from scene_tracking_context where episode_id=?", (episode,)).fetchone()
+            return set(json.loads(row[0])) if row else set()
+
+    assert {f"frame-{i}" for i in range(40)} <= known()
+    # An older or equal timestamp is still new context. A second camera
+    # sharing that instant must stay out of the episode.
+    for key, camera in (("late", "gate"), ("same-time", "gate"), ("wrong-camera", "back")):
+        store.acquire_scene_sample(sample_id=key, camera_id=camera, captured_epoch=1000.125,
+                                   source="recorded_main", status="complete", observations=[])
+    save()
+    assert {"late", "same-time"} <= known()
+    assert "wrong-camera" not in known()
+    with store._connect() as conn:
+        conn.execute("delete from acquired_sample_episodes where sample_id='late'")
+        conn.rollback()
+    assert "late" in known()
+    with store._connect() as conn:
+        conn.execute("delete from acquired_sample_episodes where sample_id='late'")
+    assert not known()
+    save()
+    with store._connect() as conn:
+        assert conn.execute("select 1 from acquired_sample_episodes where episode_id=? and sample_id='late'",
+                            (episode,)).fetchone()
+    assert "late" in known()
+    save(state="complete", window_end_epoch=1100, scene_cursor_epoch=1100)
+    assert not known()
+
+
+def test_checkpoint_never_treats_an_unfinished_context_page_as_claimed(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1100)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=1100)
+    episode = job["episode_id"]
+    payload = {"state": "active", "scene_analysis_job": {"episode_id": episode, "lease_owner": "worker"}}
+    with store._connect() as conn:
+        conn.executemany("insert into acquired_samples values(?,'gate',1001,'recorded_main','complete','{}','','',0)",
+                         [(f"extra-{i}",) for i in range(205)])
+    store.update_object_tracking(event["id"], payload)
+    with store._connect() as conn:
+        assert not conn.execute("select 1 from scene_tracking_context where episode_id=?", (episode,)).fetchone()
+    store.update_object_tracking(event["id"], payload)
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from acquired_sample_episodes where episode_id=? and sample_id like 'extra-%'",
+                            (episode,)).fetchone()[0] == 205
 
 
 def test_fresh_tracking_reads_each_frame_once_and_loads_unrelated_context(tmp_path, monkeypatch):

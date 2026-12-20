@@ -814,6 +814,37 @@ begin
 end"""
 
 
+def _live_outcomes(conn, ids):
+    """Find events containing retrospective decisions and their live outcomes."""
+    cached = conn.execute(
+        "select event_id,outcomes from scene_live_outcomes where event_id in " + ALERT_EVENTS,
+        {"events": json.dumps(ids)},
+    ).fetchall()
+    present = dict(cached)
+    marked = {event for event, data in cached if data is not None}
+    live = {(event, *row) for event, data in cached if data is not None for row in json.loads(data)}
+    missing = [event for event in ids if event not in present]
+    if not missing or not conn.execute("select 1 from scene_retrospective_decisions limit 1").fetchone():
+        return marked, live
+    found = json.loads(conn.execute(
+        ALERT_RETROSPECTIVE_EVENTS_SQL, {"events": json.dumps(missing)}).fetchone()[0])
+    if found:
+        fresh = {event: [] for event in found}
+        rows = conn.execute(ALERT_LIVE_OUTCOMES_SQL, {"events": json.dumps(found)}).fetchone()[0]
+        for event, subject, explicit, outcome in json.loads(rows):
+            live.add((event, subject, explicit, outcome))
+            fresh[event].append((subject, explicit, outcome))
+        marked.update(found)
+    else:
+        fresh = {}
+    # Null means the event is entirely live. New live decisions preserve
+    # that fact. An empty list means it has only retrospective decisions.
+    encoded = json.dumps({event: fresh.get(event) for event in missing})
+    conn.execute("insert into scene_live_outcomes(event_id,outcomes) "
+                 "select cast(key as integer),value from json_each(?)", (encoded,))
+    return marked, live
+
+
 class EventStoreSceneMixin:
 
     def _init_scene_db(self):
@@ -930,6 +961,40 @@ class EventStoreSceneMixin:
                 create table if not exists scene_alert_state (
                     event_id integer primary key references events(id) on delete cascade
                 );
+                -- Live outcomes of events with retrospective evidence.
+                -- NULL means all decisions are live. Moving or editing
+                -- evidence drops the existing alert state.
+                create table if not exists scene_live_outcomes (
+                    event_id integer primary key references scene_alert_state(event_id) on delete cascade,
+                    outcomes text
+                );
+                create trigger if not exists scene_live_state_removed after delete on scene_alert_state
+                begin
+                    delete from scene_live_outcomes where event_id=old.event_id;
+                end;
+                create trigger if not exists scene_live_added after insert on scene_observation_decisions
+                begin
+                    delete from scene_live_outcomes where event_id=(
+                        select event_id from scene_observations where id=new.observation_id) and outcomes is not null;
+                end;
+                create trigger if not exists scene_live_marked after insert on scene_retrospective_decisions
+                begin
+                    delete from scene_live_outcomes where event_id=(
+                        select o.event_id from scene_observation_decisions d join scene_observations o
+                        on o.id=d.observation_id where d.id=new.decision_id);
+                end;
+                create trigger if not exists scene_live_unmarked after delete on scene_retrospective_decisions
+                begin
+                    delete from scene_live_outcomes where event_id=(
+                        select o.event_id from scene_observation_decisions d join scene_observations o
+                        on o.id=d.observation_id where d.id=old.decision_id);
+                end;
+                create trigger if not exists scene_live_remarked after update of decision_id on scene_retrospective_decisions
+                begin
+                    delete from scene_live_outcomes where event_id in (
+                        select o.event_id from scene_observation_decisions d join scene_observations o
+                        on o.id=d.observation_id where d.id in (old.decision_id,new.decision_id));
+                end;
                 -- scene_alert_entries summarizes one event's decisions per subject
                 -- and policy outcome while its scene_alert_state row exists. New
                 -- decisions fold in here; anything that reorders, reassigns or
@@ -1937,6 +2002,16 @@ class EventStoreSceneMixin:
         changed = False
         for start in range(0, len(rows), 200):
             page = rows[start:start + 200]
+            # The insert triggers conservatively invalidate every owner. A
+            # pure retrospective append leaves their live sets unchanged.
+            # Context observations can belong to events other than the anchor.
+            preserved = []
+            if retrospective:
+                preserved = conn.execute(
+                    "select event_id,outcomes from scene_live_outcomes where outcomes is not null and event_id in ("
+                    "select o.event_id from json_each(?) k cross join scene_observations o on o.id=k.value)",
+                    (_json([row[1] for row in page]),),
+                ).fetchall()
             # The alert trigger uses decision rowid to break ties. RETURNING
             # order does not matter, only which IDs were inserted by this pass.
             added = {r[0] for r in conn.execute(
@@ -1951,8 +2026,14 @@ class EventStoreSceneMixin:
                 added = {key for key, obs, source, payload in page if key in added
                          and self._scene_regrouping_pinned(conn, obs, source, payload)}
             if added:
-                conn.execute("insert or ignore into scene_retrospective_decisions "
-                             "select value from json_each(?)", (_json(sorted(added)),))
+                marks = conn.execute("insert or ignore into scene_retrospective_decisions "
+                                     "select value from json_each(?)", (_json(sorted(added)),))
+                if preserved and marks.rowcount == len(added):
+                    conn.executemany(
+                        "insert or ignore into scene_live_outcomes(event_id,outcomes) "
+                        "select event_id,? from scene_alert_state where event_id=?",
+                        [(data, event) for event, data in preserved],
+                    )
         return changed
 
     def _scene_regrouping_pinned(self, conn, observation_id, source, payload):
@@ -2048,12 +2129,9 @@ class EventStoreSceneMixin:
         # An outcome only analysis requested after the fact reached is marked:
         # the page shows it, notifications ignore it. Events without such
         # decisions keep their payload byte for byte.
-        retrospective, live, superseded = set(), set(), {}
-        if conn.execute("select 1 from scene_retrospective_decisions limit 1").fetchone():
-            retrospective = set(json.loads(conn.execute(ALERT_RETROSPECTIVE_EVENTS_SQL, events).fetchone()[0]))
+        retrospective, live = _live_outcomes(conn, ids)
+        superseded = {}
         if retrospective:
-            marked = {"events": json.dumps(sorted(retrospective))}
-            live = {tuple(row) for row in json.loads(conn.execute(ALERT_LIVE_OUTCOMES_SQL, marked).fetchone()[0])}
             # A live explicit decision supersedes every legacy outcome for
             # that subject in that event. Only a live legacy decision without
             # one can require the fallback. SQL still checks for retrospective

@@ -175,9 +175,9 @@ def test_refreshing_events_together_stores_what_refreshing_each_stored(tmp_path,
     for conn in connections:
         events, subjects, rng = fill(conn, seed)
     # A first refresh, then a change that keeps some state and drops the rest.
-    for conn in connections:
-        for event_id in events:
-            reference_refresh(conn, event_id)
+    for event_id in events:
+        reference_refresh(reference, event_id)
+    store._scene_refresh_alerts_many(many, events)
     change = random.Random(seed + 1000)
     moved = change.sample(range(1, 40), 4)
     pinned = change.sample(range(1, 40), 3)
@@ -198,6 +198,81 @@ def test_refreshing_events_together_stores_what_refreshing_each_stored(tmp_path,
         assert state.decision == json.loads(dict(stored(many)[0])[event_id])
     # And once more with nothing changed: nothing is reported changed.
     assert not any(state.changed for state in store._scene_refresh_alerts_many(many, events).values())
+
+
+def test_cached_outcomes_survive_only_retrospective_additions(tmp_path):
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        events, _, _ = fill(conn, 33)
+        conn.execute("delete from scene_observation_decisions")
+        owners = [conn.execute("select id from scene_observations where event_id=? limit 1",
+                               (ev,)).fetchone()[0] for ev in events[:2]]
+        a, b = owners
+        live = {"label": "person", "alert_eligible": True}
+        silent = {"label": "person", "alert_eligible": False}
+        for obs in owners:
+            store._scene_record_decision(conn, obs, silent, retrospective=True)
+        store._scene_record_decision(conn, a, live)
+        scans = []
+        execute = conn.execute
+
+        def watch(sql, *args):
+            if sql == scenes.ALERT_LIVE_OUTCOMES_SQL:
+                scans.append(json.loads(args[0]["events"]))
+            return execute(sql, *args)
+
+        conn.execute = watch
+
+        def refresh():
+            results = store._scene_refresh_alerts_many(conn, [1, 2])
+            for ev, value in results.items():
+                assert value.outcomes == reference_outcomes(conn, ev)
+            return results
+
+        initial = refresh()
+        assert initial[1].outcomes and not initial[2].outcomes
+        assert scans == [[1, 2]]
+        refresh()
+        # Mix two actual owners, an ignored live decision and a new
+        # retrospective outcome. Empty live sets are cacheable too.
+        extra = {**live, "zones": ["road"]}
+        rows = [store._scene_decision_row(obs, item) for obs, item in ((a, live), (a, extra), (b, extra))]
+        assert store._scene_store_decisions(conn, rows, True)
+        assert refresh()[1].outcomes == initial[1].outcomes
+        assert scans == [[1, 2]]
+        conn.execute("savepoint before_pin")
+        live_id = rows[0][0]
+        conn.execute("insert into scene_retrospective_decisions values(?)", (live_id,))
+        assert not refresh()[1].outcomes
+        assert scans[-1] == [1]
+        conn.execute("rollback to before_pin")
+        conn.execute("release before_pin")
+        assert refresh()[1].outcomes == initial[1].outcomes
+        assert len(scans) == 2
+        # A direct live insert and reassigning a retrospective mark must
+        # invalidate both its old and new owners, even without a move.
+        conn.execute("insert into scene_observation_decisions values(?,?,?,?)", (live_id+"-b", b, *rows[0][2:]))
+        assert refresh()[2].outcomes
+        assert scans[-1] == [2]
+        conn.execute("update scene_retrospective_decisions set decision_id=? where decision_id=?",
+                     (live_id+"-b", rows[1][0]))
+        assert not refresh()[2].outcomes
+        assert scans[-1] == [1, 2]
+        conn.execute("delete from scene_retrospective_decisions where decision_id=?", (live_id+"-b",))
+        assert refresh()[2].outcomes
+        assert scans[-1] == [2]
+        # An entirely live event in a mixed archive stays live through
+        # automatic saves. The first retrospective addition changes that.
+        conn.execute("delete from scene_retrospective_decisions where decision_id in "
+                     "(select id from scene_observation_decisions where observation_id=?)", (a,))
+        refresh()
+        with_live = len(scans)
+        store._scene_record_decision(conn, a, {**live, "zones": ["live"]})
+        assert refresh()[1].outcomes
+        assert len(scans) == with_live
+        store._scene_record_decision(conn, a, {**live, "zones": ["late"]}, retrospective=True)
+        assert refresh()[1].outcomes
+        assert scans[with_live:] == [[1]]
 
 
 def test_the_outcomes_read_back_are_text(tmp_path, store):

@@ -113,6 +113,14 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 sample_id text not null references acquired_samples(id), episode_id text not null references scene_episodes(id),
                 primary key(sample_id,episode_id)
             );
+            create trigger if not exists scene_tracking_unlink after delete on acquired_sample_episodes
+            begin
+                delete from scene_tracking_context where episode_id=old.episode_id;
+            end;
+            create trigger if not exists scene_tracking_relink after update on acquired_sample_episodes
+            begin
+                delete from scene_tracking_context where episode_id=old.episode_id;
+            end;
             create table if not exists scene_event_establishment (
                 event_id integer primary key references events(id) on delete cascade,
                 decision_id text not null references scene_activity_decisions(id)
@@ -412,7 +420,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
 
     @timed_scene_phase("scene_ingest_ms", "scene_ingest_sql_ms")
     def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
-                      objects=None, zone_alert_objects=None, retrospective=False):
+                      objects=None, zone_alert_objects=None, retrospective=False, tracking_episode=None):
         """``objects`` is the decoded ``row["objects_json"]`` when the caller has it; it is only read.
 
         ``retrospective``: analysis the viewer requested after the fact (a
@@ -629,11 +637,20 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         # these observations helped establish it or qualify for an alert.
         context_start = min(episode["start_epoch"], min(s["captured_epoch"] for s in samples))
         context_end = max(episode["end_epoch"], max(s["captured_epoch"] for s in samples))
+        checkpoint = tracking_episode == episode["id"]
+        window = {"camera": row["camera_id"], "start": context_start, "end": context_end, "episode": episode["id"]}
         with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+            # The time index is contiguous. Probing the link index for every
+            # previous sample, in contrast, scattered thousands of random
+            # reads over the archive on each progress update.
+            known = ("and s.id not in (select value from json_each((select sample_ids "
+                     "from scene_tracking_context where episode_id=:episode)) where type='text') ") if checkpoint else ""
             ids = conn.execute(
-                "select s.id from acquired_samples s where s.camera_id=? and s.captured_epoch>=? and s.captured_epoch<=? "
-                "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=?) "
-                "order by s.captured_epoch,s.id limit 200", (row["camera_id"],context_start,context_end,episode["id"]),
+                "select s.id from acquired_samples s where s.camera_id=:camera "
+                "and s.captured_epoch>=:start and s.captured_epoch<=:end "
+                + known +
+                "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=:episode) "
+                "order by s.captured_epoch,s.id limit 200", window,
             ).fetchall()
             missing = [key[0] for key in ids if key[0] not in fresh_context]
             fetched = self._sample_payloads(conn, missing) if missing else []
@@ -648,6 +665,19 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 retrospective=retrospective,
             ):
                 alerts_pending = False
+        if checkpoint and len(ids) < 200:
+            # The page was exhausted and all missing samples are now linked
+            # under the same writer. Limit the cache, never the actual scan.
+            # Extending the window can run this pass again after completion.
+            conn.execute(
+                "insert into scene_tracking_context(episode_id,sample_ids) "
+                "select :episode,(select json_group_array(id) from (select id from acquired_samples "
+                "where camera_id=:camera and captured_epoch>=:start and captured_epoch<=:end "
+                "order by captured_epoch,id limit 4096)) from scene_analysis_jobs "
+                "where episode_id=:episode and state in ('running','queued') "
+                "on conflict(episode_id) do update set sample_ids=excluded.sample_ids "
+                "where sample_ids!=excluded.sample_ids", window,
+            )
         if len(ids) == 200:
             conn.execute(
                 "insert into scene_context_projection_jobs "

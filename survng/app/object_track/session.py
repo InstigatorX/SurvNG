@@ -79,7 +79,9 @@ TRACKING_CATCHUP_RETRY_SECONDS = 0.25
 # those hold the store a quarter of the time.
 TRACKING_PERSIST_COST_MULTIPLIER = 10.0
 TRACKING_PERSIST_MAX_INTERVAL_SECONDS = 15.0
-RECORDED_CHECKPOINT_LIMIT = 48
+# A 48-sighting save still held the writer for nearly a second on
+# crowded recordings. Keep complete frames together at the smaller bound.
+RECORDED_CHECKPOINT_LIMIT = 24
 # Small open-segment handoff gaps are expected; escalate only when large
 # or repeated, or when catch-up itself fails (exception path below).
 COVERAGE_GAP_WARNING_SECONDS = 10.0
