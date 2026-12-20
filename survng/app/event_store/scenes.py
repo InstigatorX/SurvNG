@@ -190,9 +190,11 @@ ALERT_DRAIN_LOG_SECONDS = 60.0
 REPAIR_COUNTERS = (
     "repair_applied", "repair_moved_sightings", "repair_new_subjects", "repair_unplaced_sightings",
     "repair_guard_retries", "repair_given_up", "repair_pinned_decisions", "repair_errors",
-    "repair_dropped_events", "repair_capped_events", "repair_rounds_max", "repair_wait_expired",
+    "repair_dropped_events", "repair_capped_events", "repair_rounds_max", "repair_wait_expired", "repair_too_large",
 )
 REPAIR_GAUGES = ("repair_jobs_queued", "repair_jobs_given_up", "repair_oldest_queued_seconds", "alert_dirty_events")
+# The repair worker's settings: the off switch (1 on, 0 off) and the size cap.
+REPAIR_SETTINGS = ("repair_enabled", "repair_max_sightings")
 # Queued events of one incident, for the drain and operator corrections.
 INCIDENT_DIRTY_EVENTS_SQL = (
     "select d.event_id from scene_alert_dirty_events d join scene_event_membership m on m.event_id=d.event_id "
@@ -1253,7 +1255,9 @@ class EventStoreSceneMixin:
         incidents whose queued alert rebuild failed and rolled back.
         ``repair_*`` count the subject repair since start (scene_repair.py);
         ``repair_jobs_*``, ``repair_oldest_queued_seconds`` and
-        ``alert_dirty_events`` are gauges its worker reads from the tables.
+        ``alert_dirty_events`` are gauges its worker reads from the tables;
+        ``repair_enabled`` (1 or 0) and ``repair_max_sightings`` are the
+        settings the worker last applied.
         """
         counts=dict(self._scene_association_counts)
         gauges=dict(getattr(self,"_scene_repair_gauges",{}))
@@ -1265,7 +1269,9 @@ class EventStoreSceneMixin:
                 "refused_move_locked_attempts":counts.get("refused_move_locked_attempts",0),
                 "alert_drain_failures":counts.get("alert_drain_failures",0),
                 **{name:counts.get(name,0) for name in REPAIR_COUNTERS},
-                **{name:int(gauges.get(name,0)) for name in REPAIR_GAUGES}}
+                **{name:int(gauges.get(name,0)) for name in REPAIR_GAUGES},
+                "repair_enabled":int(bool(getattr(self,"_scene_repair_enabled",True))),
+                "repair_max_sightings":int(getattr(self,"_scene_repair_max_sightings",0))}
 
     def scene_subject_audit(self, incident_id):
         """What the incident's unlocked subjects break: two places at one instant, a sighting off its own track.

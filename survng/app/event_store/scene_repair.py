@@ -22,6 +22,10 @@ from .scenes import LIVE_SUPERSEDED_SQL
 # The repair waits for a pending analysis chunk at most this long from when
 # its wait began, then runs anyway.
 REPAIR_MAX_WAIT_SECONDS = 1200
+# Episodes with more stored sightings are not regrouped (owner, question 18):
+# a plan of 20,000 sightings takes about 0.7 s of pure Python and slows the
+# tracking writes it overlaps. Configurable as scene_repair_max_sightings.
+REPAIR_MAX_SIGHTINGS = 5000
 # A done or given-up job runs again no sooner than this after its last try.
 REPAIR_REARM_SECONDS = 10
 REPAIR_MAX_ATTEMPTS = 8
@@ -147,20 +151,36 @@ class EventStoreSceneRepairMixin:
 
     # The repair thread's entry points.
 
+    def configure_scene_repair(self, *, enabled, max_sightings):
+        """The worker's settings, for the drain's size cap and the status entry."""
+        self._scene_repair_enabled = bool(enabled)
+        self._scene_repair_max_sightings = max(1, int(max_sightings))
+
     def repair_pending_scene_subjects(self, *, now=None):
         """Repair one due episode; ``None`` when none is due.
 
-        Errors roll the repair back, count an attempt in a transaction of
-        their own and are raised for the caller to log.
+        An episode above the size cap is not computed: its job ends as
+        ``too_large``. Errors roll the repair back, count an attempt in a
+        transaction of their own and are raised for the caller to log.
         """
         now = time.time() if now is None else float(now)
+        limit = self._scene_repair_max_sightings
         with polling_connection(self.db_path) as conn:
             row = conn.execute(NEXT_REPAIR_JOB_SQL, {"now": now, "wait": REPAIR_MAX_WAIT_SECONDS}).fetchone()
-        if row is None:
-            return None
+            if row is None:
+                return None
+            # Counted on the index before anything is read or parsed.
+            size = conn.execute("select count(*) from scene_observations where episode_id=?", (row[0],)).fetchone()[0]
         episode_id, pending = row[0], bool(row[1])
         if pending:
             self._count_scene_repair(repair_wait_expired=1)
+        if size > limit:
+            with self._lock, self._connect() as conn:
+                conn.execute("begin immediate")
+                conn.execute("update scene_subject_repair_jobs set state='done',attempts=0,last_attempt_at=?,"
+                             "result='too_large' where episode_id=? and state='queued'", (now, episode_id))
+            self._count_scene_repair(repair_too_large=1)
+            return {"episode_id": episode_id, "result": "too_large", "moved": 0, "sightings": int(size)}
         try:
             return self.repair_scene_subjects(episode_id, now=now)
         except Exception as error:

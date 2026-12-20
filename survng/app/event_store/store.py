@@ -48,7 +48,7 @@ from .scene_review import EventStoreSceneReviewMixin
 from .object_classes import EventStoreObjectClassMixin
 from .priority_rules import EventStorePriorityRuleMixin
 from .scene_tracking import EventStoreSceneTrackingMixin
-from .scene_repair import EventStoreSceneRepairMixin
+from .scene_repair import REPAIR_MAX_SIGHTINGS, EventStoreSceneRepairMixin
 from .scene_context import EventStoreSceneContextMixin
 from .incident_reviews import EventStoreIncidentReviewMixin
 
@@ -552,6 +552,9 @@ class EventStore(
         # the repair's gauges, refreshed by its worker.
         self._scene_regrouping_pins_present: bool | None = None
         self._scene_repair_gauges: dict[str, int] = {}
+        # The repair worker's settings (scene_repair_enabled, scene_repair_max_sightings).
+        self._scene_repair_enabled = True
+        self._scene_repair_max_sightings = REPAIR_MAX_SIGHTINGS
         # Whether object_classifier_ignored exists, once found (created after the scene tables).
         self._scene_classifier_marks_table = False
         with schema_bootstrap(self.db_path):

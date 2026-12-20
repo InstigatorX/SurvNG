@@ -11,14 +11,24 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 LOGGER = logging.getLogger("uvicorn.error")
 
 
 class SceneRepairWorker:
-    def __init__(self, events: Any, *, poll_seconds: float = 1.0, gauge_seconds: float = 60.0) -> None:
+    def __init__(
+        self,
+        events: Any,
+        *,
+        settings: Callable[[], Any] | None = None,
+        poll_seconds: float = 1.0,
+        gauge_seconds: float = 60.0,
+    ) -> None:
+        """``settings`` returns the tracking configuration, read on every poll
+        for ``scene_repair_enabled`` and ``scene_repair_max_sightings``."""
         self.events = events
+        self.settings = settings
         self.poll_seconds = max(.1, float(poll_seconds))
         self.gauge_seconds = max(1.0, float(gauge_seconds))
         self._stop = threading.Event()
@@ -61,11 +71,25 @@ class SceneRepairWorker:
             repair = getattr(self.events, "repair_pending_scene_subjects", None)
             if not callable(repair):
                 return 0.0
+            if not self._apply_settings():
+                # Off: jobs keep being armed and wait in the table.
+                return 0.0
             started = time.monotonic()
             result = repair()
             if not isinstance(result, dict):
                 return 0.0
             return time.monotonic() - started
+
+    def _apply_settings(self) -> bool:
+        """Pass the current switch and size cap to the store; return whether to drain."""
+        tracking = self.settings() if self.settings is not None else None
+        enabled = bool(getattr(tracking, "scene_repair_enabled", True))
+        configure = getattr(self.events, "configure_scene_repair", None)
+        if callable(configure):
+            limit = getattr(tracking, "scene_repair_max_sightings", None)
+            configure(enabled=enabled,
+                      max_sightings=limit if limit is not None else getattr(self.events, "_scene_repair_max_sightings", 5000))
+        return enabled
 
     def _log_failure(self) -> None:
         now = time.monotonic()

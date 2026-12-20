@@ -19,6 +19,8 @@ RECORDER_CONFIG_FIELDS = frozenset({"hardware_acceleration", "recording_segment_
 DETECTOR_HOT_POLICY_FIELDS = frozenset({"scene_discovery_enabled", "scene_discovery_interval_seconds", "scene_discovery_heartbeat_seconds", "confidence_threshold", "event_candidate_confidence_threshold", "event_confirmation_frames", "event_class_confirmation_frames", "event_class_confidence_thresholds", "event_refinement_stages", "event_route_refinement_stages", "event_refinement_retry_seconds", "event_refinement_settle_seconds", "event_refinement_retry_interval_seconds", "event_representative_refinement_timeout_seconds", "best_cover_pass_enabled", "best_cover_max_frames", "best_cover_sample_interval_seconds", "object_activity_attribution", "stationary_subject_presence", "stationary_person_suppression", "parked_double_check_seconds", "require_incident_zone", "max_concurrent_refinements", "recorded_adaptive_sampling", "recorded_decode_max_processes", "face_capture_min_norm", "face_capture_min_size", "face_capture_moments_per_track", "face_capture_faces_per_track", "face_capture_margin_seconds", "face_capture_moment_radius_seconds", "face_capture_backfill_hours", "face_group_threshold"})
 TRACKING_SESSION_FIELDS = frozenset({"enabled", "implementation", "excluded_labels", "sample_fps", "adaptive_sampling_enabled", "stable_sample_fps", "adaptive_stable_frames", "max_catchup_frames_per_tick", "persist_interval_seconds", "max_session_seconds", "recorded_processing_budget_seconds", "lost_timeout_seconds", "min_confirmations", "low_confidence_threshold", "confirmation_confidence_threshold", "match_iou_threshold", "match_center_distance_ratio", "max_active_cameras", "adaptive_burst_enabled", "burst_max_active_cameras", "capacity_wait_seconds", "deferred_reid_enabled", "deferred_reid_delay_seconds", "deferred_reid_min_crop_pixels", "deferred_reid_rate_per_minute", "related_sequence_window_seconds", "camera_transition_routes", "max_tracks_per_session", "reid_max_age_seconds", "reid_max_embeddings_per_frame", "reid_refresh_interval_frames", "reid_match_threshold", "vehicle_reid_match_threshold", "tracking_profile", "reid_spatial_gate_ratio", "reid_top_two_margin", "reid_gallery_size", "reid_provisional_hits", "sparse_buffer_iou_small", "sparse_buffer_iou_large", "entity_relink_enabled", "entity_relink_joins_objects", "ambiguity_min_person_tracks"})
 TRACKING_VISIT_POLICY_FIELDS = frozenset({"visit_auto_link_enabled", "visit_match_threshold", "visit_top_two_margin", "visit_min_quality", "visit_max_seconds"})
+# Read by the scene repair worker on every poll: nothing to restart.
+TRACKING_REPAIR_FIELDS = frozenset({"scene_repair_enabled", "scene_repair_max_sightings"})
 TRACKING_SESSION_FIELDS = TRACKING_SESSION_FIELDS | {"analysis_mode", "recorded_decode_h264", "recorded_decode_hevc"}
 CAPTURE_TRACKING_FIELDS = frozenset({"sample_fps"})
 DETECTOR_OBJECT_ENGINE_FIELDS = frozenset({"enabled", "backend", "object_worker_count", "model_path", "model_xml", "model_output_format", "model_input_layout", "coreml_model_path", "labels_path", "device", "nms_threshold", "warmup_enabled", "labels"})
@@ -88,7 +90,7 @@ def manager_owned_config(config: AppConfig) -> dict:
         payload["detector"]["tracking"] = _without_fields(
             tracking,
             (TRACKING_SESSION_FIELDS - CAPTURE_TRACKING_FIELDS)
-            | TRACKING_REID_ENGINE_FIELDS | TRACKING_VISIT_POLICY_FIELDS,
+            | TRACKING_REID_ENGINE_FIELDS | TRACKING_VISIT_POLICY_FIELDS | TRACKING_REPAIR_FIELDS,
         )
     depth = payload["detector"].get("depth")
     if isinstance(depth, dict):
@@ -335,6 +337,8 @@ class TargetedConfigApplication:
             restarted = [name for name, changed in (("recorders", bool(recorder_changes)), ("mqtt", mqtt_changed), ("semantic_search", semantic_changed), ("speech", speech_changed), ("tracking_sessions", tracking_changed or refresh)) if changed]
             restarted.extend(f"{role}_inference" for role in ("object", "face", "reid", "depth") if role in roles)
             hot = changes + recorder_changes + (["detector_policy"] if policy_changed else [])
+            if any(getattr(current.detector.tracking, f) != getattr(incoming.detector.tracking, f) for f in TRACKING_REPAIR_FIELDS):
+                hot.append("scene_repair")
             if motion_hot_ids:
                 hot.append("motion_policy")
             if motion_capacity_changed:

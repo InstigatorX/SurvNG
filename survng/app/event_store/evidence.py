@@ -162,9 +162,15 @@ class EventStoreEvidenceMixin:
                 self._scene_ingest(conn, row, objects=after_objects,
                                    notify=notify, activity=activity, retrospective=demand)
             # Tracking of this event finished: its episode's subjects are
-            # repaired once no chunk of its analysis job is pending.
+            # repaired once no chunk of its analysis job is pending. A repeat
+            # of a finished state with the same sightings arms nothing.
             if str(tracking.get("state") or "") in FINISHED_TRACKING:
-                self._scene_arm_repair(conn, event_id)
+                previous = next((item.get("object_tracking") for item in before_objects
+                                 if item.get("status") == "object_tracking"), None)
+                previous = previous if isinstance(previous, dict) else {}
+                if (str(previous.get("state") or "") not in FINISHED_TRACKING
+                        or previous.get("scene_observations") != tracking.get("scene_observations")):
+                    self._scene_arm_repair(conn, event_id)
         else:
             self._scene_ingest(conn, row, force_revision=changed, objects=after_objects,
                                notify=notify, activity=activity, zone_alert_objects=zone_alert_objects,

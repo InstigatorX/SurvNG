@@ -262,7 +262,8 @@ def test_two_main_boxes_apart_at_one_instant_still_refuse_the_join(tmp_path):
         "refused_off_track_attempts": 0, "refused_off_track_pairs": 0, "refused_pair_resets": 0,
         "refused_assignment_same_instant_attempts": 0, "refused_assignment_off_track_attempts": 0,
         "refused_move_locked_attempts": 0, "alert_drain_failures": 0,
-        **dict.fromkeys(scenes.REPAIR_COUNTERS + scenes.REPAIR_GAUGES, 0)}
+        **dict.fromkeys(scenes.REPAIR_COUNTERS + scenes.REPAIR_GAUGES, 0),
+        "repair_enabled": 1, "repair_max_sightings": 5000}
 
 
 def test_shared_frame_does_not_join_a_subject_that_is_off_the_track_elsewhere(tmp_path):
@@ -633,7 +634,7 @@ def test_status_shows_only_the_allowlisted_join_counts():
         "refused_off_track_attempts": None, "refused_off_track_pairs": None, "refused_pair_resets": None,
         "refused_assignment_same_instant_attempts": None, "refused_assignment_off_track_attempts": None,
         "refused_move_locked_attempts": None, "alert_drain_failures": None,
-        **dict.fromkeys(scenes.REPAIR_COUNTERS + scenes.REPAIR_GAUGES)}
+        **dict.fromkeys(scenes.REPAIR_COUNTERS + scenes.REPAIR_GAUGES + scenes.REPAIR_SETTINGS)}
     assert _database_snapshot({}, None, object())["scene_association"] == {}
 
 

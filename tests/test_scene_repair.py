@@ -274,11 +274,27 @@ def test_a_follower_meeting_the_target_drops_all_of_its_sources_followers():
     assert moves(plan) == {"x": "B"}
 
 
-def test_a_detach_group_meeting_itself_does_not_move():
+def test_a_detach_group_meeting_itself_splits_off_the_later_sighting():
+    # x and y are one key's boxes of two objects in one frame: together in
+    # one new subject they would meet, so y gets a subject of its own.
     sightings = [sight("x", "B", 1.0, "1:recorded:R", 60), sight("y", "B", 1.0, "1:recorded:R", 80),
                  sight("z", "B", 2.0, "1:recorded:R", 70), *walker()]
-    plan = repair_plan(data(sightings))
-    assert moves(plan) == {"z": "new:x"}
+    input_ = data(sightings)
+    plan = repair_plan(input_)
+    assert moves(plan) == {"x": "new:x", "y": "new:y", "z": "new:x"}
+    assert repair_plan(applied(input_, plan)).moves == ()
+
+
+def test_two_detached_sightings_at_one_instant_do_not_share_an_existing_subject():
+    # x and y, of one key at one instant, are off their own subjects' tracks
+    # and both fit U (no track, only this key): x goes there, y to its own.
+    sightings = [sight("x", "B", 1.0, "1:recorded:R", 60), sight("y", "C", 1.0, "1:recorded:R", 80),
+                 sight("u", "U", 2.0, "1:recorded:R", 70),
+                 *walker(), *walker(subject="C", key=RUN + "2", x0=40, speed=0, prefix="c-")]
+    input_ = data(sightings)
+    plan = repair_plan(input_)
+    assert moves(plan) == {"x": "U", "y": "new:y"}
+    assert repair_plan(applied(input_, plan)).moves == ()
 
 
 # Question 8: live and unnamed sightings follow their subject's main ones.
@@ -376,6 +392,46 @@ def test_freezing_more_events_only_removes_moves(seed):
         current = moves(finalize_plan(input_, proposals, frozen))
         assert current.items() <= previous.items()
         previous = current
+
+
+def review_scene(seed):
+    """The code review's random scene (tracks in lanes, keyed and keyless sightings, live ones, a lock)."""
+    rng = random.Random(seed)
+    sightings = []
+    lanes = rng.sample([(10, 2), (60, -2), (40, 0), (25, 1), (75, 0)], rng.randint(2, 4))
+    names = ["B", "C", "D", "G"]
+    for i, (x0, speed) in enumerate(lanes):
+        # Sometimes two tracks in one subject.
+        subject = names[i] if rng.random() > .2 else names[0]
+        sightings += walker(subject=subject, key=RUN + str(i), x0=x0, speed=speed, prefix=f"t{i}-",
+                            start=rng.choice([0, 0.5]), stop=rng.choice([2.5, 3.0]))
+    subjects = ["A", "E", "F", "B", "C", "D"]
+    for n in range(rng.randint(4, 24)):
+        second = rng.choice([round(rng.uniform(-0.5, 3.5), 2), round(rng.randint(0, 12) * 0.25, 2)])
+        x = rng.choice([10, 60, 40, 25, 75, 80]) + rng.choice([0, 0, 1, 3, 12, 30]) + (2 * second if rng.random() < .5 else 0)
+        key = rng.choice(["2:recorded:R", "3:recorded:S", "4:recorded:T", "2:recorded:U", ""])
+        sightings.append(sight(f"x{n}", rng.choice(subjects), second, key, round(x, 1),
+                               label=rng.choice(["person"] * 6 + ["car"])))
+    for n in range(rng.randint(0, 6)):
+        sightings.append(sight(f"l{n}", rng.choice(subjects), round(rng.uniform(0, 3), 2), "", rng.choice([10, 40, 60]),
+                               source=rng.choice(["live_fast_path", "live_discovery"])))
+    events = {s.id: 1 for s in sightings}
+    events.update({s.id: int(s.key.split(":")[0]) if s.key else rng.choice([2, 3, 4])
+                   for s in sightings if not s.id.startswith("t")})
+    locked = {rng.choice(subjects)} if rng.random() < .3 else set()
+    return data(sightings, events=events, locked=locked, finished=(1,))
+
+
+# Seeds the review's probe found (288, 1773: a detach group with two sightings
+# of one key at one instant; the rest: two such sightings fitting one existing
+# subject). Each needed a second run before same-instant partners got targets
+# of their own.
+@pytest.mark.parametrize("seed", [288, 1773, 318, 4340, 5125, 5863, 7846])
+def test_same_instant_detached_sightings_reach_the_fixed_point_in_one_run(seed):
+    input_ = review_scene(seed)
+    plan = repair_plan(input_)
+    assert plan.moves
+    assert repair_plan(applied(input_, plan)).moves == ()
 
 
 def test_path_eight_and_the_repair_share_their_geometry():
@@ -807,6 +863,20 @@ def test_a_job_that_keeps_looking_pending_is_taken_after_twenty_minutes(tmp_path
     assert result["moved"] == 2 and counts(store)["repair_wait_expired"] == 1
 
 
+def test_a_repeated_finished_state_arms_only_with_new_sightings(tmp_path):
+    store, event = refinement(tmp_path)
+    finish(store, event, tracks(event))
+    repair_all(store)
+    assert job(store)[0]["state"] == "done"
+    # The same finished state with the same sightings: nothing new to repair.
+    finish(store, event, tracks(event))
+    finish(store, event, tracks(event), state="completed")
+    assert job(store)[0]["state"] == "done"
+    # A later chunk's finished state with sightings of its own arms again.
+    finish(store, event, tracks(event) + run(event, 3, (2.0, 2.5), lambda t: 90))
+    assert job(store)[0]["state"] == "queued"
+
+
 def test_replays_and_failed_tracking_do_not_arm(tmp_path):
     store, event = refinement(tmp_path)
     finish(store, event, tracks(event), state="failed")
@@ -866,6 +936,60 @@ def test_the_worker_logs_a_failure_and_keeps_running(caplog):
     worker.stop()
     assert events.repair_pending_scene_subjects.call_count >= 2
     assert any("scene subject repair failed" in record.getMessage() for record in caplog.records)
+
+
+# Off switch and size cap (owner, question 18).
+
+def test_the_off_switch_keeps_jobs_queued_until_it_is_turned_back_on(tmp_path):
+    store, event = refinement(tmp_path)
+    settings = SimpleNamespace(scene_repair_enabled=False, scene_repair_max_sightings=5000)
+    worker = SceneRepairWorker(store, settings=lambda: settings)
+    finish(store, event, tracks(event))
+    with store._connect() as conn:
+        conn.execute("update scene_subject_repair_jobs set next_attempt_at=0")
+    assert worker.run_once() == 0
+    assert job(store)[0]["state"] == "queued" and counts(store)["repair_applied"] == 0
+    assert counts(store)["repair_enabled"] == 0
+    # Arming goes on while it is off.
+    store.record_scene_observations(event["id"], [obs(2.0, "recorded:S", 60)])
+    assert job(store)[0]["state"] == "queued"
+    settings.scene_repair_enabled = True
+    assert worker.run_once() > 0
+    assert job(store)[0]["state"] == "done" and counts(store)["repair_applied"] == 1
+    assert counts(store)["repair_enabled"] == 1
+    assert subject_at(store, 1.0, 60) == track_subject(store, event, 2)
+
+
+def test_an_episode_above_the_size_cap_is_not_computed(tmp_path, monkeypatch):
+    store, event = refinement(tmp_path)
+    finish(store, event, tracks(event))
+    before = query(store, "select id,object_id from scene_observations order by id")
+    store.configure_scene_repair(enabled=True, max_sightings=len(before) - 1)
+    monkeypatch.setattr(store, "_scene_repair_snapshot", Mock(side_effect=AssertionError("read")))
+    [result] = repair_all(store)
+    assert result["result"] == "too_large" and result["sightings"] == len(before)
+    assert job(store)[0]["state"] == "done" and job(store)[0]["result"] == "too_large"
+    assert query(store, "select id,object_id from scene_observations order by id") == before
+    assert counts(store)["repair_too_large"] == 1 and counts(store)["repair_applied"] == 0
+    assert counts(store)["repair_max_sightings"] == len(before) - 1
+    # At the cap it is computed.
+    monkeypatch.undo()
+    store.configure_scene_repair(enabled=True, max_sightings=len(before))
+    with store._connect() as conn:
+        conn.execute("update scene_subject_repair_jobs set state='queued',next_attempt_at=0")
+    [result] = repair_all(store)
+    assert result["result"] == "done" and result["moved"] == 2
+
+
+def test_the_worker_passes_the_size_cap_from_the_configuration(tmp_path):
+    store, event = refinement(tmp_path)
+    worker = SceneRepairWorker(store, settings=lambda: SimpleNamespace(scene_repair_enabled=True,
+                                                                       scene_repair_max_sightings=10))
+    finish(store, event, tracks(event))
+    with store._connect() as conn:
+        conn.execute("update scene_subject_repair_jobs set next_attempt_at=0")
+    worker.run_once()
+    assert job(store)[0]["result"] == "too_large" and counts(store)["repair_max_sightings"] == 10
 
 
 # Guard.

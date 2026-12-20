@@ -51,6 +51,9 @@ Once tracking of a camera's part of the incident has finished, its untracked mai
 - Live-stream sightings go along with their subject when all of its main-recording sightings move to one subject.
 - Tracked sightings, subjects an administrator corrected and subjects that fit two tracks are left as they are.
 - With demand or eager analysis, the regrouping waits until that analysis has nothing left to run (at most 20 minutes), runs again when a late untracked sighting arrives (at most once every 10 seconds) and retries with backoff when the incident changed while it was being worked out.
+- **Regroup incident objects by their tracks** (`detector.tracking.scene_repair_enabled`, on by default) turns the regrouping off and on without a restart. While it is off, finished incidents wait, and they are regrouped once it is back on.
+- A camera's part of an incident with more than `detector.tracking.scene_repair_max_sightings` stored sightings (5,000 by default) is not regrouped, because working it out would slow tracking elsewhere. The setting applies without a restart.
+- `./survngctl status` reports both settings (`repair_enabled`, `repair_max_sightings`) under `databases.scene_association`, with `repair_too_large` counting the parts skipped for size.
 - Regrouping never makes an incident notify. An event that would newly allow a notification because of it keeps its old grouping, and an eligible decision that the regrouping alone brings forward is treated like the result of analysis requested after the fact: it is shown, but never notified, also if the same sighting is decided again later under another label.
 
 ## Trackers

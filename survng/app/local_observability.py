@@ -337,8 +337,9 @@ _SCENE_ASSOCIATION_FIELDS = (
     "alert_drain_failures",
     "repair_applied", "repair_moved_sightings", "repair_new_subjects", "repair_unplaced_sightings",
     "repair_guard_retries", "repair_given_up", "repair_pinned_decisions", "repair_errors",
-    "repair_dropped_events", "repair_capped_events", "repair_rounds_max", "repair_wait_expired",
+    "repair_dropped_events", "repair_capped_events", "repair_rounds_max", "repair_wait_expired", "repair_too_large",
     "repair_jobs_queued", "repair_jobs_given_up", "repair_oldest_queued_seconds", "alert_dirty_events",
+    "repair_enabled", "repair_max_sightings",
 )
 
 

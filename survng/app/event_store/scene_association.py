@@ -629,7 +629,8 @@ def repair_proposals(data):
 
     # Detach targets: an existing subject without tracks holding only this
     # key's main sightings, if exactly one fits; else one new subject per key
-    # and source subject; a sighting with no key gets its own.
+    # and source subject; a sighting with no key, or one at the same instant
+    # as an earlier sighting with the same target, gets its own.
     key_subjects = {}
     for subject, seen in index.by_subject.items():
         if subject in locked or any(tracked(s.key) for s in seen):
@@ -638,7 +639,7 @@ def repair_proposals(data):
         keys = {s.key for s in main}
         if len(keys) == 1 and main and main[0].key:
             key_subjects.setdefault((main[0].camera, main[0].key), []).append(subject)
-    groups, new_labels = {}, {}
+    groups, members, new_labels = {}, {}, {}
     for sighting in detached:
         label = sighting.payload.get("label")
         chosen = None
@@ -653,13 +654,21 @@ def repair_proposals(data):
                 nearby = [s for s in seen if abs(s.epoch - sighting.epoch) <= OTHER_REACH_SECONDS]
                 if not assignment_verdict(sighting, nearby):
                     fits.append(subject)
-            if len(fits) == 1:
+            if len(fits) == 1 and not any(_same_instant_pair(sighting, other) for other in members.get(fits[0], ())):
                 chosen = fits[0]
+                members.setdefault(chosen, []).append(sighting)
         if chosen is None:
             group = (sighting.subject, sighting.key) if sighting.key else (sighting.subject, "", sighting.id)
+            # A key that boxed two objects in one frame: the later one gets a
+            # subject of its own, here and above. Together the same-instant
+            # check would drop both, and a second run, with other subjects
+            # changed by the first, could then move one of them (I8).
+            if any(_same_instant_pair(sighting, other) for other in members.get(group, ())):
+                group = (sighting.subject, sighting.key, sighting.id)
             if group not in groups:
                 groups[group] = NEW_PREFIX + str(sighting.id)
                 new_labels[groups[group]] = label
+            members.setdefault(group, []).append(sighting)
             chosen = groups[group]
         targets[sighting.id], rules[sighting.id] = chosen, DETACH
     ordered = {observation_id: targets[observation_id]

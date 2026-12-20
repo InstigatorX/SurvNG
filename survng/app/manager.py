@@ -412,7 +412,9 @@ class AppManager:
             self._refresh_incident_notification,
         )
         # Regroups an episode's sightings by its tracks once tracking is done.
-        self.scene_repair = SceneRepairWorker(self.events)
+        # scene_repair_enabled and scene_repair_max_sightings apply live: the
+        # worker reads the current configuration on every poll.
+        self.scene_repair = SceneRepairWorker(self.events, settings=lambda: self.config.detector.tracking)
         # Idle unless detector.face_capture_enabled; reads the config each pass.
         self.face_capture = FaceCaptureService(
             config=lambda: self.config,
