@@ -1001,6 +1001,7 @@ def test_scene_analysis_continues_after_recording_boundary(tmp_path):
 @pytest.mark.parametrize(("end", "tail", "last", "gaps"), [
     (1000.799574089, "intact", 1000.45, 0),
     (1000.799574089, "cold", 1000.45, 0),
+    (1000.799574089, "resume", 1000.45, 0),
     (1000.8001, "intact", 1000.80, 0),
     (1000.799574089, "missing", 1000.45, 1),
     (1000.799574089, "truncated", 1000.45, 1),
@@ -1028,7 +1029,7 @@ def test_checked_final_sample_just_outside_recorded_window(tmp_path, monkeypatch
         stop_event=threading.Event(), sample_fps=lambda: 3.0,
     )
     frame = np.zeros((100, 100, 3), dtype=np.uint8)
-    epochs = [1000.15, 1000.45]
+    epochs = [1000.45000027] if tail == "resume" else [1000.15, 1000.45]
     if tail != "truncated":
         epochs.append(1001.1 if tail == "late" else 1000.80)
 
@@ -1044,6 +1045,15 @@ def test_checked_final_sample_just_outside_recorded_window(tmp_path, monkeypatch
         return timeline.read_recorded_frames(start, end, fps, width, after_epoch=after_epoch)
 
     monkeypatch.setattr("survng.app.tracking_frames.sampled_video_frames", decode)
+    if tail == "resume":
+        first = make_session(store, observations=[], interrupt_after_first=True)
+        first.config = session.config
+        first.catchup_frame_provider = read
+        run_job(first, job, "worker")
+        job = store.claim_scene_tracking("gate", "worker", end_limit=end)
+        # The analyzed timestamp is ISO-formatted, the cursor retains its full precision.
+        assert (job["cursor_epoch"], job["analyzed_epoch"]) == (epochs[0], last)
+        timeline._read_ahead = None
     session.catchup_frame_provider = read
     run_job(session, job, "worker")
     coverage = store.scene_incident(incident)["episodes"][0]["coverage"]
@@ -1054,8 +1064,9 @@ def test_checked_final_sample_just_outside_recorded_window(tmp_path, monkeypatch
         assert (saved["analyzed_epoch"], saved["state"], saved["lease_owner"]) == (last, "complete", "")
         if not gaps and end < 1000.8:
             # If this job extends, the first frame beyond the old end is still due.
-            assert saved["cursor_epoch"] == last
-            following = read(last + 1 / 3, 1001.0, 3.0, 1280, after_epoch=last)
+            cursor = epochs[0] if tail == "resume" else last
+            assert saved["cursor_epoch"] == cursor
+            following = read(cursor + 1 / 3, 1001.0, 3.0, 1280, after_epoch=cursor)
             assert [pts for pts, _ in following] == [1000.80]
 
 

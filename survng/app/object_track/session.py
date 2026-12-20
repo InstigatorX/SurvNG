@@ -1724,7 +1724,9 @@ class ObjectTrackingSession:
                             and pending_batch.end_epoch > captured_at):
                         if (pending_batch.empty_prefix and pending_batch.end_epoch >= media_end
                                 and pending_batch.covered_through >= media_end
-                                and self._last_analyzed_epoch == captured_at
+                                and self._last_analyzed_epoch is not None
+                                # A resumed analyzed timestamp was rounded to microseconds.
+                                and abs(self._last_analyzed_epoch - captured_at) <= 1e-6
                                 and catchup_interval + 1e-6 < media_end - captured_at <= end_tolerance):
                             # The next decoded sample fell just outside the window.
                             # Let normal completion run at the actual last sample so
