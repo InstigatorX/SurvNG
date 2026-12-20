@@ -10,8 +10,7 @@ Status:
 - Open questions 1, 2, 5 to 9 and 11 to 16 are decided (owner, 2026-12-19); see [Open questions for the owner](#open-questions-for-the-owner). Nothing open blocks slice 2 or slice 3.
 - Revision 1 was reviewed independently (sound with changes; 2 blockers, 6 majors); [Changes since revision 1](#changes-since-revision-1) lists the answers. The cleared part was reviewed in code; [Changes after the code review](#changes-after-the-code-review) lists the fixes. [Changes in revision 3](#changes-in-revision-3) and [Changes in revision 4](#changes-in-revision-4) list what the later revisions changed.
 - Code merged since revision 2 that touches this design: the ReID relink commits c2184e42 to a26c2f37 (read-time only, behind `entity_relink_enabled` and `entity_relink_joins_objects`, both off by default) and #542 (read-time anchor choice in `_scene_payload`). [Slice 3 design](#relink-and-find-similar) says where they meet slices 2 and 3.
-- Slice 3 is committed (8b50794f) and its code review found it ready with changes; the changes after that review, with the owner's size cap and off switch (question 18), are uncommitted for review. [As built (slice 3)](#as-built-slice-3) records the build. Its tests, cost budgets and replay pass; the interpreter-lock pass condition fails above the size cap, which the cap keeps out.
-- This is Tier 4 work under `AGENTS.md`. Slice 3 needs independent code review before it is merged.
+- Slices 2 and 3 merged in #551. [Slice 4 design](#slice-4-design) covers the integration with the event-local finishing join in v3.0 and the cost of applying repair plans under contention.
 
 A subject is one real object in an incident. This note proposes two changes to how subjects are formed:
 
@@ -1536,6 +1535,34 @@ Answered on 2026-12-19: the owner accepted every recommendation below, and confi
 16. Chunked analysis jobs (review of revision 3, finding 7). Each finished chunk of a scene-analysis job reports a finished tracking state; repairing between chunks would make permanent marks depend on chunk timing. Decided (owner, 2026-12-19): wait for the whole job. A requested scene-analysis job's episode is repaired once, after the last chunk; no repair runs while the job is queued with chunks pending. Eager tracking also runs as such a job; see question 17.
 17. Eager tracking and the repair's timing. In production, eager tracking runs as an automatic scene-analysis job that later activity keeps extending (`object_tracking_lifecycle.py` 161 to 176, `scene_tracking.py` 318 to 321), so "repair per finished eager event" does not happen there. Decided (owner, 2026-12-19): repair after quiet. Eager incidents are repaired once, after that job ends, about 45 s after activity stops. Notifications are unaffected, because the repair never raises; only the time the cleaned-up subject list appears changes. Stores without a job store keep the per-event trigger as a fallback ([Trigger](#trigger)).
 18. The interpreter-lock pass condition failed at 20,000 sightings (slice 3 build): a plan takes about 0.7 s of pure Python and slows tracking writes that overlap it. Decided (owner, 2026-12-19): a size cap and an off switch; a separate process is revisited only if large episodes show up. See [As built (slice 3)](#as-built-slice-3), items 12 and 13.
+
+## Slice 4 design
+
+### Finishing a track
+
+The finishing transaction keeps the v3.0 join from #550. The next event can use the joined subject immediately, and notification checks see the completed grouping. Only samples from the finishing event and the same tracking key can form a track. In particular, one sample at 8 s from a previous run and another at 10 s from the current run cannot explain a sighting at 9 s. A window over the whole subject let this happen when the competing detection at 7.995 s fell just outside the window.
+
+The later repair keeps the recording boundaries from #551. A sighting following its analysis key needs a compatible supporting track. Live followers need a compatible main sighting moving by placement or by that rule in the same recording span. A different run of the target subject cannot supply the label. Vehicle labels use the existing kin rule. When regrouping starts or resumes, queued jobs get a fresh wait for pending analysis. The worker still checks the lease inside the writer transaction.
+
+### Repair apply under load
+
+Each statement, row fetch and SQLite authorizer callback can hand the interpreter lock to a busy Python thread. Doing that once per sighting while holding the events lock amplified waits. The repair keeps one atomic writer transaction and batches the work within each attempt.
+
+- SQLite returns the [guard](#guard) inputs together, including event IDs. Both reads normalize the combined episode and job gap ends. Snapshot selection, size and evidence use one read transaction. The reader reuses the ordered observation fields from the guard and loads the immutable payloads as one JSON object keyed by observation ID. This also avoids a handoff for each row during planning. The guard encodes timestamps with enough digits to round-trip the stored double.
+- The writer applies all moves together, rebuilds aliases and remaps embeddings from the final membership. Statements are prepared without authorizer callbacks only after taking the writer. Releasing it restores the authorizer and invalidates cached statements.
+- Alert rebuilds partition by event and subject. Only when every explicit decision is retrospective do superseded live legacy decisions decide notifications. For each outcome the newest live timestamp wins. An exact tie prefers a visible observation, then stable observation and decision IDs. Retrospective sightings never enter this tie.
+- Each pin round finds newly exposed decisions by looking up the requested event, subject, source class and outcome together. It visits each requested event once. A regression test measures SQLite instructions as well as statement count because a single statement can still rescan a busy event for every outcome.
+
+### Replay against v3.0
+
+On temporary copies of T01–T10 (11 episodes, 87 events, 3,374 sightings), both builds moved 233 sightings. Membership, aliases, stored alerts and incident revisions matched after repair using repeatable IDs for new subjects. No event changed notification eligibility. These incidents needed no new pins, so synthetic tests exercise pinning separately.
+
+| T08, 2,142 sightings and 104 moves | v3.0 at 619fd213 | Batched repair |
+| --- | ---: | ---: |
+| SQL statements in apply | 545 | 38 |
+| Apply with one busy Python thread, one trial | 11.75 s | 0.69 s |
+
+The same replay without the busy thread took 56–80 ms for the batched apply in three trials. With three busy Python threads, planning took 0.44–0.54 s and apply took 2.49–2.97 s in two trials. These are process timings on scratch databases. They include lock acquisition and do not establish a production latency bound. Measure writer waits alongside recording and detector load before enabling automatic tracking by default.
 
 ## Changes after the re-review of slice 3
 

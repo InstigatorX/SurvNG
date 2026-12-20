@@ -14,6 +14,7 @@ import time
 import uuid
 from copy import deepcopy
 from functools import wraps
+from typing import NamedTuple
 from datetime import datetime, timezone
 from .scene_alert_policy import visible_decision
 from .incident_priority import LEVELS as PRIORITY_LEVELS, activity_and_candidates, priority_fields
@@ -174,8 +175,9 @@ JOIN_SUBJECT_DEMOTED_KEYS_SQL = (
 # How many subjects hold each key's sightings in one episode: one statement
 # per episode on scene_observation_episode, not one per key.
 KEY_SUBJECTS_SQL = (
-    "select track_key,count(distinct object_id),min(object_id) from scene_observations "
-    "where episode_id=? and track_key in (%s) group by track_key"
+    "select json_group_array(json_array(track_key,n,subject)) from ("
+    "select track_key,count(distinct object_id) n,min(object_id) subject from scene_observations "
+    "where episode_id=? and track_key in (select value from json_each(?)) group by track_key)"
 )
 # After a join, the classifiers the retained subject has a tag for
 # (scene_observation_object, object_classifier_samples_observation).
@@ -256,6 +258,14 @@ def filter_values(value):
 
 class SceneConflict(ValueError):
     """A correction was based on an obsolete incident revision."""
+
+
+class AlertRefresh(NamedTuple):
+    """One event's refreshed alert state."""
+
+    changed: bool  # whether its stored alert decision changed
+    decision: dict  # the stored alert decision, parsed
+    outcomes: dict  # each notifying outcome -> the (subject, explicit) pairs behind it
 
 
 def _json(value):
@@ -547,25 +557,84 @@ def _scene_visible_intervals(evidence):
     return intervals
 
 
-# The live legacy outcomes of subjects whose explicit decisions all came from
-# retrospective analysis. The subjects are found in one pass over the event's
-# explicit decisions: asking per decision whether its subject has an explicit
-# one is quadratic in the event's observations, and recorded tracking adds
-# hundreds of observations to an event.
-LIVE_SUPERSEDED_SQL = (
+# An alert refresh reads and writes all its events with one statement each,
+# the events passed as a JSON array (:events), and reads each result as one
+# JSON row. The writer holds the events lock throughout, and every statement
+# and every row hands the interpreter lock over; with other Python threads
+# busy, each handover can wait several milliseconds.
+ALERT_EVENTS = "(select value from json_each(:events))"
+REBUILD_ALERT_ENTRIES_SQL = """
+    insert into scene_alert_entries
+    with policy as (
+        select o.event_id,o.object_id,o.captured_epoch epoch,coalesce(o.object_index,2147483647) position,
+               o.id observation_id,d.id decision_id,d.rowid decision_rowid,d.source,d.payload_json,
+               json_remove(d.payload_json,'$.label') outcome,
+               max(d.source='explicit') over (partition by o.event_id,o.object_id) has_explicit
+        from scene_observation_decisions d join scene_observations o on o.id=d.observation_id
+        where o.event_id in """ + ALERT_EVENTS + """),
+    kept as (
+        select *,
+               row_number() over (partition by event_id,object_id,outcome
+                   order by epoch,position,observation_id,decision_rowid) earliest,
+               row_number() over (partition by event_id,object_id,outcome
+                   order by epoch desc,position desc,observation_id desc,decision_rowid desc) latest
+        from policy
+        where source='explicit' or not has_explicit)
+    select f.event_id,f.object_id,f.outcome,f.source='explicit',
+           f.epoch,f.position,f.observation_id,f.decision_id,
+           l.epoch,l.position,l.observation_id,l.decision_id,l.payload_json
+    from kept f join kept l on l.event_id=f.event_id and l.object_id=f.object_id and l.outcome=f.outcome and l.latest=1
+    where f.earliest=1"""
+# Each event's alerts in order: positioned at their first observation.
+ALERT_ENTRIES_SQL = (
+    "select json_group_array(json_array(event_id,rank,object_id,last_observation,outcome,explicit,payload_json)) "
+    "from (select e.event_id,e.object_id,e.last_observation,e.outcome,e.explicit,e.payload_json,"
+    "row_number() over (partition by e.event_id order by e.first_epoch,e.first_index,e.first_observation,d.rowid) rank "
+    "from scene_alert_entries e join scene_observation_decisions d on d.id=e.first_decision "
+    "where e.event_id in " + ALERT_EVENTS + ")"
+)
+ALERT_RETROSPECTIVE_EVENTS_SQL = (
+    "select json_group_array(e.value) from json_each(:events) e where exists("
+    "select 1 from scene_observations o join scene_observation_decisions d on d.observation_id=o.id "
+    "join scene_retrospective_decisions r on r.decision_id=d.id where o.event_id=e.value)"
+)
+# Every (event, subject, source class, outcome) with a decision that is not
+# retrospective: an alert without one was reached only after the fact.
+ALERT_LIVE_OUTCOMES_SQL = (
+    "select json_group_array(json_array(event_id,object_id,explicit,outcome)) from ("
+    "select distinct o.event_id,o.object_id,d.source='explicit' explicit,json_remove(d.payload_json,'$.label') outcome "
+    "from scene_observations o join scene_observation_decisions d on d.observation_id=o.id "
+    "where o.event_id in " + ALERT_EVENTS + " "
+    "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id))"
+)
+# Only live legacy decisions compete when every explicit decision for
+# this subject came from retrospective analysis. At the newest instant,
+# any visible sighting wins. IDs make equal visibility deterministic.
+LIVE_SUPERSEDED_EVENTS_SQL = (
     "with explicit_subjects as ("
-    "select xo.object_id,max(r.decision_id is null) live "
+    "select xo.event_id,xo.object_id,max(r.decision_id is null) live "
     "from scene_observation_decisions x join scene_observations xo on xo.id=x.observation_id "
     "left join scene_retrospective_decisions r on r.decision_id=x.id "
-    "where xo.event_id=? and x.source='explicit' group by xo.object_id) "
-    "select o.object_id,d.payload_json,o.id observation_id,max(o.captured_epoch) "
+    "where xo.event_id in " + ALERT_EVENTS + " and x.source='explicit' group by xo.event_id,xo.object_id), "
+    "superseded as ("
+    "select o.event_id,o.object_id,d.payload_json,o.id observation_id,o.captured_epoch last_epoch,"
+    "json_remove(d.payload_json,'$.label') outcome,"
+    "row_number() over (partition by o.event_id,o.object_id,json_remove(d.payload_json,'$.label') "
+    "order by o.captured_epoch desc,(" + _DISPLAY_CONFIDENCE_SQL + ") desc,o.id,d.id) latest "
     "from scene_observation_decisions d join scene_observations o on o.id=d.observation_id "
-    "join explicit_subjects e on e.object_id=o.object_id and e.live=0 "
-    "where o.event_id=? and d.source!='explicit' "
-    "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id) "
-    "group by o.object_id,json_remove(d.payload_json,'$.label') order by o.object_id,max(o.captured_epoch)"
+    "join explicit_subjects e on e.event_id=o.event_id and e.object_id=o.object_id and e.live=0 "
+    "where o.event_id in " + ALERT_EVENTS + " and d.source!='explicit' "
+    "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id)) "
+    "select json_group_array(json_array(event_id,rank,object_id,payload_json,observation_id,outcome)) from ("
+    "select *,row_number() over (partition by event_id order by object_id,last_epoch,outcome) rank from superseded where latest=1)"
 )
 
+
+
+def _rebuild_alert_entries(conn, events):
+    """Rebuild the alert entries of the events in the JSON array ``events``."""
+    conn.execute("delete from scene_alert_entries where event_id in " + ALERT_EVENTS, {"events": events})
+    conn.execute(REBUILD_ALERT_ENTRIES_SQL, {"events": events})
 
 
 def _live_near(live, main):
@@ -1174,31 +1243,42 @@ class EventStoreSceneMixin:
         ``finish=False`` and rebuild the aliases and remap the embeddings of
         all of them once afterwards: both depend only on the final membership.
         """
-        ids=list(dict.fromkeys(observation_ids))
-        rows=[row for start in range(0,len(ids),500) for row in conn.execute(
-            "select id,object_id,event_id,episode_id,track_key from scene_observations where id in (%s)"
-            % ",".join("?"*len(ids[start:start+500])),ids[start:start+500])]
-        rows=[row for row in rows if row["object_id"]!=target]
+        return self._scene_move_sightings_many(conn, dict.fromkeys(observation_ids, target), authority=authority,
+                                               demote=demote, finish=finish)
+
+    def _scene_move_sightings_many(self, conn, targets, *, authority, demote=None, finish=True):
+        """Move each sighting of ``targets`` (observation id -> subject) into its subject, as ``_scene_move_sightings``.
+
+        The refusal covers the whole call: one locked or relabelled subject
+        on either side of any move refuses them all. A fixed number of
+        statements serves any number of moves.
+        """
+        rows=json.loads(conn.execute(
+            "select json_group_array(json_array(id,object_id,episode_id,track_key)) from ("
+            "select o.id,o.object_id,o.episode_id,o.track_key from json_each(?) m join scene_observations o on o.id=m.key "
+            "where o.object_id!=m.value order by o.id)",(json.dumps(targets),)).fetchone()[0])
         if not rows:
             return []
-        sources={row["object_id"] for row in rows}
+        sources={row[1] for row in rows}
+        subjects=sorted(sources|{targets[row[0]] for row in rows})
         if authority!="operator":
-            subjects=sorted(sources|{target})
-            if conn.execute("select 1 from scene_objects where id in (%s) "
-                            "and (association_locked or label_override is not null) limit 1"
-                            % ",".join("?"*len(subjects)),subjects).fetchone():
+            if conn.execute("select 1 from scene_objects where id in (select value from json_each(?)) "
+                            "and (association_locked or label_override is not null) limit 1",
+                            (json.dumps(subjects),)).fetchone():
                 counts=self._scene_association_counts
                 counts["refused_move_locked_attempts"]=counts.get("refused_move_locked_attempts",0)+1
                 return None
-        conn.executemany("update scene_observations set object_id=? where id=?",[(target,row["id"]) for row in rows])
+        conn.execute("update scene_observations set object_id=m.value from json_each(?) m "
+                     "where scene_observations.id=m.key",(json.dumps({row[0]:targets[row[0]] for row in rows}),))
         if finish:
             self._scene_rebuild_key_aliases(
-                conn,{(row["episode_id"],row["track_key"]) for row in rows if row["track_key"]},
+                conn,{(row[2],row[3]) for row in rows if row[3]},
                 demote=(authority!="operator") if demote is None else demote)
-            self._scene_remap_appearance(conn,sources|{target})
+            self._scene_remap_appearance(conn,subjects)
         if authority=="operator":
-            conn.executemany("update scene_objects set association_locked=1 where id=?",[(subject,) for subject in sorted(sources|{target})])
-        return [row["id"] for row in rows]
+            conn.execute("update scene_objects set association_locked=1 where id in (select value from json_each(?))",
+                         (json.dumps(subjects),))
+        return [row[0] for row in rows]
 
     @staticmethod
     def _scene_join_sides(conn, retained, duplicate):
@@ -1281,7 +1361,7 @@ class EventStoreSceneMixin:
                 "alert_drain_failures":counts.get("alert_drain_failures",0),
                 **{name:counts.get(name,0) for name in REPAIR_COUNTERS},
                 **{name:int(gauges.get(name,0)) for name in REPAIR_GAUGES},
-                "repair_enabled":int(bool(getattr(self,"_scene_repair_enabled",True))),
+                "repair_enabled":int(getattr(self,"_scene_repair_enabled",None) is not False),
                 "repair_max_sightings":int(getattr(self,"_scene_repair_max_sightings",0))}
 
     def scene_subject_audit(self, incident_id):
@@ -1301,13 +1381,15 @@ class EventStoreSceneMixin:
 
     @staticmethod
     def _scene_remap_appearance(conn, object_ids):
-        columns={r[1] for r in conn.execute("pragma table_info(appearance_embeddings)")}
-        if not {"scene_object_id","observation_id"}<=columns:
+        ids=sorted(set(object_ids))
+        if not ids or conn.execute("select count(*) from pragma_table_info('appearance_embeddings') "
+                                   "where name in ('scene_object_id','observation_id')").fetchone()[0]<2:
             return
-        for object_id in set(object_ids):
-            conn.execute("update appearance_embeddings set scene_object_id=(select o.object_id from scene_observations o "
-                         "where o.id=appearance_embeddings.observation_id) where scene_object_id=? "
-                         "and exists(select 1 from scene_observations o where o.id=appearance_embeddings.observation_id)",(object_id,))
+        conn.execute("update appearance_embeddings set scene_object_id=(select o.object_id from scene_observations o "
+                     "where o.id=appearance_embeddings.observation_id) "
+                     "where scene_object_id in (select value from json_each(?)) "
+                     "and exists(select 1 from scene_observations o where o.id=appearance_embeddings.observation_id)",
+                     (json.dumps(ids),))
 
     @staticmethod
     def _scene_rebuild_key_aliases(conn, episode_keys, *, demote):
@@ -1324,21 +1406,22 @@ class EventStoreSceneMixin:
                 by_episode.setdefault(episode_id,set()).add(track_key)
         now=time.time()
         for episode_id,keys in by_episode.items():
-            keys=sorted(keys)
-            held={}
-            for start in range(0,len(keys),500):
-                chunk=keys[start:start+500]
-                held.update((row[0],(row[1],row[2])) for row in conn.execute(
-                    KEY_SUBJECTS_SQL % ",".join("?"*len(chunk)),(episode_id,*chunk)))
-            for key in keys:
-                count,subject=held.get(key,(0,None))
-                if count==1:
-                    conn.execute("insert or replace into scene_track_aliases values(?,?,?)",(episode_id,key,subject))
-                    conn.execute("delete from scene_demoted_track_keys where episode_id=? and track_key=?",(episode_id,key))
-                    continue
-                conn.execute("delete from scene_track_aliases where episode_id=? and track_key=?",(episode_id,key))
-                if count>1 and demote and not _tracked(key):
-                    conn.execute("insert or ignore into scene_demoted_track_keys values(?,?,?)",(episode_id,key,now))
+            held={key:(count,subject) for key,count,subject in json.loads(conn.execute(
+                KEY_SUBJECTS_SQL,(episode_id,json.dumps(sorted(keys)))).fetchone()[0])}
+            single={key:held[key][1] for key in sorted(keys) if held.get(key,(0,))[0]==1}
+            shared=sorted(keys-set(single))
+            demoted=[key for key in shared if demote and held.get(key,(0,))[0]>1 and not _tracked(key)]
+            if single:
+                conn.execute("insert or replace into scene_track_aliases select ?,key,value from json_each(?)",
+                             (episode_id,json.dumps(single)))
+                conn.execute("delete from scene_demoted_track_keys where episode_id=? "
+                             "and track_key in (select key from json_each(?))",(episode_id,json.dumps(single)))
+            if shared:
+                conn.execute("delete from scene_track_aliases where episode_id=? "
+                             "and track_key in (select value from json_each(?))",(episode_id,json.dumps(shared)))
+            if demoted:
+                conn.execute("insert or ignore into scene_demoted_track_keys select ?,value,? from json_each(?)",
+                             (episode_id,now,json.dumps(demoted)))
 
     def _scene_unite_classifier_marks(self, conn, retained, duplicate):
         """The retained subject keeps both subjects' ignore marks, except where it now has a tag."""
@@ -1920,54 +2003,80 @@ class EventStoreSceneMixin:
         return objects, candidates, presentation
 
     def _scene_refresh_alerts(self, conn, event_id):
-        """Store the event's alert decisions; return whether they changed.
+        """Store the event's alert decisions; return whether they changed (``_scene_refresh_alerts_many``)."""
+        return self._scene_refresh_alerts_many(conn, (event_id,))[int(event_id)].changed
+
+    def _scene_refresh_alerts_many(self, conn, event_ids):
+        """Store the events' alert decisions; return each event's ``AlertRefresh``, by event id.
 
         Explicit decisions supersede legacy ones for the same subject. One
         alert remains per subject and policy outcome, positioned at its first
         observation and carrying its latest. Decision payloads are canonical
         JSON with exactly label/eligible/reasons/zones, so the payload without
-        its label identifies the policy outcome.
+        its label identifies the policy outcome. Each event is computed from
+        its own sightings and decisions only; a fixed number of statements
+        serves any number of events.
         """
-        # Every refresh takes its event off the queue the subject trigger fills.
-        conn.execute("delete from scene_alert_dirty_events where event_id=?", (event_id,))
-        if conn.execute("insert or ignore into scene_alert_state values(?)", (event_id,)).rowcount:
-            self._scene_rebuild_alert_entries(conn, event_id)
-        rows = conn.execute("select e.event_id,e.last_observation,e.object_id,e.outcome,e.explicit,e.payload_json "
-                            "from scene_alert_entries e "
-                            "join scene_observation_decisions d on d.id=e.first_decision where e.event_id=? "
-                            "order by e.first_epoch,e.first_index,e.first_observation,d.rowid", (event_id,)).fetchall()
-        alerts = [{**json.loads(o["payload_json"]), "object_id":o["object_id"], "observation_id":o["last_observation"]}
-                  for o in rows]
+        given = {int(event_id): event_id for event_id in event_ids}
+        if not given:
+            return {}
+        ids = sorted(given)
+        events = {"events": json.dumps(ids)}
+        # Every refresh takes its events off the queue the subject trigger fills.
+        conn.execute("delete from scene_alert_dirty_events where event_id in " + ALERT_EVENTS, events)
+        missing = conn.execute("select json_group_array(value) from json_each(:events) "
+                               "where value not in (select event_id from scene_alert_state)", events).fetchone()[0]
+        if missing != "[]":
+            conn.execute("insert or ignore into scene_alert_state select value from json_each(:events)", {"events": missing})
+            _rebuild_alert_entries(conn, missing)
+        entries = {event_id: [] for event_id in ids}
+        for event_id, rank, *entry in json.loads(conn.execute(ALERT_ENTRIES_SQL, events).fetchone()[0]):
+            entries[event_id].append((rank, *entry))
         # An outcome only analysis requested after the fact reached is marked:
         # the page shows it, notifications ignore it. Events without such
         # decisions keep their payload byte for byte.
-        superseded = []
-        if (conn.execute("select 1 from scene_retrospective_decisions limit 1").fetchone()
-                and conn.execute("select 1 from scene_retrospective_decisions r join scene_observation_decisions d on d.id=r.decision_id "
-                                 "join scene_observations o on o.id=d.observation_id where o.event_id=? limit 1", (event_id,)).fetchone()):
-            for alert, entry in zip(alerts, rows):
-                live = conn.execute(
-                    "select 1 from scene_observation_decisions d join scene_observations o on o.id=d.observation_id "
-                    "where o.event_id=? and o.object_id=? and (d.source='explicit')=? "
-                    "and json_remove(d.payload_json,'$.label')=? "
-                    "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id) limit 1",
-                    (entry["event_id"], entry["object_id"], int(entry["explicit"]), entry["outcome"]),
-                ).fetchone()
-                if live is None:
-                    alert["retrospective"] = True
+        retrospective, live, superseded = set(), set(), {}
+        if conn.execute("select 1 from scene_retrospective_decisions limit 1").fetchone():
+            retrospective = set(json.loads(conn.execute(ALERT_RETROSPECTIVE_EVENTS_SQL, events).fetchone()[0]))
+        if retrospective:
+            marked = {"events": json.dumps(sorted(retrospective))}
+            live = {tuple(row) for row in json.loads(conn.execute(ALERT_LIVE_OUTCOMES_SQL, marked).fetchone()[0])}
             # Explicit decisions supersede legacy ones for a subject. When only
             # retrospective analysis supplied the explicit ones, the live legacy
             # outcomes still decide notifications (the page does not show them).
-            superseded = [{**json.loads(o["payload_json"]), "object_id": o["object_id"], "observation_id": o["observation_id"]}
-                          for o in conn.execute(LIVE_SUPERSEDED_SQL, (event_id, event_id))]
-        alert_payload = {"event_id":event_id,"objects":alerts,"eligible":any(o["eligible"] for o in alerts)}
-        if superseded:
-            alert_payload["live_superseded_objects"] = superseded
-        alert_payload = _json(alert_payload)
-        old_alert = conn.execute("select payload_json from scene_alert_decisions where event_id=?",(event_id,)).fetchone()
-        conn.execute("insert into scene_alert_decisions values(?,?) on conflict(event_id) do update set payload_json=excluded.payload_json",
-                     (event_id,alert_payload))
-        return old_alert is None or old_alert[0] != alert_payload
+            for event_id, rank, *row in json.loads(conn.execute(LIVE_SUPERSEDED_EVENTS_SQL, marked).fetchone()[0]):
+                superseded.setdefault(event_id, []).append((rank, *row))
+        old = {int(event_id): payload for event_id, payload in json.loads(conn.execute(
+            "select json_group_object(event_id,payload_json) from scene_alert_decisions where event_id in " + ALERT_EVENTS,
+            events).fetchone()[0]).items()}
+        results, writes = {}, {}
+        for event_id in ids:
+            alerts, outcomes = [], {}
+            for _, object_id, last_observation, outcome, explicit, payload in sorted(entries[event_id]):
+                alert = {**json.loads(payload), "object_id": object_id, "observation_id": last_observation}
+                if event_id in retrospective and (event_id, object_id, explicit, outcome) not in live:
+                    alert["retrospective"] = True
+                else:
+                    outcomes.setdefault(outcome, set()).add((object_id, bool(explicit)))
+                alerts.append(alert)
+            alert_payload = {"event_id": given[event_id], "objects": alerts,
+                             "eligible": any(o["eligible"] for o in alerts)}
+            if superseded.get(event_id):
+                alert_payload["live_superseded_objects"] = [
+                    {**json.loads(payload), "object_id": object_id, "observation_id": observation_id}
+                    for _, object_id, payload, observation_id, _ in sorted(superseded[event_id])]
+                for _, object_id, _, _, outcome in superseded[event_id]:
+                    outcomes.setdefault(outcome, set()).add((object_id, False))
+            alert_payload = _json(alert_payload)
+            changed = old.get(event_id) != alert_payload
+            if changed:
+                writes[str(event_id)] = alert_payload
+            results[event_id] = AlertRefresh(changed, json.loads(alert_payload), outcomes)
+        if writes:
+            conn.execute("insert into scene_alert_decisions(event_id,payload_json) "
+                         "select cast(key as integer),value from json_each(?) where true "
+                         "on conflict(event_id) do update set payload_json=excluded.payload_json", (json.dumps(writes),))
+        return results
 
     def refresh_dirty_scene_alerts(self, *, incidents=4):
         """Rebuild the alert decisions of events whose sightings changed subject; return how many.
@@ -2038,28 +2147,7 @@ class EventStoreSceneMixin:
 
     @staticmethod
     def _scene_rebuild_alert_entries(conn, event_id):
-        conn.execute("delete from scene_alert_entries where event_id=?", (event_id,))
-        conn.execute("""
-            insert into scene_alert_entries
-            with policy as (
-                select o.event_id,o.object_id,o.captured_epoch epoch,coalesce(o.object_index,2147483647) position,
-                       o.id observation_id,d.id decision_id,d.rowid decision_rowid,d.source,d.payload_json,
-                       json_remove(d.payload_json,'$.label') outcome
-                from scene_observation_decisions d join scene_observations o on o.id=d.observation_id
-                where o.event_id=?),
-            kept as (
-                select *,
-                       row_number() over (partition by object_id,outcome
-                           order by epoch,position,observation_id,decision_rowid) earliest,
-                       row_number() over (partition by object_id,outcome
-                           order by epoch desc,position desc,observation_id desc,decision_rowid desc) latest
-                from policy
-                where source='explicit' or object_id not in (select object_id from policy where source='explicit'))
-            select f.event_id,f.object_id,f.outcome,f.source='explicit',
-                   f.epoch,f.position,f.observation_id,f.decision_id,
-                   l.epoch,l.position,l.observation_id,l.decision_id,l.payload_json
-            from kept f join kept l on l.object_id=f.object_id and l.outcome=f.outcome and l.latest=1
-            where f.earliest=1""", (event_id,))
+        _rebuild_alert_entries(conn, json.dumps([int(event_id)]))
 
     def _scene_snapshot_available(self, conn, path):
         # An observation may offer its own frame, independently of the

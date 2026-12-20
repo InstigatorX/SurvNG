@@ -552,8 +552,9 @@ class EventStore(
         # the repair's gauges, refreshed by its worker.
         self._scene_regrouping_pins_present: bool | None = None
         self._scene_repair_gauges: dict[str, int] = {}
-        # The repair worker's settings (scene_repair_enabled, scene_repair_max_sightings).
-        self._scene_repair_enabled = True
+        # The repair worker's settings (scene_repair_enabled, scene_repair_max_sightings);
+        # None until the worker first sets the switch.
+        self._scene_repair_enabled: bool | None = None
         self._scene_repair_max_sightings = REPAIR_MAX_SIGHTINGS
         # Whether object_classifier_ignored exists, once found (created after the scene tables).
         self._scene_classifier_marks_table = False

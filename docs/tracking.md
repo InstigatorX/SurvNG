@@ -49,13 +49,15 @@ Once tracking of a camera's part of the incident has finished, its untracked mai
 - A sighting on no track follows the other sightings of its analysis key, when they all lie on one subject's tracks and the sighting is off none of them.
 - A sighting that its own subject's track shows was elsewhere leaves that subject: it goes to the one subject of its key's other detached sightings with no track of its own, or to a new subject.
 - A known recording gap breaks a track or analysis sequence for regrouping. A later chunk keeps the gaps already recorded.
-- Live-stream sightings follow when all of their subject's main-recording sightings move to one subject and at least one is on the same side of every known recording gap.
+- Live-stream sightings follow when all of their subject's main-recording sightings move to one subject and a moving sighting on the same camera and side of every known recording gap supports the label. Related vehicle labels such as car and truck can follow each other.
 - Tracked sightings, subjects an administrator corrected and subjects that fit two tracks are left as they are.
 - With demand or eager analysis, the regrouping waits until that analysis has nothing left to run (at most 20 minutes), runs again when a late untracked sighting arrives (at most once every 10 seconds) and retries with backoff when the incident changed while it was being worked out.
-- **Regroup incident objects by their tracks** (`detector.tracking.scene_repair_enabled`, on by default) turns the regrouping off and on without a restart. While it is off, finished incidents wait, and they are regrouped once it is back on.
+- **Regroup incident objects by their tracks** (`detector.tracking.scene_repair_enabled`, on by default) turns the regrouping off and on without a restart. While it is off, finished incidents wait. Enabling regrouping or restarting the service restarts the 20-minute wait for pending analysis. Jobs with no pending analysis can run immediately.
 - A camera's part of an incident with more than `detector.tracking.scene_repair_max_sightings` stored sightings (5,000 by default) is not regrouped, because working it out would slow tracking elsewhere. The setting applies without a restart.
 - `./survngctl status` reports both settings (`repair_enabled`, `repair_max_sightings`) under `databases.scene_association`, with `repair_too_large` counting the parts skipped for size.
 - Regrouping never makes an incident notify. An event that would newly allow a notification because of it keeps its old grouping, and an eligible decision that the regrouping alone brings forward is treated like the result of analysis requested after the fact: it is shown, but never notified, also if the same sighting is decided again later under another label.
+
+If only analysis requested after the fact supplied explicit decisions, the original live decisions still determine notification eligibility. For each object and policy outcome in the event, the newest live sighting counts. If two share that exact time, a visible sighting takes precedence. A later hidden sighting still supersedes an earlier visible one.
 
 ## Trackers
 

@@ -654,6 +654,8 @@ def repair_proposals(data):
             others = [track for member in runs.get(sighting.id, ()) if member.id != sighting.id
                       for track in on.get(member.id, ())]
             target = one_subject(others) if others else None
+            if target is not None and not any(kin(sighting.payload.get("label"), track.label) for track in others):
+                target = None
             if target is not None and any(track.subject == target and _off_track(index, sighting, track)
                                           for track in index.near_tracks(sighting)):
                 target = None
@@ -739,10 +741,16 @@ def finalize_plan(data, proposals, frozen_events=frozenset()):
                 found[subject] = next(iter(targets))
         return found
 
+    # Only the tracks supporting this move count. An unrelated run of
+    # the same target cannot vouch for a different label or recording span.
     def followers(subject):
         seen = index.by_subject[subject]
-        main_spans = {index.span[s.id] for s in seen if index.is_main(s)}
-        return [s for s in seen if not index.is_main(s) and index.span[s.id] in main_spans]
+        labels = {}
+        for s in seen:
+            if proposals.rules.get(s.id) in (PLACE, FOLLOW):
+                labels.setdefault(index.span[s.id], set()).add(s.payload.get("label"))
+        return [s for s in seen if not index.is_main(s)
+                and any(kin(label, s.payload.get("label")) for label in labels.get(index.span[s.id], ()))]
 
     # Fixed by the proposals: every sighting that may move into each target.
     potential = follow_sources(raw)

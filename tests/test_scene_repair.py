@@ -5,6 +5,7 @@ See docs/engineering/subject-association-gate-and-split.md, "Slice 3 design".
 from dataclasses import replace
 import itertools
 import json
+import math
 import random
 import sqlite3
 import time
@@ -364,6 +365,32 @@ def test_live_sightings_follow_when_every_main_sighting_goes_to_one_target():
     plan = repair_plan(data(sightings))
     assert moves(plan) == {"x": "B", "x2": "B", "trusted": "B", "untrusted": "B", "unnamed": "B"}
     assert plan.counts["live_follow"] == 3
+
+
+def test_a_follower_of_another_kind_of_object_stays():
+    # Path 8 never sent a live sighting of another kind of object along with
+    # a track. Vehicle labels are loose, as everywhere in the gate: kin go along.
+    people = [sight("x", "A", 1.1, "1:recorded:R", 10), sight("x2", "A", 1.6, "1:recorded:R", 10),
+              sight("dog", "A", 2.0, "", 10, source="live_fast_path", label="dog"),
+              sight("person", "A", 2.1, "", 10, source="live_fast_path"), *walker()]
+    assert moves(repair_plan(data(people))) == {"x": "B", "x2": "B", "person": "B"}
+    cars = [sight("x", "A", 1.1, "1:recorded:R", 10, label="car"), sight("x2", "A", 1.6, "1:recorded:R", 10, label="car"),
+            sight("truck", "A", 2.0, "", 10, source="live_fast_path", label="truck"),
+            sight("person", "A", 2.1, "", 10, source="live_fast_path"),
+            *track("t", "B", steps(0.0, 3.0), lambda t: 10, RUN + "1", label="car")]
+    assert moves(repair_plan(data(cars))) == {"x": "B", "x2": "B", "truck": "B"}
+
+
+def test_an_unrelated_track_cannot_supply_a_followers_label():
+    sightings = [sight("x", "A", 1.1, "1:recorded:R", 10),
+                 sight("main-dog", "A", 1.2, "1:recorded:R", 10, label="dog"),
+                 *walker()]
+    assert moves(repair_plan(data(sightings))) == {"x": "B"}
+    sightings[1] = sight("live-dog", "A", 2.0, "", 10, source="live_fast_path", label="dog")
+    older = track("old", "B", [-21, -20], lambda t: 10, "2:tracking:2:run:1", label="dog")
+    events = {s.id: 1 for s in sightings}
+    events.update({s.id: 2 for s in older})
+    assert moves(repair_plan(data(sightings + older, events=events, finished=(1, 2)))) == {"x": "B"}
 
 
 def test_live_sightings_stay_when_main_sightings_split_or_one_stays():
@@ -1033,6 +1060,47 @@ def test_the_off_switch_keeps_jobs_queued_until_it_is_turned_back_on(tmp_path):
     assert subject_at(store, 1.0, 60) == track_subject(store, event, 2)
 
 
+def test_turning_the_repair_back_on_starts_the_wait_again(tmp_path):
+    # A job armed while the repair was off must not count that time towards
+    # the maximum wait and run while its analysis job still has a chunk queued.
+    store, event = refinement(tmp_path)
+    store.configure_scene_repair(enabled=False, max_sightings=5000)
+    chunk(store, event, scene_job(store, event), consumed=False)
+    with store._connect() as conn:
+        conn.execute("update scene_subject_repair_jobs set armed_at=armed_at-1300")
+    stale = job(store)[0]["armed_at"]
+    store.configure_scene_repair(enabled=True, max_sightings=5000)
+    armed = job(store)[0]["armed_at"]
+    assert armed > stale + 1200
+    assert repair_all(store, now=armed + 1) == []
+    # Only turning it on restarts the wait, not every poll that finds it on.
+    store.configure_scene_repair(enabled=True, max_sightings=5000)
+    assert job(store)[0]["armed_at"] == armed
+    [result] = repair_all(store, now=armed + 1201)
+    assert result["moved"] == 2 and counts(store)["repair_wait_expired"] == 1
+
+
+def test_the_first_setting_after_a_restart_restarts_the_wait_and_a_failed_write_is_retried(tmp_path, monkeypatch):
+    store, event = refinement(tmp_path)
+    chunk(store, event, scene_job(store, event), consumed=False)
+    with store._connect() as conn:
+        conn.execute("update scene_subject_repair_jobs set armed_at=armed_at-1300")
+    stale = job(store)[0]["armed_at"]
+    # The switch was turned on while the service was down: no "off" was seen.
+    restarted = EventStore(tmp_path)
+    assert restarted.scene_association_counts()["repair_enabled"] == 1
+    connect = restarted._connect
+    monkeypatch.setattr(restarted, "_connect", Mock(side_effect=sqlite3.OperationalError("database is locked")))
+    with pytest.raises(sqlite3.OperationalError):
+        restarted.configure_scene_repair(enabled=True, max_sightings=5000)
+    assert job(store)[0]["armed_at"] == stale
+    monkeypatch.setattr(restarted, "_connect", connect)
+    restarted.configure_scene_repair(enabled=True, max_sightings=5000)
+    armed = job(restarted)[0]["armed_at"]
+    assert armed > stale + 1200
+    assert repair_all(restarted, now=armed + 1) == []
+
+
 def test_an_episode_above_the_size_cap_is_not_computed(tmp_path, monkeypatch):
     store, event = refinement(tmp_path)
     finish(store, event, tracks(event))
@@ -1130,6 +1198,33 @@ def test_repair_recording_gap_invalidates_a_pending_plan(tmp_path, monkeypatch, 
     assert result["result"] == "guard" and result["moved"] == 0
 
 
+def test_batched_snapshot_preserves_exact_times_and_payloads(tmp_path):
+    store, event = refinement(tmp_path)
+    finish(store, event, tracks(event))
+    with store._connect() as conn:
+        # Adjacent representable times near a Unix epoch can round to the
+        # same JSON number. A time tie would change placement decisions.
+        conn.execute("update scene_observations set captured_epoch=? where id=(select min(id) from scene_observations)",
+                     (math.nextafter(BASE, math.inf),))
+        episode = conn.execute("select id from scene_episodes").fetchone()[0]
+        expected = conn.execute("select id,object_id,camera_id,captured_epoch,track_key,payload_json,event_id "
+                                "from scene_observations order by captured_epoch,id").fetchall()
+    data = store._scene_repair_snapshot(episode).data
+    assert [(s.id, s.subject, s.camera, s.epoch, s.key, s.payload, data.events[s.id]) for s in data.sightings] == [
+        (*row[:5], json.loads(row[5]), row[6]) for row in expected]
+
+
+def test_guard_detects_a_change_to_only_the_sightings_event(tmp_path):
+    store, event = refinement(tmp_path)
+    finish(store, event, tracks(event))
+    other = add(store, [obs(2.0, "recorded:Y", 40)])
+    with store._connect() as conn:
+        episode = conn.execute("select episode_id from scene_observations where event_id=?", (event["id"],)).fetchone()[0]
+        before = store._scene_repair_digest(conn, episode)
+        conn.execute("update scene_observations set event_id=? where event_id=?", (other["id"], event["id"]))
+        assert store._scene_repair_digest(conn, episode) != before
+
+
 def test_alert_trigger_upgrade_is_durable_and_does_not_change_schema_on_restart(tmp_path):
     store, event = refinement(tmp_path)
     with store._connect() as conn:
@@ -1198,7 +1293,7 @@ def test_eight_failures_give_up_the_job_survives_a_restart_and_a_new_trigger_re_
     store, event = refinement(tmp_path)
     finish(store, event, tracks(event))
     real = scene_repair._digest
-    monkeypatch.setattr(scene_repair, "_digest", lambda *args: str(random.random()))
+    monkeypatch.setattr(scene_repair, "_digest", lambda row: (*real(row)[:3], random.random(), real(row)[4]))
     now = time.time() + 1
     for attempt in range(REPAIR_MAX_ATTEMPTS):
         [result] = repair_all(store, now=now)
@@ -1220,7 +1315,7 @@ def test_an_exception_rolls_back_and_a_separate_write_counts_the_attempt(tmp_pat
     store, event = refinement(tmp_path)
     finish(store, event, tracks(event))
     before = query(store, "select id,object_id from scene_observations order by id")
-    monkeypatch.setattr(store, "_scene_pin_event", Mock(side_effect=RuntimeError("boom")))
+    monkeypatch.setattr(store, "_scene_pin_events", Mock(side_effect=RuntimeError("boom")))
     with pytest.raises(RuntimeError):
         store.repair_pending_scene_subjects(now=time.time() + 1)
     assert query(store, "select id,object_id from scene_observations order by id") == before
@@ -1228,7 +1323,7 @@ def test_an_exception_rolls_back_and_a_separate_write_counts_the_attempt(tmp_pat
     assert row["state"] == "queued" and row["attempts"] == 1 and row["result"] == "error"
     assert counts(store)["repair_errors"] == 1
     assert counts(store)["repair_moved_sightings"] == counts(store)["repair_applied"] == 0
-    monkeypatch.setattr(store, "_scene_pin_event", Mock(side_effect=SceneRepairError("pin_not_settled")))
+    monkeypatch.setattr(store, "_scene_pin_events", Mock(side_effect=SceneRepairError("pin_not_settled")))
     with pytest.raises(SceneRepairError):
         store.repair_pending_scene_subjects(now=time.time() + 10)
     assert job(store)[0]["result"] == "pin_not_settled"
@@ -1327,8 +1422,9 @@ def test_pin_b_all_retrospective_explicit_decisions_settle_in_one_round_without_
     marked = retro_explicit(store)
     assert not allowed(store, event)
     calls = []
-    original = store._scene_notifying_outcomes
-    store._scene_notifying_outcomes = lambda conn, event_id: calls.append(event_id) or original(conn, event_id)
+    original = store._scene_refresh_alerts_many
+    store._scene_refresh_alerts_many = lambda conn, events: calls.extend(
+        event_id for event_id in events if event_id == event["id"]) or original(conn, events)
     [result] = repair_all(store)
     assert result["moved"] == 2 and result["pinned"] == 1
     assert retro_explicit(store) == marked
@@ -1475,7 +1571,7 @@ def forced(store, monkeypatch, raising):
         applied.append(True)
         return apply(*args, **kwargs)
 
-    def effective(conn, event_id, visible):
+    def effective(conn, event_id, visible, decision):
         return [{"eligible": True, "zones": []}] if applied and raising(event_id, conn) else []
 
     monkeypatch.setattr(store, "_scene_apply_repair_plan", counting)
@@ -1534,7 +1630,7 @@ def test_an_untested_final_application_that_raises_rolls_the_repair_back(tmp_pat
     monkeypatch.setattr(store, "_scene_apply_repair_plan",
                         lambda *args, **kwargs: rounds.append(True) or apply(*args, **kwargs))
     # Event 2 raises only on the untested application: the argument is broken.
-    monkeypatch.setattr(store, "_scene_effective_subjects", lambda conn, event_id, visible: (
+    monkeypatch.setattr(store, "_scene_effective_subjects", lambda conn, event_id, visible, decision: (
         [{"eligible": True, "zones": []}] if rounds and (event_id == first or (event_id == second and len(rounds) > 1))
         else []))
     before = query(store, "select id,object_id from scene_observations order by id")
@@ -1600,6 +1696,100 @@ def test_relink_with_a_sighting_placed_before_the_tracklets_first_sample_is_a_kn
 
 # Plans of the new statements: each seeks an index.
 
+def held_statements(store):
+    """Statements the apply runs while it holds the events lock."""
+    statements = []
+    connect, apply = store._connect, store._scene_repair_apply
+    holding = []
+
+    def counting(conn):
+        execute, executemany = conn.execute, conn.executemany
+
+        def counted_execute(sql, *args):
+            if holding:
+                statements.append(sql)
+            return execute(sql, *args)
+
+        def counted_executemany(sql, rows):
+            rows = list(rows)
+            if holding:
+                statements.extend([sql] * len(rows))
+            return executemany(sql, rows)
+        conn.execute, conn.executemany = counted_execute, counted_executemany
+        return conn
+
+    def counted(*args, **kwargs):
+        holding.append(True)
+        try:
+            return apply(*args, **kwargs)
+        finally:
+            holding.clear()
+    store._connect, store._scene_repair_apply = lambda: counting(connect()), counted
+    return statements
+
+
+def test_the_apply_runs_as_many_statements_for_many_events_as_for_few(tmp_path):
+    # Every statement and row under the events lock hands the interpreter lock
+    # over; with other threads busy, the live apply of 97 moves in 21 events
+    # held the lock for 11 s with one or more statements per event and move.
+    held = {}
+    for links in (2, 8):
+        store, events, mains, lives, b = chained(tmp_path / str(links), links=links)
+        statements = held_statements(store)
+        [result] = repair_all(store)
+        assert result["moved"] >= links and result["applications"] == 1
+        held[links] = len(statements)
+    assert held[2] == held[8] <= 45, held
+
+
+def test_pinning_many_outcomes_does_not_add_statements_under_the_writer(tmp_path):
+    held = {}
+    for count in (1, 100):
+        store, event = superseded_legacy(tmp_path / str(count))
+        with store._connect() as conn:
+            observation = conn.execute("select observation_id from scene_observation_decisions "
+                                       "where source='legacy'").fetchone()[0]
+            for index in range(1, count):
+                store._scene_record_decision(conn, observation, {
+                    "incident_eligible": True, "zones": [str(index)], "label": "person"}, legacy=True)
+        statements = held_statements(store)
+        [result] = repair_all(store)
+        assert result["moved"] == 2 and result["applications"] == 1
+        assert result["pinned"] == count
+        held[count] = len(statements)
+        assert len(query(store, "select * from scene_regrouping_pins")) == count
+        assert not allowed(store, event)
+    assert held[1] == held[100], held
+
+
+def test_pin_lookup_does_not_rescan_the_same_event_per_outcome(tmp_path):
+    from survng.app.event_store.scene_repair import PIN_DECISIONS_SQL
+
+    store, event = superseded_legacy(tmp_path)
+    work = {}
+    with store._connect() as conn:
+        observation, subject = conn.execute(
+            "select o.id,o.object_id from scene_observations o join scene_observation_decisions d "
+            "on d.observation_id=o.id where d.source='legacy'").fetchone()
+        requested = []
+        for count in (30, 300):
+            for index in range(len(requested), count):
+                store._scene_record_decision(conn, observation, {
+                    "incident_eligible": True, "zones": [str(index)], "label": "person"}, legacy=True)
+                outcome = scenes._json({"eligible": True, "zones": [str(index)], "reasons": []})
+                requested.append([event["id"], subject, 0, outcome])
+            ticks = []
+            conn.set_progress_handler(lambda: ticks.append(1), 100)
+            try:
+                rows = conn.execute(PIN_DECISIONS_SQL, (json.dumps(requested),)).fetchone()[0]
+            finally:
+                conn.set_progress_handler(None, 0)
+            assert len(json.loads(rows)) == count
+            work[count] = len(ticks)
+    # A tenfold input increase would cost about 100x with a nested scan.
+    assert 0 < work[300] < work[30] * 20, work
+
+
 def test_the_repairs_statements_use_indexes(tmp_path):
     from survng.app.event_store import scene_repair
     store = EventStore(tmp_path)
@@ -1609,8 +1799,14 @@ def test_the_repairs_statements_use_indexes(tmp_path):
         (scene_repair.REARM_REPAIR_SQL, {"now": 1, "rearm": 10, "episode": "e"}, "scene_subject_repair_jobs_1"),
         (scene_repair.EPISODE_TRACKING_SQL, ("e",), "scene_members_episode"),
         (scene_repair.EPISODE_LOCKED_SQL, ("e",), "scene_observation_episode"),
-        (scene_repair.NOTIFYING_ENTRIES_SQL, (1,), "scene_alert_entries_1"),
-        (scene_repair.PIN_DECISIONS_SQL, (1, "o", 1, "x"), "scene_observation_event_time"),
+        (scene_repair.REPAIR_GUARD_SQL, {"episode": "e"}, "scene_observation_episode"),
+        (scenes.ALERT_ENTRIES_SQL, {"events": "[1]"}, "scene_alert_entries_1"),
+        (scenes.ALERT_RETROSPECTIVE_EVENTS_SQL, {"events": "[1]"}, "scene_observation_event_time"),
+        (scenes.ALERT_LIVE_OUTCOMES_SQL, {"events": "[1]"}, "scene_observation_event_time"),
+        (scenes.LIVE_SUPERSEDED_EVENTS_SQL, {"events": "[1]"}, "scene_observation_event_time"),
+        (scenes.REBUILD_ALERT_ENTRIES_SQL, {"events": "[1]"}, "scene_observation_event_time"),
+        (scenes.KEY_SUBJECTS_SQL, ("e", '["k"]'), "scene_observation_episode"),
+        (scene_repair.PIN_DECISIONS_SQL, ('[[1,"o",1,"x"]]',), "scene_observation_event_time"),
         ("select 1 from scene_regrouping_pins where observation_id=? and source=? and outcome=json_remove(?,'$.label')",
          ("o", "legacy", "{}"), "PRIMARY KEY"),
     ]
