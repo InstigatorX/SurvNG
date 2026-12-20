@@ -647,7 +647,7 @@ def test_status_shows_only_the_allowlisted_join_counts():
 # incident split (path 13) still writes its own statements.
 MEMBERSHIP_WRITERS = {
     ("event_store/scenes.py", "_scene_join_subjects"),
-    ("event_store/scenes.py", "_scene_move_sightings"),
+    ("event_store/scenes.py", "_scene_move_sightings_many"),
     ("event_store/scenes.py", "_scene_project"),
     ("event_store/scenes.py", "correct_scene_incident"),  # the incident split
 }

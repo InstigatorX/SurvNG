@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -143,6 +144,38 @@ class MainDatabaseConnectionTest(unittest.TestCase):
             values = connection.execute("select value from values_table").fetchall()
 
         self.assertEqual(values, [(3,)])
+
+    def test_a_write_after_preparing_without_the_authorizer_still_takes_the_writer(self) -> None:
+        connection = self._connect()
+        try:
+            with self.assertRaises(RuntimeError):
+                connection.prepare_without_authorizer()
+            connection.execute("begin immediate")
+            connection.prepare_without_authorizer()
+            connection.execute("insert into values_table(value) values (1)")
+            connection.commit()
+            holding, release = threading.Event(), threading.Event()
+
+            def hold() -> None:
+                with self.write_lock:
+                    holding.set()
+                    release.wait(5)
+            holder = threading.Thread(target=hold)
+            holder.start()
+            holding.wait(5)
+            timer = threading.Timer(0.3, release.set)
+            timer.start()
+            started = time.perf_counter()
+            # The same statement text again: it was prepared unauthorized and
+            # must be authorized, and wait for the writer, once more.
+            connection.execute("insert into values_table(value) values (1)")
+            waited = time.perf_counter() - started
+            connection.commit()
+            holder.join()
+            timer.join()
+            self.assertGreaterEqual(waited, 0.25)
+        finally:
+            connection.close()
 
     def test_main_connection_context_closes_after_commit(self) -> None:
         connection = self._connect()

@@ -1125,7 +1125,7 @@ def test_an_exception_rolls_back_and_a_separate_write_counts_the_attempt(tmp_pat
     store, event = refinement(tmp_path)
     finish(store, event, tracks(event))
     before = query(store, "select id,object_id from scene_observations order by id")
-    monkeypatch.setattr(store, "_scene_pin_event", Mock(side_effect=RuntimeError("boom")))
+    monkeypatch.setattr(store, "_scene_pin_events", Mock(side_effect=RuntimeError("boom")))
     with pytest.raises(RuntimeError):
         store.repair_pending_scene_subjects(now=time.time() + 1)
     assert query(store, "select id,object_id from scene_observations order by id") == before
@@ -1133,7 +1133,7 @@ def test_an_exception_rolls_back_and_a_separate_write_counts_the_attempt(tmp_pat
     assert row["state"] == "queued" and row["attempts"] == 1 and row["result"] == "error"
     assert counts(store)["repair_errors"] == 1
     assert counts(store)["repair_moved_sightings"] == counts(store)["repair_applied"] == 0
-    monkeypatch.setattr(store, "_scene_pin_event", Mock(side_effect=SceneRepairError("pin_not_settled")))
+    monkeypatch.setattr(store, "_scene_pin_events", Mock(side_effect=SceneRepairError("pin_not_settled")))
     with pytest.raises(SceneRepairError):
         store.repair_pending_scene_subjects(now=time.time() + 10)
     assert job(store)[0]["result"] == "pin_not_settled"
@@ -1232,8 +1232,9 @@ def test_pin_b_all_retrospective_explicit_decisions_settle_in_one_round_without_
     marked = retro_explicit(store)
     assert not allowed(store, event)
     calls = []
-    original = store._scene_notifying_outcomes
-    store._scene_notifying_outcomes = lambda conn, event_id: calls.append(event_id) or original(conn, event_id)
+    original = store._scene_refresh_alerts_many
+    store._scene_refresh_alerts_many = lambda conn, events: calls.extend(
+        event_id for event_id in events if event_id == event["id"]) or original(conn, events)
     [result] = repair_all(store)
     assert result["moved"] == 2 and result["pinned"] == 1
     assert retro_explicit(store) == marked
@@ -1380,7 +1381,7 @@ def forced(store, monkeypatch, raising):
         applied.append(True)
         return apply(*args, **kwargs)
 
-    def effective(conn, event_id, visible):
+    def effective(conn, event_id, visible, decision):
         return [{"eligible": True, "zones": []}] if applied and raising(event_id, conn) else []
 
     monkeypatch.setattr(store, "_scene_apply_repair_plan", counting)
@@ -1439,7 +1440,7 @@ def test_an_untested_final_application_that_raises_rolls_the_repair_back(tmp_pat
     monkeypatch.setattr(store, "_scene_apply_repair_plan",
                         lambda *args, **kwargs: rounds.append(True) or apply(*args, **kwargs))
     # Event 2 raises only on the untested application: the argument is broken.
-    monkeypatch.setattr(store, "_scene_effective_subjects", lambda conn, event_id, visible: (
+    monkeypatch.setattr(store, "_scene_effective_subjects", lambda conn, event_id, visible, decision: (
         [{"eligible": True, "zones": []}] if rounds and (event_id == first or (event_id == second and len(rounds) > 1))
         else []))
     before = query(store, "select id,object_id from scene_observations order by id")
@@ -1505,6 +1506,52 @@ def test_relink_with_a_sighting_placed_before_the_tracklets_first_sample_is_a_kn
 
 # Plans of the new statements: each seeks an index.
 
+def held_statements(store):
+    """Statements the apply runs while it holds the events lock."""
+    statements = []
+    connect, apply = store._connect, store._scene_repair_apply
+    holding = []
+
+    def counting(conn):
+        execute, executemany = conn.execute, conn.executemany
+
+        def counted_execute(sql, *args):
+            if holding:
+                statements.append(sql)
+            return execute(sql, *args)
+
+        def counted_executemany(sql, rows):
+            rows = list(rows)
+            if holding:
+                statements.extend([sql] * len(rows))
+            return executemany(sql, rows)
+        conn.execute, conn.executemany = counted_execute, counted_executemany
+        return conn
+
+    def counted(*args, **kwargs):
+        holding.append(True)
+        try:
+            return apply(*args, **kwargs)
+        finally:
+            holding.clear()
+    store._connect, store._scene_repair_apply = lambda: counting(connect()), counted
+    return statements
+
+
+def test_the_apply_runs_as_many_statements_for_many_events_as_for_few(tmp_path):
+    # Every statement and row under the events lock hands the interpreter lock
+    # over; with other threads busy, the live apply of 97 moves in 21 events
+    # held the lock for 11 s with one or more statements per event and move.
+    held = {}
+    for links in (2, 8):
+        store, events, mains, lives, b = chained(tmp_path / str(links), links=links)
+        statements = held_statements(store)
+        [result] = repair_all(store)
+        assert result["moved"] >= links and result["applications"] == 1
+        held[links] = len(statements)
+    assert held[2] == held[8] <= 45, held
+
+
 def test_the_repairs_statements_use_indexes(tmp_path):
     from survng.app.event_store import scene_repair
     store = EventStore(tmp_path)
@@ -1514,7 +1561,13 @@ def test_the_repairs_statements_use_indexes(tmp_path):
         (scene_repair.REARM_REPAIR_SQL, {"now": 1, "rearm": 10, "episode": "e"}, "scene_subject_repair_jobs_1"),
         (scene_repair.EPISODE_TRACKING_SQL, ("e",), "scene_members_episode"),
         (scene_repair.EPISODE_LOCKED_SQL, ("e",), "scene_observation_episode"),
-        (scene_repair.NOTIFYING_ENTRIES_SQL, (1,), "scene_alert_entries_1"),
+        (scene_repair.REPAIR_GUARD_SQL, {"episode": "e"}, "scene_observation_episode"),
+        (scenes.ALERT_ENTRIES_SQL, {"events": "[1]"}, "scene_alert_entries_1"),
+        (scenes.ALERT_RETROSPECTIVE_EVENTS_SQL, {"events": "[1]"}, "scene_observation_event_time"),
+        (scenes.ALERT_LIVE_OUTCOMES_SQL, {"events": "[1]"}, "scene_observation_event_time"),
+        (scenes.LIVE_SUPERSEDED_EVENTS_SQL, {"events": "[1]"}, "scene_observation_event_time"),
+        (scenes.REBUILD_ALERT_ENTRIES_SQL, {"events": "[1]"}, "scene_observation_event_time"),
+        (scenes.KEY_SUBJECTS_SQL, ("e", '["k"]'), "scene_observation_episode"),
         (scene_repair.PIN_DECISIONS_SQL, (1, "o", 1, "x"), "scene_observation_event_time"),
         ("select 1 from scene_regrouping_pins where observation_id=? and source=? and outcome=json_remove(?,'$.label')",
          ("o", "legacy", "{}"), "PRIMARY KEY"),

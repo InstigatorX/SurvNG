@@ -163,6 +163,7 @@ jobs:
             tests/test_scene_subject_moves.py \
             tests/test_scene_repair.py \
             tests/test_scene_explained_window.py \
+            tests/test_scene_alert_refresh_many.py \
             tests/test_scene_visible_intervals.py \
             tests/test_incident_reviews.py \
             tests/test_incident_queries.py \

@@ -1,5 +1,6 @@
 """Moving single sightings between subjects, demoted keys, and the alert queue. Synthetic sightings only."""
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -805,7 +806,7 @@ def plan(store, sql, parameters):
 
 @pytest.mark.parametrize("sql,parameters,expected", [
     (JOIN_SUBJECT_DEMOTED_KEYS_SQL, ("a",), ["INDEX scene_observation_object", "d USING PRIMARY KEY"]),
-    (KEY_SUBJECTS_SQL % "?,?", ("e", "a", "b"), ["INDEX scene_observation_episode (episode_id=?)"]),
+    (KEY_SUBJECTS_SQL, ("e", '["a","b"]'), ["INDEX scene_observation_episode (episode_id=?)"]),
     (UNITED_MARKS_TAGGED_SQL, ("a", "a"), ["INDEX scene_observation_object", "INDEX object_classifier_samples_observation"]),
     ("select 1 from object_classifier_ignored where object_id in (?,?) limit 1", ("a", "b"),
      ["INDEX object_classifier_ignored_object"]),
@@ -825,7 +826,8 @@ def test_every_new_statement_uses_its_index(tmp_path, sql, parameters, expected)
     found = plan(EventStore(tmp_path), sql, parameters)
     assert all(part in found for part in expected), found
     # Only the queue's oldest-first read walks a table, in key order, and stops at its first row.
-    assert "SCAN" not in found
+    # Walking a JSON argument or a subquery's own result reads no table.
+    assert "SCAN" not in re.sub(r"SCAN (json_each VIRTUAL TABLE|\(subquery-\d+\))", "", found)
 
 
 def test_the_queue_is_read_oldest_first_in_key_order(tmp_path):
