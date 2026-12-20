@@ -304,16 +304,16 @@ class EventStoreSceneTrackingMixin:
                            (identity.get("episode_id"),event_id,identity.get("lease_owner"))).fetchone()
         if job is None:
             return
-        activity = conn.execute("select last_activity_epoch from scene_episodes where id=?",
-                                (job["episode_id"],)).fetchone()
+        episode = conn.execute("select last_activity_epoch,coverage_json from scene_episodes where id=?",
+                               (job["episode_id"],)).fetchone()
         # Measured activity extends analysis even when no further trigger or
         # notification was generated. Compute chunks retain their finite end.
         requested_end = job["end_epoch"]
         demand = job["admission"] == "demand"
         if demand:
             requested_end = min(requested_end, job["request_end_epoch"])
-        elif activity and float(activity[0]) > job["event_epoch"]:
-            requested_end = max(requested_end,min(float(activity[0])+45.0,
+        elif episode and float(episode["last_activity_epoch"]) > job["event_epoch"]:
+            requested_end = max(requested_end,min(float(episode["last_activity_epoch"])+45.0,
                                                   job["start_epoch"]+MAX_SCENE_EPISODE_SECONDS))
         if job["end_limit_epoch"] is not None:
             requested_end = min(requested_end,max(job["start_epoch"],job["end_limit_epoch"]))
@@ -358,16 +358,36 @@ class EventStoreSceneTrackingMixin:
                 state = "complete"
             elif not consumed and job["requested_until"] <= time.time():
                 state = "deferred"
+        # Finishing one chunk can leave more of the episode to analyze.
+        # Later projections use last_error as the pending coverage reason.
+        if status == "complete" and state == "queued":
+            reason = "recorded analysis queued"
+        elif status == "complete" and state == "deferred":
+            reason = "recorded analysis deferred until viewed"
+        job_completed = consumed and state == "complete"
         continuing = status == "complete" or reason == "processing_budget_exhausted"
         delay = min(60.0,2.0 ** min(int(job["attempts"]),5)) if finished and not consumed and not continuing else 0
         conn.execute("update scene_analysis_jobs set cursor_epoch=?,end_epoch=?,state=?,lease_expires=?,retry_at=?,"
                      "lease_owner=?,last_error=? where episode_id=?",
                      (cursor,job["end_epoch"] if demand else requested_end,state,
                       max(job["lease_expires"] if demand else 0, time.time()+60) if not finished else 0,time.time()+delay,
-                      job["lease_owner"] if not finished else "",reason if not consumed else "",job["episode_id"]))
+                      job["lease_owner"] if not finished else "","" if job_completed else reason,job["episode_id"]))
         if requested_end > job["end_epoch"]:
             self._scene_tracking_extent(conn,job["episode_id"],job["start_epoch"],requested_end,pending=True)
             return True
+        if finished and episode:
+            # Projection already advanced the revision and merged the episode's
+            # gaps, but saw the running lease. Reconcile only its coverage here
+            # so a finished chunk does not leave the previous progress reason.
+            coverage = json.loads(episode["coverage_json"])
+            if job_completed:
+                sampled = not (gaps or coverage.get("gaps"))
+                coverage.update(state="sampled" if sampled else "incomplete",
+                                reason="complete" if sampled else "recording gaps")
+            else:
+                coverage.update(state="incomplete", reason=reason)
+            conn.execute("update scene_episodes set coverage_json=? where id=?",
+                         (json.dumps(coverage, sort_keys=True, separators=(",", ":")), job["episode_id"]))
         return False
 
     def scene_track_resume(self, event_id: int) -> dict | None:
