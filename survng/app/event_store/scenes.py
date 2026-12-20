@@ -2041,11 +2041,18 @@ class EventStoreSceneMixin:
         if retrospective:
             marked = {"events": json.dumps(sorted(retrospective))}
             live = {tuple(row) for row in json.loads(conn.execute(ALERT_LIVE_OUTCOMES_SQL, marked).fetchone()[0])}
-            # Explicit decisions supersede legacy ones for a subject. When only
-            # retrospective analysis supplied the explicit ones, the live legacy
-            # outcomes still decide notifications (the page does not show them).
-            for event_id, rank, *row in json.loads(conn.execute(LIVE_SUPERSEDED_EVENTS_SQL, marked).fetchone()[0]):
-                superseded.setdefault(event_id, []).append((rank, *row))
+            # A live explicit decision supersedes every legacy outcome for
+            # that subject in that event. Only a live legacy decision without
+            # one can require the fallback. SQL still checks for retrospective
+            # explicit decisions and resolves visibility ties.
+            legacy = {(event, subject) for event, subject, explicit, _ in live if not explicit}
+            explicit_live = {(event, subject) for event, subject, explicit, _ in live if explicit}
+            candidates = {event for event, _ in legacy - explicit_live}
+            if candidates:
+                params = {"events": json.dumps(sorted(candidates))}
+                rows = conn.execute(LIVE_SUPERSEDED_EVENTS_SQL, params).fetchone()[0]
+                for event_id, rank, *row in json.loads(rows):
+                    superseded.setdefault(event_id, []).append((rank, *row))
         old = {int(event_id): payload for event_id, payload in json.loads(conn.execute(
             "select json_group_object(event_id,payload_json) from scene_alert_decisions where event_id in " + ALERT_EVENTS,
             events).fetchone()[0]).items()}
