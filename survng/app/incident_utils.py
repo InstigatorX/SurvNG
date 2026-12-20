@@ -32,6 +32,12 @@ def display_confidence(item: dict[str, Any]) -> bool:
     return math.isfinite(score) and math.isfinite(threshold) and score >= threshold
 
 
+def semantic_event_object(item: object) -> bool:
+    """Whether the detection occupies a crop index in visual search."""
+    return (isinstance(item, dict) and bool(str(item.get("label") or "").strip())
+            and item.get("snapshot_visible") is not False)
+
+
 def incident_subject(item: dict[str, Any]) -> bool:
     """Whether a detection is what an incident is about rather than a bystander.
 

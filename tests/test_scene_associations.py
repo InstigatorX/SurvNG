@@ -1085,3 +1085,96 @@ def test_relink_claimed_by_an_unlisted_tracklet_too_is_not_followed(tmp_path):
         + [relinked(event, second, 40, track=8) for second in (15.5, 16.5)],
         lambda event: [tracked(event, second, 40, track=3) for second in (14, 14.5, 15)])
     assert not any(subject.get("appearance_joins") for subject in found)
+
+
+def test_finished_track_uses_only_its_camera_after_identity_connection(tmp_path):
+    from tests.scene_activity_helpers import record_person_motion
+    from tests.test_scene_history_extent import event as camera_event
+
+    store = EventStore(tmp_path)
+    gate = camera_event(store, at=BASE, camera="gate", observations=[tracked({"id": 1}, 0, 10)])
+    drive = camera_event(store, at=BASE + 20, camera="drive", observations=[tracked({"id": 2}, 20, 70)])
+    for event in (gate, drive):
+        record_person_motion(store, event["id"])
+        store.update_scene_identities(event["id"], [{"identity_id": 3, "status": "confirmed"}])
+    assert len(set(aliases(store).values())) == 1
+
+    # The new person on Gate happens to be at the same coordinates as
+    # the known person on Drive. Only Drive has a track there.
+    finish_tracking(store, gate, [], state="active")
+    store.record_scene_observations(gate["id"], [observation(20.2, "recorded:B", 72)])
+    before = aliases(store)
+    assert len(set(before.values())) == 2
+    finish_tracking(store, gate, [])
+    assert aliases(store) == before
+    assert len(subjects(store, gate)) == 2
+
+
+@pytest.mark.parametrize("barrier", ["sighting", "episode", "incoming"])
+def test_finished_track_respects_recording_barriers(tmp_path, barrier):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(5.8)])
+    gap = {"start_epoch": BASE + 5.85, "end_epoch": BASE + 5.95, "reason": "recording_unavailable"}
+    if barrier == "episode":
+        with store._connect() as conn:
+            conn.execute("update scene_episodes set coverage_json=json_set(coverage_json,'$.gaps',json(?))",
+                         (json.dumps([gap]),))
+    extra = {"association_after_epoch": gap["end_epoch"]} if barrier == "sighting" else {}
+    store.update_object_tracking(event["id"], {
+        "state": "complete",
+        "scene_observations": [tracked(event, t, **extra) for t in (6, 6.5, 7)],
+        "coverage_gaps": [gap] if barrier == "incoming" else [],
+    })
+    assert len(subjects(store, event)) == 2
+    assert len(set(aliases(store).values())) == 2
+
+
+def test_find_similar_uses_visible_crop_order_after_cover_promotion(tmp_path):
+    from survng.app.semantic_search import semantic_event_objects
+
+    store = EventStore(tmp_path)
+    first = observation(0, "recorded:A", 10, confidence=.8, track_id=1)
+    second = observation(0, "recorded:B", 70, track_id=2)
+    event = store.add_event("gate", "motion", created_at=datetime.fromtimestamp(BASE, timezone.utc).isoformat(),
+                            objects_json=json.dumps([first, {"status": "metadata"}, second]))
+    store.record_scene_observations(event["id"], [tracked(event, .5, 10, confidence=.95)])
+    store.promote_tracking_cover(event["id"], snapshot_path="snapshots/test.jpg", captured_at=BASE + 1,
+                                 frame_width=100, frame_height=100, tracked_objects=[second], cover_metrics={})
+    crops = semantic_event_objects(store.get(event["id"]))
+    assert [crop["track_id"] for crop in crops] == [2]
+    by_x = {s["observations"][0]["box"]["x1"]: s for s in subjects(store, event)}
+    assert by_x[10]["object_index"] is None
+    assert by_x[70]["object_index"] == 0
+
+
+def test_confirmed_label_protects_against_appearance_join(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [tracked({"id": 1}, 0)])
+    incident = store.scene_incident(event_id=event["id"])
+    store.correct_scene_incident(incident["id"], incident["revision"], {
+        "operation": "label", "object_id": incident["scene_objects"][0]["id"], "label": "person"})
+    store.record_scene_observations(event["id"], [relinked(event, 12, 70), relinked(event, 13, 70)])
+    assert len(subjects(store, event)) == 2
+
+
+def test_relabelled_live_subject_stays_visible_beside_main_track(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(0, "live:L", 10, source="live_fast_path", label="truck"),
+                        car(.5, "recorded:A", 22)])
+    incident = store.scene_incident(event_id=event["id"])
+    live = next(s for s in incident["scene_objects"] if s["label"] == "truck")
+    corrected = store.correct_scene_incident(incident["id"], incident["revision"], {
+        "operation": "label", "object_id": live["id"], "label": "car"})
+    assert len(corrected["scene_objects"]) == 2
+    assert corrected["covered_live_subjects"] == []
+
+
+def test_replaced_detection_slot_cannot_search_for_another_subject(tmp_path):
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion", created_at=datetime.fromtimestamp(BASE, timezone.utc).isoformat(),
+                            objects_json=json.dumps([observation(0, "recorded:A", 10)]))
+    store.replace_detected_objects(event["id"], json.dumps([observation(0, "recorded:B", 70)]),
+                                   expected_snapshot_path="")
+    by_x = {s["observations"][0]["box"]["x1"]: s for s in subjects(store, event)}
+    assert by_x[10]["object_index"] is None
+    assert by_x[70]["object_index"] == 0
