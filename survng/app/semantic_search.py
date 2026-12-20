@@ -26,7 +26,7 @@ import cv2
 
 from .config import SemanticSearchConfig
 from .event_store.incident_priority import LEVELS as PRIORITY_LEVELS
-from .incident_utils import event_snapshot_path
+from .incident_utils import event_snapshot_path, semantic_event_object
 from . import semantic_changes as changes
 from .semantic_attributes import (
     DEFAULT_PERSON_ATTRIBUTES,
@@ -267,12 +267,7 @@ def semantic_event_objects(event: dict[str, Any]) -> list[dict[str, Any]]:
             raw_objects = []
     if not isinstance(raw_objects, list):
         return []
-    return [
-        item for item in raw_objects
-        if isinstance(item, dict)
-        and str(item.get("label") or "").strip()
-        and item.get("snapshot_visible") is not False
-    ]
+    return [item for item in raw_objects if semantic_event_object(item)]
 
 
 def semantic_event_searchable(event: dict[str, Any]) -> bool:
