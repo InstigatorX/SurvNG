@@ -229,3 +229,7 @@
 @media (max-width: 900px) {
   .shadow-run-live, .shadow-run-pair-sides, .shadow-run-explained-columns { grid-template-columns: 1fr; }
 }
+
+.shadow-run-missed { border-top: 1px solid var(--border, rgba(127, 127, 127, 0.3)); padding-top: 8px; margin-top: 8px; }
+.shadow-run-missed-item { display: inline-block; margin-right: 10px; }
+.shadow-run-missed-looks { margin: 6px 0; padding-left: 18px; font-size: 0.85em; max-height: 220px; overflow-y: auto; }

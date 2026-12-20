@@ -6,6 +6,7 @@ import {
   at,
   buildLanes,
   closeText,
+  detectionText,
   dayAxis,
   durationText,
   factLine,
@@ -14,11 +15,13 @@ import {
   incidentLinks,
   liveIncidents,
   lookTick,
+  missedWindows,
   notificationPreview,
   overlayBoxes,
   ruleText,
   span,
   statusText,
+  triggerText,
 } from "../src/shadowRunView.mjs";
 
 const START = 1_800_000_000;
@@ -127,3 +130,26 @@ assert.deepEqual(overlayBoxes({ detections: [{ kind: "person", confidence: 0.81,
 assert.equal(overlayBoxes({ detections: [{ kind: "vehicle", confidence: 0.9, box: [0, 0, 1, 1], in_zone: true, at_spot: true }] })[0].tone, "spot");
 
 console.log("shadow run view tests passed");
+
+// Missed-pair panel: one window per camera, 30 s either side, merged per camera.
+{
+  const pair = { today: [
+    { id: "a", start: 100, end: 160, cameras: ["door", "drive"],
+      windows: [{ camera: "drive", start: 100, end: 130 }, { camera: "door", start: 120, end: 160 }] },
+    { id: "b", start: 200, end: 220, cameras: ["drive"] },
+  ] };
+  assert.deepEqual(missedWindows(pair), [
+    { camera: "drive", start: 70, end: 250, capped: false },
+    { camera: "door", start: 90, end: 190, capped: false },
+  ]);
+  const long = missedWindows({ today: [{ id: "c", start: 0, end: 3 * 3600, cameras: ["yard"] }] });
+  assert.equal(long[0].end - long[0].start, 7200);
+  assert.equal(long[0].capped, true);
+  assert.deepEqual(missedWindows({ today: [] }), []);
+  assert.equal(detectionText({ kind: "person", confidence: 0.3, at_spot: true, out_of_zone: true }),
+    "person 0.30 · at a staying spot · out of zone");
+  assert.equal(detectionText({ kind: "vehicle", confidence: 0.2 }), "vehicle 0.20 · below floor");
+  assert.match(detectionText({ kind: null, label: "chair", confidence: 0.9 }), /chair \(not a kind/);
+  assert.equal(triggerText({ source: "onvif:motion", absorbed: true }), "onvif:motion · absorbed (already looking)");
+  assert.equal(triggerText({ source: "sweep", absorbed: false }), "background sweep");
+}

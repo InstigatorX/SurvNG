@@ -285,3 +285,48 @@ export function todayIso(timeZone, now = new Date()) {
   const parts = new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit", ...(timeZone ? { timeZone } : {}) }).format(now);
   return parts;
 }
+
+/** The activity route's limit: one camera, at most two hours. */
+export const MISSED_MAX_S = 2 * 3600;
+
+/**
+ * For a pair only today's system has: one window per camera of its
+ * incidents, padded ``pad`` seconds either side, merged per camera and
+ * capped at the activity route's two hours.
+ */
+export function missedWindows(pair, pad = 30) {
+  const byCamera = new Map();
+  for (const side of pair?.today || []) {
+    const windows = side.windows?.length
+      ? side.windows
+      : (side.cameras || []).map((camera) => ({ camera, start: side.start, end: side.end }));
+    for (const window of windows) {
+      const start = Number(window.start) - pad;
+      const end = Math.max(Number(window.end), Number(window.start)) + pad;
+      if (!window.camera || !Number.isFinite(start) || !Number.isFinite(end)) continue;
+      const current = byCamera.get(window.camera);
+      byCamera.set(window.camera, current
+        ? { camera: window.camera, start: Math.min(current.start, start), end: Math.max(current.end, end) }
+        : { camera: window.camera, start, end });
+    }
+  }
+  return [...byCamera.values()]
+    .map((window) => ({ ...window, end: Math.min(window.end, window.start + MISSED_MAX_S),
+      capped: window.end - window.start > MISSED_MAX_S }))
+    .sort((a, b) => a.start - b.start || a.camera.localeCompare(b.camera));
+}
+
+/** One detection on a look, in words: kind, confidence, at spot, out of zone. */
+export function detectionText(det, floor = 0.25) {
+  const parts = [`${det.kind || `${det.label || "unknown"} (not a kind the shadow run counts)`} ${Number(det.confidence || 0).toFixed(2)}`];
+  if (Number(det.confidence || 0) < floor) parts.push("below floor");
+  if (det.at_spot) parts.push("at a staying spot");
+  if (det.out_of_zone) parts.push("out of zone");
+  return parts.join(" · ");
+}
+
+/** A trigger in words: its source and whether an open look window absorbed it. */
+export function triggerText(trigger) {
+  const source = trigger.source === "sweep" ? "background sweep" : String(trigger.source || "trigger");
+  return `${source}${trigger.absorbed ? " · absorbed (already looking)" : ""}`;
+}

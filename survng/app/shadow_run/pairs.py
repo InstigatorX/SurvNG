@@ -125,7 +125,8 @@ def pair_incidents(
             "start": min(s.start for s in everything),
             "end": max(s.end for s in everything),
             "cameras": sorted({c for s in everything for c in s.cameras}),
-            "today": [{"id": s.id, "start": s.start, "end": s.end, "cameras": s.cameras} for s in t_sides],
+            "today": [{"id": s.id, "start": s.start, "end": s.end, "cameras": s.cameras,
+                       "windows": [{"camera": c, "start": a, "end": b} for c, a, b in s.windows]} for s in t_sides],
             "shadow": [{"id": s.id, "start": s.start, "end": s.end, "cameras": s.cameras} for s in s_sides],
         })
     pairs.sort(key=lambda p: float(p["start"]))  # type: ignore[arg-type]

@@ -26,6 +26,9 @@ import {
   span,
   statusText,
   todayIso,
+  detectionText,
+  missedWindows,
+  triggerText,
 } from "../shadowRunView.mjs";
 import { pictureUrl, shadowCall, todayCards } from "./shadowRunApi.js";
 import { todayCardPicture, todayCardTitle } from "./todayCards.mjs";
@@ -303,6 +306,66 @@ function StretchExplained({ stretchId, timeZone, cameraNames = {} }) {
   );
 }
 
+function MissedActivity({ range, timeZone, cameraNames = {} }) {
+  const [state, setState] = useState({ loading: true });
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setState({ loading: true });
+    const query = new URLSearchParams({ start: String(range.start), end: String(range.end) });
+    shadowCall(`/api/shadow-run/cameras/${encodeURIComponent(range.camera)}/activity?${query}`, { signal: controller.signal })
+      .then((body) => setState({ body }))
+      .catch((error) => { if (!controller.signal.aborted) setState({ error: error.message }); });
+    return () => controller.abort();
+  }, [range.camera, range.start, range.end, attempt]);
+  const name = cameraNames[range.camera] || range.camera;
+  const heading = <h4>{name} · {clockText(range.start, timeZone)}–{clockText(range.end, timeZone)}</h4>;
+  if (state.loading) return <div className="shadow-run-missed">{heading}<p className="muted">Loading what the shadow run recorded…</p></div>;
+  if (state.error) {
+    return (
+      <div className="shadow-run-missed">{heading}
+        <Notice tone="bad">{state.error} <button type="button" className="nav-button" onClick={() => setAttempt((n) => n + 1)}><RefreshCw size={12} /> Try again</button></Notice>
+      </div>
+    );
+  }
+  const { triggers, gaps, sweeps, looks, reason, truncated, floor_confidence: floor } = state.body;
+  const nothing = !triggers.length && !gaps.length && !sweeps.length && !looks.length;
+  return (
+    <div className="shadow-run-missed">
+      {heading}
+      <p className="shadow-run-factline"><strong>Why no part opened:</strong> {reason.text}</p>
+      {range.capped || truncated ? <p className="muted">Only part of this window is shown (at most two hours and a bounded number of rows).</p> : null}
+      {nothing ? <p className="muted">The shadow run recorded nothing on this camera in this window.</p> : (
+        <ul className="shadow-run-reasons">
+          <li><strong>Triggers:</strong> {triggers.length ? triggers.map((trigger, index) => <span key={index} className="shadow-run-missed-item">{clockText(trigger.t, timeZone)} {triggerText(trigger)}</span>) : "none"}</li>
+          <li><strong>Gaps:</strong> {gaps.length ? gaps.map((gap, index) => <span key={index} className="shadow-run-missed-item">{clockText(gap.start, timeZone)}–{gap.end ? clockText(gap.end, timeZone) : "still open"} {gap.reason}</span>) : "none"}</li>
+          <li><strong>Sweeps:</strong> {sweeps.length ? sweeps.map((sweep, index) => <span key={index} className="shadow-run-missed-item">{clockText(sweep.t, timeZone)}</span>) : "none"}</li>
+        </ul>
+      )}
+      {looks.length ? (
+        <>
+          <div className="shadow-run-lookstrip" role="list" aria-label="Looks">
+            {looks.map((look, index) => {
+              const tick = lookTick(look);
+              return <span role="listitem" key={`${look.t}-${look.seq}-${index}`} className={`shadow-run-tick ${tick.tone}`}
+                title={`${clockText(look.t, timeZone)} · ${tick.role || look.outcome} · ${tick.label}`} />;
+            })}
+          </div>
+          <ol className="shadow-run-missed-looks">
+            {looks.filter((look) => look.detections.length || look.outcome !== "counted" || look.weak_refused).map((look, index) => (
+              <li key={`${look.t}-${look.seq}-${index}`}>
+                {clockText(look.t, timeZone)} · {look.role || look.outcome}{look.outcome !== "counted" ? ` (${look.outcome})` : ""}{look.weak_refused ? " · weak opening refused" : ""}
+                {look.detections.length ? `: ${look.detections.map((det) => detectionText(det, floor)).join("; ")}` : ""}
+              </li>
+            ))}
+          </ol>
+          <p className="muted">Looks with no detection are only in the strip above.</p>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 function PairExplained({ pair, cards, cardsState, timeZone, focusStretch, cameraNames }) {
   const [incidents, setIncidents] = useState({});
   const [errors, setErrors] = useState({});
@@ -338,7 +401,12 @@ function PairExplained({ pair, cards, cardsState, timeZone, focusStretch, camera
               </div>
             );
           })}
-          {!pair.shadow.length ? <p className="muted">No incident.</p> : null}
+          {!pair.shadow.length ? (
+            <>
+              <p className="muted">No incident. What the shadow run recorded on each camera, 30 s either side:</p>
+              {missedWindows(pair).map((range) => <MissedActivity key={`${range.camera}-${range.start}`} range={range} timeZone={timeZone} cameraNames={cameraNames} />)}
+            </>
+          ) : null}
         </div>
       </div>
     </section>

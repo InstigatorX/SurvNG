@@ -28,9 +28,16 @@ from pydantic import BaseModel, Field
 
 from ..image_cache import revalidated_image_response
 from ..manager_access import ManagerAccessCoordinator, manager_generation_lease
+from .missed import explain_missed
 from .pairs import pair_incidents
 from .pictures import KIND_RANK
 from .report import build_report, day_bounds, read_real_incidents, summary
+
+# The missed-pair panel's bounds: one camera, at most two hours, and at
+# most this many rows of each kind (the newest are dropped, and it says so).
+ACTIVITY_MAX_S = 2 * 3600.0
+ACTIVITY_MAX_LOOKS = 600
+ACTIVITY_MAX_ROWS = 200
 
 ALERTS_NOTE = "Today's system does not record when it sent an alert, so only would-be sounds are shown."
 
@@ -175,6 +182,35 @@ def cover_picture(pictures: list[dict[str, Any]], strong: float = 0.45, floor: f
 
     ranked = [p for p in pictures if p["available"] and rank(p) > (0, 0, 0.0)]
     return max(ranked, key=rank) if ranked else None
+
+
+def _activity_look(row: Any, settings: Any) -> dict[str, Any]:
+    raw = _loads(row["present_json"], {})
+    present = raw if isinstance(raw, dict) else {"kinds": raw}
+    spot_boxes = [box for box in present.get("spot_boxes") or () if isinstance(box, list) and len(box) == 4]
+
+    def at_spot(box: Any) -> bool:
+        if not isinstance(box, list) or len(box) != 4:
+            return False
+        return any(all(abs(float(a) - float(b)) < 0.002 for a, b in zip(box, spot)) for spot in spot_boxes)
+
+    detections = []
+    for det in _loads(row["detections_json"], []):
+        detections.append({
+            "label": det.get("label", ""),
+            "kind": settings.kind_of(det.get("label", "")),
+            "confidence": float(det.get("confidence") or 0.0),
+            "out_of_zone": not det.get("reporting", True),
+            "at_spot": at_spot(det.get("box")),
+        })
+    return {
+        "t": row["t"], "seq": row["seq"], "outcome": row["outcome"], "source": row["source"],
+        "role": row["role"], "crop": bool(row["crop"]),
+        "present": list(present.get("kinds") or []),
+        "at_spot": int(present.get("at_spot") or 0),
+        "weak_refused": bool(present.get("weak_refused")),
+        "detections": detections,
+    }
 
 
 def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
@@ -421,6 +457,63 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
             "stretches": stretches,
             "sounds": sounds,
             "pictures": pictures_for(store, [s["id"] for s in stretches]),
+        }
+
+    @router.get("/cameras/{camera}/activity")
+    def get_camera_activity(
+        camera: str,
+        start: float = Query(...),
+        end: float = Query(...),
+    ) -> dict[str, Any]:
+        """What the shadow run recorded on one camera between start and end.
+
+        For a pair only today's system has: its triggers, gaps, sweeps and
+        looks, and one line saying why no stretch opened.
+        """
+        if not end > start:
+            raise HTTPException(status_code=422, detail="end must be after start")
+        if end - start > ACTIVITY_MAX_S:
+            raise HTTPException(status_code=422, detail="At most two hours at a time")
+        active, _main_db, names = runtime()
+        store = active.store
+        settings = active.settings
+        look_rows = store.rows(
+            "select * from shadow_looks where camera=? and t >= ? and t <= ? order by t, seq limit ?",
+            (camera, start, end, ACTIVITY_MAX_LOOKS + 1),
+        )
+        trigger_rows = store.rows(
+            "select t, source, absorbed from shadow_triggers where camera=? and t >= ? and t <= ? order by t limit ?",
+            (camera, start, end, ACTIVITY_MAX_ROWS + 1),
+        )
+        sweep_rows = store.rows(
+            "select t from shadow_windows where camera=? and outcome='sweep' and t >= ? and t <= ? order by t limit ?",
+            (camera, start, end, ACTIVITY_MAX_ROWS + 1),
+        )
+        gap_rows = store.rows(
+            "select start_t, end_t, reason from shadow_gaps where camera=? and start_t <= ? "
+            "and coalesce(end_t, ?) >= ? order by start_t limit ?",
+            (camera, end, time.time(), start, ACTIVITY_MAX_ROWS + 1),
+        )
+        looks = [_activity_look(row, settings) for row in look_rows[:ACTIVITY_MAX_LOOKS]]
+        triggers = [{"t": row["t"], "source": row["source"], "absorbed": bool(row["absorbed"])}
+                    for row in trigger_rows[:ACTIVITY_MAX_ROWS]]
+        sweeps = [{"t": row["t"]} for row in sweep_rows[:ACTIVITY_MAX_ROWS]]
+        gaps = [{"start": row["start_t"], "end": row["end_t"], "reason": row["reason"]}
+                for row in gap_rows[:ACTIVITY_MAX_ROWS]]
+        return {
+            "camera": camera,
+            "camera_name": names.get(camera, camera),
+            "start": start,
+            "end": end,
+            "floor_confidence": settings.floor_confidence,
+            "strong_confidence": settings.strong_confidence,
+            "triggers": triggers,
+            "gaps": gaps,
+            "sweeps": sweeps,
+            "looks": looks,
+            "truncated": (len(look_rows) > ACTIVITY_MAX_LOOKS or len(trigger_rows) > ACTIVITY_MAX_ROWS
+                          or len(sweep_rows) > ACTIVITY_MAX_ROWS or len(gap_rows) > ACTIVITY_MAX_ROWS),
+            "reason": explain_missed(triggers, gaps, sweeps, looks, settings),
         }
 
     @router.get("/pictures/{picture_id}")

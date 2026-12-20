@@ -25,6 +25,8 @@ from survng.app.security import (
     issue_csrf_token,
     required_api_scope,
 )
+from survng.app.shadow_run import routes as shadow_routes
+from survng.app.shadow_run.missed import explain_missed
 from survng.app.shadow_run.pairs import pair_incidents
 from survng.app.shadow_run.replay import replay_into_store
 from survng.app.shadow_run.routes import ShadowRunRouteDependencies, create_shadow_run_router
@@ -84,7 +86,8 @@ def _client(seeded, *, enabled=True, running=True):
 
 
 ROUTES = ("/api/shadow-run/day", "/api/shadow-run/pairs", "/api/shadow-run/live",
-          "/api/shadow-run/pictures/1", "/api/shadow-run/stretches/x", "/api/shadow-run/incidents/x")
+          "/api/shadow-run/pictures/1", "/api/shadow-run/stretches/x", "/api/shadow-run/incidents/x",
+          "/api/shadow-run/cameras/x/activity?start=1&end=2")
 
 
 def test_every_route_is_404_while_the_flag_is_off(seeded):
@@ -168,6 +171,10 @@ def test_pairs_classes(seeded):
     # The chain's last part closed, so the incident is not "still going".
     assert merged["shadow"][0]["card"]["status"] == "" and merged["shadow"][0]["card"]["end"] is not None
     assert body["thresholds"]["pair_duration_ratio"] == 2.0
+    # Each of today's sides carries its per-camera windows, for the missed-pair panel.
+    only_today = next(p for p in body["pairs"] if p["class"] == "only_today")
+    windows = only_today["today"][0]["windows"]
+    assert windows and {w["camera"] for w in windows} == set(only_today["today"][0]["cameras"])
 
 
 def test_cover_ignores_faint_and_parked_boxes():
@@ -393,3 +400,76 @@ def test_todays_cards_search_returns_incidents_with_detected_objects(tmp_path):
     assert with_object["representative_event_id"] and "person" in with_object["labels"]
     default = client.get("/api/incidents/search", params={k: v for k, v in page.items() if k != "event_type"}).json()
     assert {item["camera_id"] for item in default["items"]} == {"downstairs"}  # why event_type=all is needed
+
+
+# ------------------------------------------------------ missed-pair panel
+def _activity(client, camera, start, end):
+    return client.get(f"/api/shadow-run/cameras/{camera}/activity", params={"start": start, "end": end})
+
+
+def test_activity_when_nothing_reached_the_shadow_run(seeded):
+    client, _ = _client(seeded)
+    t = FIXTURE._at(DAY, 8, 0)
+    body = _activity(client, "front_door", t - 30, t + 60).json()
+    assert body["triggers"] == body["looks"] == body["gaps"] == body["sweeps"] == []
+    assert body["reason"]["code"] == "no_input" and body["camera_name"] == "Front door"
+
+
+def test_activity_during_a_could_not_look_gap(seeded):
+    client, _ = _client(seeded)
+    t = FIXTURE._at(DAY, 3, 11)
+    body = _activity(client, "garage", t - 30, t + 60).json()
+    assert body["gaps"] and body["gaps"][0]["reason"] == "camera feed stalled"
+    assert body["reason"]["code"] == "could_not_look" and "camera feed stalled" in body["reason"]["text"]
+
+
+def test_activity_when_looks_saw_nothing(seeded):
+    client, _ = _client(seeded)
+    t = FIXTURE._at(DAY, 4, 5)
+    body = _activity(client, "side_gate", t - 30, t + 40).json()
+    assert body["triggers"][0] == {"t": t, "source": "onvif:motion", "absorbed": False}
+    assert body["looks"] and all(look["detections"] == [] for look in body["looks"])
+    assert body["reason"]["code"] == "nothing_seen" and "0.25" in body["reason"]["text"]
+
+
+def test_activity_lists_detections_with_kind_zone_and_spot(seeded):
+    client, _ = _client(seeded)
+    t = FIXTURE._at(DAY, 22, 30)  # the parked car seen again
+    body = _activity(client, "driveway", t - 30, t + 30).json()
+    detections = [det for look in body["looks"] for det in look["detections"]]
+    assert detections and {det["kind"] for det in detections} == {"vehicle"}
+    assert all(det["out_of_zone"] is False for det in detections)
+    assert any(det["at_spot"] for det in detections)
+    assert {look["role"] for look in body["looks"]} <= {"window", "skipped", "paused", "open", "keep", "close", ""}
+
+
+def test_activity_is_bounded(seeded, monkeypatch):
+    client, _ = _client(seeded)
+    assert _activity(client, "driveway", 10, 5).status_code == 422
+    assert _activity(client, "driveway", 0, 3 * 3600).status_code == 422
+    monkeypatch.setattr(shadow_routes, "ACTIVITY_MAX_LOOKS", 3)
+    t = FIXTURE._at(DAY, 13, 0)
+    body = _activity(client, "back_yard", t, t + 600).json()
+    assert len(body["looks"]) == 3 and body["truncated"] is True
+
+
+def _det(kind="person", confidence=0.6, out_of_zone=False, at_spot=False):
+    return {"kind": kind, "confidence": confidence, "out_of_zone": out_of_zone, "at_spot": at_spot}
+
+
+def _seen(*dets, refused=False):
+    return {"outcome": "counted", "detections": list(dets), "weak_refused": refused}
+
+
+@pytest.mark.parametrize("triggers, gaps, sweeps, looks, code", [
+    ([], [], [], [], "no_input"),
+    ([], [{"reason": "camera feed stalled"}], [], [], "could_not_look"),
+    ([{"t": 1}], [], [], [{"outcome": "shed", "detections": []}], "could_not_look"),
+    ([{"t": 1}], [], [], [_seen(_det(confidence=0.2)), _seen(_det(out_of_zone=True)), _seen(_det(kind=None))],
+     "nothing_seen"),
+    ([{"t": 1}], [], [], [_seen(_det(confidence=0.3), refused=True)], "weak_refused"),
+    ([], [], [{"t": 1}], [_seen(_det(at_spot=True), _det(confidence=0.1))], "at_spot"),
+    ([{"t": 1}], [], [], [_seen(_det(at_spot=True)), _seen(_det())], "rules_not_met"),
+])
+def test_why_no_stretch_opened(triggers, gaps, sweeps, looks, code):
+    assert explain_missed(triggers, gaps, sweeps, looks, ShadowSettings())["code"] == code

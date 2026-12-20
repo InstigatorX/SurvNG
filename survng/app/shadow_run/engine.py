@@ -283,6 +283,8 @@ class ShadowEngine:
         self._role_stretch: str | None = None
         self._role_present: set[str] = set()
         self._role_at_spot = 0
+        self._role_spot_boxes: list[list[float]] = []
+        self._role_refused = False
 
     # ------------------------------------------------------------------ api
     def camera(self, camera: str) -> CameraState:
@@ -398,8 +400,14 @@ class ShadowEngine:
         record["role"] = self._role
         record["present"] = sorted(self._role_present)
         record["at_spot"] = self._role_at_spot
+        # This look would have opened under a weak rule but its faint box was
+        # at a never-strong place (for the comparison page's explanation).
+        record["weak_refused"] = self._role_refused
+        record["spot_boxes"] = self._role_spot_boxes
         self._role_present = set()
         self._role_at_spot = 0
+        self._role_spot_boxes = []
+        self._role_refused = False
         self.records.append(record)
         return outcome
 
@@ -563,6 +571,7 @@ class ShadowEngine:
         while cam.history and look.t - cam.history[0].t > HISTORY_S:
             cam.history.popleft()
         self._role_at_spot = sum(1 for det in summary.frame_dets if det["at_spot"])
+        self._role_spot_boxes = [det["box"] for det in summary.frame_dets if det["at_spot"]]
         # Bound the frames held: keep them for the last picture_frame_memory_s
         # (enough for a Before at least 2 s ahead of the open window), and
         # never more than picture_frame_memory looks.
@@ -667,6 +676,7 @@ class ShadowEngine:
 
     def _count_refusal(self, cam: CameraState) -> None:
         """A weak opening refused at a never-strong place: once per look window."""
+        self._role_refused = True
         if cam.window is not None:
             if cam.window.refused:
                 return

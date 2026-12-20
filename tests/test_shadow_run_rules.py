@@ -856,6 +856,28 @@ def _bush_windows(feed, t, windows=12):
     return t
 
 
+def test_the_look_that_refused_a_weak_opening_says_so():
+    # The comparison page explains a missed pair from look rows; the refusal
+    # must be on the look that made it, not only in a day counter.
+    feed = Feed()
+    _bush_windows(feed, T0, windows=1)
+    looks = feed.records("look")
+    refused = [look for look in looks if look["weak_refused"]]
+    assert refused and all(look["camera"] == "gate" for look in refused)
+    assert len(refused) < len(looks)
+
+
+def test_a_look_records_which_boxes_were_at_a_staying_spot():
+    feed = Feed()
+    t = T0
+    _bush_windows(feed, t, windows=12)  # the bush becomes scenery
+    last = feed.records("look")[-1]
+    if last["at_spot"]:
+        assert len(last["spot_boxes"]) == last["at_spot"]
+        assert all(len(box) == 4 for box in last["spot_boxes"])
+    assert any(look["spot_boxes"] for look in feed.records("look"))
+
+
 def test_a_faint_box_standing_still_opens_nothing_from_the_very_first_window():
     feed = Feed()
     t = _bush_windows(feed, T0, windows=1)
