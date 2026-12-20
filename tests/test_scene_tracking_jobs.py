@@ -1285,6 +1285,9 @@ def test_tracking_batch_preserves_refused_recording_and_its_retry(tmp_path):
     store.update_object_tracking(event["id"], payload)
     assert all(store.scene_sample(f"frame-{i}")["observations"][0]["recording_path"] ==
                clip.relative_to(tmp_path).as_posix() for i in range(4))
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from scene_observations where recording_path=?",
+                            (clip.relative_to(tmp_path).as_posix(),)).fetchone()[0] == 4
 
 
 def test_fresh_tracking_frames_still_require_camera_id(tmp_path):
@@ -1308,3 +1311,79 @@ def test_tracking_source_in_two_episodes_survives_duplicates_and_replay(tmp_path
             "from scene_observations o join acquired_sample_observations a on a.observation_id=o.source_observation_id "
             "where a.sample_id like 'frame-%' group by o.source_observation_id").fetchall()
         assert len(rows) == 3 and all(tuple(row[1:]) == (2, 2) for row in rows)
+
+
+def test_replayed_tracking_projection_batches_existing_samples_and_sightings(tmp_path):
+    # Count Python database calls. A single executemany can still write many zones.
+    calls = []
+    for count in (4, 40):
+        store = EventStore(tmp_path / str(count))
+        event = create_event(store, 1000)
+        payload = _tracking_frames(count, zones=["gate", "gate"])
+        store.update_object_tracking(event["id"], payload)
+        connect = store._connect
+        sql = []
+
+        def measured():
+            conn = connect()
+            for method in ("execute", "executemany"):
+                original = getattr(conn, method)
+
+                def record(statement, *args, _original=original):
+                    if any(table in statement.lower() for table in (
+                            "scene_observation", "scene_track_aliases", "scene_facet_zones",
+                            "acquired_sample", "acquired_observation", "scene_activity_measurements")):
+                        sql.append(statement)
+                    return _original(statement, *args)
+
+                setattr(conn, method, record)
+            return conn
+
+        store._connect = measured
+        store.update_object_tracking(event["id"], payload)
+        calls.append(len(sql))
+        with connect() as conn:
+            assert conn.execute("select count(*) from scene_observation_zones where zone='gate'").fetchone()[0] == count
+    assert 0 < calls[0] == calls[1], calls
+
+
+def test_tracking_replay_keeps_new_policy_and_zone_evidence(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    payload = _tracking_frames(5, zones=["gate"])
+    store.update_object_tracking(event["id"], payload)
+    payload["scene_observations"][1].update(alert_eligible=False, zones=["side"])
+    for _ in range(2):
+        store.update_object_tracking(event["id"], payload)
+    with store._connect() as conn:
+        obs, = conn.execute("select observation_id from acquired_sample_observations where sample_id='frame-1'").fetchone()
+        assert {r[0] for r in conn.execute(
+            "select zone from scene_observation_zones where observation_id=?", (obs,))} == {"gate", "side"}
+        assert sorted(json.loads(r[0])["eligible"] for r in conn.execute(
+            "select payload_json from scene_observation_decisions where observation_id=?", (obs,))) == [False, True]
+        assert not conn.execute("pragma foreign_key_check").fetchall()
+
+
+def test_replay_sees_recording_repaired_by_previous_sample(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    clip = tmp_path / "recordings" / ("20260105-000000.000000+0000-" + "b"*32 + "-000000001.mp4")
+    clip.parent.mkdir()
+    clip.write_bytes(b"recorded")
+    payload = _tracking_frames(2, recording_path=str(clip))
+    # Two captures reference the same timestamped observation. The first
+    # replay heals its recording link while the second is already prefetched.
+    payload["scene_observations"].pop()
+    with store._recordings.locks.exclusive([str(clip)]):
+        for frame in payload["scene_samples"]:
+            store.acquire_scene_sample(sample_id=frame["id"], camera_id="gate", source="recorded_main",
+                                       captured_epoch=frame["captured_epoch"], status="complete",
+                                       observations=payload["scene_observations"])
+    before = [store.scene_sample(frame["id"]) for frame in payload["scene_samples"]]
+    assert before[0]["observation_ids"] == before[1]["observation_ids"]
+    assert not before[0]["observations"][0]["recording_path"]
+    with store._recording_write("", payload) as conn:
+        conn.execute("begin immediate")
+        samples = store._acquire_event_samples(conn, event, [{"status": "object_tracking", "object_tracking": payload}])
+    assert len(samples) == 2
+    assert [s["observations"][0]["recording_path"] for s in samples] == [clip.relative_to(tmp_path).as_posix()] * 2

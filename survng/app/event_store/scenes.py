@@ -1154,37 +1154,20 @@ class EventStoreSceneMixin:
         for label in labels:
             self._note_scene_label(conn, label)
 
-    def _note_scene_zones(self, conn, item):
-        zones = item.get("zones") if isinstance(item, dict) else None
-        if not isinstance(zones, list):
-            return
-        conn.executemany(
-            "insert or ignore into scene_facet_zones(value) values(?)",
-            [(str(zone),) for zone in zones if isinstance(zone, str) and zone],
-        )
-
-    def _record_observation_zones(self, conn, observation_id, episode_id, item):
-        """Copy zone names so later card reads do not parse the observation document."""
-        zones = item.get("zones") if isinstance(item, dict) else None
-        if not isinstance(zones, list) or not observation_id or not episode_id:
-            return
-        displayable = 1 if _display_confidence(item) else 0
-        rows = []
-        seen: set[str] = set()
-        for zone in zones:
-            if not isinstance(zone, str) or not zone or zone in seen:
-                continue
-            seen.add(zone)
-            rows.append((observation_id, episode_id, zone, displayable))
-        if not rows:
-            return
-        conn.executemany(
-            "insert into scene_observation_zones(observation_id,episode_id,zone,displayable) "
-            "values(?,?,?,?) on conflict(observation_id,zone) do update set "
-            "displayable=max(scene_observation_zones.displayable,excluded.displayable)",
-            rows,
-        )
-
+    @staticmethod
+    def _store_projection_zones(conn, episode_id, facets, zones):
+        # Zone membership is only consumed after projection. Multiple passes
+        # over a sighting can promote its displayability, never demote it.
+        if facets:
+            conn.executemany("insert or ignore into scene_facet_zones(value) values(?)",
+                             [(zone,) for zone in facets])
+        if zones:
+            conn.executemany(
+                "insert into scene_observation_zones(observation_id,episode_id,zone,displayable) "
+                "values(?,?,?,?) on conflict(observation_id,zone) do update set "
+                "displayable=excluded.displayable where excluded.displayable>scene_observation_zones.displayable",
+                [(obs, episode_id, zone, visible) for (obs, zone), visible in zones.items()],
+            )
 
     def _scene_resolve(self, conn, incident_id):
         seen = set()
@@ -1920,7 +1903,8 @@ class EventStoreSceneMixin:
             else:
                 seen[row["source_id"]]=object_id
 
-    def _scene_record_decision(self, conn, observation_id, item, *, legacy=False, retrospective=False):
+    def _scene_record_decision(self, conn, observation_id, item, *, legacy=False, retrospective=False,
+                               known_decisions=()):
         """Append policy interpretation without rewriting acquired evidence.
 
         ``retrospective``: the decision comes from analysis requested after the
@@ -1937,6 +1921,8 @@ class EventStoreSceneMixin:
         payload = _json(decision)
         source = "explicit" if explicit else "legacy"
         decision_id = hashlib.sha256(_json([observation_id, source, decision]).encode()).hexdigest()
+        if decision_id in known_decisions:
+            return False
         inserted = bool(conn.execute("insert or ignore into scene_observation_decisions values(?,?,?,?)",
                                      (decision_id, observation_id, source, payload)).rowcount)
         if inserted and (retrospective or self._scene_regrouping_pinned(conn, observation_id, source, payload)):
@@ -2252,8 +2238,8 @@ class EventStoreSceneMixin:
         settling = []
         late_sighting = False
 
-        # Source ownership is stable for a projection. A join can change a
-        # subject while the loop runs, so keep reading mutable rows on hits.
+        # Source ownership and recorded decisions are stable for a projection.
+        # A subject join can change aliases, invalidating the replay shortcut.
         sources = {}
         for captured, _, item in frames:
             try:
@@ -2261,10 +2247,33 @@ class EventStoreSceneMixin:
             except (ValueError, TypeError):
                 # Preserve validation in the candidate loop for malformed boxes.
                 continue
-        owners = json.loads(conn.execute(
-            "select json_group_object(o.id,o.episode_id) from json_each(?) k "
-            "cross join scene_observations o on o.id=k.value",
-            (_json(list(set(sources.values()))),)).fetchone()[0]) if sources else {}
+        owners = {}
+        replays = {}
+        if sources:
+            rows = conn.execute(
+                "select o.id,o.episode_id,o.snapshot_path!='',o.recording_path!='',a.track_key,"
+                "(select json_group_array(d.id) from scene_observation_decisions d where d.observation_id=o.id) "
+                "from json_each(?) k cross join scene_observations o on o.id=k.value "
+                "left join scene_track_aliases a on a.episode_id=o.episode_id and a.track_key=o.track_key "
+                "and a.object_id=o.object_id", (_json(list(set(sources.values()))),))
+            for source, owner, snapshot, recording, alias, decisions in rows:
+                owners[source] = owner
+                if owner == episode_id and (recording or not getattr(conn, "recording_verdicts", None)):
+                    replays[source] = (snapshot, alias, json.loads(decisions))
+
+        facets, zones = set(), {}
+
+        def note_zones(observation_id, item, *, fresh=False):
+            names = item.get("zones")
+            if not isinstance(names, list) or not names:
+                return
+            visible = int(bool(_display_confidence(item)))
+            for zone in names:
+                if isinstance(zone, str) and zone:
+                    if fresh:
+                        facets.add(zone)
+                    key = (observation_id, zone)
+                    zones[key] = max(visible, zones.get(key, 0))
 
         def identify(item, captured):
             source = sources.get(id(item)) or observation_identity(camera_id, captured, item)
@@ -2371,6 +2380,18 @@ class EventStoreSceneMixin:
             item["source_observation_id"] = source_observation_id
             if index is not None:
                 cover_observations[index] = observation_id
+            # A matching alias needs no reassignment. Missing media, changed
+            # keys and cross-episode copies still take the full path below.
+            replay = replays.get(observation_id)
+            if replay is not None:
+                has_snapshot, alias, decisions = replay
+                offered = item.get("snapshot_path") or (
+                    index is not None and item.get("snapshot_visible") is not False and row.get("snapshot_path"))
+                if (not association_key or alias == association_key) and (has_snapshot or not offered):
+                    note_zones(observation_id, item)
+                    changed = self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
+                                                          retrospective=retrospective, known_decisions=decisions) or changed
+                    continue
             existing = None
             if source_observation_id in owners or observation_id in stored:
                 existing = conn.execute(
@@ -2380,12 +2401,13 @@ class EventStoreSceneMixin:
             if existing:
                 if getattr(conn, "recording_verdicts", None) and self._recordings.retry(conn, "scene_id", observation_id):
                     changed = True
-                self._record_observation_zones(conn, observation_id, episode_id, item)
+                note_zones(observation_id, item)
                 changed = self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
                                                       retrospective=retrospective) or changed
                 if association_key:
                     prior_track=conn.execute("select object_id from scene_track_aliases where episode_id=? and track_key=?",(episode_id,association_key)).fetchone()
                     if prior_track and prior_track[0]!=existing["object_id"]:
+                        replays.clear()
                         changed=self._scene_join_subjects(conn,existing["object_id"],prior_track[0]) or changed
                     if (prior_track and prior_track[0] != existing["object_id"]) or (
                             not prior_track and not (existing["association_locked"] or existing["label_override"])):
@@ -2422,6 +2444,8 @@ class EventStoreSceneMixin:
                 shared_ids.discard(previous["object_id"])
             if len(shared_ids)==1:
                 retained=next(iter(shared_ids))
+                if previous is not None:
+                    replays.clear()
                 if (self._scene_join_subjects(conn,retained,previous["object_id"]) if previous is not None
                         else not self._scene_assignment_refusal(conn, retained, item, captured, camera_id,
                                                                 association_key, judged)):
@@ -2463,8 +2487,7 @@ class EventStoreSceneMixin:
                          (observation_id,event_id,episode_id,object_id,camera_id,captured,track_key,index,_json(item),snapshot,"" if reason else recording,source_observation_id))
             if reason:
                 self._recordings.record_issue(conn, "scene_id", observation_id, recording, reason)
-            self._note_scene_zones(conn, item)
-            self._record_observation_zones(conn, observation_id, episode_id, item)
+            note_zones(observation_id, item, fresh=True)
             self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
                                         retrospective=retrospective)
             changed = True
@@ -2474,6 +2497,7 @@ class EventStoreSceneMixin:
             settling.append(object_id)
             if claim_since is not None:
                 claims.append((observation_id, claim_since))
+        self._store_projection_zones(conn, episode_id, facets, zones)
         # An untracked main sighting stored after tracking finished: the
         # episode is repaired again (no sooner than 10 s after the last try).
         if late_sighting:
