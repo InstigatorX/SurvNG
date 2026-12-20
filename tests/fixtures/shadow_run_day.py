@@ -4,7 +4,8 @@
 
 - 10:42 a two-camera delivery (Driveway vehicle, then Front door person)
 - 13:00-14:00 a garden afternoon (Back yard person, moving about)
-- 17:55 a car that comes home and parks (Driveway), then a quiet trigger later
+- 17:55 a car that comes home and parks while the driver walks around it for
+  about five minutes (Driveway), then a quiet trigger later sees it parked
 - 02:14 a single-frame false detection (Side gate)
 - 03:10-03:14 a could-not-look gap (Garage)
 - 04:05 movement with nothing recognised (Side gate)
@@ -28,6 +29,16 @@ from datetime import date, datetime
 from pathlib import Path
 
 CAR = [0.10, 0.50, 0.40, 0.85]
+
+
+def _slide(box, dx):
+    return [box[0] + dx, box[1], box[2] + dx, box[3]]
+
+
+def _pace(box, t, speed=0.1, span=0.3):
+    """Walking or manoeuvring about (the shadow run counts activity, not presence)."""
+    phase = (t * speed) % (2 * span)
+    return _slide(box, phase if phase <= span else 2 * span - phase)
 PERSON = [0.55, 0.25, 0.63, 0.80]
 
 
@@ -95,22 +106,24 @@ def inputs(day: date) -> list[dict]:
 
     # 10:42 delivery: a van on the driveway, the driver at the front door.
     t0 = _at(day, 10, 42)
-    van = ("truck", 0.88, [0.50, 0.40, 0.95, 0.90], "Driveway")
+    van_box = [0.30, 0.40, 0.75, 0.90]
+    van = ("truck", 0.88, van_box, "Driveway")
     b.window("driveway", t0, van)
     b.trigger("front_door", t0 + 20)
     b.look("front_door", t0 + 18, source="ring")
-    door_person = ("person", 0.86, PERSON, "Porch")
+    def door_person(t):  # the driver walks up, waits about, leaves
+        return ("person", 0.86, _pace(PERSON, t, speed=0.05, span=0.2), "Porch")
     looks = sorted(
         [("driveway", t) for t in [t0 + 2 + 2 * i for i in range(80)]]
         + [("front_door", t) for t in [t0 + 20 + 2 * i for i in range(50)]],
         key=lambda item: item[1],
     )
     for camera, t in looks:
-        if camera == "driveway":
-            dets = (van,) if t < t0 + 110 else ()
+        if camera == "driveway":  # the van manoeuvres on the drive, then leaves
+            dets = (("truck", 0.88, _pace(van_box, t, speed=0.05, span=0.2), "Driveway"),) if t < t0 + 110 else ()
             b.look(camera, t, *dets)
         else:
-            dets = (door_person,) if t < t0 + 70 else ()
+            dets = (door_person(t),) if t < t0 + 70 else ()
             b.look(camera, t, *dets)
     b.records.append({"type": "tick", "t": t0 + 200})
 
@@ -126,8 +139,14 @@ def inputs(day: date) -> list[dict]:
     # 17:55 the car comes home and parks; a later trigger sees it standing.
     t0 = _at(day, 17, 55)
     car = ("car", 0.9, CAR, "Driveway")
-    b.window("driveway", t0, car)
-    end = b.watch("driveway", t0 + 2, t0 + 300, lambda t: (car,) + ((("person", 0.7, PERSON, "Driveway"),) if t0 + 20 < t < t0 + 50 else ()))
+    b.trigger("driveway", t0)
+    b.look("driveway", t0 - 2, source="ring")
+    b.look("driveway", t0 - 1, source="ring")
+    for i, offset in enumerate((0.0, 0.5, 1.0, 1.5, 2.0)):  # pulling in
+        b.look("driveway", t0 + offset, ("car", 0.9, _slide(CAR, 0.05 * (4 - i)), "Driveway"))
+    end = b.watch("driveway", t0 + 3, t0 + 300,
+                  lambda t: (car,) + ((("person", 0.7, _pace(PERSON, t, speed=0.05, span=0.25), "Driveway"),)
+                                      if t0 + 20 < t < t0 + 290 else ()))
     end = b.watch("driveway", end, end + 60, lambda t: (car,))
     b.records.append({"type": "tick", "t": end + 30})
     t1 = _at(day, 22, 30)

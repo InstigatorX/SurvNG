@@ -45,13 +45,26 @@ def person(conf=0.8, box=PERSON):
     return ("person", conf, box, "Driveway")
 
 
+def shifted(box, dx):
+    return (box[0] + dx, box[1], box[2] + dx, box[3])
+
+
+def walk(box, t, speed=0.1, span=0.3):
+    """Pacing left and right (activity, not presence): the stretch stays open."""
+    phase = (t * speed) % (2 * span)
+    return shifted(box, phase if phase <= span else 2 * span - phase)
+
+
+STEP = 0.12  # 0.27 heights for PERSON, 0.4 for CAR
+
+
 def test_first_before_and_after_are_the_frames_the_looks_judged():
     feed = Feed()
     feed.engine.trigger("drive", T0)
     feed.look("drive", T0 - 2)
     feed.look("drive", T0 - 1)
     feed.look("drive", T0, person())
-    feed.look("drive", T0 + 0.5, person())
+    feed.look("drive", T0 + 0.5, person(box=shifted(PERSON, STEP)))
     t = T0 + 1
     while feed.engine.stretch_open("drive") is not None:
         feed.look("drive", t)
@@ -71,11 +84,11 @@ def test_first_before_and_after_are_the_frames_the_looks_judged():
 def test_car_then_person_stepping_out_the_person_ranks_first():
     feed = Feed()
     t = T0
-    while t < T0 + 4:
-        feed.look("drive", t, car(0.95))
+    while t < T0 + 4:  # the car pulls in
+        feed.look("drive", t, ("car", 0.95, shifted(CAR, 0.06 * (4 - (t - T0))), "Driveway"))
         t += 1
-    while t < T0 + 12:  # the driver steps out; the car is still there and scores higher
-        feed.look("drive", t, car(0.95), person(0.5))
+    while t < T0 + 14:  # the driver steps out; the car is still there and scores higher
+        feed.look("drive", t, car(0.95), person(0.5, box=walk(PERSON, t)))
         t += 1
     stretch = feed.engine.stretch_open("drive")
     middles = [r for r in feed.pictures(stretch.id) if r["slot"] == "middle"]
@@ -88,19 +101,25 @@ def test_car_then_person_stepping_out_the_person_ranks_first():
 def test_count_rise_with_no_free_slot_overwrites_a_time_window_pick():
     feed = Feed()
     t = T0
-    one = (person(box=PERSON),)
-    two = one + (person(box=(0.1, 0.2, 0.18, 0.7)),)
-    three = two + (person(box=(0.7, 0.2, 0.78, 0.7)),)
+    def one(t):  # everyone walks about
+        return (person(box=walk(PERSON, t)),)
+
+    def two(t):
+        return one(t) + (person(box=walk((0.0, 0.2, 0.08, 0.7), t)),)
+
+    def three(t):
+        return two(t) + (person(box=walk((0.62, 0.2, 0.70, 0.7), t)),)
+
     while t <= T0 + 250:
-        feed.look("yard", t, *one)
+        feed.look("yard", t, *one(t))
         t += 2
     stretch = feed.engine.stretch_open("yard")
     middles = [r for r in feed.pictures(stretch.id) if r["slot"] == "middle"]
     assert [r["reason"] for r in middles] == ["sound", "10 s", "60 s"]  # the 240 s window found no slot
-    feed.look("yard", t, *two)  # count rise: reserves the best frame of the next 3 s
-    feed.look("yard", t + 1, *three)  # another rise
-    feed.look("yard", t + 2, *three)
-    feed.look("yard", t + 5, *three)
+    feed.look("yard", t, *two(t))  # count rise: reserves the best frame of the next 3 s
+    feed.look("yard", t + 1, *three(t + 1))  # another rise
+    feed.look("yard", t + 2, *three(t + 2))
+    feed.look("yard", t + 5, *three(t + 5))
     feed.engine.tick(t + 8)
     replaced = [r for r in feed.pictures(stretch.id) if r["slot"] == "middle" and r["replace"]]
     assert replaced and replaced[0]["key"] == "middle-3" and replaced[0]["reason"].startswith("count rise")
@@ -111,7 +130,7 @@ def test_stretch_ending_at_the_ten_minute_bound():
     feed = Feed()
     t = T0
     while t < T0 + 605:
-        feed.look("yard", t, person())
+        feed.look("yard", t, person(box=walk(PERSON, t)))
         t += 2
     kept = feed.final()
     first_stretch = next(r["stretch_id"] for r in feed.pictures())
@@ -126,7 +145,7 @@ def test_every_picture_keeps_its_frame_even_after_memory_moves_on():
     feed = Feed()
     t = T0
     while t < T0 + 120:  # far more looks than the frame memory holds
-        feed.look("yard", t, person())
+        feed.look("yard", t, person(box=walk(PERSON, t)))
         t += 1
     while feed.engine.stretch_open("yard") is not None:
         feed.look("yard", t)
@@ -172,13 +191,13 @@ def test_follow_on_first_waits_for_a_look_with_a_subject():
     feed = Feed()
     t = T0
     while t < T0 + 601:  # opened at T0+2, so the bound falls at T0+602
-        feed.look("yard", t, person())
+        feed.look("yard", t, person(box=walk(PERSON, t)))
         t += 2
     feed.engine.tick(T0 + 602.1)
     follow = feed.engine.stretch_open("yard")
     assert follow.follow_on
     feed.look("yard", T0 + 602.5)  # empty look right after the hand-over
-    feed.look("yard", T0 + 604, person())
+    feed.look("yard", T0 + 604, person(box=walk(PERSON, T0 + 604)))
     first = [r for r in feed.pictures(follow.id) if r["slot"] == "first"]
     assert len(first) == 1 and first[0]["t"] == T0 + 604
     assert first[0]["detections"][0]["kind"] == "person"
@@ -193,7 +212,7 @@ def test_before_keeps_its_frame_at_a_high_look_rate():
     # (A clearly seen person: a faint one standing still at a never-strong
     # place opens nothing since the weak-opening change.)
     feed.look("door", T0, person(0.8))
-    feed.look("door", T0 + 0.5, person(0.8))
+    feed.look("door", T0 + 0.5, person(0.8, box=shifted(PERSON, STEP)))
     before = [r for r in feed.pictures() if r["slot"] == "before"]
     assert before and before[0]["payload"] is not None and before[0]["t"] <= T0 - 2
 
@@ -224,7 +243,7 @@ def test_restart_mid_stretch_keeps_pictures_already_written(tmp_path):
     feed.engine.trigger("door", T0)
     feed.look("door", T0 - 2)
     feed.look("door", T0, person())
-    feed.look("door", T0 + 1, person())
+    feed.look("door", T0 + 1, person(box=shifted(PERSON, STEP)))
     records = feed.engine.drain()
     for record in records:
         if record["type"] == "picture":
@@ -319,3 +338,4 @@ def test_a_failed_prune_never_writes_records_twice(tmp_path):
     assert runtime.store.rows("select count(*) n from shadow_triggers")[0]["n"] == 1
     assert runtime._unwritten == []
     assert runtime.ledger.totals()["loop_error"]["failed"] >= 1  # counted (and retried on the next flush)
+

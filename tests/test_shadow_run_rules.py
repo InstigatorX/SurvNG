@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import itertools
+import math
+import random
 
 import pytest
 
@@ -64,6 +66,20 @@ def shifted(box, dx):
     return (box[0] + dx, box[1], box[2] + dx, box[3])
 
 
+def walk(box, t, speed=0.1, span=0.3):
+    """A subject pacing left and right: ``speed`` frame widths per second over ``span``."""
+    phase = (t * speed) % (2 * span)
+    return shifted(box, phase if phase <= span else 2 * span - phase)
+
+
+def walker(t, conf=0.8, zone="Front door", box=PERSON):
+    """A person walking about (activity), for tests about other rules."""
+    return person(conf, walk(box, t), zone)
+
+
+STEP = 0.12  # a step of 0.3 heights for PERSON (0.4 tall), 0.4 heights for CAR
+
+
 # --------------------------------------------------------------- geometry
 def test_same_kind_boxes_overlapping_at_iou_point_eight_merge_first():
     class Item:
@@ -100,9 +116,9 @@ def test_one_frame_opens_nothing():
 def test_two_strong_frames_must_be_at_least_point_four_seconds_apart():
     feed = Feed()
     feed.look("door", T0, person(0.8))
-    feed.look("door", T0 + 0.2, person(0.8))
+    feed.look("door", T0 + 0.2, person(0.8, box=shifted(PERSON, STEP)))
     assert feed.engine.stretch_open("door") is None
-    feed.look("door", T0 + 0.6, person(0.8))
+    feed.look("door", T0 + 0.6, person(0.8, box=shifted(PERSON, 2 * STEP)))
     assert feed.engine.stretch_open("door") is not None
 
 
@@ -148,7 +164,7 @@ def test_doorbell_press_opens_at_once_and_sounds():
 # --------------------------------------------------------- extend / close
 def _open_person(feed, camera="door", t=T0):
     feed.look(camera, t, person())
-    feed.look(camera, t + 0.5, person())
+    feed.look(camera, t + 0.5, person(box=shifted(PERSON, STEP)))
     assert feed.engine.stretch_open(camera) is not None
 
 
@@ -202,7 +218,7 @@ def test_ten_minutes_closes_still_going_and_starts_a_follow_on_at_once():
     feed = Feed()
     t = T0
     while t < T0 + 650:
-        feed.look("door", t, person())
+        feed.look("door", t, walker(t))
         t += 2
     closed = feed.stretches(closed=True)
     assert len(closed) == 1
@@ -218,7 +234,7 @@ def test_no_follow_on_when_nothing_was_seen_before_the_bound():
     _open_person(feed)
     t = T0 + 0.5
     while t < T0 + 300:  # seen for five minutes
-        feed.look("door", t, person())
+        feed.look("door", t, walker(t))
         t += 2
     while t < T0 + 590:  # then the feed stalls: every look fails
         feed.look("door", t, status="failed")
@@ -234,9 +250,11 @@ def test_at_least_n_is_the_highest_count_reached_in_two_frames():
     feed = Feed()
     two = (person(box=PERSON), person(box=(0.1, 0.1, 0.2, 0.5)))
     three = two + (person(box=(0.3, 0.1, 0.4, 0.5)),)
-    feed.look("door", T0, *two)
-    feed.look("door", T0 + 1, *three)  # three seen once only
-    feed.look("door", T0 + 2, *two)
+    def step(boxes, n):  # everyone walks a step between looks
+        return tuple(person(box=(b[2][0], b[2][1] + STEP * n, b[2][2], b[2][3] + STEP * n)) for b in boxes)
+    feed.look("door", T0, *step(two, 0))
+    feed.look("door", T0 + 1, *step(three, 1))  # three seen once only
+    feed.look("door", T0 + 2, *step(two, 2))
     stretch = feed.engine.stretch_open("door")
     assert stretch.kinds["person"].at_least == 2
 
@@ -247,12 +265,12 @@ def test_start_fact_appeared_needs_an_earlier_empty_frame_two_seconds_before():
     feed.look("door", T0 - 2)  # ring frame, nobody
     feed.look("door", T0 - 1)
     feed.look("door", T0, person())
-    feed.look("door", T0 + 0.5, person())
+    feed.look("door", T0 + 0.5, person(box=shifted(PERSON, STEP)))
     assert feed.engine.stretch_open("door").kinds["person"].start_fact == "appeared in Front door"
 
     other = Feed()
     other.look("door", T0 - 2, person())
-    other.look("door", T0 - 1, person())
+    other.look("door", T0 - 1, person(box=shifted(PERSON, STEP)))
     assert other.engine.stretch_open("door").kinds["person"].start_fact == "already in view"
 
 
@@ -314,10 +332,14 @@ def test_person_at_one_spot_for_thirty_minutes_becomes_staying():
 
 # ------------------------------------------------------------ field cases
 def _car_arrives_and_parks(feed, camera="drive", t=T0, minutes=6.0):
+    """A car drives in over 10 s and stops at CAR, then stays in view, still."""
     feed.engine.trigger(camera, t)
     feed.look(camera, t - 2)
     feed.look(camera, t - 1)
     end = t + minutes * 60
+    for i in range(10):
+        feed.look(camera, t, car(box=shifted(CAR, 0.05 * (9 - i))))
+        t += 1
     while t < end:
         feed.look(camera, t, car())
         t += 2
@@ -332,9 +354,13 @@ def test_parked_car_closes_parked_and_does_not_re_raise_across_an_outage():
     t = _car_arrives_and_parks(feed)
     closed = feed.stretches(closed=True)
     assert len(closed) == 1
-    assert closed[0]["kinds"]["vehicle"]["end"] == "parked"
+    # Activity, not presence: the stretch ends about 30 s after the car
+    # stopped (T0 + 9), while it is still in view. Its place becomes a
+    # standing spot later, from the looks that keep seeing it.
+    assert closed[0]["kinds"]["vehicle"]["end"] == "stopped in Driveway"
     assert closed[0]["kinds"]["vehicle"]["start"] == "appeared in Driveway"
-    assert 320 <= closed[0]["closed_t"] - closed[0]["opened_t"] <= 345
+    assert closed[0]["closed_t"] - (T0 + 9) == pytest.approx(30, abs=2.1)
+    assert any(r["event"] == "promoted" for r in feed.records("spot"))
     assert len(feed.sounds()) == 1
 
     state = feed.engine.export_state()
@@ -356,8 +382,8 @@ def test_one_to_four_minute_drop_off_is_one_stretch_no_longer_seen():
     feed.look("drive", T0 - 2)
     feed.look("drive", T0 - 1)
     t = T0
-    while t < T0 + 150:
-        feed.look("drive", t, car())
+    while t < T0 + 150:  # manoeuvring about the drive
+        feed.look("drive", t, car(box=walk(CAR, t, speed=0.05)))
         t += 1 if t < T0 + 20 else 2
     while feed.engine.stretch_open("drive") is not None:
         feed.look("drive", t)
@@ -391,8 +417,8 @@ def test_car_leaving_and_returning_within_two_hours_is_an_honest_arrival():
     feed.engine.trigger("drive", back)
     feed.look("drive", back - 2)
     feed.look("drive", back - 1)
-    feed.look("drive", back, car())
-    feed.look("drive", back + 0.5, car())
+    feed.look("drive", back, car(box=shifted(CAR, 0.25)))
+    feed.look("drive", back + 0.5, car(box=shifted(CAR, 0.12)))
     stretch = feed.engine.stretch_open("drive")
     assert stretch is not None
     assert stretch.kinds["vehicle"].start_fact == "appeared in Driveway"
@@ -425,9 +451,9 @@ def test_garden_afternoon_follow_ons_and_one_would_be_sound():
 def test_two_camera_delivery_joins_by_anchor():
     feed = Feed()
     feed.look("drive", T0, car())
-    feed.look("drive", T0 + 0.5, car())
+    feed.look("drive", T0 + 0.5, car(box=shifted(CAR, STEP)))
     feed.look("door", T0 + 5, person())
-    feed.look("door", T0 + 5.5, person())
+    feed.look("door", T0 + 5.5, person(box=shifted(PERSON, STEP)))
     drive = feed.engine.stretch_open("drive")
     door = feed.engine.stretch_open("door")
     assert door.incident_id == drive.incident_id
@@ -449,7 +475,7 @@ def test_join_within_sixty_seconds_of_a_subject_ceasing_to_be_seen():
     front = feed.stretches(closed=True)[0]
     assert front["camera"] == "front"
     feed.look("side", T0 + 45, person())
-    feed.look("side", T0 + 45.5, person())
+    feed.look("side", T0 + 45.5, person(box=shifted(PERSON, STEP)))
     side = feed.engine.stretch_open("side")
     assert side.incident_id == front["incident_id"]
     assert "ceased person" in side.joined_by
@@ -459,10 +485,10 @@ def test_unrelated_camera_during_long_open_stretch_does_not_join():
     feed = Feed()
     t = T0
     while t < T0 + 240:
-        feed.look("garden", t, person(zone="Back yard"))
+        feed.look("garden", t, walker(t, zone="Back yard"))
         t += 2
     feed.look("door", t, person())
-    feed.look("door", t + 0.5, person())
+    feed.look("door", t + 0.5, person(box=shifted(PERSON, STEP)))
     garden = feed.engine.stretch_open("garden")
     door = feed.engine.stretch_open("door")
     assert door.incident_id != garden.incident_id
@@ -477,7 +503,7 @@ def test_same_camera_never_joins_its_own_earlier_stretch():
         feed.look("door", t)
     first = feed.stretches(closed=True)[0]["incident_id"]
     feed.look("door", t + 2, person())
-    feed.look("door", t + 2.5, person())
+    feed.look("door", t + 2.5, person(box=shifted(PERSON, STEP)))
     assert feed.engine.stretch_open("door").incident_id != first
 
 
@@ -485,7 +511,7 @@ def test_restart_mid_stretch_closes_interrupted_and_does_not_sound_again():
     feed = Feed()
     _open_person(feed)
     for i in range(1, 10):
-        feed.look("door", T0 + 0.5 + i, person())
+        feed.look("door", T0 + 0.5 + i, walker(T0 + 0.5 + i))
     stop = T0 + 10
     state = feed.engine.export_state()
     feed.engine.interrupt_all(stop)
@@ -498,7 +524,7 @@ def test_restart_mid_stretch_closes_interrupted_and_does_not_sound_again():
     start = stop + 40
     after.engine.gap("door", stop, start, "SurvNG restarting")
     after.look("door", start, person())  # the start-up look
-    after.look("door", start + 1, person())
+    after.look("door", start + 1, person(box=shifted(PERSON, STEP)))
     assert after.engine.stretch_open("door") is not None
     assert after.sounds() == []
 
@@ -527,7 +553,7 @@ def test_movement_promotes_under_the_same_id_when_a_kind_qualifies():
     feed.engine.tick(T0 + 13)
     movement_id = feed.engine.stretch_open("yard").id
     feed.look("yard", T0 + 14, person(zone="Yard"))
-    feed.look("yard", T0 + 15, person(zone="Yard"))
+    feed.look("yard", T0 + 15, person(box=shifted(PERSON, STEP), zone="Yard"))
     stretch = feed.engine.stretch_open("yard")
     assert stretch.id == movement_id and not stretch.movement
     assert stretch.incident_id is not None
@@ -574,13 +600,13 @@ def test_kind_absent_for_five_minutes_sounds_again():
         t += 2
         feed.look("door", t)
     feed.look("door", t + 60, person())
-    feed.look("door", t + 61, person())
+    feed.look("door", t + 61, person(box=shifted(PERSON, STEP)))
     assert len(feed.sounds()) == 1  # back within 5 minutes
     while feed.engine.stretch_open("door") is not None:
         t += 2
         feed.look("door", t + 61)
     feed.look("door", t + 500, person())
-    feed.look("door", t + 501, person())
+    feed.look("door", t + 501, person(box=shifted(PERSON, STEP)))
     assert len(feed.sounds()) == 2
 
 
@@ -684,7 +710,8 @@ def test_spots_never_follow_a_slowly_moving_subject():
         drift = 0.0006 * i
         feed.look("yard", t, ("dog", 0.8, (box[0] + drift, box[1], box[2] + drift, box[3]), "Yard"))
         t += 1
-    assert feed.engine.stretch_open("yard") is not None
+    # This test is about spots. A drift this slow (a quarter of its height
+    # takes about two minutes) is not activity, so no stretch is held open.
     assert all(spot.status != STAYING for spot in feed.engine.camera("yard").spots.spots)
 
 
@@ -739,7 +766,7 @@ def _gate_case(feed, t0=T0):
     feed.look("gate", t0 - 2)
     feed.look("gate", t0 - 1)
     feed.look("gate", t0, car(0.97, zone="Drive"))
-    feed.look("gate", t0 + 0.5, car(0.97, zone="Drive"))
+    feed.look("gate", t0 + 0.5, car(0.97, box=shifted(CAR, STEP), zone="Drive"))  # driving through
     t, i = t0 + 1.0, 0
     while feed.engine.stretch_open("gate") is not None and t < t0 + 1800:
         weak = ("person", 0.28 if i % 2 else 0.32, BUSH, "Drive")
@@ -768,11 +795,11 @@ def test_a_weak_only_kind_never_joins_an_open_stretch_or_sounds():
     t = T0 + 0.5
     for i in range(20):
         t += 1
-        feed.look("door", t, person(), ("dog", 0.3, (0.1, 0.6, 0.2, 0.8), "Front door"))
+        feed.look("door", t, walker(t), ("dog", 0.3, walk((0.1, 0.6, 0.2, 0.8), t), "Front door"))
     stretch = feed.engine.stretch_open("door")
     assert set(stretch.kinds) == {"person"}
     assert len(feed.sounds()) == 1
-    feed.look("door", t + 1, person(), ("dog", 0.8, (0.1, 0.6, 0.2, 0.8), "Front door"))
+    feed.look("door", t + 1, walker(t + 1), ("dog", 0.8, walk((0.1, 0.6, 0.2, 0.8), t + 1), "Front door"))
     assert set(feed.engine.stretch_open("door").kinds) == {"person", "animal"}  # strong: it joins
 
 
@@ -789,10 +816,10 @@ def test_weak_looks_extend_only_near_a_strong_look_of_the_same_kind():
 def test_at_the_bound_a_kind_gone_minutes_earlier_ends_with_its_own_fact():
     feed = Feed()
     feed.look("yard", T0, car(), person())
-    feed.look("yard", T0 + 0.5, car(), person())
+    feed.look("yard", T0 + 0.5, car(box=shifted(CAR, STEP)), person(box=shifted(PERSON, STEP)))
     t = T0 + 1
-    while t < T0 + 605:  # the car is gone at once, the person stays
-        feed.look("yard", t, person())
+    while t < T0 + 605:  # the car is gone at once, the person stays (walking about)
+        feed.look("yard", t, walker(t))
         t += 2
     closed = feed.stretches(closed=True)[0]
     assert closed["end_reason"] == "bound"
@@ -900,8 +927,10 @@ def test_a_place_that_gets_a_strong_detection_opens_normally_from_then_on():
     feed.engine.tick(t + 400)
     t += 600
     feed.engine.trigger("gate", t)
-    for offset in (0, 0.5, 1, 3):
-        feed.look("gate", t + offset, ("person", 0.3, BUSH, "Drive"))
+    # A faint person moving about at that place (up and down by a quarter of
+    # its height, still matching the place).
+    for offset, dy in ((0, 0.0), (0.5, 0.04), (1, 0.08), (3, 0.04)):
+        feed.look("gate", t + offset, ("person", 0.3, (BUSH[0], BUSH[1] - dy, BUSH[2], BUSH[3] - dy), "Drive"))
     stretch = feed.engine.stretch_open("gate")
     assert stretch is not None and "person" in stretch.kinds
 
@@ -914,3 +943,182 @@ def test_a_faint_person_moving_across_the_frame_still_opens_on_three_of_five():
         feed.look("gate", T0 + offset, ("person", 0.3, (x, 0.3, x + 0.08, 0.75), "Drive"))
     assert feed.engine.stretch_open("gate") is not None
     assert feed.engine.counters["weak_open_refused"] == 0
+
+
+# ------------------------------------- activity, not presence (live day 2)
+# The owner's Gate camera, 20 Dec (the owner checked the pictures: nobody was
+# there), and a real person on Downstairs the same morning. Boxes are
+# normalised (x1, y1, x2, y2); movement is the centre shift in box heights.
+TREETOP = (0.80, 0.01, 0.84, 0.05)  # 3% x 4% of the frame, at the top edge, in the trees
+
+
+def _treetop(rng):
+    """The treetop 'person': 0.28-0.73, seen on and off, jittering within 0.12
+    of its height of one place, so any two boxes differ by at most 0.24
+    heights, as observed (0.02-0.25 between looks)."""
+    if rng.random() > 0.7:
+        return ()
+    h = TREETOP[3] - TREETOP[1]
+    r, angle = 0.12 * h * rng.random() ** 0.5, rng.uniform(0, 2 * math.pi)
+    dx, dy = r * math.cos(angle), r * math.sin(angle)
+    box = (TREETOP[0] + dx, TREETOP[1] + dy, TREETOP[2] + dx, TREETOP[3] + dy)
+    return (("person", rng.uniform(0.28, 0.73), box, "Drive"),)
+
+
+def _at(hh, mm, ss=0.0):
+    return T0 - (T0 % 86400) + hh * 3600 + mm * 60 + ss
+
+
+def test_gate_0709_the_treetop_box_opens_nothing():
+    rng = random.Random(709)
+    feed = Feed()
+    t = _at(7, 9, 14)
+    feed.engine.trigger("gate", t)
+    # 07:09:14-31: a box at 0.64-0.85 wobbling 0.02-0.05 heights per look.
+    # Assumed back and forth (a detector wobble); its net drift is not in the
+    # evidence.
+    box, h, i = (0.58, 0.17, 0.68, 0.42), 0.25, 0
+    while t <= _at(7, 9, 31):
+        dy = (0.02 + 0.03 * rng.random()) * h * (1 if i % 2 else -1) / 2
+        feed.look("gate", t, ("person", rng.uniform(0.64, 0.85), (box[0], box[1] + dy, box[2], box[3] + dy), "Drive"))
+        t, i = t + 1.0, i + 1
+    # 07:09:44 onwards the treetop box, under trigger windows every 30 s
+    # (wind in the trees) and the looks they buy.
+    t = _at(7, 9, 44)
+    while t < _at(7, 16, 0):
+        feed.engine.trigger("gate", t)
+        for offset in (0, 0.5, 1, 3, 5, 8):
+            feed.look("gate", t + offset, *_treetop(rng))
+        feed.engine.tick(t + 20)
+        t += 30
+    assert feed.stretches() == []
+    assert feed.sounds() == []
+    assert feed.engine.counters["looks_still_ignored"] > 0  # the cost, counted
+
+
+def _gate_0814(feed, rng):
+    """The car leaves at 08:14:29; the treetop box is there throughout."""
+    t = _at(8, 14, 10)
+    feed.engine.trigger("gate", t)
+    feed.look("gate", t - 2, *_treetop(rng))
+    feed.look("gate", t - 1, *_treetop(rng))
+    x = 0.0
+    while t <= _at(8, 14, 29):  # driving out: 0.03 of the frame per second
+        feed.look("gate", t, car(0.9, box=shifted(CAR, x), zone="Drive"), *_treetop(rng))
+        t, x = t + 1.0, x + 0.03
+    while feed.engine.stretch_open("gate") is not None and t < _at(8, 30):
+        t += 2.0
+        feed.look("gate", t, *_treetop(rng))
+    return t
+
+
+def test_gate_0814_the_treetop_box_neither_joins_nor_extends_the_car_stretch():
+    feed = Feed()
+    _gate_0814(feed, random.Random(814))
+    stretches = feed.stretches()
+    assert len(stretches) == 1
+    stretch = stretches[0]
+    assert set(stretch["kinds"]) == {"vehicle"}  # the treetop "person" never joined
+    assert stretch["end_reason"] == "quiet"
+    assert stretch["closed_t"] - _at(8, 14, 29) == pytest.approx(30, abs=2.1)
+    assert len(feed.sounds()) == 1  # the car only
+    assert feed.engine.counters["looks_still_ignored"] > 0
+
+
+def test_a_walking_person_like_downstairs_0936_opens_on_two_strong_frames():
+    # Boxes about 0.10 x 0.35 at 0.42-0.97, moving 0.06-0.45 heights per
+    # 0.3-1 s, 1.23 heights over 2.2 s.
+    feed = Feed()
+    t0 = _at(9, 36, 46)
+    path = ((0.0, 0.62, 0.32), (0.6, 0.97, 0.42), (1.3, 0.91, 0.50), (1.9, 0.88, 0.66), (2.2, 0.85, 0.73))
+    for i, (offset, conf, x) in enumerate(path):
+        feed.look("downstairs", t0 + offset, person(conf, box=(x, 0.40, x + 0.10, 0.75), zone="Lounge"))
+        if i == 0:
+            assert feed.engine.stretch_open("downstairs") is None
+        if i == 1:  # 0.29 heights between two strong frames 0.6 s apart: open
+            assert feed.engine.stretch_open("downstairs") is not None
+    assert feed.engine.stretch_open("downstairs").opened_t == t0 + 0.6
+
+
+def test_a_small_person_far_away_walking_across_the_gate_still_opens():
+    # Assumed (no real-person boxes from Gate): 0.03 x 0.08 of the frame,
+    # 0.50-0.60 confident, walking 0.2 heights per second across the drive.
+    feed = Feed()
+    t0 = _at(10, 0)
+    h = 0.08
+
+    def far(t, conf):
+        x = 0.20 + 0.2 * h * (t - t0)
+        return ("person", conf, (x, 0.55, x + 0.03, 0.55 + h), "Drive")
+
+    feed.engine.trigger("gate", t0)
+    for i, offset in enumerate((0, 0.5, 1, 3, 5, 8)):
+        feed.look("gate", t0 + offset, far(t0 + offset, 0.5 + 0.02 * i))
+    stretch = feed.engine.stretch_open("gate")
+    assert stretch is not None and stretch.opened_t == t0 + 3  # 0.6 heights from the first look
+    t = t0 + 8
+    while t < t0 + 60:  # watched while it walks on
+        t += 2
+        feed.look("gate", t, far(t, 0.55))
+    assert feed.engine.stretch_open("gate") is not None
+
+
+def _walk_stand_walk(feed, stand_s):
+    """Walks in for 10 s, stands still for stand_s, walks on for 10 s."""
+    t = T0
+    while t < T0 + 10:
+        feed.look("door", t, person(box=walk(PERSON, t)))
+        t += 1
+    stop = t - 1
+    still = walk(PERSON, stop)
+    while t < stop + stand_s:
+        feed.look("door", t, person(box=still))
+        t += 2
+    resume = t
+    while t < resume + 10:
+        feed.look("door", t, person(box=walk(PERSON, stop + (t - resume) + 0.01)))
+        t += 1
+    return stop, resume
+
+
+def test_someone_who_stands_still_for_two_minutes_ends_the_stretch_and_starts_a_new_one():
+    feed = Feed()
+    stop, resume = _walk_stand_walk(feed, 120)
+    first, second = sorted(feed.stretches(), key=lambda r: r["opened_t"])
+    assert first["end_reason"] == "quiet"
+    assert first["closed_t"] - stop == pytest.approx(30, abs=2.1)
+    assert first["kinds"]["person"]["end"] == "stopped in Front door"  # still in view
+    assert resume <= second["opened_t"] <= resume + 3  # a new stretch once they move again
+    # They moved again 90 s after the close: outside the 60 s join window.
+    assert second["incident_id"] != first["incident_id"]
+
+
+def test_someone_who_moves_again_within_the_join_window_stays_one_incident():
+    feed = Feed()
+    stop, resume = _walk_stand_walk(feed, 50)
+    first, second = sorted(feed.stretches(), key=lambda r: r["opened_t"])
+    assert first["closed_t"] - stop == pytest.approx(30, abs=2.1)
+    assert second["opened_t"] - first["closed_t"] < 60
+    assert second["incident_id"] == first["incident_id"]
+    assert second["joined_by"] == "door stopped person"
+
+
+def test_the_doorbell_still_opens_with_nobody_moving():
+    feed = Feed()
+    feed.look("door", T0 - 1, person())  # someone standing at the door, still
+    feed.engine.doorbell("door", T0)
+    stretch = feed.engine.stretch_open("door")
+    assert stretch is not None and stretch.doorbell
+    assert len(feed.sounds()) == 1
+
+
+def test_a_walking_person_beside_a_still_false_box_of_the_same_kind_still_moves():
+    # Several boxes of one kind: each is matched to its nearest anchor,
+    # nearest pairs first, so a still box never hides a moving one.
+    feed = Feed()
+    still = ("person", 0.7, TREETOP, "Drive")
+    for i in range(4):
+        feed.look("gate", T0 + i, still, person(box=shifted(PERSON, -0.15 * i), zone="Drive"))
+    stretch = feed.engine.stretch_open("gate")
+    assert stretch is not None and "person" in stretch.kinds
+    assert feed.engine.camera("gate").last_moved["person"] >= T0 + 1

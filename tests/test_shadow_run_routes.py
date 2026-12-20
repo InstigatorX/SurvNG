@@ -250,7 +250,9 @@ def test_stretch_explained(seeded):
     assert body["stretch"]["open_rule"] == "two strong frames (vehicle)"
     roles = {look["role"] for look in body["looks"]}
     assert {"open", "extend", "quiet", "close"} <= roles
-    assert sum(look["opening"] for look in body["looks"]) == 2
+    # The car pulls in slowly: the first two strong frames moved too little,
+    # so the rule used the first three (activity, not presence).
+    assert sum(look["opening"] for look in body["looks"]) == 3
     assert any(look["at_spot"] for look in body["looks"])  # the parked car, masked at the end
     slots = [p["slot"] for p in body["pictures"]]
     assert slots[0] == "before" and "first" in slots and "after" in slots and len(slots) <= 7
@@ -344,9 +346,10 @@ def test_opening_looks_match_with_live_capture_times(tmp_path):
 
     engine = ShadowEngine()
     t0 = 1_797_590_520.123456  # a real receipt time, more than three decimals
-    for i, offset in enumerate((0.0, 0.512345, 1.034567)):
+    for i, offset in enumerate((0.0, 0.512345, 1.034567)):  # a car driving in
+        x = 0.1 + 0.12 * i
         engine.look(Look(camera="driveway", t=t0 + offset, seq=i + 1,
-                         detections=(Detection("car", 0.9, (0.1, 0.5, 0.4, 0.8), "Driveway"),)))
+                         detections=(Detection("car", 0.9, (x, 0.5, x + 0.3, 0.8), "Driveway"),)))
     store = replay_into_store([], tmp_path, ShadowSettings(), synthetic_pictures=False)
     store.write(engine.drain())
     stretch_id = store.rows("select id from shadow_stretches")[0]["id"]

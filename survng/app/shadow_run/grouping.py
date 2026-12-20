@@ -9,6 +9,12 @@ of that incident:
 - within ``join_after_ceased_s`` of that camera's last presence look for a
   kind that is no longer present there (the subject ceasing to be seen).
 
+The same camera never joins its own earlier stretch, with one exception:
+a stretch that closed because its subject stopped moving while still in
+view ("stopped") lets that camera's next stretch join within
+``join_after_ceased_s`` of the close, so a subject that stands still and
+then moves on stays one incident.
+
 Long unbroken presence is not a change, so it pulls nobody in. A vehicle
 becoming a spot and a close at a bound are not anchors. Grouping is fixed at
 open: nothing is merged, split or regrouped later.
@@ -23,6 +29,9 @@ from .settings import ShadowSettings
 
 if TYPE_CHECKING:  # pragma: no cover
     from .engine import Stretch
+
+# The anchor left by a stretch that closed while its subject stood still.
+STOPPED = "stopped"
 
 
 @dataclass
@@ -57,6 +66,11 @@ class Incident:
                 if ceased is not None and (stretch.closed_t is not None or not facts.present_now):
                     if stretch.end_reason != "bound":
                         result.append((ceased, ceased + settings.join_after_ceased_s, stretch.camera, f"ceased {kind}"))
+            if stretch.closed_t is not None and stretch.end_reason == "quiet":
+                for kind, end in stretch.end_facts.items():
+                    if end.startswith("stopped"):
+                        result.append((stretch.closed_t, stretch.closed_t + settings.join_after_ceased_s,
+                                       stretch.camera, f"{STOPPED} {kind}"))
         return result
 
     def to_record(self) -> dict[str, Any]:
@@ -83,11 +97,14 @@ def choose_incident(
             continue
         if len(incident.stretches) >= settings.incident_max_stretches:
             continue
-        if camera in incident.cameras:
-            # The same camera never joins its own earlier stretch.
-            continue
+        own_camera = camera in incident.cameras
         for anchor_t, expires_t, anchor_camera, why in incident.anchors(settings):
-            if anchor_camera == camera or anchor_t > t or t > expires_t:
+            if anchor_t > t or t > expires_t:
+                continue
+            stopped_here = anchor_camera == camera and why.startswith(f"{STOPPED} ")
+            # The same camera never joins its own earlier stretch, unless that
+            # stretch closed because its subject stopped moving in view.
+            if (own_camera or anchor_camera == camera) and not stopped_here:
                 continue
             if best is None or anchor_t > best[0]:
                 best = (anchor_t, incident, f"{anchor_camera} {why}")

@@ -9,9 +9,12 @@ stored and replayed:
 - ``tick(now)``           the clock moved (bounds, windows, spacing, closes)
 
 and appends what the new design WOULD have produced to ``records``. It never
-tracks: no box is linked to a box in another frame and nothing carries an
-identity. A kind is present or not on a camera, per look; spots remember
-places by geometry and clock.
+tracks: nothing carries an identity. A kind is present or not on a camera,
+per look; spots remember places by geometry and clock. Activity is measured
+the same way: per camera and kind, a few anchors (recent places of that kind,
+forgotten after ``movement_recent_s``) say whether this look's boxes moved at
+least ``movement_min_heights`` from where that kind was; no box is followed
+as a subject.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from .geometry import Box, merge_same_kind
+from .geometry import Box, merge_same_kind, track_anchors
 from .grouping import Incident, choose_incident, incident_can_close
 from .model import LOOK_FAILED, LOOK_OK, LOOK_SHED, Detection, Look
 from .pictures import StretchPictures
@@ -78,6 +81,9 @@ class LookSummary:
     height: int = 0
     frame_dets: list[dict[str, Any]] = field(default_factory=list)
     payload: Any = None
+    # Kinds whose boxes moved at least movement_min_heights from their
+    # anchor on this look.
+    moved: set[str] = field(default_factory=set)
 
     def best_any(self, kind: str) -> float:
         item = self.kinds.get(kind)
@@ -261,6 +267,9 @@ class CameraState:
     # Downtime (could-not-look gaps): sound absence counts camera-up time only.
     gap_total: float = 0.0
     gap_since: float | None = None
+    # Activity: per kind, anchors ([box, last_seen_t]) and when it last moved.
+    anchors: dict[str, list[list]] = field(default_factory=dict)
+    last_moved: dict[str, float] = field(default_factory=dict)
 
     def up_clock(self, t: float) -> float:
         down = self.gap_total + (max(0.0, t - self.gap_since) if self.gap_since is not None else 0.0)
@@ -272,6 +281,8 @@ class CameraState:
 
 
 class ShadowEngine:
+    _still_look = False
+
     def __init__(self, settings: ShadowSettings | None = None) -> None:
         self.settings = settings or DEFAULT_SETTINGS
         self.cameras: dict[str, CameraState] = {}
@@ -562,6 +573,21 @@ class ShadowEngine:
             ):
                 summary.present.add(kind)
 
+        # Activity: did each kind's boxes move from their anchors?
+        for kind in set(summary.kinds) | set(cam.anchors):
+            this_kind = summary.kinds.get(kind)
+            moved = track_anchors(
+                cam.anchors.setdefault(kind, []), this_kind.boxes if this_kind else [], look.t,
+                min_heights=s.movement_min_heights, forget_s=s.movement_recent_s,
+                size_ratio_max=s.movement_size_ratio_max,
+            )
+            if moved:
+                summary.moved.add(kind)
+                cam.last_moved[kind] = look.t
+            if not cam.anchors[kind]:
+                del cam.anchors[kind]
+        self._still_look = False
+
         cam.recent.append(summary)
         while len(cam.recent) > s.open_window_looks or (
             cam.recent and look.t - cam.recent[0].t > s.open_window_max_s
@@ -623,6 +649,9 @@ class ShadowEngine:
                     self.records.extend(chooser.look(summary))
         else:
             self._observe(cam, stretch, summary, look, force=set())
+        if self._still_look:
+            # The accepted cost: a present kind ignored because it did not move.
+            self.counters["looks_still_ignored"] += 1
 
     def _boxes(self, detections: Iterable[Detection]) -> list[_Box]:
         s = self.settings
@@ -643,23 +672,46 @@ class ShadowEngine:
         current = cam.recent[-1]
         result: dict[str, tuple[str, list[LookSummary]]] = {}
         refused = False
+        still = False
         for kind in current.kinds:
             if current.best_any(kind) < s.floor_confidence:
                 continue
+            # Every rule but the doorbell needs the kind's boxes to have moved
+            # among the looks that qualify it (activity, not presence).
             strong = [look for look in cam.recent if look.best_free(kind) >= s.strong_confidence]
             if len(strong) >= s.open_strong_min_looks and strong[-1].t - strong[0].t >= s.open_strong_min_gap_s:
-                result[kind] = ("two strong frames", strong)
-                continue
+                if self._moved_among(strong, kind):
+                    result[kind] = ("two strong frames", strong)
+                    continue
+                still = True
             # The weak rules never count a faint box sitting at a place that has
             # never had a strong detection (a bush read as a faint person).
             rule = self._weak_rule(cam, kind, open_only=True)
             if rule is not None:
-                result[kind] = rule
+                if self._moved_among(rule[1], kind):
+                    result[kind] = rule
+                else:
+                    still = True
             elif self._weak_rule(cam, kind, open_only=False) is not None:
                 refused = True
         if refused and not result:
             self._count_refusal(cam)
+        if still and not result and current.present:
+            self._still_look = True
         return result
+
+    def _moved_among(self, looks: list[LookSummary], kind: str) -> bool:
+        """Did this kind's boxes move at least movement_min_heights across these looks?"""
+        s = self.settings
+        anchors: list[list] = []
+        moved = False
+        for look in looks:
+            kl = look.kinds.get(kind)
+            if kl is None:
+                continue
+            moved = track_anchors(anchors, kl.boxes, look.t, min_heights=s.movement_min_heights,
+                                  forget_s=s.movement_recent_s, size_ratio_max=s.movement_size_ratio_max) or moved
+        return moved
 
     def _weak_rule(self, cam: CameraState, kind: str, *, open_only: bool) -> tuple[str, list[LookSummary]] | None:
         """3 of 5 weak, or 4 of 5 over 5 s beside a spot: the rule and its looks, or None."""
@@ -736,6 +788,19 @@ class ShadowEngine:
         if ignored:
             # The accepted cost: a weak-only kind no longer extends or joins.
             self.counters["looks_weak_ignored"] += 1
+        # Activity: a new kind joins only if it moved within movement_recent_s;
+        # a kind keeps the stretch from going quiet only on a look where it
+        # moved (so the stretch closes close_quiet_s after the last movement).
+        # A kind that stopped moving stays in the facts (still in view).
+        for kind in list(present):
+            if kind in force or kind in stretch.kinds:
+                continue
+            if look.t - cam.last_moved.get(kind, float("-inf")) > s.movement_recent_s:
+                present.discard(kind)
+                self._still_look = True
+        active = {kind for kind in present if kind in force or kind in summary.moved}
+        if present - active:
+            self._still_look = True
         chooser = self.pictures.get(stretch.id)
         for kind in present:
             kl = summary.kinds.get(kind)
@@ -767,16 +832,17 @@ class ShadowEngine:
         for kind, facts in stretch.kinds.items():
             if kind not in present:
                 facts.present_now = False
-        self._role_present = set(present)
+        self._role_present = set(active)
         if self._role != "open":
-            self._role = "extend" if present else ("late" if look.late else "quiet")
-        if present:
-            for kind in sorted(present):
+            # "still": a kind in view that has stopped moving; it counts as quiet.
+            self._role = "extend" if active else ("still" if present else ("late" if look.late else "quiet"))
+        if active:
+            for kind in sorted(active):
                 if kind in summary.kinds:
                     self._sound_check(cam, stretch, kind, summary, look)
         if chooser is not None:
             self.records.extend(chooser.look(summary))
-        if present:
+        if active:
             stretch.quiet_s = 0.0
             stretch.last_presence_t = look.t
         elif not look.late:
@@ -935,6 +1001,9 @@ class ShadowEngine:
                 stretch.end_facts[kind] = "interrupted"
             elif kind == "vehicle" and parked:
                 stretch.end_facts[kind] = "parked"
+            elif reason == "quiet" and facts.present_now:
+                # Still in view, but it stopped moving (activity, not presence).
+                stretch.end_facts[kind] = f"stopped in {facts.last_zone or 'view'}"
             else:
                 stretch.end_facts[kind] = f"no longer seen in {facts.last_zone or 'view'}"
             # At the bound only the kinds still present go on into the follow-on.

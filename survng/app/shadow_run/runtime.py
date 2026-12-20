@@ -75,7 +75,7 @@ STAGES = (
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
     "picture", "picture_bytes", "picture_prune",
     "trigger_lost", "trigger_queue_full", "weak_ignored", "weak_open_refused",
-    "sweep", "sweep_window",
+    "sweep", "sweep_window", "still_ignored",
 )
 
 
@@ -165,6 +165,7 @@ class ShadowRuntime:
         self._picture_bytes_since_prune = 0
         self._live: dict[str, Any] = {"stretches": [], "incidents": [], "at": 0.0}
         self._weak_ignored_counted = 0
+        self._still_ignored_counted = 0
         self._weak_refused_counted = 0
         self._counts = {"open_stretches": 0, "open_incidents": 0, "open_gaps": 0, "cameras": 0}
 
@@ -800,6 +801,12 @@ class ShadowRuntime:
         if ignored > self._weak_ignored_counted:
             self.ledger.add("weak_ignored", count=ignored - self._weak_ignored_counted)
             self._weak_ignored_counted = ignored
+        # Looks where a present kind was ignored because it did not move (the
+        # accepted cost of "activity, not presence").
+        still = self.engine.counters["looks_still_ignored"]
+        if still > self._still_ignored_counted:
+            self.ledger.add("still_ignored", count=still - self._still_ignored_counted)
+            self._still_ignored_counted = still
         # Weak openings refused at a place that never had a strong detection.
         refused = self.engine.counters["weak_open_refused"]
         if refused > self._weak_refused_counted:

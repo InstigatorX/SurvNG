@@ -69,3 +69,54 @@ def merge_same_kind(items: Iterable, threshold: float) -> list:
             continue
         kept.append(item)
     return kept
+
+
+def shift_heights(a: Box, b: Box) -> float:
+    """How far the centre moved from a to b, in box heights (the larger of the two)."""
+    height = max(a[3] - a[1], b[3] - b[1], 1e-6)
+    dx = (a[0] + a[2] - b[0] - b[2]) / 2.0
+    dy = (a[1] + a[3] - b[1] - b[3]) / 2.0
+    return (dx * dx + dy * dy) ** 0.5 / height
+
+
+def track_anchors(
+    anchors: list[list], boxes: Sequence[Box], t: float, *, min_heights: float, forget_s: float,
+    size_ratio_max: float = 2.0,
+) -> bool:
+    """Update one kind's anchors with this look's boxes; True when a box moved.
+
+    Each anchor is ``[box, last_seen_t]``. Boxes and anchors are matched
+    nearest first, one box per anchor. A matched box at least ``min_heights``
+    from its anchor has moved, and the anchor moves to it; a smaller shift
+    leaves the anchor where it is, so jitter around one place never adds up
+    to movement. A box and an anchor whose heights differ by more than
+    ``size_ratio_max`` are never paired (a different subject, not the same
+    one moving). A box with no anchor left starts a new one (it has not
+    moved yet). Anchors not seen for ``forget_s`` are dropped. Mutates
+    ``anchors`` in place.
+    """
+    def height(box: Box) -> float:
+        return max(box[3] - box[1], 1e-6)
+
+    pairs = sorted(
+        (shift_heights(anchor[0], box), a, b)
+        for a, anchor in enumerate(anchors) for b, box in enumerate(boxes)
+        if max(height(anchor[0]), height(box)) / min(height(anchor[0]), height(box)) <= size_ratio_max
+    )
+    used_anchors: set[int] = set()
+    used_boxes: set[int] = set()
+    moved = False
+    for distance, a, b in pairs:
+        if a in used_anchors or b in used_boxes:
+            continue
+        used_anchors.add(a)
+        used_boxes.add(b)
+        if distance >= min_heights:
+            moved = True
+            anchors[a][0] = boxes[b]
+        anchors[a][1] = t
+    for b, box in enumerate(boxes):
+        if b not in used_boxes:
+            anchors.append([box, t])
+    anchors[:] = [anchor for anchor in anchors if t - anchor[1] <= forget_s]
+    return moved
