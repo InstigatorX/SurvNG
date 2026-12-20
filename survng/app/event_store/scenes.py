@@ -1737,8 +1737,7 @@ class EventStoreSceneMixin:
                                (object_id,)).fetchone()
         if subject is None or subject["association_locked"] or subject["label_override"] is not None:
             return False
-        bounds = conn.execute("select min(captured_epoch),max(captured_epoch) from scene_observations "
-                              "where object_id=?", (object_id,)).fetchone()
+        bounds = conn.execute(JOIN_SUBJECT_SPAN_SQL, (object_id, object_id)).fetchone()
         # Judged while the subject is new; its first seconds decide.
         if bounds[0] is None or bounds[1] - bounds[0] < SUBJECT_HISTORY_MIN_SECONDS \
                 or bounds[1] - bounds[0] > SUBJECT_REST_SECONDS:
@@ -1774,6 +1773,7 @@ class EventStoreSceneMixin:
                 return False
         return self._scene_join_subjects(conn, rested, object_id)
 
+    @timed_scene_phase("explained_subjects_ms")
     def _scene_absorb_explained_subjects(self, conn, episode_id, event_id, gaps):
         """Join subjects whose every sighting a dense track explains.
 
@@ -1795,26 +1795,35 @@ class EventStoreSceneMixin:
         """
         # An identity can span cameras and tracking runs. Never interpolate
         # between their coordinates or count their samples as one track.
-        tracks = {}
-        for row in conn.execute(
-                "select o.object_id,o.track_key,o.captured_epoch,o.payload_json "
-                "from scene_observations o join scene_objects s on s.id=o.object_id "
-                "where o.episode_id=? and o.event_id=? and o.track_key like '%:tracking:%' "
-                "and s.association_locked=0 and s.label_override is null order by o.captured_epoch",
-                (episode_id, event_id)):
-            tracks.setdefault((row[0], row[1]), []).append((row[2], json.loads(row[3])))
-        tracks = {key: track for key, track in tracks.items() if len(track) >= 2}
-        if not tracks:
-            return False
-        low = min(track[0][0] for track in tracks.values()) - EXPLAINED_OTHER_SECONDS
-        high = max(track[-1][0] for track in tracks.values()) + EXPLAINED_OTHER_SECONDS
-        rows = conn.execute(
-            "select o.id,o.object_id,o.captured_epoch,o.track_key,o.payload_json,s.association_locked,s.label_override "
+        # Return each bounded episode query in one SQLite/Python handoff.
+        # Keep capture times round-trippable at a sampling or gap boundary.
+        # The second query includes every track row and its possible rivals,
+        # so decode each payload once, in the same writer snapshot.
+        ordered = conn.execute(
+            "select json_group_array(json_array(id,object_id,track_key,printf('%!.26g',captured_epoch))) "
+            "from (select o.id,o.object_id,o.track_key,o.captured_epoch "
             "from scene_observations o join scene_objects s on s.id=o.object_id "
-            "where o.episode_id=? and o.captured_epoch between ? and ?", (episode_id, low, high)).fetchall()
-        sightings = [(row["id"], row["object_id"], row["captured_epoch"], row["track_key"],
-                      json.loads(row["payload_json"]), bool(row["association_locked"] or row["label_override"] is not None))
-                     for row in rows]
+            "where o.episode_id=? and o.event_id=? and o.track_key like '%:tracking:%' "
+            "and s.association_locked=0 and s.label_override is null order by o.captured_epoch)",
+            (episode_id, event_id)).fetchone()[0]
+        members = {}
+        for observation, subject, key, epoch in json.loads(ordered):
+            members.setdefault((subject, key), []).append((float(epoch), observation))
+        members = {key: track for key, track in members.items() if len(track) >= 2}
+        if not members:
+            return False
+        low = min(track[0][0] for track in members.values()) - EXPLAINED_OTHER_SECONDS
+        high = max(track[-1][0] for track in members.values()) + EXPLAINED_OTHER_SECONDS
+        rows = conn.execute(
+            "select json_group_array(json_array(o.id,o.object_id,printf('%!.26g',o.captured_epoch),"
+            "o.track_key,json(o.payload_json),s.association_locked or s.label_override is not null)) "
+            "from scene_observations o join scene_objects s on s.id=o.object_id "
+            "where o.episode_id=? and o.captured_epoch between ? and ?", (episode_id, low, high)).fetchone()[0]
+        sightings = [(oid, subject, float(epoch), key, item, bool(corrected))
+                     for oid, subject, epoch, key, item, corrected in json.loads(rows)]
+        payloads = {row[0]: row[4] for row in sightings}
+        tracks = {key: [(epoch, payloads[oid]) for epoch, oid in track] for key, track in members.items()}
+        times_by_track = {key: [epoch for epoch, _ in track] for key, track in tracks.items()}
         tracked_subjects = {object_id for object_id, _ in tracks}
         candidates = {}
         for observation_id, object_id, captured, track_key, item, corrected in sightings:
@@ -1825,7 +1834,8 @@ class EventStoreSceneMixin:
 
         def in_frame(captured):
             start = bisect.bisect_left(frame_epochs, (captured - SUBJECT_SAME_FRAME_SECONDS, -1))
-            for epoch, index in frame_epochs[start:]:
+            for position in range(start, len(frame_epochs)):
+                epoch, index = frame_epochs[position]
                 if epoch > captured + SUBJECT_SAME_FRAME_SECONDS:
                     break
                 yield sightings[index]
@@ -1851,10 +1861,9 @@ class EventStoreSceneMixin:
             return (captured > _association_barrier(sample) and epoch > _association_barrier(item)
                     and recording_span(epoch, gaps) == recording_span(captured, gaps))
 
-        def explains(object_id, track, subject, seen):
+        def explains(object_id, track, times, subject, seen):
             label = track[0][1].get("label")
             reach = EXPLAINED_VEHICLE_SECONDS if label in EXPLAINED_VEHICLE_LABELS else EXPLAINED_OTHER_SECONDS
-            times = [epoch for epoch, _ in track]
             judged = 0
             for captured, track_key, item, corrected, observation_id in seen:
                 if corrected or ":tracking:" in str(track_key or "") or item.get("label") != label:
@@ -1872,7 +1881,13 @@ class EventStoreSceneMixin:
                 if not single(observation_id, captured, track_key, item):
                     return False
                 index = bisect.bisect_left(times, captured - SUBJECT_SAME_FRAME_SECONDS)
-                same = [entry for entry in track[index:] if abs(entry[0] - captured) <= SUBJECT_SAME_FRAME_SECONDS]
+                same = []
+                for position in range(index, len(track)):
+                    entry = track[position]
+                    if entry[0] - captured > SUBJECT_SAME_FRAME_SECONDS:
+                        break
+                    if abs(entry[0] - captured) <= SUBJECT_SAME_FRAME_SECONDS:
+                        same.append(entry)
                 if same:
                     # The tracking pass reports an object once a frame: its
                     # other detection in that frame is another object.
@@ -1909,10 +1924,11 @@ class EventStoreSceneMixin:
             main = [entry[0] for entry in seen if entry[2].get("frame_source") in EXPLAINED_MAIN_SOURCES]
             if not main:
                 continue
-            fits = [object_id for (object_id, _), track in tracks.items()
-                    if track[0][0] - EXPLAINED_END_SECONDS <= min(main)
-                    and max(main) <= track[-1][0] + EXPLAINED_END_SECONDS
-                    and explains(object_id, track, subject, seen)]
+            first, last = min(main), max(main)
+            fits = [key[0] for key, track in tracks.items()
+                    if track[0][0] - EXPLAINED_END_SECONDS <= first
+                    and last <= track[-1][0] + EXPLAINED_END_SECONDS
+                    and explains(key[0], track, times_by_track[key], subject, seen)]
             if len(fits) != 1:
                 continue
             # Every sighting of the subject, not only those in this window.
@@ -1923,6 +1939,54 @@ class EventStoreSceneMixin:
             # would have before: that pass named them one object.
             joined = self._scene_join_subjects(conn, fits[0], subject) or joined
         return joined
+
+    @staticmethod
+    def _scene_possible_claims(conn, episode_id, claims):
+        """Skip sightings that cannot explain an untracked singleton.
+
+        Joins can remove singletons, never create them. They can only move
+        a subject's start earlier. Use those facts to rule out work, leaving
+        each possible match to the normal judge in the original order.
+        """
+        earliest = min(min(since, captured - 2 * SUBJECT_PATH_SECONDS)
+                       for _, since, captured, _, _ in claims)
+        latest = max(claim[2] for claim in claims)
+        rows = conn.execute(
+            "select o.captured_epoch,json_extract(o.payload_json,'$.label') from scene_observations o "
+            "where o.episode_id=? and o.captured_epoch between ? and ? and o.track_key='' "
+            "and not exists (select 1 from scene_observations x where x.object_id=o.object_id and x.id!=o.id) "
+            "order by o.captured_epoch limit 257", (episode_id, earliest, latest)).fetchall()
+        if not rows:
+            return
+        if len(rows) > 256:
+            # A partial list cannot rule out any claim.
+            yield from claims
+            return
+        by_label = {}
+        for epoch, label in rows:
+            by_label.setdefault(label, []).append(epoch)
+        starts = {}
+        for claim in claims:
+            observation, since, captured, subject, label = claim
+            if not isinstance(label, str):
+                yield claim
+                continue
+            times = by_label.get(label, ())
+            stop = bisect.bisect_left(times, captured)
+            if not stop:
+                continue
+            if times[stop - 1] > since:
+                yield claim  # Direct evidence between these two sightings.
+                continue
+            # Only the first seconds of a subject can infer an earlier path.
+            # A join may have changed its ID since the claim was enqueued.
+            if subject not in starts:
+                starts[subject] = conn.execute(
+                    "select min(captured_epoch) from scene_observations where object_id="
+                    "(select object_id from scene_observations where id=?)", (observation,)).fetchone()[0]
+            began = starts[subject]
+            if began is None or (captured - began <= SUBJECT_PATH_SECONDS and times[0] < began):
+                yield claim
 
     def _scene_claim_glimpses(self, conn, episode_id, observation_id, since, judge):
         """Join the glimpses a subject's stored sighting shows to be that subject.
@@ -2271,10 +2335,9 @@ class EventStoreSceneMixin:
         row = dict(row)
         at = _epoch(row["created_at"])
         event_id, camera_id = int(row["id"]), str(row["camera_id"])
-        semantic_media_before = int(conn.execute(
-            "select count(*) from scene_observations where event_id=? and snapshot_path!=''",
-            (event_id,),
-        ).fetchone()[0])
+        # Projection only adds snapshot links. Track this event's additions
+        # here instead of rereading every earlier sighting at both ends.
+        semantic_media_added = False
         episode = conn.execute("select p.* from scene_episodes p join scene_event_membership m "
                                "on m.episode_id=p.id where m.event_id=?", (event_id,)).fetchone()
         new_event = episode is None
@@ -2480,6 +2543,43 @@ class EventStoreSceneMixin:
             return continued_subject(evidence, captured, subjects_in_frame(captured) | {object_id},
                                      activity=True, inferred=inferred)
 
+        # A repeated tracked alias can be appended without a per-sighting
+        # shared-frame query only when no other pass could explain the box.
+        # Check existing frames in one indexed pass, allowing for the same
+        # timestamp tolerance (and padding) as the authoritative lookup.
+        exact = sorted({captured for captured, _, item in frames
+                        if tracking and item.get("frame_timestamp_exact")
+                        and item.get("recording_path") and _tracked(scene_track_key(item))})
+        occupied = {exact[r[0]] for r in conn.execute(
+            "select distinct k.key from json_each(?) k cross join scene_observations o "
+            "on o.episode_id=? and o.captured_epoch between k.value-0.02 and k.value+0.02",
+            (_json(exact), episode_id))} if exact else set()
+
+        def may_share_frame(item, captured):
+            if not item.get("frame_timestamp_exact") or not item.get("recording_path"):
+                return False
+            if captured in occupied:
+                return True
+            # Include peers inserted earlier in this projection. Their paths
+            # may already have been removed from the in-memory payload.
+            start = bisect.bisect_left(frame_epochs, captured - 0.02)
+            end = bisect.bisect_right(frame_epochs, captured + 0.02)
+            return any(other is not item and other.get("frame_timestamp_exact")
+                       and other.get("label") == item.get("label") and _overlap(item, other) >= 0.95
+                       for _, _, other in frames[start:end])
+
+        pending_sightings = []
+
+        def flush_sightings():
+            if pending_sightings:
+                conn.execute(
+                    "insert into scene_observations(id,event_id,episode_id,object_id,camera_id,captured_epoch,"
+                    "track_key,object_index,payload_json,snapshot_path,recording_path,source_observation_id) values "
+                    + ",".join(["(?,?,?,?,?,?,?,?,?,?,?,?)"] * len(pending_sightings)),
+                    [value for sighting in pending_sightings for value in sighting],
+                )
+                pending_sightings.clear()
+
         for index, item in candidates:
             try:
                 confidence = float(item.get("confidence") or 0)
@@ -2498,6 +2598,15 @@ class EventStoreSceneMixin:
                 box={k:float(v) for k,v in box.items()}
             observation_id, source_observation_id = identify(item, captured)
             item["source_observation_id"] = source_observation_id
+            # Only fresh rows extending a known tracked alias use last_seen
+            # without querying their peers. Flush before any other association,
+            # including a replay or a possible shared frame in this batch.
+            append_only = (tracking and index is None and not item.get("snapshot_path")
+                           and _tracked(association_key) and association_key in alias_subjects
+                           and source_observation_id not in owners and observation_id not in stored
+                           and not may_share_frame(item, captured))
+            if not append_only:
+                flush_sightings()
             if index is not None:
                 cover_observations[index] = observation_id
             # A matching alias needs no reassignment. Missing media, changed
@@ -2514,7 +2623,7 @@ class EventStoreSceneMixin:
             existing = None
             if source_observation_id in owners or observation_id in stored:
                 existing = conn.execute(
-                    "select o.snapshot_path,o.object_id,s.association_locked,s.label_override "
+                    "select o.event_id,o.snapshot_path,o.object_id,s.association_locked,s.label_override "
                     "from scene_observations o join scene_objects s on s.id=o.object_id where o.id=?",
                     (observation_id,)).fetchone()
             if existing:
@@ -2534,6 +2643,8 @@ class EventStoreSceneMixin:
                 if supporting and not existing["snapshot_path"] and self._scene_snapshot_available(conn, supporting):
                     conn.execute("update scene_observations set snapshot_path=? where id=?",(supporting,observation_id))
                     self._register_scene_snapshot(conn, supporting, camera_id, captured, row, item)
+                    if existing["event_id"] == event_id:
+                        semantic_media_added = True
                     changed=True
                 continue
             previous = None
@@ -2562,7 +2673,7 @@ class EventStoreSceneMixin:
                 previous, keyless = None, True
             # The widened range lets the episode/time index seek; abs() stays exact.
             shared = []
-            if item.get("frame_timestamp_exact") and item.get("recording_path"):
+            if not append_only and item.get("frame_timestamp_exact") and item.get("recording_path"):
                 shared = conn.execute(
                     "select o.* from scene_observations o join scene_objects s on s.id=o.object_id "
                     "where o.episode_id=? and o.captured_epoch between ? and ? "
@@ -2604,6 +2715,7 @@ class EventStoreSceneMixin:
                 snapshot = ""
             if snapshot:
                 self._register_scene_snapshot(conn, snapshot, camera_id, captured, row, item)
+                semantic_media_added = True
             recording = self._recordings.portable(item.get("recording_path") or row.get("recording_path"))
             # Only a matched presentation box knows the final live role.
             # Shadow mode records no suppression decision. Keep this hint
@@ -2614,8 +2726,13 @@ class EventStoreSceneMixin:
             item.pop("snapshot_path",None)
             item.pop("recording_path",None)
             reason = self._recordings.reason(conn, recording, event_id=event_id, source_id=source_observation_id)
-            conn.execute("insert into scene_observations(id,event_id,episode_id,object_id,camera_id,captured_epoch,track_key,object_index,payload_json,snapshot_path,recording_path,source_observation_id) values(?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (observation_id,event_id,episode_id,object_id,camera_id,captured,track_key,index,_json(item),snapshot,"" if reason else recording,source_observation_id))
+            pending_sightings.append((observation_id, event_id, episode_id, object_id, camera_id, captured,
+                                      track_key, index, _json(item), snapshot, "" if reason else recording,
+                                      source_observation_id))
+            # Keep twelve-column rows within SQLite's 999-parameter limit.
+            # A recording issue also needs its parent sighting immediately.
+            if not append_only or reason or len(pending_sightings) >= 80:
+                flush_sightings()
             if reason:
                 self._recordings.record_issue(conn, "scene_id", observation_id, recording, reason)
             note_zones(observation_id, item, fresh=True)
@@ -2628,7 +2745,8 @@ class EventStoreSceneMixin:
                 late_sighting = True
             settling.append(object_id)
             if claim_since is not None:
-                claims.append((observation_id, claim_since, captured))
+                claims.append((observation_id, claim_since, captured, object_id, item.get("label")))
+        flush_sightings()
         # Association reads sightings and aliases, not their alert decisions.
         # Flush before any presentation decision, backfill or alert refresh.
         changed = self._scene_store_decisions(conn, pending_decisions, retrospective) or changed
@@ -2641,20 +2759,8 @@ class EventStoreSceneMixin:
         # Judged once the whole batch is stored, so that no subject is ahead
         # of the others in its frame.
         if claims:
-            # Claims can only absorb untracked singletons. Joins cannot
-            # create any, so one indexed probe can rule out the whole batch.
-            # Direct claims start at the previous sighting. Inferred claims
-            # reach one path before a start at most one path behind the frame.
-            earliest_claim = min(min(since, captured - 2 * SUBJECT_PATH_SECONDS)
-                                 for _, since, captured in claims)
-            if conn.execute(
-                "select 1 from scene_observations o where o.episode_id=? and o.captured_epoch between ? and ? "
-                "and o.track_key='' and not exists (select 1 from scene_observations x "
-                "where x.object_id=o.object_id and x.id!=o.id) limit 1",
-                (episode_id, earliest_claim, max(captured for _, _, captured in claims)),
-            ).fetchone():
-                for observation_id, since, _ in claims:
-                    self._scene_claim_glimpses(conn, episode_id, observation_id, since, stored_sighting_continues)
+            for observation_id, since, *_ in self._scene_possible_claims(conn, episode_id, claims):
+                self._scene_claim_glimpses(conn, episode_id, observation_id, since, stored_sighting_continues)
         for object_id in dict.fromkeys(settling):
             changed = self._scene_settle_subject(conn, object_id, settled_sighting_continues) or changed
         if tracking and tracking.get("state") in FINISHED_TRACKING:
@@ -2727,11 +2833,7 @@ class EventStoreSceneMixin:
             )
         if changed or coverage_changed:
             self._scene_changed(conn,incident_id,notify=notify)
-        semantic_media_after = int(conn.execute(
-            "select count(*) from scene_observations where event_id=? and snapshot_path!=''",
-            (event_id,),
-        ).fetchone()[0])
-        if not historical and semantic_media_after > semantic_media_before:
+        if not historical and semantic_media_added:
             conn.execute(
                 "update events set scene_media_revision=scene_media_revision+1 where id=?",
                 (event_id,),

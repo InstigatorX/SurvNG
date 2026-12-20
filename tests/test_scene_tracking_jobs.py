@@ -1435,6 +1435,7 @@ def test_fresh_tracking_reads_each_frame_once_and_loads_unrelated_context(tmp_pa
     store.update_object_tracking(event["id"], payload)
     metrics = next(row for row in table.snapshot()["sites"] if "update_object_tracking" in row["site"])
     assert metrics["last_new_samples_count"] == metrics["last_context_reused_count"] == 40
+    assert metrics["last_writer_cpu_ms"] > 0
     assert metrics["last_context_reads_count"] == 1
     assert metrics["last_projected_new_count"] == 40
     assert roles == [None] * 40
@@ -1495,6 +1496,7 @@ def test_tracking_batches_projection_writes_without_marking_live_decisions(tmp_p
         assert not conn.execute("pragma foreign_key_check").fetchall()
     assert 0 < sum("where object_id=(select object_id from scene_track_aliases" in sql
                    for sql in calls) <= 2
+    assert 0 < sum("into scene_observations(" in sql for sql in calls) <= count // 80 + 2
     for table in ("scene_observation_decisions", "scene_retrospective_decisions", "scene_observation_zones"):
         assert 0 < sum(f"into {table}" in sql for sql in calls) <= count // 200 + 2, table
 
