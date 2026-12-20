@@ -2721,7 +2721,11 @@ class EventStore(
     ) -> dict[str, Any] | None:
         """Atomically replace tracking metadata without losing concurrent event data."""
         with self._recording_write("", [tracking, tracked_objects]) as conn:
+            conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
+            # The authorizer gates writer acquisition. Once owned, avoid
+            # a Python callback for every column in each prepared statement.
+            conn.prepare_without_authorizer()
             row = conn.execute(
                 "select * from events where id = ?",
                 (event_id,),

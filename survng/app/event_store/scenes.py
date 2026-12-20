@@ -2245,10 +2245,23 @@ class EventStoreSceneMixin:
         settling = []
         late_sighting = False
 
+        # Source ownership is stable for a projection. A join can change a
+        # subject while the loop runs, so keep reading mutable rows on hits.
+        sources = {}
+        for captured, _, item in frames:
+            try:
+                sources[id(item)] = observation_identity(camera_id, captured, item)
+            except (ValueError, TypeError):
+                # Preserve validation in the candidate loop for malformed boxes.
+                continue
+        owners = json.loads(conn.execute(
+            "select json_group_object(o.id,o.episode_id) from json_each(?) k "
+            "cross join scene_observations o on o.id=k.value",
+            (_json(list(set(sources.values()))),)).fetchone()[0]) if sources else {}
+
         def identify(item, captured):
-            source = observation_identity(camera_id, captured, item)
-            owner = conn.execute("select episode_id from scene_observations where id=?", (source,)).fetchone()
-            if owner and owner[0] != episode_id:
+            source = sources.get(id(item)) or observation_identity(camera_id, captured, item)
+            if source in owners and owners[source] != episode_id:
                 # The same acquired frame may be in overlapping episode
                 # windows. Each episode needs its own association to it.
                 return "observation-" + hashlib.sha256(_json([source, episode_id]).encode()).hexdigest()[:32], source
@@ -2351,8 +2364,12 @@ class EventStoreSceneMixin:
             item["source_observation_id"] = source_observation_id
             if index is not None:
                 cover_observations[index] = observation_id
-            existing=conn.execute("select o.snapshot_path,o.object_id,s.association_locked,s.label_override "
-                                  "from scene_observations o join scene_objects s on s.id=o.object_id where o.id=?", (observation_id,)).fetchone()
+            existing = None
+            if source_observation_id in owners or observation_id in stored:
+                existing = conn.execute(
+                    "select o.snapshot_path,o.object_id,s.association_locked,s.label_override "
+                    "from scene_observations o join scene_objects s on s.id=o.object_id where o.id=?",
+                    (observation_id,)).fetchone()
             if existing:
                 if getattr(conn, "recording_verdicts", None) and self._recordings.retry(conn, "scene_id", observation_id):
                     changed = True
@@ -2363,7 +2380,8 @@ class EventStoreSceneMixin:
                     prior_track=conn.execute("select object_id from scene_track_aliases where episode_id=? and track_key=?",(episode_id,association_key)).fetchone()
                     if prior_track and prior_track[0]!=existing["object_id"]:
                         changed=self._scene_join_subjects(conn,existing["object_id"],prior_track[0]) or changed
-                    if prior_track or not (existing["association_locked"] or existing["label_override"]):
+                    if (prior_track and prior_track[0] != existing["object_id"]) or (
+                            not prior_track and not (existing["association_locked"] or existing["label_override"])):
                         conn.execute("insert or ignore into scene_track_aliases values(?,?,?)",(episode_id,association_key,existing["object_id"]))
                 supporting=portable_media_path(self.storage_dir,str(item.get("snapshot_path") or (row.get("snapshot_path") if index is not None and item.get("snapshot_visible") is not False else "") or ""))
                 if supporting and not existing["snapshot_path"] and self._scene_snapshot_available(conn, supporting):
@@ -2415,7 +2433,7 @@ class EventStoreSceneMixin:
                 conn.execute("insert into scene_objects(id,episode_id,facet_label) values(?,?,?)",
                              (object_id,episode_id,label))
                 self._note_scene_label(conn, label)
-            if association_key:
+            if association_key and claim_since is None:
                 conn.execute("insert or ignore into scene_track_aliases values(?,?,?)",(episode_id,association_key,object_id))
             explicit_snapshot = str(item.get("snapshot_path") or "")
             snapshot = explicit_snapshot or (str(row.get("snapshot_path") or "") if index is not None and item.get("snapshot_visible") is not False else "")

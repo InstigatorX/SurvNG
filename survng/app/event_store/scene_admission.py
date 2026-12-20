@@ -193,21 +193,38 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             for sample in batches:
                 metadata = dict(sample.get("metadata") or {})
                 source = str(metadata.get("source") or sample.get("source") or "recorded_main")
-                frame_metadata[(float(sample["captured_epoch"]), source)] = (sample, metadata)
-                groups.setdefault((float(sample["captured_epoch"]), source), [])
+                frame = (float(sample["captured_epoch"]), source)
+                frame_metadata[frame] = (sample, metadata, item.get("status") == "object_tracking")
+                groups.setdefault(frame, [])
+        # Only independent, complete tracker frames can be acquired together.
+        # A repeated ID must still go through collision validation in order.
+        requests, frames, seen = [], {}, set()
         for (captured, source), observations in groups.items():
-            batch, metadata = frame_metadata.get((captured, source), ({}, {}))
+            batch, metadata, tracking = frame_metadata.get((captured, source), ({}, {}, False))
             sample_id = batch.get("id") or "sample-event-" + _identity([row["id"], captured, source, observations])
+            metadata = {"legacy_event_id": row["id"], "analysis_unknown": source in {"legacy", "event_notice"}, **metadata}
+            status = batch.get("status", "complete")
+            requests.append((sample_id, captured, source, status, metadata, observations))
+            if str(sample_id) in seen:
+                frames.pop(str(sample_id), None)
+            elif (tracking and status == "complete" and source in ("tracking", "recorded_main")
+                  and isinstance(sample_id, str) and not sample_id.startswith("sample-analysis-")):
+                frames[sample_id] = (captured, source, metadata, observations)
+            seen.add(str(sample_id))
+        fresh = self._acquire_new_tracking_samples(
+            conn, frames, row["camera_id"], row["id"], row.get("recording_path") or "")
+        for sample_id, captured, source, status, metadata, observations in requests:
+            if sample_id in fresh:
+                samples.append(fresh[sample_id])
+                continue
             # A failed retry must not inherit detections from earlier successful
             # analyses. Retain those separately below without erasing the failure.
             sample = self._acquire_scene_sample(
                 conn, sample_id=sample_id, camera_id=row["camera_id"], captured_epoch=captured,
-                source=source, status=batch.get("status", "complete"),
-                observations=[] if batch.get("status") == "failed" else observations,
-                metadata={"legacy_event_id": row["id"], "analysis_unknown": source in {"legacy", "event_notice"}, **metadata},
+                source=source, status=status, observations=[] if status == "failed" else observations,
+                metadata=metadata,
                 recording_path=row.get("recording_path") or "", recording_event_id=row["id"],
             )
-            self._link_scene_acquisition(conn, sample_id=sample_id, event_id=row["id"])
             samples.append(sample)
             # Retained events can reference an earlier analysis of this capture
             # while later tracking contributes more detections. Preserve the
@@ -225,8 +242,10 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                     metadata={"source":source,"analysis_of_sample_id":sample_id},
                     recording_path=row.get("recording_path") or "", recording_event_id=row["id"],
                 )
-                self._link_scene_acquisition(conn, sample_id=variant_id, event_id=row["id"])
                 samples.append(variant)
+        # Unsupported events can return before admission. Their acquisition
+        # links must survive too, including analyses of a failed capture.
+        self._link_scene_acquisitions(conn, sample_ids=[s["id"] for s in samples], event_id=row["id"])
         return samples
 
     def _mark_pending_look(self, samples, objects):
@@ -387,8 +406,10 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         qualification = next((o.get("motion_qualification", {}) for o in objects if o.get("status") == "motion_qualification"), {})
         sample_ids = qualification.get("scene_sample_ids") or []
         with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
-            samples = [self._scene_sample(conn, key) for key in sample_ids]
-            samples = [s for s in samples if s is not None]
+            # Qualification can reference the same retained sample more
+            # than once. Preserve its order and omit missing IDs as before.
+            retained = self._samples_by_id(conn, sample_ids)
+            samples = [retained[str(key)] for key in sample_ids if key is not None and str(key) in retained]
             samples.extend(self._acquire_event_samples(conn, row, objects))
         conn.count_phase_items("loaded_samples_count", len(samples))
         sample_ids = list(dict.fromkeys(s["id"] for s in samples))
@@ -580,8 +601,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 conn.execute("insert into scene_candidate_admissions values(?,?,?,?)",
                              (candidate["id"],candidate["lease_generation"],decision_id,row["id"]))
                 conn.execute("update scene_candidate_jobs set decision_id=? where id=?", (decision_id,candidate["id"]))
-        for key in sample_ids:
-            self._link_scene_acquisition(conn, sample_id=key, event_id=row["id"])
+        self._link_scene_acquisitions(conn, sample_ids=retained, event_id=row["id"])
         # The complete bounded scene joins the episode, regardless of whether
         # these observations helped establish it or qualify for an alert.
         context_start = min(episode["start_epoch"], min(s["captured_epoch"] for s in samples))
@@ -725,12 +745,18 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             return len(ids)
 
     def _project_acquired_context(self, conn, episode, anchor, samples, *, notify=True, retrospective=False):
+        # A context page may overlap an earlier pass. Only newly claimed
+        # samples contribute evidence, in input order regardless of RETURNING.
+        added = {row[0] for row in conn.execute(
+            "insert or ignore into acquired_sample_episodes(sample_id,episode_id) "
+            "select value,? from json_each(?) returning sample_id",
+            (episode["id"], _json([s["id"] for s in samples])))}
+        self._link_scene_acquisitions(conn, sample_ids=sorted(added), event_id=anchor["id"])
         evidence = []
         for sample in samples:
-            if conn.execute("select 1 from acquired_sample_episodes where sample_id=? and episode_id=?", (sample["id"],episode["id"])).fetchone():
+            if sample["id"] not in added:
                 continue
-            conn.execute("insert into acquired_sample_episodes values(?,?)", (sample["id"],episode["id"]))
-            self._link_scene_acquisition(conn, sample_id=sample["id"], event_id=anchor["id"])
+            added.remove(sample["id"])
             for observation in sample["observations"]:
                 # Capture clocks may retain more precision than a detector's
                 # timestamp. Source identity belongs to the retained observation;
