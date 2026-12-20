@@ -614,6 +614,7 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
     _write_lock: threading.RLock | None = None
     _writer_lock_held = False
     _write_lock_acquired_at = 0.0
+    _writer_cpu_started = 0.0
     _write_lock_wait_ms = 0.0
     _readers: WeakSet[_MainCursor]
     _pending_sql = ""
@@ -804,6 +805,8 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             self._write_lock_wait_ms += (time.perf_counter() - started) * 1000.0
         self._writer_lock_held = True
         self._write_lock_acquired_at = time.perf_counter()
+        if self._phase_ms is not None and "writer_cpu_ms" in self._phase_ms:
+            self._writer_cpu_started = time.thread_time()
 
     def _release_write_lock(self, *, closed: bool = False) -> None:
         if not self._writer_lock_held or (not closed and self.in_transaction):
@@ -820,6 +823,11 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             ) * 1000.0
             assert self._write_lock is not None
             self._write_lock.release()
+            if self._writer_cpu_started and self._phase_ms is not None:
+                # CPU, distinct from wall time spent on media, SQLite sync or
+                # waiting to run. Inclusive of SQLite on this same thread.
+                self._phase_ms["writer_cpu_ms"] += (time.thread_time() - self._writer_cpu_started) * 1000.0
+                self._writer_cpu_started = 0.0
 
     def _execute(self, call: Any, sql: str, parameters: Any) -> None:
         if self._writer_lock_held:

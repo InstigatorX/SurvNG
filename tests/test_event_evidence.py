@@ -84,6 +84,31 @@ def test_new_scene_observation_keeps_semantic_projection_durable(tmp_path):
     assert updates[0]["payload"]["reason"] == "scene_observation_added"
 
 
+def test_projection_counts_only_new_snapshot_links_once_per_save(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store)
+    event_id = event["id"]
+    revision = store.get(event_id)["scene_media_revision"]
+    for pending in store.pending_evidence_updates():
+        store.acknowledge_evidence_update(pending["id"])
+    sightings = [provisional(captured_at_epoch=1001.0 + i, scene_track_key=f"track-{i}") for i in range(2)]
+    store.record_scene_observations(event_id, sightings)
+    assert store.get(event_id)["scene_media_revision"] == revision
+    assert not store.pending_evidence_updates()
+
+    linked = [dict(item, snapshot_path=f"scene-{i}.webp") for i, item in enumerate(sightings)]
+    store.record_scene_observations(event_id, linked)
+    assert store.get(event_id)["scene_media_revision"] == revision + 1
+    update, = store.pending_evidence_updates()
+    assert update["payload"]["reason"] == "scene_observation_added"
+    store.acknowledge_evidence_update(update["id"])
+
+    store.record_scene_observations(event_id, linked)
+    store.record_scene_observations(event_id, [dict(item, snapshot_path="other.webp") for item in sightings])
+    assert store.get(event_id)["scene_media_revision"] == revision + 1
+    assert not store.pending_evidence_updates()
+
+
 def test_cover_commit_revision_cas_and_noop_are_atomic(tmp_path):
     store = EventStore(tmp_path)
     event = add(store)

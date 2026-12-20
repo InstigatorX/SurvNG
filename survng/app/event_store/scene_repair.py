@@ -329,7 +329,7 @@ class EventStoreSceneRepairMixin:
                 conn.execute(REPAIR_PAGES_SQL, (json.dumps(affected),)).fetchall()
 
         with self._connect().bulk_writer(self._lock, prefetch) as conn:
-            conn.profile_phases("alert_refresh_ms")
+            conn.profile_phases("alert_refresh_ms", "writer_cpu_ms")
             conn.execute("begin immediate")
             conn.prepare_without_authorizer()
             if queued and not _still_due(conn, snapshot.episode_id, now):
