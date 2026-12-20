@@ -369,6 +369,21 @@ def database_metrics_snapshot(*, include_subsecond: bool = False) -> dict[str, A
     return snapshot
 
 
+def _metric_failure(error: Exception) -> None:
+    global _METRIC_FAILURES
+    _METRIC_FAILURES += 1
+    if _METRIC_FAILURES == 1:
+        LOGGER.warning("database metric recording failed (%s)", type(error).__name__)
+
+
+def _writer_thread_cpu() -> float | None:
+    try:
+        return time.thread_time()
+    except Exception as error:
+        _metric_failure(error)
+        return None
+
+
 def _record_transaction_safely(
     domain: str,
     started: float | None,
@@ -378,7 +393,6 @@ def _record_transaction_safely(
     slowest_site: str = "",
 ) -> None:
     """Metrics never raise into, or replace an exception of, a transaction."""
-    global _METRIC_FAILURES
     if started is None:
         return
     try:
@@ -415,11 +429,7 @@ def _record_transaction_safely(
                 ) if name in timings},
             )
     except Exception as metric_error:
-        _METRIC_FAILURES += 1
-        if _METRIC_FAILURES == 1:
-            LOGGER.warning(
-                "database metric recording failed (%s)", type(metric_error).__name__
-            )
+        _metric_failure(metric_error)
 
 
 class _MeasuredCursor(sqlite3.Cursor):
@@ -614,7 +624,7 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
     _write_lock: threading.RLock | None = None
     _writer_lock_held = False
     _write_lock_acquired_at = 0.0
-    _writer_cpu_started = 0.0
+    _writer_cpu_started: float | None = None
     _write_lock_wait_ms = 0.0
     _readers: WeakSet[_MainCursor]
     _pending_sql = ""
@@ -806,7 +816,7 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
         self._writer_lock_held = True
         self._write_lock_acquired_at = time.perf_counter()
         if self._phase_ms is not None and "writer_cpu_ms" in self._phase_ms:
-            self._writer_cpu_started = time.thread_time()
+            self._writer_cpu_started = _writer_thread_cpu()
 
     def _release_write_lock(self, *, closed: bool = False) -> None:
         if not self._writer_lock_held or (not closed and self.in_transaction):
@@ -823,11 +833,12 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             ) * 1000.0
             assert self._write_lock is not None
             self._write_lock.release()
-            if self._writer_cpu_started and self._phase_ms is not None:
-                # CPU, distinct from wall time spent on media, SQLite sync or
-                # waiting to run. Inclusive of SQLite on this same thread.
-                self._phase_ms["writer_cpu_ms"] += (time.thread_time() - self._writer_cpu_started) * 1000.0
-                self._writer_cpu_started = 0.0
+            started, self._writer_cpu_started = self._writer_cpu_started, None
+            if started is not None and self._phase_ms is not None and "writer_cpu_ms" in self._phase_ms:
+                # Include SQLite on this thread, excluding time waiting to run.
+                finished = _writer_thread_cpu()
+                if finished is not None:
+                    self._phase_ms["writer_cpu_ms"] += (finished - started) * 1000.0
 
     def _execute(self, call: Any, sql: str, parameters: Any) -> None:
         if self._writer_lock_held:

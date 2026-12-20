@@ -147,6 +147,44 @@ def test_metric_failures_cannot_break_or_mask_a_transaction(database, monkeypatc
         assert connection.execute("select value from t").fetchall() == [(7,)]
 
 
+@pytest.mark.parametrize("failure_at", ["acquire", "release"])
+def test_cpu_timer_failure_preserves_commit_and_rollback(database, monkeypatch, failure_at):
+    connect, lock = database
+    failures = main_database._METRIC_FAILURES
+    readings = iter(["acquire", "release", "acquire", "release"] if failure_at == "release"
+                    else ["acquire", "acquire"])
+
+    def clock():
+        if next(readings) == failure_at:
+            raise OSError("CPU timer unavailable")
+        return 1.0
+
+    monkeypatch.setattr(main_database.time, "thread_time", clock)
+    with connect() as conn:
+        conn.profile_phases("writer_cpu_ms")
+        conn.execute("insert into t(value) values (1)")
+    with pytest.raises(ValueError, match="original"):
+        with connect() as conn:
+            conn.profile_phases("writer_cpu_ms")
+            conn.execute("insert into t(value) values (2)")
+            raise ValueError("original")
+    assert main_database._METRIC_FAILURES == failures + 2
+    _assert_free_from_other_thread(lock)
+    with connect() as conn:
+        assert conn.execute("select value from t").fetchall() == [(1,)]
+
+
+def test_changing_phase_profile_during_write_preserves_commit(database):
+    connect, lock = database
+    with connect() as conn:
+        conn.profile_phases("writer_cpu_ms")
+        conn.execute("insert into t(value) values (1)")
+        conn.profile_phases("another_phase_ms")
+    _assert_free_from_other_thread(lock)
+    with connect() as conn:
+        assert conn.execute("select value from t").fetchall() == [(1,)]
+
+
 def test_domain_factories_are_labelled_and_bounded(tmp_path: Path) -> None:
     class _Index(RecordingIndexMixin):
         def __init__(self, path):
