@@ -68,7 +68,7 @@ REPORT_AFTER_MIDNIGHT_S = 300.0
 STAGES = (
     "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
-    "trigger_lost", "trigger_queue_full", "weak_ignored",
+    "trigger_lost", "trigger_queue_full", "weak_ignored", "weak_open_refused",
 )
 
 
@@ -153,6 +153,7 @@ class ShadowRuntime:
         self._running = False
         self._unwritten: list[dict[str, Any]] = []
         self._weak_ignored_counted = 0
+        self._weak_refused_counted = 0
         self._counts = {"open_stretches": 0, "open_incidents": 0, "open_gaps": 0, "cameras": 0}
 
     # ------------------------------------------------------------ lifecycle
@@ -704,6 +705,11 @@ class ShadowRuntime:
         if ignored > self._weak_ignored_counted:
             self.ledger.add("weak_ignored", count=ignored - self._weak_ignored_counted)
             self._weak_ignored_counted = ignored
+        # Weak openings refused at a place that never had a strong detection.
+        refused = self.engine.counters["weak_open_refused"]
+        if refused > self._weak_refused_counted:
+            self.ledger.add("weak_open_refused", count=refused - self._weak_refused_counted)
+            self._weak_refused_counted = refused
         records = self._unwritten + self.engine.drain()
         self._unwritten = []
         try:

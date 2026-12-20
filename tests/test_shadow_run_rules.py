@@ -107,12 +107,15 @@ def test_two_strong_frames_must_be_at_least_point_four_seconds_apart():
 
 
 def test_weak_boxes_need_three_of_five_looks():
+    # A faint subject that moves (a new place each look): "3 of 5 weak" opens.
+    # A faint box standing still at a never-strong place does not (see the
+    # bush tests below).
     feed = Feed()
-    feed.look("door", T0, person(0.3))
-    feed.look("door", T0 + 0.5, person(0.3))
+    feed.look("door", T0, person(0.3, box=(0.10, 0.3, 0.18, 0.7)))
+    feed.look("door", T0 + 0.5, person(0.3, box=(0.30, 0.3, 0.38, 0.7)))
     assert feed.engine.stretch_open("door") is None
     feed.look("door", T0 + 1.0)
-    feed.look("door", T0 + 3.0, person(0.3))
+    feed.look("door", T0 + 3.0, person(0.3, box=(0.50, 0.3, 0.58, 0.7)))
     assert feed.engine.stretch_open("door") is not None
 
 
@@ -820,7 +823,7 @@ def test_a_faint_box_that_never_moves_becomes_scenery_after_two_minutes():
     assert strong.spots[0].status == PROVISIONAL
 
 
-def test_once_the_faint_box_is_scenery_trigger_windows_open_nothing():
+def test_the_bush_never_opens_an_incident_or_sounds_before_or_after_it_is_scenery():
     feed = Feed()
     t = _gate_case(feed)
     # Trigger windows go on looking at the bush; after about 2 minutes of looked
@@ -836,11 +839,56 @@ def test_once_the_faint_box_is_scenery_trigger_windows_open_nothing():
             feed.look("gate", watch, *((("person", 0.3, BUSH, "Drive"),) if i % 3 != 2 else ()))
             watch, i = watch + 2, i + 1
         feed.engine.tick(t + 250)
-    windows = [t - (11 - w) * 300 for w in range(12)]
-    early = [s for s in feed.stretches() if windows[0] <= s["opened_t"] < windows[7]]
-    late = [s for s in feed.stretches() if s["opened_t"] >= windows[7]]
-    # Before it is scenery, the unchanged "3 of 5 weak" opening rule still lets
-    # the bush open short false incidents on its own (reported to the owner).
-    assert early and all(s["closed_t"] - s["opened_t"] < 60 for s in early)
-    assert late == []  # after about 2 minutes of looked time: scenery, nothing opens
-    assert len(feed.stretches()) == opened_before + len(early)
+    # The bush never opens anything: not in the first windows (its place has
+    # never had a strong detection) and not after it becomes scenery.
+    assert len(feed.stretches()) == opened_before
+    assert feed.engine.counters["weak_open_refused"] >= 1
+
+
+# ------------------------------------------- weak opening at never-strong places
+def _bush_windows(feed, t, windows=12):
+    for _ in range(windows):
+        t += 300
+        feed.engine.trigger("gate", t)
+        for offset, on in ((0, True), (0.5, True), (1, False), (3, True), (5, True), (8, True)):
+            feed.look("gate", t + offset, *((("person", 0.28 if offset % 2 else 0.32, BUSH, "Drive"),) if on else ()))
+        feed.engine.tick(t + 250)
+    return t
+
+
+def test_a_faint_box_standing_still_opens_nothing_from_the_very_first_window():
+    feed = Feed()
+    t = _bush_windows(feed, T0, windows=1)
+    # The place is decided on the second faint look of the first window: the
+    # first look created the spot, every later look matches a never-strong place.
+    assert feed.stretches() == [] and feed.engine.counters["weak_open_refused"] == 1
+    _bush_windows(feed, t, windows=11)
+    assert feed.stretches() == []
+    assert feed.sounds() == []
+    # Counted once per refused window (until the bush is scenery and nothing is
+    # left to refuse), so the shadow week measures the cost.
+    assert 2 <= feed.engine.counters["weak_open_refused"] <= 12
+
+
+def test_a_place_that_gets_a_strong_detection_opens_normally_from_then_on():
+    feed = Feed()
+    t = _bush_windows(feed, T0, windows=1)
+    assert feed.stretches() == []
+    feed.look("gate", t + 300, ("person", 0.9, BUSH, "Drive"))  # seen clearly once at that place
+    feed.engine.tick(t + 400)
+    t += 600
+    feed.engine.trigger("gate", t)
+    for offset in (0, 0.5, 1, 3):
+        feed.look("gate", t + offset, ("person", 0.3, BUSH, "Drive"))
+    stretch = feed.engine.stretch_open("gate")
+    assert stretch is not None and "person" in stretch.kinds
+
+
+def test_a_faint_person_moving_across_the_frame_still_opens_on_three_of_five():
+    feed = Feed()
+    feed.engine.trigger("gate", T0)
+    for i, offset in enumerate((0, 0.5, 1, 3, 5)):
+        x = 0.1 + 0.15 * i  # a new place on every look
+        feed.look("gate", T0 + offset, ("person", 0.3, (x, 0.3, x + 0.08, 0.75), "Drive"))
+    assert feed.engine.stretch_open("gate") is not None
+    assert feed.engine.counters["weak_open_refused"] == 0
