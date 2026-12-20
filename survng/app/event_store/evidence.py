@@ -12,6 +12,7 @@ from typing import Any
 
 from ..database_polling import polling_connection
 from ..incident_utils import display_confidence
+from .scene_association import FINISHED_TRACKING
 
 
 class EventSnapshotChangedError(RuntimeError):
@@ -160,6 +161,10 @@ class EventStoreEvidenceMixin:
             if self._checkpoint_scene_tracking(conn, event_id, tracking):
                 self._scene_ingest(conn, row, objects=after_objects,
                                    notify=notify, activity=activity, retrospective=demand)
+            # Tracking of this event finished: its episode's subjects are
+            # repaired once no chunk of its analysis job is pending.
+            if str(tracking.get("state") or "") in FINISHED_TRACKING:
+                self._scene_arm_repair(conn, event_id)
         else:
             self._scene_ingest(conn, row, force_revision=changed, objects=after_objects,
                                notify=notify, activity=activity, zone_alert_objects=zone_alert_objects,

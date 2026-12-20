@@ -335,6 +335,10 @@ _SCENE_ASSOCIATION_FIELDS = (
     "refused_assignment_same_instant_attempts", "refused_assignment_off_track_attempts",
     "refused_move_locked_attempts",
     "alert_drain_failures",
+    "repair_applied", "repair_moved_sightings", "repair_new_subjects", "repair_unplaced_sightings",
+    "repair_guard_retries", "repair_given_up", "repair_pinned_decisions", "repair_errors",
+    "repair_dropped_events", "repair_capped_events", "repair_rounds_max", "repair_wait_expired",
+    "repair_jobs_queued", "repair_jobs_given_up", "repair_oldest_queued_seconds", "alert_dirty_events",
 )
 
 

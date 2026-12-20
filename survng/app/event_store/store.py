@@ -48,6 +48,7 @@ from .scene_review import EventStoreSceneReviewMixin
 from .object_classes import EventStoreObjectClassMixin
 from .priority_rules import EventStorePriorityRuleMixin
 from .scene_tracking import EventStoreSceneTrackingMixin
+from .scene_repair import EventStoreSceneRepairMixin
 from .scene_context import EventStoreSceneContextMixin
 from .incident_reviews import EventStoreIncidentReviewMixin
 
@@ -472,6 +473,7 @@ class EventStore(
     EventStoreSceneAcquisitionMixin,
     EventStoreSceneMixin,
     EventStoreSceneTrackingMixin,
+    EventStoreSceneRepairMixin,
     EventStoreEvidenceMixin,
     EventStoreBestCoverMixin,
     EventStoreJobsMixin,
@@ -546,6 +548,10 @@ class EventStore(
         # Queued alert rebuilds passed over until a monotonic time, after their incident failed.
         self._scene_alert_drain_passed: dict[int, float] = {}
         self._scene_alert_drain_next_log = 0.0
+        # Whether scene_regrouping_pins has rows (None: not checked yet), and
+        # the repair's gauges, refreshed by its worker.
+        self._scene_regrouping_pins_present: bool | None = None
+        self._scene_repair_gauges: dict[str, int] = {}
         # Whether object_classifier_ignored exists, once found (created after the scene tables).
         self._scene_classifier_marks_table = False
         with schema_bootstrap(self.db_path):
