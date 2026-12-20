@@ -252,7 +252,14 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         # A fallback acquisition can repair shared media or add measurements.
         # Reuse only this transaction's fresh readback if it is still current.
         if fresh_context is not None and conn.total_changes == read_at:
-            fresh_context.update(fresh)
+            # Establishment may assign activity_role on either the observation
+            # or its payload. Keep the context copy free of those annotations.
+            for key, sample in fresh.items():
+                observations = [
+                    {**item, "payload": dict(item["payload"])} if isinstance(item.get("payload"), dict)
+                    else dict(item) for item in sample["observations"]
+                ]
+                fresh_context[key] = {**sample, "observations": observations}
         # Unsupported events can return before admission. Their acquisition
         # links must survive too, including analyses of a failed capture.
         self._link_scene_acquisitions(conn, sample_ids=[s["id"] for s in samples], event_id=row["id"])

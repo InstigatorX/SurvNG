@@ -1241,6 +1241,27 @@ def test_fresh_tracking_reads_each_frame_once_and_loads_unrelated_context(tmp_pa
         reads.extend(ids)
         return load(conn, ids)
 
+    # Establishment can assign roles on decoded observations. The context
+    # pass must receive the original evidence, as a database reread would.
+    from survng.app.event_store import scene_admission
+
+    evaluate = scene_admission.evaluate_scene_establishment
+    project = store._project_acquired_context
+    roles = []
+
+    def assign_roles(samples, **kwargs):
+        result = evaluate(samples, **kwargs)
+        for sample in samples:
+            for observation in sample["observations"]:
+                observation["activity_role"] = "scene_context"
+        return result
+
+    def capture(conn, episode, anchor, samples, **kwargs):
+        roles.extend(o.get("activity_role") for s in samples for o in s["observations"])
+        return project(conn, episode, anchor, samples, **kwargs)
+
+    monkeypatch.setattr(scene_admission, "evaluate_scene_establishment", assign_roles)
+    monkeypatch.setattr(store, "_project_acquired_context", capture)
     monkeypatch.setattr(store, "_sample_payloads", record)
     payload = _tracking_frames(40)
     store.update_object_tracking(event["id"], payload)
@@ -1248,6 +1269,7 @@ def test_fresh_tracking_reads_each_frame_once_and_loads_unrelated_context(tmp_pa
     assert metrics["last_new_samples_count"] == metrics["last_context_reused_count"] == 40
     assert metrics["last_context_reads_count"] == 1
     assert metrics["last_projected_new_count"] == 40
+    assert roles == [None] * 40
     assert reads.count("other") == 1
     assert all(reads.count(s["id"]) == 1 for s in payload["scene_samples"])
     with store._connect() as conn:
