@@ -425,6 +425,26 @@ curl -fsS http://127.0.0.1:8088/api/health
 
 `scripts/update-from-git.sh` does the same for an install that runs as root.
 
+### Python dependency conflicts after an upgrade
+
+An upgrade can leave extra packages in the server's virtual environment.
+If `pip check` reports that `transformers` requires older versions of
+`tokenizers` or `huggingface-hub`, check which packages depend on it.
+
+```bash
+sudo -u survng "$SURVNG_ROOT/.venv/bin/python" -m pip check
+sudo -u survng "$SURVNG_ROOT/.venv/bin/python" -m pip show transformers
+```
+
+SurvNG does not require `transformers`. If `Required-by` is empty and no
+local tools use it, remove it and verify the environment. Keep the versions
+of `tokenizers` and `huggingface-hub` specified in `requirements.lock`.
+
+```bash
+sudo -u survng "$SURVNG_ROOT/.venv/bin/python" -m pip uninstall transformers
+sudo -u survng "$SURVNG_ROOT/.venv/bin/python" -m pip check
+```
+
 ## 13. Back up
 
 ```bash
