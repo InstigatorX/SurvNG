@@ -1,16 +1,16 @@
 # Subject association: a shared gate and splitting
 
-Design note, 2026-12-18, revision 2. Written against commit 7a22645. Line numbers refer to `survng/app/event_store/scenes.py` at that commit unless another file is named.
+Design note, 2026-12-19, revision 3. Written against commit c4107176 (v3.0). Line numbers refer to `survng/app/event_store/scenes.py` at that commit unless another file is named. [Problem](#problem) and the list of gaps in J describe build 7a22645 and keep that build's line numbers, marked "at 7a22645".
 
 Status:
 
-- Revision 1 was reviewed independently (verdict: sound with changes; 2 blockers, 6 majors; no code claim refuted). This revision answers every finding. [Changes since revision 1](#changes-since-revision-1) lists them.
-- One part is implemented with this revision: [slice 1a, cleared part](#migration-order). Everything else is a proposal.
-- The held part of slice 1a is implemented after the owner's decisions of 2026-12-19, on branch `claude/subject-association-gate` on top of d10265cc. [Held part of slice 1a](#held-part-of-slice-1a-implementation-and-replay) records what was built, the replay, the cost and what turned out different from this note. It has been reviewed independently and the review's fixes are applied.
-- The span cap (owner's decision of 2026-12-19) is implemented on branch `claude/subject-association-span-cap` on top of 9edc9154. Slice 1b (the narrow demand rule) was implemented and replayed there too, but on the page data it fuses the two people of T08 into one subject. After that replay the owner chose to keep demand tracking at 45 s (option (b)), so slice 1b is not shipped; see [Span cap and slice 1b](#span-cap-and-slice-1b).
-- The implemented part was reviewed independently (verdict: ready to commit with minor changes; no correctness bug found). Its findings are applied; [Changes after the code review](#changes-after-the-code-review) lists them. The review also found blockers for slice 3, listed in [Slice 3 blockers](#slice-3-blockers).
-- The owner answered the open questions on 2026-12-19 and accepted every recommendation. [Open questions for the owner](#open-questions-for-the-owner) records the decisions. The body of the note still states the options as they were weighed.
-- This is Tier 4 work under `AGENTS.md`. The revised note needs a second review before slice 3.
+- Slice 1a (cleared and held parts) and the span cap are merged into v3.0 (#545, squashed into #539, merged as ca75c6a0). [Held part of slice 1a](#held-part-of-slice-1a-implementation-and-replay) and [Span cap and slice 1b](#span-cap-and-slice-1b) record what was built, the replays and the cost.
+- Slice 1b is dropped: after its replay the owner kept demand tracking at 45 s. Its implementation stays on the local branch `claude/subject-association-1b-held` for reference.
+- Revision 3 makes slices 2 and 3 implementable: [Slice 2 design](#slice-2-design) and [Slice 3 design](#slice-3-design). The five open items of [Slice 3 blockers](#slice-3-blockers) are settled there. The owner wants slice 2 built first, then slice 3, after an independent design review of this revision.
+- Open questions 1, 2, 5, 6, 7, 8, 9, 11 and 12 are decided (owner, 2026-12-19); see [Open questions for the owner](#open-questions-for-the-owner). Two new questions, 13 and 14, came up while writing the slice designs. Neither blocks slice 2. Question 14 decides one behaviour of operator corrections in slice 2.
+- Revision 1 was reviewed independently (sound with changes; 2 blockers, 6 majors); [Changes since revision 1](#changes-since-revision-1) lists the answers. The cleared part was reviewed in code; [Changes after the code review](#changes-after-the-code-review) lists the fixes. [Changes in revision 3](#changes-in-revision-3) lists what this revision changed.
+- Code merged since revision 2 that touches this design: the ReID relink commits c2184e42 to a26c2f37 (read-time only, behind `entity_relink_enabled` and `entity_relink_joins_objects`, both off by default) and #542 (read-time anchor choice in `_scene_payload`). [Slice 3 design](#relink-and-find-similar) says where they meet slices 2 and 3.
+- This is Tier 4 work under `AGENTS.md`. This revision needs the independent design review before slice 2 is built.
 
 A subject is one real object in an incident. This note proposes two changes to how subjects are formed:
 
@@ -48,9 +48,9 @@ A single live-check sighting of person A at a doorway (+104.61 s, `frame_geometr
 
 - The live sighting's own subject kept its id and gained track 2's first two tracked sightings (+65.81 and +66.18 s) while it held 3 sightings in all. `[page data]` A glimpse claim keeps the track's subject and removes the glimpse's, so it cannot produce this.
 - Track 2 (person B) begins at +65.81 s in the place where the live sighting is 38.8 s later. The two boxes overlap by 0.71. `[page data]`
-- A new sighting with no alias and no shared frame is assigned by `_scene_continued_subject` (line 1768). `[code]`
+- A new sighting with no alias and no shared frame is assigned by `_scene_continued_subject` (line 1768 at 7a22645). `[code]`
 - Tracking started from the Tracks button is a demand job. `_finish_evidence_commit` sets `notify = activity = not demand` (`evidence.py` lines 153 to 158), and `_scene_ingest` passes that `activity` on to `_scene_project` (`scene_admission.py` line 566). `[code]`
-- With `activity` false, `_scene_continued_subject` treats any overlapping sighting within 45 s as direct evidence (`direct = SUBJECT_REST_SECONDS`, line 1001). With `activity` true the window is 2 s. `[code]`
+- With `activity` false, `_scene_continued_subject` treats any overlapping sighting within 45 s as direct evidence (`direct = SUBJECT_REST_SECONDS`, line 1001 at 7a22645). With `activity` true the window is 2 s. `[code]`
 - `_scene_continued_subject` never reads `frame_geometry_trusted` or `frame_source`. `[code]`
 - A synthetic case reproduces it: a lone live sighting at a place, and a track that starts there 38.5 s earlier and walks off. With `activity=False` they become one subject, whether the live sighting is trusted or not. With `activity=True` they stay two. `[probe]`
 
@@ -73,23 +73,23 @@ The other wrong sightings are not at the same instant as anything else in their 
 
 ## Current association paths
 
-Membership is the `object_id` column of `scene_observations`. Thirteen paths lead to a write of it. `J` in the table is the check inside `_scene_join_subjects` (lines 916 to 937 at 7a22645): it refuses when either subject is locked or has a label override, or when any two of their sightings on one camera within 0.01 s overlap by less than 0.5.
+Membership is the `object_id` column of `scene_observations`. Thirteen paths lead to a write of it. Line numbers are at c4107176. `J` in the table is the check inside `_scene_join_subjects` (1025 to 1045): it refuses when either subject is locked or has a label override (V1), and otherwise applies V2 and V3 through `join_verdict` (cleared part of slice 1a). At 7a22645 it refused on a lock or label override, or when any two sightings on one camera within 0.01 s overlapped by less than 0.5.
 
 | # | Path | Trigger | What it checks | What it misses |
 | --- | --- | --- | --- | --- |
-| 1 | Alias assignment, `_scene_project` 1747 to 1751, 1773 | A new sighting whose key already has an alias | Nothing | Everything: same-instant conflict, the subject's track, a key that spans two objects |
-| 2 | Shared-frame assignment, 1753 to 1765 | A new sighting; one unlocked subject has the same detection in the same exact frame (overlap 0.95) | Same recording, exact timestamps, label, unlocked | Nothing material |
-| 3 | Shared-frame join, 1764 | As 2, when the sighting's key already points to another subject | J | See J below |
-| 4 | Continuation, 1768, `_scene_continued_subject` 978 to 1108 | A new sighting with no alias and no shared frame | Label, unlocked, subject elsewhere in the frame (0.65), same pass, recording gaps, ambiguity, the direct, path and rest rules | Geometry trust of the new and the stored sighting; live and main clocks compared as one; the 45 s rule applied to demand tracking; the subject's track |
-| 5 | Replay join, 1735 to 1738 | A stored sighting is projected again and its key's alias names another subject. The alias is created again on replay when the key has none (1739 to 1740). | J | Re-joins two halves of a key that was separated without a lock `[probe]` |
-| 6 | Glimpse claim, `_scene_claim_glimpses` 1350 to 1385 | A keyed sighting stored after an earlier one of its key | Glimpse has no key and one sighting, same label, time window, continuation as judge, J | The judge's gaps as in 4 |
-| 7 | Settle, `_scene_settle_subject` 1110 to 1161 | Every subject that received a sighting in the batch | Unlocked, 1 to 45 s old, stayed put, nobody else there, rested subject not elsewhere, J | Trust and clock, as in 4. It refuses when the new subject already spans more than 45 s (1128 to 1131), so its result depends on how large the batch was. `[review]` |
-| 8 | Explained by a track, `_scene_absorb_explained_subjects` 1163 to 1348 | The event's stored objects report tracking complete or interrupted. That is read on every projection of the event (1817 to 1821), so the path runs again on every replay of a tracked event. | Every main sighting on one track (place, reach, rivals), live sightings near the track by `_live_near`, unlocked, fits exactly one track, J | All or nothing per subject: a subject that holds two objects fits no track or two, and stays mixed |
-| 9 | Shared frame across merged incidents, `_scene_merge_shared_objects` 1387 to 1400 | Incidents are merged | Same source observation, J | Nothing material |
-| 10 | Identity connection, `update_scene_identities` 3083 | An accepted identity connects two cameras' incidents | One person subject per event, intervals do not overlap, route windows, J | J's same-instant test is per camera, so it never applies here (acceptable) |
-| 11 | Operator associate, `correct_scene_incident` 3233 to 3241 | Operator | Subjects belong to the incident | Writes directly, not through `_scene_join_subjects` |
-| 12 | Operator separate, 3242 to 3261 | Operator | Sightings belong to the incident | Writes directly; the only caller of `_scene_rebuild_corrected_aliases` |
-| 13 | Operator incident split, 3187 to 3219 | Operator | Episode selection | Writes directly |
+| 1 | Alias assignment, `_scene_project` 2029 to 2041, 2067 | A new sighting whose key already has an alias | Non-tracking key: `assignment_verdict` (V2, V3) on the alias subject; a refused sighting is judged as if it had no key (held part). Tracking key: nothing | A tracking key follows its alias unchecked until slice 3 |
+| 2 | Shared-frame assignment, 2042 to 2058 | A new sighting; one unlocked subject has the same detection in the same exact frame (overlap 0.95) | Same recording, exact timestamps, label, unlocked, `assignment_verdict` (held part) | Nothing material |
+| 3 | Shared-frame join, 2055 | As 2, when the sighting's key already points to another subject | J | See J below |
+| 4 | Continuation, 2060 to 2064, `_scene_continued_subject` 1169 to 1381 | A new sighting with no alias and no shared frame | Label, unlocked, subject elsewhere in the frame (0.65, clock-aware), same pass, recording gaps, ambiguity, the direct, path and rest rules, `assignment_verdict` per candidate, V4 and the span cap (held part, span cap) | The 45 s rule applied to demand tracking (kept by the owner); the subject's track for a tracking key |
+| 5 | Replay join, 2017 to 2022 | A stored sighting is projected again and its key's alias names another subject (join at 2020). The alias is created again on replay when the key has none (2021 to 2022). | J | Re-joins two halves of a key that was separated without a lock `[probe]` |
+| 6 | Glimpse claim, `_scene_claim_glimpses` 1623 to 1658 | A keyed sighting stored after an earlier one of its key | Glimpse has no key and one sighting, same label, time window, continuation as judge, J | The judge's gaps as in 4 |
+| 7 | Settle, `_scene_settle_subject` 1383 to 1434 | Every subject that received a sighting in the batch | Unlocked, 1 to 45 s old, stayed put, nobody else there, rested subject not elsewhere, J | It refuses when the new subject already spans more than 45 s, so its result depends on how large the batch was. `[review]` |
+| 8 | Explained by a track, `_scene_absorb_explained_subjects` 1436 to 1621 | The event's stored objects report tracking `complete`, `completed` or `interrupted`. That is read on every projection of the event (2111 to 2115), so the path runs again on every replay of a tracked event. | Every main sighting on one track (place, reach, rivals), live sightings near the track by `_live_near`, unlocked, fits exactly one track, J | All or nothing per subject: a subject that holds two objects fits no track or two, and stays mixed |
+| 9 | Shared frame across merged incidents, `_scene_merge_shared_objects` 1660 to 1673 | Incidents are merged (operator merge 3486 to 3502; identity connection, `_connect_scene_incidents` 3300 to 3307) | Same source observation, J | Nothing material |
+| 10 | Identity connection, `update_scene_identities` 3309, join at 3399 | An accepted identity connects two cameras' incidents | One person subject per event, intervals do not overlap, route windows, J | J's same-instant test is per camera, so it never applies here (acceptable) |
+| 11 | Operator associate, `correct_scene_incident` 3549 to 3557 | Operator | Subjects belong to the incident | Writes directly, not through `_scene_join_subjects` (slice 2 routes it) |
+| 12 | Operator separate, 3558 to 3576 | Operator | Sightings belong to the incident | Writes directly; the only caller of `_scene_rebuild_corrected_aliases` (1142 to 1155) (slice 2 routes it) |
+| 13 | Operator incident split, 3503 to 3533 | Operator | Episode selection | Writes directly; stays so in slice 2 |
 
 Gaps in J itself at 7a22645 `[code]`:
 
@@ -104,8 +104,8 @@ The first, third and fourth gaps are closed by the cleared part of slice 1a.
 Corrections to the code leads this work started from:
 
 - `update_scene_identities` is the identity-connection path, not the operator path. Operator corrections are in `correct_scene_incident`.
-- `_live_near` (line 503) is the only place that reads `frame_geometry_trusted` in this file. It serves hiding and path 8 only.
-- The insert path does bypass the join check, through paths 1, 2 and 4. Path 1 is the one that produced the same-instant conflicts.
+- At 7a22645 `_live_near` (line 528 at c4107176) was the only place that read `frame_geometry_trusted` in this file, for hiding and path 8. Since the held part of slice 1a the continuation judge reads it too (`untrusted_live`, `EPISODE_UNTRUSTED_LIVE_SQL` 168).
+- At 7a22645 the insert path bypassed the join check through paths 1, 2 and 4. Path 1 produced the same-instant conflicts. The held part of slice 1a gates all three, path 1 for non-tracking keys only.
 
 ## Clocks and sources
 
@@ -144,8 +144,8 @@ Each invariant has a check that can be run on a stored incident or in a test. "M
 | I3 | Untrusted live geometry is not positional evidence. (a) A stored untrusted live sighting is never the place that a main subject is extended from beyond the direct window, never links two main subjects, and never vetoes. (b) Strict form: an untrusted live sighting is never itself matched by place. | Gate unit tests; refusal counters. | (a) broken in path 4 at 7a22645 `[code]`; holds in path 4 with the held part of slice 1a, after its review. Its scope is the relation to main subjects (any sighting not on the live clock): a stored untrusted live sighting is no place for a new main sighting of such a subject, and for a new live sighting a place, or one end of an interpolated place, only within the direct window, never extended along a path or by rest; it never vetoes a main sighting. Live against live is one image space and is not restricted: a stored untrusted live sighting in a new live sighting's frame still shows that its subject was elsewhere, V2 compares two live boxes, and a live-only subject is judged for a new live sighting as before. For a new main sighting, a live-only subject's untrusted live sightings within the direct window are its place when it has no other (the live check saw the object first). Span cap (owner, 2026-12-19): a new untrusted live sighting joins a subject that holds a sighting not on the live clock only within 2 s of one of those sightings; its other live sightings do not count. See [Span cap and slice 1b](#span-cap-and-slice-1b) for the one arrival order it does not cover. (b) not adopted (owner: option (a) of question 1). |
 | I4 | Live and main clocks are never treated as the same instant ([Clocks and sources](#clocks-and-sources)). | Gate unit tests; regression case from T05. | Broken in J at 7a22645 (closed by the cleared part of slice 1a) and in path 4 (closed by the held part, with the exception for untrusted live sightings) |
 | I5 | Operator corrections stand. No automatic join or move takes a stored sighting into or out of a locked subject, or changes a label override. A new sighting may still follow its key's alias into a subject the operator associated, as today; a new sighting is never assigned by place to a locked subject, as today. | The write primitives refuse and count; tests compare a locked subject's sightings before and after every automatic pass. | Holds, by separate checks in each path |
-| I6 | One writer. Only the join and move primitives, the insert of a new sighting, and (until slice 2) the three operator statements change `scene_observations.object_id`. | Two static tests scan the SQL text in the package's string literals, one for writes of `object_id` and one for writes of `scene_track_aliases`, and name the functions allowed to hold them. They are a tripwire, not a guarantee: a statement built at run time, or a spelling the pattern does not know, passes unseen. | 4 update statements and the insert, reached from 13 paths `[code]`. The static tests exist from the cleared part of slice 1a. |
-| I7 | Side tables follow. After any join or move: each alias names a subject that holds at least one sighting of its key in the episode; no demoted key has an alias; each embedding with an observation id names that observation's subject. Alert entries of every affected event are current after the next drain of the projection worker, not necessarily at commit. | Audit: SQL counts that must be zero (slice 2). The number of keys whose sightings lie in two subjects is reported, not required to be zero. | Alert entries of other events stay stale until their next projection `[code]` |
+| I6 | One writer. Only the join and move primitives, the insert of a new sighting, and the operator's incident split (path 13; until slice 2 also the associate and separate statements) change `scene_observations.object_id`. | Two static tests scan the SQL text in the package's string literals, one for writes of `object_id` and one for writes of `scene_track_aliases`, and name the functions allowed to hold them. They are a tripwire, not a guarantee: a statement built at run time, or a spelling the pattern does not know, passes unseen. | At c4107176: the join's update, the insert, and three operator statements (associate, separate, split), reached from 13 paths `[code]`. The static tests exist from the cleared part of slice 1a (`tests/test_scene_association_gate.py` 643 to 699). |
+| I7 | Side tables follow. After any join or move: each alias names a subject that holds at least one sighting of its key in the episode; no demoted key has an alias; each embedding with an observation id names that observation's subject. Alert entries of every affected event are current after the next drain of the projection worker, not necessarily at commit; after an operator correction or a repair they are current at commit. | Audit: SQL counts that must be zero (slice 2, [Slice 2 design](#i7-audit)). The number of keys whose sightings lie in two subjects is reported, not required to be zero. | Alert entries of other events stay stale until their next projection `[code]` |
 | I8 | The repair is idempotent and does not depend on row order. For a fixed stored state (sightings, which subject each track is in, locks), the plan is the same whatever order the rows are read in, and after applying it a second run plans nothing. It does not make the result independent of how the provisional grouping arose: a sighting that no track can place keeps its provisional subject. | Tests: shuffled row order gives the same plan; a second run is empty; path 8, repair, path 8, repair reaches a fixed point within two rounds. | No repair exists |
 | I9 | A regrouping after the fact never raises notification. The repair writes no notification outbox row, in demand and in eager mode, and it never changes an event's alert decisions from not allowing a notification to allowing one. | Tests in the style of `tests/test_demand_tracking_notifications.py`, for both modes, including the next notifying change after a repair. | Not applicable yet |
 
@@ -156,18 +156,19 @@ Everything keyed by subject id, and what happens to it today `[code]`:
 | State | Keyed by | On a join today | Needed for a split or move |
 | --- | --- | --- | --- |
 | `scene_observations.object_id` | sighting | Updated | Updated per sighting |
-| `scene_track_aliases` | episode and key | Repointed by subject id | Rebuilt from the resulting membership. A key whose sightings end in two subjects loses its alias and must not regain it on replay. |
-| `appearance_embeddings.scene_object_id` | subject, with `observation_id` on newer rows | Updated by subject id | `_scene_remap_appearance` derives it from the observation. Rows without an observation id stay with the source subject. Rows the backfill writes after a move carry the subject id it read earlier; the drain remaps the subjects of the last apply once more. |
-| `scene_alert_entries` | event, subject, outcome | A trigger drops the event's `scene_alert_state`; entries are rebuilt only when that event is next projected | Same lazy drop inside projecting transactions. The projection worker's drain rebuilds the events named in a dirty-events queue, in its own short transaction ([Alert rebuilds in slice 2](#alert-rebuilds-in-slice-2)). |
-| `scene_alert_decisions.payload_json` | event; each entry names a subject and its last observation | Rebuilt with the entries | Same. `_scene_payload` already rewrites each entry's subject from its observation when the page is read (lines 2142 to 2152), so a reader never sees a missing subject, only stale grouping. |
+| `scene_track_aliases` | episode and key | Repointed by subject id | Rebuilt for the moved sightings' keys from the resulting membership (`_scene_rebuild_key_aliases`, slice 2). A key whose sightings end in two subjects loses its alias and must not regain it on replay: an automatic move demotes it ([Demoted keys](#demoted-keys)); an operator move locks the subjects, as today. |
+| `appearance_embeddings.scene_object_id` | subject, with `observation_id` on newer rows | Updated by subject id | `_scene_remap_appearance` (1132 to 1140) derives it from the observation. Rows without an observation id stay with the source subject. The deferred ReID backfill (`appearance_backfill.py` 503 to 510) reads a sighting's subject, runs inference, and then inserts through `AppearanceIndex.append_event` (`appearance_index.py` 220 to 242) with the subject id it read; a join or move in between leaves that row on the old subject. This race exists for joins today. Slice 2 closes it at the insert: a row with an observation id takes the observation's current subject in the insert statement ([Slice 2 design](#embeddings)). |
+| `scene_alert_entries` | event, subject, outcome | The trigger `scene_alert_observation_moved` (846 to 852) drops the event's `scene_alert_state`; entries are rebuilt only when that event is next projected | The same trigger also queues the event in `scene_alert_dirty_events` (slice 2). Inside projecting transactions the rebuild stays lazy; the projection worker's drain rebuilds queued events in its own short transaction. Operator corrections and repairs rebuild their events at commit ([Alert rebuilds in slice 2](#alert-rebuilds-in-slice-2)). |
+| `scene_alert_decisions.payload_json` | event; each entry names a subject and its last observation | Rebuilt with the entries | Same. `_scene_payload` rewrites each entry's subject from its observation when the page is read (2458 to 2470, through the relink mapping when that is on), so a reader never sees a missing subject, only stale grouping. |
 | Notification payload | incident revision | `_scene_changed` writes one outbox marker; the payload is built from `_scene_payload` | The repair calls `_scene_changed` with `notify` false in both modes, and pins eligibility ([Alerts and notifications](#alerts-and-notifications)). |
 | `covered_live_subjects` | computed on read | Nothing stored | Nothing stored. A move can change which subjects are live-only, and the next read reflects it. |
-| Retrospective decision marks | decision | Not affected | The pin adds marks; see [Alerts and notifications](#alerts-and-notifications). |
-| `object_classifier_ignored` | classifier and subject | Not moved (gap) | Open question 9. On a split, stay with the source subject. |
+| Retrospective decision marks | decision | Not affected | The repair's pin adds marks ([Eligibility pin](#eligibility-pin)). Operator moves add none (question 12 (a)). |
+| `object_classifier_ignored` | classifier and subject | Not moved (gap) | Join: the union (question 9, decided), minus classifiers the joined subject now has a tag for ([Classifier ignore marks](#classifier-ignore-marks-question-9)). Move: marks stay with the source subject. |
 | Classifier tags and samples | observation | Follow automatically | Follow automatically |
 | Face bindings, incident title facts, priority candidates | computed from the payload | Follow automatically | Follow automatically |
 | `scene_objects` row of an emptied subject | subject | Left in place, unreferenced | Same |
-| Subject ids held by the page (Find similar, trail, related incidents, correction forms) | browser state | The id of a joined-away subject disappears; corrections are guarded by `expected_revision` | Same class of staleness as today's 26 merges per test run. A repair moves the revision once, so a correction form opened before it gets one `SceneConflict` and must be reloaded (open question 6). |
+| `scene_demoted_track_keys` (slice 2) | episode and key | Removed when a join brings all the key's sightings into one subject | Written by an automatic move that leaves a non-tracking key in two subjects |
+| Subject ids held by the page (Find similar, trail, related incidents, correction forms) | browser state | The id of a joined-away subject disappears; corrections are guarded by `expected_revision` | Same class of staleness as today's 26 merges per test run. A repair moves the revision once, so a correction form opened before it gets one `SceneConflict` and must be reloaded (question 6, accepted). |
 
 ## Design alternatives: the gate
 
@@ -217,7 +218,7 @@ What a path does after a veto:
 | `best_cover.py` 403 | Best-cover promotion: re-projects stored sightings, adds none | Unchanged (45 s); it only replays |
 | `scene_admission.py` 566, `supported and activity` | Evidence of an event whose activity decision is unsupported | Unchanged (45 s): evidence at rest is what the rule was written for |
 | `scene_admission.py` 744, `_project_acquired_context` (`context_only`) | Context recorded around an incident | Unchanged (45 s): this is "evidence recorded as context" in `docs/tracking.md` |
-| `record_scene_observations(activity=...)`, line 2916 | Its one caller (`decision_handler.py` 794) passes the default, true | Not affected |
+| `record_scene_observations(activity=...)`, line 3232 | Its one caller (`decision_handler.py` 794) passes the default, true | Not affected |
 
 Three rules for demand tracking were probed on synthetic cases. `[probe]` "Narrow" is the review's suggestion: direct evidence within 2 s, and the 45-second rest inference kept, which needs a history of at least 1 s in which the stored subject stayed put.
 
@@ -267,13 +268,15 @@ For each main sighting `x` that is not tracked and whose subject is unlocked, th
 
 1. Place. The tracks `x` is on all lie in one unlocked subject. `x` belongs to that subject.
 2. Follow. `x` is on no track; the tracks that the other sightings of its run are on all lie in one unlocked subject; and `x` is off no track of that subject. `x` belongs to that subject.
-3. Detach. `x` is off a track of its own subject. `x` leaves: to the subject without tracks that already holds sightings of `x`'s key and was created by a detach, if there is exactly one; otherwise to a new subject. A sighting with no key always gets a new subject.
+3. Detach. `x` is off a track of its own subject. `x` leaves for the detach target defined in [Slice 3 design](#detach-target) (blocker 3): an existing subject without tracks whose main sightings all carry `x`'s key, if exactly one fits; otherwise a new subject per key and source subject. A sighting with no key always gets a new subject.
 4. Otherwise `x` stays.
+
+A last check, on the result: in the membership the plan would produce, a moved sighting that is in a V2 conflict (one camera, within 0.01 s, comparable clocks, overlap below 0.5) with another sighting of its new subject does not move. If both sightings of the pair were moving, neither moves. The check only removes moves, in one pass, so it keeps I8.
 
 Afterwards:
 
 - A non-tracking key whose sightings now lie in two subjects is demoted ([Demoted keys](#demoted-keys)).
-- A subject whose main sightings all went to one subject sends its live sightings along if they satisfy `_live_near` for a track of that subject within 1 s, as path 8 does today. Other live sightings stay behind as a live-only subject for the hiding rule to judge. Untrusted ones therefore always stay.
+- A subject whose main sightings all move to one subject sends all its live sightings along, trusted or not, without a place test (question 8, decided). The sighting was already in that subject, so the move adds no positional claim. When the main sightings go to two subjects, or some stay, the live sightings stay. Path 8 keeps its own `_live_near` rule until slice 4.
 - Tracks are never divided or moved, and track-to-track links made by the gated paths are not re-judged.
 
 Why I8 holds: rules 1 and 2 depend only on the stored sightings and on which subject each track is in, and the repair never moves a tracked sighting. A sighting moved by rule 1 or 2 is then already where the rule puts it. A sighting moved by rule 3 is in a subject without tracks and can no longer be off its own subject's track. So one application reaches a fixed point of the repair.
@@ -282,19 +285,20 @@ Path 8 and the repair together: path 8 never takes a sighting out of a track's s
 
 ### Demoted keys
 
-A demoted key is recorded in `scene_demoted_track_keys(episode_id, track_key)`.
+A demoted key is recorded in `scene_demoted_track_keys(episode_id, track_key)`. Schema, call sites and tests are in [Slice 2 design](#demoted-keys-in-projection).
 
-- Effect: the key has no alias and gets none. A new or replayed sighting of the key is treated as if it had no key in paths 1 and 5 (lines 1735 to 1751), so replay does not join the halves back. `contested()` (1679 to 1699) treats a key with no alias as a new track; a demoted key is skipped there as an aliased key is.
+- Effect: the key has no alias and gets none. A new or replayed sighting of the key is treated as if it had no key in paths 1 and 5 (2017 to 2041) and in the alias insert (2073 to 2074), so replay does not join the halves back. `contested()` (1961 to 1981) treats a key with no alias as a new track; a demoted key is skipped there as an aliased key is.
 - Refinement emitting the same key name again: the marker is by episode and key name, so later sightings of that name are also judged without the key. This is safe (they are judged by place) and may cost a duplicate.
-- Removal: when a gated join or an operator association brings all sightings of the key into one subject, the marker is removed and the alias is written. The join primitive checks this only for episodes that have markers.
-- Operator separate keeps its own mechanism (locks and `_scene_rebuild_corrected_aliases`).
-- Tests run the marker through every replay entry point: `add_event` replay, `record_scene_observations`, `update_object_tracking`, `project_pending_scene_context`, and an incident merge.
+- Removal: when a gated join or an operator association brings all sightings of the key into one subject, the marker is removed and the alias is written. The join primitive checks this only when the duplicate holds a sighting of a demoted key.
+- Only non-tracking keys are demoted. The repair never moves a tracked sighting, so a tracking key is never split by it.
+- Operator separate keeps its own mechanism: locks, and aliases rebuilt from the result without a marker. It goes through the move primitive with `demote=False`.
+- Tests run the marker through every replay entry point ([Slice 2 design](#replay-entry-points)).
 
 ### Why not reuse the operator's separate as it is
 
 Its mechanics are right and should be shared: move sightings, rebuild aliases from the result, remap embeddings. Its lock is wrong for an automatic split: a locked subject is frozen against every later automatic improvement, is shown as corrected, and is exempt from hiding. But without the lock, replay undoes the separation: projecting the event again re-creates the alias from the first half and path 5 joins the second half back. `[probe]` The demoted-key marker replaces the lock for automatic splits.
 
-`_scene_rebuild_corrected_aliases` reads the episode once per key, and there is no index on `(episode_id, track_key)`. `[review]` The repair rebuilds aliases with one grouped statement over the affected subjects' keys; a plan test decides whether an index is needed.
+`_scene_rebuild_corrected_aliases` (1142 to 1155) reads the episode once per key, and there is no index on `(episode_id, track_key)`. `[review]` Slice 2 replaces it with one grouped statement per episode over the keys concerned, which seeks `scene_observation_episode` `[probe]`; no new index on `scene_observations`.
 
 ### Replay on the test's page data
 
@@ -305,7 +309,7 @@ A simplified version of the rule (rule 1 only, without the neighbour and rival t
 - T05 S4 at +16.55 s is on no track (the next tracked sample of car C is 0.95 s away, beyond the 0.6 s reach). Rule 2 moves it: its run is +16.05 and +16.55 s, and +16.05 s is placed on car C's track.
 - T06 S4 at +5.49 s is on no track (0.65 s from the next sample) and is alone in its run (the key's next sighting is at +10.45 s). It stays. After the other moves that subject would hold this sighting of car C, one sighting of car A and one live sighting. This is a stated limit, not a failure of the pass condition.
 - All other moves but one go between subjects that the report's ground truth gives the same real object. The exception is T09 S4's sighting at +103.37 s, which moves to person A's subject (the unlisted sighting above; not checked against frames).
-- 21 subjects would lose every main sighting that is not tracked: 9 would disappear, 1 holds a trusted live sighting that follows if it is near the track, 10 would remain as untrusted live-only subjects, and 1 would keep a single tracked sighting. The 10 remainders are open question 8.
+- 21 subjects would lose every main sighting that is not tracked: 9 would disappear, 1 holds a trusted live sighting, 10 hold only untrusted live sightings besides, and 1 would keep a single tracked sighting. Under question 8 (decided: follow) the live sightings of the 11 go with their main sightings when all of those went to one subject; the replay did not record whether they all did. `[page data]`
 - The refinement sighting of wrong merge (a) stays: it is on track 18.
 
 ### How far a tracker switch spreads
@@ -319,42 +323,29 @@ A simplified version of the rule (rule 1 only, without the neighbour and rival t
 
 How eligibility is stored `[code]`:
 
-- Decisions are per sighting (`scene_observation_decisions`, `source` explicit or legacy). `_scene_rebuild_alert_entries` (1522 to 1544) keeps one entry per subject and outcome; within a subject, explicit decisions supersede legacy ones.
-- `_scene_refresh_alerts` marks an entry `retrospective` when only decisions from analysis after the fact reached it, and lists `live_superseded_objects`: live legacy outcomes of subjects whose explicit decisions are all retrospective.
-- `manager._scene_alert_enabled` (`manager.py`, about 1905 to 1936) reads the notifying outcomes of an event: entries not marked retrospective, plus `live_superseded_objects`. If any of them is eligible in an enabled zone, the event allows a notification.
+- Decisions are per sighting (`scene_observation_decisions`, `source` explicit or legacy). `_scene_rebuild_alert_entries` (1795 to 1817) keeps one entry per subject and outcome; within a subject, explicit decisions supersede legacy ones. While an event has a `scene_alert_state` row, the trigger `scene_alert_fold` (806 to 835) folds new decisions into its entries; any trigger that drops the row (836 to 856) makes the next `_scene_refresh_alerts` rebuild them.
+- `_scene_refresh_alerts` (1746 to 1792) marks an entry `retrospective` when no decision of that subject, source class and outcome is free of a retrospective mark, and lists `live_superseded_objects` (`LIVE_SUPERSEDED_SQL`, 510 to 526): live legacy outcomes of subjects whose explicit decisions are all retrospective. Marks do not change the entries, only this payload.
+- `manager._scene_alert_enabled` (`manager.py` 1906 to 1938) reads the notifying outcomes of an event: entries not marked retrospective, plus `live_superseded_objects`. If any of them is eligible in an enabled zone, the event allows a notification. If there are none at all, it falls back to the motion and speech defaults.
 
 What a move can do `[inferred]` from that code:
 
 - The notifying outcomes of an event are the outcomes of its live explicit decisions, plus the live legacy outcomes of subjects that have no live explicit decision. Moving a sighting never empties that set, because every live decision stays in one of the two groups.
-- Raise: a live legacy decision that was superseded in its old subject stands alone in its new subject, and its outcome becomes notifying. If it is eligible, the event flips to allowing a notification. Under a demand job no outbox row is written, but the next notifying change of the incident (for example `settle_scene_incidents`, 3147 to 3157) would publish it. `[review]`
+- Raise: a live legacy decision that was superseded in its old subject stands alone in its new subject, and its outcome becomes notifying. If it is eligible, the event flips to allowing a notification. Under a demand job no outbox row is written, but the next notifying change of the incident (for example `settle_scene_incidents`, 3463 to 3473) would publish it. `[review]` In the pin probe ([Eligibility pin](#eligibility-pin)), 29 of 3,000 random moves raised an event this way. `[probe]`
 - Lower: a live legacy eligible decision becomes superseded when a sighting with a live explicit decision moves into its subject. Joins already do this today.
+- A join cannot raise: joining two subjects never takes a decision out from under an explicit one. `[inferred]`; slice 2 has a test.
 
-Mechanism (slice 3, open question 5):
+Decided (question 5): a regrouping after the fact never raises notification. The repair calls `_scene_changed` with `notify` false in both modes, and pins eligibility: every eligible outcome that becomes notifying because of the repair is marked retrospective, permanently. The mark's meaning widens from "reached only by analysis requested after the fact" to "or surfaced only by regrouping after the fact". The mechanism, with the two corrections the code review asked for (a fresh baseline and a fixed point), is in [Eligibility pin](#eligibility-pin). Lowering is accepted, as for joins today, and has a test.
 
-1. The repair calls `_scene_changed` with `notify` false in both modes. The page still updates through the revision.
-2. Before the apply moves anything, it reads the notifying outcomes of each affected event (the canonical outcome JSON without label: eligible, reasons, zones).
-3. After the move it rebuilds the entries of those events. For each notifying, eligible outcome that was not a notifying outcome of that event before, it inserts the decisions behind it into `scene_retrospective_decisions`.
-4. `_scene_alert_enabled` asks whether some notifying outcome is eligible in an enabled zone. After step 3 the eligible notifying outcomes are a subset of those before, so the answer cannot change from no to yes. The marked outcomes stay visible on the page as retrospective.
-5. Lowering is accepted, as for joins today, and has a test.
-
-This widens what a retrospective mark means: from "reached only by analysis requested after the fact" to "or surfaced only by regrouping after the fact". The mark is permanent. The alternative is to let an eager-mode repair notify when it uncovers a separate eligible subject; that contradicts "never" and is not recommended.
-
-The mechanism as written is incomplete: see the first two items of [Slice 3 blockers](#slice-3-blockers).
+Decided (question 12 (a)): an operator's separate may raise eligibility; it is not pinned. How that reaches notifications is question 14.
 
 ### Alert rebuilds in slice 2
 
 Finding the events to rebuild:
 
 - A missing `scene_alert_state` row does not identify them. The row is also missing for an event that was never projected and for events stored before the table existed. `[review]`
-- The primitives write `scene_alert_dirty_events(event_id, origin)` for every event one of whose sightings changed subject. `origin` is `automatic` or `operator`; an operator write replaces an automatic one. The existing trigger keeps dropping `scene_alert_state`, so a projection of the event in the meantime still rebuilds it, and that projection removes the queue row.
-- The drain takes the queue rows of one incident, rebuilds each event's entries and `scene_alert_decisions` with `_scene_refresh_alerts`, and removes the rows, in one short transaction.
-
-Revision and notification:
-
-- If any event's `scene_alert_decisions` changed, the drain moves the incident's revision once, with `notify` false. A rebuild is not a new observation, so the drain never writes an outbox row. The notification cache is keyed on revision and follows.
-- Automatic joins: a join can lower eligibility (an explicit decision of one side supersedes a legacy decision of the other), as it does today once the event is next projected. It cannot raise it: joining two subjects never takes a decision out from under an explicit one. `[inferred]`; slice 2 has a test.
-- Operator separate: it can raise eligibility. Proposed rule, open question 12: the raised eligibility stands on the page and in the payload of any later notifying change, and the rebuild itself sends nothing.
-- Operator associate behaves as a join.
+- The trigger `scene_alert_observation_moved` (846 to 852) already fires for every change of a sighting's subject, whoever writes it. Slice 2 adds one statement to it: the event goes into `scene_alert_dirty_events`. Every writer is covered without a list, including path 13 and path 5's own joins. `_scene_refresh_alerts` deletes the event's queue row, so a projection of the event in the meantime takes it off the queue.
+- The projection worker's drain takes the queued events of one incident, refreshes each with `_scene_refresh_alerts`, and moves the incident's revision once with `notify` false if any `scene_alert_decisions` changed, in one short transaction. A rebuild is not a new observation, so the drain never writes an outbox row. The notification cache is keyed on revision and follows.
+- Operator corrections and repairs do not wait for the drain: they refresh their incident's queued events before they commit ([Slice 2 design](#operator-corrections), [Slice 3 design](#apply)).
 
 ## Observability
 
@@ -366,6 +357,7 @@ Revision and notification:
 - `joined` counts joins made. All counts include the verdicts of a transaction that later rolls back.
 - `./survngctl status` shows them as `databases.scene_association`, an allowlisted entry of these eight integer counts only. Implemented with the cleared part of slice 1a.
 - The held part adds two counts to that entry: `refused_assignment_same_instant_attempts` and `refused_assignment_off_track_attempts`, the new sightings refused a subject they were sent to by key, shared frame or continuation. The continuation judge also runs for rivals, glimpses and settling, so these count verdicts, not sightings. There is no pair memory for them.
+- Slices 2 and 3 add the counts listed in [Counters](#counters).
 - There is no memo of refused pairs within a transaction. It would save repeated verdicts, but a subject that is later emptied by a join passes the check today, and a memo would have to be invalidated for that; the saving is not measured.
 - The audit: `audit_subjects` is a pure function over plain sighting records. `EventStore.scene_subject_audit(incident_id)` reads one incident on a read connection and returns the violations; it serves tests and an owner-run check. A live test has no database access and no new HTTP route, so it runs `audit_subjects` on the saved incident pages, as this note's page-data figures were made. That is a lower bound, because the page leaves out sightings below the display threshold.
 
@@ -382,9 +374,10 @@ Budget and pass conditions. "T08-size batch" means a synthetic episode of about 
 | --- | --- | --- | --- |
 | Gate on join (cleared part of 1a) | Inside the projecting transaction | Time inside `_scene_join_subjects`, summed over one transaction of the T08-size batch, at most 10 ms above the 7a22645 baseline. A join of two concurrent 500-sighting subjects not slower than the baseline. | Met. `[measured]`: 1 to 3 ms added per transaction (see below). Two concurrent 500-sighting subjects: 25 to 29 ms before and 3 to 5 ms after when the join is refused; 34 to 37 ms before and 12 to 13 ms after when it is made. |
 | Gate on assignment (held part of 1a) | Inside | One range lookup on `(object_id, captured_epoch)` per new non-tracking sighting sent to an existing subject. At most 10 ms added per T08-size batch. None for tracking-key alias assignment. | At the budget. `[measured]`: see [Cost of the held part](#cost-of-the-held-part). Paths 1 and 2: 0.9 to 1.2 ms per refinement transaction (44 lookups), none in tracking batches. Continuation judge after the review fixes, paired by round: 4 to 7 ms added to a T08-size mid-run transaction and 5 to 11 ms to a finishing one with trusted live geometry; 1 to 7 ms with untrusted live geometry. Whole-transaction medians vary by more between rounds. |
-| Side tables on join and move (slice 2) | Inside | No alert rebuild for other events inside projecting transactions: the trigger drops their state, as today, and the drain rebuilds once per event. At most 10 ms added per T08-size batch. | To be measured with the slice |
-| Repair, compute (slice 3) | Outside the lock, one read transaction | One read of the episode's sightings in the tracks' window and one pass in Python. Path 8 already does this read inside the lock. | `[inferred]`: tens of ms for T08's size |
-| Repair, apply (slice 3) | Inside, one short transaction | One update per moved sighting, one grouped alias rebuild, embedding remap per affected subject, alert rebuild per affected event. Under 250 ms for T08's size (77 moves). | To be measured with the slice |
+| Side tables on join and move (slice 2) | Inside | No alert rebuild for other events inside projecting transactions: the trigger drops their state and queues them, and the drain rebuilds once per event. At most 5 ms added per T08-size batch, all slice 2 statements together. | To be measured with the slice ([Slice 2 design](#cost-slice-2)) |
+| Alert drain (slice 2) | Inside, its own transaction per incident | One `_scene_refresh_alerts` per queued event. At most 100 ms per drain transaction for the events a T08-size batch queues. | To be measured with the slice |
+| Repair, compute (slice 3) | Outside the lock, one read transaction | One read of the episode's sightings and one pass in Python. Path 8 already does this read inside the lock. At most 150 ms for T08's size, 1 s for an episode of 20,000 sightings. | `[inferred]`: tens of ms for T08's size |
+| Repair, apply (slice 3) | Inside, one short transaction | Fresh alert baseline per affected event, one update per moved sighting, grouped alias rebuild, embedding remap per affected subject, alert rebuild and pin rounds per affected event. Under 250 ms for T08's size (77 moves). | To be measured with the slice ([Slice 3 design](#cost-slice-3)) |
 
 In slice 4, path 8 leaves the finishing transaction.
 
@@ -402,12 +395,14 @@ The same run gives a first attribution of such a transaction: joins take about 7
 
 ### Guard and trigger
 
+Settled in this revision; the full specification is in [Slice 3 design](#slice-3-design).
+
 - Guard. The compute reads the incident id, its revision and all rows in one explicit read transaction. The apply does nothing unless the episode still belongs to that incident and the incident still has that revision. An incident merge or an operator split moves the episode to another incident with its own counter, so the id is part of the guard. `[review]`
 - One apply. The plan is applied in one transaction and moves the revision once. The first draft's fallback of one transaction per source subject is dropped: each would move the revision, defeat the guard for the rest and refill the notification cache keyed on revision. `[review]` If the measured apply is over budget, the design returns for review.
-- Trigger. A job row is written on the transition of an event's tracking to finished (complete or interrupted), in the transaction that stores that state, and not on later replays of the event. Path 8's condition is true on every replay; using it would repair stored incidents whenever they are replayed and contradict "stored incidents are not migrated". `[review]`
-- Late sightings. A main sighting stored in an episode after its tracking finished writes a job row too (one row per episode; a second request coalesces).
-- Starvation. Tracking batches each move the revision (T09 went from 16 to 108 in 57 s `[review]`), and the apply waits behind them on the events lock. The job is therefore triggered at the end of the analysis job, not per batch. A failed guard leaves the row with an attempt count and a next-attempt time that backs off (1 s, doubling to 60 s). After 8 attempts the row is marked given up, counted, and kept for inspection; the incident keeps its provisional grouping. Both the trigger point and the attempt limit are open: see [Slice 3 blockers](#slice-3-blockers).
-- Durability. The job row is written in the same transaction as the trigger and removed in the apply's transaction, so it survives a restart. A job that raises is retried with the same attempt count and backoff.
+- Trigger (blocker 4). One point: the transaction that stores a finished tracking state for an event (`_finish_evidence_commit` with reason `tracking_updated`, `evidence.py` 153 to 162). Replays never take that path, so stored incidents are not repaired by being replayed. Path 8's condition (2111 to 2115) is true on every replay and is not used. "At the end of the analysis job" is dropped as a trigger; what it was meant to prevent is handled by the drain rule below.
+- Late sightings. A non-tracked main sighting stored into an episode that already has a repair job row re-arms it (one row per episode; a second request coalesces).
+- Starvation (blocker 5). Tracking batches each move the revision (T09 went from 16 to 108 in 57 s `[review]`). The drain does not attempt a job while the episode's analysis job is running with an unexpired lease, and such a wait is not an attempt. A failed guard counts an attempt and backs off (1 s, doubling to 60 s); after 8 attempts the row is marked given up and counted, and the incident keeps its provisional grouping until a new trigger re-arms the row.
+- Durability. The job row is written in the same transaction as the trigger and updated in the apply's transaction, so it survives a restart. A job that raises is retried with the same attempt count and backoff.
 - Partial tracks. Only tracks of events whose tracking finished are inputs (see the rule).
 
 ## Recommendation
@@ -421,15 +416,17 @@ The same run gives a first attribution of such a transaction: joins take about 7
 
 ## File and API boundaries
 
-- `survng/app/event_store/scene_association.py` (new, cleared part of 1a). Pure functions, no SQL, no store: the geometry helpers the rules share, `clock_class`, `join_verdict`, `audit_subjects`; later `assignment_verdict` and `repair_plan`. Inputs are plain sighting records (id, subject, camera, time, key, payload). This is the unit under test.
-- `scenes.py` keeps the SQL. `_scene_join_subjects` keeps its name and callers, loads the two sides' sightings where their time spans meet, asks `join_verdict`, and owns the side tables. A new `_scene_move_sightings(conn, observation_ids, target, *, authority)` is the split primitive (slice 2). Both take `authority` (`automatic` or `operator`) from slice 2; only `operator` may touch locked subjects, and it sets the lock as today.
-- `correct_scene_incident` calls the two primitives for associate and separate (slice 2). Its API and results do not change.
-- Store methods: `scene_subject_audit(incident_id)` and `scene_association_counts()` (cleared part of 1a); `repair_scene_subjects(episode_id)` (slice 3).
-- New tables, created in `_init_scene_db`: `scene_demoted_track_keys(episode_id, track_key)` (slice 2) and `scene_subject_repair_jobs(episode_id, incident_id, attempts, next_attempt_at, state, created_at)` (slice 3), the latter modelled on `scene_context_projection_jobs`.
-- `survng/app/evidence_projection.py` drains repair jobs in `run_once`, next to `project_pending_scene_context`. One drain thread means repairs never overlap.
-- `survng/app/local_observability.py`: one allowlisted entry, `databases.scene_association`.
+- `survng/app/event_store/scene_association.py` (cleared part of 1a). Pure functions, no SQL, no store: the geometry helpers the rules share, `clock_class`, `join_verdict`, `assignment_verdict`, `audit_subjects`; slice 3 adds `repair_plan`. Inputs are plain sighting records (`Sighting`: id, subject, camera, time, key, payload). This is the unit under test.
+- `scenes.py` keeps the SQL. `_scene_join_subjects` keeps its name and callers, loads the two sides' sightings where their time spans meet, asks `join_verdict`, and owns the side tables. Slice 2 adds `_scene_move_sightings`, `_scene_rebuild_key_aliases` and `refresh_dirty_scene_alerts`. Both primitives take `authority` (`automatic` or `operator`); only `operator` may touch locked subjects, and it sets the lock as today. Signatures are in [Slice 2 design](#functions).
+- `correct_scene_incident` calls the two primitives for associate and separate (slice 2). Its API does not change; its results change only as listed in [Slice 2 design](#operator-corrections).
+- `survng/app/event_store/scene_repair.py` (new mixin, slice 3): the repair job's SQL, the snapshot read, the guarded apply and the pin. It is added to `EventStore`'s bases next to the other scene mixins.
+- Store methods: `scene_subject_audit(incident_id)` and `scene_association_counts()` (cleared part of 1a); `refresh_dirty_scene_alerts()` (slice 2); `repair_pending_scene_subjects()` and `repair_scene_subjects(episode_id)` (slice 3).
+- New tables, created in `_init_scene_db`: `scene_demoted_track_keys` and `scene_alert_dirty_events` (slice 2), `scene_subject_repair_jobs` (slice 3). One new index in the object class schema (slice 2). Exact definitions are in the slice designs.
+- `survng/app/evidence_projection.py` `run_once` (108 to 185) drains dirty alerts and repair jobs, after `project_pending_scene_context` (112 to 116). One drain thread means repairs never overlap.
+- `survng/app/appearance_index.py`: `append_event` and `replace_event` take a row's subject from its observation at insert (slice 2).
+- `survng/app/local_observability.py`: the allowlisted entry `databases.scene_association` gains the slice 2 and 3 counters, integers only.
 - No HTTP API change and no change to the incident payload's shape. The subject list changes only through new revisions.
-- `docs/tracking.md` ("Subjects in an incident") is updated in each slice that changes what a user sees. The cleared part of 1a changes which joins are refused; the section gains one entry on what a join refuses.
+- `docs/tracking.md` ("Subjects in an incident") is updated in each slice that changes what a user sees: slice 2 for the classifier union and operator associate (no automatic move exists yet, so demoted keys have no visible effect); slice 3 for the repair and the retrospective mark's wider meaning.
 
 ## Migration order
 
@@ -440,8 +437,8 @@ Each slice is one reviewable change with its own pass condition. Slices 1 and 2 
 | 1a, cleared now | `scene_association.py` with `join_verdict` and `audit_subjects`; `_scene_join_subjects` (paths 3 and 5 to 10) asks it: V1, V2 with the clock rule, V3; its lookup is indexed; cumulative counters and their status entry; `scene_subject_audit`; static test for I6. | New unit tests pass. Regression cases for the cross-clock false veto and for a join against the other side's track fail at 7a22645 and pass after. Existing scene suites pass unchanged, or each changed assertion is listed. Cost within the budget above. The replay below states how many of the test's merges the new checks would block. |
 | 1a, held part (implemented after the owner's decisions; reviewed, review fixes applied) | The gate on assignments: paths 2 and 4, and path 1 for non-tracking keys; V4; the cross-clock rule in path 4. Needs open questions 1 and 7, the attribution of mid-run transactions, and a replay of the path 4 rule. | Regression cases for the alias conflict with a refinement key and for the untrusted live place pass. Subject-count regression: live sighting first, then refinement, on a camera with untrusted geometry, gives the count the owner chose. Cost within budget. Met, with the cost at the budget's edge for finishing transactions; see [Held part of slice 1a](#held-part-of-slice-1a-implementation-and-replay). |
 | 1b, dropped: the owner kept 45 s after the replay ([Span cap and slice 1b](#span-cap-and-slice-1b)) | Demand tracking judged by the rule the owner chooses (open question 2). No change to glimpse claims. | The doorway case passes in demand mode for trusted and untrusted live sightings. Subject-count regression: a stationary subject, tracked on demand with one large batch and with small batches, stays one subject. `tests/test_demand_tracking_notifications.py` passes unchanged. |
-| 2 | `_scene_move_sightings`; demoted keys and their use in paths 1 and 5 and in `contested()`; operator associate and separate routed through the primitives; a dirty-events queue for alert state, rebuilt by the drain ([Alert rebuilds in slice 2](#alert-rebuilds-in-slice-2)); classifier ignore marks per open question 9. No automatic caller of move yet. Needs open question 12. | Operator tests pass unchanged. After a drain the queue is empty and no event of the incident has stale alert decisions; the revision moved at most once per incident; no outbox row was written by the drain. I7 audit is zero after every correction in tests and after a drain. A separated, unlocked key survives replay through every entry point. Cost within budget. |
-| 3 | `repair_plan`, the job table, the trigger, the drain, the guarded apply, the eligibility pin. Path 8 stays where it is. Blocked by the items in [Slice 3 blockers](#slice-3-blockers), which include the second review and open questions 5, 6 and 8. | Every non-tracked main sighting that is on tracks of exactly one unlocked subject is in that subject. The I1 and I2 audits are zero for a non-tracked sighting against its own subject's tracks. Sightings left on no track are counted and reported, not required to be zero. I8 and I9 tests pass in both modes. Apply within budget. Live test: the mixed subjects of the listed classes are 0 on new incidents apart from the stated limits; wrong hides still 0. |
+| 2 | As specified in [Slice 2 design](#slice-2-design): `_scene_move_sightings` and `_scene_rebuild_key_aliases`; demoted keys and their use in paths 1 and 5, the alias insert and `contested()`; operator associate and separate routed through the primitives; the dirty-events queue filled by the moved-sighting trigger and drained by the projection worker; operator corrections refresh alerts at commit; classifier ignore marks united on a join (question 9); embeddings take their subject from the observation at insert. No automatic caller of move yet. Needs question 14 for one detail of operator corrections. | [Slice 2 pass conditions](#pass-conditions-slice-2). In short: operator tests pass unchanged or each changed assertion is listed; after a drain the queue is empty and no event of the incident has stale alert decisions; the revision moved at most once per incident per drain; the drain wrote no outbox row; the I7 audit is zero after every correction and drain in tests; a separated, unlocked key survives replay through every entry point; cost within budget. |
+| 3 | As specified in [Slice 3 design](#slice-3-design): `repair_plan`, the job table, the trigger, the drain, the guarded apply, the eligibility pin, the live-sighting follow rule. Path 8 stays where it is. Blockers 1 to 6 are settled in this revision; slice 3 still needs slice 2 merged and the design review of this revision. | [Slice 3 pass conditions](#pass-conditions-slice-3). In short: every non-tracked main sighting that is on tracks of exactly one unlocked subject is in that subject; the I1 and I2 audits are zero for a non-tracked sighting against its own subject's tracks; sightings left on no track are counted and reported, not required to be zero; I8 and I9 tests pass in both modes; apply within budget. Live test: the mixed subjects of the listed classes are 0 on new incidents apart from the stated limits; wrong hides still 0. |
 | 4 | Path 8 becomes part of the repair and leaves the finishing transaction. | Every existing path 8 test passes against the new entry point. Live test: worst `update_object_tracking` transaction for a long indoor incident is lower than before the slice. |
 | 5 | After owner decisions: strict I3(b) with its presentation; repair of stored incidents; track division at discontinuities. | Set with each decision. |
 
@@ -552,8 +549,8 @@ Built on branch `claude/subject-association-span-cap` on top of 9edc9154, after 
 The owner reads question 1 (a)'s "never extends a main subject beyond the 2 s window" as covering the subject's span. Untrusted live boxes chained less than 2 s apart used to lengthen a main subject: main sightings at 0 and 0.5 s, then live boxes at 2.4, 4.3, 6.2 and 8.1 s all joined, ending the subject 7.6 s after its last main sighting.
 
 - Rule: a new untrusted live sighting may join a subject that holds a sighting not on the live clock only when it lies within 2 s of one of those sightings. Being near the subject's other untrusted live sightings is not enough. In the continuation judge such a candidate is dropped before the ambiguity test, like a vetoed one; glimpse claims of untrusted live glimpses go through the same judge and follow the same rule. Live-only subjects keep live-to-live path and rest inference.
-- What happens to a box that would have chained: it is matched only among live-only subjects, so it starts or continues a live-only subject. In the example the main subject holds 0, 0.5 and 2.4 s; 4.3, 6.2 and 8.1 s form a live-only subject. It is listed: hiding never covers a live-only subject with untrusted geometry (`a7d86245`). Slice 3 (question 8: live-only remainders follow their subject) is where it would rejoin.
-- Arrival order not covered, and it is the usual order in production `[review]`: the live check reports in real time and refinement arrives seconds later (38 of T08's 44 untrusted live sightings with main neighbours were stored before them, question 1). When the live boxes arrive first and chain as a live-only subject, one main sighting within 2 s of ANY box of the chain takes the whole chain (the live-first fallback). Probes: live boxes at 0, 1.5, 3, 4.5 and 6 s, then one refinement sighting at 0.3 s, give one subject that ends 5.7 s after its only main sighting; one main sighting at 4.6 s or 6.5 s takes a chain of 2.4 to 8.1 s the same way. Two main sightings stay apart from the chain only when the first one stored is more than 2 s from every box. So the owner's span decision is met only in the less common order. Options for the owner: (a) accept it until slice 2's move can trim a chain; (b) attach through the live-first fallback only when every sighting of the live-only subject is within 2 s of the new main sighting, which leaves more subjects listed (every person the live check followed for more than 2 s before refinement arrived becomes a main subject plus a listed live-only subject).
+- What happens to a box that would have chained: it is matched only among live-only subjects, so it starts or continues a live-only subject. In the example the main subject holds 0, 0.5 and 2.4 s; 4.3, 6.2 and 8.1 s form a live-only subject. It is listed: hiding never covers a live-only subject with untrusted geometry (`a7d86245`). Slice 3 does not rejoin it: question 8 moves live sightings only along with the main sightings of a subject they are already in, and a live-only subject has none.
+- Arrival order not covered, and it is the usual order in production `[review]`: the live check reports in real time and refinement arrives seconds later (38 of T08's 44 untrusted live sightings with main neighbours were stored before them, question 1). When the live boxes arrive first and chain as a live-only subject, one main sighting within 2 s of ANY box of the chain takes the whole chain (the live-first fallback). Probes: live boxes at 0, 1.5, 3, 4.5 and 6 s, then one refinement sighting at 0.3 s, give one subject that ends 5.7 s after its only main sighting; one main sighting at 4.6 s or 6.5 s takes a chain of 2.4 to 8.1 s the same way. Two main sightings stay apart from the chain only when the first one stored is more than 2 s from every box. So the owner's span decision is met only in the less common order. Options for the owner: (a) accept it until slice 2's move can trim a chain; (b) attach through the live-first fallback only when every sighting of the live-only subject is within 2 s of the new main sighting, which leaves more subjects listed (every person the live check followed for more than 2 s before refinement arrived becomes a main subject plus a listed live-only subject). Not decided yet; it is question 13. Neither slice 2 nor slice 3 as designed trims a chain: slice 3 moves live sightings only along with their subject's main sightings (question 8).
 - Replay: no change on the page data. Listed subjects per run and in total are those of 9edc9154 (123 before tracking, 97 after); no subject holding a main sighting has an untrusted live sighting more than 2 s from all of its main sightings, before or after this change. T09's wrong merge stays prevented (by V4); T08's is unchanged. No correct merge is blocked.
 - Cost: only an untrusted live sighting judged against a subject the main recording saw pays for it, reading the payloads of that subject's sightings within 2 s. On the join-cost scenario the judge was 67 to 69 ms mid-run and 92 to 93 ms finishing with untrusted geometry (9edc9154: 72 to 74 and 99); with trusted geometry the code path is unchanged and the two rounds differed by -5 to +13 ms in either direction.
 - Test: `test_untrusted_live_boxes_chained_less_than_two_seconds_apart_do_not_lengthen_a_main_subject`, both activity values; 9edc9154 gives one subject of 6.
@@ -572,16 +569,517 @@ As specified in [The demand-tracking rule](#the-demand-tracking-rule-held-slice-
 
 - Decision (owner, 2026-12-19, after the replay): (b). Demand tracking stays at 45 s and slice 1b is not shipped. The trusted doorway case (T09's mechanism on a camera with trusted live geometry) stays open; wrong merge (b) itself stays prevented by V4. The implementation is kept on the local branch `claude/subject-association-1b-held` for reference.
 
+## Slice 2 design
+
+Slice 2 is built on v3.0 after the design review of this revision. It adds no automatic caller of move, so it changes no stored membership by itself. What users can see: operator associate unites classifier marks and moves embeddings that have no observation id; operator corrections return current alert decisions; alert decisions of other events are current about a second after an automatic join instead of at their next projection. Decisions applied: question 9 (union) and question 12 (a). Line numbers are at c4107176; everything not marked `[code]` or `[probe]` is the proposal.
+
+### Schema (slice 2)
+
+In `_init_scene_db` (684 to 918), in the script that creates the scene tables:
+
+```sql
+create table if not exists scene_demoted_track_keys (
+    episode_id text not null references scene_episodes(id) on delete cascade,
+    track_key text not null,
+    created_at real not null,
+    primary key (episode_id, track_key)
+) without rowid;
+create table if not exists scene_alert_dirty_events (
+    event_id integer primary key references events(id) on delete cascade
+);
+```
+
+The trigger `scene_alert_observation_moved` (846 to 852) gains one statement. `create trigger if not exists` keeps an existing trigger, so `_init_scene_db` drops and recreates this one on every start:
+
+```sql
+drop trigger if exists scene_alert_observation_moved;
+create trigger scene_alert_observation_moved
+after update of event_id,object_id,captured_epoch,object_index,id on scene_observations
+when old.event_id is not new.event_id or old.object_id is not new.object_id or old.id is not new.id
+    or old.captured_epoch is not new.captured_epoch or old.object_index is not new.object_index
+begin
+    delete from scene_alert_state where event_id in (old.event_id,new.event_id);
+    insert or ignore into scene_alert_dirty_events(event_id) values(old.event_id),(new.event_id);
+end;
+```
+
+In the object class schema (`object_classes.py` 90 to 94, created by `_init_object_class_db`, `store.py` 560, after `_init_scene_db`):
+
+```sql
+create index if not exists object_classifier_ignored_object on object_classifier_ignored(object_id);
+```
+
+Why `[probe]` (query plans on the real table definitions):
+
+- `object_classifier_ignored` is keyed `(classifier_id, object_id)`; a lookup by `object_id` alone scans the whole table. The join needs that lookup.
+- `scene_demoted_track_keys` read by episode is a primary-key seek.
+- The grouped key statement below seeks `scene_observation_episode` (episode_id, captured_epoch). So no index on `scene_observations(episode_id, track_key)` is added: every key query is one statement per episode. The per-key loop of `_scene_rebuild_corrected_aliases` (1142 to 1155) is removed.
+- The recreated trigger was run on throwaway tables (SQLite 3.45.1): moving two sightings of one event queues that event once and drops its state; another event is untouched.
+- Queuing by trigger instead of by the primitives covers every writer of a sighting's subject without a list, including path 5's joins inside projection and the operator's incident split (path 13). The trigger already runs one delete per moved row; this adds one insert per row, which conflicts on the key after the first row of an event.
+
+Revision 2's `origin` column is dropped: operator corrections refresh their events themselves ([Operator corrections](#operator-corrections)), so the queue holds no operator work.
+
+### Functions
+
+In `scenes.py`, class `EventStoreSceneMixin`:
+
+`_scene_join_subjects(self, conn, retained, duplicate, *, authority="automatic") -> bool` (1025). Changes:
+
+- `authority="operator"`: no verdict and no counting. The operator's associate writes regardless of locks today (3549 to 3557) `[code]`, and still does.
+- Before the membership update, the demoted keys the duplicate holds: `select distinct o.episode_id,o.track_key from scene_observations o join scene_demoted_track_keys d on d.episode_id=o.episode_id and d.track_key=o.track_key where o.object_id=?`. It runs only when `select 1 from scene_demoted_track_keys limit 1` finds a row.
+- After the existing three statements (membership, aliases, embeddings): `_scene_unite_classifier_marks(conn, retained, duplicate)`, then `_scene_rebuild_key_aliases(conn, keys, demote=False)` for the demoted keys found. A key whose sightings are now all in one subject loses its marker and gets its alias.
+- The queue is filled by the trigger.
+
+`_scene_move_sightings(self, conn, observation_ids, target, *, authority, demote=None) -> list[str] | None` (new, next to the join):
+
+1. Read `id, object_id, event_id, episode_id, track_key` of the sightings, in chunks of at most 500 parameters. Rows already in `target` are dropped. Nothing left: return `[]`.
+2. `authority="automatic"`: if `target` or any source subject has `association_locked` set or a `label_override`, count `refused_move_locked_attempts` and return `None` (V1, I5). The move asks no V2 or V3: its only automatic caller is the repair, whose plan judges the whole result at once ([Repair plan](#repair-plan)). A check per statement would make the result depend on the order of the statements and break I8.
+3. `update scene_observations set object_id=? where id=?` for each sighting.
+4. `_scene_rebuild_key_aliases(conn, keys of the moved sightings, demote=(authority == "automatic") if demote is None else demote)`.
+5. `_scene_remap_appearance(conn, sources | {target})` (1132 to 1140).
+6. `authority="operator"`: `update scene_objects set association_locked=1` for the target and every source subject, as separate does today (3568 to 3571).
+7. Classifier ignore marks stay with the source subject. Return the moved ids.
+
+`_scene_rebuild_key_aliases(conn, episode_keys, *, demote) -> None` (new; replaces `_scene_rebuild_corrected_aliases`). For each episode, one statement: `select track_key, count(distinct object_id), min(object_id) from scene_observations where episode_id=? and track_key in (...) group by track_key`. Then, per key:
+
+- held by one subject: `insert or replace` its alias to that subject; delete its marker;
+- held by two or more: delete its alias; if `demote` and the key is not a tracking key (`tracked()` in `scene_association.py`), `insert or ignore` a marker;
+- held by none: delete its alias.
+
+`_scene_unite_classifier_marks(conn, retained, duplicate) -> None` (new): see [Classifier ignore marks](#classifier-ignore-marks-question-9).
+
+`refresh_dirty_scene_alerts(self, *, incidents=4) -> int` (new store method): see [Alert drain](#alert-drain).
+
+`_scene_refresh_alerts(conn, event_id)` (1746): its first statement becomes `delete from scene_alert_dirty_events where event_id=?`. Every refresh then takes its event off the queue: the projection's own refresh at 2138 to 2139, the deferred one in `scene_admission.py` 618, the drain, operator corrections and the repair. A queued event never keeps its alert state, because the trigger that queues it also drops the state, so the refresh rebuilds its entries.
+
+`AppearanceIndex.append_event` and `replace_event` (`appearance_index.py` 196 to 242): see [Embeddings](#embeddings).
+
+### Demoted keys in projection
+
+`_scene_project` (1839) reads the episode's markers once, after the episode is resolved: `select track_key from scene_demoted_track_keys where episode_id=?` (one primary-key seek per projection). In the candidate loop, after `track_key = scene_track_key(item)`, it sets `association_key = "" if track_key in demoted else track_key` and uses `association_key` for every association decision:
+
+| Site | Lines | With a demoted key |
+| --- | --- | --- |
+| Existing sighting: path 5 join and alias insert | 2016 to 2022 | No join, no alias |
+| Path 1: alias lookup and gate | 2029 to 2041 | No lookup; `keyless` is set, so `contested()` gets no key |
+| Path 4: `continued_subject(..., key=...)` | 2060 to 2064 | `key=""`: the sighting is judged as keyless by `assignment_verdict` too |
+| Glimpse claim (`claim_since`) | 2065 to 2066 | Not reached: it needs an alias subject |
+| Alias insert for a new sighting | 2073 to 2074 | None |
+| `contested()`, frame neighbours | 1961 to 1981 | A neighbour with a demoted key is skipped, as one with an alias is |
+
+Unchanged:
+
+- The stored row keeps `track_key` (insert at 2092 to 2093): raw evidence is not rewritten, and a later join can restore the alias from it.
+- `subjects_in_frame` (1934 to 1939) reads aliases only; a demoted key has none, as a key seen for the first time.
+- Glimpse claims (1623 to 1658) take only sightings with `track_key=''`, so a demoted key's sighting is still never a glimpse.
+- Path 8 reads tracking keys only, and those are never demoted.
+
+### Replay entry points
+
+The marker must survive every path that projects stored sightings again. Each gets a store test: a refinement key split between two unlocked subjects by `_scene_move_sightings(..., authority="automatic")` called directly (no automatic caller exists in slice 2); after the replay the key's sightings are still in two subjects, the key has no alias, and the marker is still there.
+
+| Entry point | Code |
+| --- | --- |
+| `add_event` with an updated event | `evidence.py` 106, `_scene_ingest` |
+| Re-projection through `_finish_evidence_commit` for any reason (`objects_updated` at `store.py` 1428 is the one tested; the others are 938, 1482, 1551, 1642, 2033, 2385) | `evidence.py` 164 |
+| `update_object_tracking`, both passes | `store.py` 2701, 2803; `evidence.py` 157 and 161 |
+| Tracking cover commit | `store.py` 1759 |
+| Best-cover promotion | `best_cover.py` 401, `promote_best_cover` |
+| `record_scene_observations` | 3232 |
+| `project_pending_scene_context` | `scene_admission.py` 677 to 732, `_project_acquired_context` 734 to 746 |
+| Operator incident merge | 3486 to 3502, `_scene_merge_shared_objects` |
+| Identity connection | `_connect_scene_incidents` 3300 to 3307; `update_scene_identities` 3309 |
+
+### Operator corrections
+
+`correct_scene_incident` (3475 to 3586). The API, validation and errors do not change.
+
+- Associate (3549 to 3557): for each source, `_scene_join_subjects(conn, ids[0], source, authority="operator")`; then `ids[0]` is locked as today. Different from today, and listed in the pull request:
+  - embeddings without an observation id move with the subject (`JOIN_SUBJECT_EMBEDDINGS_SQL`, 154, moves by subject id; today's `_scene_remap_appearance` leaves them behind);
+  - classifier ignore marks are united;
+  - a demoted key whose sightings come together regains its alias.
+- Separate (3558 to 3576): validation and the new locked subject as today; then `_scene_move_sightings(conn, ids, new_object, authority="operator", demote=False)`. To keep today's alias result exactly, it then calls `_scene_rebuild_key_aliases(..., demote=False)` for every key of the affected subjects' sightings and every key whose alias names an affected subject (`scene_track_alias_object` index, 905 to 909). That is what `_scene_rebuild_corrected_aliases` does today.
+- Split (3503 to 3533) and merge (3486 to 3502) keep their statements. Split stays a direct writer (path 13); the trigger queues its events.
+- New, for every operation: before `_scene_changed` (3585), the queued events of the incident (both incidents for a split) are refreshed: `select d.event_id from scene_alert_dirty_events d join scene_event_membership m on m.event_id=d.event_id join scene_episodes p on p.id=m.episode_id where p.incident_id=?`, then `_scene_refresh_alerts` for each. The returned payload (3586) and the correction's own outbox marker then see current alert decisions. Today both see the stored decisions, which stay stale until each event's next projection `[code]`.
+- `_scene_changed(conn, incident_id)` keeps `notify=True`, as today. Whether that marker may carry eligibility a separate raised is question 14.
+
+The static writer tests (`tests/test_scene_association_gate.py` 643 to 653) change:
+
+- `MEMBERSHIP_WRITERS` gains `_scene_move_sightings`; `correct_scene_incident` stays, for the split.
+- `ALIAS_WRITERS`: `_scene_rebuild_corrected_aliases` becomes `_scene_rebuild_key_aliases`; `correct_scene_incident` stays for the split's alias update (3527); the associate's alias statement goes.
+
+### Alert drain
+
+`EvidenceProjectionWorker.run_once` (`evidence_projection.py` 108 to 185) calls `refresh_dirty_scene_alerts` right after `project_pending_scene_context` (112 to 116), with the same `getattr` guard and `_log_failure` handling. The worker polls every `poll_seconds` (default 1 s, line 23).
+
+`refresh_dirty_scene_alerts` handles up to `incidents` incidents, each in its own transaction (`with self._lock, self._connect() as conn`, `begin immediate`):
+
+1. `select event_id from scene_alert_dirty_events order by event_id limit 1`. None: stop.
+2. The event's incident: `scene_event_membership` (one episode per event, primary key on `event_id`, 702 to 706), then the episode's incident. An event in no episode: delete its row and go on.
+3. Every queued event of that incident (same join as for operator corrections).
+4. `_scene_refresh_alerts` for each; it removes the row.
+5. For each incident that holds an event whose `scene_alert_decisions` changed: `_scene_changed(conn, incident_id, notify=False)`, once.
+
+The drain never writes an outbox row. Pins are not needed here, because joins cannot raise eligibility ([Alerts and notifications](#alerts-and-notifications)); operator moves are not pinned (question 12 (a)) and are refreshed by the correction itself.
+
+### Classifier ignore marks (question 9)
+
+On a join, the retained subject keeps the union of both subjects' marks, minus the classifiers it now has a tag for. That matches tagging, which deletes the mark ("A tag is an answer", `object_classes.py` 481 to 484). `_scene_unite_classifier_marks`:
+
+1. If the table does not exist, return. It is created after the scene tables (`store.py` 558 to 560); the check is made once per store and remembered.
+2. `select 1 from object_classifier_ignored where object_id in (?,?) limit 1` (retained, duplicate), on the new index. Nothing: return.
+3. `insert or ignore into object_classifier_ignored(classifier_id,object_id,created_at) select classifier_id,?,created_at from object_classifier_ignored where object_id=?` (retained, duplicate).
+4. `delete from object_classifier_ignored where object_id=?` (duplicate).
+5. `delete from object_classifier_ignored where object_id=? and classifier_id in (select s.classifier_id from object_classifier_samples s join scene_observations o on o.id=s.observation_id where o.object_id=?)` (retained, retained). This uses `scene_observation_object` and `object_classifier_samples_observation` (`object_classes.py` 41).
+
+On a move, marks stay with the source subject. The moved sightings' tags follow them, as today, because tags are kept per observation.
+
+### Embeddings
+
+`AppearanceIndex` writes to the main database under the shared write lock (`appearance_index.py` 64 to 79) `[code]`. In `append_event` and `replace_event`, the inserted `scene_object_id` becomes `coalesce((select object_id from scene_observations where id=?), ?)` for a row with an observation id. A join or move between the backfill's read and its insert then no longer leaves the row on the old subject. Whether `scene_observations` exists is checked once per index, because the index is also used without scene tables in tests.
+
+### I7 audit
+
+A test helper, and the slice's pass condition, runs these counts. Each must be zero after every correction in the tests and after every drain:
+
+- an alias whose subject holds no sighting of its key in the episode;
+- a demoted key that has an alias;
+- an embedding with an observation id whose `scene_object_id` is not that observation's subject;
+- a dirty row left after a drain or a correction that refreshed its incident.
+
+The number of keys whose sightings lie in two subjects is reported, not required to be zero.
+
+### Cost (slice 2)
+
+Inside projecting transactions, per T08-size batch, all slice 2 statements together at most 5 ms:
+
+- one marker read per projection;
+- per join, the trigger's extra insert per moved row, the classifier check, and the demoted-key check (empty table: one `limit 1` read).
+
+The drain runs in its own transaction: at most 100 ms for the events a T08-size batch queues. Operator corrections have no budget (operator-paced, rare), but the separate of 10 sightings in a T08-size episode is measured and reported. A plan test (`explain query plan`) for each new statement asserts the index it uses.
+
+### Tests (slice 2)
+
+New file `tests/test_scene_subject_moves.py`, assigned to the pull-request scene group in the CI assignment that `scripts/verify-architecture.sh static` checks:
+
+- Move primitive: automatic authority refuses a locked or relabelled source or target and counts it; operator authority passes and locks target and sources; moved sightings' events are queued; a single-subject key is repointed; a split non-tracking key loses its alias and gets a marker; a tracking key split by the operator loses its alias without a marker; embeddings with an observation id follow, those without stay.
+- The marker through every [replay entry point](#replay-entry-points).
+- `contested()`: a demoted key of the frame is not a rival.
+- Removal: a gated join that brings all of a key's sightings together removes the marker and writes the alias; an operator associate does the same.
+- Drain: after a projection whose join touches three events, the two other events are queued. One drain empties the queue; each event's decisions equal a full rebuild; the revision moved once; no outbox row exists. A second drain changes nothing.
+- A join never raises eligibility: explicit against legacy, retrospective explicit with live legacy, legacy on both sides. `_scene_alert_enabled` gives the same or a lower answer.
+- Operator separate that raises eligibility (question 12 (a)): the returned payload shows the raised outcome at once; the correction writes its one outbox marker, as today, and no other. The assertion on what the marker allows follows question 14.
+- Classifier marks: a mark on the duplicate survives a join; marks on both; a tag on one side and a mark on the other leave no mark; a move leaves marks with the source; operator associate unites.
+- Embeddings: a backfill insert after a move takes the observation's current subject.
+- I7 audit is zero after each correction and drain above.
+- The static writer tests with their new sets; plan tests for every new statement.
+
+Existing suites, unchanged or with each changed assertion listed: `test_scene_incidents.py`, `test_scene_associations.py`, `test_scene_association_gate.py`, `test_scene_alert_decisions.py`, `test_scene_live_superseded_query.py`, `test_demand_tracking_notifications.py`, `test_object_classes_store.py`, `test_scene_write_plans.py`, `test_evidence_projection.py`, `test_scene_appearance_backfill.py`, and `scripts/verify-architecture.sh static`. Several are nightly-only (`tests/ci-nightly-only.txt`) and are run by hand.
+
+### Pass conditions (slice 2)
+
+- All tests above pass. Every changed assertion in an existing suite is listed with its reason.
+- After a drain: the queue is empty, no event of the incident has alert decisions that differ from a full rebuild, the revision moved at most once per incident, and no outbox row was written by the drain.
+- The I7 audit is zero after every correction and drain in the tests.
+- A separated, unlocked key survives replay through every entry point.
+- Cost within the budgets above, measured with the T08-size batch and the drain.
+
+## Slice 3 design
+
+Slice 3 is built after slice 2 is merged. It adds the only automatic caller of move: the per-sighting repair of [The repair rule](#the-repair-rule), run from a durable job when an event's tracking finishes, computed outside the events lock and applied as one guarded transaction with eligibility pinned. Decisions applied: question 5 (never raise), 6 (two-step update accepted) and 8 (live sightings follow). Path 8 stays where it is until slice 4. Line numbers are at c4107176.
+
+### Schema (slice 3)
+
+In `_init_scene_db`:
+
+```sql
+create table if not exists scene_subject_repair_jobs (
+    episode_id text primary key references scene_episodes(id) on delete cascade,
+    state text not null check (state in ('queued','done','given_up')),
+    attempts integer not null default 0,
+    next_attempt_at real not null,
+    armed_at real not null,
+    applied_revision integer,
+    result text not null default '',
+    created_at real not null
+);
+create index if not exists scene_subject_repair_jobs_due
+    on scene_subject_repair_jobs(state, next_attempt_at);
+```
+
+- Revision 2 listed an `incident_id` column. It is dropped: an incident merge or an operator split moves the episode to another incident, so the compute reads the incident from the episode.
+- A row stays after its apply, as `done`. Its existence says that tracking of the episode has finished, which the late-sighting trigger needs. There is at most one row per tracked episode, and it goes with the episode.
+- `result` holds counts or a reason code (`moved=12 new=1`, `guard`, `pin_not_settled`), never raw error text.
+
+### Trigger
+
+One trigger point (blocker 4) and one re-arming rule.
+
+1. Tracking finished. In `_finish_evidence_commit` (`evidence.py` 137), branch `reason == "tracking_updated"` (153 to 162), after the projection passes: if the stored tracking state is in `FINISHED_TRACKING = {"complete", "completed", "interrupted"}`, the event's episode (`scene_event_membership`) is armed. `FINISHED_TRACKING` becomes one constant shared with path 8's test (2111 to 2115).
+2. Late sighting. In `_scene_project`, after the candidate loop: if the projection inserted a sighting on the main clock (`clock_class`) without a tracking key, the episode is re-armed, but only if it already has a row. That is one primary-key update per such projection.
+
+Arming is one statement:
+
+```sql
+insert into scene_subject_repair_jobs(episode_id,state,attempts,next_attempt_at,armed_at,created_at)
+values(:episode, 'queued', 0, :now, :now, :now)
+on conflict(episode_id) do update set
+    attempts = case when state='queued' then attempts else 0 end,
+    next_attempt_at = case when state='queued' then next_attempt_at else excluded.next_attempt_at end,
+    state = 'queued', armed_at = excluded.armed_at
+```
+
+The late-sighting form is the `update` part alone. A queued job keeps its backoff; a done or given-up job starts fresh. A busy live incident therefore cannot reset the backoff on every sighting.
+
+What does not trigger, `[code]`:
+
+- Replays. `reason="tracking_updated"` comes only from `update_object_tracking` (`store.py` 2803). A repeat of the same finished state arms again, harmlessly; the upsert coalesces.
+- The tracking cover commit (`reason="tracking_cover"`, `store.py` 1759): it changes the cover, not the tracks.
+- `failed` and `skipped_capacity`: path 8 does not treat them as finished, and the repair uses the same set.
+
+Tracking with no scene analysis job (no `scene_analysis_job` identity; `_checkpoint_scene_tracking` returns at once, `scene_tracking.py` 299 to 301) triggers the same way, because the trigger reads the stored state.
+
+### Drain
+
+`repair_pending_scene_subjects(self) -> int` (`scene_repair.py`). `EvidenceProjectionWorker.run_once` calls it after `refresh_dirty_scene_alerts`, with the same guard and failure logging. Each call takes at most one job:
+
+```sql
+select j.episode_id from scene_subject_repair_jobs j
+where j.state='queued' and j.next_attempt_at<=:now
+  and not exists(select 1 from scene_analysis_jobs a where a.episode_id=j.episode_id
+                 and a.state='running' and a.lease_expires>:now)
+order by j.next_attempt_at, j.episode_id limit 1
+```
+
+- Read on a read connection, without the events lock.
+- An episode whose analysis job is running with an unexpired lease is not attempted, and nothing is counted (blocker 5). `_checkpoint_scene_tracking` keeps the lease at least 60 s ahead while a chunk runs and clears it when the chunk finishes (`scene_tracking.py` 363 to 367); a claim sets it (281). A crashed tracker's lease runs out, and the repair then proceeds.
+- A queued analysis job, whose next chunk is not claimed yet, is no reason to wait. Each chunk's finish arms again, and the repair is idempotent.
+- Compute and apply run in the same call, on the worker thread that also runs the alert drain, so that drain cannot move the revision between them.
+
+### Snapshot
+
+`repair_scene_subjects(self, episode_id) -> dict` (`scene_repair.py`), compute part. It uses one read connection and one explicit read transaction (`begin` ... `commit`), so every read comes from one WAL snapshot:
+
+1. `select p.incident_id, i.revision from scene_episodes p join scene_incidents i on i.id=p.incident_id where p.id=?`. A missing episode means its job row went with it.
+2. `select id, object_id, event_id, camera_id, captured_epoch, track_key, payload_json from scene_observations where episode_id=? order by captured_epoch, id` (seeks `scene_observation_episode`). Payloads are decoded lazily by `Sighting`.
+3. `select id, association_locked, label_override from scene_objects where id in (...)` for the subjects found.
+4. Finished events: `select e.id, e.objects_json from events e join scene_event_membership m on m.event_id=e.id where m.episode_id=?`, reading the tracking state as path 8 does (2111 to 2114).
+
+Then `repair_plan(...)`, still outside the lock.
+
+### Repair plan
+
+In `scene_association.py`, pure:
+
+```python
+@dataclass(frozen=True)
+class RepairInput:
+    sightings: tuple[Sighting, ...]
+    events: Mapping[str, int]       # observation id -> event id
+    locked: frozenset[str]          # subjects with association_locked or a label_override
+    finished: frozenset[int]        # events whose tracking state is in FINISHED_TRACKING
+
+@dataclass(frozen=True)
+class RepairPlan:
+    moves: tuple[tuple[str, str], ...]        # (observation id, target); target is a subject id or "new:<n>"
+    new_subjects: tuple[tuple[str, str], ...] # ("new:<n>", label)
+    unplaced: int                             # non-tracked main sightings on no track
+    counts: Mapping[str, int]                 # place, follow, detach, live_follow, dropped_same_instant
+
+def repair_plan(data: RepairInput) -> RepairPlan: ...
+```
+
+Order of work:
+
+1. Tracks: `tracks_of` over the tracked sightings of finished events.
+2. Rules 1 to 4 for each main sighting without a tracking key whose subject is unlocked.
+3. The V2 check on the result.
+4. Live sightings follow (question 8).
+5. Detach targets.
+
+Determinism: every collection is visited in (epoch, id) order; new subjects are numbered by their first sighting in that order; no decision depends on dict or set order. That is what I8's shuffled-input test checks.
+
+The geometry that path 8 nests inside `_scene_absorb_explained_subjects` (place 1516, `pass_of` 1494, `tracking_pass` 1506, `kin` 1512, `single` 1540) moves into `scene_association.py` as pure functions, and path 8 calls them, so that the two rules cannot drift apart. Every existing path 8 test must pass unchanged. The rival test (`alone`, 1530) is not shared: the repair uses the membership-free definition in [The repair rule](#the-repair-rule).
+
+### Detach target
+
+Blocker 3. For a sighting `x` that rule 3 detaches from subject `S`, with key `k`:
+
+- `k` empty: a new subject for `x` alone.
+- Otherwise, the candidates are subjects `U` of the snapshot such that:
+  - `U` is not locked and is not `S`;
+  - no sighting of `U` has a tracking key;
+  - every main sighting of `U` carries `k`;
+  - `assignment_verdict(x, U's sightings within 1 s of x)` is empty.
+  If exactly one fits, `x` goes to it.
+- Otherwise, all sightings of key `k` that rule 3 detaches from `S` in this plan go to one new subject.
+
+This replaces "created by a detach", which nothing stored records. The definition reads only membership, keys and tracks, so it is the same whatever order rows are read in. A subject holding only sightings of one key and no track is what a detach creates; a refinement-only subject of that key is an equally good home. `[inferred]` A second run plans nothing for `x`: its new subject has no track for it to be off.
+
+### Live sightings follow (question 8)
+
+After the V2 check, take each unlocked subject `S` with at least one main sighting. If every main sighting of `S` moves, and all to one target `T`, then every sighting of `S` that is not on the main clock (live and unnamed) moves to `T` too: trusted or untrusted, with no place test. In every other case they stay.
+
+- `S` has no tracked sighting in that case, because tracked sightings never move.
+- This applies only to sources of rules 1 and 2. A rule 3 source has a track, which stays.
+- A live sighting that followed lies within 2 s of the moved main sightings whenever its attachment met the span cap. A chain attached before the span cap, or through the live-first fallback (question 13), follows as it is.
+
+### Apply
+
+`repair_scene_subjects`, apply part. One transaction: `with self._lock, self._connect() as conn`, `begin immediate`.
+
+1. Guard. The episode's incident and that incident's revision must equal the snapshot's. Otherwise: `attempts += 1`, `next_attempt_at = now + min(60, 2 ** (attempts - 1))`; at 8 attempts the state becomes `given_up` and `repair_given_up` counts it. Commit and return.
+2. Empty plan: the job becomes `done` with `applied_revision` = the current revision. The revision does not move. Commit.
+3. Affected events: the events of every sighting the plan moves, live ones included.
+4. Baseline (blocker 2): for each affected event, `_scene_refresh_alerts(conn, event_id)`, then `before[event] = _scene_notifying_outcomes(conn, event_id)`.
+5. New subjects: `insert into scene_objects(id, episode_id, facet_label)` with `"object-" + uuid4().hex` and the first sighting's label, as a new sighting's subject is made (2067 to 2071).
+6. Moves: per target, `_scene_move_sightings(conn, ids, target, authority="automatic")`. A refusal raises and rolls back. Locks are set only by operator corrections, and those move the revision, so under the guard a refusal means a bug.
+7. Pin: [Eligibility pin](#eligibility-pin).
+8. `_scene_changed(conn, incident_id, notify=False)`: the revision moves once and no outbox row is written, in demand and eager mode alike (I9). Establishment is not refreshed: it depends on event-level activity decisions, not on subjects (`scene_admission.py` 856 to 879).
+9. The job becomes `done`: `attempts = 0`, `applied_revision` = the new revision, and `result` holds the counts. The counters are updated.
+
+An exception anywhere rolls the whole apply back. The worker logs it, rate-limited (`_log_failure`). The job keeps its row and is retried with the same backoff, counting an attempt.
+
+### Eligibility pin
+
+`_scene_notifying_outcomes(conn, event_id) -> dict[str, set[tuple[str, bool]]]` maps each notifying outcome of the event to the (subject, explicit) pairs behind it. An outcome is the canonical decision JSON without its label, as stored in `scene_alert_entries.outcome`. The pairs come from:
+
+- the event's entries that have a decision of the same subject, source class and outcome without a retrospective mark (the query of `_scene_refresh_alerts`, 1771 to 1777);
+- the rows of `LIVE_SUPERSEDED_SQL` (legacy, so explicit is false).
+
+It reads stored entries, so it runs right after `_scene_refresh_alerts`.
+
+For each affected event, after the moves:
+
+```text
+_scene_refresh_alerts(conn, e)      # the moves dropped the state, so the entries are rebuilt
+for round in 1, 2, 3:            # one marking round is expected; see below
+    after = _scene_notifying_outcomes(conn, e)
+    new = {outcome: pairs for outcome, pairs in after.items()
+           if eligible(outcome) and outcome not in before[e]}
+    if not new: break
+    for each (subject, explicit) behind each new outcome:
+        insert or ignore into scene_retrospective_decisions
+        select d.id from scene_observation_decisions d
+          join scene_observations o on o.id=d.observation_id
+          where o.event_id=:e and o.object_id=:subject and (d.source='explicit')=:explicit
+            and json_remove(d.payload_json,'$.label')=:outcome
+    _scene_refresh_alerts(conn, e)  # the state is kept: marks and superseded outcomes are recomputed
+else:
+    raise PinNotSettled             # rolls the apply back
+```
+
+Blocker 1, why the loop settles after one marking round `[inferred]`, checked by a probe `[probe]`:
+
+- A live explicit decision always notifies, wherever it is: its subject has explicit decisions, so an entry for its outcome exists, and the decision itself is live. So its outcome was notifying before the move and is never new. Every new outcome therefore comes from live legacy decisions, and the pin marks only legacy decisions.
+- The review's case, a subject left with only retrospective explicit decisions whose live legacy outcomes `LIVE_SUPERSEDED_SQL` then surfaces, needs an explicit decision to be marked, so it cannot arise from the pin.
+- Marking a legacy decision surfaces nothing: a legacy decision notifies only as an entry of a subject without explicit decisions or as a superseded outcome, and its mark removes it from both.
+- So the second check finds nothing new. The loop still allows three rounds and raises instead of running a fourth, so a mistake in this argument fails a test instead of notifying.
+- Probe: 3,000 random events on a temporary store, with 2 to 7 sightings in 2 to 4 subjects, explicit and legacy decisions, a third of them marked retrospective, then a random move of some sightings to an existing or a new subject. Run through the real `_scene_refresh_alerts`, `_scene_rebuild_alert_entries`, fold trigger and `LIVE_SUPERSEDED_SQL`, with the pin above. No explicit decision was ever marked; 48 events needed one marking round and none needed two; no event went from not allowing to allowing a notification, and none lost every notifying outcome; 96 were lowered. Without the pin, 29 of the 3,000 moves would have raised an event to allowing one.
+
+Why the event's answer cannot go from no to yes `[inferred]`:
+
+- After the pin, every eligible notifying outcome was notifying before: any new one is marked.
+- The notifying set is not emptied, so `_scene_alert_enabled` does not fall back to the motion and speech defaults (`manager.py` 1931 to 1938). Take a decision `d` that was live before the move. In its new subject, either some live explicit decision exists, whose outcome was notifying before (live explicit decisions always notify), or none does, and then `d`'s own outcome notifies. Either way the outcome was notifying before, so the pin leaves it alone.
+- With no live decision before, the move creates none and the pin marks none, so the fallback answers as before.
+- The same outcome has the same `eligible`, `reasons` and `zones`, so the zone test answers the same.
+
+Blocker 2, the baseline: the "before" set is read after `_scene_refresh_alerts`, in the apply's own transaction, after the guard and before the first move. When an earlier write has dropped the event's state through a trigger, that refresh rebuilds the entries and `scene_alert_decisions` from the current membership. The baseline is then what the event allows now without the repair; whatever made it so earlier was not the repair.
+
+Marks are permanent (question 5). The next notifying change of the incident (for example `settle_scene_incidents`, 3463 to 3473) publishes current decisions, in which the marked outcomes do not notify.
+
+### Counters
+
+These join the allowlisted entry `databases.scene_association`. They are integers kept in memory from process start, like the existing counts:
+
+- `repair_applied`
+- `repair_moved_sightings`
+- `repair_new_subjects`
+- `repair_unplaced_sightings`
+- `repair_guard_retries`
+- `repair_given_up`
+- `repair_pinned_decisions`
+- `refused_move_locked_attempts` (from slice 2)
+
+### Relink and Find similar
+
+ReID relink (`_with_appearance_joins`, 597 to 681), behind `entity_relink_enabled` and `entity_relink_joins_objects`, both off by default:
+
+- It is decided on read from stored sightings. The repair never moves a tracked sighting, so tracking keys keep their owners and the `reid_relink` claims on tracklets are unchanged.
+- First read-time effect: relink lists a tracklet with the earlier track only while the tracklet subject's first stored sighting carries `reid_relink` (623 to 627). Rule 1 can place a non-tracked sighting up to 0.3 s before a track's first sample. That sighting becomes the subject's first, and the two are then listed separately. Path 8 does the same today when it absorbs an earlier subject into the tracklet's subject. A slice 3 test with both flags on records this as a known limit. Reading the first tracked sighting instead would be a change to relink, outside slice 3.
+- Second effect: relink refuses when the earlier object is seen after its track ended, beyond `RELINK_SAMPLE_SECONDS` beside its last box (654 to 657). Rule 2 can move a run sighting there, and the refusal is then right by the evidence.
+- Relink skips subjects that are `association_corrected`, which is `association_locked` (2360). Slice 2 keeps the operator's locks as they are today.
+
+#542 changes which sighting anchors Find similar (`_scene_payload`, about 2338 to 2372), on read. A move changes the anchor at the next read; the design is not affected.
+
+### Cost (slice 3)
+
+- Trigger: one upsert per finishing `update_object_tracking` commit, and one primary-key update per projection that stores a non-tracked main sighting into an episode with a row. Under 1 ms.
+- Drain selection: one indexed read per `run_once`, outside the lock.
+- Compute, outside the lock: at most 150 ms for T08's size (1,680 sightings after tracking `[page data]`), at most 1 s for 20,000 sightings.
+- Apply: under 250 ms for T08's size (77 moves), with the baseline refreshes, moves, alias rebuild, embedding remap and pin rounds included. It is measured on the T08-size scenario with the moves of the page-data replay. Over budget, the design returns for review; there is no split into several transactions.
+
+### Tests (slice 3)
+
+`tests/test_scene_repair.py`, pure and store tests, assigned to the pull-request scene group.
+
+Pure plan:
+
+- Rules 1 to 4 each alone, with each threshold just inside and just outside.
+- Placement on tracks of two subjects stays. Locked subjects are neither source nor target.
+- A rival from the track's own run blocks; a detection of another tracking run does not; a neighbour of the sighting's own pass blocks.
+- Detach target: the only fitting existing subject is reused; with two candidates a new subject is made; a keyless sighting gets its own; detached sightings of one key from one subject share one new subject.
+- V2 check: two sightings moving into one subject in one frame, apart, both stay; a moving sighting against one that stays does not move.
+- Question 8:
+  - all main sightings to one target: live (trusted and untrusted) and unnamed sightings follow;
+  - main sightings to two targets: they stay;
+  - one main sighting staying: they stay.
+- Shuffled input gives the same plan. After applying a plan, the next plan is empty, with rivals present.
+
+Store:
+
+- The slice 3 rows of the regression table in [Test plan](#test-plan) (T05 S4, T06 S4, T08 S1 and S12, T09 S2), each failing before the slice.
+- Path 8, repair, path 8, repair reaches a fixed point within two rounds. Also a second tracking run with a new run id, and interrupted tracking.
+- Trigger:
+  - a finishing `update_object_tracking` arms, in eager and in demand mode;
+  - no replay entry point of [Replay entry points](#replay-entry-points) arms, and `failed` does not;
+  - a late non-tracked main sighting re-arms an existing row and creates none;
+  - a queued job keeps its backoff on re-arm; a given-up job starts fresh.
+- Drain: a running, unexpired analysis lease blocks without counting; an expired one does not.
+- Guard: a new sighting, an incident merge or an operator split between compute and apply makes the apply do nothing, counts an attempt, and the job retries; 8 failures give up and are counted; the job survives a restart (a new store on the same file).
+- Pin:
+  - (a) a live legacy decision superseded in its old subject stands alone after the move: it is marked, and the event still does not allow a notification;
+  - (b) the review's case: a subject whose explicit decisions are all retrospective, with live legacy eligible decisions moving in and out; the pin marks no explicit decision and settles after one marking round;
+  - (c) stale baseline: an earlier projection dropped the event's state and changed its membership; the pin marks nothing that the earlier write made notifying;
+  - (d) lowering is accepted;
+  - (e) the notifying set never becomes empty;
+  - (f) no outbox row in demand or eager mode, and after the next notifying change (settle) an event that did not allow a notification before the repair still does not.
+- After a repair: alert decisions name current subjects; the hidden set is recomputed on read; the I7 audit is zero; no dirty rows remain for affected events.
+- A subject spanning two episodes: only this episode's sightings are judged.
+- Relink with both flags on: the first effect above, as a known limit.
+- Plan tests for the new statements; the T08-size compute and apply measured.
+
+Existing suites: those of slice 2, plus `test_scene_tracking_jobs.py`, `test_incident_analysis_demand.py` and every path 8 test in `test_scene_associations.py`, unchanged after the geometry helpers move.
+
+### Pass conditions (slice 3)
+
+- In the regression cases, every non-tracked main sighting that is on tracks of exactly one unlocked subject is in that subject after the drain.
+- The I1 and I2 audits are zero for a non-tracked sighting against its own subject's tracks.
+- Sightings left on no track are counted and reported, not required to be zero.
+- The I8 and I9 tests pass in both modes, including the pin cases (a) to (f).
+- Compute and apply are within budget.
+- Live test after the slice: the mixed subjects of the listed classes are 0 on new incidents, apart from the stated limits; wrong hides are still 0; `repair_given_up` and `repair_unplaced_sightings` are reported from `./survngctl status`.
+
 ## Slice 3 blockers
 
-Found by the code review of the cleared part `[review]`. None is resolved here; each must be settled in the next revision of this note, before the second design review.
+Found by the code review of the cleared part `[review]`. All six are settled in this revision; the design review of this revision checks the answers.
 
-1. The eligibility pin is not a fixed point after one pass. Marking decisions retrospective can leave a subject whose explicit decisions are all retrospective, and `LIVE_SUPERSEDED_SQL` then surfaces that subject's live legacy outcomes as notifying. The pin must iterate until nothing new is notifying, or mark those legacy decisions too.
-2. The "before" set of notifying outcomes must be rebuilt fresh. When an earlier write in the same or a previous transaction has already dropped the event's alert state through the trigger, the stored entries and `scene_alert_decisions` are stale and are not a valid baseline.
-3. Rule 3 sends a detached sighting to "the subject without tracks that already holds sightings of its key and was created by a detach". Nothing stored says how a subject was created. That needs provenance in the schema, or another definition of the target.
-4. The trigger is described in two ways: on the transition of an event's tracking to finished, and at the end of the analysis job. They need not be the same moment. One must be chosen.
-5. Giving up after 8 attempts with backoff can run out during a long, busy incident, while tracking batches keep moving the revision. Either a new trigger re-arms a given-up job, or attempts are not counted while a tracking lease is running.
-6. Open questions 5, 6 and 8 must be answered first.
+1. The eligibility pin was not a fixed point after one pass: marking decisions retrospective can leave a subject whose explicit decisions are all retrospective, and `LIVE_SUPERSEDED_SQL` (510 to 526) then surfaces its live legacy outcomes. Settled: the pin repeats per affected event, marking the live decisions behind each new eligible notifying outcome and refreshing, until nothing new appears. A new outcome never comes from an explicit decision, so only legacy decisions are marked, the review's case cannot arise, and one marking round settles it; a probe on 3,000 random events agrees. The loop raises (rolling the apply back) rather than run more than three rounds. Why, and why the motion fallback cannot be reached: [Eligibility pin](#eligibility-pin).
+2. The "before" set must be fresh. Settled: inside the apply's transaction, after the guard and before the first move, each affected event is refreshed with `_scene_refresh_alerts` (1746 to 1792), which rebuilds entries and decisions when a trigger has dropped the event's state; the baseline is read from that ([Apply](#apply), step 4).
+3. Nothing stored says a subject was created by a detach. Settled without provenance: the target is the single unlocked subject of the episode with no tracked sighting whose main sightings all carry `x`'s key and that passes `assignment_verdict` with `x`; otherwise one new subject per key and source subject ([Detach target](#detach-target)).
+4. Two trigger moments were described. Settled: one, the transaction that stores a finished tracking state (`_finish_evidence_commit`, reason `tracking_updated`, `evidence.py` 153 to 162, whose only caller is `update_object_tracking`, `store.py` 2803), plus re-arming by a late non-tracked main sighting. "At the end of the analysis job" is dropped ([Trigger](#trigger)).
+5. Giving up after 8 attempts could run out during a busy incident. Settled with both remedies: a job is not attempted, and nothing is counted, while the episode's analysis job runs with an unexpired lease (`scene_analysis_jobs`, `scene_tracking.py` 36 to 65; lease kept at 363 to 367); and any new trigger re-arms a done or given-up job ([Drain](#drain), [Trigger](#trigger)).
+6. Questions 5, 6 and 8 had to be answered first. Settled: the owner decided all three on 2026-12-19 (recommended options).
 
 ## Limits
 
@@ -592,14 +1090,17 @@ These stay after all slices unless a later decision changes them.
 - A sighting on tracks of two subjects is not placed. If it is off its own subject's track it is detached; otherwise it stays.
 - A sighting on no track whose run has no placed member stays in its provisional subject (T06 S4 at +5.49 s).
 - Two non-tracked main sightings of one subject that conflict at one instant, where neither is on a track, are reported by the audit and not repaired.
-- Between the cleared part of slice 1a and slice 3, V2 and V3 block some correct merges of a subject that already holds a wrong sighting (open question 7).
+- Between the cleared part of slice 1a and slice 3, V2 and V3 block some correct merges of a subject that already holds a wrong sighting (question 7, accepted).
 - Embeddings without an observation id cannot follow a sighting-level move.
 - A demoted key name stays demoted for later sightings of that name in the episode.
 - A subject that spans two episodes of one incident is repaired per episode; its sightings in the other episode are not judged against these tracks.
+- A chain of untrusted live sightings that a main sighting took through the live-first fallback stays with that subject, and follows it in a repair (question 13).
+- With ReID relink on, a sighting the repair places just before a tracklet's first sample ends that tracklet's relink ([Relink and Find similar](#relink-and-find-similar)).
+- A repair job that gives up leaves the incident's provisional grouping until a new trigger re-arms it.
 
 ## Test plan
 
-Unit tests with synthetic fixtures. `tests/test_scene_association_gate.py` exists from the cleared part of slice 1a; `tests/test_scene_repair.py` comes with slice 3.
+Unit tests with synthetic fixtures. `tests/test_scene_association_gate.py` exists from the cleared part of slice 1a; `tests/test_scene_subject_moves.py` comes with slice 2 and `tests/test_scene_repair.py` with slice 3. The full lists for those two slices are in [Tests (slice 2)](#tests-slice-2) and [Tests (slice 3)](#tests-slice-3); the table below keeps the regression cases by failure class.
 
 - Each veto alone, with the pair just inside and just outside its threshold.
 - The clock rule: a live and a main sighting at one timestamp never veto; two live sightings and two main sightings do; an unnamed sighting is compared with both.
@@ -629,8 +1130,10 @@ Regression tests through the store, one per failure class, each shown to fail be
 | A key's jump brings another person's place into a subject and that person's next key continues it. | T09 S2 | 3 |
 | Path 8, repair, path 8, repair: fixed point within two rounds. A second tracking run with a new run id. Interrupted tracking. | I8 | 3 |
 | A writer between compute and apply: a new sighting, an incident merge, an operator split. The apply does nothing and the job is retried. | Guard | 3 |
-| The job survives a restart; a job that always fails gives up after 8 attempts and is counted. | Trigger | 3 |
-| After a repair: alert decisions of every event name current subjects; no outbox row in demand or eager mode; an event that did not allow a notification does not allow one after the repair or after the next notifying change; the hidden set is recomputed. | I7, I9 | 3 |
+| The job survives a restart; a job that always fails gives up after 8 attempts and is counted; a running analysis lease defers without counting; a new trigger re-arms a given-up job. | Trigger, blocker 5 | 3 |
+| After a repair: alert decisions of every event name current subjects; no outbox row in demand or eager mode; an event that did not allow a notification does not allow one after the repair or after the next notifying change; the hidden set is recomputed. The review's case (all explicit decisions retrospective) settles in one marking round without marking an explicit decision; a stale baseline is rebuilt. | I7, I9, blockers 1 and 2 | 3 |
+| A refinement key separated without a lock stays separated through every replay entry point. | Demoted keys | 2 |
+| An automatic join queues the other events it touches; the drain rebuilds them, moves the revision once and writes no outbox row. | I7 | 2 |
 | A subject spanning two episodes. | Limits | 3 |
 
 Existing suites to run with every slice: `tests/test_scene_associations.py`, `tests/test_scene_incidents.py`, `tests/test_scene_alert_decisions.py`, `tests/test_demand_tracking_notifications.py`, `tests/test_scene_write_plans.py`, `tests/test_object_classes_store.py`, and `scripts/verify-architecture.sh static`. Three of them are listed in `tests/ci-nightly-only.txt` and are not run on pull requests: `test_scene_associations.py`, `test_demand_tracking_notifications.py` and `test_scene_alert_decisions.py`. They are run by hand for each slice. New gate tests are fast and are assigned to the pull-request scene group.
@@ -646,14 +1149,18 @@ Live validation after slices 1, 3 and 4 repeats the method of the build test on 
 - Held part: when an untrusted live sighting arrives first and a track's first sample comes within 2 s at its place, the two are joined, as option (a) of question 1 accepts; the track then follows its alias. A wrong attachment of this kind remains possible.
 - The repair replay omitted the neighbour and rival tests. The implemented rule keeps them and will move fewer sightings than 173.
 - Tracks are the anchors. A wrong track makes wrong moves that look justified. The effect is bounded as described, not removed.
-- The eligibility pin rests on a reading of `_scene_alert_enabled` and the entry rebuild, not on a test, and the code review found it incomplete (slice 3 blockers 1 and 2). Slice 3 must prove it with tests in both modes before any automatic move is enabled.
-- A busy incident can keep moving the revision. The trigger at the end of the analysis job, the backoff and the attempt limit bound the cost; a counter shows repairs given up.
+- The eligibility pin still rests on a reading of `_scene_alert_enabled`, `_scene_refresh_alerts` and `LIVE_SUPERSEDED_SQL`, not on a test. Its two gaps (blockers 1 and 2) are closed in the design. The one-round bound is an argument checked by a random probe on the real alert SQL, not by a test of the implementation. Slice 3 must prove it with the pin tests (a) to (f) in both modes before any automatic move is enabled; the loop raises rather than notify if the argument is wrong.
+- The alert drain moves an incident's revision about once a second while tracking joins subjects. That adds `SceneConflict` reloads for correction forms during tracking, and wakes the notification cache; neither sends anything. `[inferred]`
+- The trigger that queues dirty events adds one statement per moved row to every join. Slice 2's budget measures it; if it is over, the queue insert moves into the primitives, at one statement per join.
+- Moving path 8's geometry helpers into `scene_association.py` touches path 8 in slice 3. It is a refactor with no change of behaviour, held to every existing path 8 test.
+- A demoted key name stays demoted for the episode. When refinement reuses a key name for a different object later in the same event, those sightings are judged by place and may become a duplicate.
+- A busy incident can keep moving the revision. Deferring while an analysis lease runs, the backoff, the attempt limit and re-arming bound the cost; a counter shows repairs given up.
 - Why four refinement-only subjects were not joined by path 8 in the test is still unknown; the join check does not explain it. `[page data]` One hypothesis: they hold sightings below the display threshold that fit no track; path 8 requires every stored sighting to fit. `[review]` The refusal counters show whether a join was attempted at all.
 - Eager mode was not exercised by the live test. Its batches arrive while the incident is live, in a different order.
 
 ## Open questions for the owner
 
-Answered on 2026-12-19: the owner accepted every recommendation below. Question 2 was later changed: after the replay of slice 1b the owner kept 45 s. For questions 1 and 10 that means checking geometry trust first, then option (a) of question 1 for the held part of slice 1a; (b) or (c) is decided only if the geometry check does not remove the problem. Question 11 is (a), and question 12 is (a).
+Answered on 2026-12-19: the owner accepted every recommendation below, and confirmed the decisions on questions 1, 2, 5 to 9, 11 and 12 again with the request for this revision. Each question carries its decision. For questions 1 and 10 that means checking geometry trust first, then option (a) of question 1; (b) or (c) is decided only if the geometry check does not remove the problem. Questions 13 and 14 are new and open.
 
 1. Untrusted live sightings. Every live-only duplicate and wrong merge (b) involve the two cameras whose live geometry is untrusted. Before tracking, 44 of 59 (T08) and 14 of 19 (T09) untrusted live sightings sat in subjects with main sightings; they were placed there by position. `[page data]` Options:
    - (a) An untrusted live sighting may be attached to a main subject by place within the 2-second direct window, in either arrival order, and a glimpse claim may still take it. It never extends a main subject beyond that window, never links two main subjects and never vetoes. Cost: a wrong attachment remains possible within 2 s; subject counts stay about as today.
@@ -662,17 +1169,34 @@ Answered on 2026-12-19: the owner accepted every recommendation below. Question 
    - Cost of strict without a new presentation: 38 of T08's 44 and 10 of T09's 14 such sightings have nearby main sightings only from the same or a later event, so they would be stored first and stay alone. Listed subjects before tracking would go from 45 to about 83 in T08 and from 14 to about 24 in T09. `[review]`; the storage order is inferred from event ids.
    - The first draft's restriction of glimpse claims to main-recording glimpses is withdrawn; any such restriction would be part of (b) or (c).
    - Recommended: (a) for the held part of slice 1a; decide between (b) and (c) only if question 10 does not remove the problem.
-2. The demand-tracking rule (slice 1b). Today 45 s, narrow, or as eager; see [the table](#the-demand-tracking-rule-held-slice-1b). Recommended: narrow. It changes on-demand results only where a stored subject has less than 1 s of history or did not stay put. Superseded (owner, 2026-12-19, after the replay): the replay showed narrow fusing two people on a track identity switch, so demand tracking stays at 45 s.
+   - Decided: (a). Implemented with the held part of slice 1a, with the span cap.
+2. The demand-tracking rule (slice 1b). Today 45 s, narrow, or as eager; see [the table](#the-demand-tracking-rule-held-slice-1b). Recommended: narrow. It changes on-demand results only where a stored subject has less than 1 s of history or did not stay put. Decided (owner, 2026-12-19, after the replay): 45 s. The replay showed narrow fusing two people on a track identity switch; slice 1b is dropped.
 3. Stored incidents. Leave them as they are, repair them in a rate-limited background pass, or offer a maintenance command? Recommended: leave them until slice 5, then a command.
 4. Tracker identity switches. Accept the bounded effect of a short switch and the stated limit for a lasting swap, or add track division at discontinuities as a later slice? Recommended: accept for now; revisit with live counts after slice 3.
-5. Notifications after a regrouping. Recommended: never raise, by the mechanism in [Alerts and notifications](#alerts-and-notifications): no outbox row from a repair in either mode, and newly notifying eligible outcomes are marked retrospective. Please confirm the mechanism, including the wider meaning of the retrospective mark and that the mark is permanent.
-6. Two-step update. From slice 3 the subject list changes in two steps after tracking finishes (sightings stored, then regrouped a moment later). A correction form opened between the steps gets one conflict and must be reloaded. Acceptable? Recommended: yes.
-7. Blocked correct merges before slice 3. With the cleared part of slice 1a, a subject that already holds a wrong sighting can no longer be joined to its own track's subject; it stays as a duplicate until the repair exists. In the replay this is 1 of 24 correct merges (T08 before-S2, 42 sightings, 2 of them wrong). Options: accept until slice 3; or relax V3 (refuse only when at least half of the bracketed sightings are off the track). Recommended: accept; the blocked merges were putting a wrong sighting into a track's subject.
-8. Live-only remainders. Per-sighting moves take a refinement subject's main sightings to the track's subject and leave its untrusted live sightings behind as a live-only subject (10 in the replay). They would be listed unless the hiding rule covers them, and hiding never covers an untrusted sighting. Options: leave them listed; let live sightings follow their subject's main sightings when all of those went to one subject, without a place test; decide with question 1. Recommended: follow without a place test, since the sighting was already in that subject and the move adds no positional claim.
-9. Classifier ignore marks on a join. `object_classifier_ignored` is keyed by subject and is not moved today. Options: the retained subject's marks only (the duplicate's are dropped); or the union. Recommended: the union, so an operator's "ignore" survives a join in either direction.
+5. Notifications after a regrouping. Recommended: never raise, by the mechanism in [Alerts and notifications](#alerts-and-notifications): no outbox row from a repair in either mode, and newly notifying eligible outcomes are marked retrospective. Please confirm the mechanism, including the wider meaning of the retrospective mark and that the mark is permanent. Decided: never raise, with the mark widened and permanent. The mechanism, with blockers 1 and 2 closed, is in [Eligibility pin](#eligibility-pin).
+6. Two-step update. From slice 3 the subject list changes in two steps after tracking finishes (sightings stored, then regrouped a moment later). A correction form opened between the steps gets one conflict and must be reloaded. Acceptable? Recommended: yes. Decided: accepted.
+7. Blocked correct merges before slice 3. With the cleared part of slice 1a, a subject that already holds a wrong sighting can no longer be joined to its own track's subject; it stays as a duplicate until the repair exists. In the replay this is 1 of 24 correct merges (T08 before-S2, 42 sightings, 2 of them wrong). Options: accept until slice 3; or relax V3 (refuse only when at least half of the bracketed sightings are off the track). Recommended: accept; the blocked merges were putting a wrong sighting into a track's subject. Decided: accept.
+8. Live-only remainders. Per-sighting moves take a refinement subject's main sightings to the track's subject and leave its untrusted live sightings behind as a live-only subject (10 in the replay). They would be listed unless the hiding rule covers them, and hiding never covers an untrusted sighting. Options: leave them listed; let live sightings follow their subject's main sightings when all of those went to one subject, without a place test; decide with question 1. Recommended: follow without a place test, since the sighting was already in that subject and the move adds no positional claim. Decided: follow without a place test ([Live sightings follow](#live-sightings-follow-question-8)).
+9. Classifier ignore marks on a join. `object_classifier_ignored` is keyed by subject and is not moved today. Options: the retained subject's marks only (the duplicate's are dropped); or the union. Recommended: the union, so an operator's "ignore" survives a join in either direction. Decided: the union. A classifier the joined subject has a tag for loses its mark, as tagging removes it ([Classifier ignore marks](#classifier-ignore-marks-question-9)).
 10. Geometry trust. Is fixing the alignment of the two cameras with untrusted live geometry a cheaper lever than a strict I3? Trusted geometry would let hiding cover their live-only subjects and would make option (a) of question 1 safe enough. Recommended: check this before choosing (b) or (c).
-11. Live against main in the join check. The cleared part no longer compares a live sighting with a main sighting at one timestamp. On the test's pages that stops refusing 6 subject pairs: 3 of one vehicle (wanted) and 3 of two different people in T08, each through a live-only sighting with untrusted geometry. The code review found no path at this commit that proposes a join of those three pairs; path 4's same-frame test keeps them apart. `[review]` Options: (a) keep full clock separation in the join check, on two conditions: the store test that fixes the two-subject result (added), and a replacement for path 4's protection in the same change that makes path 4 tell the clocks apart; (b) keep the old comparison for people only, which keeps some false refusals, because a walking person can move half a box width in a second. A rule tried on the page data, a live box against the other side's track within 1 s, refuses only 1 of the 3. Recommended, and recommended by the code review: (a). The replacement itself is decided with question 1.
-12. Eligibility after an operator's separate (slice 2). Separating a sighting can leave a live legacy decision standing alone in the new subject, where no explicit decision supersedes it, and the event then becomes eligible. Options: (a) allow it on the page and in later notifications, because the operator has said the sighting is another object and the superseding decision was never about that object, but send no notification for the rebuild itself; (b) pin it as for automatic regrouping (question 5), so a correction never raises eligibility. Recommended: (a).
+11. Live against main in the join check. The cleared part no longer compares a live sighting with a main sighting at one timestamp. On the test's pages that stops refusing 6 subject pairs: 3 of one vehicle (wanted) and 3 of two different people in T08, each through a live-only sighting with untrusted geometry. The code review found no path at this commit that proposes a join of those three pairs; path 4's same-frame test keeps them apart. `[review]` Options: (a) keep full clock separation in the join check, on two conditions: the store test that fixes the two-subject result (added), and a replacement for path 4's protection in the same change that makes path 4 tell the clocks apart; (b) keep the old comparison for people only, which keeps some false refusals, because a walking person can move half a box width in a second. A rule tried on the page data, a live box against the other side's track within 1 s, refuses only 1 of the 3. Recommended, and recommended by the code review: (a). The replacement itself is decided with question 1. Decided: (a); the replacement is the untrusted-live same-frame check of the held part.
+12. Eligibility after an operator's separate (slice 2). Separating a sighting can leave a live legacy decision standing alone in the new subject, where no explicit decision supersedes it, and the event then becomes eligible. Options: (a) allow it on the page and in later notifications, because the operator has said the sighting is another object and the superseding decision was never about that object, but send no notification for the rebuild itself; (b) pin it as for automatic regrouping (question 5), so a correction never raises eligibility. Recommended: (a). Decided: (a). How the correction's own notification treats it is question 14.
+
+13. Span cap, reverse arrival order ([Span cap](#span-cap-included)). When untrusted live boxes arrive first and chain as a live-only subject, one main sighting within 2 s of any box takes the whole chain, so the span decision holds only in the less common order. Options: (a) accept it; neither slice 2 nor slice 3 as designed trims a chain, so "until slice 2's move can trim a chain" would need a trim rule of its own, as a later slice; (b) attach through the live-first fallback only when every sighting of the live-only subject is within 2 s of the new main sighting, which lists more subjects; (c) add a trim rule to slice 3: in a repaired episode, untrusted live sightings of a main subject more than 2 s from all its main sightings move out to one live-only subject. Recommended: (a) for slices 2 and 3, and decide between (b) and (c) after the live test of slice 3 counts such chains. Slice 3 with (c) would need its own plan rule, tests and a review.
+14. Operator corrections and notifications (slice 2). Slice 2 refreshes the alert decisions of a correction's events before the correction commits, so the correction's own outbox marker (written today on every correction, `_scene_changed` with `notify` true, 3585) carries current eligibility, including eligibility a separate raised. Today that marker is built from decisions that are stale until each event's next projection, so a raise reaches notifications only through a later change. Options: (a) accept: the correction's own notification may carry the raise; question 12 (a) allows raised eligibility "in later notifications", and the correction's marker is written after the operator's decision; (b) when the refresh raised an event's eligibility, the correction moves the revision with `notify` false, so only the next notifying change carries it; (c) refresh in the drain, not at commit, which makes the result depend on timing. Recommended: (a): simplest, and consistent with the operator's statement that the sighting is another object; (c) is not recommended.
+
+## Changes in revision 3
+
+- Written against c4107176. The path table, the move table and the alert sections cite lines at that commit; the Problem section keeps those of 7a22645, marked.
+- Status: slice 1a and the span cap merged; slice 1b dropped; decisions on questions 1, 2, 5 to 9, 11 and 12 recorded; questions 13 and 14 added.
+- New sections [Slice 2 design](#slice-2-design) and [Slice 3 design](#slice-3-design).
+- [Slice 3 blockers](#slice-3-blockers): all six settled.
+- The repair rule: the detach target is defined without provenance; a V2 check on the result removes moves; live sightings follow without a place test (question 8), replacing the `_live_near` condition.
+- Alert rebuilds: the queue is filled by the moved-sighting trigger instead of by each primitive, has no `origin` column, and operator corrections and repairs refresh their events at commit. The text calling the pin incomplete is replaced by the settled mechanism.
+- Guard and trigger: one trigger point; deferral while an analysis lease runs; re-arming. The open note on trigger and attempt limit is removed.
+- File boundaries: new mixin `scene_repair.py`; the repair job table loses `incident_id` and keeps its row after an apply; `appearance_index.py` derives a row's subject at insert, closing a backfill race that revision 2 left to a later remap.
+- Budgets added for the slice 2 statements, the alert drain and the repair compute.
+- Code merged since revision 2: ReID relink and #542 are read-time only; their effects on slices 2 and 3 are in [Relink and Find similar](#relink-and-find-similar).
 
 ## Changes after the code review
 
