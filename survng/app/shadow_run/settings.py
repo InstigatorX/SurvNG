@@ -92,6 +92,17 @@ class ShadowSettings:
     watch_fast_for_s: float = 20.0
     watch_slow_interval_s: float = 2.0
     close_quiet_s: float = 30.0
+    # Activity, not presence: a kind opens a stretch only if its boxes moved
+    # at least movement_min_heights (centre shift in box heights, the larger
+    # of the two) among the looks that qualify it; it joins an open stretch,
+    # or keeps it from going quiet, only if it moved within
+    # movement_recent_s. A kind that stops moving stays in the facts but its
+    # looks count as quiet. The doorbell opens regardless.
+    movement_min_heights: float = 0.25
+    movement_recent_s: float = 30.0
+    # Boxes whose heights differ by more than this are different subjects,
+    # never one subject moving.
+    movement_size_ratio_max: float = 2.0
     stretch_max_s: float = 600.0
     follow_on_max_s: float = 1800.0
     # Looked-time credit: one counted look covers at most this much time.

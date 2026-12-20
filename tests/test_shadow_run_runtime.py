@@ -30,6 +30,13 @@ NOON = datetime(2026, 12, 18, 12, 0, 0).timestamp()
 PERSON = (0.4, 0.2, 0.5, 0.8)
 
 
+def _walking(t, box=PERSON, speed=0.1, span=0.4):
+    """A person pacing left and right (activity, not presence)."""
+    phase = (t * speed) % (2 * span)
+    dx = phase if phase <= span else 2 * span - phase
+    return (box[0] + dx, box[1], box[2] + dx, box[3])
+
+
 # ---------------------------------------------------------------- planner
 def test_trigger_buys_ring_and_live_looks():
     planner = LookPlanner(ShadowSettings())
@@ -105,7 +112,7 @@ def _run_day(engine: ShadowEngine) -> None:
         engine.look(Look(camera="door", t=t, seq=next(seq), source="ring"))
     t = NOON
     while t < NOON + 30:
-        engine.look(Look(camera="door", t=t, seq=next(seq), detections=(Detection("person", 0.8, PERSON, "Porch"),)))
+        engine.look(Look(camera="door", t=t, seq=next(seq), detections=(Detection("person", 0.8, _walking(t), "Porch"),)))
         t += 1
     while engine.stretch_open("door") is not None:
         engine.look(Look(camera="door", t=t, seq=next(seq)))
@@ -152,7 +159,7 @@ def test_store_interrupts_open_rows_at_start(tmp_path):
     store = ShadowStore(tmp_path)
     engine = ShadowEngine()
     engine.look(Look(camera="door", t=NOON, seq=1, detections=(Detection("person", 0.8, PERSON),)))
-    engine.look(Look(camera="door", t=NOON + 1, seq=2, detections=(Detection("person", 0.8, PERSON),)))
+    engine.look(Look(camera="door", t=NOON + 1, seq=2, detections=(Detection("person", 0.8, (0.55, 0.2, 0.65, 0.8)),)))
     store.write(engine.drain())
     assert store.interrupt_open(NOON + 5) == 1
     row = store.rows("select closed_t, end_reason from shadow_stretches")[0]
@@ -256,9 +263,19 @@ def _drain(runtime, rounds=40, ahead=0.0):
             break
 
 
+class _WalkingDetector(_Detector):
+    """The same person on every call, 60 px further along each time (walking)."""
+
+    def detect_enrichment(self, frame, confidence_threshold=None):
+        step = 60 * self.calls
+        self.calls += 1
+        return [{**item, "box": {**item["box"], "x1": item["box"]["x1"] + step, "x2": item["box"]["x2"] + step}}
+                for item in self.objects]
+
+
 def test_runtime_turns_an_onvif_trigger_into_looks_and_a_stretch(tmp_path):
-    person = {"label": "person", "confidence": 0.9, "box": {"x1": 250, "y1": 60, "x2": 320, "y2": 300}}
-    runtime = ShadowRuntime(_manager(tmp_path, _Detector([person])))
+    person = {"label": "person", "confidence": 0.9, "box": {"x1": 50, "y1": 60, "x2": 120, "y2": 300}}
+    runtime = ShadowRuntime(_manager(tmp_path, _WalkingDetector([person])))
     runtime.start()
     runtime._stop.set()  # drive the steps by hand
     runtime._thread.join(timeout=5)
@@ -273,7 +290,7 @@ def test_runtime_turns_an_onvif_trigger_into_looks_and_a_stretch(tmp_path):
         assert stretch is not None and "person" in stretch.kinds
         looks = [r for r in runtime.engine.records if r["type"] == "look"]
         assert looks and all(r["light"] == "colour" for r in looks)
-        assert looks[0]["detections"][0]["box"] == pytest.approx([250 / 640, 60 / 360, 320 / 640, 300 / 360], abs=1e-4)
+        assert looks[0]["detections"][0]["box"] == pytest.approx([50 / 640, 60 / 360, 120 / 640, 300 / 360], abs=1e-4)
         runtime._flush()
         assert runtime.status()["ledger"]["look"]["count"] >= 2
     finally:
@@ -439,6 +456,25 @@ def test_weak_only_kinds_ignored_inside_open_stretches_are_counted_for_the_repor
     assert "weak opening was refused at a place that never had a strong detection: 3" in render_markdown(report)
 
 
+def test_kinds_ignored_as_not_moving_are_counted_for_the_report_and_snapshot(tmp_path):
+    runtime = ShadowRuntime(_manager(tmp_path, _Detector([])))
+    runtime.engine.counters["looks_still_ignored"] += 5
+    runtime._flush()
+    runtime.engine.counters["looks_still_ignored"] += 4
+    runtime._flush()
+    assert runtime.ledger.totals()["still_ignored"]["count"] == 9
+    report = build_report(runtime.store, date.today(), ShadowSettings())
+    assert summary(report)["still_ignored"] == 9
+    assert "present kind was ignored because it did not move: 9" in render_markdown(report)
+    service = Mock()
+    service.status.return_value = {"running": True, "ledger": {"still_ignored": {"count": 9}},
+                                   "today": {"still_ignored": 9}}
+    config = AppConfig.model_validate({"shadow_run": {"enabled": True}})
+    status = build_runtime_status(config, SimpleNamespace(shadow_run=service), instance_id="one",
+                                  uptime_seconds=1.0, stopping=False)["shadow_run"]
+    assert status["ledger"]["still_ignored"]["count"] == 9 and status["today"]["still_ignored"] == 9
+
+
 class _SequenceDetector(_Detector):
     """Returns the next answer on each call (the last one repeats)."""
 
@@ -474,8 +510,9 @@ def _step(runtime, mono, ahead=0.0):
 
 def test_a_camera_without_triggers_finds_a_night_cat_by_sweeping(tmp_path):
     faint = {"label": "cat", "confidence": 0.3, "box": {"x1": 300, "y1": 200, "x2": 360, "y2": 260}}
-    strong = {"label": "cat", "confidence": 0.8, "box": {"x1": 300, "y1": 200, "x2": 360, "y2": 260}}
-    runtime = _sweep_runtime(tmp_path, _SequenceDetector([[faint], [strong]]))
+    def strong(x):  # the cat walks 40 px (two thirds of its height) between looks
+        return {"label": "cat", "confidence": 0.8, "box": {"x1": x, "y1": 200, "x2": x + 60, "y2": 260}}
+    runtime = _sweep_runtime(tmp_path, _SequenceDetector([[faint]] + [[strong(300 + 40 * i)] for i in range(6)]))
     try:
         _step(runtime, 0.0)  # the first sweep sees a faint cat: it starts a look window
         assert runtime.engine.counters["triggers"] == 1
