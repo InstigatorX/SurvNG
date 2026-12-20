@@ -133,6 +133,10 @@ def build_report(
     reappeared = q("select count(*) n from shadow_spot_events where event='reappeared' and t>=? and t<?", (start, end))
     pictures = q("select count(*) n, coalesce(sum(bytes), 0) b from shadow_pictures where t>=? and t<?", (start, end))
     pictures_total = q("select count(*) n, coalesce(sum(bytes), 0) b from shadow_pictures")
+    sweeps = q("select camera, count(*) n from shadow_windows where t>=? and t<? and outcome='sweep' group by camera",
+               (start, end))
+    sweep_windows = q("select camera, count(*) n from shadow_triggers where t>=? and t<? and source='sweep' group by camera",
+                      (start, end))
 
     report: dict[str, Any] = {
         "day": day.isoformat(),
@@ -184,6 +188,21 @@ def build_report(
             for r in gaps
         ],
         "departures": [{"camera": r["camera"], "t": r["t"], "fact": r["fact"]} for r in departures],
+        # The background sweep: what it ran, what it started, what it opened.
+        "sweep": {
+            "looks": sum(r["n"] for r in sweeps),
+            "windows": sum(r["n"] for r in sweep_windows),
+            "stretches": sum(1 for r in normal if json.loads(r["record_json"] or "{}").get("trigger_source") == "sweep"),
+            "by_camera": {
+                camera: {
+                    "looks": next((r["n"] for r in sweeps if r["camera"] == camera), 0),
+                    "windows": next((r["n"] for r in sweep_windows if r["camera"] == camera), 0),
+                    "stretches": sum(1 for r in normal if r["camera"] == camera
+                                     and json.loads(r["record_json"] or "{}").get("trigger_source") == "sweep"),
+                }
+                for camera in sorted({r["camera"] for r in sweeps} | {r["camera"] for r in sweep_windows})
+            },
+        },
         # Departures followed by a vehicle at the same place within reappear_window_s.
         "departures_reappeared": reappeared[0]["n"] if reappeared else 0,
         "ledger": {
@@ -285,6 +304,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Busiest camera-hour: {r['busiest_camera_hour']}.",
         f"- Pictures: {r['pictures']['written']} written ({r['pictures']['bytes']} bytes); "
         f"{r['pictures']['kept_total']} kept in all ({r['pictures']['kept_bytes']} bytes).",
+        f"- Background sweep: {r['sweep']['looks']} looks, {r['sweep']['windows']} started a look window, "
+        f"{r['sweep']['stretches']} stretches opened from a sweep. Per camera: {r['sweep']['by_camera'] or '{}'}.",
         f"- Looks where a weak-only kind was ignored inside an open stretch: "
         f"{int((r['ledger'].get('weak_ignored') or {}).get('count') or 0)} (a faint real subject no longer extends "
         "or joins an incident; this measures how often that happened).",
@@ -358,6 +379,9 @@ def summary(report: dict[str, Any] | None) -> dict[str, Any]:
         "would_be_ai_calls": int(report["would_be_ai_calls"]),
         "weak_ignored": int((report["ledger"].get("weak_ignored") or {}).get("count") or 0),
         "weak_open_refused": int((report["ledger"].get("weak_open_refused") or {}).get("count") or 0),
+        "sweeps": int((report.get("sweep") or {}).get("looks", 0)),
+        "sweep_windows": int((report.get("sweep") or {}).get("windows", 0)),
+        "sweep_stretches": int((report.get("sweep") or {}).get("stretches", 0)),
         "real_incidents": int(c["real_incidents"]) if c.get("available") else None,
         "real_incidents_missed": int(c["real_incidents_missed_by_shadow"]) if c.get("available") else None,
     }

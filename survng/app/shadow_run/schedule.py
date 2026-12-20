@@ -39,7 +39,8 @@ class LookPlanner:
     def startup_look(self, camera: str, now: float) -> None:
         self.pending.setdefault(camera, []).append(PlannedLook(now, now, camera, LIVE, "startup"))
 
-    def on_trigger(self, camera: str, t: float, *, window_active: bool, stretch_open: bool, cpu: bool) -> int:
+    def on_trigger(self, camera: str, t: float, *, window_active: bool, stretch_open: bool, cpu: bool,
+                   ring: bool = True) -> int:
         """Plan the looks a trigger buys. Returns how many were added."""
         if stretch_open:
             return 0  # absorbed: the open stretch's watch looks cover it
@@ -49,7 +50,9 @@ class LookPlanner:
         if not window_active:
             # A fresh window, even if an unrelated look (say, the start-up
             # look) is still queued; it only drops looks already planned.
-            for offset in s.ring_offsets_s:
+            # A window started by a look that already ran (a sweep) needs no
+            # earlier ring frames: they are older than that look's frame.
+            for offset in (s.ring_offsets_s if ring else ()):
                 added.append(PlannedLook(t, t + offset, camera, RING))
             for offset in s.live_offsets_s:
                 added.append(PlannedLook(t + offset, t + offset, camera, LIVE))

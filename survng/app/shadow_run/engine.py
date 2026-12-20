@@ -152,6 +152,9 @@ class Stretch:
     would_describe: bool | None = None
     promoted_t: float | None = None
     joined_by: str = ""
+    # What started the look window this stretch opened in ("onvif:motion",
+    # "sweep", ...); empty when it opened outside a window.
+    trigger_source: str = ""
     open_rule: str = ""
     opening_looks: list[list[float]] = field(default_factory=list)
 
@@ -219,6 +222,7 @@ class Stretch:
             "would_describe": self.would_describe,
             "promoted_t": self.promoted_t,
             "joined_by": self.joined_by,
+            "trigger_source": self.trigger_source,
             "open_rule": self.open_rule,
             "opening_looks": [list(item) for item in self.opening_looks],
         }
@@ -231,6 +235,7 @@ class Window:
     motion_looks: int = 0
     opened: bool = False
     refused: bool = False
+    source: str = ""
 
 
 @dataclass
@@ -307,10 +312,15 @@ class ShadowEngine:
         if absorbed:
             self.counters["triggers_absorbed"] += 1
         elif cam.window is None:
-            cam.window = Window(start=t, end=t + max(self.settings.live_offsets_s))
+            cam.window = Window(start=t, end=t + max(self.settings.live_offsets_s), source=source)
         else:
             cam.window.end = max(cam.window.end, t + max(self.settings.live_offsets_s))
         self._emit("trigger", camera=camera, t=t, source=source, absorbed=absorbed)
+
+    def record_sweep(self, camera: str, t: float) -> None:
+        """A background sweep look ran on ``camera`` (counted for the report)."""
+        self.counters["sweeps"] += 1
+        self._emit("window", camera=camera, t=t, start=t, outcome="sweep")
 
     def doorbell(self, camera: str, t: float) -> None:
         self.tick(t)
@@ -830,6 +840,8 @@ class ShadowEngine:
               rules: dict[str, tuple[str, list[LookSummary]]] | None = None) -> Stretch:
         stretch = self._new_stretch(cam, t)
         stretch.doorbell = doorbell
+        if cam.window is not None:
+            stretch.trigger_source = cam.window.source
         if rules:
             # Before the first record is written, so an open stretch already
             # says which rule and which looks opened it.

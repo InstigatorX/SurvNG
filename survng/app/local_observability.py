@@ -974,12 +974,13 @@ _SHADOW_RUN_STAGES = (
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
     "picture", "picture_bytes", "picture_prune",
     "trigger_lost", "trigger_queue_full", "weak_ignored", "weak_open_refused",
+    "sweep", "sweep_window",
 )
 _SHADOW_RUN_COUNTS = ("cameras", "open_stretches", "open_incidents", "open_gaps")
 _SHADOW_RUN_SUMMARY_COUNTS = (
     "triggers", "looks_run", "looks_shed", "looks_repeated", "stretches", "follow_ons", "incidents",
     "would_be_sounds", "would_be_ai_calls", "movement_unrecorded", "departures_reappeared", "weak_ignored",
-    "weak_open_refused",
+    "weak_open_refused", "sweeps", "sweep_windows", "sweep_stretches",
 )
 
 
