@@ -61,6 +61,17 @@ class EventStoreSceneTrackingMixin:
         conn.execute("create index if not exists scene_analysis_jobs_camera on scene_analysis_jobs(camera_id,state,retry_at)")
         conn.execute("create index if not exists scene_analysis_jobs_demand_running "
                      "on scene_analysis_jobs(lease_expires) where admission='demand' and state='running'")
+        # A checkpoint remembers only confirmed links. Late arrivals still
+        # go through the ledger. A finished job has no need for its cache.
+        conn.execute("""create table if not exists scene_tracking_context (
+            episode_id text primary key references scene_analysis_jobs(episode_id) on delete cascade,
+            sample_ids text not null
+        )""")
+        conn.execute("""create trigger if not exists scene_tracking_context_finished
+            after update of state on scene_analysis_jobs when new.state in ('complete','deferred')
+            begin
+                delete from scene_tracking_context where episode_id=new.episode_id;
+            end""")
         EventStoreSceneTrackingMixin._defer_lapsed_demand(conn, time.time())
 
     @staticmethod

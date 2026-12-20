@@ -151,15 +151,17 @@ class EventStoreEvidenceMixin:
             # Only a current persisted demand lease grants retrospective work
             # its non-alerting semantics. Capture it before checkpointing can
             # release that lease, and use it for both projection passes.
-            demand = self.is_demand_scene_tracking(tracking.get("scene_analysis_job"), conn=conn)
+            job = tracking.get("scene_analysis_job")
+            tracking_episode = job.get("episode_id") if isinstance(job, dict) else None
+            demand = self.is_demand_scene_tracking(job, conn=conn)
             notify = activity = not demand
             # Its alert decisions update the incident but never notify: the
             # viewer asked for analysis after the fact.
-            self._scene_ingest(conn, row, force_revision=True, objects=after_objects,
+            self._scene_ingest(conn, row, force_revision=True, objects=after_objects, tracking_episode=tracking_episode,
                                notify=notify, activity=activity, retrospective=demand)
             # An extended episode window can now contain acquired context.
             if self._checkpoint_scene_tracking(conn, event_id, tracking):
-                self._scene_ingest(conn, row, objects=after_objects,
+                self._scene_ingest(conn, row, objects=after_objects, tracking_episode=tracking_episode,
                                    notify=notify, activity=activity, retrospective=demand)
             # Tracking of this event finished: its episode's subjects are
             # repaired once no chunk of its analysis job is pending. A repeat
