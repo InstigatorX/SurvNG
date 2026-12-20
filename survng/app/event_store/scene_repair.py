@@ -286,11 +286,16 @@ class EventStoreSceneRepairMixin:
         if inputs is None:
             return None
         incident_id, digest = inputs
-        rows = conn.execute("select id,object_id,track_key,camera_id,captured_epoch,event_id,payload_json "
-                            "from scene_observations where episode_id=? order by captured_epoch,id", (episode_id,)).fetchall()
-        _, locked, tracking, _, gap_ends = digest
+        # The guard already has every field except the immutable payloads.
+        # Fetch those in one row too. Under CPU contention a fetch per
+        # sighting can hold the read snapshot open for tens of seconds.
+        observations, locked, tracking, _, gap_ends = digest
+        rows = json.loads(observations)
+        payloads = json.loads(conn.execute(
+            "select json_group_object(id,payload_json) from scene_observations where episode_id=?",
+            (episode_id,)).fetchone()[0])
         data = RepairInput(
-            sightings=tuple(Sighting(row[0], row[1], row[3], row[4], row[2], row[6]) for row in rows),
+            sightings=tuple(Sighting(row[0], row[1], row[3], row[4], row[2], payloads[row[0]]) for row in rows),
             events={row[0]: int(row[5]) for row in rows},
             locked=frozenset(json.loads(locked)),
             gap_ends=gap_ends,

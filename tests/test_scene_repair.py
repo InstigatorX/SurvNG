@@ -5,6 +5,7 @@ See docs/engineering/subject-association-gate-and-split.md, "Slice 3 design".
 from dataclasses import replace
 import itertools
 import json
+import math
 import random
 import sqlite3
 import time
@@ -1197,6 +1198,22 @@ def test_repair_recording_gap_invalidates_a_pending_plan(tmp_path, monkeypatch, 
     assert result["result"] == "guard" and result["moved"] == 0
 
 
+def test_batched_snapshot_preserves_exact_times_and_payloads(tmp_path):
+    store, event = refinement(tmp_path)
+    finish(store, event, tracks(event))
+    with store._connect() as conn:
+        # Adjacent representable times near a Unix epoch can round to the
+        # same JSON number. A time tie would change placement decisions.
+        conn.execute("update scene_observations set captured_epoch=? where id=(select min(id) from scene_observations)",
+                     (math.nextafter(BASE, math.inf),))
+        episode = conn.execute("select id from scene_episodes").fetchone()[0]
+        expected = conn.execute("select id,object_id,camera_id,captured_epoch,track_key,payload_json,event_id "
+                                "from scene_observations order by captured_epoch,id").fetchall()
+    data = store._scene_repair_snapshot(episode).data
+    assert [(s.id, s.subject, s.camera, s.epoch, s.key, s.payload, data.events[s.id]) for s in data.sightings] == [
+        (*row[:5], json.loads(row[5]), row[6]) for row in expected]
+
+
 def test_guard_detects_a_change_to_only_the_sightings_event(tmp_path):
     store, event = refinement(tmp_path)
     finish(store, event, tracks(event))
@@ -1276,7 +1293,7 @@ def test_eight_failures_give_up_the_job_survives_a_restart_and_a_new_trigger_re_
     store, event = refinement(tmp_path)
     finish(store, event, tracks(event))
     real = scene_repair._digest
-    monkeypatch.setattr(scene_repair, "_digest", lambda row: (str(random.random()), *real(row)[1:]))
+    monkeypatch.setattr(scene_repair, "_digest", lambda row: (*real(row)[:3], random.random(), real(row)[4]))
     now = time.time() + 1
     for attempt in range(REPAIR_MAX_ATTEMPTS):
         [result] = repair_all(store, now=now)

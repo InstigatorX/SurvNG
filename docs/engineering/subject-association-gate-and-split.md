@@ -1548,7 +1548,7 @@ The later repair keeps the recording boundaries from #551. A sighting following 
 
 Each statement, row fetch and SQLite authorizer callback can hand the interpreter lock to a busy Python thread. Doing that once per sighting while holding the events lock amplified waits. The repair keeps one atomic writer transaction and batches the work within each attempt.
 
-- SQLite returns the [guard](#guard) inputs together, including event IDs. Both reads normalize the combined episode and job gap ends. Snapshot selection, size and evidence use one read transaction.
+- SQLite returns the [guard](#guard) inputs together, including event IDs. Both reads normalize the combined episode and job gap ends. Snapshot selection, size and evidence use one read transaction. The reader reuses the ordered observation fields from the guard and loads the immutable payloads as one JSON object keyed by observation ID. This also avoids a handoff for each row during planning. The guard encodes timestamps with enough digits to round-trip the stored double.
 - The writer applies all moves together, rebuilds aliases and remaps embeddings from the final membership. Statements are prepared without authorizer callbacks only after taking the writer. Releasing it restores the authorizer and invalidates cached statements.
 - Alert rebuilds partition by event and subject. Only when every explicit decision is retrospective do superseded live legacy decisions decide notifications. For each outcome the newest live timestamp wins. An exact tie prefers a visible observation, then stable observation and decision IDs. Retrospective sightings never enter this tie.
 - Each pin round finds newly exposed decisions by looking up the requested event, subject, source class and outcome together. It visits each requested event once. A regression test measures SQLite instructions as well as statement count because a single statement can still rescan a busy event for every outcome.
@@ -1560,9 +1560,9 @@ On temporary copies of T01–T10 (11 episodes, 87 events, 3,374 sightings), both
 | T08, 2,142 sightings and 104 moves | v3.0 at 619fd213 | Batched repair |
 | --- | ---: | ---: |
 | SQL statements in apply | 545 | 38 |
-| Apply with one busy Python thread, one trial | 11.75 s | 0.83 s |
+| Apply with one busy Python thread, one trial | 11.75 s | 0.69 s |
 
-The same replay without the busy thread took 48–49 ms for the batched apply in three trials. These are process timings on scratch databases. They include lock acquisition and do not establish a production latency bound. Measure writer waits alongside recording and detector load before enabling automatic tracking by default.
+The same replay without the busy thread took 56–80 ms for the batched apply in three trials. With three busy Python threads, planning took 0.44–0.54 s and apply took 2.49–2.97 s in two trials. These are process timings on scratch databases. They include lock acquisition and do not establish a production latency bound. Measure writer waits alongside recording and detector load before enabling automatic tracking by default.
 
 ## Changes after the re-review of slice 3
 
