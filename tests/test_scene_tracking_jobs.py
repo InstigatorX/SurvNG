@@ -65,6 +65,67 @@ def run_job(session, job, owner, *, resume=None):
         session.stop()
 
 
+@pytest.mark.parametrize(("state", "gap", "analysis", "coverage_state", "reason"), [
+    ("complete", False, "complete", "sampled", "complete"),
+    ("complete", True, "partial", "incomplete", "recording gaps"),
+    ("failed", False, "partial", "incomplete", "decode_failed"),
+    ("interrupted", False, "queued", "incomplete", "processing_budget_exhausted"),
+])
+def test_demand_checkpoint_reconciles_episode_coverage(tmp_path, state, gap, analysis, coverage_state, reason):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1020, deferred=True)
+    incident = store.scene_incident(event_id=event["id"])["id"]
+    store.request_incident_analysis(incident)
+    job = store.claim_scene_tracking("gate", "viewer")
+    lease = {"episode_id": job["episode_id"], "lease_owner": "viewer"}
+    gaps = [{"start_epoch": 1001, "end_epoch": 1002, "reason": "decode_failed"}] if gap else []
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": lease, "state": "active", "coverage_gaps": gaps,
+    })
+    # A finite window can finish between frames. Earlier gaps may be absent
+    # from the last update, but must survive the checkpoint.
+    through = datetime.fromtimestamp(1019.75, timezone.utc).isoformat()
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": lease, "state": state, "window_end_epoch": 1020,
+        "analyzed_through": through, "completion_reason": "tracking_window_complete" if state == "complete" else reason,
+    })
+    assert store.incident_analysis_status(incident)["status"] == analysis
+    scene = store.scene_incident(incident)
+    assert scene["coverage"]["state"] == coverage_state
+    assert scene["episodes"][0]["coverage"] == {
+        "state": coverage_state, "reason": reason, "gaps": gaps, "analyzed_through": through,
+    }
+
+
+@pytest.mark.parametrize(("demand", "status", "reason"), [
+    (False, "queued", "recorded analysis queued"),
+    (True, "deferred", "recorded analysis deferred until viewed"),
+])
+def test_completed_chunk_does_not_close_extended_coverage(tmp_path, demand, status, reason):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1020, deferred=demand)
+    incident = store.scene_incident(event_id=event["id"])["id"]
+    if demand:
+        store.request_incident_analysis(incident)
+    job = store.claim_scene_tracking("gate", "worker")
+    store.enqueue_scene_tracking(event["id"], 1000, 1040, deferred=demand)
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": {"episode_id": job["episode_id"], "lease_owner": "worker"},
+        "state": "complete", "window_end_epoch": 1020, "completion_reason": "tracking_window_complete",
+        "analyzed_through": datetime.fromtimestamp(1020, timezone.utc).isoformat(),
+    })
+    assert store.incident_analysis_status(incident)["status"] == status
+    coverage = store.scene_incident(incident)["episodes"][0]["coverage"]
+    assert coverage["state"] == "incomplete"
+    assert coverage["reason"] == reason
+    # A later projection reads the durable job reason again.
+    with store._connect() as conn:
+        row = conn.execute("select last_error from scene_analysis_jobs where episode_id=?", (job["episode_id"],)).fetchone()
+        assert row["last_error"] == reason
+
+
 def test_processing_budget_cursor_survives_restart_and_resumes_exclusively(tmp_path):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
@@ -150,6 +211,7 @@ def test_new_activity_extends_same_episode_job_and_old_lease_cannot_advance_it(t
         persisted = conn.execute("select * from scene_analysis_jobs").fetchone()
     assert persisted["state"] == "running"
     assert persisted["cursor_epoch"] is None
+    assert store.scene_incident(event_id=first_event["id"])["coverage"]["state"] == "incomplete"
 
 
 def test_detection_off_caps_recorded_analysis_until_it_is_back_on(tmp_path):
@@ -229,6 +291,7 @@ def test_measured_motion_extends_analysis_without_another_trigger(tmp_path):
     assert resumed["cursor_epoch"] == 1044
     scene=store.scene_incident(event_id=event["id"])
     assert scene["last_epoch"] == 1089
+    assert scene["coverage"]["state"] == "incomplete"
     assert datetime.fromisoformat(scene["episodes"][0]["end_at"]).timestamp() == 1089
     with store._connect() as conn:
         assert conn.execute("select count(*) from events").fetchone()[0] == 1
