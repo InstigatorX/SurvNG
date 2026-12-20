@@ -957,7 +957,8 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   {selectedFrame ? <button type="button" onClick={() => selectObject(null)}>Original Incident</button> : null}
                   {!playback ? <button type="button" className="story-play" disabled={!canPlay} onClick={startFollowing}>
                     <Play size={16} fill="currentColor" />{selected ? `Follow ${objectName(selected)}` : "Play incident"}</button> : null}
-                  {canPlay ? <ReplayAnalysisControls tracking={replayTracking?.object_tracking} analysisMode={replayMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
+                  {canPlay ? <ReplayAnalysisControls key={JSON.stringify([currentId, replaySegment?.cameraId, replaySegment?.episodeId])}
+                    tracking={replayTracking?.object_tracking} analysisMode={replayMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
                     analysis={trackAnalysis?.state} cameraId={replaySegment?.cameraId} onStartTracking={trackAnalysis?.start}
                     onAnalysisModeChange={(next) => { setAnalysisMode(next); setAnalysisStats(null); }} onDepthLayerChange={setDepthLayer} /> : null}
                   {!playback && <>
