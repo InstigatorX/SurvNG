@@ -464,6 +464,63 @@ def test_the_drain_takes_one_incident_a_transaction_and_drops_an_event_in_no_epi
     assert dirty(store) == set()
 
 
+def test_a_failing_incident_is_passed_over_and_the_others_drain(tmp_path, monkeypatch, caplog):
+    store = EventStore(tmp_path)
+    first = add(store, [obs(0, **decision(alert_eligible=True))])
+    second = add(store, [obs(0, **decision(alert_eligible=True))], camera="yard")
+    third = add(store, [obs(0, **decision(alert_eligible=True))], camera="porch")
+    with store._connect() as conn:
+        conn.executemany("insert into scene_alert_dirty_events values(?)",
+                         [(first["id"],), (second["id"],), (third["id"],)])
+    poisoned = {first["id"], third["id"]}
+    rebuild = store._scene_refresh_alerts
+
+    def failing(conn, event_id):
+        if event_id in poisoned:
+            raise ValueError("corrupt decision")
+        return rebuild(conn, event_id)
+
+    monkeypatch.setattr(store, "_scene_refresh_alerts", failing)
+    with caplog.at_level("ERROR", logger="survng.app.event_store.scenes"):
+        assert store.refresh_dirty_scene_alerts() == 1
+    assert dirty(store) == poisoned
+    assert store.scene_association_counts()["alert_drain_failures"] == 2
+    # Logged once a minute, not once a failure.
+    assert len([r for r in caplog.records if "alert rebuild failed" in r.getMessage()]) == 1
+    # Passed over: the next polls take neither the writer nor a retry.
+    monkeypatch.setattr(store, "_connect", Mock(side_effect=AssertionError("took the writer")))
+    assert store.refresh_dirty_scene_alerts() == 0
+    monkeypatch.undo()
+    assert store.scene_association_counts()["alert_drain_failures"] == 2
+    # After the pause they are tried again.
+    store._scene_alert_drain_passed.update({event_id: 0.0 for event_id in poisoned})
+    assert store.refresh_dirty_scene_alerts() == 2
+    assert dirty(store) == set()
+
+
+def test_a_busy_writer_blames_no_event(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = add(store, [obs(0, **decision(alert_eligible=True))])
+    with store._connect() as conn:
+        conn.execute("insert into scene_alert_dirty_events values(?)", (event["id"],))
+    monkeypatch.setattr(store, "_connect", Mock(side_effect=sqlite3.OperationalError("database is locked")))
+    with pytest.raises(sqlite3.OperationalError):
+        store.refresh_dirty_scene_alerts()
+    monkeypatch.undo()
+    assert store._scene_alert_drain_passed == {}
+    assert store.scene_association_counts()["alert_drain_failures"] == 0
+    assert store.refresh_dirty_scene_alerts() == 1
+
+
+def test_an_empty_queue_takes_neither_the_lock_nor_the_writer(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    add(store, [obs(0)])
+    assert dirty(store) == set()
+    monkeypatch.setattr(store, "_connect", Mock(side_effect=AssertionError("took the writer")))
+    monkeypatch.setattr(store, "_lock", Mock(__enter__=Mock(side_effect=AssertionError("took the lock"))))
+    assert store.refresh_dirty_scene_alerts() == 0
+
+
 def test_the_projection_worker_drains_after_pending_context():
     events = Mock()
     events.pending_evidence_updates.return_value = []
@@ -614,6 +671,27 @@ def test_operator_associate_keeps_its_validation(tmp_path):
     with pytest.raises(ValueError, match="at least two objects"):
         store.correct_scene_incident(current["id"], current["revision"], {
             "operation": "associate", "object_ids": [subject_at(store, 0), subject_at(store, 0, 70, "yard")]})
+
+
+def test_operator_associate_corrects_an_embedding_stored_under_the_wrong_subject(tmp_path):
+    # Three subjects seen apart at one instant. An embedding of T's sighting
+    # stored under S (as the pre-slice-2 backfill race could leave it) takes
+    # T when S is associated, instead of following S.
+    store = EventStore(tmp_path)
+    event = add(store, [obs(t, key, x) for t in (0, 1) for key, x in (("recorded:R", 10), ("recorded:S", 40),
+                                                                      ("recorded:T", 70))])
+    r, s, t = (subject_at(store, 0, x) for x in (10, 40, 70))
+    assert len({r, s, t}) == 3
+    index = AppearanceIndex(store.db_path)
+    index.append_event(event["id"], "gate", [
+        {"embedding": [1.0, 0.0, 0.0], "model_fingerprint": "f", "model_kind": "person", "label": "person",
+         "track_id": 1, "observation_id": sighting(store, 0, 70)[0]}])
+    with store._connect() as conn:
+        conn.execute("update appearance_embeddings set scene_object_id=?", (s,))
+    current = incident(store, event)
+    store.correct_scene_incident(current["id"], current["revision"], {"operation": "associate", "object_ids": [r, s]})
+    assert query(store, "select scene_object_id from appearance_embeddings") == [(t,)]
+    assert_audit_clean(store)
 
 
 def test_operator_separate_keeps_todays_aliases(tmp_path):

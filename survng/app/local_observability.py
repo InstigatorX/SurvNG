@@ -334,6 +334,7 @@ _SCENE_ASSOCIATION_FIELDS = (
     "refused_pair_resets",
     "refused_assignment_same_instant_attempts", "refused_assignment_off_track_attempts",
     "refused_move_locked_attempts",
+    "alert_drain_failures",
 )
 
 

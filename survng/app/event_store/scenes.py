@@ -8,6 +8,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import json
+import logging
 import math
 import time
 import uuid
@@ -33,6 +34,7 @@ from .scene_association import (
     tracked as _tracked,
     untrusted_live,
 )
+from ..database_polling import polling_connection
 from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
@@ -45,6 +47,8 @@ from ..scene_zone_admission import (
     UNCLASSIFIED_INCIDENT_REASONS,
     combined_incident_kind,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 # Inclusive timings: projection and sample loading can run inside ingestion.
 SCENE_PROFILE_FIELDS = (
@@ -171,6 +175,11 @@ UNITED_MARKS_TAGGED_SQL = (
     "(select s.classifier_id from object_classifier_samples s join scene_observations o on o.id=s.observation_id "
     "where o.object_id=?)"
 )
+# The drain's next queued event, passing over those whose incident just failed.
+ALERT_DRAIN_NEXT_SQL = ("select d.event_id from scene_alert_dirty_events d "
+                        "where d.event_id not in (select value from json_each(?))")
+ALERT_DRAIN_RETRY_SECONDS = 300
+ALERT_DRAIN_LOG_SECONDS = 60.0
 # Queued events of one incident, for the drain and operator corrections.
 INCIDENT_DIRTY_EVENTS_SQL = (
     "select d.event_id from scene_alert_dirty_events d join scene_event_membership m on m.event_id=d.event_id "
@@ -1199,7 +1208,8 @@ class EventStoreSceneMixin:
         continuation, including the continuation judge's verdicts for rivals,
         glimpses and settling. ``refused_move_locked_attempts`` counts
         automatic moves of single sightings refused because a subject on
-        either side is locked or relabelled.
+        either side is locked or relabelled. ``alert_drain_failures`` counts
+        incidents whose queued alert rebuild failed and rolled back.
         """
         counts=dict(self._scene_association_counts)
         return {"joined":counts.get("joined",0),
@@ -1207,7 +1217,8 @@ class EventStoreSceneMixin:
                 "refused_pair_resets":counts.get("pair_resets",0),
                 **{"refused_assignment_"+reason+"_attempts":counts.get("assignment_"+reason,0)
                    for reason in ASSIGNMENT_REFUSALS},
-                "refused_move_locked_attempts":counts.get("refused_move_locked_attempts",0)}
+                "refused_move_locked_attempts":counts.get("refused_move_locked_attempts",0),
+                "alert_drain_failures":counts.get("alert_drain_failures",0)}
 
     def scene_subject_audit(self, incident_id):
         """What the incident's unlocked subjects break: two places at one instant, a sighting off its own track.
@@ -1925,24 +1936,53 @@ class EventStoreSceneMixin:
 
         Up to ``incidents`` incidents, each in its own transaction. An
         incident whose decisions changed moves its revision once, without a
-        notification: a rebuild is not a new observation.
+        notification: a rebuild is not a new observation. An incident whose
+        rebuild fails rolls back and its queued events are passed over for
+        ``ALERT_DRAIN_RETRY_SECONDS``, so the others still drain.
         """
+        now=time.monotonic()
+        passed=self._scene_alert_drain_passed
+        for event_id,until in list(passed.items()):
+            if until<=now:
+                passed.pop(event_id,None)
+        skip=json.dumps(sorted(passed))
+        # An empty queue, the usual case, takes neither the lock nor the writer.
+        with polling_connection(self.db_path) as conn:
+            if conn.execute(ALERT_DRAIN_NEXT_SQL+" limit 1",(skip,)).fetchone() is None:
+                return 0
         refreshed=0
         for _ in range(max(0,int(incidents))):
-            with self._lock,self._connect() as conn:
-                conn.execute("begin immediate")
-                incident_id=None
-                while incident_id is None:
-                    first=conn.execute("select event_id from scene_alert_dirty_events order by event_id limit 1").fetchone()
-                    if first is None:
-                        return refreshed
-                    owner=conn.execute("select p.incident_id from scene_event_membership m join scene_episodes p "
-                                       "on p.id=m.episode_id where m.event_id=?",(first[0],)).fetchone()
-                    if owner is None:
-                        conn.execute("delete from scene_alert_dirty_events where event_id=?",(first[0],))
-                        continue
-                    incident_id=owner[0]
-                refreshed+=self._scene_refresh_incident_alerts(conn,incident_id,notify=False)[0]
+            events=[]
+            try:
+                with self._lock,self._connect() as conn:
+                    conn.execute("begin immediate")
+                    incident_id=None
+                    while incident_id is None:
+                        first=conn.execute(ALERT_DRAIN_NEXT_SQL+" order by d.event_id limit 1",(skip,)).fetchone()
+                        if first is None:
+                            return refreshed
+                        events=[first[0]]
+                        owner=conn.execute("select p.incident_id from scene_event_membership m join scene_episodes p "
+                                           "on p.id=m.episode_id where m.event_id=?",(first[0],)).fetchone()
+                        if owner is None:
+                            conn.execute("delete from scene_alert_dirty_events where event_id=?",(first[0],))
+                            continue
+                        incident_id=owner[0]
+                    events=[row[0] for row in conn.execute(INCIDENT_DIRTY_EVENTS_SQL,(incident_id,))] or events
+                    refreshed+=self._scene_refresh_incident_alerts(conn,incident_id,notify=False)[0]
+            except Exception:
+                if not events:
+                    # No event to blame, such as a busy writer: the worker logs it and polls again.
+                    raise
+                until=time.monotonic()+ALERT_DRAIN_RETRY_SECONDS
+                passed.update((event_id,until) for event_id in events)
+                skip=json.dumps(sorted(passed))
+                counts=self._scene_association_counts
+                counts["alert_drain_failures"]=counts.get("alert_drain_failures",0)+1
+                if time.monotonic()>=self._scene_alert_drain_next_log:
+                    self._scene_alert_drain_next_log=time.monotonic()+ALERT_DRAIN_LOG_SECONDS
+                    LOGGER.exception("alert rebuild failed for %d queued event(s); retrying in %ds",
+                                     len(events),ALERT_DRAIN_RETRY_SECONDS)
         return refreshed
 
     def _scene_refresh_incident_alerts(self, conn, incident_id, *, notify=None):
@@ -3727,6 +3767,9 @@ class EventStoreSceneMixin:
                     # Every id is a subject of this incident (owned), so each join writes.
                     for source in ids[1:]:
                         self._scene_join_subjects(conn,ids[0],source,authority="operator")
+                    # The join moves embeddings by subject; one stored under the
+                    # wrong subject takes its observation's here.
+                    self._scene_remap_appearance(conn,ids)
                     conn.execute("update scene_objects set association_locked=1 where id=?",(ids[0],))
                 else:
                     ids=list(dict.fromkeys(correction.get("observation_ids",[])))

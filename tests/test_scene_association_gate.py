@@ -261,7 +261,7 @@ def test_two_main_boxes_apart_at_one_instant_still_refuse_the_join(tmp_path):
         "refused_same_instant_attempts": 2, "refused_same_instant_pairs": 1,
         "refused_off_track_attempts": 0, "refused_off_track_pairs": 0, "refused_pair_resets": 0,
         "refused_assignment_same_instant_attempts": 0, "refused_assignment_off_track_attempts": 0,
-        "refused_move_locked_attempts": 0}
+        "refused_move_locked_attempts": 0, "alert_drain_failures": 0}
 
 
 def test_shared_frame_does_not_join_a_subject_that_is_off_the_track_elsewhere(tmp_path):
@@ -631,7 +631,7 @@ def test_status_shows_only_the_allowlisted_join_counts():
         "refused_same_instant_attempts": 7, "refused_same_instant_pairs": 2,
         "refused_off_track_attempts": None, "refused_off_track_pairs": None, "refused_pair_resets": None,
         "refused_assignment_same_instant_attempts": None, "refused_assignment_off_track_attempts": None,
-        "refused_move_locked_attempts": None}
+        "refused_move_locked_attempts": None, "alert_drain_failures": None}
     assert _database_snapshot({}, None, object())["scene_association"] == {}
 
 
