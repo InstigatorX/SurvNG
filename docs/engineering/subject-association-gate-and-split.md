@@ -1551,7 +1551,7 @@ Target: the lock held under 250 ms at this size in service. The one-busy-thread 
 
 Size cap: stays at 5,000. The held part no longer grows with the episode. The one exception is the guard's SQLite work (12 ms at 2,470 sightings), which runs with the interpreter lock released. The cap remains for the compute's Python time.
 
-Not done: skipping the authorizer for every writer of the main database. The same waits probably explain earlier 1 to 2 s warnings on `add_event`. That change touches every write path and needs its own review.
+Not done: the alert drain (`_scene_refresh_incident_alerts`) still refreshes an incident's queued events one at a time; batching it through `_scene_refresh_alerts_many` is a follow-up (code review, finding 4). Also not done: skipping the authorizer for every writer of the main database. The same waits probably explain earlier 1 to 2 s warnings on `add_event`. That change touches every write path and needs its own review.
 
 ## Limits
 

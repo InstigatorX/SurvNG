@@ -145,37 +145,64 @@ class MainDatabaseConnectionTest(unittest.TestCase):
 
         self.assertEqual(values, [(3,)])
 
-    def test_a_write_after_preparing_without_the_authorizer_still_takes_the_writer(self) -> None:
-        connection = self._connect()
-        try:
-            with self.assertRaises(RuntimeError):
-                connection.prepare_without_authorizer()
-            connection.execute("begin immediate")
-            connection.prepare_without_authorizer()
-            connection.execute("insert into values_table(value) values (1)")
-            connection.commit()
-            holding, release = threading.Event(), threading.Event()
+    def _waited_for_the_writer(self, connection, sql: str) -> float:
+        """Run ``sql`` while another thread holds the writer for 0.3 s; return how long it waited."""
+        holding, release = threading.Event(), threading.Event()
 
-            def hold() -> None:
-                with self.write_lock:
-                    holding.set()
-                    release.wait(5)
-            holder = threading.Thread(target=hold)
-            holder.start()
-            holding.wait(5)
-            timer = threading.Timer(0.3, release.set)
-            timer.start()
-            started = time.perf_counter()
-            # The same statement text again: it was prepared unauthorized and
-            # must be authorized, and wait for the writer, once more.
-            connection.execute("insert into values_table(value) values (1)")
-            waited = time.perf_counter() - started
-            connection.commit()
-            holder.join()
-            timer.join()
-            self.assertGreaterEqual(waited, 0.25)
-        finally:
-            connection.close()
+        def hold() -> None:
+            with self.write_lock:
+                holding.set()
+                release.wait(5)
+        holder = threading.Thread(target=hold)
+        holder.start()
+        holding.wait(5)
+        timer = threading.Timer(0.3, release.set)
+        timer.start()
+        started = time.perf_counter()
+        connection.execute(sql)
+        waited = time.perf_counter() - started
+        connection.commit()
+        holder.join()
+        timer.join()
+        return waited
+
+    def test_a_write_after_preparing_without_the_authorizer_still_takes_the_writer(self) -> None:
+        insert = "insert into values_table(value) values (1)"
+        for end in ("commit", "rollback", "sql commit"):
+            with self.subTest(end=end):
+                connection = self._connect()
+                try:
+                    with self.assertRaises(RuntimeError):
+                        connection.prepare_without_authorizer()
+                    connection.execute("begin immediate")
+                    connection.prepare_without_authorizer()
+                    connection.execute(insert)
+                    if end == "sql commit":
+                        connection.execute("commit")
+                    else:
+                        getattr(connection, end)()
+                    # The same statement text again: it was prepared unauthorized and
+                    # must be authorized, and wait for the writer, once more.
+                    self.assertGreaterEqual(self._waited_for_the_writer(connection, insert), 0.25)
+                finally:
+                    connection.close()
+
+    def test_an_exception_after_preparing_without_the_authorizer_releases_the_writer(self) -> None:
+        with self.assertRaises(RuntimeError):
+            with self._connect() as connection:
+                connection.execute("begin immediate")
+                connection.prepare_without_authorizer()
+                connection.execute("insert into values_table(value) values (1)")
+                raise RuntimeError("boom")
+        # Rolled back and closed: nothing written, the writer free, the connection unusable.
+        with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+            connection.execute("select 1")
+        self.assertTrue(self.write_lock.acquire(blocking=False))
+        self.write_lock.release()
+        with self._connect() as fresh:
+            self.assertEqual(fresh.execute("select count(*) from values_table").fetchone()[0], 0)
+            self.assertGreaterEqual(self._waited_for_the_writer(fresh, "insert into values_table(value) values (2)"),
+                                    0.25)
 
     def test_main_connection_context_closes_after_commit(self) -> None:
         connection = self._connect()

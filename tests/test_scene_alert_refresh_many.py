@@ -8,7 +8,7 @@ import sqlite3
 
 import pytest
 
-from survng.app.event_store import EventStore
+from survng.app.event_store import EventStore, scenes
 from survng.app.event_store.scenes import LIVE_SUPERSEDED_SQL, _json
 
 REFERENCE_REBUILD_SQL = """
@@ -92,6 +92,7 @@ def reference_outcomes(conn, event_id):
 def fill(conn, seed):
     """Events with subjects, explicit and legacy decisions, several labels, retrospective marks and stale state."""
     rng = random.Random(seed)
+    tied = seed % 3 == 0
     conn.execute("insert into scene_incidents(id,state,revision,start_epoch,end_epoch) values('i','complete',1,0,200)")
     conn.execute("insert into scene_episodes(id,incident_id,camera_id,start_epoch,end_epoch,last_activity_epoch,"
                  "coverage_json) values('p','i','camera-01',0,200,100,'[]')")
@@ -104,8 +105,12 @@ def fill(conn, seed):
         conn.execute("insert into events(id,camera_id,kind,created_at,objects_json) "
                      "values(?,'camera-01','motion','2027-01-01T00:00:00+00:00','[]')", (event_id,))
         for _ in range(rng.randint(1, 8)):
-            # Distinct times: the newest observation of a group is then unambiguous.
-            epoch += rng.uniform(0.1, 1.0)
+            # Every third store reuses capture times, as frames do: ties in
+            # the first, latest and newest-observation orders.
+            if tied:
+                epoch = 100.0 + rng.choice([0.0, 0.5, 1.0])
+            else:
+                epoch += rng.uniform(0.1, 1.0)
             number += 1
             observation = f"o{number:03d}"
             conn.execute("insert into scene_observations(id,event_id,episode_id,object_id,camera_id,captured_epoch,"
@@ -175,3 +180,35 @@ def test_refreshing_events_together_stores_what_refreshing_each_stored(tmp_path,
         assert state.decision == json.loads(dict(stored(many)[0])[event_id])
     # And once more with nothing changed: nothing is reported changed.
     assert not any(state.changed for state in store._scene_refresh_alerts_many(many, events).values())
+
+
+def test_the_outcomes_read_back_are_text(tmp_path, store):
+    """The live-outcome and superseded reads return each outcome as the text json_remove made.
+
+    Both read ``json_remove(...)`` through a subquery or common table
+    expression into ``json_array``. Were a SQLite upgrade to carry the JSON
+    subtype through, the outcome would arrive as an object, stop matching
+    the alert entries' text outcomes, and mark every alert retrospective.
+    """
+    conn = sqlite3.connect(tmp_path / "x.sqlite3")
+    source = sqlite3.connect(store.db_path)
+    source.backup(conn)
+    source.close()
+    conn.execute("insert into scene_incidents(id,state,revision,start_epoch,end_epoch) values('i','complete',1,0,200)")
+    conn.execute("insert into scene_episodes(id,incident_id,camera_id,start_epoch,end_epoch,last_activity_epoch,"
+                 "coverage_json) values('p','i','camera-01',0,200,100,'[]')")
+    conn.execute("insert into scene_objects(id,episode_id) values('s','p')")
+    conn.execute("insert into events(id,camera_id,kind,created_at,objects_json) "
+                 "values(1,'camera-01','motion','2027-01-01T00:00:00+00:00','[]')")
+    conn.execute("insert into scene_observations(id,event_id,episode_id,object_id,camera_id,captured_epoch,track_key,"
+                 "object_index,payload_json,snapshot_path,recording_path) values('o',1,'p','s','camera-01',100,'',0,'{}','','')")
+    payload = _json({"label": "person", "eligible": True, "reasons": [], "zones": ["a"]})
+    conn.execute("insert into scene_observation_decisions values('x','o','explicit',?)", (payload,))
+    conn.execute("insert into scene_observation_decisions values('l','o','legacy',?)", (payload,))
+    conn.execute("insert into scene_retrospective_decisions values('x')")
+    outcome = conn.execute("select json_remove(?,'$.label')", (payload,)).fetchone()[0]
+    events = {"events": "[1]"}
+    [live] = json.loads(conn.execute(scenes.ALERT_LIVE_OUTCOMES_SQL, events).fetchone()[0])
+    [superseded] = json.loads(conn.execute(scenes.LIVE_SUPERSEDED_EVENTS_SQL, events).fetchone()[0])
+    assert live == [1, "s", 0, outcome]
+    assert superseded[-1] == outcome and isinstance(superseded[-1], str)
