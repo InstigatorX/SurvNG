@@ -164,6 +164,14 @@ class _PendingCatchupBatch:
     interruption: str | None
     empty_prefix: bool
     resume_epoch: float | None = None
+    pending_from: float | None = None
+
+    def unread_sample_before(self, epoch: float, cursor: float, step: float) -> bool:
+        """Could an unindexed recording still supply a full sample before this point?"""
+        if self.pending_from is None:
+            return False
+        missing_from = max(cursor + step, self.pending_from)
+        return epoch >= missing_from + step - 1e-6
 
 
 @dataclass(frozen=True, slots=True)
@@ -1516,6 +1524,7 @@ class ObjectTrackingSession:
                 return True
 
             catchup_deferred = False
+            waiting_for_recording = False
             catchup_gap = 0.0
             pending_batch: _PendingCatchupBatch | None = None
             # VFR/live history can be irregular (including dropped samples).
@@ -1555,12 +1564,13 @@ class ObjectTrackingSession:
             def process_catchup_until(target_epoch: float) -> bool:
                 """Consume a bounded batch, retaining unprocessed samples on deferral."""
                 nonlocal captured_at, last_persisted_at, pending_batch, seed_pending
-                nonlocal catchup_deferred, catchup_gap
+                nonlocal catchup_deferred, catchup_gap, waiting_for_recording
+                waiting_for_recording = False
                 catchup_gap = 0.0
                 if self.catchup_frame_provider is None or (initial_frame is None and requested_window is None):
                     return False
+                catchup_interval = 1.0 / self.config.sample_fps
                 if pending_batch is None:
-                    catchup_interval = 1.0 / self.config.sample_fps
                     catchup_start = min(captured_at + catchup_interval, target_epoch)
                     if target_epoch <= captured_at:
                         return False
@@ -1579,6 +1589,12 @@ class ObjectTrackingSession:
                             **cursor_kwargs,
                         )
                         samples = iter(batch)
+                        typed_batch = isinstance(batch, TrackingFrameBatch)
+                        if typed_batch and self._recorded_window:
+                            # Even a coincident grid cursor from an earlier
+                            # job cannot admit pre-roll before this window.
+                            window_start = self._recorded_window[0]
+                            samples = (sample for sample in batch if sample[0] >= window_start)
                         try:
                             frames: deque[tuple[float, np.ndarray] | DecodedVideoFrame] = deque()
                             for _ in range(self.config.max_catchup_frames_per_tick):
@@ -1594,7 +1610,6 @@ class ObjectTrackingSession:
                             close = getattr(samples, "close", None)
                             if callable(close):
                                 close()
-                        typed_batch = isinstance(batch, TrackingFrameBatch)
                         pending_batch = _PendingCatchupBatch(
                             frames=frames,
                             end_epoch=batch_end,
@@ -1602,6 +1617,7 @@ class ObjectTrackingSession:
                             interruption=batch.interruption if typed_batch else None,
                             empty_prefix=typed_batch and not batch.frames,
                             resume_epoch=batch.resume_epoch if typed_batch else None,
+                            pending_from=batch.pending_from if typed_batch and self._scene_analysis_job else None,
                         )
                         self._processing_metrics["frames_buffered"] += len(frames)
                     finally:
@@ -1616,6 +1632,12 @@ class ObjectTrackingSession:
                     if sample_epoch <= captured_at or sample_epoch > pending_batch.end_epoch:
                         pending_batch.frames.popleft()
                         continue
+                    # Main capture can warm after the trigger. Never use
+                    # its first frame to skip an unread recording prefix.
+                    if pending_batch.unread_sample_before(sample_epoch, captured_at, catchup_interval):
+                        waiting_for_recording = True
+                        pending_batch = None
+                        break
                     if sample_epoch - captured_at > continuity_interval + 1e-6:
                         if self._scene_analysis_job:
                             advance_scene_gap(sample_epoch-1.0/self.config.sample_fps,"missing_recording",gap_end=sample_epoch)
@@ -1665,12 +1687,22 @@ class ObjectTrackingSession:
                         if (self._scene_analysis_job and pending_batch.resume_epoch is not None
                                 and not stop.is_set() and time.monotonic()<self._deadline
                                 and captured_at < pending_batch.resume_epoch <= pending_batch.end_epoch):
-                            advance_scene_gap(pending_batch.resume_epoch,pending_batch.interruption)
-                            advanced=True
+                            # A restart can be visible before the preceding
+                            # recording reaches the index. Retry that prefix.
+                            if pending_batch.unread_sample_before(
+                                pending_batch.resume_epoch, captured_at, catchup_interval,
+                            ):
+                                waiting_for_recording = True
+                            else:
+                                advance_scene_gap(pending_batch.resume_epoch, pending_batch.interruption)
+                                advanced = True
                         else:
                             self._record_coverage_interruption(pending_batch.interruption)
+                    if (not advanced and not pending_batch.frames and pending_batch.pending_from is not None
+                            and not pending_batch.interruption):
+                        waiting_for_recording = True
                     if (self._scene_analysis_job and not advanced and not pending_batch.frames
-                            and not stop.is_set() and time.monotonic()<self._deadline
+                            and not waiting_for_recording and not stop.is_set() and time.monotonic()<self._deadline
                             and not pending_batch.interruption and pending_batch.end_epoch < time.time()-15
                             and pending_batch.end_epoch > captured_at):
                         # Finalized historical media is unavailable. Account for
@@ -1823,7 +1855,7 @@ class ObjectTrackingSession:
                 end_tolerance = min(1.5 / self.config.sample_fps, self.config.max_session_seconds / 2)
                 if (
                     target_epoch >= media_end and has_recorded_provider
-                    and not catchup_gap and not catchup_deferred
+                    and not catchup_gap and not catchup_deferred and not waiting_for_recording
                     and captured_at >= media_end - end_tolerance
                 ):
                     self._completion_reason = "tracking_window_complete"
@@ -1837,7 +1869,11 @@ class ObjectTrackingSession:
                 # written: wait for that segment as recorded tracking does.
                 settle_seconds = TRACKING_CATCHUP_SETTLE_SECONDS
                 if time.monotonic() - stalled_since >= settle_seconds:
-                    coverage_failed(catchup_gap or max(target_epoch - captured_at, 0.0))
+                    if waiting_for_recording:
+                        # Release capacity. A later claim retries the same cursor.
+                        self._completion_reason = "waiting_for_recording"
+                    else:
+                        coverage_failed(catchup_gap or max(target_epoch - captured_at, 0.0))
                     break
                 stop.wait(TRACKING_CATCHUP_RETRY_SECONDS)
 

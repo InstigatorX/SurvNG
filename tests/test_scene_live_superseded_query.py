@@ -4,9 +4,9 @@ import json
 import random
 import sqlite3
 
-from survng.app.event_store.scenes import LIVE_SUPERSEDED_SQL
+from survng.app.event_store.scenes import LIVE_SUPERSEDED_EVENTS_SQL
 
-# The statement LIVE_SUPERSEDED_SQL replaced. It is kept here as the
+# The original single-event statement. It is kept here as the
 # definition of the result: one row per subject and policy outcome whose
 # explicit decisions all came from retrospective analysis.
 REFERENCE_SQL = (
@@ -27,7 +27,8 @@ def _database() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.executescript("""
         create table scene_observations (
-            id text primary key, event_id integer, object_id text, captured_epoch real not null);
+            id text primary key, event_id integer, object_id text, captured_epoch real not null,
+            payload_json text default '{}');
         create index scene_observation_event_time on scene_observations(event_id,captured_epoch);
         create table scene_observation_decisions (
             id text primary key, observation_id text not null, source text not null, payload_json text not null);
@@ -49,7 +50,7 @@ def _fill(conn: sqlite3.Connection, seed: int, observations: int) -> None:
         # Distinct times: the newest observation of a group is then unambiguous.
         epoch += rng.uniform(0.1, 1.0)
         observation = f"observation-{index}"
-        conn.execute("insert into scene_observations values(?,?,?,?)", (observation, event_id, subject, epoch))
+        conn.execute("insert into scene_observations(id,event_id,object_id,captured_epoch) values(?,?,?,?)", (observation, event_id, subject, epoch))
         for number in range(rng.choice([0, 1, 1, 2])):
             decision = f"decision-{index}-{number}"
             explicit = rng.random() < 0.4
@@ -69,6 +70,11 @@ def _fill(conn: sqlite3.Connection, seed: int, observations: int) -> None:
                 conn.execute("insert into scene_retrospective_decisions values(?)", (decision,))
 
 
+def _actual(conn, event_id):
+    rows = json.loads(conn.execute(LIVE_SUPERSEDED_EVENTS_SQL, {"events": json.dumps([event_id])}).fetchone()[0])
+    return [(subject, payload, obs) for _, _, subject, payload, obs, _ in sorted(rows)]
+
+
 def test_live_superseded_outcomes_match_the_statement_it_replaced() -> None:
     found = 0
     for seed in range(12):
@@ -76,8 +82,8 @@ def test_live_superseded_outcomes_match_the_statement_it_replaced() -> None:
         _fill(conn, seed, observations=150)
         for event_id in (1, 2, 3):
             expected = conn.execute(REFERENCE_SQL, (event_id,)).fetchall()
-            actual = conn.execute(LIVE_SUPERSEDED_SQL, (event_id, event_id)).fetchall()
-            assert actual == expected
+            actual = _actual(conn, event_id)
+            assert sorted(actual) == sorted(row[:3] for row in expected)
             found += len(expected)
     # The data must exercise the case, not only the empty answer.
     assert found > 20
@@ -86,7 +92,7 @@ def test_live_superseded_outcomes_match_the_statement_it_replaced() -> None:
 def test_live_superseded_outcomes_ignore_subjects_with_a_live_explicit_decision() -> None:
     conn = _database()
     payload = json.dumps({"label": "car", "eligible": True, "reasons": [], "zones": []})
-    conn.executemany("insert into scene_observations values(?,?,?,?)", [
+    conn.executemany("insert into scene_observations(id,event_id,object_id,captured_epoch) values(?,?,?,?)", [
         ("a1", 1, "only-retrospective", 10.0), ("a2", 1, "only-retrospective", 11.0),
         ("b1", 1, "live-explicit", 12.0), ("b2", 1, "live-explicit", 13.0),
         ("c1", 1, None, 14.0), ("c2", 1, None, 15.0),
@@ -98,7 +104,7 @@ def test_live_superseded_outcomes_ignore_subjects_with_a_live_explicit_decision(
     ])
     conn.executemany("insert into scene_retrospective_decisions values(?)", [("a2-explicit",), ("c2-explicit",)])
 
-    rows = conn.execute(LIVE_SUPERSEDED_SQL, (1, 1)).fetchall()
+    rows = _actual(conn, 1)
 
     # An observation with no subject is nobody's legacy outcome.
     assert [(row[0], row[2]) for row in rows] == [("only-retrospective", "a1")]

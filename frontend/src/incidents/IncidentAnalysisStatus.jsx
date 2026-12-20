@@ -10,12 +10,15 @@ const request = createAnalysisRequester(fetch);
 // Only mount in an opened incident, never in feed cards or prefetch paths.
 export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail, embedded = false, hideComplete = false, errorsOnly = false, onState = null, controlRef = null, startButton = true }) {
   const [state, setState] = useState(null);
+  const [refreshingDetail, setRefreshingDetail] = useState(false);
   const viewer = useRef(null);
   const detailHandler = useRef(onDetail);
   detailHandler.current = onDetail;
   const stateHandler = useRef(onState);
   stateHandler.current = onState;
-  useEffect(() => { stateHandler.current?.(state); }, [state]);
+  useEffect(() => {
+    stateHandler.current?.(state && refreshingDetail ? { ...state, refreshingDetail } : state);
+  }, [state, refreshingDetail]);
   // Requested analysis announces each step it stores: read the status then,
   // not at the next timed poll, so the page follows the work as it finishes.
   const working = !state?.error && (state?.status === "queued" || state?.status === "running");
@@ -34,20 +37,32 @@ export function IncidentAnalysisStatus({ incidentId, autoStart = true, onDetail,
   useEffect(() => {
     setState(null);
     if (!incidentId) return undefined;
-    let alive = true, detailBusy = false;
+    setRefreshingDetail(false);
+    let alive = true, detailBusy = false, refreshAgain = false;
     const controller = new AbortController();
-    const current = createIncidentAnalysisViewer({ incidentId, fetch, request, autoStart, onChange: setState, onProgress: async (data) => {
-      if (!detailHandler.current || detailBusy || !["running", "complete", "partial"].includes(data.status)) return;
+    async function refreshDetail(data) {
+      if (!detailHandler.current || !["running", "complete", "partial"].includes(data.status)) return;
+      // A final status can arrive during the previous detail read. Polling
+      // stops at completion, so follow that read with one for the new revision.
+      if (detailBusy) { refreshAgain = true; return; }
       detailBusy = true;
-      try {
-        const response = await fetch(`/api/incidents/${encodeURIComponent(incidentId)}`, { signal: controller.signal });
-        if (!response.ok) throw new Error("Could not refresh the added details. Reopen this incident to try again.");
-        const detail = await response.json();
-        if (alive && !document.hidden) detailHandler.current?.(detail);
-      } catch (error) {
-        if (alive && error.name !== "AbortError") setState((previous) => ({ ...previous, error: "Could not refresh the added details. Recording playback remains available." }));
-      } finally { detailBusy = false; }
-    }, visible: () => !document.hidden });
+      setRefreshingDetail(true);
+      do {
+        refreshAgain = false;
+        try {
+          const response = await fetch(`/api/incidents/${encodeURIComponent(incidentId)}`, { signal: controller.signal });
+          if (!response.ok) throw new Error("Could not refresh the added details. Reopen this incident to try again.");
+          const detail = await response.json();
+          if (alive && !document.hidden) detailHandler.current?.(detail);
+        } catch (error) {
+          if (alive && !refreshAgain && error.name !== "AbortError") setState((previous) => ({ ...previous, error: "Could not refresh the added details. Recording playback remains available." }));
+        }
+      } while (alive && refreshAgain && !document.hidden);
+      detailBusy = false;
+      if (alive) setRefreshingDetail(false);
+    }
+    const current = createIncidentAnalysisViewer({ incidentId, fetch, request, autoStart, onChange: setState,
+      onProgress: refreshDetail, visible: () => !document.hidden });
     viewer.current = current;
     const refresh = () => { void current.poll({ force: true }); };
     void current.poll();

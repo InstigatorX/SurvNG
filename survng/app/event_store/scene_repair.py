@@ -16,7 +16,7 @@ import uuid
 from ..database_polling import polling_connection
 from ..incident_utils import display_confidence
 from .scene_alert_policy import may_raise, notifying_subjects, visible_decision
-from .scene_association import FINISHED_TRACKING, RepairInput, Sighting, finalize_plan, repair_proposals
+from .scene_association import FINISHED_TRACKING, RepairInput, Sighting, finalize_plan, recording_gap_ends, repair_proposals
 
 # The repair waits for a pending analysis chunk at most this long from when
 # its wait began, then runs anyway.
@@ -61,19 +61,30 @@ _ANALYSIS_PENDING = (
     "or (a.state in ('queued','running') and (a.admission='automatic' "
     "or (a.requested_until>:now and a.request_end_epoch>a.start_epoch)))))"
 )
+_REPAIR_DUE = (
+    "j.state='queued' and j.next_attempt_at<=:now "
+    "and (j.armed_at<=:now-:wait or not " + _ANALYSIS_PENDING + ")"
+)
 NEXT_REPAIR_JOB_SQL = (
     "select j.episode_id," + _ANALYSIS_PENDING + " pending from scene_subject_repair_jobs j "
-    "where j.state='queued' and j.next_attempt_at<=:now "
-    "and (j.armed_at<=:now-:wait or not " + _ANALYSIS_PENDING + ") "
-    "order by j.next_attempt_at,j.episode_id limit 1"
+    "where " + _REPAIR_DUE + " order by j.next_attempt_at,j.episode_id limit 1"
 )
+_REPAIR_SIZE = "select count(*) from scene_observations where episode_id=?"
+
+
+def _still_due(conn, episode_id, now):
+    # A viewer can renew expired demand without changing the job's state.
+    return conn.execute("select 1 from scene_subject_repair_jobs j where j.episode_id=:episode and " + _REPAIR_DUE,
+                        {"episode": episode_id, "now": now, "wait": REPAIR_MAX_WAIT_SECONDS}).fetchone() is not None
+
+
 # The first stored tracking state of each member event, as path 8 reads it.
 EPISODE_TRACKING_SQL = (
-    "select e.id,(select json_extract(j.value,'$.object_tracking.state') "
+    "select e.id id,(select json_extract(j.value,'$.object_tracking.state') "
     "from json_each(case when json_valid(e.objects_json) and json_type(e.objects_json)='array' "
     "then e.objects_json else '[]' end) j "
     "where j.type='object' and json_extract(j.value,'$.status')='object_tracking' "
-    "and json_type(j.value,'$.object_tracking')='object' order by j.key limit 1) "
+    "and json_type(j.value,'$.object_tracking')='object' order by j.key limit 1) state "
     "from events e join scene_event_membership m on m.event_id=e.id where m.episode_id=? order by e.id"
 )
 EPISODE_LOCKED_SQL = (
@@ -85,22 +96,30 @@ EPISODE_LOCKED_SQL = (
 # interpreter-lock handovers while the events lock was held.
 REPAIR_GUARD_SQL = (
     "select (select incident_id from scene_episodes where id=:episode),"
-    "(select count(*)||':'||coalesce(group_concat(quote(id)||','||quote(object_id)||','||quote(track_key)||','"
-    "||quote(camera_id)||','||quote(captured_epoch),';'),'') from ("
-    "select id,object_id,track_key,camera_id,captured_epoch from scene_observations where episode_id=:episode "
-    "order by captured_epoch,id)),"
-    "(select coalesce(group_concat(quote(id),','),'') from (" + EPISODE_LOCKED_SQL.replace("?", ":episode") + ")),"
-    "(select coalesce(group_concat(quote(id)||'='||quote(state),','),'') from ("
-    + EPISODE_TRACKING_SQL.replace("select e.id,(", "select e.id id,(", 1).replace(" limit 1) ", " limit 1) state ", 1)
-    .replace("?", ":episode") + ")),"
-    "(select state from scene_analysis_jobs where episode_id=:episode)"
+    "(select json_group_array(json_array(id,object_id,track_key,camera_id,printf('%!.26g',captured_epoch),event_id)) "
+    "from (select id,object_id,track_key,camera_id,captured_epoch,event_id from scene_observations "
+    "where episode_id=:episode order by captured_epoch,id)),"
+    "(select json_group_array(id) from (" + EPISODE_LOCKED_SQL.replace("?", ":episode") + ")),"
+    "(select json_group_array(json_array(id,state)) from (" + EPISODE_TRACKING_SQL.replace("?", ":episode") + ")),"
+    "(select state from scene_analysis_jobs where episode_id=:episode),"
+    "(select coverage_json from scene_episodes where id=:episode),"
+    "(select coverage_gaps_json from scene_analysis_jobs where episode_id=:episode)"
 )
-PIN_DECISIONS_SQL = (
-    "select d.id,d.observation_id,d.source from scene_observation_decisions d "
-    "join scene_observations o on o.id=d.observation_id "
-    "where o.event_id=? and o.object_id=? and (d.source='explicit')=? and json_remove(d.payload_json,'$.label')=? "
-    "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id) order by d.id"
-)
+# Resolve the entire round before marking any decision retrospective. Keep
+# the outcome as text so relabelled decisions still match the pin exactly.
+# Scan each requested event once, probing the set of requested tuples.
+PIN_DECISIONS_SQL = """
+    with requested as (
+        select json_extract(value,'$[0]') event_id,json_extract(value,'$[1]') object_id,
+               json_extract(value,'$[2]') explicit,json_extract(value,'$[3]') outcome from json_each(?))
+    select json_group_array(json_array(d.id,o.id,d.source,json_remove(d.payload_json,'$.label')||''))
+    from scene_observations o join scene_observation_decisions d on d.observation_id=o.id
+    where o.event_id in (select event_id from requested)
+    and (o.event_id,o.object_id,d.source='explicit',json_remove(d.payload_json,'$.label'))
+        in (select event_id,object_id,explicit,outcome from requested)
+    and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id)
+"""
+
 
 class SceneRepairError(RuntimeError):
     """A repair that must roll back; ``reason`` is the job's result code."""
@@ -128,9 +147,10 @@ class _Snapshot:
         return self._visible.get(event_id, set())
 
 
-def _digest(rows, locked, tracking, job):
-    """The guard's inputs (REPAIR_GUARD_SQL), compared whole: exact, and cheaper than hashing their text."""
-    return rows, locked, tracking, job
+def _digest(row):
+    gaps = list(json.loads(row[5]).get("gaps") or [])
+    gaps.extend(json.loads(row[6] or "[]"))
+    return (*row[1:5], recording_gap_ends(gaps))
 
 
 def _eligible(outcome):
@@ -184,38 +204,54 @@ class EventStoreSceneRepairMixin:
         """
         now = time.time() if now is None else float(now)
         limit = self._scene_repair_max_sightings
-        with polling_connection(self.db_path) as conn:
-            row = conn.execute(NEXT_REPAIR_JOB_SQL, {"now": now, "wait": REPAIR_MAX_WAIT_SECONDS}).fetchone()
-            if row is None:
-                return None
-            # Counted on the index before anything is read or parsed.
-            size = conn.execute("select count(*) from scene_observations where episode_id=?", (row[0],)).fetchone()[0]
-        episode_id, pending = row[0], bool(row[1])
-        if pending:
-            self._count_scene_repair(repair_wait_expired=1)
-        if size > limit:
-            with self._lock, self._connect() as conn:
-                conn.execute("begin immediate")
-                conn.execute("update scene_subject_repair_jobs set state='done',attempts=0,last_attempt_at=?,"
-                             "result='too_large' where episode_id=? and state='queued'", (now, episode_id))
-            self._count_scene_repair(repair_too_large=1)
-            return {"episode_id": episode_id, "result": "too_large", "moved": 0, "sightings": int(size)}
+        episode_id = None
+        started = time.perf_counter()
         try:
-            return self.repair_scene_subjects(episode_id, now=now)
+            # Selection, size cap and inputs must see the same recording and
+            # lease state. End this read transaction before computing a plan.
+            with polling_connection(self.db_path) as conn, conn:
+                conn.execute("begin")
+                row = conn.execute(NEXT_REPAIR_JOB_SQL, {"now": now, "wait": REPAIR_MAX_WAIT_SECONDS}).fetchone()
+                if row is None:
+                    return None
+                episode_id = row[0]
+                size = conn.execute(_REPAIR_SIZE, (episode_id,)).fetchone()[0]
+                if size <= limit:
+                    snapshot = self._scene_repair_snapshot(episode_id, conn=conn)
+            if row[1]:
+                self._count_scene_repair(repair_wait_expired=1)
+            if size > limit:
+                with self._lock, self._connect() as conn:
+                    conn.execute("begin immediate")
+                    if not _still_due(conn, episode_id, now):
+                        return None
+                    size = conn.execute(_REPAIR_SIZE, (episode_id,)).fetchone()[0]
+                    if size <= limit:
+                        return None
+                    conn.execute("update scene_subject_repair_jobs set state='done',attempts=0,last_attempt_at=?,"
+                                 "result='too_large' where episode_id=?", (now, episode_id))
+                self._count_scene_repair(repair_too_large=1)
+                return {"episode_id": episode_id, "result": "too_large", "moved": 0, "sightings": int(size)}
+            return self._compute_scene_repair(episode_id, snapshot, started, now, queued=True)
         except Exception as error:
-            self._scene_repair_failed(episode_id, getattr(error, "reason", "error"), now=now)
+            if episode_id is not None:
+                self._scene_repair_failed(episode_id, getattr(error, "reason", "error"), now=now)
             raise
 
     def repair_scene_subjects(self, episode_id, *, now=None):
         """Compute the episode's repair on a snapshot, then apply it under the guard."""
         started = time.perf_counter()
         snapshot = self._scene_repair_snapshot(episode_id)
+        return self._compute_scene_repair(episode_id, snapshot, started, now, queued=False)
+
+    def _compute_scene_repair(self, episode_id, snapshot, started, now, *, queued):
         if snapshot is None:
             return {"episode_id": episode_id, "result": "missing", "moved": 0}
         proposals = repair_proposals(snapshot.data)
         plan = finalize_plan(snapshot.data, proposals)
         computed = time.perf_counter()
-        result = self._scene_repair_apply(snapshot, proposals, plan, time.time() if now is None else float(now))
+        result = self._scene_repair_apply(snapshot, proposals, plan, time.time() if now is None else float(now),
+                                          queued=queued)
         result.update(compute_seconds=computed - started, apply_seconds=time.perf_counter() - computed)
         return result
 
@@ -238,44 +274,42 @@ class EventStoreSceneRepairMixin:
 
     @staticmethod
     def _scene_repair_digest(conn, episode_id):
-        """The episode's incident and the guard's digest; ``None`` when the episode is gone."""
         row = conn.execute(REPAIR_GUARD_SQL, {"episode": episode_id}).fetchone()
-        if row[0] is None:
-            return None
-        return row[0], _digest(*row[1:])
+        return None if row[0] is None else (row[0], _digest(row))
 
-    def _scene_repair_snapshot(self, episode_id):
-        with self._connect() as conn:
-            conn.execute("begin")
-            try:
-                guard = self._scene_repair_digest(conn, episode_id)
-                if guard is None:
-                    return None
-                rows = conn.execute("select id,object_id,track_key,camera_id,captured_epoch,event_id,payload_json "
-                                    "from scene_observations where episode_id=? order by captured_epoch,id",
-                                    (episode_id,)).fetchall()
-                locked = [row[0] for row in conn.execute(EPISODE_LOCKED_SQL, (episode_id,))]
-                tracking = [[row[0], row[1]] for row in conn.execute(EPISODE_TRACKING_SQL, (episode_id,))]
-            finally:
-                conn.execute("commit")
-        incident_id, digest = guard
+    def _scene_repair_snapshot(self, episode_id, *, conn=None):
+        if conn is None:
+            with self._connect() as reader:
+                reader.execute("begin")
+                return self._scene_repair_snapshot(episode_id, conn=reader)
+        inputs = self._scene_repair_digest(conn, episode_id)
+        if inputs is None:
+            return None
+        incident_id, digest = inputs
+        rows = conn.execute("select id,object_id,track_key,camera_id,captured_epoch,event_id,payload_json "
+                            "from scene_observations where episode_id=? order by captured_epoch,id", (episode_id,)).fetchall()
+        _, locked, tracking, _, gap_ends = digest
         data = RepairInput(
             sightings=tuple(Sighting(row[0], row[1], row[3], row[4], row[2], row[6]) for row in rows),
             events={row[0]: int(row[5]) for row in rows},
-            locked=frozenset(locked),
-            finished=frozenset(int(event_id) for event_id, state in tracking if state in FINISHED_TRACKING),
+            locked=frozenset(json.loads(locked)),
+            gap_ends=gap_ends,
+            finished=frozenset(int(event_id) for event_id, state in json.loads(tracking) if state in FINISHED_TRACKING),
         )
         return _Snapshot(episode_id, incident_id, digest, data)
 
     # Apply.
 
-    def _scene_repair_apply(self, snapshot, proposals, plan, now):
+    def _scene_repair_apply(self, snapshot, proposals, plan, now, *, queued):
         counts = {}
         events = snapshot.data.events
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
             conn.prepare_without_authorizer()
-            if self._scene_repair_digest(conn, snapshot.episode_id) != (snapshot.incident_id, snapshot.digest):
+            if queued and not _still_due(conn, snapshot.episode_id, now):
+                return {"episode_id": snapshot.episode_id, "result": "deferred", "moved": 0}
+            current = self._scene_repair_digest(conn, snapshot.episode_id)
+            if current != (snapshot.incident_id, snapshot.digest):
                 given_up = self._scene_repair_attempt(conn, snapshot.episode_id, now, "guard")
                 counts.update(repair_guard_retries=1, repair_given_up=int(given_up))
                 result = {"episode_id": snapshot.episode_id, "result": "guard", "moved": 0}
@@ -428,15 +462,15 @@ class EventStoreSceneRepairMixin:
                 return pinned, states
             if round_ == PIN_ROUNDS:
                 raise SceneRepairError("pin_not_settled")
-            for event_id in sorted(new):
-                for outcome in sorted(new[event_id]):
-                    for object_id, explicit in sorted(new[event_id][outcome]):
-                        rows = conn.execute(PIN_DECISIONS_SQL, (event_id, object_id, int(explicit), outcome)).fetchall()
-                        conn.executemany("insert or ignore into scene_retrospective_decisions values(?)",
-                                         [(row[0],) for row in rows])
-                        conn.executemany("insert or ignore into scene_regrouping_pins values(?,?,?)",
-                                         [(row[1], row[2], outcome) for row in rows])
-                        pinned += len(rows)
+            requested = [[event_id, object_id, int(explicit), outcome]
+                         for event_id, outcomes in new.items() for outcome, pairs in outcomes.items()
+                         for object_id, explicit in pairs]
+            rows = conn.execute(PIN_DECISIONS_SQL, (json.dumps(requested),)).fetchone()[0]
+            pinned += conn.execute("insert or ignore into scene_retrospective_decisions "
+                                   "select json_extract(value,'$[0]') from json_each(?)", (rows,)).rowcount
+            conn.execute("insert or ignore into scene_regrouping_pins "
+                         "select json_extract(value,'$[1]'),json_extract(value,'$[2]'),json_extract(value,'$[3]') "
+                         "from json_each(?)", (rows,))
             self._scene_regrouping_pins_present = True
             # The state is kept: marks and superseded outcomes are recomputed.
             states.update(self._scene_refresh_alerts_many(conn, sorted(new)))

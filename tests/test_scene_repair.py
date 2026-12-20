@@ -2,6 +2,7 @@
 
 See docs/engineering/subject-association-gate-and-split.md, "Slice 3 design".
 """
+from dataclasses import replace
 import itertools
 import json
 import random
@@ -67,9 +68,9 @@ def applied(input_, plan):
     """The sightings after the plan, with fresh ids for new subjects."""
     target = dict(plan.moves)
     named = {name: f"subject-{index}" for index, (name, _) in enumerate(plan.new_subjects)}
-    return data([Sighting(s.id, named.get(target.get(s.id), target.get(s.id, s.subject)), s.camera, s.epoch, s.key,
-                          s.payload) for s in input_.sightings],
-                events=dict(input_.events), locked=input_.locked, finished=input_.finished)
+    return replace(input_, sightings=tuple(
+        Sighting(s.id, named.get(target.get(s.id), target.get(s.id, s.subject)), s.camera, s.epoch, s.key, s.payload)
+        for s in input_.sightings))
 
 
 def walker(subject="B", key=RUN + "1", x0=10, start=0.0, stop=3.0, speed=0.0, prefix="t"):
@@ -77,6 +78,62 @@ def walker(subject="B", key=RUN + "1", x0=10, start=0.0, stop=3.0, speed=0.0, pr
 
 
 # Rules 1 to 4.
+
+@pytest.mark.parametrize("barrier", ["sighting", "episode", "incoming", "job"])
+def test_repair_recording_barriers_survive_repair_and_replay(tmp_path, barrier):
+    store = EventStore(tmp_path)
+    event = add(store, [obs(5.8, "recorded:R", 10)])
+    gap = {"start_epoch": BASE + 5.85, "end_epoch": BASE + 5.95, "reason": "recording_unavailable"}
+    if barrier == "episode":
+        with store._connect() as conn:
+            conn.execute("update scene_episodes set coverage_json=json_set(coverage_json,'$.gaps',json(?))",
+                         (json.dumps([gap]),))
+    if barrier == "job":
+        store.enqueue_scene_tracking(event["id"], BASE, BASE + 45, deferred=True)
+        with store._connect() as conn:
+            conn.execute("update scene_analysis_jobs set coverage_gaps_json=?", (json.dumps([gap]),))
+    stamp = {"association_after_epoch": gap["end_epoch"]} if barrier == "sighting" else {}
+    samples = run(event, 1, (6, 6.5, 7), lambda t: 10, **stamp)
+    finish(store, event, samples, coverage_gaps=[gap] if barrier == "incoming" else [])
+    before = query(store, "select id,object_id from scene_observations order by id")
+    assert len({subject for _, subject in before}) == 2
+    [result] = repair_all(store)
+    assert result["result"] == "done" and result["moved"] == 0
+    finish(store, event, samples)
+    assert query(store, "select id,object_id from scene_observations order by id") == before
+    if barrier in ("episode", "incoming"):
+        assert json.loads(query(store, "select coverage_json from scene_episodes")[0][0])["gaps"] == [gap]
+
+
+@pytest.mark.parametrize("cut", [6.0, 6.5])
+def test_repair_recording_sample_at_or_before_its_own_barrier_is_not_a_witness(cut):
+    samples = track("t", "B", [6, 6.5, 7], lambda t: 10, RUN + "1", association_after_epoch=BASE + cut)
+    assert not repair_plan(data([sight("x", "A", 5.8, "1:recorded:R", 10), *samples])).moves
+
+
+def test_repair_recording_track_does_not_interpolate_between_events():
+    samples = track("t", "B", [5, 6], lambda t: 10, RUN + "1")
+    source = data([sight("x", "A", 5.5, "1:recorded:R", 10), *samples],
+                  events={"x": 1, "t0": 1, "t1": 2}, finished=(1, 2))
+    assert not repair_plan(source).moves
+
+
+def test_repair_recording_barrier_blocks_indirect_moves():
+    samples = track("t", "B", [6, 6.5, 7], lambda t: 10, RUN + "1", association_after_epoch=BASE + 5.95)
+    placed = sight("main", "A", 6.1, "1:recorded:R", 10)
+    for earlier in (sight("refinement", "A", 5.4, "1:recorded:R", 10),
+                    sight("live", "A", 5.4, "", 10, source="live_fast_path")):
+        assert moves(repair_plan(data([earlier, placed, *samples]))) == {"main": "B"}
+    detached = [sight("prior", "A", 5.4, "1:recorded:R", 70), sight("away", "B", 6.1, "1:recorded:R", 70)]
+    assert moves(repair_plan(data([*detached, *samples]))) == {"away": "new:away"}
+
+
+@pytest.mark.parametrize("subject,x", [("A", 10), ("B", 70)])
+def test_repair_recording_gap_blocks_interpolation_and_detachment(subject, x):
+    samples = [sight("t1", "B", 5.5, RUN + "1", 10, source="tracking"),
+               sight("t2", "B", 6, RUN + "1", 10, source="tracking", association_after_epoch=BASE + 5.95)]
+    assert not repair_plan(data([sight("x", subject, 5.95, "1:recorded:R", x), *samples])).moves
+
 
 def test_rule_one_places_a_sighting_on_one_subjects_track():
     plan = repair_plan(data([sight("x", "A", 1.1, "1:recorded:R", 10), *walker()]))
@@ -323,6 +380,18 @@ def test_a_follower_of_another_kind_of_object_stays():
     assert moves(repair_plan(data(cars))) == {"x": "B", "x2": "B", "truck": "B"}
 
 
+def test_an_unrelated_track_cannot_supply_a_followers_label():
+    sightings = [sight("x", "A", 1.1, "1:recorded:R", 10),
+                 sight("main-dog", "A", 1.2, "1:recorded:R", 10, label="dog"),
+                 *walker()]
+    assert moves(repair_plan(data(sightings))) == {"x": "B"}
+    sightings[1] = sight("live-dog", "A", 2.0, "", 10, source="live_fast_path", label="dog")
+    older = track("old", "B", [-21, -20], lambda t: 10, "2:tracking:2:run:1", label="dog")
+    events = {s.id: 1 for s in sightings}
+    events.update({s.id: 2 for s in older})
+    assert moves(repair_plan(data(sightings + older, events=events, finished=(1, 2)))) == {"x": "B"}
+
+
 def test_live_sightings_stay_when_main_sightings_split_or_one_stays():
     stays = [sight("x", "A", 1.1, "1:recorded:R", 10), sight("x2", "A", 9.0, "1:recorded:S", 10),
              sight("l", "A", 2.0, "", 40, source="live_fast_path"), *walker()]
@@ -446,6 +515,12 @@ def test_same_instant_detached_sightings_reach_the_fixed_point_in_one_run(seed):
     plan = repair_plan(input_)
     assert plan.moves
     assert repair_plan(applied(input_, plan)).moves == ()
+
+
+def test_repair_recording_gaps_preserve_fixed_point():
+    for seed in (288, 1773):
+        source = replace(review_scene(seed), gap_ends=(BASE + .65, BASE + 2.25))
+        assert not repair_plan(applied(source, repair_plan(source))).moves
 
 
 def test_path_eight_and_the_repair_share_their_geometry():
@@ -939,6 +1014,16 @@ def test_the_worker_takes_one_job_a_pass_and_refreshes_its_gauges(tmp_path):
     worker.stop()
 
 
+def test_failed_worker_start_can_be_stopped_repeatedly(monkeypatch):
+    import threading
+    worker = SceneRepairWorker(Mock())
+    monkeypatch.setattr(threading.Thread, "start", Mock(side_effect=RuntimeError("no threads")))
+    with pytest.raises(RuntimeError, match="no threads"):
+        worker.start()
+    worker.stop()
+    worker.stop()
+
+
 def test_the_worker_logs_a_failure_and_keeps_running(caplog):
     events = Mock()
     events.repair_pending_scene_subjects.side_effect = RuntimeError("boom")
@@ -1072,6 +1157,73 @@ def joined_yard(store):
     return yard
 
 
+def test_demand_renewed_during_repair_waits_without_using_an_attempt(tmp_path, monkeypatch):
+    store, event = refinement(tmp_path)
+    finish(store, event, tracks(event))
+    store.enqueue_scene_tracking(event["id"], BASE, BASE + 45, deferred=True)
+    now = time.time() + 1
+    with store._connect() as conn:
+        conn.execute("update scene_analysis_jobs set state='running',admission='demand',lease_expires=?,"
+                     "requested_until=?,request_end_epoch=end_epoch", (now - 1, now - 1))
+
+    def renew():
+        with store._connect() as conn:
+            conn.execute("update scene_analysis_jobs set requested_until=?", (now + 60,))
+
+    between(monkeypatch, renew)
+    store.repair_pending_scene_subjects(now=now)
+    [row] = job(store)
+    assert row["state"] == "queued" and row["attempts"] == 0
+    assert repair_all(store, now=now + 61)[0]["moved"] == 2
+
+
+@pytest.mark.parametrize("source", ["episode", "job"])
+def test_repair_recording_gap_invalidates_a_pending_plan(tmp_path, monkeypatch, source):
+    store, event = refinement(tmp_path)
+    finish(store, event, tracks(event))
+    if source == "job":
+        store.enqueue_scene_tracking(event["id"], BASE, BASE + 45, deferred=True)
+
+    def write():
+        gaps = json.dumps([{"start_epoch": BASE + .1, "end_epoch": BASE + .2}])
+        with store._connect() as conn:
+            if source == "episode":
+                conn.execute("update scene_episodes set coverage_json=json_set(coverage_json,'$.gaps',json(?))", (gaps,))
+            else:
+                conn.execute("update scene_analysis_jobs set coverage_gaps_json=?", (gaps,))
+
+    between(monkeypatch, write)
+    [result] = repair_all(store)
+    assert result["result"] == "guard" and result["moved"] == 0
+
+
+def test_guard_detects_a_change_to_only_the_sightings_event(tmp_path):
+    store, event = refinement(tmp_path)
+    finish(store, event, tracks(event))
+    other = add(store, [obs(2.0, "recorded:Y", 40)])
+    with store._connect() as conn:
+        episode = conn.execute("select episode_id from scene_observations where event_id=?", (event["id"],)).fetchone()[0]
+        before = store._scene_repair_digest(conn, episode)
+        conn.execute("update scene_observations set event_id=? where event_id=?", (other["id"], event["id"]))
+        assert store._scene_repair_digest(conn, episode) != before
+
+
+def test_alert_trigger_upgrade_is_durable_and_does_not_change_schema_on_restart(tmp_path):
+    store, event = refinement(tmp_path)
+    with store._connect() as conn:
+        conn.execute("drop trigger scene_alert_observation_moved")
+        conn.execute("create trigger scene_alert_observation_moved after update on scene_observations "
+                     "begin delete from scene_alert_state where event_id=old.event_id; end")
+    upgraded = EventStore(tmp_path)
+    version = query(upgraded, "pragma schema_version")
+    reopened = EventStore(tmp_path)
+    assert query(reopened, "pragma schema_version") == version
+    with reopened._connect() as conn:
+        conn.execute("delete from scene_alert_dirty_events")
+        conn.execute("update scene_observations set captured_epoch=captured_epoch+1")
+    assert query(reopened, "select event_id from scene_alert_dirty_events") == [(event["id"],)]
+
+
 def test_activity_in_another_episode_of_the_incident_does_not_fail_the_guard(tmp_path, monkeypatch):
     store, event = refinement(tmp_path)
     finish(store, event, tracks(event))
@@ -1124,7 +1276,7 @@ def test_eight_failures_give_up_the_job_survives_a_restart_and_a_new_trigger_re_
     store, event = refinement(tmp_path)
     finish(store, event, tracks(event))
     real = scene_repair._digest
-    monkeypatch.setattr(scene_repair, "_digest", lambda *args: str(random.random()))
+    monkeypatch.setattr(scene_repair, "_digest", lambda row: (str(random.random()), *real(row)[1:]))
     now = time.time() + 1
     for attempt in range(REPAIR_MAX_ATTEMPTS):
         [result] = repair_all(store, now=now)
@@ -1573,6 +1725,54 @@ def test_the_apply_runs_as_many_statements_for_many_events_as_for_few(tmp_path):
     assert held[2] == held[8] <= 45, held
 
 
+def test_pinning_many_outcomes_does_not_add_statements_under_the_writer(tmp_path):
+    held = {}
+    for count in (1, 100):
+        store, event = superseded_legacy(tmp_path / str(count))
+        with store._connect() as conn:
+            observation = conn.execute("select observation_id from scene_observation_decisions "
+                                       "where source='legacy'").fetchone()[0]
+            for index in range(1, count):
+                store._scene_record_decision(conn, observation, {
+                    "incident_eligible": True, "zones": [str(index)], "label": "person"}, legacy=True)
+        statements = held_statements(store)
+        [result] = repair_all(store)
+        assert result["moved"] == 2 and result["applications"] == 1
+        assert result["pinned"] == count
+        held[count] = len(statements)
+        assert len(query(store, "select * from scene_regrouping_pins")) == count
+        assert not allowed(store, event)
+    assert held[1] == held[100], held
+
+
+def test_pin_lookup_does_not_rescan_the_same_event_per_outcome(tmp_path):
+    from survng.app.event_store.scene_repair import PIN_DECISIONS_SQL
+
+    store, event = superseded_legacy(tmp_path)
+    work = {}
+    with store._connect() as conn:
+        observation, subject = conn.execute(
+            "select o.id,o.object_id from scene_observations o join scene_observation_decisions d "
+            "on d.observation_id=o.id where d.source='legacy'").fetchone()
+        requested = []
+        for count in (30, 300):
+            for index in range(len(requested), count):
+                store._scene_record_decision(conn, observation, {
+                    "incident_eligible": True, "zones": [str(index)], "label": "person"}, legacy=True)
+                outcome = scenes._json({"eligible": True, "zones": [str(index)], "reasons": []})
+                requested.append([event["id"], subject, 0, outcome])
+            ticks = []
+            conn.set_progress_handler(lambda: ticks.append(1), 100)
+            try:
+                rows = conn.execute(PIN_DECISIONS_SQL, (json.dumps(requested),)).fetchone()[0]
+            finally:
+                conn.set_progress_handler(None, 0)
+            assert len(json.loads(rows)) == count
+            work[count] = len(ticks)
+    # A tenfold input increase would cost about 100x with a nested scan.
+    assert 0 < work[300] < work[30] * 20, work
+
+
 def test_the_repairs_statements_use_indexes(tmp_path):
     from survng.app.event_store import scene_repair
     store = EventStore(tmp_path)
@@ -1589,7 +1789,7 @@ def test_the_repairs_statements_use_indexes(tmp_path):
         (scenes.LIVE_SUPERSEDED_EVENTS_SQL, {"events": "[1]"}, "scene_observation_event_time"),
         (scenes.REBUILD_ALERT_ENTRIES_SQL, {"events": "[1]"}, "scene_observation_event_time"),
         (scenes.KEY_SUBJECTS_SQL, ("e", '["k"]'), "scene_observation_episode"),
-        (scene_repair.PIN_DECISIONS_SQL, (1, "o", 1, "x"), "scene_observation_event_time"),
+        (scene_repair.PIN_DECISIONS_SQL, ('[[1,"o",1,"x"]]',), "scene_observation_event_time"),
         ("select 1 from scene_regrouping_pins where observation_id=? and source=? and outcome=json_remove(?,'$.label')",
          ("o", "legacy", "{}"), "PRIMARY KEY"),
     ]

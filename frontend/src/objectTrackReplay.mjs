@@ -265,7 +265,12 @@ export function replayModeAvailability(tracking, depthConfigured, analysis = nul
   const tracks = tracksControlState(tracking, analysis, cameraId);
   return {
     clean: { enabled: true, reason: "" },
-    tracks: { enabled: tracks.enabled, reason: tracks.stored ? "" : tracks.running ? "Tracking this recording" : tracks.startable ? "Track the objects in this recording" : "No stored tracks for this recording" },
+    tracks: {
+      enabled: tracks.enabled,
+      reason: tracks.stored && tracks.startable ? "Show stored tracks and resume tracking"
+        : tracks.stored ? "" : tracks.running ? "Tracking this recording"
+          : tracks.startable ? "Track the objects in this recording" : "No stored tracks for this recording",
+    },
     ai: { enabled: true, reason: "" },
     depth: { enabled: Boolean(depthConfigured), reason: depthConfigured ? "" : "Enable depth estimation in Intelligence settings" },
   };

@@ -102,8 +102,11 @@ export function createIncidentAnalysisViewer({ incidentId, fetch, request, onCha
         const data = await response.json();
         if (disposed || mine !== generation) return null;
         lastAdmissionAt = now();
-        terminal = !data.enabled || TERMINAL.has(data.status);
+        wasWorking = ACTIVE.has(data.status);
+        terminal = (!wasWorking && !data.enabled) || TERMINAL.has(data.status);
         report(data);
+        // Another viewer may have finished the job between our read and start.
+        if (data.status === "complete" || data.status === "partial") onProgress?.(data);
         nextPollAt = now() + 5000;
         return data;
       } catch (error) {

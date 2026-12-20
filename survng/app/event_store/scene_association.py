@@ -55,6 +55,24 @@ OFF_TRACK = "off_track"
 REFUSALS = (LOCKED, SAME_INSTANT, OFF_TRACK)
 
 
+def association_barrier(item):
+    """The end of the recording gap this evidence was acquired after, if any."""
+    try:
+        return float(item.get("association_after_epoch"))
+    except (TypeError, ValueError):
+        return float("-inf")
+
+
+def recording_gap_ends(gaps):
+    return tuple(sorted({float(gap["end_epoch"]) for gap in gaps
+                         if isinstance(gap, dict) and isinstance(gap.get("end_epoch"), (int, float))}))
+
+
+def recording_span(epoch, gap_ends):
+    """A sample exactly at the gap end is still on the earlier side."""
+    return bisect.bisect_left(gap_ends, epoch)
+
+
 def overlap(a, b):
     try:
         aa, bb = a["box"], b["box"]
@@ -383,6 +401,7 @@ class RepairInput:
     events: Mapping             # observation id -> event id
     locked: frozenset           # subjects with association_locked or a label_override
     finished: frozenset         # events whose tracking state is in FINISHED_TRACKING
+    gap_ends: tuple = ()        # recording gaps from the episode and its analysis job
 
 
 @dataclass(frozen=True)
@@ -442,12 +461,29 @@ class _Index:
             self.frames.setdefault(sighting.camera, ([], []))
             self.frames[sighting.camera][0].append(sighting.epoch)
             self.frames[sighting.camera][1].append(sighting)
+        # A single sample can be the only surviving record of a boundary.
+        # Apply it to indirect moves too, even if neither follower carries it.
+        cuts = {camera: set(data.gap_ends) for camera in self.frames}
+        invalid = set()
+        for s in self.order:
+            if "association_after_epoch" in s.payload:
+                end = association_barrier(s.payload)
+                if end >= s.epoch:
+                    # A stale stamp (e.g. a rewound cursor) cannot witness
+                    # either side of the boundary, even at the exact cut.
+                    invalid.add(s.id)
+                elif math.isfinite(end):
+                    cuts[s.camera].add(end)
+        ends = {camera: sorted(values) for camera, values in cuts.items()}
+        self.span = {s.id: (s.camera, recording_span(s.epoch, ends[s.camera])) for s in self.order}
+        for observation_id in invalid:
+            self.span[observation_id] = (None, observation_id)
         groups = {}
         for sighting in self.order:
             if tracked(sighting.key) and data.events.get(sighting.id) in data.finished:
-                groups.setdefault((sighting.camera, sighting.key), []).append(sighting)
+                groups.setdefault((sighting.camera, sighting.key, data.events[sighting.id]), []).append(sighting)
         self.tracks = [_Track(camera, key, samples)
-                       for (camera, key), samples in sorted(groups.items()) if len(samples) >= 2]
+                       for (camera, key, _), samples in sorted(groups.items()) if len(samples) >= 2]
         # Tracks by camera and whole second, for every second a sighting
         # could be judged against them in.
         self.buckets = {}
@@ -524,7 +560,7 @@ def _on_track(index, sighting, track, cache):
         # detection in that frame is another object.
         if tracking_pass(sighting.key, item):
             return False
-        if not all(place(item, sample.payload) for sample in same):
+        if not all(index.span[sighting.id] == index.span[sample.id] and place(item, sample.payload) for sample in same):
             return False
         return not _rival(index, track, same[0], cache)
     before = track.samples[start - 1] if start > 0 else None
@@ -542,10 +578,11 @@ def _on_track(index, sighting, track, cache):
         expected, frames = edge.payload, (edge,)
     if expected is None or not place(item, expected):
         return False
-    return not any(_rival(index, track, sample, cache) for sample in frames)
+    return all(index.span[sighting.id] == index.span[sample.id] and not _rival(index, track, sample, cache)
+               for sample in frames)
 
 
-def _off_track(sighting, track):
+def _off_track(index, sighting, track):
     """Whether ``sighting`` breaks I1 or I2 against ``track``."""
     if sighting.camera != track.camera:
         return False
@@ -553,10 +590,13 @@ def _off_track(sighting, track):
     for sample in track.samples[start:]:
         if sample.epoch > sighting.epoch + SAME_INSTANT_SECONDS:
             break
-        if _same_instant_pair(sighting, sample):
+        if index.span[sighting.id] == index.span[sample.id] and _same_instant_pair(sighting, sample):
             return True
     found = next(_off_tracks([sighting], {(track.camera, track.key): (track.samples, track.times)}), None)
-    return found is not None
+    if found is None:
+        return False
+    _, _, before, after, _ = found
+    return index.span[before.id] == index.span[sighting.id] == index.span[after.id]
 
 
 def repair_proposals(data):
@@ -582,7 +622,7 @@ def repair_proposals(data):
     by_key = {}
     for sighting in index.order:
         if sighting.key and not tracked(sighting.key):
-            by_key.setdefault((sighting.camera, sighting.key), []).append(sighting)
+            by_key.setdefault((index.span[sighting.id], sighting.key), []).append(sighting)
     for seen in by_key.values():
         run = [seen[0]]
         for previous, sighting in zip(seen, seen[1:]):
@@ -614,13 +654,15 @@ def repair_proposals(data):
             others = [track for member in runs.get(sighting.id, ()) if member.id != sighting.id
                       for track in on.get(member.id, ())]
             target = one_subject(others) if others else None
-            if target is not None and any(track.subject == target and _off_track(sighting, track)
+            if target is not None and not any(kin(sighting.payload.get("label"), track.label) for track in others):
+                target = None
+            if target is not None and any(track.subject == target and _off_track(index, sighting, track)
                                           for track in index.near_tracks(sighting)):
                 target = None
             rule = FOLLOW if target is not None else None
             if target is None:
                 unplaced += 1
-        if target is None and any(track.subject == sighting.subject and _off_track(sighting, track)
+        if target is None and any(track.subject == sighting.subject and _off_track(index, sighting, track)
                                   for track in index.near_tracks(sighting)):
             detached.append(sighting)
             continue
@@ -637,15 +679,15 @@ def repair_proposals(data):
             continue
         main = [s for s in seen if index.is_main(s)]
         keys = {s.key for s in main}
-        if len(keys) == 1 and main and main[0].key:
-            key_subjects.setdefault((main[0].camera, main[0].key), []).append(subject)
+        if len(keys) == 1 and main and main[0].key and len({index.span[s.id] for s in main}) == 1:
+            key_subjects.setdefault((index.span[main[0].id], main[0].key), []).append(subject)
     groups, members, new_labels = {}, {}, {}
     for sighting in detached:
         label = sighting.payload.get("label")
         chosen = None
         if sighting.key:
             fits = []
-            for subject in key_subjects.get((sighting.camera, sighting.key), ()):
+            for subject in key_subjects.get((index.span[sighting.id], sighting.key), ()):
                 if subject == sighting.subject:
                     continue
                 seen = index.by_subject[subject]
@@ -658,7 +700,7 @@ def repair_proposals(data):
                 chosen = fits[0]
                 members.setdefault(chosen, []).append(sighting)
         if chosen is None:
-            group = (sighting.subject, sighting.key) if sighting.key else (sighting.subject, "", sighting.id)
+            group = (sighting.subject, sighting.key, index.span[sighting.id] if sighting.key else sighting.id)
             # A key that boxed two objects in one frame: the later one gets a
             # subject of its own, here and above. Together the same-instant
             # check would drop both, and a second run, with other subjects
@@ -699,18 +741,16 @@ def finalize_plan(data, proposals, frozen_events=frozenset()):
                 found[subject] = next(iter(targets))
         return found
 
-    # A follower goes along only with a target that has a track of its label,
-    # or of a kin one: path 8 never sent a live sighting of another kind of
-    # object along with a track.
-    labels = {}
-    for track in index.tracks:
-        if track.subject is not None:
-            labels.setdefault(track.subject, set()).add(track.label)
-
-    def followers(subject, target):
-        kinds = labels.get(target, ())
-        return [s for s in index.by_subject[subject] if not index.is_main(s)
-                and any(kin(label, s.payload.get("label")) for label in kinds)]
+    # Only the tracks supporting this move count. An unrelated run of
+    # the same target cannot vouch for a different label or recording span.
+    def followers(subject):
+        seen = index.by_subject[subject]
+        labels = {}
+        for s in seen:
+            if proposals.rules.get(s.id) in (PLACE, FOLLOW):
+                labels.setdefault(index.span[s.id], set()).add(s.payload.get("label"))
+        return [s for s in seen if not index.is_main(s)
+                and any(kin(label, s.payload.get("label")) for label in labels.get(index.span[s.id], ()))]
 
     # Fixed by the proposals: every sighting that may move into each target.
     potential = follow_sources(raw)
@@ -718,7 +758,7 @@ def finalize_plan(data, proposals, frozen_events=frozenset()):
     for observation_id, target in raw.items():
         incoming.setdefault(target, set()).add(observation_id)
     for subject, target in potential.items():
-        incoming.setdefault(target, set()).update(s.id for s in followers(subject, target))
+        incoming.setdefault(target, set()).update(s.id for s in followers(subject))
 
     def meets_incoming(sighting, target):
         members = incoming.get(target, ())
@@ -734,18 +774,18 @@ def finalize_plan(data, proposals, frozen_events=frozenset()):
 
     dropped = {o for o, target in raw.items() if meets_incoming(index.by_id[o], target)}
     blocked = {subject for subject, target in potential.items()
-               if any(meets_incoming(s, target) for s in followers(subject, target))}
+               if any(meets_incoming(s, target) for s in followers(subject))}
     while True:
         main = {o: target for o, target in raw.items() if o not in dropped and events.get(o) not in frozen}
         sources = {subject: target for subject, target in follow_sources(main).items() if subject not in blocked}
-        follow = {s.id: target for subject, target in sources.items() for s in followers(subject, target)
+        follow = {s.id: target for subject, target in sources.items() for s in followers(subject)
                   if events.get(s.id) not in frozen}
         moving = {**main, **follow}
         new_dropped = {o for o, target in main.items() if meets_stayer(index.by_id[o], target, moving)}
         # A follower that meets a sighting staying in its target holds back
         # all of its source's followers, frozen ones included.
         new_blocked = {subject for subject, target in sources.items()
-                       if any(meets_stayer(s, target, moving) for s in followers(subject, target))}
+                       if any(meets_stayer(s, target, moving) for s in followers(subject))}
         if not new_dropped and not new_blocked:
             break
         dropped |= new_dropped

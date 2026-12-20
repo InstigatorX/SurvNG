@@ -111,25 +111,34 @@ class Scene:
     def absorb(self, event):
         with self.store._lock, self.store._connect() as conn:
             conn.execute("begin immediate")
-            return self.store._scene_absorb_explained_subjects(conn, self.episode, event["id"])
+            return self.store._scene_absorb_explained_subjects(conn, self.episode, event["id"], ())
 
     def members(self, subject):
         return [row[0] for row in query(self.store, "select id from scene_observations where object_id=?", (subject,))]
 
 
-@pytest.mark.parametrize("earlier_end, joined", [(7.9, False), (9.3, True)])
-def test_a_track_keeps_its_nearest_sample_before_the_window(tmp_path, earlier_end, joined):
-    # The second event's window starts 2 s before its track (at 8 s). The
-    # subject's earlier track ends before or inside it; the refinement
-    # sightings at 9.75 and 9.85 s lie 0.15 to 0.25 s before the second
-    # track's first sample. Bracketed by a sample 1.85 s earlier they are not
-    # on the track; read without that sample they would fit its start.
+@pytest.mark.parametrize("earlier_end", [7.9, 9.3])
+def test_an_earlier_event_cannot_extend_the_finishing_track(tmp_path, earlier_end):
+    # Both sightings are just before the start of this event's track. An
+    # earlier run of the same subject cannot turn them into interpolations.
     scene = Scene(tmp_path)
     scene.track("T", scene.first, [*steps(0.0, 7.5, 0.5), earlier_end])
     scene.track("T", scene.second, steps(10.0, 14.0, 0.5))
     scene.put("C", scene.second, (9.75, 9.85), "recorded:C")
-    assert scene.absorb(scene.second) is joined
-    assert (scene.members("C") == []) is joined
+    assert scene.absorb(scene.second)
+    assert not scene.members("C")
+
+
+@pytest.mark.parametrize("rival", [7.995, 8.0, None])
+def test_no_interpolation_between_events_at_the_window_edge(tmp_path, rival):
+    scene = Scene(tmp_path)
+    scene.track("T", scene.first, (8,))
+    scene.track("T", scene.second, (10, 10.5))
+    scene.put("C", scene.second, (9,), "recorded:C")
+    if rival is not None:
+        scene.put("R", scene.first, (rival,), "tracking:1:run:2")
+    assert not scene.absorb(scene.second)
+    assert len(scene.members("C")) == 1
 
 
 def test_a_subject_seen_outside_the_window_is_left_to_the_repair(tmp_path):
@@ -150,13 +159,11 @@ def test_a_subject_seen_outside_the_window_is_left_to_the_repair(tmp_path):
     assert result["moved"] == 2 and scene.members("C") == []
 
 
-def test_a_track_is_labelled_by_its_first_sample_outside_the_window(tmp_path):
-    # As before the bound: the label path 8 compares with is the track's
-    # first sample's, here a car seen long before, later boxed as a truck.
+def test_a_track_is_labelled_by_its_first_sample_in_the_finishing_event(tmp_path):
     scene = Scene(tmp_path)
     scene.track("T", scene.first, steps(-30.0, -29.0, 0.5), label="car")
     scene.track("T", scene.second, steps(10.0, 14.0, 0.5), label="truck")
     scene.put("C", scene.second, (11.25, 11.75), "recorded:C", label="car")
     scene.put("D", scene.second, (12.25, 12.75), "recorded:D", label="truck")
     assert scene.absorb(scene.second) is True
-    assert scene.members("C") == [] and len(scene.members("D")) == 2
+    assert len(scene.members("C")) == 2 and scene.members("D") == []

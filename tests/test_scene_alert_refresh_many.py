@@ -9,7 +9,25 @@ import sqlite3
 import pytest
 
 from survng.app.event_store import EventStore, scenes
-from survng.app.event_store.scenes import LIVE_SUPERSEDED_SQL, _json
+from survng.app.event_store.scene_alert_policy import notifying_subjects, visible_decision
+from survng.app.event_store.scenes import _json
+
+# The fixtures below have equal display confidence. Match the defined
+# tie break independently of the batching query.
+LIVE_SUPERSEDED_SQL = """
+    select object_id,payload_json,observation_id from (
+        select o.object_id,d.payload_json,o.id observation_id,o.captured_epoch,
+               json_remove(d.payload_json,'$.label') outcome,
+               row_number() over (partition by o.object_id,json_remove(d.payload_json,'$.label')
+                                  order by o.captured_epoch desc,o.id,d.id) latest
+        from scene_observations o join scene_observation_decisions d on d.observation_id=o.id
+        where o.event_id=? and d.source!='explicit'
+        and d.id not in (select decision_id from scene_retrospective_decisions)
+        and o.object_id in (
+            select x.object_id from scene_observations x join scene_observation_decisions a on a.observation_id=x.id
+            where x.event_id=? and a.source='explicit' group by x.object_id
+            having min(a.id in (select decision_id from scene_retrospective_decisions))=1))
+    where latest=1 order by object_id,captured_epoch,outcome"""
 
 REFERENCE_REBUILD_SQL = """
     insert into scene_alert_entries
@@ -212,3 +230,36 @@ def test_the_outcomes_read_back_are_text(tmp_path, store):
     [superseded] = json.loads(conn.execute(scenes.LIVE_SUPERSEDED_EVENTS_SQL, events).fetchone()[0])
     assert live == [1, "s", 0, outcome]
     assert superseded[-1] == outcome and isinstance(superseded[-1], str)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("hidden_time, retrospective, expected", [
+    (100, False, "visible"), (100.001, False, "hidden"), (100, True, "hidden"),
+])
+def test_superseded_visibility_uses_only_the_newest_live_instant(tmp_path, reverse, hidden_time, retrospective, expected):
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.execute("insert into scene_incidents(id,state,revision,start_epoch,end_epoch) values('i','complete',1,0,200)")
+        conn.execute("insert into scene_episodes(id,incident_id,camera_id,start_epoch,end_epoch,last_activity_epoch,"
+                     "coverage_json) values('p','i','cam',0,200,100,'{}')")
+        conn.execute("insert into scene_objects(id,episode_id) values('s','p')")
+        for event_id in (1, 2):
+            conn.execute("insert into events(id,camera_id,kind,created_at,objects_json) "
+                         "values(?,'cam','motion','2027-01-01T00:00:00+00:00','[]')", (event_id,))
+        rows = [("hidden", 1, hidden_time, False), ("visible", 1, 100, True), ("other", 2, 101, True)]
+        for obs, event_id, epoch, visible in reversed(rows) if reverse else rows:
+            conn.execute("insert into scene_observations(id,event_id,episode_id,object_id,camera_id,captured_epoch,"
+                         "track_key,payload_json,snapshot_path,recording_path) values(?,?,'p','s','cam',?,'',?,'','')",
+                         (obs, event_id, epoch, _json({"confidence_eligible": visible})))
+            store._scene_record_decision(conn, obs, {"label": "person", "incident_eligible": True},
+                                         legacy=True, retrospective=retrospective and visible and event_id == 1)
+            store._scene_record_decision(conn, obs, {"label": "person", "alert_eligible": True}, retrospective=True)
+        if reverse:
+            conn.execute("analyze")
+        store._scene_refresh_alerts(conn, 1)
+        states = store._scene_refresh_alerts_many(conn, [2, 1])
+        assert not states[1].changed
+        assert states[2].decision["live_superseded_objects"][0]["observation_id"] == "other"
+        decision = states[1].decision
+        assert decision["live_superseded_objects"][0]["observation_id"] == expected
+        assert bool(notifying_subjects(visible_decision(decision, {"visible"}))) == (expected == "visible")
