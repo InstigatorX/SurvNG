@@ -117,6 +117,57 @@ class Scene:
         return [row[0] for row in query(self.store, "select id from scene_observations where object_id=?", (subject,))]
 
 
+@pytest.mark.parametrize("change", ["none", "gap", "correction", "payload", "outside", "rival", "pending", "lease"])
+def test_finishing_plan_rechecks_current_evidence_and_ownership(tmp_path, monkeypatch, change):
+    scene = Scene(tmp_path)
+    scene.track("T", scene.first, steps(0.0, 4.0, 0.5))
+    scene.put("C", scene.second, (1.25, 1.75), "recorded:C")
+    store = scene.store
+    event_id = scene.first["id"]
+    store.enqueue_scene_tracking(event_id, BASE, BASE + 4)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=BASE + 4)
+    assert job["episode_id"] == scene.episode
+    calls = []
+    propose = store._explained_proposals
+    prefetch = store._prefetch_tracking_pages
+
+    def plan(window, gaps, decoded):
+        calls.append((gaps, len(decoded)))
+        return propose(window, gaps, decoded)
+
+    def edit_during_analysis(conn, event, tracking):
+        prefetch(conn, event, tracking)
+        assert not conn.in_transaction and not conn._writer_lock_held
+        assert bool(conn.explained_plan.proposals) == (change != "pending")
+        if change == "outside":
+            scene.put("C", scene.second, (200.0,), "recorded:C")
+        if change == "rival":
+            scene.track("R", scene.first, steps(0.0, 4.0, 0.5))
+        with store._lock, store._connect() as writer:
+            if change == "gap":
+                writer.execute("update scene_analysis_jobs set coverage_gaps_json=?",
+                               (json.dumps([{"start_epoch": BASE + 1.0, "end_epoch": BASE + 1.2}]),))
+            if change == "correction":
+                writer.execute("update scene_objects set association_locked=1 where id='C'")
+            if change == "payload":
+                writer.execute("update scene_observations set payload_json=json_set(payload_json,'$.label','car') "
+                               "where object_id='C'")
+            if change == "lease":
+                writer.execute("update scene_analysis_jobs set lease_owner='replacement'")
+
+    monkeypatch.setattr(store, "_explained_proposals", plan)
+    monkeypatch.setattr(store, "_prefetch_tracking_pages", edit_during_analysis)
+    incoming = [obs(3.75, "tracking:9:other:1", 80, source="tracking")] if change == "pending" else []
+    finish(store, scene.first, incoming, scene_analysis_job={"episode_id": scene.episode, "lease_owner": "worker"},
+           scene_cursor_epoch=BASE + 4, completion_reason="tracking_window_complete")
+    assert bool(scene.members("C")) == (change not in {"none", "pending"})
+    assert len(calls) == (2 if change in {"gap", "correction", "payload", "rival"} else 1)
+    if change == "pending":
+        assert calls[0][1] > 0
+    if change == "lease":
+        assert query(store, "select lease_owner from scene_analysis_jobs") == [("replacement",)]
+
+
 @pytest.mark.parametrize("earlier_end", [7.9, 9.3])
 def test_an_earlier_event_cannot_extend_the_finishing_track(tmp_path, earlier_end):
     # Both sightings are just before the start of this event's track. An
