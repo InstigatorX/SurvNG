@@ -148,12 +148,11 @@ note_step_failure() {
 run_step() {
   local label="$1"
   shift
-  local rc=0
   set +e
   ( set -e; "$@" )
-  rc=$?
+  LAST_STEP_STATUS=$?
   set -e
-  if [[ "$rc" -ne 0 ]]; then
+  if [[ "$LAST_STEP_STATUS" -ne 0 ]]; then
     note_step_failure "$label"
   fi
 }
@@ -299,12 +298,33 @@ sha256_of() {
   sha256sum "$1" | awk '{print $1}'
 }
 
-require_openvino_ir() {
-  local xml="$1"
-  if ! grep -q '<net ' "$xml"; then
-    err "Downloaded model is not a valid OpenVINO IR: $xml"
-    exit 1
-  fi
+# A failed download from an older installer can leave both files in place.
+# Check XML structure and declared weight ranges without requiring OpenVINO.
+valid_person_reid() {
+  local xml="$1" bin="${1%.xml}.bin"
+  [[ -f "$xml" && -s "$xml" && -f "$bin" && -s "$bin" ]] || return 1
+  "$PYTHON_BIN" - "$xml" "$bin" <<'PY'
+import sys
+from pathlib import Path
+from xml.etree import ElementTree
+
+try:
+    net = ElementTree.parse(sys.argv[1]).getroot()
+    length = Path(sys.argv[2]).stat().st_size
+    if net.tag != "net":
+        raise SystemExit(1)
+    has_weights = False
+    for data in net.findall(".//*[@offset][@size]"):
+        offset, size = int(data.attrib["offset"]), int(data.attrib["size"])
+        if offset < 0 or size < 0 or offset + size > length:
+            raise SystemExit(1)
+        if size > 0:
+            has_weights = True
+    if not has_weights:
+        raise SystemExit(1)
+except (OSError, ElementTree.ParseError, ValueError):
+    raise SystemExit(1)
+PY
 }
 
 # Host-native and container runs must not share venvs: shebangs and symlinks
@@ -561,16 +581,41 @@ install_person_reid() {
   local model_dir="$MODELS_DIR/person_reid_model"
   local xml="$model_dir/${PERSON_NAME}.xml"
   local bin="$model_dir/${PERSON_NAME}.bin"
-  if [[ -f "$xml" && -f "$bin" && "$FORCE" -eq 0 ]]; then
+  pick_python
+  if [[ "$FORCE" -eq 0 ]] && valid_person_reid "$xml"; then
     log "Person ReID already present: $model_dir"
     return
+  fi
+  if [[ -d "$xml" || -d "$bin" ]]; then
+    err "Expected person ReID files, found a directory under $model_dir"
+    return 1
   fi
   need_cmd curl
   log "Downloading person ReID ${PERSON_NAME} (Intel OMZ Apache-2.0)..."
   mkdir -p "$model_dir"
-  download_file "${PERSON_URL}/${PERSON_NAME}.xml" "$xml"
-  download_file "${PERSON_URL}/${PERSON_NAME}.bin" "$bin"
-  require_openvino_ir "$xml"
+  (
+    stage="$(mktemp -d "$model_dir/.install.XXXXXX")"
+    trap 'rm -rf "$stage"' EXIT
+    download_file "${PERSON_URL}/${PERSON_NAME}.xml" "$stage/model.xml"
+    download_file "${PERSON_URL}/${PERSON_NAME}.bin" "$stage/model.bin"
+    if ! valid_person_reid "$stage/model.xml"; then
+      err "Downloaded person ReID model is not a valid OpenVINO IR pair"
+      exit 1
+    fi
+    # Keep the previous weights until the matching XML is in place too.
+    if [[ -f "$bin" ]]; then
+      cp -p "$bin" "$stage/previous.bin"
+    fi
+    mv -f "$stage/model.bin" "$bin"
+    if ! mv -f "$stage/model.xml" "$xml"; then
+      if [[ -f "$stage/previous.bin" ]]; then
+        mv -f "$stage/previous.bin" "$bin"
+      else
+        rm -f "$bin"
+      fi
+      exit 1
+    fi
+  )
   log "Installed person ReID: $xml"
 }
 
@@ -732,7 +777,11 @@ patch_config() {
   local vehicle_container="" semantic_container="" depth_container=""
   [[ -f "$detector_xml" ]] && detector_container="$(container_path "$detector_xml")"
   [[ -f "$labels" ]] && labels_container="$(container_path "$labels")"
-  [[ -f "$person_xml" ]] && person_container="$(container_path "$person_xml")"
+  # A skipped install can reuse a valid pair. A failed --force must also
+  # leave the operator's existing ReID configuration alone.
+  if [[ "$PERSON_REID_STATUS" -eq 0 ]] && valid_person_reid "$person_xml"; then
+    person_container="$(container_path "$person_xml")"
+  fi
   [[ -f "$vehicle_onnx" ]] && vehicle_container="$(container_path "$vehicle_onnx")"
   if [[ -f "$semantic_dir/semantic_model.json" ]]; then
     semantic_container="$(container_path "$semantic_dir")"
@@ -935,8 +984,10 @@ fi
 if [[ "$DO_DEPTH" -eq 1 ]]; then
   run_step "depth export" install_depth
 fi
+PERSON_REID_STATUS=0
 if [[ "$DO_PERSON_REID" -eq 1 ]]; then
   run_step "person ReID download" install_person_reid
+  PERSON_REID_STATUS=$LAST_STEP_STATUS
 fi
 if [[ "$DO_VEHICLE_REID" -eq 1 ]]; then
   run_step "vehicle ReID download" install_vehicle_reid
