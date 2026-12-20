@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from survng.app.config import CameraConfig, ObjectTrackingConfig
 from survng.app.event_store import EventStore
@@ -866,7 +867,14 @@ def test_unavailable_old_window_is_a_gap_not_analyzed_empty_video(tmp_path):
     store.enqueue_scene_tracking(event['id'],990,999)
     job=store.claim_scene_tracking('gate','gap-worker')
     session=make_session(store)
-    session.catchup_frame_provider=lambda *_args,**_kwargs: []
+    from survng.app.tracking_frames import CameraFrameTimeline
+    recorder = Mock(segment_seconds=300.0)
+    recorder.recording_rows_between.return_value = []
+    timeline = CameraFrameTimeline(
+        camera=session.camera, capture=Mock(), recorder=recorder,
+        stop_event=threading.Event(), sample_fps=lambda: 2.0,
+    )
+    session.catchup_frame_provider = timeline.read_recorded_frames
     run_job(session,job,'gap-worker')
     scene=store.scene_incident(event_id=event['id'])
     assert scene['coverage']['state']=='incomplete'
@@ -967,3 +975,127 @@ def test_tracking_stamps_reid_relinks_only_when_incidents_may_follow_them(tmp_pa
                          and (link["gap_seconds"], link["similarity"]) == (7.0, .9) for link in links)
     assert {link["track_key"].rsplit(":", 1)[0] for link in links} == {
         item["scene_track_key"].rsplit(":", 1)[0] for item in stamped[True]}
+
+
+def test_cold_main_waits_for_long_recording_before_buffered_frames(tmp_path, monkeypatch):
+    from survng.app.tracking_frames import CameraFrameTimeline
+
+    store = EventStore(tmp_path)
+    start = time.time() - 30.0
+    event = create_event(store, start + 3.5)
+    store.enqueue_scene_tracking(event["id"], start, start + 5)
+    job = store.claim_scene_tracking("gate", "cold-worker")
+    session = make_session(store)
+    recorder = Mock(segment_seconds=60.0)
+    file = tmp_path / "segment.mp4"
+    file.touch()
+    requests = []
+
+    def rows(_camera, begin, end, **kwargs):
+        requests.append(begin)
+        if len(requests) <= 2:
+            return []
+        return [{"path": str(file), "start_epoch": start, "end_epoch": start + 6}]
+
+    recorder.recording_rows_between.side_effect = rows
+    timeline = CameraFrameTimeline(
+        camera=session.camera, capture=Mock(), recorder=recorder,
+        stop_event=threading.Event(), sample_fps=lambda: 2.0,
+    )
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    # Main capture warmed only at the trigger. The next read has no
+    # buffered frame either, but the recorder still owns the whole prefix.
+    timeline.remember(frame, start + 3.5)
+
+    def read(*args, **kwargs):
+        batch = timeline.read_recorded_frames(*args, **kwargs)
+        timeline.frames.clear()
+        return batch
+
+    def samples(_path, **kwargs):
+        return [(start + i / 2, frame) for i in range(12) if start + i / 2 >= kwargs["start_epoch"]]
+
+    monkeypatch.setattr("survng.app.tracking_frames.sampled_video_frames", samples)
+    monkeypatch.setattr("survng.app.object_track.session.TRACKING_CATCHUP_RETRY_SECONDS", 0.01)
+    session.catchup_frame_provider = read
+    run_job(session, job, "cold-worker")
+    assert requests[:3] == [start, start, start]
+    assert store.scene_incident(event_id=event["id"])["coverage"]["gaps"] == []
+    assert _saved_tracking(store, event["id"])["frames_processed"] == 10
+
+
+@pytest.mark.parametrize("live_restart", [False, True])
+def test_still_open_main_timeout_keeps_cursor_for_next_claim(tmp_path, monkeypatch, live_restart):
+    from survng.app.tracking_frames import CameraFrameTimeline
+
+    store = EventStore(tmp_path)
+    start = int(time.time()) - 30
+    event = create_event(store, start)
+    store.enqueue_scene_tracking(event["id"], start, start + 5)
+    job = store.claim_scene_tracking("gate", "waiting-worker")
+    session = make_session(store)
+    recorder = Mock(segment_seconds=60.0)
+    recorder.recording_rows_between.return_value = []
+    timeline = CameraFrameTimeline(
+        camera=session.camera, capture=Mock(), recorder=recorder,
+        stop_event=threading.Event(), sample_fps=lambda: 2.0,
+    )
+    if live_restart:
+        timeline.clear("live", captured_at=start + 3)
+    session.catchup_frame_provider = timeline.read_recorded_frames
+    monkeypatch.setattr("survng.app.object_track.session.TRACKING_CATCHUP_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr("survng.app.object_track.session.TRACKING_CATCHUP_SETTLE_SECONDS", 0.03)
+    run_job(session, job, "waiting-worker")
+    with store._connect() as conn:
+        persisted = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert persisted["state"] == "queued"
+        assert persisted["cursor_epoch"] is None
+        assert persisted["analyzed_epoch"] is None
+        assert json.loads(persisted["coverage_gaps_json"]) == []
+        conn.execute("update scene_analysis_jobs set retry_at=0")
+
+    # Once indexed, read the prefix, cross any boundary and finish the job.
+    path = tmp_path / "segment.mp4"
+    path.touch()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": start, "end_epoch": start + 6},
+    ]
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    def samples(_path, **kwargs):
+        return [(start + i / 2, frame) for i in range(12) if start + i / 2 >= kwargs["start_epoch"]]
+
+    monkeypatch.setattr("survng.app.tracking_frames.sampled_video_frames", samples)
+    resumed = make_session(store)
+    resumed.catchup_frame_provider = timeline.read_recorded_frames
+    job = store.claim_scene_tracking("gate", "indexed-worker")
+    run_job(resumed, job, "indexed-worker")
+    with store._connect() as conn:
+        persisted = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert persisted["state"] == "complete"
+        assert persisted["analyzed_epoch"] == start + 4.5
+        assert json.loads(persisted["coverage_gaps_json"]) == []
+    saved = _saved_tracking(store, event["id"])
+    assert datetime.fromisoformat(saved["analyzed_from"]).timestamp() == start
+
+
+def test_new_job_filters_pre_window_samples_before_one_frame_cap(tmp_path):
+    from survng.app.object_track.types import TrackingFrameBatch
+
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1001)
+    job = store.claim_scene_tracking("gate", "overlap-worker")
+    session = make_session(store)
+    session.config.max_catchup_frames_per_tick = 1
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    def read(start, end, fps, width, *, after_epoch):
+        frames = tuple((t, frame) for t in (999.95, 1000.45, 1000.95) if after_epoch < t <= end)
+        return TrackingFrameBatch(frames, frames[-1][0] if frames else start)
+
+    session.catchup_frame_provider = read
+    run_job(session, job, "overlap-worker")
+    saved = _saved_tracking(store, event["id"])
+    assert datetime.fromisoformat(saved["analyzed_from"]).timestamp() == 1000.45
+    assert saved["frames_processed"] == 2
