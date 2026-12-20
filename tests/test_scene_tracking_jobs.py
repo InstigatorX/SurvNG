@@ -315,15 +315,23 @@ def _measured_tracking_payload(job, owner, *, analyzed_through):
     }
 
 
-def test_tracking_extension_attaches_context_inside_the_new_window(tmp_path):
+@pytest.mark.parametrize("finished", [False, True])
+def test_tracking_extension_attaches_context_inside_the_new_window(tmp_path, finished):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     store.enqueue_scene_tracking(event["id"], 1000, 1045)
     job = store.claim_scene_tracking("gate", "worker")
     store.acquire_scene_sample(sample_id="later-context", camera_id="gate", captured_epoch=1070,
                                source="recorded_main", status="complete", observations=[])
-    store.update_object_tracking(event["id"], _measured_tracking_payload(job, "worker", analyzed_through=1044))
+    payload = _measured_tracking_payload(job, "worker", analyzed_through=1044)
+    if finished:
+        payload.update(state="complete", window_end_epoch=1089, scene_cursor_epoch=1089)
+    store.update_object_tracking(event["id"], payload)
     with store._connect() as conn:
+        state = conn.execute("select state from scene_analysis_jobs where episode_id=?", (job["episode_id"],)).fetchone()
+        assert state[0] == ("complete" if finished else "running")
+        cached = conn.execute("select 1 from scene_tracking_context where episode_id=?", (job["episode_id"],)).fetchone()
+        assert bool(cached) == (not finished)
         assert conn.execute("select end_epoch from scene_episodes where id=?",
                             (job["episode_id"],)).fetchone()[0] == 1089
         assert conn.execute("select 1 from acquired_sample_episodes where sample_id='later-context' "

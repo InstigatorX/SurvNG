@@ -668,11 +668,13 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         if checkpoint and len(ids) < 200:
             # The page was exhausted and all missing samples are now linked
             # under the same writer. Limit the cache, never the actual scan.
+            # Extending the window can run this pass again after completion.
             conn.execute(
                 "insert into scene_tracking_context(episode_id,sample_ids) "
-                "select :episode,json_group_array(id) from (select id from acquired_samples "
+                "select :episode,(select json_group_array(id) from (select id from acquired_samples "
                 "where camera_id=:camera and captured_epoch>=:start and captured_epoch<=:end "
-                "order by captured_epoch,id limit 4096) where true "
+                "order by captured_epoch,id limit 4096)) from scene_analysis_jobs "
+                "where episode_id=:episode and state in ('running','queued') "
                 "on conflict(episode_id) do update set sample_ids=excluded.sample_ids "
                 "where sample_ids!=excluded.sample_ids", window,
             )
