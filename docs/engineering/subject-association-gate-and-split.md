@@ -6,7 +6,7 @@ Status:
 
 - Slice 1a (cleared and held parts) and the span cap are merged into v3.0 (#545, squashed into #539, merged as ca75c6a0). [Held part of slice 1a](#held-part-of-slice-1a-implementation-and-replay) and [Span cap and slice 1b](#span-cap-and-slice-1b) record what was built, the replays and the cost.
 - Slice 1b is dropped: after its replay the owner kept demand tracking at 45 s. Its implementation stays on the local branch `claude/subject-association-1b-held` for reference.
-- Revision 3 made slices 2 and 3 implementable: [Slice 2 design](#slice-2-design) and [Slice 3 design](#slice-3-design). Its independent design review found slice 2 buildable after minor fixes and slice 3 not ready. Revision 4 answers every finding; [Changes in revision 4](#changes-in-revision-4) lists them. Slice 2 is built next; a reviewer re-checks the slice 3 parts first.
+- Revision 3 made slices 2 and 3 implementable: [Slice 2 design](#slice-2-design) and [Slice 3 design](#slice-3-design). Its independent design review found slice 2 buildable after minor fixes and slice 3 not ready. Revision 4 answers every finding; [Changes in revision 4](#changes-in-revision-4) lists them. Slice 2 is built (as built: [As built (slice 2)](#as-built-slice-2)). The reviewer's re-check of the slice 3 parts and question 17 are answered in [Changes after the re-review of slice 3](#changes-after-the-re-review-of-slice-3).
 - Open questions 1, 2, 5 to 9 and 11 to 16 are decided (owner, 2026-12-19); see [Open questions for the owner](#open-questions-for-the-owner). Nothing open blocks slice 2 or slice 3.
 - Revision 1 was reviewed independently (sound with changes; 2 blockers, 6 majors); [Changes since revision 1](#changes-since-revision-1) lists the answers. The cleared part was reviewed in code; [Changes after the code review](#changes-after-the-code-review) lists the fixes. [Changes in revision 3](#changes-in-revision-3) and [Changes in revision 4](#changes-in-revision-4) list what the later revisions changed.
 - Code merged since revision 2 that touches this design: the ReID relink commits c2184e42 to a26c2f37 (read-time only, behind `entity_relink_enabled` and `entity_relink_joins_objects`, both off by default) and #542 (read-time anchor choice in `_scene_payload`). [Slice 3 design](#relink-and-find-similar) says where they meet slices 2 and 3.
@@ -380,7 +380,7 @@ Budget and pass conditions. "T08-size batch" means a synthetic episode of about 
 | Side tables on join and move (slice 2) | Inside | No alert rebuild for other events inside projecting transactions: the trigger drops their state and queues them, and the drain rebuilds once per event. At most 5 ms added per T08-size batch, all slice 2 statements together. | Met, at the upper end. `[measured]`: about 4 ms per T08-size batch, of which about 3 ms is the trigger's queue insert ([Cost (slice 2)](#cost-slice-2)). |
 | Alert drain (slice 2) | Inside, its own transaction per incident | One `_scene_refresh_alerts` per queued event. At most 100 ms per drain transaction for the events a T08-size batch queues. | Met. `[measured]`: 10 queued events, median 10 ms, worst 19 ms ([Cost (slice 2)](#cost-slice-2)). |
 | Repair, compute (slice 3) | Outside the lock, one read transaction | One read of the episode's sightings and one pass in Python. Path 8 already does this read inside the lock. At most 150 ms for T08's size, 1 s for an episode of 20,000 sightings. | `[inferred]`: tens of ms for T08's size |
-| Repair, apply (slice 3) | Inside, one short transaction | Guard read, fresh alert baseline per affected event, one update per moved sighting, grouped alias rebuild, embedding remap per affected subject, alert rebuild, pin and notification check per affected event. Under 250 ms for T08's size (77 moves) in its first round; further rounds reported. Compute must not slow `update_object_tracking` by more than 10 % median, 20 % worst. | To be measured with the slice ([Slice 3 design](#cost-slice-3)) |
+| Repair, apply (slice 3) | Inside, one short transaction | Guard read, fresh alert baseline per affected event, one update per moved sighting, grouped alias rebuild, embedding remap per affected subject, alert rebuild, pin and notification check per affected event. Under 250 ms for T08's size (77 moves) with one application of the plan, under 800 ms in the worst case (three test rounds and the final application); under 1 s and 3 s at 20,000 sightings. Compute must not slow `update_object_tracking` by more than 10 % at the median or 20 % at the 95th percentile, in paired interleaved rounds. | To be measured with the slice ([Slice 3 design](#cost-slice-3)) |
 
 In slice 4, path 8 leaves the finishing transaction.
 
@@ -403,7 +403,7 @@ Settled; the full specification is in [Slice 3 design](#slice-3-design).
 - Guard. The compute reads the episode's sightings, their subjects' lock flags, the member events' tracking state and the analysis job's state in one read transaction, and keeps a digest. The apply re-reads them inside its transaction and does nothing unless the digest and the episode's incident are unchanged. Revision 3's incident-revision guard is dropped: in an incident of several episodes it failed whenever another episode was busy. `[review]`
 - One apply. The plan is applied in one transaction. A notification check may roll back to a savepoint and re-apply with some events frozen, still inside that transaction. The revision moves once. The first draft's fallback of one transaction per source subject stays dropped. `[review]` If the measured apply is over budget, the design returns for review.
 - Trigger (blocker 4). One point: the transaction that stores a finished tracking state for an event (`_finish_evidence_commit` with reason `tracking_updated`, `evidence.py` 153 to 162). Replays never take that path. Path 8's condition (2111 to 2115) is true on every replay and is not used.
-- Whole analysis job (question 16). The drain does not take an episode whose scene-analysis job is queued or running. A job's chunks each arm the row, and the repair runs once, after the last.
+- Whole analysis job (questions 16 and 17). The drain does not take an episode whose scene-analysis job has a chunk pending: running with an unexpired lease, or claimable. Each of the job's chunks arms the row, and the repair runs once, after the last. Eager tracking is such a job. After 20 minutes of waiting, the drain takes the episode anyway.
 - Late sightings. A non-tracked main sighting stored into an episode that already has a job row re-arms it, no sooner than 10 s after the last attempt.
 - Attempts (blocker 5). Waiting for a pending analysis job is not an attempt. A failed guard or an exception counts one and backs off (1 s, doubling to 60 s). After 8 the row is given up and counted, until a new trigger re-arms it.
 - Durability. The job row is written in the trigger's transaction and updated in the apply's, or, after an exception, in a separate short transaction. It survives a restart.
@@ -848,7 +848,8 @@ Slice 3 is built after slice 2 is merged. It adds the only automatic caller of m
 - question 8: live sightings follow their subject;
 - question 13: the live-first span-cap gap is accepted;
 - question 15: moves that would let an event notify are dropped;
-- question 16: a scene-analysis job's episode is repaired once, after its last chunk.
+- question 16: a scene-analysis job's episode is repaired once, after its last chunk;
+- question 17: eager tracking runs as an automatic scene-analysis job, so an eager incident is repaired after that job ends, about 45 s after activity stops.
 
 Path 8 stays where it is until slice 4. Line numbers are at c4107176.
 
@@ -883,6 +884,7 @@ About the job table:
 - Revision 2 had an `incident_id` column. It is dropped: an incident merge or an operator split moves the episode, so the incident is read from the episode.
 - A row stays after its apply, as `done`. Its existence says that tracking of the episode has finished, which the late-sighting trigger needs. There is at most one row per tracked episode, and it goes with the episode.
 - `last_attempt_at` rate-limits re-arming ([Trigger](#trigger)).
+- `armed_at` is when the current wait began. It is set when the row becomes `queued` and kept while it stays queued, so re-arming does not move it. The drain's maximum wait counts from it ([Drain and its thread](#drain-and-its-thread)).
 - `result` holds counts or a reason code (`moved=12 new=1 dropped_events=0`, `guard`, `pin_not_settled`, `error`), never raw error text.
 
 `scene_regrouping_pins` records what the pin marked by observation, source and outcome. A decision id hashes the label too (1691), so this is what keeps the mark on a later decision for the same observation with another label ([Eligibility pin](#eligibility-pin)).
@@ -891,7 +893,8 @@ About the job table:
 
 1. Tracking finished, per event. In `_finish_evidence_commit` (`evidence.py` 137), branch `reason == "tracking_updated"` (153 to 162), after the projection passes: if the stored tracking state is in `FINISHED_TRACKING = {"complete", "completed", "interrupted"}` (one constant shared with path 8's test, 2111 to 2115), the event's episode is armed.
    - For an event tracked by a scene-analysis job, every finished chunk reports such a state, so every chunk arms. The drain waits until the job has no chunk pending ([Drain and its thread](#drain-and-its-thread), question 16), so the repair runs once, after the last chunk.
-   - Eager tracking with no job arms per finished event, as the owner decided.
+   - Eager tracking is such a job in production `[code]`. With a job store and tracking enabled, `ObjectTrackingLifecycle` enqueues an automatic scene-analysis job for the incident and resumes it (`object_tracking_lifecycle.py` 161 to 176), with an end at least 45 s after the event. `_checkpoint_scene_tracking` extends that end to 45 s after the episode's latest activity, up to `MAX_SCENE_EPISODE_SECONDS` (900 s) from the job's start (`scene_tracking.py` 318 to 321). So an eager incident is repaired once, after its job ends, about 45 s after activity stops, not after each finished event (question 17).
+   - Without a job store (`scene_job_store` is `None`, as in some tests and tools), tracking runs as a plain session and its finished state carries no `scene_analysis_job`. Nothing is pending for the drain, so the row arms and is repaired after each finished event. This is a fallback; production does not take it.
 2. Late sighting. In `_scene_project`, after the candidate loop: if the projection inserted a sighting on the main clock (`clock_class`) without a tracking key, the episode's existing row is re-armed. That is one primary-key update per such projection, and only for episodes that already have a row.
 
 Arming:
@@ -904,20 +907,22 @@ on conflict(episode_id) do update set
     attempts = case when state='queued' then attempts else 0 end,
     next_attempt_at = case when state='queued' then next_attempt_at
                            else max(:now, coalesce(last_attempt_at, 0) + 10) end,
-    state = 'queued', armed_at = :now;
+    armed_at = case when state='queued' then armed_at else :now end,
+    state = 'queued';
 
 -- late sighting
 update scene_subject_repair_jobs set
     attempts = case when state='queued' then attempts else 0 end,
     next_attempt_at = case when state='queued' then next_attempt_at
                            else max(:now, coalesce(last_attempt_at, 0) + 10) end,
-    state = 'queued', armed_at = :now
+    armed_at = case when state='queued' then armed_at else :now end,
+    state = 'queued'
 where episode_id = :episode;
 ```
 
 Every expression on the right reads the row as it was before the update, as SQLite evaluates assignments. The rules that follow:
 
-- A queued job keeps its backoff.
+- A queued job keeps its backoff and the start of its wait.
 - A done or given-up job starts fresh, but no sooner than 10 s after its last attempt. A busy live episode therefore costs at most one compute every 10 s.
 
 What does not trigger, `[code]`:
@@ -933,8 +938,12 @@ The drain runs on a dedicated thread, `SceneRepairWorker` (new, `survng/app/scen
 ```sql
 select j.episode_id from scene_subject_repair_jobs j
 where j.state='queued' and j.next_attempt_at<=:now
-  and not exists(select 1 from scene_analysis_jobs a
-                 where a.episode_id=j.episode_id and a.state in ('queued','running'))
+  and (j.armed_at <= :now - 1200
+       or not exists(select 1 from scene_analysis_jobs a where a.episode_id=j.episode_id and (
+           (a.state='running' and a.lease_expires>:now)
+           or (a.state in ('queued','running')
+               and (a.admission='automatic'
+                    or (a.requested_until>:now and a.request_end_epoch>a.start_epoch))))))
 order by j.next_attempt_at, j.episode_id limit 1
 ```
 
@@ -945,10 +954,23 @@ Detecting pending chunks (question 16), `[code]`. `scene_analysis_jobs` has one 
 - `_end_scene_tracking` (409 to 422) completes the job when detection is turned off.
 - `enqueue_scene_tracking` (78 to 112) can queue it again.
 
-So "chunks pending" is `state in ('queued','running')`, whatever the lease says:
+A job's state can stay stale, so the state alone does not say that a chunk is pending (re-review, finding 1) `[code]`:
 
-- A queued job waiting for capacity holds the repair back too.
-- `deferred` counts as not pending: work stops until a viewer asks again. If it resumes, its last chunk arms the row again and the repair runs once more after it. Marks from the earlier run stay.
+- A lapsed demand job stays `queued`. `_defer_lapsed_demand` runs only at schema init (64) and when a viewer requests analysis (237), and the claim skips lapsed demand (251 to 253, 271 to 273).
+- A demand job whose worker crashed after its view lapsed stays `running`. Reclaiming an expired lease also needs `requested_until > now` (271 to 273).
+- A failing automatic job is requeued with a backoff of up to 60 s and no cap on attempts (342 to 366).
+
+So a chunk counts as pending when one of two things holds:
+
+- the job is `running` with an unexpired lease;
+- or the claim could take it: `queued`, or `running` with an expired lease, and either automatic, or demand with `requested_until > now` and a window to run. This is the claim's own predicate (271 to 273).
+
+The second branch keeps a crashed automatic job pending, because the claim will reclaim it. Counting only `queued` as claimable would repair in the middle of that job. The rules that follow:
+
+- A queued job waiting for capacity holds the repair back.
+- Lapsed demand work, `queued` or `running`, does not. Nothing runs it until a viewer asks again; it then arms the row again when its last chunk finishes.
+- `deferred` counts as not pending. If the job resumes, its last chunk arms the row again and the repair runs once more after it. Marks from the earlier run stay.
+- Maximum wait: once a job has waited 20 minutes since `armed_at`, the drain takes it even if a chunk still looks pending, and counts `repair_wait_expired`. The analysis window ends at most 900 s after the episode starts, and the wait starts when the first chunk finishes. So 20 minutes covers a whole eager or requested job with 5 minutes of processing lag, and catches an automatic job that fails for ever. If such a job finishes a chunk later, it arms the row again.
 
 Why a thread of its own, and not the projection worker:
 
@@ -958,7 +980,14 @@ Why a thread of its own, and not the projection worker:
 
 The compute is pure Python and competes for the interpreter lock with threads that hold the events lock. After each compute, the worker therefore waits at least as long as the compute took before it takes the next job. The effect on `update_object_tracking` is measured as a pass condition ([Cost (slice 3)](#cost-slice-3)).
 
-The worker also refreshes three gauges at most once a minute: jobs queued, jobs given up, and dirty alert events. They are counts by state from the tables, kept for the status entry. In-memory counters reset at a restart; the table does not.
+The worker also refreshes four gauges at most once a minute, from the tables, for the status entry:
+
+- jobs queued;
+- jobs given up;
+- dirty alert events;
+- the age in seconds of the oldest queued job, measured from `armed_at`.
+
+In-memory counters reset at a restart; the tables do not.
 
 ### Snapshot
 
@@ -988,7 +1017,7 @@ Why not the incident revision. Identity connection and merges put several episod
 The alternatives:
 
 - A trigger-maintained episode counter needs triggers on `scene_observations`, `scene_objects` and `events` writes, all hot paths, to record what the apply can read for itself.
-- Deferring while any analysis job of the incident runs does not cover eager tracking without a job (`scene_tracking.py` 299 to 301) or live projections, which hold no lease.
+- Deferring while any analysis job of the incident runs does not cover tracking without a job store (`scene_tracking.py` 299 to 301) or live projections, which hold no lease.
 
 What may change between compute and apply without failing the guard: other episodes, decisions, alert state. Those are read inside the apply (baseline and check), so they are current.
 
@@ -1080,18 +1109,21 @@ In each round of `finalize_plan`, take each unlocked subject `S` with at least o
    - `before_stored[e] = _scene_notifying_outcomes(conn, e)`, for the pin;
    - `visible[e]`: the event's observations in this incident that pass `display_confidence` (`incident_utils.py` 21 to 32), the function `_scene_payload` filters with (36, 2375, 2524 to 2531). It reads only the observation's payload, never its subject, and payloads never change after insert. So this episode's part is computed in the compute phase from the snapshot; only the event's observations in other episodes of the incident are read here. `_DISPLAY_CONFIDENCE_SQL` is not used: its handling of unparsable values differs;
    - `before_effective[e] = notifying_subjects(visible_decision(decision_e, visible[e]))`.
-5. Loop, starting with `frozen = {}`:
+5. Rounds (re-review, finding 2). Each event is judged on its own moves. An event's alert entries, retrospective marks and superseded outcomes are computed from its own sightings, their subjects and their decisions only: `_scene_rebuild_alert_entries` and the retrospective check filter on `o.event_id`, and `LIVE_SUPERSEDED_SQL` (510 to 526) filters on the event at both levels. The pin marks only the event's own decisions ([Eligibility pin](#eligibility-pin)). Aliases and markers belong to event-scoped keys. So whether event `e` would raise depends only on `moves_e`, the moves of its sightings, and not on other events' moves. `moves_e` maps each of the event's moved sightings to its target. A new target is named by its group in the plan, not by its id, because each application creates fresh ids. Starting with `frozen = {}` and `verified = {}`, for at most 3 rounds:
    - `savepoint repair`;
-   - create the new subjects: `insert into scene_objects(id, episode_id, facet_label)` with `"object-" + uuid4().hex` and the first sighting's label, as 2067 to 2071 do;
+   - create the plan's new subjects: `insert into scene_objects(id, episode_id, facet_label)` with `"object-" + uuid4().hex` and the first sighting's label, as 2067 to 2071 do;
    - move: per target, `_scene_move_sightings(conn, ids, target, authority="automatic")`;
-   - for each event of the current plan, refresh and pin ([Eligibility pin](#eligibility-pin)), then compute `after_effective[e]` the same way;
-   - `raising = {e : may_raise(before_effective[e], after_effective[e])}`;
-   - if `raising` is empty, `release repair` and leave the loop;
-   - otherwise `rollback to repair`, add `raising` to `frozen`, `plan = finalize_plan(data, proposals, frozen)`, and leave the loop if the plan is now empty.
+   - for each event of the plan: refresh and pin ([Eligibility pin](#eligibility-pin)), compute `after_effective[e]`, and test `may_raise(before_effective[e], after_effective[e])`. A raising event joins `raising`; any other event is recorded as `verified[e] = moves_e`;
+   - if `raising` is empty, `release repair`. This is the usual case, one application of the plan, and the rounds end;
+   - otherwise, `rollback to repair` and add `raising` to `frozen`. Then `plan = finalize_plan(data, proposals, frozen)`. The rounds end if the plan is empty. If every event of the new plan has `moves_e == verified[e]`, apply it once more without testing, refreshing and pinning as in a round, and end.
 
-   Each round freezes at least one more event, so there are at most `|A| + 1` rounds. A frozen event keeps its old grouping: none of its sightings moves, and its alert entries depend only on its own sightings' subjects.
+   After the third round, the events still in question are frozen without another test. These are the events that raised in that round, and every event whose `moves_e` differs from `verified[e]`. Freezing them can change other events' moves through the follow rule and the V2 fixed point, so this step repeats, pure and without the database, until the plan stops changing. The final plan is then applied once.
+
+   Every event in the final plan was verified with exactly its final moves. By the independence above it raises nothing. The apply checks this after the final application; if an event raises, it raises an error, which rolls the apply back and counts as `repair_errors`. So the plan is applied at most 4 times, and once in the usual case. A frozen event keeps its old grouping: none of its sightings moves.
+
+   This needs `finalize_plan` to be monotone: freezing more events only removes moves, and never adds or retargets one. A pure test checks it.
 6. If anything moved, or the baseline refresh changed any `scene_alert_decisions`: `_scene_changed(conn, incident_id, notify=False)`, once. No outbox row in either mode (I9). Establishment is not refreshed: it depends on event-level activity decisions (`scene_admission.py` 856 to 879).
-7. The job becomes `done`: `attempts = 0`, `last_attempt_at = now`, `applied_revision`, and `result` with counts. The counters are updated.
+7. The job becomes `done`: `attempts = 0`, `last_attempt_at = now`, `applied_revision`, and `result` with counts. The in-memory repair counters are updated only after the transaction commits (re-review, finding 5). The counts are collected from the final application, so moves that were rolled back in a round, or with the whole transaction, are never counted. `refused_move_locked_attempts` is the exception, because the move primitive counts it at the refusal; under the guard a refusal is a bug and raises (below).
 
 A refusal from the move primitive raises. Locks change only through operator corrections, which change the guard's inputs, so under the guard a refusal is a bug.
 
@@ -1117,7 +1149,7 @@ for round in 0, 1, 2, 3:
     if round == 3:
         raise PinNotSettled         # rolls the apply back; never expected (see below)
     for each (subject, explicit) behind each new outcome:
-        mark its live decisions of that outcome:
+        mark its live decisions of that outcome on this event's sightings (o.event_id = e):
             insert or ignore into scene_retrospective_decisions select d.id ...
         insert or ignore into scene_regrouping_pins(observation_id, source, outcome)
             for each decision marked
@@ -1171,8 +1203,15 @@ Known, pre-existing, and not part of slices 2 and 3: a join can also change an e
 
 These join the allowlisted entry `databases.scene_association`, as integers:
 
-- In memory, from process start: `repair_applied`, `repair_moved_sightings`, `repair_new_subjects`, `repair_unplaced_sightings`, `repair_guard_retries`, `repair_given_up`, `repair_pinned_decisions`, `repair_dropped_events`, `repair_errors`, and `refused_move_locked_attempts` (from slice 2).
-- Gauges from the tables, refreshed by the worker at most once a minute, which survive restarts: `repair_jobs_queued`, `repair_jobs_given_up`, `alert_dirty_events`.
+- In memory, from process start, updated after the apply commits:
+  - `repair_applied`, `repair_moved_sightings`, `repair_new_subjects`, `repair_unplaced_sightings`;
+  - `repair_guard_retries`, `repair_given_up`, `repair_pinned_decisions`, `repair_errors`;
+  - `repair_dropped_events`: events frozen because they would raise;
+  - `repair_capped_events`: events frozen by the three-round cap without a test;
+  - `repair_rounds_max`: the most applications of a plan in one apply;
+  - `repair_wait_expired`: jobs taken after the 20-minute maximum wait;
+  - `refused_move_locked_attempts` (from slice 2).
+- Gauges from the tables, refreshed by the worker at most once a minute, which survive restarts: `repair_jobs_queued`, `repair_jobs_given_up`, `repair_oldest_queued_seconds` (from `armed_at`), `alert_dirty_events`.
 
 ### Relink and Find similar
 
@@ -1190,8 +1229,15 @@ ReID relink (`_with_appearance_joins`, 597 to 681) is behind `entity_relink_enab
 - Trigger: one upsert per finishing `update_object_tracking` commit, and one primary-key update per projection that stores a non-tracked main sighting into an episode with a row. Under 1 ms.
 - Compute, outside the lock: at most 150 ms for T08's size (1,680 sightings after tracking `[page data]`), at most 1 s for 20,000.
 - Guard read inside the apply: about 4 ms at T08's size, 52 ms at 20,000 `[probe]`.
-- Apply, first round: under 250 ms for T08's size (77 moves), with the guard, baseline refreshes, moves, alias rebuild, embedding remap, pin and notification check included. Further rounds, when events are frozen, are counted and reported, each measured. Over budget, the design returns for review; there is no split into several transactions.
-- Interpreter-lock contention, a pass condition. Run T08-size `update_object_tracking` batches on one thread while the worker computes a 20,000-sighting episode on another, and compare each batch transaction's duration with the same batches run without the compute. The median may grow by at most 10 %, the worst by at most 20 %. Over that, the design returns for review; the options are a lower duty cycle or computing in a separate process.
+- Apply, with the guard, baseline refreshes, moves, alias rebuild, embedding remap, pin and notification check included:
+  - T08's size (77 moves): under 250 ms with one application of the plan (the usual case). In the worst case, three test rounds and the final application, under 800 ms.
+  - 20,000 sightings (re-review, finding 3): under 1 s with one application, under 3 s in the worst case. The guard re-read alone is 52 to 54 ms there `[probe]`; the baseline and after refreshes of large events are the rest, and are measured.
+  - The events lock is held for the whole apply, so these are also its worst-case lock holds. Rounds and frozen events are counted and reported. Over budget, the design returns for review; there is no split into several transactions.
+- Interpreter-lock contention, a pass condition (re-review, finding 4). Run T08-size `update_object_tracking` batches on one thread, with and without the worker computing a 20,000-sighting episode on another. Use paired rounds that interleave the two conditions, at least 5 rounds of at least 10 batches each. Judge the batch transaction durations pooled over the rounds:
+  - the median may grow by at most 10 %;
+  - the 95th percentile may grow by at most 20 %.
+  - A single worst batch is reported but does not decide.
+  - Over either limit, the design returns for review. The options are a lower duty cycle or computing in a separate process.
 
 ### Tests (slice 3)
 
@@ -1219,6 +1265,7 @@ Pure tests: plan
 - Question 8: all main sightings to one target makes live (trusted and untrusted) and unnamed sightings follow. Main sightings to two targets, or one main sighting staying, leaves them.
 - `finalize_plan` with frozen events drops exactly their sightings' moves and recomputes followers.
 - Shuffled input gives the same plan. After applying a plan, the next plan is empty, with rivals present.
+- `finalize_plan` is monotone: on random plans, adding a frozen event only removes moves.
 
 Pure tests: alert policy
 
@@ -1230,10 +1277,17 @@ Store tests
 - The slice 3 rows of the regression table in [Test plan](#test-plan), each failing before the slice.
 - Path 8, repair, path 8, repair reaches a fixed point within two rounds. Also: a subject holding two tracking keys, a second tracking run with a new run id, and interrupted tracking.
 - Trigger and drain:
-  - a finished eager event with no job arms and is repaired;
+  - eager tracking through its automatic job (question 17): a finished chunk is not repaired while later activity has extended the job; once the job is `complete`, about 45 s after activity stops, it is repaired once;
+  - fallback, a store without a job store: a finished event arms and is repaired;
   - a scene job with a chunk queued is not repaired;
   - after its last chunk (`complete`), it is repaired once;
   - a lapsed demand job (`deferred`) is repaired, and repaired again after a resumed run ends;
+  - stale states (re-review, finding 1):
+    - a lapsed demand job still `queued` does not hold the repair back;
+    - a crashed lapsed demand job still `running` with an expired lease does not;
+    - a crashed automatic job (`running`, lease expired) does, until it is reclaimed and finishes;
+  - a failing automatic job holds it back until 20 minutes after `armed_at`, then it is repaired and `repair_wait_expired` counts it; re-arming does not move `armed_at`;
+  - the oldest-queued gauge reports the age from `armed_at`;
   - replay entry points do not arm, and `failed` does not;
   - a late sighting re-arms no sooner than 10 s after the last attempt; a queued job keeps its backoff.
 - Guard:
@@ -1251,6 +1305,11 @@ Store tests
   - (g) the visible list empties after a move, because the entry's last observation becomes a hidden sighting: the event's moves are dropped, its grouping is kept, and the other events' moves stay;
   - (h) a notifying outcome hidden before becomes visible after: dropped the same way;
   - (i) a replay that relabels a pinned observation inserts a decision that is marked too.
+- Rounds (re-review, finding 2):
+  - an event that would raise is frozen, and another event's moves change through the follow rule, so that event is tested again;
+  - a cascade that needs more than three rounds is cut: the events still in question are frozen untested, and the final plan raises nothing;
+  - the plan is applied once when nothing raises;
+  - counters are updated after commit only. A rolled-back round, or an apply that raises, counts no moves.
 - After a repair: alert decisions name current subjects; the hidden set is recomputed on read; the I7 audit is zero; no dirty rows remain for affected events; the gauges count the job table by state.
 - A subject spanning two episodes: only this episode's sightings are judged.
 - Relink with both flags on: the first effect above, as a known limit.
@@ -1264,7 +1323,7 @@ Existing suites: those of slice 2, plus `test_scene_tracking_jobs.py`, `test_inc
 - The I1 and I2 audits are zero for a non-tracked sighting against its own subject's tracks, outside frozen events.
 - Sightings left on no track are counted and reported, not required to be zero.
 - The I8 and I9 tests pass in both modes, including pin cases (a) to (i).
-- Compute, guard and apply are within budget; the interpreter-lock measurement passes.
+- Compute, guard and apply are within budget at T08's size and at 20,000 sightings, in the usual case and the worst case. The interpreter-lock measurement passes on the paired-round median and 95th percentile.
 - Live test after the slice:
   - the mixed subjects of the listed classes are 0 on new incidents, apart from the stated limits;
   - wrong hides are still 0;
@@ -1309,6 +1368,8 @@ These stay after all slices unless a later decision changes them.
 - An event whose regrouping would let it notify keeps its provisional grouping (question 15); its mixed subjects stay. The audit and `repair_dropped_events` report them.
 - A paused demand job (`deferred`) is repaired; if a viewer resumes it, the repair runs again after its last chunk, and marks from the first run stay.
 - A later live decision with a pinned outcome on another sighting of the regrouped subject is new evidence and can notify.
+- A regrouping pin outlives a later operator correction (re-review, finding 6). Marks are permanent (question 5), and `scene_regrouping_pins` marks a relabelled decision of the same observation too. Take an operator who later separates a pinned sighting into its own subject. Question 12 (a) would let that separate raise the event's eligibility, but the pinned outcome stays retrospective, so this separate cannot raise it. Other outcomes the separate surfaces can still raise, as question 12 (a) allows.
+- A repair job whose analysis job keeps looking pending is taken after 20 minutes. If the analysis job was in fact still working, the repair runs again after its next finished chunk; marks from the first run stay.
 
 ## Test plan
 
@@ -1343,7 +1404,7 @@ Regression tests through the store, one per failure class, each shown to fail be
 | Path 8, repair, path 8, repair: fixed point within two rounds. A second tracking run with a new run id. Interrupted tracking. | I8 | 3 |
 | A writer between compute and apply: a new sighting in the episode, an incident merge, an operator split. The apply does nothing and the job is retried. | Guard | 3 |
 | A move that would empty an event's visible notifying list, or bring a hidden notifying outcome into view: that event keeps its grouping, the others are repaired. | Question 15 | 3 |
-| The job survives a restart; a job that always fails gives up after 8 attempts and is counted; a queued or running analysis job defers without counting; a new trigger re-arms a given-up job; activity in another episode of the incident does not fail the guard. | Trigger, blocker 5, question 16 | 3 |
+| The job survives a restart; a job that always fails gives up after 8 attempts and is counted; an analysis job with a chunk pending (running with an unexpired lease, or claimable) defers without counting, up to the 20-minute maximum wait; a new trigger re-arms a given-up job; activity in another episode of the incident does not fail the guard. | Trigger, blocker 5, question 16 | 3 |
 | After a repair: alert decisions of every event name current subjects; no outbox row in demand or eager mode; an event that did not allow a notification does not allow one after the repair or after the next notifying change; the hidden set is recomputed. The review's case (all explicit decisions retrospective) settles in one marking round without marking an explicit decision; a stale baseline is rebuilt. | I7, I9, blockers 1 and 2 | 3 |
 | A refinement key separated without a lock stays separated through every replay entry point. | Demoted keys | 2 |
 | An automatic join queues the other events it touches; the drain rebuilds them, moves the revision once and writes no outbox row. | I7 | 2 |
@@ -1378,7 +1439,7 @@ Live validation after slices 1, 3 and 4 repeats the method of the build test on 
 
 ## Open questions for the owner
 
-Answered on 2026-12-19: the owner accepted every recommendation below, and confirmed the decisions on questions 1, 2, 5 to 9, 11 and 12 again with the request for this revision. Each question carries its decision. For questions 1 and 10 that means checking geometry trust first, then option (a) of question 1; (b) or (c) is decided only if the geometry check does not remove the problem. Questions 13 to 16 were decided on 2026-12-19 after revision 3 and its design review.
+Answered on 2026-12-19: the owner accepted every recommendation below, and confirmed the decisions on questions 1, 2, 5 to 9, 11 and 12 again with the request for this revision. Each question carries its decision. For questions 1 and 10 that means checking geometry trust first, then option (a) of question 1; (b) or (c) is decided only if the geometry check does not remove the problem. Questions 13 to 16 were decided on 2026-12-19 after revision 3 and its design review, and question 17 after the re-review of revision 4.
 
 1. Untrusted live sightings. Every live-only duplicate and wrong merge (b) involve the two cameras whose live geometry is untrusted. Before tracking, 44 of 59 (T08) and 14 of 19 (T09) untrusted live sightings sat in subjects with main sightings; they were placed there by position. `[page data]` Options:
    - (a) An untrusted live sighting may be attached to a main subject by place within the 2-second direct window, in either arrival order, and a glimpse claim may still take it. It never extends a main subject beyond that window, never links two main subjects and never vetoes. Cost: a wrong attachment remains possible within 2 s; subject counts stay about as today.
@@ -1404,7 +1465,22 @@ Answered on 2026-12-19: the owner accepted every recommendation below, and confi
 14. Operator corrections and notifications (slice 2). Slice 2 refreshes the alert decisions of a correction's events before the correction commits, so the correction's own outbox marker (written today on every correction, `_scene_changed` with `notify` true, 3585) carries current eligibility, including eligibility a separate raised. Today that marker is built from decisions that are stale until each event's next projection, so a raise reaches notifications only through a later change. Options: (a) accept: the correction's own notification may carry the raise; question 12 (a) allows raised eligibility "in later notifications", and the correction's marker is written after the operator's decision; (b) when the refresh raised an event's eligibility, the correction moves the revision with `notify` false, so only the next notifying change carries it; (c) refresh in the drain, not at commit, which makes the result depend on timing. Recommended: (a): simplest, and consistent with the operator's statement that the sighting is another object; (c) is not recommended. Decided: (a).
 
 15. Regrouping and the notifier's fallback (review of revision 3, finding 1). The pin protects the stored notifying set, but the notifier keeps only visible entries and falls back to the motion default when none is left, so a move could still let an event notify. Decided (owner, 2026-12-19): drop those moves. The repair evaluates the notifier's rule before and after; an event that would go from not allowed to allowed keeps its old grouping, and the plan is recomputed without that event's moves until stable. The notifier is unchanged. Joins can already raise through the fallback today; that is a known pre-existing issue and a separate follow-up, not part of slices 2 and 3. How "the notifier's rule" is evaluated without the camera configuration is in [Notification check](#notification-check-question-15).
-16. Chunked analysis jobs (review of revision 3, finding 7). Each finished chunk of a scene-analysis job reports a finished tracking state; repairing between chunks would make permanent marks depend on chunk timing. Decided (owner, 2026-12-19): wait for the whole job. A requested scene-analysis job's episode is repaired once, after the last chunk; no repair runs while the job is queued with chunks pending. Eager tracking with no job still triggers per finished event.
+16. Chunked analysis jobs (review of revision 3, finding 7). Each finished chunk of a scene-analysis job reports a finished tracking state; repairing between chunks would make permanent marks depend on chunk timing. Decided (owner, 2026-12-19): wait for the whole job. A requested scene-analysis job's episode is repaired once, after the last chunk; no repair runs while the job is queued with chunks pending. Eager tracking also runs as such a job; see question 17.
+17. Eager tracking and the repair's timing. In production, eager tracking runs as an automatic scene-analysis job that later activity keeps extending (`object_tracking_lifecycle.py` 161 to 176, `scene_tracking.py` 318 to 321), so "repair per finished eager event" does not happen there. Decided (owner, 2026-12-19): repair after quiet. Eager incidents are repaired once, after that job ends, about 45 s after activity stops. Notifications are unaffected, because the repair never raises; only the time the cleaned-up subject list appears changes. Stores without a job store keep the per-event trigger as a fallback ([Trigger](#trigger)).
+
+## Changes after the re-review of slice 3
+
+The reviewer re-checked the slice 3 parts of revision 4. The slice 2 items are in [As built (slice 2)](#as-built-slice-2).
+
+| Finding | Change |
+| --- | --- |
+| Question 17 (owner) | Eager tracking is an automatic scene-analysis job in production. It is repaired after the job ends, about 45 s after activity stops. The per-event trigger stays only for stores without a job store. Trigger text and store tests corrected. |
+| 1, major: stale job states | A chunk is pending only if the job is running with an unexpired lease, or the claim could take it (the claim's own predicate, so a crashed automatic job stays pending). `armed_at` now marks the start of the wait; maximum wait 20 minutes, counted as `repair_wait_expired`; gauge of the oldest queued job's age; tests for each stale state. |
+| 2, major: freeze loop rounds | Each event is judged on its own moves, because its alert entries depend only on its own sightings' subjects. At most three test rounds; after that, the events still in question are frozen untested, and the final plan is applied once. At most 4 applications, 1 in the usual case. Worst-case lock budgets set. `finalize_plan` must be monotone. |
+| 3, minor: apply at 20,000 sightings | Budgets: under 1 s usual, under 3 s worst case. |
+| 4, minor: interpreter-lock condition | Paired interleaved rounds, judged on the median (+10 %) and 95th percentile (+20 %). |
+| 5, minor: counters | Updated after the apply commits, from the final application. |
+| 6, minor: pin against operator separate | Stated as a limit. |
 
 ## Changes in revision 4
 
