@@ -47,7 +47,7 @@ from .scene_association import (
 from ..database_polling import polling_connection
 from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
-from ..perf_samples import ACQUISITION_PROFILE_FIELDS
+from ..perf_samples import ACQUISITION_PROFILE_FIELDS, SCENE_WORK_FIELDS
 from ..scene_identity import observation_identity
 from ..motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
 from ..scene_zone_admission import (
@@ -63,7 +63,7 @@ LOGGER = logging.getLogger(__name__)
 # Inclusive timings: projection and sample loading can run inside ingestion.
 SCENE_PROFILE_FIELDS = (
     "scene_ingest_ms", "scene_ingest_sql_ms", "scene_project_ms", "scene_project_sql_ms",
-    "sample_load_ms", "sample_load_sql_ms", "loaded_samples_count", "projection_candidates_count",
+    "sample_load_ms", "sample_load_sql_ms", "loaded_samples_count", *SCENE_WORK_FIELDS,
 )
 SCENE_INGEST_PROFILE_FIELDS = SCENE_PROFILE_FIELDS + ACQUISITION_PROFILE_FIELDS
 
@@ -2420,9 +2420,13 @@ class EventStoreSceneMixin:
                 continue
             previous = None
             if association_key:
-                previous = conn.execute("select o.* from scene_observations o join scene_track_aliases a on a.object_id=o.object_id "
-                                        "where a.episode_id=? and o.episode_id=a.episode_id and a.track_key=? order by o.captured_epoch desc limit 1",
-                                        (episode_id,association_key)).fetchone()
+                # Seek the last sighting of this alias directly. Scanning the
+                # episode backwards can visit every unrelated sighting per frame.
+                previous = conn.execute(
+                    "select object_id,captured_epoch from scene_observations indexed by scene_observation_object "
+                    "where object_id=(select object_id from scene_track_aliases where episode_id=? and track_key=?) "
+                    "and episode_id=? order by captured_epoch desc limit 1",
+                    (episode_id, association_key, episode_id)).fetchone()
             keyless, judged = association_key != track_key, {}
             if previous is not None and not _tracked(association_key) and self._scene_assignment_refusal(
                     conn, previous["object_id"], item, captured, camera_id, association_key, judged):
@@ -2433,10 +2437,13 @@ class EventStoreSceneMixin:
                 # repair exists, a conflict with a track is the older sighting's.
                 previous, keyless = None, True
             # The widened range lets the episode/time index seek; abs() stays exact.
-            shared=conn.execute("select o.* from scene_observations o join scene_objects s on s.id=o.object_id "
-                                "where o.episode_id=? and o.captured_epoch between ? and ? "
-                                "and abs(o.captured_epoch-?)<=0.01 and s.association_locked=0 and s.label_override is null",
-                                (episode_id,captured-0.02,captured+0.02,captured)).fetchall()
+            shared = []
+            if item.get("frame_timestamp_exact") and item.get("recording_path"):
+                shared = conn.execute(
+                    "select o.* from scene_observations o join scene_objects s on s.id=o.object_id "
+                    "where o.episode_id=? and o.captured_epoch between ? and ? "
+                    "and abs(o.captured_epoch-?)<=0.01 and s.association_locked=0 and s.label_override is null",
+                    (episode_id, captured-0.02, captured+0.02, captured)).fetchall()
             shared=[o for o in shared if self._scene_same_source_frame(conn,o,item,event_id=event_id,captured=captured)
                     and json.loads(o["payload_json"]).get("label")==item["label"] and _overlap(item,json.loads(o["payload_json"]))>=0.95]
             shared_ids={o["object_id"] for o in shared}
@@ -2496,7 +2503,8 @@ class EventStoreSceneMixin:
                 late_sighting = True
             settling.append(object_id)
             if claim_since is not None:
-                claims.append((observation_id, claim_since))
+                claims.append((observation_id, claim_since, captured))
+        conn.count_phase_items("projected_new_count", len(stored))
         self._store_projection_zones(conn, episode_id, facets, zones)
         # An untracked main sighting stored after tracking finished: the
         # episode is repaired again (no sooner than 10 s after the last try).
@@ -2504,8 +2512,21 @@ class EventStoreSceneMixin:
             self._scene_rearm_repair(conn, episode_id)
         # Judged once the whole batch is stored, so that no subject is ahead
         # of the others in its frame.
-        for observation_id, since in claims:
-            self._scene_claim_glimpses(conn, episode_id, observation_id, since, stored_sighting_continues)
+        if claims:
+            # Claims can only absorb untracked singletons. Joins cannot
+            # create any, so one indexed probe can rule out the whole batch.
+            # Direct claims start at the previous sighting. Inferred claims
+            # reach one path before a start at most one path behind the frame.
+            earliest_claim = min(min(since, captured - 2 * SUBJECT_PATH_SECONDS)
+                                 for _, since, captured in claims)
+            if conn.execute(
+                "select 1 from scene_observations o where o.episode_id=? and o.captured_epoch between ? and ? "
+                "and o.track_key='' and not exists (select 1 from scene_observations x "
+                "where x.object_id=o.object_id and x.id!=o.id) limit 1",
+                (episode_id, earliest_claim, max(captured for _, _, captured in claims)),
+            ).fetchone():
+                for observation_id, since, _ in claims:
+                    self._scene_claim_glimpses(conn, episode_id, observation_id, since, stored_sighting_continues)
         for object_id in dict.fromkeys(settling):
             changed = self._scene_settle_subject(conn, object_id, settled_sighting_continues) or changed
         if tracking and tracking.get("state") in FINISHED_TRACKING:
