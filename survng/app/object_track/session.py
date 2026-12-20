@@ -1531,7 +1531,8 @@ class ObjectTrackingSession:
             # Refuse gaps that would expire the object without analyzed evidence.
             continuity_interval = self.config.lost_timeout_seconds
 
-            def advance_scene_gap(resume_epoch: float, reason: str, *, gap_end: float | None = None) -> None:
+            def advance_scene_gap(resume_epoch: float, reason: str, *, gap_end: float | None = None) -> bool:
+                """Advance past unavailable media and report whether this cursor was persisted."""
                 nonlocal captured_at, tracker, seed_pending, primary_track_ids
                 nonlocal stable_frames, track_states, latest_tracked_objects
                 sample_interval = 1.0 / max(0.1, self.config.sample_fps)
@@ -1540,7 +1541,7 @@ class ObjectTrackingSession:
                 # tracker and this run. A real hole still starts a new tracker.
                 if resume_epoch - captured_at <= sample_interval + 1e-6:
                     captured_at = max(captured_at, resume_epoch)
-                    return
+                    return False
                 start=max(captured_at,self._recorded_window[0])
                 end=gap_end if gap_end is not None else resume_epoch
                 self._scene_coverage_gaps.append({"start_epoch":start,"end_epoch":end,"reason":reason,
@@ -1560,6 +1561,7 @@ class ObjectTrackingSession:
                 latest_tracked_objects=[]
                 alert_confirmations.clear()
                 self._persist(event_id,tracker,captured_at,None,frames_processed,"active")
+                return True
 
             def process_catchup_until(target_epoch: float) -> bool:
                 """Consume a bounded batch, retaining unprocessed samples on deferral."""
@@ -1676,6 +1678,9 @@ class ObjectTrackingSession:
                     advanced = True
                     if not self._recorded_window and not tracker.has_live_tracks(captured_at):
                         break
+                # Only a gap at the end of the batch can replace the final
+                # progress write. A mid-batch gap may precede new evidence.
+                boundary_saved = False
                 # A boundary belongs after its readable prefix. A provider may
                 # return more frames than our cap; do not apply its boundary
                 # until subsequent reads have consumed that full prefix.
@@ -1694,7 +1699,7 @@ class ObjectTrackingSession:
                             ):
                                 waiting_for_recording = True
                             else:
-                                advance_scene_gap(pending_batch.resume_epoch, pending_batch.interruption)
+                                boundary_saved = advance_scene_gap(pending_batch.resume_epoch, pending_batch.interruption)
                                 advanced = True
                         else:
                             self._record_coverage_interruption(pending_batch.interruption)
@@ -1707,11 +1712,11 @@ class ObjectTrackingSession:
                             and pending_batch.end_epoch > captured_at):
                         # Finalized historical media is unavailable. Account for
                         # this bounded interval, then inspect the following one.
-                        advance_scene_gap(pending_batch.end_epoch,"missing_recording")
+                        boundary_saved = advance_scene_gap(pending_batch.end_epoch, "missing_recording")
                         advanced=True
                     if not pending_batch.frames:
                         pending_batch = None
-                if (advanced and last_persisted_at == persisted_before_batch
+                if (advanced and not boundary_saved and last_persisted_at == persisted_before_batch
                         and (self.config.persist_interval_seconds == 0
                              or time.monotonic() - last_persisted_at >= self._persist_interval_floor)):
                     persist_started = time.monotonic()
