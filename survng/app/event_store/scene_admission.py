@@ -213,6 +213,12 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             seen.add(str(sample_id))
         fresh = self._acquire_new_tracking_samples(
             conn, frames, row["camera_id"], row["id"], row.get("recording_path") or "")
+        # Replays still need collision checks, measurement updates and media
+        # retries. Batch only their initial reads. A prior request can repair a
+        # shared observation, so discard the snapshot after any write.
+        remaining = [key for key in frames if key not in fresh]
+        prefetched = self._samples_by_id(conn, remaining) if len(remaining) > 1 else {}
+        read_at = conn.total_changes
         for sample_id, captured, source, status, metadata, observations in requests:
             if sample_id in fresh:
                 samples.append(fresh[sample_id])
@@ -222,7 +228,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             sample = self._acquire_scene_sample(
                 conn, sample_id=sample_id, camera_id=row["camera_id"], captured_epoch=captured,
                 source=source, status=status, observations=[] if status == "failed" else observations,
-                metadata=metadata,
+                metadata=metadata, prefetched=prefetched if conn.total_changes == read_at else None,
                 recording_path=row.get("recording_path") or "", recording_event_id=row["id"],
             )
             samples.append(sample)

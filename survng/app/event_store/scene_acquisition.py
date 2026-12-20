@@ -353,14 +353,14 @@ class EventStoreSceneAcquisitionMixin:
 
     def _acquire_scene_sample(self, conn, *, sample_id, camera_id, captured_epoch, source, status,
                               observations, metadata=None, snapshot_path="", recording_path="",
-                              request_confirmation=None, recording_event_id=None):
+                              request_confirmation=None, recording_event_id=None, prefetched=None):
         # recording_event_id names the incident this sample is projected
         # from. Its observations may keep that incident's own durable link
         # without a fresh reservation, exactly as its scene observations do.
         if not sample_id or not camera_id or not source or status not in {"complete", "failed"}:
             raise ValueError("sample identity, camera, source and valid status required")
         captured_epoch = _epoch(captured_epoch)
-        existing = self._sample_payload(conn, sample_id)
+        existing = (prefetched or {}).get(sample_id) or self._sample_payload(conn, sample_id)
         if existing:
             if (existing["camera_id"], existing["captured_epoch"], existing["source"]) != (camera_id, captured_epoch, source):
                 raise ValueError("acquisition identity collision")
@@ -376,8 +376,8 @@ class EventStoreSceneAcquisitionMixin:
                     self._register_acquired_snapshot(conn, snapshot, camera_id, captured_epoch,
                                                      (metadata or {}).get("snapshot_size_bytes", 0))
             if self._recordings and getattr(conn, "recording_verdicts", None):
-                for key in existing["observation_ids"]:
-                    if self._recordings.retry(conn, "acquired_id", key):
+                for item in existing["observations"]:
+                    if not item["recording_path"] and self._recordings.retry(conn, "acquired_id", item["id"]):
                         refresh = True
             if self._recordings and recording_event_id is not None:
                 # An earlier projection of this incident may have refused
@@ -443,7 +443,7 @@ class EventStoreSceneAcquisitionMixin:
             if isinstance(conn, MainDatabaseConnection):
                 conn.profile_phases(*ACQUISITION_PROFILE_FIELDS)
             conn.execute("begin immediate")
-            return self._acquire_scene_sample(conn, **kwargs)
+            return self._acquire_scene_sample(conn, prefetched=None, **kwargs)
 
     def scene_acquired_observations(self, camera_id, start_epoch, end_epoch, *, limit=200, after_id=""):
         with self._connect() as conn:
