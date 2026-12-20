@@ -178,3 +178,15 @@ console.log("Incident analysis admission, deduplication, visibility, renewal, te
   assert.deepEqual(calls, ["GET", "GET", "GET"], "nothing is requested, and reading stops once it is finished");
   viewer.dispose();
 }
+
+// A start can race with another viewer finishing the work. There may be
+// no subsequent status read to trigger the final refresh.
+for (const status of ["complete", "partial"]) {
+  const h = harness();
+  const viewer = h.makeViewer({ autoStart: false, fetch: async () => ({
+    ok: true, json: async () => ({ status, enabled: false }),
+  }) });
+  await viewer.startUnanalyzed();
+  assert.deepEqual(h.progress.map((item) => item.status), [status]);
+  viewer.dispose();
+}

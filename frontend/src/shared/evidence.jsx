@@ -990,16 +990,20 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
   const trackAnalysisControl = useRef(null);
   // The preview reads no analysis status until Tracks is pressed there.
   const [previewTrackingAsked, setPreviewTrackingAsked] = useState(false);
+  // A view with saved tracks may still have deferred work. Check its status
+  // on the first press before asking the server to resume it.
+  const [checkResume, setCheckResume] = useState(false);
   // From the press until the first answer, which may be an error.
   const [previewAnswerPending, setPreviewAnswerPending] = useState(false);
   useEffect(() => {
     setPreviewTrackingAsked(false);
+    setCheckResume(false);
     setPreviewAnswerPending(false);
     setTrackAnalysis(null);
   }, [sourceEvent?.id]);
   useEffect(() => {
-    if (previewTrackingAsked) void trackAnalysisControl.current?.startUnanalyzed();
-  }, [previewTrackingAsked]);
+    if (previewAnswerPending) void trackAnalysisControl.current?.startUnanalyzed();
+  }, [previewAnswerPending]);
   const receiveTrackAnalysis = (next) => {
     setTrackAnalysis(next);
     if (next) setPreviewAnswerPending(false);
@@ -1405,8 +1409,13 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
   // Before the preview has asked, whether tracking can start is not known: pressing finds out.
   const previewCanAsk = livePreview && !previewTrackingAsked && !storedTracks.length && Boolean(event.incident_id) && !loading;
   const tracksControl = previewCanAsk ? { ...knownTracksControl, startable: true } : knownTracksControl;
+  useEffect(() => {
+    if (!checkResume || (trackingVisible && !trackAnalysis)) return;
+    setCheckResume(false);
+    if (trackingVisible && tracksControl.startable) void trackAnalysisControl.current?.startUnanalyzed();
+  }, [checkResume, trackingVisible, trackAnalysis, tracksControl.startable]);
   const tracksBusy = tracksControl.running || trackingEvent?.object_tracking?.state === "active"
-    || (livePreview && previewAnswerPending && !storedTracks.length);
+    || (!storedTracks.length && (previewAnswerPending || (trackingVisible && trackAnalysis?.refreshingDetail)));
   const tracksOffered = storedTracks.length > 0 || tracksBusy || tracksControl.startable;
   // Nothing to show and nothing under way: Tracks does not stay chosen.
   useEffect(() => {
@@ -1418,7 +1427,10 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
       className={`tile-control-button tracking-trail-toggle ${trackingVisible ? "active" : ""}`}
       onClick={() => {
         if (livePreview && !trackingVisible) setDetectionDebug(false);
-        if (!trackingVisible && !storedTracks.length && tracksControl.startable) {
+        if (!trackingVisible && storedTracks.length && !trackAnalysis && event.incident_id && !loading) {
+          setCheckResume(true);
+          if (livePreview) setPreviewTrackingAsked(true);
+        } else if (!trackingVisible && tracksControl.startable) {
           // Stays chosen so the tracks show as soon as they are stored.
           if (previewCanAsk) { setPreviewTrackingAsked(true); setPreviewAnswerPending(true); }
           else void trackAnalysisControl.current?.startUnanalyzed();
@@ -1429,7 +1441,8 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
       }}
       disabled={!tracksOffered}
       aria-busy={tracksBusy ? true : undefined}
-      title={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}`
+      title={storedTracks.length && !trackingVisible && tracksControl.startable ? "Show stored tracks and resume tracking"
+        : storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}`
         : tracksBusy ? "Tracking this recording; tracks appear when ready" : trackAnalysis?.error ? `${trackAnalysis.error}${tracksControl.startable ? " Press to try again." : ""}`
           : tracksControl.startable ? "Track the objects in this recording" : "No stored tracks for this event"}
       aria-label={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracks${tracksBusy ? ", tracking in progress" : ""}`
