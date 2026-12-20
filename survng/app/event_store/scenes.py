@@ -25,6 +25,9 @@ from .scene_association import (
     SAME_INSTANT as ASSIGNMENT_SAME_INSTANT,
     Sighting,
     assignment_verdict,
+    association_barrier as _association_barrier,
+    recording_gap_ends,
+    recording_span,
     audit_subjects,
     FINISHED_TRACKING,
     box_between as _box_between,
@@ -448,14 +451,6 @@ SUBJECT_HISTORY_MIN_SECONDS = 1.0
 SUBJECT_HISTORY_MAX_SECONDS = 10.0
 
 
-def _association_barrier(item):
-    """The end of the recording gap this evidence was acquired after, if any."""
-    try:
-        return float(item.get("association_after_epoch"))
-    except (TypeError, ValueError):
-        return float("-inf")
-
-
 def _box_moved_on(edge, older, travelled):
     """``edge`` carried on at the speed it had since ``older``, or None once out of frame.
 
@@ -737,6 +732,16 @@ def _with_appearance_joins(grouped, stored, protected):
         {subject_id: root(subject_id) for subject_id in joined}
 
 
+ALERT_MOVED_TRIGGER = """CREATE TRIGGER scene_alert_observation_moved
+after update of event_id,object_id,captured_epoch,object_index,id on scene_observations
+when old.event_id is not new.event_id or old.object_id is not new.object_id or old.id is not new.id
+    or old.captured_epoch is not new.captured_epoch or old.object_index is not new.object_index
+begin
+    delete from scene_alert_state where event_id in (old.event_id,new.event_id);
+    insert or ignore into scene_alert_dirty_events(event_id) values(old.event_id),(new.event_id);
+end"""
+
+
 class EventStoreSceneMixin:
 
     def _init_scene_db(self):
@@ -941,19 +946,6 @@ class EventStoreSceneMixin:
                     outcome text not null,
                     primary key (observation_id, source, outcome)
                 ) without rowid;
-                -- Recreated on every start, in one transaction so no move goes
-                -- unseen: an older build's version does not queue.
-                begin immediate;
-                drop trigger if exists scene_alert_observation_moved;
-                create trigger scene_alert_observation_moved
-                after update of event_id,object_id,captured_epoch,object_index,id on scene_observations
-                when old.event_id is not new.event_id or old.object_id is not new.object_id or old.id is not new.id
-                    or old.captured_epoch is not new.captured_epoch or old.object_index is not new.object_index
-                begin
-                    delete from scene_alert_state where event_id in (old.event_id,new.event_id);
-                    insert or ignore into scene_alert_dirty_events(event_id) values(old.event_id),(new.event_id);
-                end;
-                commit;
                 create trigger if not exists scene_alert_observation_removed after delete on scene_observations
                 begin
                     delete from scene_alert_state where event_id=old.event_id;
@@ -988,6 +980,15 @@ class EventStoreSceneMixin:
                 create index if not exists scene_snapshot_assets_created_at
                     on scene_snapshot_assets(created_at);
             """)
+            # Upgrade the pre-queue trigger atomically. Unnecessary DDL changes
+            # the schema version and invalidates motion history on every boot.
+            conn.execute("begin immediate")
+            installed = conn.execute("select sql from sqlite_schema where type='trigger' "
+                                     "and name='scene_alert_observation_moved'").fetchone()
+            if not installed or installed[0] != ALERT_MOVED_TRIGGER:
+                conn.execute("drop trigger if exists scene_alert_observation_moved")
+                conn.execute(ALERT_MOVED_TRIGGER)
+            conn.commit()
             # The dashboard needs the zone names, including those on faces.
             # Keep the general index for hidden zones and cascading deletes.
             create_index_logged(
@@ -1709,7 +1710,7 @@ class EventStoreSceneMixin:
 
         def continuous(captured, item, epoch, sample):
             return (captured > _association_barrier(sample) and epoch > _association_barrier(item)
-                    and not any((epoch <= end) != (captured <= end) for end in gaps))
+                    and recording_span(epoch, gaps) == recording_span(captured, gaps))
 
         def explains(object_id, track, subject, seen):
             label = track[0][1].get("label")
@@ -2199,8 +2200,7 @@ class EventStoreSceneMixin:
                 # The incoming batch can establish a gap before coverage is saved.
                 if tracking:
                     gaps.extend(tracking.get("coverage_gaps") or [])
-                gap_ends.append(sorted({float(gap["end_epoch"]) for gap in gaps
-                                        if isinstance(gap, dict) and isinstance(gap.get("end_epoch"), (int, float))}))
+                gap_ends.append(recording_gap_ends(gaps))
             return gap_ends[0]
 
         def episode_untrusted_places():
@@ -2399,21 +2399,26 @@ class EventStoreSceneMixin:
             changed = self._scene_refresh_alerts(conn, event_id) or changed
         coverage = json.loads(episode["coverage_json"])
         if isinstance(tracking,dict):
-            coverage = {"state":"sampled" if tracking.get("state") in {"complete","completed"} else "incomplete",
-                        "analyzed_through":tracking.get("analyzed_through"), "gaps":list(tracking.get("coverage_gaps",[])),
-                        "reason":str(tracking.get("state") or "analysis pending")}
-            if isinstance(tracking.get("scene_analysis_job"),dict):
-                job=conn.execute("select state,last_error,coverage_gaps_json from scene_analysis_jobs where episode_id=?",(episode_id,)).fetchone()
+            # A new chunk (or replay) can omit gaps already seen in this episode.
+            gaps = list(coverage.get("gaps") or [])
+            job = None
+            incoming = list(tracking.get("coverage_gaps") or [])
+            if isinstance(tracking.get("scene_analysis_job"), dict):
+                job = conn.execute("select state,last_error,coverage_gaps_json from scene_analysis_jobs "
+                                   "where episode_id=?", (episode_id,)).fetchone()
                 if job:
-                    for gap in json.loads(job["coverage_gaps_json"]):
-                        if gap not in coverage["gaps"]:
-                            coverage["gaps"].append(gap)
-                if coverage["gaps"]:
-                    coverage["gaps"].sort(key=lambda gap:gap.get("start_epoch",0) if isinstance(gap,dict) else 0)
-                    coverage["state"]="incomplete"
-                if job and job["state"]!="complete":
-                    coverage["state"]="incomplete"
-                    coverage["reason"]=job["last_error"] or "recorded analysis queued"
+                    incoming.extend(json.loads(job["coverage_gaps_json"]))
+            for gap in incoming:
+                if gap not in gaps:
+                    gaps.append(gap)
+            gaps.sort(key=lambda gap: gap.get("start_epoch", 0) if isinstance(gap, dict) else 0)
+            sampled = tracking.get("state") in {"complete", "completed"} and not gaps
+            coverage = {"state": "sampled" if sampled else "incomplete",
+                        "analyzed_through": tracking.get("analyzed_through"), "gaps": gaps,
+                        "reason": str(tracking.get("state") or "analysis pending")}
+            if job and job["state"] != "complete":
+                coverage["state"] = "incomplete"
+                coverage["reason"] = job["last_error"] or "recorded analysis queued"
         elif candidates and not historical and not context_only:
             # Recorded analysis that is queued or running keeps its reason: a
             # later detection does not mean the episode was only ever sampled.

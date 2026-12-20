@@ -596,7 +596,7 @@ create table if not exists scene_alert_dirty_events (
 );
 ```
 
-The trigger `scene_alert_observation_moved` (846 to 852) gains one statement. `create trigger if not exists` keeps an existing trigger, so `_init_scene_db` drops and recreates this one on every start:
+The trigger `scene_alert_observation_moved` gains one statement. At startup, `_init_scene_db` checks the installed definition under a write transaction. It installs the trigger only if missing or changed. This keeps SQLite’s schema version stable on subsequent starts so that motion history stays usable.
 
 ```sql
 drop trigger if exists scene_alert_observation_moved;
@@ -995,10 +995,10 @@ In-memory counters reset at a restart; the tables do not.
 
 `repair_scene_subjects(self, episode_id) -> dict` (`scene_repair.py`), compute part. One read connection and one explicit read transaction (`begin` ... `commit`), so every read comes from one WAL snapshot:
 
-1. `select p.incident_id from scene_episodes p where p.id=?`. If the episode is missing, its job row went with it.
+1. Read the incident ID and recording gaps from the episode. If the episode is missing, its job row went with it.
 2. `select id, object_id, event_id, camera_id, captured_epoch, track_key, payload_json from scene_observations where episode_id=? order by captured_epoch, id` (seeks `scene_observation_episode`).
 3. `select id, association_locked, label_override from scene_objects where id in (...)` for the subjects found.
-4. The stored tracking state of the member events (`select e.id, e.objects_json from events e join scene_event_membership m on m.event_id=e.id where m.episode_id=?`), read as path 8 reads it (2111 to 2114), and the state of the episode's analysis job.
+4. The stored tracking state of the member events (`select e.id, e.objects_json from events e join scene_event_membership m on m.event_id=e.id where m.episode_id=?`), read as path 8 reads it (2111 to 2114), and the state and recording gaps of the episode's analysis job.
 5. The guard digest of these inputs ([Guard](#guard)).
 
 Then `repair_proposals(...)`, still outside the lock.
@@ -1007,10 +1007,12 @@ Then `repair_proposals(...)`, still outside the lock.
 
 The guard compares the plan's inputs, not the incident's revision (review finding 3). The apply re-reads, inside its transaction:
 
-- the episode's sightings (id, subject, key, camera, time), in the snapshot's order;
+- the episode's sightings (id, subject, key, camera, time, event), in the snapshot's order;
 - the lock flags of their subjects;
 - the stored tracking state of the member events;
-- the episode's analysis job state.
+- the episode's analysis job state and the sorted, distinct recording gap ends from both the episode and the job.
+
+The worker rechecks eligibility in the write transaction. A renewed viewer request can make a chunk pending even when the job state is unchanged. In that case the repair waits without spending a retry, subject to the same 20-minute limit.
 
 It compares their digest with the snapshot's, and checks that the episode still belongs to the snapshot's incident. A sighting's payload never changes after insert: the only updates of `scene_observations` write `object_id` or `snapshot_path` (2025; `store.py` 2360) `[code]`. So ids stand for payloads.
 
@@ -1359,10 +1361,11 @@ Built on a5a5e0fe and committed as 8b50794f `[built]`; items 12 to 15 come after
 9. Result dicts carry `compute_seconds` (snapshot and plan) and `apply_seconds` for measurement; the job row's `result` keeps the counts text of [Schema (slice 3)](#schema-slice-3) with `capped_events` added.
 10. One alias rebuild per application. `_scene_move_sightings` gains `finish=True`; the repair passes `finish=False` for each target and then rebuilds the aliases of every moved key and remaps the embeddings of every source and target once. Both read only the final membership, so the result is the same as rebuilding after each target. Each rebuild reads the whole episode (`KEY_SUBJECTS_SQL` seeks `scene_observation_episode` and filters the key), which made the first build's apply 1.27 s at 20,000 sightings with 91 targets; see the cost below.
 11. The guard compares the inputs themselves, kept in the snapshot as tuples, not a digest of them. Hashing the JSON text of 20,000 rows took about 100 ms inside the lock; an exact tuple comparison is cheaper and cannot collide.
-12. Size cap (question 18). Before the snapshot, the drain counts the episode's sightings on its polling connection (`scene_observation_episode`). Above the cap the episode is not read or computed: the job becomes `done` with result `too_large`, and `repair_too_large` counts it. A later trigger re-arms it as usual and the count is taken again, so an episode is repaired once the cap is raised past it. The cap is `detector.tracking.scene_repair_max_sightings` (default 5,000, from 100 to 100,000; constant `REPAIR_MAX_SIGHTINGS`).
+12. Size cap (question 18). The drain selects a job and counts the episode's sightings in the same read transaction as the plan inputs on its polling connection (`scene_observation_episode`). Above the cap the episode is not read or computed: the job becomes `done` with result `too_large`, and `repair_too_large` counts it. A later trigger re-arms it as usual and the count is taken again, so an episode is repaired once the cap is raised past it. The cap is `detector.tracking.scene_repair_max_sightings` (default 5,000, from 100 to 100,000; constant `REPAIR_MAX_SIGHTINGS`).
 13. Off switch (question 18). `detector.tracking.scene_repair_enabled` (default on). The worker reads the tracking configuration on every poll, so both settings apply live: the configuration apply classifies them as `TRACKING_REPAIR_FIELDS`, reports `scene_repair` as hot-updated and restarts nothing. Turned off, the worker drains nothing; arming goes on, so turning it back on drains the queued jobs (those armed more than 20 minutes earlier no longer wait for a pending chunk). The status entry carries `repair_enabled` (1 or 0) and `repair_max_sightings`, the settings the worker last applied, and `repair_too_large`. The General settings page has a toggle beside the relink settings; the cap has no field.
 14. Detach groups and same-instant partners (code review, finding 3, I8). A detached sighting that forms a same-instant pair with an earlier sighting of its group, or with an earlier detached sighting that chose the same existing subject, gets a new subject of its own. Before, the same-instant check dropped both, and a second run, with the subjects the first had changed, moved one of them: 10 of 12,000 random scenes needed a second run. With the change, 0 of 40,000 do, and order independence and monotonicity still hold on all of them. The test "a detach group conflicting with itself" now expects the later sighting in its own new subject.
 15. Arming (code review, finding 4). A finished tracking state arms the job only when the stored state was not finished before, or the write carries different tracked sightings (a later chunk). A repeat of the same finished state no longer re-runs a full repair.
+16. Recording continuity (#550). Each track belongs to one camera, event and tracking key. The planner combines the episode and job gap ends with the boundaries carried by individual sightings. A sample at a gap end belongs to the earlier span. A sample at or before its own declared boundary cannot support a move. Placement, detachment, following a refinement key and following a moved main sighting all respect these spans. Replaying a chunk retains gaps recorded by previous chunks.
 
 Cost `[measured]`, on the development host with other work running (load about 5), synthetic stores, medians of 5 runs at T08's size and 3 at 20,000. People walk back and forth in separate lanes of one camera, tracked at 5 fps in 30 s runs, with a two-sighting refinement burst every 3 s and a live sighting every 2 s; every fourth burst is put into the next person's subject by SQL. The worst case adds four chained events whose follow rule forces three test rounds, a cap freeze and a final application (`_scene_effective_subjects` forced after the real call). The script is not in the repository.
 

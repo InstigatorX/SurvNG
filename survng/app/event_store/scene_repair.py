@@ -16,7 +16,7 @@ import uuid
 from ..database_polling import polling_connection
 from ..incident_utils import display_confidence
 from .scene_alert_policy import may_raise, notifying_subjects, visible_decision
-from .scene_association import FINISHED_TRACKING, RepairInput, Sighting, finalize_plan, repair_proposals
+from .scene_association import FINISHED_TRACKING, RepairInput, Sighting, finalize_plan, recording_gap_ends, repair_proposals
 from .scenes import LIVE_SUPERSEDED_SQL
 
 # The repair waits for a pending analysis chunk at most this long from when
@@ -62,12 +62,23 @@ _ANALYSIS_PENDING = (
     "or (a.state in ('queued','running') and (a.admission='automatic' "
     "or (a.requested_until>:now and a.request_end_epoch>a.start_epoch)))))"
 )
+_REPAIR_DUE = (
+    "j.state='queued' and j.next_attempt_at<=:now "
+    "and (j.armed_at<=:now-:wait or not " + _ANALYSIS_PENDING + ")"
+)
 NEXT_REPAIR_JOB_SQL = (
     "select j.episode_id," + _ANALYSIS_PENDING + " pending from scene_subject_repair_jobs j "
-    "where j.state='queued' and j.next_attempt_at<=:now "
-    "and (j.armed_at<=:now-:wait or not " + _ANALYSIS_PENDING + ") "
-    "order by j.next_attempt_at,j.episode_id limit 1"
+    "where " + _REPAIR_DUE + " order by j.next_attempt_at,j.episode_id limit 1"
 )
+_REPAIR_SIZE = "select count(*) from scene_observations where episode_id=?"
+
+
+def _still_due(conn, episode_id, now):
+    # A viewer can renew expired demand without changing the job's state.
+    return conn.execute("select 1 from scene_subject_repair_jobs j where j.episode_id=:episode and " + _REPAIR_DUE,
+                        {"episode": episode_id, "now": now, "wait": REPAIR_MAX_WAIT_SECONDS}).fetchone() is not None
+
+
 # The first stored tracking state of each member event, as path 8 reads it.
 EPISODE_TRACKING_SQL = (
     "select e.id,(select json_extract(j.value,'$.object_tracking.state') "
@@ -124,9 +135,9 @@ class _Snapshot:
         return self._visible.get(event_id, set())
 
 
-def _digest(rows, locked, tracking, job):
+def _digest(rows, locked, tracking, job, gap_ends):
     """The guard's inputs, compared whole: exact, and cheaper than hashing their text."""
-    return tuple(rows), tuple(locked), tuple(map(tuple, tracking)), job
+    return tuple(rows), tuple(locked), tuple(map(tuple, tracking)), job, gap_ends
 
 
 def _eligible(outcome):
@@ -165,38 +176,54 @@ class EventStoreSceneRepairMixin:
         """
         now = time.time() if now is None else float(now)
         limit = self._scene_repair_max_sightings
-        with polling_connection(self.db_path) as conn:
-            row = conn.execute(NEXT_REPAIR_JOB_SQL, {"now": now, "wait": REPAIR_MAX_WAIT_SECONDS}).fetchone()
-            if row is None:
-                return None
-            # Counted on the index before anything is read or parsed.
-            size = conn.execute("select count(*) from scene_observations where episode_id=?", (row[0],)).fetchone()[0]
-        episode_id, pending = row[0], bool(row[1])
-        if pending:
-            self._count_scene_repair(repair_wait_expired=1)
-        if size > limit:
-            with self._lock, self._connect() as conn:
-                conn.execute("begin immediate")
-                conn.execute("update scene_subject_repair_jobs set state='done',attempts=0,last_attempt_at=?,"
-                             "result='too_large' where episode_id=? and state='queued'", (now, episode_id))
-            self._count_scene_repair(repair_too_large=1)
-            return {"episode_id": episode_id, "result": "too_large", "moved": 0, "sightings": int(size)}
+        episode_id = None
+        started = time.perf_counter()
         try:
-            return self.repair_scene_subjects(episode_id, now=now)
+            # Selection, size cap and inputs must see the same recording and
+            # lease state. End this read transaction before computing a plan.
+            with polling_connection(self.db_path) as conn, conn:
+                conn.execute("begin")
+                row = conn.execute(NEXT_REPAIR_JOB_SQL, {"now": now, "wait": REPAIR_MAX_WAIT_SECONDS}).fetchone()
+                if row is None:
+                    return None
+                episode_id = row[0]
+                size = conn.execute(_REPAIR_SIZE, (episode_id,)).fetchone()[0]
+                if size <= limit:
+                    snapshot = self._scene_repair_snapshot(episode_id, conn=conn)
+            if row[1]:
+                self._count_scene_repair(repair_wait_expired=1)
+            if size > limit:
+                with self._lock, self._connect() as conn:
+                    conn.execute("begin immediate")
+                    if not _still_due(conn, episode_id, now):
+                        return None
+                    size = conn.execute(_REPAIR_SIZE, (episode_id,)).fetchone()[0]
+                    if size <= limit:
+                        return None
+                    conn.execute("update scene_subject_repair_jobs set state='done',attempts=0,last_attempt_at=?,"
+                                 "result='too_large' where episode_id=?", (now, episode_id))
+                self._count_scene_repair(repair_too_large=1)
+                return {"episode_id": episode_id, "result": "too_large", "moved": 0, "sightings": int(size)}
+            return self._compute_scene_repair(episode_id, snapshot, started, now, queued=True)
         except Exception as error:
-            self._scene_repair_failed(episode_id, getattr(error, "reason", "error"), now=now)
+            if episode_id is not None:
+                self._scene_repair_failed(episode_id, getattr(error, "reason", "error"), now=now)
             raise
 
     def repair_scene_subjects(self, episode_id, *, now=None):
         """Compute the episode's repair on a snapshot, then apply it under the guard."""
         started = time.perf_counter()
         snapshot = self._scene_repair_snapshot(episode_id)
+        return self._compute_scene_repair(episode_id, snapshot, started, now, queued=False)
+
+    def _compute_scene_repair(self, episode_id, snapshot, started, now, *, queued):
         if snapshot is None:
             return {"episode_id": episode_id, "result": "missing", "moved": 0}
         proposals = repair_proposals(snapshot.data)
         plan = finalize_plan(snapshot.data, proposals)
         computed = time.perf_counter()
-        result = self._scene_repair_apply(snapshot, proposals, plan, time.time() if now is None else float(now))
+        result = self._scene_repair_apply(snapshot, proposals, plan, time.time() if now is None else float(now),
+                                          queued=queued)
         result.update(compute_seconds=computed - started, apply_seconds=time.perf_counter() - computed)
         return result
 
@@ -219,7 +246,7 @@ class EventStoreSceneRepairMixin:
 
     @staticmethod
     def _scene_repair_inputs(conn, episode_id, *, payloads):
-        episode = conn.execute("select incident_id from scene_episodes where id=?", (episode_id,)).fetchone()
+        episode = conn.execute("select incident_id,coverage_json from scene_episodes where id=?", (episode_id,)).fetchone()
         if episode is None:
             return None
         columns = "id,object_id,track_key,camera_id,captured_epoch,event_id" + (",payload_json" if payloads else "")
@@ -227,36 +254,42 @@ class EventStoreSceneRepairMixin:
                             "order by captured_epoch,id", (episode_id,)).fetchall()
         locked = [row[0] for row in conn.execute(EPISODE_LOCKED_SQL, (episode_id,))]
         tracking = [[row[0], row[1]] for row in conn.execute(EPISODE_TRACKING_SQL, (episode_id,))]
-        job = conn.execute("select state from scene_analysis_jobs where episode_id=?", (episode_id,)).fetchone()
-        job = job[0] if job is not None else None
-        digest = _digest((row[:5] for row in rows), locked, tracking, job)
-        return episode[0], digest, rows, locked, tracking
+        job = conn.execute("select state,coverage_gaps_json from scene_analysis_jobs where episode_id=?",
+                           (episode_id,)).fetchone()
+        gaps = list(json.loads(episode[1]).get("gaps") or [])
+        if job:
+            gaps.extend(json.loads(job[1]))
+        gap_ends = recording_gap_ends(gaps)
+        digest = _digest((row[:6] for row in rows), locked, tracking, job[0] if job else None, gap_ends)
+        return episode[0], digest, rows, locked, tracking, gap_ends
 
-    def _scene_repair_snapshot(self, episode_id):
-        with self._connect() as conn:
-            conn.execute("begin")
-            try:
-                inputs = self._scene_repair_inputs(conn, episode_id, payloads=True)
-            finally:
-                conn.execute("commit")
+    def _scene_repair_snapshot(self, episode_id, *, conn=None):
+        if conn is None:
+            with self._connect() as reader:
+                reader.execute("begin")
+                return self._scene_repair_snapshot(episode_id, conn=reader)
+        inputs = self._scene_repair_inputs(conn, episode_id, payloads=True)
         if inputs is None:
             return None
-        incident_id, digest, rows, locked, tracking = inputs
+        incident_id, digest, rows, locked, tracking, gap_ends = inputs
         data = RepairInput(
             sightings=tuple(Sighting(row[0], row[1], row[3], row[4], row[2], row[6]) for row in rows),
             events={row[0]: int(row[5]) for row in rows},
             locked=frozenset(locked),
+            gap_ends=gap_ends,
             finished=frozenset(int(event_id) for event_id, state in tracking if state in FINISHED_TRACKING),
         )
         return _Snapshot(episode_id, incident_id, digest, data)
 
     # Apply.
 
-    def _scene_repair_apply(self, snapshot, proposals, plan, now):
+    def _scene_repair_apply(self, snapshot, proposals, plan, now, *, queued):
         counts = {}
         events = snapshot.data.events
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
+            if queued and not _still_due(conn, snapshot.episode_id, now):
+                return {"episode_id": snapshot.episode_id, "result": "deferred", "moved": 0}
             current = self._scene_repair_inputs(conn, snapshot.episode_id, payloads=False)
             if current is None or current[:2] != (snapshot.incident_id, snapshot.digest):
                 given_up = self._scene_repair_attempt(conn, snapshot.episode_id, now, "guard")
