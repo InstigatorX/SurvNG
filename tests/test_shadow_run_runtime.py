@@ -439,6 +439,109 @@ def test_weak_only_kinds_ignored_inside_open_stretches_are_counted_for_the_repor
     assert "weak opening was refused at a place that never had a strong detection: 3" in render_markdown(report)
 
 
+class _SequenceDetector(_Detector):
+    """Returns the next answer on each call (the last one repeats)."""
+
+    def __init__(self, answers):
+        super().__init__([])
+        self.answers = list(answers)
+
+    def detect_enrichment(self, frame, confidence_threshold=None):
+        self.calls += 1
+        return list(self.answers.pop(0) if len(self.answers) > 1 else self.answers[0])
+
+
+def _sweep_runtime(tmp_path, detector, change=True):
+    manager = _manager(tmp_path, detector)
+    worker = manager.workers["door"]
+    worker.capture.frame_ready = lambda source: True
+    worker.motion_runtime = SimpleNamespace(scene_change_since=lambda epoch: change)
+    runtime = ShadowRuntime(manager)
+    runtime._executor = __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=1)
+    return runtime
+
+
+def _step(runtime, mono, ahead=0.0):
+    runtime._plan_sweeps(time.time(), mono)
+    for _ in range(20):
+        runtime._submit(time.time() + ahead)
+        for _camera, (_job, future) in list(runtime._inflight.items()):
+            future.result(timeout=5)
+        runtime._collect()
+        if not runtime._inflight and not any(runtime._queued.values()):
+            break
+
+
+def test_a_camera_without_triggers_finds_a_night_cat_by_sweeping(tmp_path):
+    faint = {"label": "cat", "confidence": 0.3, "box": {"x1": 300, "y1": 200, "x2": 360, "y2": 260}}
+    strong = {"label": "cat", "confidence": 0.8, "box": {"x1": 300, "y1": 200, "x2": 360, "y2": 260}}
+    runtime = _sweep_runtime(tmp_path, _SequenceDetector([[faint], [strong]]))
+    try:
+        _step(runtime, 0.0)  # the first sweep sees a faint cat: it starts a look window
+        assert runtime.engine.counters["triggers"] == 1
+        _step(runtime, 0.5, ahead=1.2)  # the window's first looks see it clearly
+        stretch = runtime.engine.stretch_open("door")
+        assert stretch is not None and "animal" in stretch.kinds and stretch.trigger_source == "sweep"
+        triggers = [r for r in runtime.engine.records if r["type"] == "trigger"]
+        assert [r["source"] for r in triggers] == ["sweep"]
+        assert runtime.ledger.totals()["sweep"]["count"] == 1 and runtime.ledger.totals()["sweep_window"]["count"] == 1
+        # While the stretch is open, sweeps are skipped (its watch looks cover it).
+        runtime._plan_sweeps(time.time(), 500.0)
+        assert not any(plan.reason == "sweep" for plan in runtime._queued.get("door", []))
+        runtime._flush()
+        report = build_report(runtime.store, date.today(), ShadowSettings())
+        assert report["sweep"]["looks"] == 1 and report["sweep"]["windows"] == 1 and report["sweep"]["stretches"] == 1
+        assert summary(report)["sweep_stretches"] == 1
+    finally:
+        runtime._executor.shutdown(wait=True)
+
+
+def test_a_camera_with_nothing_in_view_sweeps_but_opens_nothing(tmp_path):
+    runtime = _sweep_runtime(tmp_path, _Detector([]))
+    try:
+        for mono in (0.0, 10.0, 20.0, 30.0):
+            _step(runtime, mono)
+        assert runtime.ledger.totals()["sweep"]["count"] == 4
+        assert runtime.engine.counters["triggers"] == 0 and runtime.engine.stretch_open("door") is None
+        assert "sweep_window" not in runtime.ledger.totals()
+    finally:
+        runtime._executor.shutdown(wait=True)
+
+
+def test_the_sweep_cadence_follows_the_change_signal(tmp_path):
+    for change, expected in ((True, [0.0, 10.0, 20.0, 30.0]), (False, [0.0, 120.0])):
+        runtime = _sweep_runtime(tmp_path / str(change), _Detector([]), change=change)
+        due = []
+        for mono in [i * 5.0 for i in range(26)]:  # 0..125 s
+            if runtime._sweep_due("door", runtime.manager.workers["door"], mono):
+                due.append(mono)
+                runtime._last_sweep["door"] = (time.time(), mono)
+        assert due[:len(expected)] == expected if change else due == expected
+        runtime._executor.shutdown(wait=True)
+
+
+def test_sweeps_skip_a_camera_in_a_gap_switched_off_or_without_a_fresh_frame(tmp_path):
+    runtime = _sweep_runtime(tmp_path, _Detector([]))
+    try:
+        worker = runtime.manager.workers["door"]
+        runtime._gaps["door"] = (1, "camera feed stalled")
+        runtime._plan_sweeps(time.time(), 0.0)
+        assert not runtime._queued.get("door")
+        runtime._gaps.clear()
+        worker.capture.frame_ready = lambda source: False
+        runtime._plan_sweeps(time.time(), 0.0)
+        assert not runtime._queued.get("door")
+        worker.capture.frame_ready = lambda source: True
+        runtime.manager.camera_fleet = SimpleNamespace(camera_enabled=lambda camera: False)
+        runtime._plan_sweeps(time.time(), 0.0)
+        assert not runtime._queued.get("door")
+        runtime.manager.camera_fleet = SimpleNamespace(camera_enabled=lambda camera: True)
+        runtime._plan_sweeps(time.time(), 0.0)
+        assert [plan.reason for plan in runtime._queued["door"]] == ["sweep"]
+    finally:
+        runtime._executor.shutdown(wait=True)
+
+
 def test_untrusted_geometry_on_a_zoned_camera_is_flagged_not_zoned(tmp_path):
     camera = CameraConfig(
         id="door", name="Door", stream_url="rtsp://example.invalid/main",

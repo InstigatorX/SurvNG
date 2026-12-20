@@ -41,6 +41,19 @@ class ShadowSettings:
     # A motion analysis result older than this is not "the latest" for a look.
     motion_max_age_s: float = 1.5
 
+    # --- Background sweep -----------------------------------------------------
+    # The shadow run's own equivalent of today's scene discovery: per camera,
+    # one live look at most every sweep_interval_s while the camera's motion
+    # runtime reports change since the last sweep, otherwise every
+    # sweep_heartbeat_s. Defaults mirror detector.scene_discovery_interval_seconds
+    # and scene_discovery_heartbeat_seconds, kept separate so they can be tuned
+    # here without touching today's system.
+    sweep_enabled: bool = True
+    sweep_interval_s: float = 10.0
+    sweep_heartbeat_s: float = 120.0
+    # A sweep look runs the crop pass under the same rules as any live look.
+    sweep_crop_pass: bool = True
+
     # --- Admission and cost --------------------------------------------------
     # A look not admitted to the detector within this time is shed.
     admission_budget_s: float = 3.0

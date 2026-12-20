@@ -69,6 +69,7 @@ STAGES = (
     "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
     "trigger_lost", "trigger_queue_full", "weak_ignored", "weak_open_refused",
+    "sweep", "sweep_window",
 )
 
 
@@ -137,6 +138,8 @@ class ShadowRuntime:
         self._last_state_seq: int | None = None
         self._streams: dict[str, tuple[Any, str]] = {}
         self._rings: dict[str, collections.deque] = {}
+        # Background sweep: per camera, the epoch and monotonic time of the last sweep look.
+        self._last_sweep: dict[str, tuple[float, float]] = {}
         self._ring_sampled = 0.0
         self._gap_retries: list[tuple[str, str, Any, str, float]] = []
         self._inspector_cursor = 0
@@ -237,6 +240,7 @@ class ShadowRuntime:
             now = time.time()
             for name, step in (
                 ("ring", lambda: self._sample_ring(mono)),
+                ("sweep", lambda: self._plan_sweeps(now, mono)),
                 ("triggers", lambda: self._poll_triggers()),
                 ("collect", self._collect),
                 ("submit", lambda: self._submit(now)),
@@ -350,16 +354,78 @@ class ShadowRuntime:
                 with self._state_events_lock:
                     self._state_events.append(item)
 
-    def _trigger(self, camera: str, t: float, source: str) -> None:
+    def _trigger(self, camera: str, t: float, source: str, *, ring: bool = True) -> None:
         stretch = self.engine.stretch_open(camera)
         self.planner.on_trigger(
             camera, t,
             window_active=self.engine.window_active(camera),
             stretch_open=stretch is not None,
             cpu=self._cpu,
+            ring=ring,
         )
         self.engine.trigger(camera, t, source)
         self.ledger.add("trigger", t=t)
+
+    # ------------------------------------------------------------- sweep
+    def _sweep_due(self, camera: str, worker: Any, now_mono: float) -> bool:
+        """One sweep look per camera: every sweep_interval_s while the scene
+        changes, else every sweep_heartbeat_s (like today's scene discovery)."""
+        s = self.settings
+        last = self._last_sweep.get(camera)
+        if last is None:
+            return True
+        last_epoch, last_mono = last
+        since = now_mono - last_mono
+        if since >= max(s.sweep_interval_s, s.sweep_heartbeat_s):
+            return True
+        if since < s.sweep_interval_s:
+            return False
+        runtime = getattr(worker, "motion_runtime", None)
+        change = getattr(runtime, "scene_change_since", None)
+        if not callable(change):
+            return True  # like scene_change_since on a camera without continuous analysis
+        try:
+            return bool(change(last_epoch))
+        except Exception:
+            return False
+
+    def _plan_sweeps(self, now: float, now_mono: float) -> None:
+        if not self.settings.sweep_enabled:
+            return
+        fleet = getattr(self.manager, "camera_fleet", None)
+        for camera, worker in self._workers().items():
+            # Skipped while a stretch is open (its watch looks cover it), while a
+            # trigger window or look is pending, in a gap, when the camera is
+            # off, or when there is no fresh live frame.
+            if self.engine.stretch_open(camera) is not None or self.engine.window_active(camera):
+                continue
+            if camera in self._gaps or camera in self._inflight or self._queued.get(camera) or self.planner.has_pending(camera):
+                continue
+            try:
+                if fleet is not None and not fleet.camera_enabled(camera):
+                    continue
+            except Exception:
+                continue
+            capture = getattr(worker, "capture", None)
+            ready = getattr(capture, "frame_ready", None)
+            if capture is None or (callable(ready) and not ready("live")):
+                continue
+            if not self._sweep_due(camera, worker, now_mono):
+                continue
+            self._last_sweep[camera] = (now, now_mono)
+            self._queued.setdefault(camera, []).append(PlannedLook(now, now, camera, LIVE, "sweep"))
+
+    def _after_sweep(self, camera: str, look: Look) -> None:
+        """A sweep never opens anything itself: a kind at or above the floor
+        starts a look window exactly as a trigger would."""
+        self.ledger.add("sweep", t=look.t)
+        self.engine.record_sweep(camera, look.t)
+        if look.status != LOOK_OK or self.engine.stretch_open(camera) is not None or self.engine.window_active(camera):
+            return
+        if any(self.settings.kind_of(d.label) and d.reporting and d.confidence >= self.settings.floor_confidence
+               for d in look.detections):
+            self._trigger(camera, look.t, "sweep", ring=False)
+            self.ledger.add("sweep_window", t=look.t)
 
     # ------------------------------------------------------------- looks
     def _submit(self, now: float) -> None:
@@ -499,7 +565,8 @@ class ShadowRuntime:
         crop_hit = False
         crop = False
         kinds_found = any(self.settings.kind_of(d.label) for d in detections)
-        if status == LOOK_OK and motion_box is not None and (not kinds_found or job.force_crop):
+        crop_allowed = job.plan.reason != "sweep" or self.settings.sweep_crop_pass
+        if status == LOOK_OK and crop_allowed and motion_box is not None and (not kinds_found or job.force_crop):
             region = _crop_region(motion_box, width, height, self.settings.crop_margin)
             if region is not None:
                 x1, y1, x2, y2 = region
@@ -544,6 +611,8 @@ class ShadowRuntime:
             self.engine.look(look)
             self.ledger.add("engine", t=look.t, count=1, seconds=time.monotonic() - started)
             self._detector_busy(camera, look)
+            if job.plan.reason == "sweep":
+                self._after_sweep(camera, look)
 
     def _detector_busy(self, camera: str, look: Look) -> None:
         if look.status == LOOK_SHED:
