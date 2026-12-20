@@ -1278,6 +1278,59 @@ def test_fresh_tracking_reads_each_frame_once_and_loads_unrelated_context(tmp_pa
                             "where track_key like '%:tracking:%'").fetchone()[0] == 1
 
 
+@pytest.mark.parametrize("count", [40, 408])
+def test_tracking_batches_projection_writes_without_marking_live_decisions(tmp_path, count):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    original = _tracking_frames(1, zones=["gate"])
+    store.update_object_tracking(event["id"], original)
+    store.enqueue_scene_tracking(event["id"], 1000, 1060, deferred=True)
+    incident = store.scene_incident(event_id=event["id"])["id"]
+    store.request_incident_analysis(incident)
+    job = store.claim_scene_tracking("gate", "worker")
+    assert job["admission"] == "demand"
+    payload = _tracking_frames(count, zones=["gate"])
+    payload["scene_analysis_job"] = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+    # Replay a live decision and add a different policy on the same sighting.
+    payload["scene_observations"].append({**payload["scene_observations"][0], "alert_eligible": False})
+    calls = []
+    connect = store._connect
+
+    def measured():
+        conn = connect()
+        execute, many = conn.execute, conn.executemany
+
+        def record(sql, *args):
+            calls.append(sql)
+            return execute(sql, *args)
+
+        def record_many(sql, rows):
+            rows = list(rows)
+            calls.extend([sql] * len(rows))
+            return many(sql, rows)
+
+        conn.execute, conn.executemany = record, record_many
+        return conn
+
+    store._connect = measured
+    store.update_object_tracking(event["id"], payload)
+    with connect() as conn:
+        decisions = conn.execute(
+            "select o.captured_epoch,d.payload_json,r.decision_id from scene_observations o "
+            "join scene_observation_decisions d on d.observation_id=o.id "
+            "left join scene_retrospective_decisions r on r.decision_id=d.id "
+            "where o.track_key like '%:tracking:%' order by o.captured_epoch,d.rowid").fetchall()
+        assert len(decisions) == count + 1
+        assert [json.loads(r[1])["eligible"] for r in decisions[:2]] == [True, False]
+        assert [r[0] for r in decisions if r[2] is None] == [1000.125]
+        assert conn.execute("select count(*) from scene_observation_zones where zone='gate'").fetchone()[0] == count
+        assert not conn.execute("pragma foreign_key_check").fetchall()
+    assert 0 < sum("where object_id=(select object_id from scene_track_aliases" in sql
+                   for sql in calls) <= 2
+    for table in ("scene_observation_decisions", "scene_retrospective_decisions", "scene_observation_zones"):
+        assert 0 < sum(f"into {table}" in sql for sql in calls) <= count // 200 + 2, table
+
+
 def test_tracking_acquisition_batches_sql_and_avoids_writer_callbacks(tmp_path, monkeypatch):
     from survng.app.main_database import MainDatabaseConnection
 

@@ -216,7 +216,9 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         # Replays still need collision checks, measurement updates and media
         # retries. Batch only their initial reads. A prior request can repair a
         # shared observation, so discard the snapshot after any write.
-        remaining = [key for key in frames if key not in fresh]
+        # A tracking checkpoint also carries the event's earlier scene
+        # samples. Batch their immutable read alongside any tracker replay.
+        remaining = [key for key, *_ in requests if isinstance(key, str) and key not in fresh] if frames else []
         prefetched = self._samples_by_id(conn, remaining) if len(remaining) > 1 else {}
         read_at = conn.total_changes
         for sample_id, captured, source, status, metadata, observations in requests:

@@ -258,6 +258,7 @@ _SLOW_SITE_FIELDS = (
     "max_scene_ingest_sql_ms", "last_scene_ingest_sql_ms",
     "max_scene_project_ms", "last_scene_project_ms",
     "max_scene_project_sql_ms", "last_scene_project_sql_ms",
+    "max_alert_refresh_ms", "last_alert_refresh_ms",
     "max_sample_load_ms", "last_sample_load_ms",
     "max_sample_load_sql_ms", "last_sample_load_sql_ms",
     *(prefix + field for field in ACQUISITION_PROFILE_FIELDS for prefix in ("last_", "max_")),
@@ -362,6 +363,8 @@ def _database_snapshot(
     raw = raw if isinstance(raw, dict) else {}
     domains = raw.get("domains")
     domains = domains if isinstance(domains, dict) else {}
+    holds = raw.get("scene_writer_holds")
+    holds = holds if isinstance(holds, dict) else {}
     return {
         "metric_failures": _optional_number(raw.get("metric_failures")),
         "domains": {
@@ -379,6 +382,10 @@ def _database_snapshot(
             if _motion_identifier(name) is not None
         },
         "main_write_lock": _write_lock_snapshot(write_lock),
+        "scene_writer_holds": {
+            name: _histogram_snapshot(holds.get(name))
+            for name in ("update_object_tracking", "_scene_repair_apply")
+        },
         "slow_transactions": _slow_sites_snapshot(raw.get("slow_transactions")),
         "subsecond_transactions": _slow_sites_snapshot(raw.get("subsecond_transactions")),
         "event_store_locks": _event_store_locks_snapshot(event_store),

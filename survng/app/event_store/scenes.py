@@ -63,15 +63,18 @@ LOGGER = logging.getLogger(__name__)
 # Inclusive timings: projection and sample loading can run inside ingestion.
 SCENE_PROFILE_FIELDS = (
     "scene_ingest_ms", "scene_ingest_sql_ms", "scene_project_ms", "scene_project_sql_ms",
-    "sample_load_ms", "sample_load_sql_ms", "loaded_samples_count", *SCENE_WORK_FIELDS,
+    "sample_load_ms", "sample_load_sql_ms", "loaded_samples_count", "alert_refresh_ms", *SCENE_WORK_FIELDS,
 )
 SCENE_INGEST_PROFILE_FIELDS = SCENE_PROFILE_FIELDS + ACQUISITION_PROFILE_FIELDS
 
 
-def timed_scene_phase(field, sql_field):
+def timed_scene_phase(field, sql_field=None):
     def decorate(method):
         @wraps(method)
         def measured(self, conn, *args, **kwargs):
+            # Alert refresh also accepts a plain sqlite3 connection.
+            if not hasattr(conn, "time_phase"):
+                return method(self, conn, *args, **kwargs)
             with conn.time_phase(field, sql_field=sql_field):
                 return method(self, conn, *args, **kwargs)
 
@@ -1161,12 +1164,17 @@ class EventStoreSceneMixin:
         if facets:
             conn.executemany("insert or ignore into scene_facet_zones(value) values(?)",
                              [(zone,) for zone in facets])
-        if zones:
-            conn.executemany(
-                "insert into scene_observation_zones(observation_id,episode_id,zone,displayable) "
-                "values(?,?,?,?) on conflict(observation_id,zone) do update set "
+        # executemany still steps SQLite once per zone. Keep each multi-row
+        # statement under 999 bound parameters, including the episode IDs.
+        rows = [(obs, episode_id, zone, visible) for (obs, zone), visible in zones.items()]
+        for start in range(0, len(rows), 200):
+            page = rows[start:start + 200]
+            conn.execute(
+                "insert into scene_observation_zones(observation_id,episode_id,zone,displayable) values "
+                + ",".join(["(?,?,?,?)"] * len(page)) +
+                " on conflict(observation_id,zone) do update set "
                 "displayable=excluded.displayable where excluded.displayable>scene_observation_zones.displayable",
-                [(obs, episode_id, zone, visible) for (obs, zone), visible in zones.items()],
+                [value for row in page for value in row],
             )
 
     def _scene_resolve(self, conn, incident_id):
@@ -1903,17 +1911,12 @@ class EventStoreSceneMixin:
             else:
                 seen[row["source_id"]]=object_id
 
-    def _scene_record_decision(self, conn, observation_id, item, *, legacy=False, retrospective=False,
-                               known_decisions=()):
-        """Append policy interpretation without rewriting acquired evidence.
-
-        ``retrospective``: the decision comes from analysis requested after the
-        fact; only a decision this call inserts is marked, so one live work
-        already recorded keeps notifying.
-        """
+    @staticmethod
+    def _scene_decision_row(observation_id, item, *, legacy=False, known_decisions=()):
+        """Build one policy interpretation without rewriting acquired evidence."""
         explicit = "alert_eligible" in item
         if not explicit and not (legacy and "incident_eligible" in item):
-            return False
+            return None
         decision = {"label": item["label"],
                     "eligible": bool(item["alert_eligible"] if explicit else item["incident_eligible"]),
                     "reasons": item.get("alert_reasons", item.get("incident_ineligible_reasons", [])),
@@ -1922,12 +1925,35 @@ class EventStoreSceneMixin:
         source = "explicit" if explicit else "legacy"
         decision_id = hashlib.sha256(_json([observation_id, source, decision]).encode()).hexdigest()
         if decision_id in known_decisions:
-            return False
-        inserted = bool(conn.execute("insert or ignore into scene_observation_decisions values(?,?,?,?)",
-                                     (decision_id, observation_id, source, payload)).rowcount)
-        if inserted and (retrospective or self._scene_regrouping_pinned(conn, observation_id, source, payload)):
-            conn.execute("insert or ignore into scene_retrospective_decisions values(?)", (decision_id,))
-        return inserted
+            return None
+        return decision_id, observation_id, source, payload
+
+    def _scene_record_decision(self, conn, observation_id, item, *, legacy=False, retrospective=False):
+        row = self._scene_decision_row(observation_id, item, legacy=legacy)
+        return row is not None and self._scene_store_decisions(conn, [row], retrospective)
+
+    def _scene_store_decisions(self, conn, rows, retrospective):
+        """Fold decisions in candidate order. Never mark a replayed live decision."""
+        changed = False
+        for start in range(0, len(rows), 200):
+            page = rows[start:start + 200]
+            # The alert trigger uses decision rowid to break ties. RETURNING
+            # order does not matter, only which IDs were inserted by this pass.
+            added = {r[0] for r in conn.execute(
+                "insert or ignore into scene_observation_decisions values "
+                + ",".join(["(?,?,?,?)"] * len(page)) + " returning id",
+                [value for row in page for value in row],
+            )}
+            if not added:
+                continue
+            changed = True
+            if not retrospective:
+                added = {key for key, obs, source, payload in page if key in added
+                         and self._scene_regrouping_pinned(conn, obs, source, payload)}
+            if added:
+                conn.execute("insert or ignore into scene_retrospective_decisions "
+                             "select value from json_each(?)", (_json(sorted(added)),))
+        return changed
 
     def _scene_regrouping_pinned(self, conn, observation_id, source, payload):
         """Whether the repair pinned this observation's outcome: a relabelled decision stays marked."""
@@ -1992,6 +2018,7 @@ class EventStoreSceneMixin:
         """Store the event's alert decisions; return whether they changed (``_scene_refresh_alerts_many``)."""
         return self._scene_refresh_alerts_many(conn, (event_id,))[int(event_id)].changed
 
+    @timed_scene_phase("alert_refresh_ms")
     def _scene_refresh_alerts_many(self, conn, event_ids):
         """Store the events' alert decisions; return each event's ``AlertRefresh``, by event id.
 
@@ -2249,6 +2276,15 @@ class EventStoreSceneMixin:
                 continue
         owners = {}
         replays = {}
+        # Only cache positive lookups for this projection. Several track keys
+        # can name the same subject and even a keyless sighting advances it.
+        alias_subjects, last_seen = {}, {}
+
+        def invalidate_assignments():
+            replays.clear()
+            alias_subjects.clear()
+            last_seen.clear()
+
         if sources:
             rows = conn.execute(
                 "select o.id,o.episode_id,o.snapshot_path!='',o.recording_path!='',a.track_key,"
@@ -2262,6 +2298,12 @@ class EventStoreSceneMixin:
                     replays[source] = (snapshot, alias, json.loads(decisions))
 
         facets, zones = set(), {}
+        pending_decisions = []
+
+        def note_decision(observation_id, item, index, known=()):
+            decision = self._scene_decision_row(observation_id, item, legacy=index is not None, known_decisions=known)
+            if decision is not None:
+                pending_decisions.append(decision)
 
         def note_zones(observation_id, item, *, fresh=False):
             names = item.get("zones")
@@ -2389,8 +2431,7 @@ class EventStoreSceneMixin:
                     index is not None and item.get("snapshot_visible") is not False and row.get("snapshot_path"))
                 if (not association_key or alias == association_key) and (has_snapshot or not offered):
                     note_zones(observation_id, item)
-                    changed = self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
-                                                          retrospective=retrospective, known_decisions=decisions) or changed
+                    note_decision(observation_id, item, index, decisions)
                     continue
             existing = None
             if source_observation_id in owners or observation_id in stored:
@@ -2402,12 +2443,11 @@ class EventStoreSceneMixin:
                 if getattr(conn, "recording_verdicts", None) and self._recordings.retry(conn, "scene_id", observation_id):
                     changed = True
                 note_zones(observation_id, item)
-                changed = self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
-                                                      retrospective=retrospective) or changed
+                note_decision(observation_id, item, index)
                 if association_key:
                     prior_track=conn.execute("select object_id from scene_track_aliases where episode_id=? and track_key=?",(episode_id,association_key)).fetchone()
                     if prior_track and prior_track[0]!=existing["object_id"]:
-                        replays.clear()
+                        invalidate_assignments()
                         changed=self._scene_join_subjects(conn,existing["object_id"],prior_track[0]) or changed
                     if (prior_track and prior_track[0] != existing["object_id"]) or (
                             not prior_track and not (existing["association_locked"] or existing["label_override"])):
@@ -2419,7 +2459,10 @@ class EventStoreSceneMixin:
                     changed=True
                 continue
             previous = None
-            if association_key:
+            if association_key in alias_subjects:
+                subject = alias_subjects[association_key]
+                previous = {"object_id": subject, "captured_epoch": last_seen[subject]}
+            elif association_key:
                 # Seek the last sighting of this alias directly. Scanning the
                 # episode backwards can visit every unrelated sighting per frame.
                 previous = conn.execute(
@@ -2427,6 +2470,9 @@ class EventStoreSceneMixin:
                     "where object_id=(select object_id from scene_track_aliases where episode_id=? and track_key=?) "
                     "and episode_id=? order by captured_epoch desc limit 1",
                     (episode_id, association_key, episode_id)).fetchone()
+                if previous is not None:
+                    alias_subjects[association_key] = previous["object_id"]
+                    last_seen[previous["object_id"]] = previous["captured_epoch"]
             keyless, judged = association_key != track_key, {}
             if previous is not None and not _tracked(association_key) and self._scene_assignment_refusal(
                     conn, previous["object_id"], item, captured, camera_id, association_key, judged):
@@ -2452,7 +2498,7 @@ class EventStoreSceneMixin:
             if len(shared_ids)==1:
                 retained=next(iter(shared_ids))
                 if previous is not None:
-                    replays.clear()
+                    invalidate_assignments()
                 if (self._scene_join_subjects(conn,retained,previous["object_id"]) if previous is not None
                         else not self._scene_assignment_refusal(conn, retained, item, captured, camera_id,
                                                                 association_key, judged)):
@@ -2495,15 +2541,19 @@ class EventStoreSceneMixin:
             if reason:
                 self._recordings.record_issue(conn, "scene_id", observation_id, recording, reason)
             note_zones(observation_id, item, fresh=True)
-            self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
-                                        retrospective=retrospective)
+            note_decision(observation_id, item, index)
             changed = True
             stored.add(observation_id)
+            if object_id in last_seen:
+                last_seen[object_id] = max(last_seen[object_id], captured)
             if not late_sighting and not _tracked(track_key) and clock_class(item) == "main":
                 late_sighting = True
             settling.append(object_id)
             if claim_since is not None:
                 claims.append((observation_id, claim_since, captured))
+        # Association reads sightings and aliases, not their alert decisions.
+        # Flush before any presentation decision, backfill or alert refresh.
+        changed = self._scene_store_decisions(conn, pending_decisions, retrospective) or changed
         conn.count_phase_items("projected_new_count", len(stored))
         self._store_projection_zones(conn, episode_id, facets, zones)
         # An untracked main sighting stored after tracking finished: the

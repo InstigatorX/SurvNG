@@ -2735,7 +2735,7 @@ class EventStore(
             conn.execute("begin immediate")
             # The authorizer gates writer acquisition. Once owned, avoid
             # a Python callback for every column in each prepared statement.
-            conn.prepare_without_authorizer()
+            conn.prepare_bulk_write()
             row = conn.execute(
                 "select * from events where id = ?",
                 (event_id,),
