@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from .camera_capture import CameraCaptureService, CapturedFrame
+from .recording_process.index import OPEN_SEGMENT_PREVIOUS_SECONDS
 from .recording_media import mp4_video_dimensions, recording_video_lead
 from .config import CameraConfig
 from .object_track.types import TrackingFrameBatch
@@ -56,10 +57,14 @@ class _ReadAhead:
     decoded_through: float
     frames: list[tuple[float, np.ndarray] | DecodedVideoFrame]
     used_at: float
+    # The reader can stop anywhere in a batch, including on the old side
+    # of a decode boundary. Keep its possible cursors without its images.
+    returned_epochs: tuple[float, ...] = ()
 
 
 class TrackingRecorder(Protocol):
     ffmpeg_path: str
+    segment_seconds: float
 
     def recording_rows_between(
         self,
@@ -352,6 +357,7 @@ class CameraFrameTimeline:
         sample_end: float,
         sample_fps: float,
         frame_width: int,
+        after_epoch: float | None,
     ) -> Iterator[tuple[float, np.ndarray] | DecodedVideoFrame]:
         """Samples of one recording file for ``[sample_start, sample_end)``.
 
@@ -381,11 +387,13 @@ class CameraFrameTimeline:
             and ahead.decoded_through > sample_start + 1e-6
         ):
             ahead.used_at = time.monotonic()
-            # Reads only move forward. Release what precedes this window, and
-            # stop claiming to cover it.
+            # A sampling grid can drift a fraction of an interval behind
+            # the nominal start. Allow that only when continuing from an
+            # actual sample on this grid, never for an unrelated window.
+            continuing = after_epoch in ahead.returned_epochs
             ahead.frames = [
                 sample for sample in ahead.frames
-                if sample[0] > sample_start - interval
+                if sample[0] >= sample_start or (continuing and sample[0] > sample_start - interval)
             ]
             ahead.decoded_from = max(ahead.decoded_from, sample_start)
             served = [
@@ -518,7 +526,7 @@ class CameraFrameTimeline:
                 try:
                     for sample in self._row_samples(
                         row, path, row_start, row_end, sample_start, sample_end,
-                        sample_fps, frame_width,
+                        sample_fps, frame_width, after_epoch,
                     ):
                         captured_at, _frame = sample
                         if self.stop_event.is_set():
@@ -556,12 +564,25 @@ class CameraFrameTimeline:
                 break
             last_epoch = captured_at
             frames.append(sample)
+        with self._lock:
+            if self._read_ahead is not None:
+                self._read_ahead.returned_epochs = tuple(sample[0] for sample in frames)
         covered_through = frames[-1][0] if frames else start_epoch
+        # Only the unindexed tail can still be written. Allow one cut plus
+        # the recorder's grace for indexing its just-closed predecessor.
+        pending_from = None
+        segment_seconds = getattr(self.recorder, "segment_seconds", None)
+        if isinstance(segment_seconds, (int, float)):
+            latest_end = max((float(row.get("end_epoch") or 0.0) for row in rows), default=start_epoch)
+            earliest = max(latest_end, time.time() - segment_seconds - OPEN_SEGMENT_PREVIOUS_SECONDS)
+            if earliest < readable_end:
+                pending_from = earliest
         return TrackingFrameBatch(
             tuple(frames),
             covered_through,
             boundary.reason if boundary is not None else None,
             boundary.captured_at if boundary is not None else None,
+            pending_from=pending_from,
         )
 
     def recorded_frames(

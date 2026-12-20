@@ -81,6 +81,8 @@ from .database_retention import DatabaseRetention
 from .face_capture.service import FaceCaptureService
 from .object_classes.service import ObjectClassificationService
 from .evidence_projection import EvidenceProjection
+from .event_store.scene_alert_policy import notifying_subjects, subjects_allow
+from .scene_repair_worker import SceneRepairWorker
 from .motion_analysis import FairMotionAnalysisLimiter
 from .recording_lifecycle import RecordingLifecycle
 from .state_events import StateEventBroker
@@ -409,6 +411,10 @@ class AppManager:
             self.events, lambda: self.semantic_search, self.state_events,
             self._refresh_incident_notification,
         )
+        # Regroups an episode's sightings by its tracks once tracking is done.
+        # scene_repair_enabled and scene_repair_max_sightings apply live: the
+        # worker reads the current configuration on every poll.
+        self.scene_repair = SceneRepairWorker(self.events, settings=lambda: self.config.detector.tracking)
         # Idle unless detector.face_capture_enabled; reads the config each pass.
         self.face_capture = FaceCaptureService(
             config=lambda: self.config,
@@ -947,6 +953,8 @@ class AppManager:
                 )
                 self._started = True
                 self.evidence_projection.start()
+                if getattr(self, "scene_repair", None) is not None:
+                    self.scene_repair.start()
                 if getattr(self, "database_retention", None) is not None:
                     self.database_retention.start()
                 self._start_shadow_run()
@@ -1262,6 +1270,11 @@ class AppManager:
         if speech is not None:
             LOGGER.info("SurvNG shutdown: stopping speech listeners")
             attempt("speech listeners", speech.stop)
+        if getattr(self, "scene_repair", None) is not None:
+            try:
+                self.scene_repair.stop()
+            except Exception as error:
+                raise ManagerShutdownIncompleteError("scene subject repair") from error
         if getattr(self, "evidence_projection", None) is not None:
             try:
                 self.evidence_projection.stop()
@@ -1949,23 +1962,20 @@ class AppManager:
             return not self.config.integration_notifications.exclude_motion
         rules = {zone.name: zone.notifications_enabled for zone in camera.zones} if camera else {}
         # Outcomes only analysis requested after the fact reached (a demand
-        # job on recorded footage) are shown on the incident, never notified:
-        # the decision is judged as if that analysis had not run, including
-        # live legacy outcomes its explicit decisions superseded.
-        subjects = [subject for subject in decision.get("objects", []) if not subject.get("retrospective")]
-        subjects.extend(decision.get("live_superseded_objects") or [])
-        for subject in subjects:
-            zones = subject.get("zones") or []
-            if subject.get("eligible") and (not zones or any(rules.get(zone, True) for zone in zones)):
-                return True
+        # job on recorded footage) are shown on the incident, never notified
+        # (scene_alert_policy.notifying_subjects).
+        subjects = notifying_subjects(decision)
         if subjects:
-            return False
+            return subjects_allow(subjects, zone_enabled=lambda zone: rules.get(zone, True), fallback=False)
         if doorbell_started and camera is not None and camera.doorbell.notify == "never":
-            return False
-        speech_started = "speech" in {event.get("trigger_source"), payload.get("trigger_source")}
-        if speech_started and camera is not None and camera.speech.notify != "motion":
-            return camera.speech.notify == "always"
-        return not self.config.integration_notifications.exclude_motion
+            fallback = False
+        else:
+            speech_started = "speech" in {event.get("trigger_source"), payload.get("trigger_source")}
+            if speech_started and camera is not None and camera.speech.notify != "motion":
+                fallback = camera.speech.notify == "always"
+            else:
+                fallback = not self.config.integration_notifications.exclude_motion
+        return subjects_allow(subjects, zone_enabled=lambda zone: rules.get(zone, True), fallback=fallback)
 
     def identity_people(self) -> list[dict]:
         """People named on the People page (id, name): the incident person

@@ -851,3 +851,18 @@ def test_tracking_reads_recordings_with_the_configured_decode_per_codec(tmp_path
     # A changed choice is not served from the earlier decode.
     assert len(calls) == 2
     assert calls[-1]["codec_decode"] == {"hevc": "gpu_decode"}
+
+
+def test_read_ahead_does_not_replay_before_an_independent_window(tmp_path: Path) -> None:
+    path = tmp_path / "segment.mp4"
+    path.write_bytes(b"segment")
+    recorder = Mock()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+    timeline = _service(recorder=recorder)
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=_grid_decoder([])):
+        timeline.read_recorded_frames(100.0, 104.0, 2.0, 640, after_epoch=99.5)
+        # A different job starts partway between the earlier samples.
+        batch = timeline.read_recorded_frames(104.15, 108.15, 2.0, 640, after_epoch=103.65)
+    assert [sample[0] for sample in batch] == [104.5 + step * 0.5 for step in range(8)]

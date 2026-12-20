@@ -18,6 +18,7 @@ from survng.app.config_application import (
     DETECTOR_OBJECT_TRACKING_RESET_FIELDS,
     DETECTOR_SHARED_ENGINE_FIELDS,
     TRACKING_REID_ENGINE_FIELDS,
+    TRACKING_REPAIR_FIELDS,
     TRACKING_SESSION_FIELDS,
     TRACKING_VISIT_POLICY_FIELDS,
 )
@@ -174,6 +175,7 @@ class ConfigReloadTest(unittest.TestCase):
             TRACKING_SESSION_FIELDS,
             TRACKING_REID_ENGINE_FIELDS,
             TRACKING_VISIT_POLICY_FIELDS,
+            TRACKING_REPAIR_FIELDS,
         )
         depth_groups = (
             DEPTH_ENGINE_FIELDS,
@@ -966,6 +968,29 @@ class ConfigReloadTest(unittest.TestCase):
         self.assertEqual(result["apply_mode"], "hot")
         self.assertIn("detector_policy", result["hot_updated"])
         self.assertFalse(result["camera_workers_restarted"])
+
+    def test_scene_repair_settings_apply_live_without_restarting_tracking(self) -> None:
+        active = Mock()
+        current = AppConfig()
+        active.config = current
+        main.config = current
+        main.manager = active
+        incoming = current.model_copy(deep=True)
+        incoming.detector.tracking.scene_repair_enabled = False
+        incoming.detector.tracking.scene_repair_max_sightings = 2000
+
+        with (
+            patch("survng.app.main.reload_manager") as reload,
+            patch("survng.app.main.save_config"),
+        ):
+            effective, result = main.apply_config_update(incoming)
+
+        reload.assert_not_called()
+        active.reconfigure_object_tracking.assert_not_called()
+        self.assertEqual(result["apply_mode"], "hot")
+        self.assertEqual(result["hot_updated"], ["scene_repair"])
+        self.assertNotIn("tracking_sessions", result["subsystems_restarted"])
+        self.assertFalse(effective.detector.tracking.scene_repair_enabled)
 
     def test_camera_scene_context_policy_hot_applies_without_restarting_cameras(self) -> None:
         active = Mock()

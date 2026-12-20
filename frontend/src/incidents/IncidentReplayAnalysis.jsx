@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import { Activity, Layers, ListTree, Play } from "lucide-react";
 import { replayModeAvailability, trackingCoverageLabel, tracksControlState } from "../objectTrackReplay.mjs";
 import { formatTimeOnly } from "../shared/format.js";
@@ -12,16 +12,24 @@ const MODES = [
 ];
 
 // How a recording replay is drawn: plain, with stored tracks, or with
-// detection (and depth) run on the frames as they play. Choosing a mode
-// requests no incident analysis; AI and Depth run only while the recording plays.
-// Tracks asks for tracking where it has not run (``onStartTracking``) and shows
-// that it is running; ``analysis`` is the incident's analysis status.
+// detection (and depth) run on the frames as they play. AI and Depth run
+// only while the recording plays. Tracks starts or resumes tracking when
+// the incident's analysis status offers it.
 export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depthLayer = "both", depthConfigured = false, analysis = null, cameraId = null, onStartTracking = null, onAnalysisModeChange, onDepthLayerChange }) {
   const availability = replayModeAvailability(tracking, depthConfigured, onStartTracking ? analysis : null, cameraId);
   const tracks = tracksControlState(tracking, onStartTracking ? analysis : null, cameraId);
   const trackingBusy = tracks.running || tracking?.state === "active";
+  // Saved tracks can be shown before the status arrives. Remember an
+  // explicit press for this replay only, never a mode inherited from another.
+  const resumeWhenReady = useRef(false);
+  useEffect(() => {
+    if (!resumeWhenReady.current || (analysisMode === "tracks" && !analysis)) return;
+    resumeWhenReady.current = false;
+    if (analysisMode === "tracks" && !analysis?.error && tracks.startable) onStartTracking?.();
+  }, [analysisMode, analysis, tracks.startable, onStartTracking]);
   function choose(mode) {
-    if (mode === "tracks" && !tracks.stored && tracks.startable) onStartTracking?.();
+    resumeWhenReady.current = mode === "tracks" && tracks.stored && !analysis;
+    if (mode === "tracks" && tracks.startable) onStartTracking?.();
     onAnalysisModeChange?.(mode);
   }
   return <>

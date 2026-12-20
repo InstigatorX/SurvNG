@@ -65,7 +65,8 @@ MOTION_ANALYSIS_QUEUE_SIZE = 1
 MOTION_EVENT_MAX_RETRIES = 2
 # Wait for live + a stable recording still before scoring. Do not wake main capture.
 SPATIAL_ALIGNMENT_STARTUP_READY_SECONDS = 45.0
-SPATIAL_ALIGNMENT_STARTUP_SCORE_SECONDS = 20.0
+# Long enough for three strikes on three different segments (10 s cuts).
+SPATIAL_ALIGNMENT_STARTUP_SCORE_SECONDS = 40.0
 SPATIAL_ALIGNMENT_STARTUP_POLL_SECONDS = 0.5
 SPATIAL_ALIGNMENT_REQUIRED_STABLE_SAMPLES = 3
 SPATIAL_ALIGNMENT_FAILURE_LIMIT = 3
@@ -73,7 +74,10 @@ SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS = 3.0
 SPATIAL_ALIGNMENT_RECORDING_FINALIZE_GRACE_SECONDS = 2.0
 # Calibration compares live against a main still. An older still can be from
 # other lighting (day colour vs night IR) and fail on an unchanged view, so
-# calibration waits for a segment that closed this recently.
+# calibration waits for a segment that closed this recently. It also waits
+# for a segment that began after the worker started or detection turned on:
+# right after a restart the previous process's last segment is seconds old,
+# but the scene can change before the first new one closes.
 SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS = 300.0
 LOGGER = logging.getLogger(__name__)
 
@@ -130,8 +134,11 @@ class _AutoStreamAlignment:
             return False
         return str(alignment.get("mode") or "") != "untrusted"
 
-    def reset_attempt_state(self) -> None:
-        """Clear sample/failure counters for a fresh calibration attempt."""
+    def reset_attempt_state(self, *, new_generation: bool = False) -> None:
+        """Keep the current pair for a retry, never across detection generations."""
+        if new_generation:
+            self._frames.clear()
+            self._streams_ready = False
         self._samples.clear()
         self._failures = 0
         self._last_attempt = 0.0
@@ -345,6 +352,10 @@ class CameraWorker:
         self._spatial_alignment_startup_lock = threading.Lock()
         self._spatial_alignment_recheck_armed = False
         self._spatial_alignment_recheck_used = False
+        self._spatial_alignment_next_reference_check = 0.0
+        # Epoch after which a reference segment must begin; 0 means no bound.
+        self._spatial_alignment_reference_after_epoch = 0.0
+        self._spatial_alignment_reference_path: Path | None = None
         effective_capture_backend = capture_backend or FfmpegCaptureBackend(
             CaptureOpenLimiter()
         )
@@ -647,12 +658,21 @@ class CameraWorker:
         with self.runtime_state.lock:
             already_running = self.runtime_state.phase is CameraLifecyclePhase.RUNNING
             detection_enabled = self.runtime_state.detection_enabled
+        if not already_running and self._stream_alignment.is_pending(self._effective_spatial_alignment):
+            self._reset_spatial_alignment_attempts()
         self.lifecycle.start()
         if not already_running and detection_enabled:
             self._spawn_startup_spatial_alignment()
 
     def consider_route_detection_watch(self, watch: Any) -> bool:
         return self.motion_analysis.consider_route_watch(watch)
+
+    def _reset_spatial_alignment_attempts(self) -> None:
+        self._spatial_alignment_reference_after_epoch = time.time()
+        self._spatial_alignment_recheck_armed = False
+        self._spatial_alignment_recheck_used = False
+        self._spatial_alignment_next_reference_check = 0.0
+        self._stream_alignment.reset_attempt_state(new_generation=True)
 
     def _request_spatial_alignment_calibration(self, *, reason: str) -> None:
         """Start (or restart) FOV calibration when geometry is still unresolved."""
@@ -665,9 +685,7 @@ class CameraWorker:
                 return
             # Detection may turn on after a detection-off boot burned the one-shot
             # recheck. Allow a fresh attempt for this enablement.
-            self._spatial_alignment_recheck_armed = False
-            self._spatial_alignment_recheck_used = False
-            self._stream_alignment.reset_attempt_state()
+            self._reset_spatial_alignment_attempts()
             if str(self._effective_spatial_alignment.get("mode") or "") == "untrusted":
                 pending = {
                     "mode": "auto",
@@ -726,11 +744,15 @@ class CameraWorker:
             self._spatial_alignment_recheck_armed = False
 
     def _stable_recording_candidates(
-        self, *, max_age_seconds: float | None = None,
+        self,
+        *,
+        max_age_seconds: float | None = None,
+        min_start_epoch: float | None = None,
     ) -> list[tuple[Path, float]]:
         """Newest-first closed main recording paths with a seek offset.
 
-        ``max_age_seconds`` drops segments that ended longer ago than that.
+        ``max_age_seconds`` drops segments that ended longer ago than that;
+        ``min_start_epoch`` drops segments that began before it.
         """
         recorder = getattr(self.motion_object_detector, "recorder", None)
         if recorder is None:
@@ -761,6 +783,8 @@ class CameraWorker:
                 continue
             if max_age_seconds is not None and (not end_epoch or now_epoch - end_epoch > max_age_seconds):
                 continue
+            if min_start_epoch and start_epoch < min_start_epoch:
+                continue
             is_stable = getattr(recorder, "_recording_file_is_stable", None)
             if callable(is_stable):
                 try:
@@ -783,17 +807,27 @@ class CameraWorker:
         recorder = getattr(self.motion_object_detector, "recorder", None)
         return str(getattr(recorder, "ffmpeg_path", "") or "ffmpeg")
 
-    def _latest_stable_recording_still(self) -> np.ndarray | None:
+    def _reference_candidates(self) -> list[tuple[Path, float]]:
+        return self._stable_recording_candidates(
+            max_age_seconds=SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS,
+            min_start_epoch=self._spatial_alignment_reference_after_epoch or None,
+        )
+
+    def _latest_stable_recording_still(self, *, skip: Path | None = None) -> np.ndarray | None:
         """Return one still from a recently closed, playable main recording.
 
         Returns None until such a segment exists, for example just after
-        recording is turned on, rather than using a still from hours ago.
+        recording is turned on or the service restarted, rather than using a
+        still from before. ``skip`` is a segment whose still already failed:
+        while it is still the newest, wait for the next one. The chosen
+        segment is kept in ``_spatial_alignment_reference_path``.
         """
+        self._spatial_alignment_reference_path = None
         recorder = getattr(self.motion_object_detector, "recorder", None)
         ffmpeg_path = str(getattr(recorder, "ffmpeg_path", "") or "ffmpeg")
-        for path, seek in self._stable_recording_candidates(
-            max_age_seconds=SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS,
-        ):
+        for path, seek in self._reference_candidates():
+            if skip is not None and path == skip:
+                return None
             if not self.motion_state.detection_enabled():
                 return None
             still = decode_recording_still(
@@ -803,6 +837,7 @@ class CameraWorker:
                 consumer="stream-alignment",
             )
             if still is not None:
+                self._spatial_alignment_reference_path = path
                 return still
         return None
 
@@ -814,6 +849,8 @@ class CameraWorker:
         ready_deadline = time.monotonic() + SPATIAL_ALIGNMENT_STARTUP_READY_SECONDS
         score_deadline: float | None = None
         recording_still: np.ndarray | None = None
+        reference_path: Path | None = None
+        failed_reference: Path | None = None
         try:
             while True:
                 now = time.monotonic()
@@ -840,7 +877,8 @@ class CameraWorker:
                             redact_secret_text(error)[:300],
                         )
                     if recording_still is None:
-                        recording_still = self._latest_stable_recording_still()
+                        recording_still = self._latest_stable_recording_still(skip=failed_reference)
+                        reference_path = self._spatial_alignment_reference_path
                     if (
                         self.motion_state.detection_enabled()
                         and self.runtime_state.detection_generation == detection_generation
@@ -848,11 +886,17 @@ class CameraWorker:
                         and live is not None
                         and _AutoStreamAlignment._frame_usable(live)
                     ):
+                        failures = self._stream_alignment._failures
                         calibrated = self._stream_alignment.calibrate_with_main_image(
                             live,
                             recording_still,
                             reference_source="recording",
                         )
+                        if self._stream_alignment._failures > failures and reference_path is not None:
+                            # The scene may have changed since this still: score
+                            # the next segment rather than this one again.
+                            failed_reference = reference_path
+                            recording_still = None
                         if calibrated is not None:
                             self._apply_spatial_alignment(calibrated)
                             if not self._stream_alignment.is_pending(calibrated):
@@ -883,7 +927,7 @@ class CameraWorker:
                 "FOV alignment attempt timed out for %s; leaving Checking%s%s",
                 self.camera.id,
                 " (recording still unavailable)"
-                if recording_still is None
+                if recording_still is None and failed_reference is None
                 else "",
                 " (will recheck once when live/recording are healthy)"
                 if self._spatial_alignment_recheck_armed
@@ -910,19 +954,18 @@ class CameraWorker:
         if not self._stream_alignment.is_pending(self._effective_spatial_alignment):
             self._spatial_alignment_recheck_armed = False
             return
-        live = self._stream_alignment._frames.get("live")
-        live_ok = _AutoStreamAlignment._frame_usable(live)
-        recording_ready = bool(self._stable_recording_candidates(
-            max_age_seconds=SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS,
-        ))
-        if not (
-            self._stream_alignment.streams_ready
-            or live_ok
-            or recording_ready
-        ):
+        # A brief main capture can leave streams_ready set long before a
+        # recording closes. observe() scores capture pairs independently.
+        # Reserve the retry for a current live frame and a fresh recording.
+        with self._spatial_alignment_startup_lock:
+            now = time.monotonic()
+            if now < self._spatial_alignment_next_reference_check:
+                return
+            self._spatial_alignment_next_reference_check = now + SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS
+        if not self._reference_candidates() or not _AutoStreamAlignment._frame_usable(self.capture.latest("live")):
             return
         with self._spatial_alignment_startup_lock:
-            if self._spatial_alignment_startup_active:
+            if self._spatial_alignment_startup_active or not self._spatial_alignment_recheck_armed:
                 return
             if self._spatial_alignment_recheck_used:
                 return
