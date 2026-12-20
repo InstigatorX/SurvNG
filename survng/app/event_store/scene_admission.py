@@ -260,7 +260,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 )
                 samples.append(variant)
         # A fallback acquisition can repair shared media or add measurements.
-        # Reuse only this transaction's fresh readback if it is still current.
+        # Reuse only this transaction's fresh payloads if they are still current.
         if fresh_context is not None and conn.total_changes == read_at:
             # Establishment may assign activity_role on either the observation
             # or its payload. Keep the context copy free of those annotations.

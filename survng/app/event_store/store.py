@@ -23,6 +23,7 @@ from ..main_database import (
     mark_startup_recovered,
     stamp_startup_recovery,
     startup_recovery_pending,
+    tracking_statements,
 )
 from ..media_storage import MediaStorageRegistry, path_presence
 from ..recording_ownership import recording_locks
@@ -2798,12 +2799,14 @@ class EventStore(
         def prefetch(conn):
             self._prefetch_tracking_pages(conn, event_id, saved_tracking)
 
-        with self._recording_write("", [tracking, tracked_objects], prefetch=prefetch) as conn:
+        with self._recording_write("", [tracking, tracked_objects], prefetch=prefetch) as conn, ExitStack() as writing:
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
             # The authorizer gates writer acquisition. Once owned, avoid
             # a Python callback for every column in each prepared statement.
             conn.prepare_without_authorizer()
+            if isinstance(tracking.get("scene_analysis_job"), dict):
+                writing.enter_context(tracking_statements())
             row = conn.execute(
                 "select * from events where id = ?",
                 (event_id,),
