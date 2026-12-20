@@ -994,6 +994,27 @@ def test_turning_the_repair_back_on_starts_the_wait_again(tmp_path):
     assert result["moved"] == 2 and counts(store)["repair_wait_expired"] == 1
 
 
+def test_the_first_setting_after_a_restart_restarts_the_wait_and_a_failed_write_is_retried(tmp_path, monkeypatch):
+    store, event = refinement(tmp_path)
+    chunk(store, event, scene_job(store, event), consumed=False)
+    with store._connect() as conn:
+        conn.execute("update scene_subject_repair_jobs set armed_at=armed_at-1300")
+    stale = job(store)[0]["armed_at"]
+    # The switch was turned on while the service was down: no "off" was seen.
+    restarted = EventStore(tmp_path)
+    assert restarted.scene_association_counts()["repair_enabled"] == 1
+    connect = restarted._connect
+    monkeypatch.setattr(restarted, "_connect", Mock(side_effect=sqlite3.OperationalError("database is locked")))
+    with pytest.raises(sqlite3.OperationalError):
+        restarted.configure_scene_repair(enabled=True, max_sightings=5000)
+    assert job(store)[0]["armed_at"] == stale
+    monkeypatch.setattr(restarted, "_connect", connect)
+    restarted.configure_scene_repair(enabled=True, max_sightings=5000)
+    armed = job(restarted)[0]["armed_at"]
+    assert armed > stale + 1200
+    assert repair_all(restarted, now=armed + 1) == []
+
+
 def test_an_episode_above_the_size_cap_is_not_computed(tmp_path, monkeypatch):
     store, event = refinement(tmp_path)
     finish(store, event, tracks(event))

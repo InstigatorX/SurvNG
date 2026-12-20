@@ -1379,7 +1379,7 @@ class EventStoreSceneMixin:
                 "alert_drain_failures":counts.get("alert_drain_failures",0),
                 **{name:counts.get(name,0) for name in REPAIR_COUNTERS},
                 **{name:int(gauges.get(name,0)) for name in REPAIR_GAUGES},
-                "repair_enabled":int(bool(getattr(self,"_scene_repair_enabled",True))),
+                "repair_enabled":int(getattr(self,"_scene_repair_enabled",None) is not False),
                 "repair_max_sightings":int(getattr(self,"_scene_repair_max_sightings",0))}
 
     def scene_subject_audit(self, incident_id):
