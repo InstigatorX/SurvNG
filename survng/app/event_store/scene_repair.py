@@ -137,13 +137,16 @@ class _Snapshot:
         self.by_id = {sighting.id: sighting for sighting in data.sightings}
         self._visible = None
 
-    def visible(self, event_id):
-        """The event's sightings in this episode that the page shows (display confidence)."""
+    def prepare_visibility(self):
+        """Index the immutable snapshot before taking the event and writer locks."""
         if self._visible is None:
             self._visible = {}
             for sighting in self.data.sightings:
                 if display_confidence(sighting.payload):
                     self._visible.setdefault(self.data.events[sighting.id], set()).add(sighting.id)
+
+    def visible(self, event_id):
+        self.prepare_visibility()
         return self._visible.get(event_id, set())
 
 
@@ -249,6 +252,8 @@ class EventStoreSceneRepairMixin:
             return {"episode_id": episode_id, "result": "missing", "moved": 0}
         proposals = repair_proposals(snapshot.data)
         plan = finalize_plan(snapshot.data, proposals)
+        if plan.moves:
+            snapshot.prepare_visibility()
         computed = time.perf_counter()
         result = self._scene_repair_apply(snapshot, proposals, plan, time.time() if now is None else float(now),
                                           queued=queued)
@@ -309,8 +314,9 @@ class EventStoreSceneRepairMixin:
         counts = {}
         events = snapshot.data.events
         with self._lock, self._connect() as conn:
+            conn.profile_phases("alert_refresh_ms")
             conn.execute("begin immediate")
-            conn.prepare_without_authorizer()
+            conn.prepare_bulk_write()
             if queued and not _still_due(conn, snapshot.episode_id, now):
                 return {"episode_id": snapshot.episode_id, "result": "deferred", "moved": 0}
             current = self._scene_repair_digest(conn, snapshot.episode_id)

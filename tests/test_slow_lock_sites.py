@@ -109,6 +109,25 @@ def isolated_transaction_metrics(monkeypatch):
             monkeypatch.setattr(table, "_dropped", 0)
 
 
+def test_all_scene_writer_holds_are_counted_on_owner_socket_only(isolated_transaction_metrics, monkeypatch):
+    from survng.app.runtime_metrics import LatencyHistogram
+
+    monkeypatch.setattr(main_database, "SCENE_WRITER_HOLDS", {
+        name: LatencyHistogram() for name in ("update_object_tracking", "_scene_repair_apply")})
+    for site, hold in (("update_object_tracking", 30), ("update_object_tracking", 350),
+                       ("_scene_repair_apply", 80), ("other", 444)):
+        main_database._record_transaction_safely(
+            "main", time.perf_counter(), None, f"survng/app/x.py:10 {site}", {"write_lock_ms": hold},
+        )
+    assert "scene_writer_holds" not in main_database.database_metrics_snapshot()
+    rows = _owner_databases()["scene_writer_holds"]
+    assert set(rows) == {"update_object_tracking", "_scene_repair_apply"}
+    assert rows["update_object_tracking"]["count"] == 2
+    assert rows["update_object_tracking"]["total_ms"] == 380
+    assert rows["update_object_tracking"]["max_ms"] == 350
+    assert rows["_scene_repair_apply"]["total_ms"] == 80
+
+
 def test_subsecond_transactions_are_silent_owner_only_and_disjoint_from_slow(
     isolated_transaction_metrics, monkeypatch, caplog,
 ) -> None:

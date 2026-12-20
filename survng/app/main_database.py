@@ -102,6 +102,12 @@ SUBSECOND_TRANSACTIONS = SlowSiteTable(
     "database transaction", SUBSECOND_TRANSACTION_MS, limit=16, log_interval_seconds=None,
 )
 
+# Fixed operation names only. Include fast holds and avoid eviction
+# by unrelated sites in the bounded slow-transaction tables.
+SCENE_WRITER_HOLDS = {
+    name: LatencyHistogram() for name in ("update_object_tracking", "_scene_repair_apply")
+}
+
 # Startup recovery (repairing orphaned rows, backfills, re-queueing work a
 # crashed process held) belongs to a process start, not to a store instance:
 # a settings reload rebuilds every store over the same database, and repeating
@@ -357,6 +363,7 @@ def database_metrics_snapshot(*, include_subsecond: bool = False) -> dict[str, A
     }
     if include_subsecond:
         snapshot["subsecond_transactions"] = SUBSECOND_TRANSACTIONS.snapshot()
+        snapshot["scene_writer_holds"] = {name: h.snapshot() for name, h in SCENE_WRITER_HOLDS.items()}
     return snapshot
 
 
@@ -377,6 +384,10 @@ def _record_transaction_safely(
         metrics = database_metrics(domain)
         metrics.record_transaction(duration_ms, error)
         if timings_ms:
+            if domain == "main" and site and timings_ms.get("write_lock_ms", 0.0) > 0.0:
+                scene_holds = SCENE_WRITER_HOLDS.get(site.rpartition(" ")[2])
+                if scene_holds is not None:
+                    scene_holds.record(timings_ms["write_lock_ms"])
             for field, histogram in (
                 ("statements_ms", metrics.statements),
                 ("commit_ms", metrics.commits),
@@ -398,7 +409,7 @@ def _record_transaction_safely(
                 f"{domain} {site}", duration_ms, slowest_site=slowest_site,
                 **{name: timings[name] for name in (
                     "write_lock_ms", "write_lock_wait_ms", "statements_ms", "slowest_statement_ms", "commit_ms",
-                    "statement_calls", "scene_project_ms", "sample_load_ms", *SCENE_WORK_FIELDS,
+                    "statement_calls", "scene_project_ms", "sample_load_ms", "alert_refresh_ms", *SCENE_WORK_FIELDS,
                 ) if name in timings},
             )
     except Exception as metric_error:
@@ -682,8 +693,8 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             "slowest_statement_ms": self._slowest_statement_ms,
             "commit_ms": self._commit_ms,
         }
-        if self._write_lock_wait_ms:
-            timings["write_lock_wait_ms"] = self._write_lock_wait_ms
+        # A zero must replace the preceding wait in the per-site last sample.
+        timings["write_lock_wait_ms"] = self._write_lock_wait_ms
         if self._profile_label:
             timings["statement_calls"] = self._statement_calls
             timings[f"{self._profile_label}_calls"] = self._profile_calls
@@ -697,6 +708,15 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             self._readers = WeakSet()
         self._write_lock = write_lock
         self.set_authorizer(self._authorize)
+
+    def prepare_bulk_write(self) -> None:
+        """Prepare a dedicated, single-transaction connection for a large write."""
+        self.prepare_without_authorizer()
+        # Updating many indexed sightings on a large archive can evict dirty
+        # pages and reread the same index leaves repeatedly at SQLite's 2 MiB
+        # default. This is a connection-local, demand-allocated cache budget.
+        # Only the serialized writer uses it and the connection closes on exit.
+        self.execute("pragma main.cache_size=-32768")
 
     def prepare_without_authorizer(self) -> None:
         """Until this connection releases the writer, prepare statements without the authorizer.
