@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from survng.app.config import CameraConfig, ObjectTrackingConfig
 from survng.app.event_store import EventStore
@@ -866,7 +867,14 @@ def test_unavailable_old_window_is_a_gap_not_analyzed_empty_video(tmp_path):
     store.enqueue_scene_tracking(event['id'],990,999)
     job=store.claim_scene_tracking('gate','gap-worker')
     session=make_session(store)
-    session.catchup_frame_provider=lambda *_args,**_kwargs: []
+    from survng.app.tracking_frames import CameraFrameTimeline
+    recorder = Mock(segment_seconds=300.0)
+    recorder.recording_rows_between.return_value = []
+    timeline = CameraFrameTimeline(
+        camera=session.camera, capture=Mock(), recorder=recorder,
+        stop_event=threading.Event(), sample_fps=lambda: 2.0,
+    )
+    session.catchup_frame_provider = timeline.read_recorded_frames
     run_job(session,job,'gap-worker')
     scene=store.scene_incident(event_id=event['id'])
     assert scene['coverage']['state']=='incomplete'
@@ -967,3 +975,273 @@ def test_tracking_stamps_reid_relinks_only_when_incidents_may_follow_them(tmp_pa
                          and (link["gap_seconds"], link["similarity"]) == (7.0, .9) for link in links)
     assert {link["track_key"].rsplit(":", 1)[0] for link in links} == {
         item["scene_track_key"].rsplit(":", 1)[0] for item in stamped[True]}
+
+
+def test_cold_main_waits_for_long_recording_before_buffered_frames(tmp_path, monkeypatch):
+    from survng.app.tracking_frames import CameraFrameTimeline
+
+    store = EventStore(tmp_path)
+    start = time.time() - 30.0
+    event = create_event(store, start + 3.5)
+    store.enqueue_scene_tracking(event["id"], start, start + 5)
+    job = store.claim_scene_tracking("gate", "cold-worker")
+    session = make_session(store)
+    recorder = Mock(segment_seconds=60.0)
+    file = tmp_path / "segment.mp4"
+    file.touch()
+    requests = []
+
+    def rows(_camera, begin, end, **kwargs):
+        requests.append(begin)
+        if len(requests) <= 2:
+            return []
+        return [{"path": str(file), "start_epoch": start, "end_epoch": start + 6}]
+
+    recorder.recording_rows_between.side_effect = rows
+    timeline = CameraFrameTimeline(
+        camera=session.camera, capture=Mock(), recorder=recorder,
+        stop_event=threading.Event(), sample_fps=lambda: 2.0,
+    )
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    # Main capture warmed only at the trigger. The next read has no
+    # buffered frame either, but the recorder still owns the whole prefix.
+    timeline.remember(frame, start + 3.5)
+
+    def read(*args, **kwargs):
+        batch = timeline.read_recorded_frames(*args, **kwargs)
+        timeline.frames.clear()
+        return batch
+
+    def samples(_path, **kwargs):
+        return [(start + i / 2, frame) for i in range(12) if start + i / 2 >= kwargs["start_epoch"]]
+
+    monkeypatch.setattr("survng.app.tracking_frames.sampled_video_frames", samples)
+    monkeypatch.setattr("survng.app.object_track.session.TRACKING_CATCHUP_RETRY_SECONDS", 0.01)
+    session.catchup_frame_provider = read
+    run_job(session, job, "cold-worker")
+    assert requests[:3] == [start, start, start]
+    assert store.scene_incident(event_id=event["id"])["coverage"]["gaps"] == []
+    assert _saved_tracking(store, event["id"])["frames_processed"] == 10
+
+
+@pytest.mark.parametrize("live_restart", [False, True])
+def test_still_open_main_timeout_keeps_cursor_for_next_claim(tmp_path, monkeypatch, live_restart):
+    from survng.app.tracking_frames import CameraFrameTimeline
+
+    store = EventStore(tmp_path)
+    start = int(time.time()) - 30
+    event = create_event(store, start)
+    store.enqueue_scene_tracking(event["id"], start, start + 5)
+    job = store.claim_scene_tracking("gate", "waiting-worker")
+    session = make_session(store)
+    recorder = Mock(segment_seconds=60.0)
+    recorder.recording_rows_between.return_value = []
+    timeline = CameraFrameTimeline(
+        camera=session.camera, capture=Mock(), recorder=recorder,
+        stop_event=threading.Event(), sample_fps=lambda: 2.0,
+    )
+    if live_restart:
+        timeline.clear("live", captured_at=start + 3)
+    session.catchup_frame_provider = timeline.read_recorded_frames
+    monkeypatch.setattr("survng.app.object_track.session.TRACKING_CATCHUP_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr("survng.app.object_track.session.TRACKING_CATCHUP_SETTLE_SECONDS", 0.03)
+    run_job(session, job, "waiting-worker")
+    with store._connect() as conn:
+        persisted = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert persisted["state"] == "queued"
+        assert persisted["cursor_epoch"] is None
+        assert persisted["analyzed_epoch"] is None
+        assert json.loads(persisted["coverage_gaps_json"]) == []
+        conn.execute("update scene_analysis_jobs set retry_at=0")
+
+    # Once indexed, read the prefix, cross any boundary and finish the job.
+    path = tmp_path / "segment.mp4"
+    path.touch()
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": start, "end_epoch": start + 6},
+    ]
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    def samples(_path, **kwargs):
+        return [(start + i / 2, frame) for i in range(12) if start + i / 2 >= kwargs["start_epoch"]]
+
+    monkeypatch.setattr("survng.app.tracking_frames.sampled_video_frames", samples)
+    resumed = make_session(store)
+    resumed.catchup_frame_provider = timeline.read_recorded_frames
+    job = store.claim_scene_tracking("gate", "indexed-worker")
+    run_job(resumed, job, "indexed-worker")
+    with store._connect() as conn:
+        persisted = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert persisted["state"] == "complete"
+        assert persisted["analyzed_epoch"] == start + 4.5
+        assert json.loads(persisted["coverage_gaps_json"]) == []
+    saved = _saved_tracking(store, event["id"])
+    assert datetime.fromisoformat(saved["analyzed_from"]).timestamp() == start
+
+
+def test_new_job_filters_pre_window_samples_before_one_frame_cap(tmp_path):
+    from survng.app.object_track.types import TrackingFrameBatch
+
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1001)
+    job = store.claim_scene_tracking("gate", "overlap-worker")
+    session = make_session(store)
+    session.config.max_catchup_frames_per_tick = 1
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    def read(start, end, fps, width, *, after_epoch):
+        frames = tuple((t, frame) for t in (999.95, 1000.45, 1000.95) if after_epoch < t <= end)
+        return TrackingFrameBatch(frames, frames[-1][0] if frames else start)
+
+    session.catchup_frame_provider = read
+    run_job(session, job, "overlap-worker")
+    saved = _saved_tracking(store, event["id"])
+    assert datetime.fromisoformat(saved["analyzed_from"]).timestamp() == 1000.45
+    assert saved["frames_processed"] == 2
+
+
+def _tracking_frames(count, **extra):
+    samples, observations = [], []
+    for number in range(count):
+        at = 1000.125 + number / 4
+        observations.append({**person(), "frame_source": "recorded_main", "captured_at_epoch": at,
+                             "scene_track_key": "tracking:1:run:1", "alert_eligible": True,
+                             "snapshot_visible": False, **extra})
+        samples.append({"id": f"frame-{number}", "captured_epoch": at, "status": "complete",
+                        "metadata": {"source": "recorded_main"}})
+    return {"state": "active", "scene_samples": samples, "scene_observations": observations}
+
+
+def test_tracking_acquisition_batches_sql_and_avoids_writer_callbacks(tmp_path, monkeypatch):
+    from survng.app.main_database import MainDatabaseConnection
+
+    callbacks = []
+    authorize = MainDatabaseConnection._authorize
+
+    def counted(conn, action, *args):
+        if conn.in_transaction:
+            callbacks.append(action)
+        return authorize(conn, action, *args)
+
+    monkeypatch.setattr(MainDatabaseConnection, "_authorize", counted)
+    counts = []
+    for count in (4, 40):
+        store = EventStore(tmp_path / str(count))
+        event = create_event(store, 1000)
+        statements = []
+        connect = store._connect
+
+        def measured():
+            conn = connect()
+            execute = conn.execute
+
+            def record(sql, *args):
+                if any(table in sql.lower() for table in ("acquired_sample", "acquired_observation", "scene_activity_measurements")):
+                    statements.append(sql)
+                return execute(sql, *args)
+
+            conn.execute = record
+            return conn
+
+        callbacks.clear()
+        store._connect = measured
+        store.update_object_tracking(event["id"], _tracking_frames(count))
+        counts.append(len(statements))
+        assert not callbacks
+        with connect() as conn:
+            for table in ("acquired_sample_events", "acquired_sample_episodes", "acquired_sample_observations"):
+                assert conn.execute(f"select count(*) from {table} where sample_id like 'frame-%'").fetchone()[0] == count
+    assert 0 < counts[0] == counts[1], counts
+
+
+def test_new_tracking_samples_match_individual_acquisition(tmp_path):
+    # Exercise multiple pages, measured and empty frames, a replay and a
+    # previously acquired sample with an extra analysis of that capture.
+    payload = _tracking_frames(105, recording_path="recordings/gate.mp4")
+    payload["scene_observations"].pop(3)
+    payload["scene_samples"][4]["metadata"]["activity_witnesses"] = [{"n": 2}, {"n": 1}, {"n": 2}]
+    payload["scene_samples"][5]["status"] = "failed"
+    snapshots = []
+    for batched in (False, True):
+        root = tmp_path / str(batched)
+        store = EventStore(root)
+        event = create_event(store, 1000)
+        (root / "recordings").mkdir()
+        (root / "recordings/gate.mp4").write_bytes(b"recorded")
+        store.acquire_scene_sample(sample_id="frame-0", camera_id="gate", captured_epoch=1000.125,
+                                   source="recorded_main", status="complete", observations=[])
+        acquire = store._acquire_new_tracking_samples
+        batches = []
+
+        def measure(*args):
+            result = acquire(*args) if batched else {}
+            batches.append(len(result))
+            return result
+
+        store._acquire_new_tracking_samples = measure
+        with store._recording_write("", payload) as conn:
+            conn.execute("begin immediate")
+            row = conn.execute("select * from events where id=?", (event["id"],)).fetchone()
+            objects = [{"status": "object_tracking", "object_tracking": payload}]
+            for _ in range(2):
+                samples = store._acquire_event_samples(conn, row, objects)
+                for sample in samples:
+                    sample.pop("created_at")
+                snapshots.append((samples, list(map(tuple, conn.execute(
+                    "select * from acquired_sample_events order by sample_id,event_id")))))
+            assert not conn.execute("pragma foreign_key_check").fetchall()
+        assert batches == ([103, 0] if batched else [0, 0])
+    assert snapshots[:2] == snapshots[2:]
+    assert sum(s["created"] for s in snapshots[2][0]) == 106
+    assert not any(s["created"] for s in snapshots[3][0])
+
+
+def test_tracking_collision_rolls_back_new_frames_and_metadata(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    payload = _tracking_frames(6)
+    payload["scene_samples"][-1]["id"] = "frame-0"
+    with pytest.raises(ValueError, match="acquisition identity collision"):
+        store.update_object_tracking(event["id"], payload)
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from acquired_samples where id like 'frame-%'").fetchone()[0] == 0
+        assert conn.execute("select objects_json from events where id=?", (event["id"],)).fetchone()[0] == event["objects_json"]
+
+
+def test_tracking_batch_preserves_refused_recording_and_its_retry(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    clip = tmp_path / "recordings" / ("20260105-000000.000000+0000-" + "a"*32 + "-000000001.mp4")
+    clip.parent.mkdir()
+    clip.write_bytes(b"recorded")
+    payload = _tracking_frames(4, recording_path=str(clip))
+    with store._recordings.locks.exclusive([str(clip)]):
+        store.update_object_tracking(event["id"], payload)
+    assert all(not store.scene_sample(f"frame-{i}")["observations"][0]["recording_path"] for i in range(4))
+    store.update_object_tracking(event["id"], payload)
+    assert all(store.scene_sample(f"frame-{i}")["observations"][0]["recording_path"] ==
+               clip.relative_to(tmp_path).as_posix() for i in range(4))
+
+
+def test_fresh_tracking_frames_still_require_camera_id(tmp_path):
+    store = EventStore(tmp_path)
+    with pytest.raises(ValueError, match="camera"):
+        store.add_event(camera_id="", kind="motion", objects_json=json.dumps([
+            {"status": "object_tracking", "object_tracking": _tracking_frames(3)}]))
+
+
+def test_tracking_source_in_two_episodes_survives_duplicates_and_replay(tmp_path):
+    store = EventStore(tmp_path)
+    first, second = create_event(store, 1000), create_event(store, 3000)
+    payload = _tracking_frames(3)
+    payload["scene_observations"].append(dict(payload["scene_observations"][0]))
+    for event in (first, second, first, second):
+        store.update_object_tracking(event["id"], payload)
+    with store._connect() as conn:
+        # Both episodes keep their own association to each acquired frame.
+        rows = conn.execute(
+            "select o.source_observation_id,count(distinct o.episode_id),count(*) "
+            "from scene_observations o join acquired_sample_observations a on a.observation_id=o.source_observation_id "
+            "where a.sample_id like 'frame-%' group by o.source_observation_id").fetchall()
+        assert len(rows) == 3 and all(tuple(row[1:]) == (2, 2) for row in rows)

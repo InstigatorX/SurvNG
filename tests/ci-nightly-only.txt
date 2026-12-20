@@ -88,7 +88,6 @@ tests/test_runtime_directory.py
 tests/test_runtime_isolation.py
 tests/test_runtime_monitor.py
 tests/test_scene_acquisition.py
-tests/test_scene_acquisition_ledger.py
 tests/test_scene_activity.py
 tests/test_scene_alert_decisions.py
 tests/test_scene_appearance_backfill.py
@@ -100,7 +99,6 @@ tests/test_scene_playback_api.py
 tests/test_scene_recording_projection.py
 tests/test_scene_review_regressions.py
 tests/test_scene_semantic_search.py
-tests/test_scene_tracking_jobs.py
 tests/test_semantic_exporter.py
 tests/test_semantic_refresh.py
 tests/test_semantic_routes.py

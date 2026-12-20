@@ -23,6 +23,8 @@ class TrackingFrameBatch:
     covered_through: float
     interruption: str | None = None
     resume_epoch: float | None = None
+    # Unindexed footage from this epoch may still be in the open main cut.
+    pending_from: float | None = None
 
     def __iter__(self) -> Iterator[tuple[float, np.ndarray] | DecodedVideoFrame]:
         return iter(self.frames)

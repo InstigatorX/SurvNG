@@ -70,6 +70,8 @@ class AppearanceIndex:
         self.database_path = Path(database_path)
         self._lock = threading.Lock()
         self._database_write_lock = database_write_lock or threading.RLock()
+        # Whether scene_observations exists, once found: tests use the index alone.
+        self._scene_observations = False
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -189,6 +191,23 @@ class AppearanceIndex:
             ))
         return prepared
 
+    def _insert_values(self, connection: sqlite3.Connection, prepared: list[tuple[Any, ...]]) -> tuple[str, list[tuple[Any, ...]]]:
+        """The VALUES clause and rows: a row with an observation id takes that observation's current subject.
+
+        A subject join or move between the caller's read and this insert then
+        does not leave the row on the old subject.
+        """
+        if not self._scene_observations:
+            self._scene_observations = connection.execute(
+                "select 1 from sqlite_master where type='table' and name='scene_observations'"
+            ).fetchone() is not None
+        if not self._scene_observations:
+            return "?", prepared
+        return (
+            "coalesce((select object_id from scene_observations where id = ?), ?)",
+            [(*row[:-1], row[-2], row[-1]) for row in prepared],
+        )
+
     def replace_event(
         self,
         event_id: int,
@@ -204,6 +223,7 @@ class AppearanceIndex:
                 "delete from appearance_embeddings where event_id = ? and observation_id=''",
                 (int(event_id),),
             )
+            subject, rows = self._insert_values(connection, prepared)
             connection.executemany(
                 """
                 insert into appearance_embeddings (
@@ -211,9 +231,9 @@ class AppearanceIndex:
                     model_fingerprint, embedding_size, embedding_blob,
                     match_threshold, observation_count, quality,
                     first_seen, last_seen, source, created_at, observation_id, scene_object_id
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                prepared,
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, %s)
+                """ % subject,
+                rows,
             )
         return len(prepared)
 
@@ -229,6 +249,7 @@ class AppearanceIndex:
             return 0
         with self._lock, self._connect() as connection:
             before = connection.total_changes
+            subject, rows = self._insert_values(connection, prepared)
             connection.executemany(
                 """
                 insert or ignore into appearance_embeddings (
@@ -236,9 +257,9 @@ class AppearanceIndex:
                     model_fingerprint, embedding_size, embedding_blob,
                     match_threshold, observation_count, quality,
                     first_seen, last_seen, source, created_at, observation_id, scene_object_id
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                prepared,
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, %s)
+                """ % subject,
+                rows,
             )
             return connection.total_changes - before
 

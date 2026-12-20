@@ -1033,6 +1033,12 @@ class ObjectTrackingConfig(BaseModel):
     # incident follows a relinked tracklet only when the operator asks.
     entity_relink_joins_objects: bool = False
     ambiguity_min_person_tracks: int = Field(default=2, ge=1, le=32)
+    # Once tracking finishes, regroup an incident's untracked sightings by its
+    # tracks. Applied live; turned off, jobs stay queued until it is back on.
+    scene_repair_enabled: bool = True
+    # Camera episodes with more stored sightings are not regrouped: the plan
+    # is pure Python and slows tracking writes that overlap it.
+    scene_repair_max_sightings: int = Field(default=5000, ge=100, le=100000)
 
 
     @model_validator(mode="after")

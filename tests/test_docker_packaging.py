@@ -276,6 +276,84 @@ class DockerPackagingTest(unittest.TestCase):
                 self.assertTrue(Path(value).is_dir(), value)
             self.assertEqual(paths[3], str(cache / "hf"))
 
+    def test_person_reid_install_only_publishes_complete_valid_downloads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models = root / "models"
+            person = models / "person_reid_model"
+            xml = person / "person-reidentification-retail-0286.xml"
+            weights = xml.with_suffix(".bin")
+            # A different model still gets configured after the person step fails.
+            vehicle = models / "vehicle_reid_model"
+            vehicle.mkdir(parents=True)
+            (vehicle / "vehicle-reid-0001.onnx").write_bytes(b"onnx")
+            config = root / "config.json"
+            curl = root / "curl"
+            curl.write_text("""#!/bin/bash
+while [[ "$1" != "-o" ]]; do shift; done
+case "$3" in
+  *.xml) printf '%s' "$MODEL_XML" > "$2" ;;
+  *.bin) printf '%s' "$MODEL_BIN" > "$2"; exit "$BIN_EXIT" ;;
+  *) exit 2 ;;
+esac
+""")
+            curl.chmod(0o755)
+            good = '<net name="reid"><data offset="0" size="4"/></net>'
+
+            def install(*options: str, model: str = good, binary: str = "data", code: int = 0) -> tuple[int, dict]:
+                config.write_text(json.dumps({"detector": {"tracking": {
+                    "reid_enabled": False, "reid_model_path": "/models/custom.xml",
+                }}}))
+                result = subprocess.run(
+                    [str(ROOT / "scripts/install-docker-models.sh"), "--native",
+                     "--python", sys.executable, "--models-dir", str(models), "--config", str(config),
+                     "--skip-detector", "--skip-depth", "--skip-semantic", "--skip-vehicle-reid", *options],
+                    env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "MODEL_XML": model,
+                         "MODEL_BIN": binary, "BIN_EXIT": str(code)},
+                    cwd=root, capture_output=True, text=True,
+                )
+                tracking = json.loads(config.read_text())["detector"]["tracking"]
+                self.assertTrue(tracking["vehicle_reid_enabled"])
+                if result.returncode:
+                    self.assertIn("FAILED: person ReID download", result.stderr)
+                return result.returncode, tracking
+
+            def unchanged(expected: int, *options: str, **kwargs) -> None:
+                status, tracking = install(*options, **kwargs)
+                self.assertEqual(status, expected)
+                self.assertFalse(tracking["reid_enabled"])
+                self.assertEqual(tracking["reid_model_path"], "/models/custom.xml")
+
+            unchanged(1, model="<html>error</html>")
+            self.assertFalse(xml.exists())
+            self.assertFalse(weights.exists())
+            unchanged(1, model="<net/>")
+            unchanged(1, model='<net><data offset="0" size="0"/></net>')
+            unchanged(1, binary="bad")
+            self.assertFalse(xml.exists())
+            # A previous release may have left an incomplete or malformed pair.
+            person.mkdir(exist_ok=True)
+            xml.write_text(good)
+            unchanged(0, "--skip-reid")
+            weights.write_bytes(b"data")
+            xml.write_text('<net name="incomplete">')
+            unchanged(0, "--skip-person-reid")
+            status, tracking = install()
+            self.assertEqual(status, 0)
+            self.assertTrue(tracking["reid_enabled"])
+            self.assertEqual(tracking["reid_model_path"], f"/models/person_reid_model/{xml.name}")
+            self.assertEqual(xml.read_text(), good)
+            unchanged(1, "--force", model='<net name="new"/>', binary="partial", code=22)
+            self.assertEqual(xml.read_text(), good)
+            self.assertEqual(weights.read_bytes(), b"data")
+            self.assertEqual(set(person.iterdir()), {xml, weights})
+            updated = good.replace("reid", "updated")
+            status, tracking = install("--force", model=updated, binary="next")
+            self.assertEqual(status, 0)
+            self.assertTrue(tracking["reid_enabled"])
+            self.assertEqual(xml.read_text(), updated)
+            self.assertEqual(weights.read_bytes(), b"next")
+
     def test_install_docker_models_runs_with_packaged_config_tooling_without_repo_checkout(self) -> None:
         script = ROOT / "scripts" / "install-docker-models.sh"
         with tempfile.TemporaryDirectory() as tmp:
@@ -354,7 +432,7 @@ class DockerPackagingTest(unittest.TestCase):
             (detector / "yolo26s.bin").write_bytes(b"det")
             (detector / "classes.txt").write_text("person\ncar\n", encoding="utf-8")
             (person / "person-reidentification-retail-0286.xml").write_text(
-                "<net name='reid'></net>\n", encoding="utf-8"
+                "<net name='reid'><data offset='0' size='4'/></net>\n", encoding="utf-8"
             )
             (person / "person-reidentification-retail-0286.bin").write_bytes(b"reid")
             (vehicle / "vehicle-reid-0001.onnx").write_bytes(b"onnx")
@@ -455,7 +533,7 @@ class DockerPackagingTest(unittest.TestCase):
             (detector / "yolo26s.bin").write_bytes(b"det")
             (detector / "classes.txt").write_text("person\ncar\n", encoding="utf-8")
             (person / "person-reidentification-retail-0286.xml").write_text(
-                "<net name='reid'></net>\n", encoding="utf-8"
+                "<net name='reid'><data offset='0' size='4'/></net>\n", encoding="utf-8"
             )
             (person / "person-reidentification-retail-0286.bin").write_bytes(b"reid")
             (vehicle / "vehicle-reid-0001.onnx").write_bytes(b"onnx")

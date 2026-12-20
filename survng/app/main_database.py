@@ -697,6 +697,20 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
         self._write_lock = write_lock
         self.set_authorizer(self._authorize)
 
+    def prepare_without_authorizer(self) -> None:
+        """Until this connection releases the writer, prepare statements without the authorizer.
+
+        While the writer is held the authorizer allows every action, but
+        SQLite still calls it for each table and column a statement names,
+        and every call takes the interpreter lock: with other Python threads
+        busy, each can wait milliseconds while the writer is held. Releasing
+        the writer installs it again, which also expires the statements
+        prepared meanwhile, so none of them is reused unauthorized.
+        """
+        if not self._writer_lock_held or not self.in_transaction:
+            raise RuntimeError("prepare_without_authorizer needs a write transaction")
+        self.set_authorizer(None)
+
     def cursor(self, factory: Any = None) -> Any:
         if factory is not None and factory is not sqlite3.Cursor and not issubclass(factory, _MainCursor):
             raise TypeError("main database cursors must preserve writer ownership")

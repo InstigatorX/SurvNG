@@ -192,3 +192,16 @@ def test_confirmation_includes_prior_empty_discovery_for_arrival_evidence(tmp_pa
         job=ledger.enqueue_scene_candidate('gate',seed_sample_id='person-now',start_epoch=95,end_epoch=105,deadline_epoch=200)
     assert job['start_epoch']==90
     assert job['end_epoch']==105
+
+
+def test_link_batch_checks_all_samples_before_writing_and_accepts_duplicates(tmp_path):
+    ledger = Ledger(tmp_path)
+    sample(ledger, "a")
+    sample(ledger, "b")
+    with ledger._connect() as conn:
+        with pytest.raises(LookupError, match="sample not found"):
+            ledger._link_scene_acquisitions(conn, sample_ids=["a", "unknown"], event_id=9)
+        assert not conn.execute("select 1 from acquired_sample_events").fetchone()
+        for _ in range(2):
+            ledger._link_scene_acquisitions(conn, sample_ids=["a", "b", "a"], event_id=9)
+        assert conn.execute("select count(*) from acquired_sample_events where event_id=9").fetchone()[0] == 2
