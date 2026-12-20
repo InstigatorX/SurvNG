@@ -119,7 +119,8 @@ def test_subsecond_transactions_are_silent_owner_only_and_disjoint_from_slow(
         for _ in range(3):
             main_database._record_transaction_safely(
                 "main", 0, None, site,
-                {"write_lock_ms": 12, "commit_ms": 8, "statements_ms": 170, "slowest_statement_ms": 135},
+                {"write_lock_ms": 12, "commit_ms": 8, "statements_ms": 170, "slowest_statement_ms": 135,
+                 "new_samples_count": 16, "context_reused_count": 12, "projected_new_count": 9},
                 "survng/app/x.py:12 select_rows",
             )
         main_database._record_transaction_safely(
@@ -145,6 +146,9 @@ def test_subsecond_transactions_are_silent_owner_only_and_disjoint_from_slow(
     assert main["last_write_lock_ms"] == 12 and main["last_commit_ms"] == 8
     assert main["last_statements_ms"] == 170 and main["last_slowest_statement_ms"] == 135
     assert main["last_slowest_site"] == "survng/app/x.py:12 select_rows"
+    assert main["last_new_samples_count"] == 16
+    assert main["max_context_reused_count"] == 12
+    assert main["last_projected_new_count"] == 9
     assert index["site"] == f"recording_index {site}" and index["last_ms"] == 604
     assert "private error" not in json.dumps(databases, allow_nan=False)
 

@@ -79,6 +79,7 @@ TRACKING_CATCHUP_RETRY_SECONDS = 0.25
 # those hold the store a quarter of the time.
 TRACKING_PERSIST_COST_MULTIPLIER = 10.0
 TRACKING_PERSIST_MAX_INTERVAL_SECONDS = 15.0
+RECORDED_CHECKPOINT_LIMIT = 48
 # Small open-segment handoff gaps are expected; escalate only when large
 # or repeated, or when catch-up itself fails (exception path below).
 COVERAGE_GAP_WARNING_SECONDS = 10.0
@@ -1493,7 +1494,14 @@ class ObjectTrackingSession:
                 )
                 # Keep an unusually busy frame stream from accumulating a
                 # large ledger batch behind a long configured persist interval.
-                persist_due = persist_due or len(self._pending_scene_observations) >= 512
+                if self._scene_analysis_job:
+                    # Flush at a frame boundary. Empty frames still have sample
+                    # metadata, and a crowded frame must stay with its cursor.
+                    persist_due = persist_due or max(
+                        len(self._pending_scene_samples), len(self._pending_scene_observations),
+                    ) >= RECORDED_CHECKPOINT_LIMIT
+                else:
+                    persist_due = persist_due or len(self._pending_scene_observations) >= 512
                 self._set_status(
                     enabled=True,
                     active=True,

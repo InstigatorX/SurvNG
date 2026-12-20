@@ -2720,6 +2720,16 @@ class EventStore(
         tracked_objects: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically replace tracking metadata without losing concurrent event data."""
+        # The session owns this payload. Encode the growing replay history
+        # before reserving media or taking either writer lock. Event objects
+        # and their policy still have to be merged from the current row.
+        zone_policy = tracking.get("establishment_zone_policy")
+        saved_tracking = tracking
+        if isinstance(zone_policy, dict):
+            saved_tracking = {key: value for key, value in tracking.items() if key != "establishment_zone_policy"}
+        tracking_json = json.dumps(
+            {"status": "object_tracking", "object_tracking": saved_tracking}, separators=(",", ":"),
+        )
         with self._recording_write("", [tracking, tracked_objects]) as conn:
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
@@ -2775,7 +2785,6 @@ class EventStore(
             # Whole-session movement can restore a subject that refinement
             # demoted on about a second of samples. Commit that with the
             # tracking metadata so eligibility and evidence stay consistent.
-            zone_policy = tracking.get("establishment_zone_policy") if isinstance(tracking, dict) else None
             # The event's own snapshot decides whether a still person may be
             # promoted; one recorded before the setting keeps suppressing.
             recorded_policy = next(
@@ -2794,7 +2803,6 @@ class EventStore(
             ).items():
                 objects[index].update(fields)
             if isinstance(zone_policy, dict):
-                tracking = {key: value for key, value in tracking.items() if key != "establishment_zone_policy"}
                 stamped = False
                 for item in objects:
                     if not isinstance(item, dict) or item.get("status") != "motion_qualification":
@@ -2813,8 +2821,9 @@ class EventStore(
                         "status": "motion_qualification",
                         "motion_qualification": {"establishment_zone_policy": zone_policy},
                     })
-            objects.append({"status": "object_tracking", "object_tracking": tracking})
-            objects_json = json.dumps(objects, separators=(",", ":"))
+            encoded = [json.dumps(item, separators=(",", ":")) for item in objects]
+            encoded.append(tracking_json)
+            objects_json = "[" + ",".join(encoded) + "]"
             conn.execute(
                 "update events set objects_json = ? where id = ?",
                 (objects_json, event_id),

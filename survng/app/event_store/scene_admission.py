@@ -166,7 +166,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         if "retrospective" not in columns:
             conn.execute("alter table scene_context_projection_jobs add column retrospective integer not null default 0")
 
-    def _acquire_event_samples(self, conn, row, objects=None):
+    def _acquire_event_samples(self, conn, row, objects=None, *, fresh_context=None):
         """Compatibility sources also acquire before incident projection."""
         row = dict(row)
         at = _epoch(row["created_at"])
@@ -249,6 +249,17 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                     recording_path=row.get("recording_path") or "", recording_event_id=row["id"],
                 )
                 samples.append(variant)
+        # A fallback acquisition can repair shared media or add measurements.
+        # Reuse only this transaction's fresh readback if it is still current.
+        if fresh_context is not None and conn.total_changes == read_at:
+            # Establishment may assign activity_role on either the observation
+            # or its payload. Keep the context copy free of those annotations.
+            for key, sample in fresh.items():
+                observations = [
+                    {**item, "payload": dict(item["payload"])} if isinstance(item.get("payload"), dict)
+                    else dict(item) for item in sample["observations"]
+                ]
+                fresh_context[key] = {**sample, "observations": observations}
         # Unsupported events can return before admission. Their acquisition
         # links must survive too, including analyses of a failed capture.
         self._link_scene_acquisitions(conn, sample_ids=[s["id"] for s in samples], event_id=row["id"])
@@ -416,7 +427,11 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             # than once. Preserve its order and omit missing IDs as before.
             retained = self._samples_by_id(conn, sample_ids)
             samples = [retained[str(key)] for key in sample_ids if key is not None and str(key) in retained]
-            samples.extend(self._acquire_event_samples(conn, row, objects))
+            fresh_context = {}
+            samples.extend(self._acquire_event_samples(conn, row, objects, fresh_context=fresh_context))
+        created = sum(bool(s.get("created")) for s in samples)
+        conn.count_phase_items("new_samples_count", created)
+        conn.count_phase_items("existing_samples_count", len(samples) - created)
         conn.count_phase_items("loaded_samples_count", len(samples))
         sample_ids = list(dict.fromkeys(s["id"] for s in samples))
         at = _epoch(row["created_at"])
@@ -618,8 +633,13 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=?) "
                 "order by s.captured_epoch,s.id limit 200", (row["camera_id"],context_start,context_end,episode["id"]),
             ).fetchall()
-            context_samples = self._sample_payloads(conn, [key[0] for key in ids]) if ids else []
-        conn.count_phase_items("loaded_samples_count", len(context_samples))
+            missing = [key[0] for key in ids if key[0] not in fresh_context]
+            fetched = self._sample_payloads(conn, missing) if missing else []
+            fresh_context.update((s["id"], s) for s in fetched)
+            context_samples = [fresh_context[key[0]] for key in ids if key[0] in fresh_context]
+        conn.count_phase_items("context_reads_count", len(fetched))
+        conn.count_phase_items("context_reused_count", len(context_samples) - len(fetched))
+        conn.count_phase_items("loaded_samples_count", len(fetched))
         if ids:
             if self._project_acquired_context(
                 conn, episode, row, context_samples, notify=notify,
@@ -771,10 +791,9 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                                  observation.get("frame_captured_at_epoch", sample["captured_epoch"])),
                                  "image": sample.get("metadata", {}).get("image")})
         if evidence:
-            projected = dict(anchor)
-            projected["objects_json"] = _json([{"status": "scene_observations", "observations": evidence}])
-            self._scene_project(conn, projected, activity=False, notify=False, target_episode_id=episode["id"], context_only=True,
-                                evidence_notify=notify, retrospective=retrospective)
+            self._scene_project(conn, anchor, activity=False, notify=False, target_episode_id=episode["id"],
+                                context_only=True, evidence_notify=notify, retrospective=retrospective,
+                                objects=[{"status": "scene_observations", "observations": evidence}])
         return bool(evidence)
 
     def _attach_open_episode_context(self, conn, row, samples):

@@ -68,6 +68,10 @@ class RollingLatencySamples:
 
 
 # Static timings shared by scene writers and the host status allowlist.
+SCENE_WORK_FIELDS = (
+    "new_samples_count", "existing_samples_count", "context_reads_count", "context_reused_count",
+    "projection_candidates_count", "projected_new_count",
+)
 ACQUISITION_PROFILE_FIELDS = tuple(
     f"acquire_{phase}_{suffix}"
     for phase in ("measurements", "observations", "media", "readback")

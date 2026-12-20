@@ -16,7 +16,7 @@ from types import TracebackType
 from typing import Any, Literal, Self
 from weakref import WeakSet
 
-from .perf_samples import SlowSiteTable, caller_site
+from .perf_samples import SCENE_WORK_FIELDS, SlowSiteTable, caller_site
 from .runtime_metrics import LatencyHistogram
 
 LOGGER = logging.getLogger(__name__)
@@ -391,13 +391,14 @@ def _record_transaction_safely(
                 **(timings_ms or {"write_lock_ms": 0.0}),
             )
         elif site is not None and duration_ms >= SUBSECOND_TRANSACTION_MS:
-            # Keep the socket addition small. Only report phases measured
-            # by this connection, without the operation-specific profiles.
+            # Keep bounded work counts and phase totals for subsecond saves.
+            # Detailed acquisition profiles remain limited to slow transactions.
             timings = timings_ms or {"write_lock_ms": 0.0}
             SUBSECOND_TRANSACTIONS.record(
                 f"{domain} {site}", duration_ms, slowest_site=slowest_site,
                 **{name: timings[name] for name in (
                     "write_lock_ms", "write_lock_wait_ms", "statements_ms", "slowest_statement_ms", "commit_ms",
+                    "statement_calls", "scene_project_ms", "sample_load_ms", *SCENE_WORK_FIELDS,
                 ) if name in timings},
             )
     except Exception as metric_error:

@@ -625,6 +625,45 @@ def test_incremental_alert_decisions_match_a_full_recompute(tmp_path):
         assert incremental > 400
 
 
+@pytest.mark.parametrize("per_frame", [0, 2])
+def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_frames(tmp_path, per_frame):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1050)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=1050)
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    pictures = [(1000 + index / 2, frame) for index in range(101)]
+    observations = [person(), {**person(), "box": {"x1": 65, "y1": 10, "x2": 90, "y2": 70}}]
+    session = make_session(store, observations=observations[:per_frame])
+    session.config = session.config.model_copy(update={
+        "persist_interval_seconds": 60, "max_catchup_frames_per_tick": 120,
+    })
+    session.catchup_frame_provider = lambda start, end, *_args, **_kwargs: [
+        item for item in pictures if start <= item[0] <= end]
+    checkpoints = []
+
+    def save(event_id, payload, objects):
+        checkpoints.append(payload)
+        return store.update_object_tracking(event_id, payload, objects)
+
+    session.update_event = save
+    run_job(session, job, "worker")
+    assert checkpoints[-1]["state"] == "complete"
+    seen = []
+    for checkpoint in checkpoints:
+        epochs = [sample["captured_epoch"] for sample in checkpoint["scene_samples"]]
+        assert len(epochs) <= 48
+        sightings = checkpoint["scene_observations"]
+        assert len(sightings) <= 48
+        # A measurement can reference a previously saved witness frame.
+        new = [at for at in epochs if at not in seen]
+        assert [o["captured_at_epoch"] for o in sightings] == [at for at in new for _ in range(per_frame)]
+        if new:
+            assert checkpoint["scene_cursor_epoch"] >= new[-1]
+        seen.extend(new)
+    assert seen == [at for at, _ in pictures]
+
+
 def test_slow_progress_commits_back_off_routine_persistence(tmp_path):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
@@ -1182,6 +1221,61 @@ def _tracking_frames(count, **extra):
         samples.append({"id": f"frame-{number}", "captured_epoch": at, "status": "complete",
                         "metadata": {"source": "recorded_main"}})
     return {"state": "active", "scene_samples": samples, "scene_observations": observations}
+
+
+def test_fresh_tracking_reads_each_frame_once_and_loads_unrelated_context(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.acquire_scene_sample(sample_id="other", camera_id="gate", captured_epoch=1000.2,
+                               source="recorded_main", status="complete", observations=[])
+    from survng.app import main_database
+    from survng.app.perf_samples import SlowSiteTable
+
+    table = SlowSiteTable("database transaction", 0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
+    reads = []
+    load = store._sample_payloads
+
+    def record(conn, ids):
+        reads.extend(ids)
+        return load(conn, ids)
+
+    # Establishment can assign roles on decoded observations. The context
+    # pass must receive the original evidence, as a database reread would.
+    from survng.app.event_store import scene_admission
+
+    evaluate = scene_admission.evaluate_scene_establishment
+    project = store._project_acquired_context
+    roles = []
+
+    def assign_roles(samples, **kwargs):
+        result = evaluate(samples, **kwargs)
+        for sample in samples:
+            for observation in sample["observations"]:
+                observation["activity_role"] = "scene_context"
+        return result
+
+    def capture(conn, episode, anchor, samples, **kwargs):
+        roles.extend(o.get("activity_role") for s in samples for o in s["observations"])
+        return project(conn, episode, anchor, samples, **kwargs)
+
+    monkeypatch.setattr(scene_admission, "evaluate_scene_establishment", assign_roles)
+    monkeypatch.setattr(store, "_project_acquired_context", capture)
+    monkeypatch.setattr(store, "_sample_payloads", record)
+    payload = _tracking_frames(40)
+    store.update_object_tracking(event["id"], payload)
+    metrics = next(row for row in table.snapshot()["sites"] if "update_object_tracking" in row["site"])
+    assert metrics["last_new_samples_count"] == metrics["last_context_reused_count"] == 40
+    assert metrics["last_context_reads_count"] == 1
+    assert metrics["last_projected_new_count"] == 40
+    assert roles == [None] * 40
+    assert reads.count("other") == 1
+    assert all(reads.count(s["id"]) == 1 for s in payload["scene_samples"])
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from acquired_sample_episodes where sample_id='other'").fetchone()[0] == 1
+        assert conn.execute("select count(distinct object_id) from scene_observations "
+                            "where track_key like '%:tracking:%'").fetchone()[0] == 1
 
 
 def test_tracking_acquisition_batches_sql_and_avoids_writer_callbacks(tmp_path, monkeypatch):
