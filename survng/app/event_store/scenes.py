@@ -917,7 +917,7 @@ class _ExplainedWindow(NamedTuple):
     low: float
     high: float
     rows: str
-    payloads: bytes
+    payloads: str
 
 
 class _ExplainedPlan(NamedTuple):
@@ -1927,11 +1927,11 @@ class EventStoreSceneMixin:
         gaps = recording_gap_ends([*(json.loads(row[0][0]).get("gaps") or []), *json.loads(row[0][1]),
                                    *(tracking.get("coverage_gaps") or [])])
         window = self._explained_window(conn, episode_id, event_id)
-        if window is None or len(window.payloads) > 16 * 1024 * 1024:
+        if window is None or len(window.payloads.encode("utf-8")) > 16 * 1024 * 1024:
             return
         # A partial final batch normally extends the track. Decode the
-        # history here too, but only reuse a payload by its exact bytes.
-        decoded = {raw: json.loads(raw) for raw in window.payloads.split(b"\0") if raw}
+        # history here too, but only reuse a payload by its exact JSON text.
+        decoded = {raw: json.loads(raw) for raw in window.payloads.split("\0") if raw}
         proposals = None if tracking.get("scene_observations") else self._explained_proposals(window, gaps, decoded)
         conn.explained_plan = _ExplainedPlan(episode_id, event_id, gaps, window, decoded, proposals)
 
@@ -1958,16 +1958,17 @@ class EventStoreSceneMixin:
             low = min(track[0][0] for track in members.values()) - EXPLAINED_OTHER_SECONDS
             high = max(track[-1][0] for track in members.values()) + EXPLAINED_OTHER_SECONDS
         # Both aggregates consume the same rows in the same order. Keep the
-        # raw JSON bytes for comparison, without parsing each payload in
+        # raw JSON text for comparison, without parsing each payload in
         # SQLite. Revalidate every input while holding the writer.
         rows, payloads = conn.execute(
             "select json_group_array(json_array(o.id,o.object_id,printf('%!.26g',o.captured_epoch),"
             "o.track_key,s.association_locked or s.label_override is not null)),"
-            # A literal NUL cannot occur inside JSON, even in a string.
-            "cast(group_concat(o.payload_json,char(0)) as blob) "
+            # JSON escapes NUL. Keep the aggregate as text so SQLite
+            # also decodes the separator correctly on UTF-16 archives.
+            "group_concat(o.payload_json,char(0)) "
             "from scene_observations o join scene_objects s on s.id=o.object_id "
             "where o.episode_id=? and o.captured_epoch between ? and ?", (episode_id, low, high)).fetchall()[0]
-        window = _ExplainedWindow(ordered, members, low, high, rows, payloads or b"")
+        window = _ExplainedWindow(ordered, members, low, high, rows, payloads or "")
         return plan.window if plan is not None and window == plan.window else window
 
     @staticmethod
@@ -1977,7 +1978,7 @@ class EventStoreSceneMixin:
             return None
         sightings = [(oid, subject, float(epoch), key, decoded[raw] if raw in decoded else json.loads(raw), bool(corrected))
                      for (oid, subject, epoch, key, corrected), raw in zip(
-                         json.loads(window.rows), window.payloads.split(b"\0"), strict=True)]
+                         json.loads(window.rows), window.payloads.split("\0"), strict=True)]
         payloads = {row[0]: row[4] for row in sightings}
         # Read-ahead uses autocommit. An edit between the two reads
         # can remove a track. Only a complete plan can be reused.

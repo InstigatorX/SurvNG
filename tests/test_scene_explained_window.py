@@ -3,6 +3,7 @@
 See docs/engineering/subject-association-gate-and-split.md, "Slice 4 design".
 """
 import json
+import sqlite3
 
 import pytest
 
@@ -115,6 +116,19 @@ class Scene:
 
     def members(self, subject):
         return [row[0] for row in query(self.store, "select id from scene_observations where object_id=?", (subject,))]
+
+
+@pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be", "UTF-8"])
+def test_finishing_track_payloads_follow_the_archive_encoding(tmp_path, encoding):
+    with sqlite3.connect(tmp_path / "survng.sqlite3") as setup:
+        setup.execute(f"pragma encoding='{encoding}'")
+        setup.execute("create table origin(id integer)")
+        setup.execute("drop table origin")
+    scene = Scene(tmp_path)
+    scene.track("T", scene.first, steps(0.0, 4.0, 0.5), note="entrée\0車")
+    scene.put("C", scene.second, (1.25, 1.75), "recorded:C")
+    assert scene.absorb(scene.first) is True
+    assert scene.members("C") == []
 
 
 @pytest.mark.parametrize("change", ["none", "gap", "correction", "payload", "outside", "rival", "pending", "lease"])
