@@ -1099,3 +1099,149 @@ def test_new_job_filters_pre_window_samples_before_one_frame_cap(tmp_path):
     saved = _saved_tracking(store, event["id"])
     assert datetime.fromisoformat(saved["analyzed_from"]).timestamp() == 1000.45
     assert saved["frames_processed"] == 2
+
+
+def _tracking_frames(count, **extra):
+    samples, observations = [], []
+    for number in range(count):
+        at = 1000.125 + number / 4
+        observations.append({**person(), "frame_source": "recorded_main", "captured_at_epoch": at,
+                             "scene_track_key": "tracking:1:run:1", "alert_eligible": True,
+                             "snapshot_visible": False, **extra})
+        samples.append({"id": f"frame-{number}", "captured_epoch": at, "status": "complete",
+                        "metadata": {"source": "recorded_main"}})
+    return {"state": "active", "scene_samples": samples, "scene_observations": observations}
+
+
+def test_tracking_acquisition_batches_sql_and_avoids_writer_callbacks(tmp_path, monkeypatch):
+    from survng.app.main_database import MainDatabaseConnection
+
+    callbacks = []
+    authorize = MainDatabaseConnection._authorize
+
+    def counted(conn, action, *args):
+        if conn.in_transaction:
+            callbacks.append(action)
+        return authorize(conn, action, *args)
+
+    monkeypatch.setattr(MainDatabaseConnection, "_authorize", counted)
+    counts = []
+    for count in (4, 40):
+        store = EventStore(tmp_path / str(count))
+        event = create_event(store, 1000)
+        statements = []
+        connect = store._connect
+
+        def measured():
+            conn = connect()
+            execute = conn.execute
+
+            def record(sql, *args):
+                if any(table in sql.lower() for table in ("acquired_sample", "acquired_observation", "scene_activity_measurements")):
+                    statements.append(sql)
+                return execute(sql, *args)
+
+            conn.execute = record
+            return conn
+
+        callbacks.clear()
+        store._connect = measured
+        store.update_object_tracking(event["id"], _tracking_frames(count))
+        counts.append(len(statements))
+        assert not callbacks
+        with connect() as conn:
+            for table in ("acquired_sample_events", "acquired_sample_episodes", "acquired_sample_observations"):
+                assert conn.execute(f"select count(*) from {table} where sample_id like 'frame-%'").fetchone()[0] == count
+    assert 0 < counts[0] == counts[1], counts
+
+
+def test_new_tracking_samples_match_individual_acquisition(tmp_path):
+    # Exercise multiple pages, measured and empty frames, a replay and a
+    # previously acquired sample with an extra analysis of that capture.
+    payload = _tracking_frames(105, recording_path="recordings/gate.mp4")
+    payload["scene_observations"].pop(3)
+    payload["scene_samples"][4]["metadata"]["activity_witnesses"] = [{"n": 2}, {"n": 1}, {"n": 2}]
+    payload["scene_samples"][5]["status"] = "failed"
+    snapshots = []
+    for batched in (False, True):
+        root = tmp_path / str(batched)
+        store = EventStore(root)
+        event = create_event(store, 1000)
+        (root / "recordings").mkdir()
+        (root / "recordings/gate.mp4").write_bytes(b"recorded")
+        store.acquire_scene_sample(sample_id="frame-0", camera_id="gate", captured_epoch=1000.125,
+                                   source="recorded_main", status="complete", observations=[])
+        acquire = store._acquire_new_tracking_samples
+        batches = []
+
+        def measure(*args):
+            result = acquire(*args) if batched else {}
+            batches.append(len(result))
+            return result
+
+        store._acquire_new_tracking_samples = measure
+        with store._recording_write("", payload) as conn:
+            conn.execute("begin immediate")
+            row = conn.execute("select * from events where id=?", (event["id"],)).fetchone()
+            objects = [{"status": "object_tracking", "object_tracking": payload}]
+            for _ in range(2):
+                samples = store._acquire_event_samples(conn, row, objects)
+                for sample in samples:
+                    sample.pop("created_at")
+                snapshots.append((samples, list(map(tuple, conn.execute(
+                    "select * from acquired_sample_events order by sample_id,event_id")))))
+            assert not conn.execute("pragma foreign_key_check").fetchall()
+        assert batches == ([103, 0] if batched else [0, 0])
+    assert snapshots[:2] == snapshots[2:]
+    assert sum(s["created"] for s in snapshots[2][0]) == 106
+    assert not any(s["created"] for s in snapshots[3][0])
+
+
+def test_tracking_collision_rolls_back_new_frames_and_metadata(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    payload = _tracking_frames(6)
+    payload["scene_samples"][-1]["id"] = "frame-0"
+    with pytest.raises(ValueError, match="acquisition identity collision"):
+        store.update_object_tracking(event["id"], payload)
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from acquired_samples where id like 'frame-%'").fetchone()[0] == 0
+        assert conn.execute("select objects_json from events where id=?", (event["id"],)).fetchone()[0] == event["objects_json"]
+
+
+def test_tracking_batch_preserves_refused_recording_and_its_retry(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    clip = tmp_path / "recordings" / ("20260105-000000.000000+0000-" + "a"*32 + "-000000001.mp4")
+    clip.parent.mkdir()
+    clip.write_bytes(b"recorded")
+    payload = _tracking_frames(4, recording_path=str(clip))
+    with store._recordings.locks.exclusive([str(clip)]):
+        store.update_object_tracking(event["id"], payload)
+    assert all(not store.scene_sample(f"frame-{i}")["observations"][0]["recording_path"] for i in range(4))
+    store.update_object_tracking(event["id"], payload)
+    assert all(store.scene_sample(f"frame-{i}")["observations"][0]["recording_path"] ==
+               clip.relative_to(tmp_path).as_posix() for i in range(4))
+
+
+def test_fresh_tracking_frames_still_require_camera_id(tmp_path):
+    store = EventStore(tmp_path)
+    with pytest.raises(ValueError, match="camera"):
+        store.add_event(camera_id="", kind="motion", objects_json=json.dumps([
+            {"status": "object_tracking", "object_tracking": _tracking_frames(3)}]))
+
+
+def test_tracking_source_in_two_episodes_survives_duplicates_and_replay(tmp_path):
+    store = EventStore(tmp_path)
+    first, second = create_event(store, 1000), create_event(store, 3000)
+    payload = _tracking_frames(3)
+    payload["scene_observations"].append(dict(payload["scene_observations"][0]))
+    for event in (first, second, first, second):
+        store.update_object_tracking(event["id"], payload)
+    with store._connect() as conn:
+        # Both episodes keep their own association to each acquired frame.
+        rows = conn.execute(
+            "select o.source_observation_id,count(distinct o.episode_id),count(*) "
+            "from scene_observations o join acquired_sample_observations a on a.observation_id=o.source_observation_id "
+            "where a.sample_id like 'frame-%' group by o.source_observation_id").fetchall()
+        assert len(rows) == 3 and all(tuple(row[1:]) == (2, 2) for row in rows)

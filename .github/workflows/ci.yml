@@ -161,6 +161,8 @@ jobs:
             tests/test_scene_incidents.py \
             tests/test_scene_association_gate.py \
             tests/test_scene_subject_moves.py \
+            tests/test_scene_tracking_jobs.py \
+            tests/test_scene_acquisition_ledger.py \
             tests/test_scene_repair.py \
             tests/test_scene_explained_window.py \
             tests/test_scene_path8_differential.py \

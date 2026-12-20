@@ -49,6 +49,31 @@ def _acquisition_phase(conn, phase):
     return nullcontext()
 
 
+def _observation_row(camera_id, captured_epoch, raw):
+    item = dict(raw)
+    at = _epoch(item.get("captured_at_epoch", item.get("frame_captured_at_epoch", captured_epoch)))
+    if isinstance(item.get("box"), dict):
+        item["box"] = {key: _epoch(value) for key, value in item["box"].items()}
+    if not item.get("label"):
+        raise ValueError("acquired observation must have a label")
+    return observation_identity(camera_id, at, item), at, item
+
+
+def _measurement_rows(sample_id, metadata):
+    for witness in (metadata or {}).get("activity_witnesses", []):
+        measurement_id = hashlib.sha256(_json([sample_id, witness]).encode()).hexdigest()
+        yield measurement_id, sample_id, _json(witness), time.time()
+
+
+def _insert_rows(conn, statement, rows):
+    # Bound parameters preserve exact REAL capture times. Stay under 999
+    # variables even for the widest row (nine columns).
+    for start in range(0, len(rows), 100):
+        page = rows[start:start + 100]
+        values = "(" + ",".join("?" * len(page[0])) + ")"
+        conn.execute(statement + ",".join([values] * len(page)), [v for row in page for v in row])
+
+
 class EventStoreSceneAcquisitionMixin:
     # The standalone acquisition ledger has no event store, recording
     # ownership or attachment projection. EventStore overrides this method.
@@ -222,6 +247,11 @@ class EventStoreSceneAcquisitionMixin:
             sample["observation_ids"].append(row["id"])
         return [samples[key] for key in identifiers if key in samples]
 
+    def _samples_by_id(self, conn, sample_ids):
+        ids = list(dict.fromkeys(str(key) for key in sample_ids if key is not None))
+        return {s["id"]: s for start in range(0, len(ids), 500)
+                for s in self._sample_payloads(conn, ids[start:start + 500])}
+
     def scene_sample(self, sample_id):
         with self._connect() as conn:
             return self._sample_payload(conn, sample_id)
@@ -263,11 +293,63 @@ class EventStoreSceneAcquisitionMixin:
     @staticmethod
     def _record_activity_measurements(conn, sample_id, metadata):
         inserted = 0
-        for witness in (metadata or {}).get("activity_witnesses", []):
-            raw = _json(witness)
-            measurement_id = hashlib.sha256(_json([sample_id,witness]).encode()).hexdigest()
-            inserted += conn.execute("insert or ignore into scene_activity_measurements values(?,?,?,?)", (measurement_id,sample_id,raw,time.time())).rowcount
+        for row in _measurement_rows(sample_id, metadata):
+            inserted += conn.execute("insert or ignore into scene_activity_measurements values(?,?,?,?)", row).rowcount
         return inserted
+
+    def _acquire_new_tracking_samples(self, conn, frames, camera_id, event_id, recording_path):
+        """Acquire fresh, independent frames together inside the event writer.
+
+        Existing samples need replay and variant handling. Shared detections,
+        snapshots and refused media need the ordinary per-observation path.
+        Only write after checking every ID while holding the same writer.
+        """
+        if len(frames) < 2 or not camera_id:
+            return {}
+        existing = {r[0] for r in conn.execute(
+            "select id from acquired_samples where id in (select value from json_each(?))",
+            (_json(list(frames)),))}
+        if len(frames) - len(existing) < 2:
+            return {}
+        with _acquisition_phase(conn, "media"):
+            recording = self._observation_recording(recording_path)
+        verified_movies = set()
+        samples, observations, links, measurements = [], [], [], []
+        seen = set()
+        for key, (captured, source, metadata, items) in frames.items():
+            if key in existing:
+                continue
+            captured = _epoch(captured)
+            samples.append((key, camera_id, captured, source, "complete", _json(metadata), "", recording, time.time()))
+            with _acquisition_phase(conn, "measurements"):
+                measurements.extend(_measurement_rows(key, metadata))
+            for raw in items:
+                oid, at, item = _observation_row(camera_id, captured, raw)
+                if oid in seen or item.pop("snapshot_path", ""):
+                    return {}
+                seen.add(oid)
+                with _acquisition_phase(conn, "media"):
+                    movie = self._observation_recording(item.pop("recording_path", "") or recording)
+                    # Same reservation and parent event for the whole batch.
+                    if movie and movie not in verified_movies:
+                        if self._recordings.reason(conn, movie, event_id=event_id):
+                            return {}
+                        verified_movies.add(movie)
+                observations.append((oid, camera_id, at, _json(item), "", movie))
+                links.append((key, oid))
+        if seen and conn.execute(
+                "select 1 from json_each(?) k cross join acquired_observations o on o.id=k.value limit 1",
+                (_json(list(seen)),)).fetchone():
+            return {}
+        _insert_rows(conn, "insert into acquired_samples values ", samples)
+        with _acquisition_phase(conn, "measurements"):
+            _insert_rows(conn, "insert or ignore into scene_activity_measurements values ", measurements)
+        with _acquisition_phase(conn, "observations"):
+            _insert_rows(conn, "insert into acquired_observations values ", observations)
+            _insert_rows(conn, "insert into acquired_sample_observations values ", links)
+        with _acquisition_phase(conn, "readback"):
+            loaded = self._samples_by_id(conn, [row[0] for row in samples])
+            return {key: {**sample, "created": True} for key, sample in loaded.items()}
 
     def _acquire_scene_sample(self, conn, *, sample_id, camera_id, captured_epoch, source, status,
                               observations, metadata=None, snapshot_path="", recording_path="",
@@ -326,15 +408,7 @@ class EventStoreSceneAcquisitionMixin:
             self._register_acquired_snapshot(conn, snapshot, camera_id, captured_epoch,
                                              (metadata or {}).get("snapshot_size_bytes", 0))
         for raw in observations:
-            item = dict(raw)
-            at = _epoch(item.get("captured_at_epoch", item.get("frame_captured_at_epoch", captured_epoch)))
-            box = item.get("box")
-            if isinstance(box, dict):
-                box = {key: _epoch(value) for key, value in box.items()}
-                item["box"] = box
-            if not item.get("label"):
-                raise ValueError("acquired observation must have a label")
-            observation_id = observation_identity(camera_id, at, item)
+            observation_id, at, item = _observation_row(camera_id, captured_epoch, raw)
             with _acquisition_phase(conn, "media"):
                 image = self._acquired_media_path(conn, item.pop("snapshot_path", ""))
                 movie = self._observation_recording(item.pop("recording_path", "") or recording)
@@ -419,10 +493,17 @@ class EventStoreSceneAcquisitionMixin:
                 "order by d.activity_epoch,d.id limit ?", (*((camera_id,) if camera_id else ()),max(1,min(int(limit),1000))))]
 
     @staticmethod
-    def _link_scene_acquisition(conn, *, sample_id, event_id):
-        if not conn.execute("select 1 from acquired_samples where id=?",(sample_id,)).fetchone():
+    def _link_scene_acquisitions(conn, *, sample_ids, event_id):
+        """Link one batch, validating the whole set before inserting any link."""
+        keys = list(dict.fromkeys(sample_ids))
+        if not keys:
+            return
+        encoded = _json(keys)
+        if conn.execute("select 1 from json_each(?) k where not exists "
+                        "(select 1 from acquired_samples s where s.id=k.value) limit 1", (encoded,)).fetchone():
             raise LookupError("sample not found")
-        conn.execute("insert or ignore into acquired_sample_events values(?,?)",(sample_id,event_id))
+        conn.execute("insert or ignore into acquired_sample_events(sample_id,event_id) "
+                     "select value,? from json_each(?)", (event_id, encoded))
 
     def _admit_scene_activity(self, conn, *, decision_id, event_id, episode_id):
         decision = conn.execute("select * from scene_activity_decisions where id=?",(decision_id,)).fetchone()
@@ -432,8 +513,7 @@ class EventStoreSceneAcquisitionMixin:
         if prior and (prior["event_id"],prior["episode_id"]) != (event_id,episode_id):
             raise ValueError("activity already admitted elsewhere")
         conn.execute("insert or ignore into scene_activity_admissions values(?,?,?,?)",(decision_id,event_id,episode_id,time.time()))
-        for sample_id in json.loads(decision["sample_ids_json"]):
-            self._link_scene_acquisition(conn,sample_id=sample_id,event_id=event_id)
+        self._link_scene_acquisitions(conn, sample_ids=json.loads(decision["sample_ids_json"]), event_id=event_id)
 
     @staticmethod
     def _candidate_payload(row):
