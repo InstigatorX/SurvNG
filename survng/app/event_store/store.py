@@ -48,6 +48,7 @@ from .scene_review import EventStoreSceneReviewMixin
 from .object_classes import EventStoreObjectClassMixin
 from .priority_rules import EventStorePriorityRuleMixin
 from .scene_tracking import EventStoreSceneTrackingMixin
+from .scene_repair import REPAIR_MAX_SIGHTINGS, EventStoreSceneRepairMixin
 from .scene_context import EventStoreSceneContextMixin
 from .incident_reviews import EventStoreIncidentReviewMixin
 
@@ -472,6 +473,7 @@ class EventStore(
     EventStoreSceneAcquisitionMixin,
     EventStoreSceneMixin,
     EventStoreSceneTrackingMixin,
+    EventStoreSceneRepairMixin,
     EventStoreEvidenceMixin,
     EventStoreBestCoverMixin,
     EventStoreJobsMixin,
@@ -543,6 +545,18 @@ class EventStore(
         # Subject joins made and refused since start, counted inside scene writes.
         self._scene_association_counts: dict[str, int] = {}
         self._scene_refused_pairs: set[tuple[str, str, str]] = set()
+        # Queued alert rebuilds passed over until a monotonic time, after their incident failed.
+        self._scene_alert_drain_passed: dict[int, float] = {}
+        self._scene_alert_drain_next_log = 0.0
+        # Whether scene_regrouping_pins has rows (None: not checked yet), and
+        # the repair's gauges, refreshed by its worker.
+        self._scene_regrouping_pins_present: bool | None = None
+        self._scene_repair_gauges: dict[str, int] = {}
+        # The repair worker's settings (scene_repair_enabled, scene_repair_max_sightings).
+        self._scene_repair_enabled = True
+        self._scene_repair_max_sightings = REPAIR_MAX_SIGHTINGS
+        # Whether object_classifier_ignored exists, once found (created after the scene tables).
+        self._scene_classifier_marks_table = False
         with schema_bootstrap(self.db_path):
             self._initialize_event_database()
         with schema_bootstrap(self.jobs_db_path):

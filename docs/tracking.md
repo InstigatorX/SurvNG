@@ -38,6 +38,25 @@ What stays separate:
 
 An administrator can still say two sightings are the same object on the incident page.
 
+- **Associate** makes the selected objects one. The object keeps each classifier's **Ignore** answer from any of them, except for a classifier it now has a tag for, and their appearance vectors go with it.
+- **Separate** moves the selected sightings to a new object. **Ignore** answers stay with the object they came from.
+- After any correction, the incident page and its notification show alert decisions for the corrected objects at once.
+- When subjects are joined automatically, the alert decisions of the incident's other events catch up within about a second, without a new notification.
+
+Once tracking of a camera's part of the incident has finished, its untracked main-recording sightings are regrouped by the tracks, one sighting at a time, so a refinement key that jumped between two objects no longer holds both:
+
+- A sighting that lies on the tracks of exactly one subject moves to that subject, using the same "on the track" test as the join above.
+- A sighting on no track follows the other sightings of its analysis key, when they all lie on one subject's tracks and the sighting is off none of them.
+- A sighting that its own subject's track shows was elsewhere leaves that subject: it goes to the one subject of its key's other detached sightings with no track of its own, or to a new subject.
+- A known recording gap breaks a track or analysis sequence for regrouping. A later chunk keeps the gaps already recorded.
+- Live-stream sightings follow when all of their subject's main-recording sightings move to one subject and at least one is on the same side of every known recording gap.
+- Tracked sightings, subjects an administrator corrected and subjects that fit two tracks are left as they are.
+- With demand or eager analysis, the regrouping waits until that analysis has nothing left to run (at most 20 minutes), runs again when a late untracked sighting arrives (at most once every 10 seconds) and retries with backoff when the incident changed while it was being worked out.
+- **Regroup incident objects by their tracks** (`detector.tracking.scene_repair_enabled`, on by default) turns the regrouping off and on without a restart. While it is off, finished incidents wait, and they are regrouped once it is back on.
+- A camera's part of an incident with more than `detector.tracking.scene_repair_max_sightings` stored sightings (5,000 by default) is not regrouped, because working it out would slow tracking elsewhere. The setting applies without a restart.
+- `./survngctl status` reports both settings (`repair_enabled`, `repair_max_sightings`) under `databases.scene_association`, with `repair_too_large` counting the parts skipped for size.
+- Regrouping never makes an incident notify. An event that would newly allow a notification because of it keeps its old grouping, and an eligible decision that the regrouping alone brings forward is treated like the result of analysis requested after the fact: it is shown, but never notified, also if the same sighting is decided again later under another label.
+
 ## Trackers
 
 **Tracker implementation** (`implementation`) applies to new tracking sessions after a configuration reload.

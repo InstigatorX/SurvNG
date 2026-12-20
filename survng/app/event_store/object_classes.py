@@ -92,6 +92,8 @@ create table if not exists object_classifier_ignored (
   object_id text not null, created_at text not null,
   primary key (classifier_id, object_id)
 );
+-- A subject join unites both subjects' marks, read by subject.
+create index if not exists object_classifier_ignored_object on object_classifier_ignored(object_id);
 """
 
 

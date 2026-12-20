@@ -260,7 +260,10 @@ def test_two_main_boxes_apart_at_one_instant_still_refuse_the_join(tmp_path):
         "joined": 0, "refused_locked_attempts": 0, "refused_locked_pairs": 0,
         "refused_same_instant_attempts": 2, "refused_same_instant_pairs": 1,
         "refused_off_track_attempts": 0, "refused_off_track_pairs": 0, "refused_pair_resets": 0,
-        "refused_assignment_same_instant_attempts": 0, "refused_assignment_off_track_attempts": 0}
+        "refused_assignment_same_instant_attempts": 0, "refused_assignment_off_track_attempts": 0,
+        "refused_move_locked_attempts": 0, "alert_drain_failures": 0,
+        **dict.fromkeys(scenes.REPAIR_COUNTERS + scenes.REPAIR_GAUGES, 0),
+        "repair_enabled": 1, "repair_max_sightings": 5000}
 
 
 def test_shared_frame_does_not_join_a_subject_that_is_off_the_track_elsewhere(tmp_path):
@@ -629,7 +632,9 @@ def test_status_shows_only_the_allowlisted_join_counts():
         "joined": 3, "refused_locked_attempts": 0, "refused_locked_pairs": None,
         "refused_same_instant_attempts": 7, "refused_same_instant_pairs": 2,
         "refused_off_track_attempts": None, "refused_off_track_pairs": None, "refused_pair_resets": None,
-        "refused_assignment_same_instant_attempts": None, "refused_assignment_off_track_attempts": None}
+        "refused_assignment_same_instant_attempts": None, "refused_assignment_off_track_attempts": None,
+        "refused_move_locked_attempts": None, "alert_drain_failures": None,
+        **dict.fromkeys(scenes.REPAIR_COUNTERS + scenes.REPAIR_GAUGES + scenes.REPAIR_SETTINGS)}
     assert _database_snapshot({}, None, object())["scene_association"] == {}
 
 
@@ -637,19 +642,20 @@ def test_status_shows_only_the_allowlisted_join_counts():
 # where the next sighting of a key goes. These two tests are a tripwire, not a
 # guarantee: they read SQL text in string literals, so a statement built at
 # run time, or a new spelling of one, passes unseen. They make a new writer
-# show up in review, and the sets below name who may write until the
-# operator's statements move behind the join and move primitives (see the
-# design note).
+# show up in review, and the sets below name who may write. The operator's
+# associate and separate go through the join and move primitives; the
+# incident split (path 13) still writes its own statements.
 MEMBERSHIP_WRITERS = {
     ("event_store/scenes.py", "_scene_join_subjects"),
+    ("event_store/scenes.py", "_scene_move_sightings"),
     ("event_store/scenes.py", "_scene_project"),
-    ("event_store/scenes.py", "correct_scene_incident"),
+    ("event_store/scenes.py", "correct_scene_incident"),  # the incident split
 }
 ALIAS_WRITERS = {
     ("event_store/scenes.py", "<module>"),  # JOIN_SUBJECT_ALIASES_SQL, run by the join
-    ("event_store/scenes.py", "_scene_rebuild_corrected_aliases"),
+    ("event_store/scenes.py", "_scene_rebuild_key_aliases"),
     ("event_store/scenes.py", "_scene_project"),
-    ("event_store/scenes.py", "correct_scene_incident"),
+    ("event_store/scenes.py", "correct_scene_incident"),  # the incident split
 }
 _INSERT = r"(?:insert\s+(?:or\s+\w+\s+)?|replace\s+)into\s+"
 _UPDATE = r"update\s+(?:or\s+\w+\s+)?"
