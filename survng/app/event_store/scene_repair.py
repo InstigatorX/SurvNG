@@ -105,6 +105,15 @@ REPAIR_GUARD_SQL = (
     "(select coverage_json from scene_episodes where id=:episode),"
     "(select coverage_gaps_json from scene_analysis_jobs where episode_id=:episode)"
 )
+# The repair will rebuild the affected events' alert entries. Read their
+# observation, policy and provenance pages together before taking either
+# lock. The actual rebuild still reads the guarded, post-move membership.
+REPAIR_PAGES_SQL = """
+    select sum(r.decision_id is not null)
+    from json_each(?) e cross join scene_observations o on o.event_id=e.value
+    cross join scene_observation_decisions d on d.observation_id=o.id
+    left join scene_retrospective_decisions r on r.decision_id=d.id
+"""
 # Resolve the entire round before marking any decision retrospective. Keep
 # the outcome as text so relabelled decisions still match the pin exactly.
 # Scan each requested event once, probing the set of requested tuples.
@@ -313,10 +322,16 @@ class EventStoreSceneRepairMixin:
     def _scene_repair_apply(self, snapshot, proposals, plan, now, *, queued):
         counts = {}
         events = snapshot.data.events
-        with self._lock, self._connect() as conn:
+
+        def prefetch(conn):
+            if plan.moves:
+                affected = sorted({events[observation_id] for observation_id, _ in plan.moves})
+                conn.execute(REPAIR_PAGES_SQL, (json.dumps(affected),)).fetchall()
+
+        with self._connect().bulk_writer(self._lock, prefetch) as conn:
             conn.profile_phases("alert_refresh_ms")
             conn.execute("begin immediate")
-            conn.prepare_bulk_write()
+            conn.prepare_without_authorizer()
             if queued and not _still_due(conn, snapshot.episode_id, now):
                 return {"episode_id": snapshot.episode_id, "result": "deferred", "moved": 0}
             current = self._scene_repair_digest(conn, snapshot.episode_id)

@@ -26,6 +26,20 @@ from survng.app.event_store.scenes import (
 )
 
 
+def test_tracking_and_repair_page_reads_use_index_probes(tmp_path: Path) -> None:
+    from survng.app.event_store.scene_repair import REPAIR_PAGES_SQL
+    from survng.app.event_store.store import TRACKING_PAGES_SQL
+
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        hints = dict.fromkeys(("samples", "observations", "decisions"), '["a","b"]')
+        tracking = [r[3] for r in conn.execute("explain query plan " + TRACKING_PAGES_SQL, hints)]
+        repair = [r[3] for r in conn.execute("explain query plan " + REPAIR_PAGES_SQL, ("[1,2]",))]
+    assert sum("SEARCH x USING COVERING INDEX" in step for step in tracking) == 14, tracking
+    for table in ("o", "d", "r"):
+        assert any(f"SEARCH {table} USING" in step for step in repair), repair
+
+
 def _plan(db_path: Path, sql: str, parameters: tuple = ("a", "b")) -> list[str]:
     connection = sqlite3.connect(db_path)
     try:

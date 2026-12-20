@@ -1573,6 +1573,8 @@ class ObjectTrackingSession:
                 self._persist(event_id,tracker,captured_at,None,frames_processed,"active")
                 return True
 
+            end_tolerance = min(1.5 / self.config.sample_fps, self.config.max_session_seconds / 2)
+
             def process_catchup_until(target_epoch: float) -> bool:
                 """Consume a bounded batch, retaining unprocessed samples on deferral."""
                 nonlocal captured_at, last_persisted_at, pending_batch, seed_pending
@@ -1720,6 +1722,17 @@ class ObjectTrackingSession:
                             and not waiting_for_recording and not stop.is_set() and time.monotonic()<self._deadline
                             and not pending_batch.interruption and pending_batch.end_epoch < time.time()-15
                             and pending_batch.end_epoch > captured_at):
+                        if (pending_batch.empty_prefix and pending_batch.end_epoch >= media_end
+                                and pending_batch.covered_through >= media_end
+                                and self._last_analyzed_epoch is not None
+                                # A resumed analyzed timestamp was rounded to microseconds.
+                                and abs(self._last_analyzed_epoch - captured_at) <= 1e-6
+                                and catchup_interval + 1e-6 < media_end - captured_at <= end_tolerance):
+                            # The next decoded sample fell just outside the window.
+                            # Let normal completion run at the actual last sample so
+                            # an extension can still process the next one.
+                            pending_batch = None
+                            return False
                         # Finalized historical media is unavailable. Account for
                         # this bounded interval, then inspect the following one.
                         boundary_saved = advance_scene_gap(pending_batch.end_epoch, "missing_recording")
@@ -1867,7 +1880,6 @@ class ObjectTrackingSession:
                         continue
                 # Only tolerate a sub-sample tail after actually checking it.
                 # An available last frame or continuity boundary takes priority.
-                end_tolerance = min(1.5 / self.config.sample_fps, self.config.max_session_seconds / 2)
                 if (
                     target_epoch >= media_end and has_recorded_provider
                     and not catchup_gap and not catchup_deferred and not waiting_for_recording

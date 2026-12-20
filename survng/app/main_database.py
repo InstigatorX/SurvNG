@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Self
@@ -33,6 +33,8 @@ _READ_ACTIONS = frozenset((
 _READ_PRAGMAS = frozenset((
     "table_info", "table_xinfo", "table_list", "index_info", "index_xinfo", "index_list",
     "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check",
+    # Connection-local page budget, unlike the persistent default_cache_size.
+    "cache_size",
 ))
 
 
@@ -709,14 +711,32 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
         self._write_lock = write_lock
         self.set_authorizer(self._authorize)
 
-    def prepare_bulk_write(self) -> None:
-        """Prepare a dedicated, single-transaction connection for a large write."""
-        self.prepare_without_authorizer()
-        # Updating many indexed sightings on a large archive can evict dirty
-        # pages and reread the same index leaves repeatedly at SQLite's 2 MiB
-        # default. This is a connection-local, demand-allocated cache budget.
-        # Only the serialized writer uses it and the connection closes on exit.
-        self.execute("pragma main.cache_size=-32768")
+    @contextmanager
+    def bulk_writer(
+        self, owner: AbstractContextManager[Any], prefetch: Callable[[Self], None],
+    ) -> Iterator[Self]:
+        """Warm a fresh connection before entering the normal owner and writer scopes.
+
+        Consume every read in autocommit. No row, cursor or snapshot from this
+        phase can authorize a write. SQLite rechecks the page cache on the
+        next transaction, and the caller repeats every check under the writer.
+        """
+        with ExitStack() as stack:
+            try:
+                # Repeated index lookups evict each other at the 2 MiB default.
+                # Allocated on demand, released at the end of this one write.
+                self.execute("pragma main.cache_size=-32768").fetchall()
+                prefetch(self)
+                if self._readers or self.in_transaction or self._writer_lock_held:
+                    raise RuntimeError("bulk prefetch left a reader or transaction open")
+                self._slowest_statement_ms = 0.0
+                self._slowest_statement_site = ""
+                stack.enter_context(owner)
+                stack.enter_context(self)
+            except BaseException:
+                self.close()
+                raise
+            yield self
 
     def prepare_without_authorizer(self) -> None:
         """Until this connection releases the writer, prepare statements without the authorizer.
