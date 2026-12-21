@@ -251,6 +251,18 @@ def _measured_tracking_payload(job, owner, *, analyzed_through):
     }
 
 
+def _tracking_frames(count, **extra):
+    samples, observations = [], []
+    for number in range(count):
+        at = 1000.125 + number / 4
+        observations.append({**person(), "frame_source": "recorded_main", "captured_at_epoch": at,
+                             "scene_track_key": "tracking:1:run:1", "alert_eligible": True,
+                             "snapshot_visible": False, **extra})
+        samples.append({"id": f"frame-{number}", "captured_epoch": at, "status": "complete",
+                        "metadata": {"source": "recorded_main"}})
+    return {"state": "active", "scene_samples": samples, "scene_observations": observations}
+
+
 def test_tracking_extension_attaches_context_inside_the_new_window(tmp_path):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)

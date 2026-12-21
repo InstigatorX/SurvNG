@@ -1490,6 +1490,18 @@ def _evaluate_scene_establishment(
                     captured = _number(observation.get("payload", observation).get("captured_at_epoch"))
                     if captured is not None:
                         epochs.append(captured)
+            # Consensus can corroborate a generic notice long after it fired.
+            # Keep every supporting ID, but only date the notice from nearby
+            # frames. Measured movement has its own activity clock.
+            noticed = _number(notice.get("epoch"))
+            if not semantic and noticed is not None:
+                cutoff = noticed + NOTICE_VERIFICATION_SECONDS
+                activity_epoch = max((at for at in epochs if at <= cutoff), default=noticed)
+                # A pass containing only late frames can begin after the notice.
+                if result.get("start_epoch") is not None:
+                    result["start_epoch"] = min(result["start_epoch"], activity_epoch)
+            else:
+                activity_epoch = max(epochs) if epochs else notice.get("epoch")
             zone_reason = "incident_zone" if any(indexed[key]["reason"] == "incident_zone" for key in admitted_ids) else "full_frame"
             zone.update(establishment_eligible=True, reason=zone_reason)
             result.update(
@@ -1500,7 +1512,7 @@ def _evaluate_scene_establishment(
                     if semantic else
                     "A temporally confirmed object verified the camera's motion report."
                 ),
-                activity_epoch=max(epochs) if epochs else notice.get("epoch"),
+                activity_epoch=activity_epoch,
                 supporting_observation_ids=admitted_ids,
                 evidence_kind="camera_semantic_confirmed_object" if semantic else "temporally_confirmed_object",
             )
