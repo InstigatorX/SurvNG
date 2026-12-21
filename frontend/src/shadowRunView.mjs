@@ -333,3 +333,17 @@ export function triggerText(trigger) {
   const source = trigger.source === "sweep" ? "background sweep" : String(trigger.source || "trigger");
   return `${source}${trigger.absorbed ? " · absorbed (already looking)" : ""}`;
 }
+
+/** A clock with seconds: "13:40:22". */
+export function secondsText(t, timeZone) {
+  return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false, ...(timeZone ? { timeZone } : {}) })
+    .format(new Date(t * 1000));
+}
+
+/** "seen 13:40:22 · decided 13:40:24" when first sight came before the decision, else "". */
+export function seenDecidedText(stretch, timeZone) {
+  const seen = Number(stretch?.seen_t);
+  const decided = Number(stretch?.opened_t);
+  if (!Number.isFinite(seen) || !Number.isFinite(decided) || decided - seen < 0.5) return "";
+  return `seen ${secondsText(seen, timeZone)} · decided ${secondsText(decided, timeZone)}`;
+}

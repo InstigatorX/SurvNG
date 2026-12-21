@@ -20,6 +20,7 @@ import {
   incidentLinks,
   liveIncidents,
   lookTick,
+  seenDecidedText,
   notificationPreview,
   overlayBoxes,
   ruleText,
@@ -281,14 +282,15 @@ function StretchExplained({ stretchId, timeZone, cameraNames = {} }) {
   const { stretch, looks, pictures, camera_name: cameraName } = state.body;
   return (
     <div className="shadow-run-stretch">
-      <h4>{cameraName} · {clockText(stretch.opened_t, timeZone)}{stretch.closed_t ? `–${clockText(stretch.closed_t, timeZone)}` : ""} {stretch.status ? <span className="shadow-run-status">{stretch.status}</span> : null}</h4>
+      <h4>{cameraName} · {clockText(stretch.seen_t ?? stretch.opened_t, timeZone)}{stretch.closed_t ? `–${clockText(stretch.closed_t, timeZone)}` : ""} {stretch.status ? <span className="shadow-run-status">{stretch.status}</span> : null}</h4>
       <p className="shadow-run-factline">{stretch.fact_line || "Movement"}</p>
+      {seenDecidedText(stretch, timeZone) ? <p className="muted">{seenDecidedText(stretch, timeZone)}</p> : null}
       <ul className="shadow-run-reasons">
         <li><strong>Opened:</strong> {ruleText(stretch.open_rule)}</li>
         <li><strong>Grouping:</strong> {groupingText(stretch, cameraNames)}</li>
         <li><strong>Close:</strong> {closeText(stretch)}</li>
       </ul>
-      <a className="nav-button" href={recordingsHref({ cameraId: stretch.camera, epoch: Math.max(0, stretch.opened_t - 2), source: "main" })}><Play size={14} /> Play the recording at {clockText(stretch.opened_t, timeZone)}</a>
+      <a className="nav-button" href={recordingsHref({ cameraId: stretch.camera, epoch: Math.max(0, (stretch.seen_t ?? stretch.opened_t) - 2), source: "main" })}><Play size={14} /> Play the recording at {clockText(stretch.seen_t ?? stretch.opened_t, timeZone)}</a>
       <div className="shadow-run-pictures">
         {pictures.length ? pictures.map((picture) => <Picture key={picture.id} picture={picture} timeZone={timeZone} />) : <p className="muted">No pictures were kept for this part.</p>}
       </div>

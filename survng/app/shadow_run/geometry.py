@@ -81,7 +81,7 @@ def shift_heights(a: Box, b: Box) -> float:
 
 def track_anchors(
     anchors: list[list], boxes: Sequence[Box], t: float, *, min_heights: float, forget_s: float,
-    size_ratio_max: float = 2.0,
+    size_ratio_max: float = 2.0, min_size_change: float | None = None,
 ) -> bool:
     """Update one kind's anchors with this look's boxes; True when a box moved.
 
@@ -91,7 +91,10 @@ def track_anchors(
     leaves the anchor where it is, so jitter around one place never adds up
     to movement. A box and an anchor whose heights differ by more than
     ``size_ratio_max`` are never paired (a different subject, not the same
-    one moving). A box with no anchor left starts a new one (it has not
+    one moving). With ``min_size_change``, a paired box whose height differs
+    from its anchor's by at least that share of the larger height has moved
+    too (someone walking toward or away from the camera: the box grows or
+    shrinks while its centre barely shifts). A box with no anchor left starts a new one (it has not
     moved yet). Anchors not seen for ``forget_s`` are dropped. Mutates
     ``anchors`` in place.
     """
@@ -111,7 +114,9 @@ def track_anchors(
             continue
         used_anchors.add(a)
         used_boxes.add(b)
-        if distance >= min_heights:
+        h_anchor, h_box = height(anchors[a][0]), height(boxes[b])
+        resized = min_size_change is not None and abs(h_anchor - h_box) / max(h_anchor, h_box) >= min_size_change
+        if distance >= min_heights or resized:
             moved = True
             anchors[a][0] = boxes[b]
         anchors[a][1] = t

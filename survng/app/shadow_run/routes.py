@@ -118,6 +118,8 @@ def _stretch_payload(row: Any) -> dict[str, Any]:
         "camera": row["camera"],
         "incident_id": row["incident_id"],
         "opened_t": row["opened_t"],
+        # First sight of the opening kind (display and pairing only; rules use opened_t).
+        "seen_t": float(record.get("seen_t") or row["opened_t"]),
         "closed_t": row["closed_t"],
         "last_presence_t": row["last_presence_t"],
         "movement": bool(row["movement"]),
@@ -286,7 +288,9 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
                                   {kind for s in members for kind in s["kinds"]})
             cards[incident_id] = {
                 "id": incident_id,
-                "start": members[0]["opened_t"],
+                # Dated from first sight; the decision time is kept beside it.
+                "start": min(s["seen_t"] for s in members),
+                "decided": members[0]["opened_t"],
                 "end": max(closed) if closed and status != "still going" else None,
                 "parts": parts,
                 "status": status,
@@ -377,7 +381,8 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
         stretches = stretches_between(store, start, end)
         now = time.time()
         shadow_rows = [
-            (s["incident_id"], s["camera"], s["opened_t"], s["closed_t"] or now)
+            # Paired from first sight, as the cards are dated.
+            (s["incident_id"], s["camera"], s["seen_t"], s["closed_t"] or now)
             for s in stretches if s["incident_id"] and not s["movement"]
         ]
         real_or_none = read_real_incidents(main_db, start, end)
