@@ -1133,3 +1133,73 @@ def test_a_walking_person_beside_a_still_false_box_of_the_same_kind_still_moves(
     stretch = feed.engine.stretch_open("gate")
     assert stretch is not None and "person" in stretch.kinds
     assert feed.engine.camera("gate").last_moved["person"] >= T0 + 1
+
+
+# ------------------------------- a clearly seen, large person (live day 3)
+def test_downstairs_2213_a_clearly_seen_person_opens_without_moving_enough():
+    # Downstairs, 21 Dec 22:13 (today's system: person, 55 s). Three looks,
+    # then gone; they moved 0.24 heights, just under movement_min_heights.
+    def run(settings=None):
+        feed = Feed(ShadowEngine(settings))
+        t0 = _at(22, 13, 51)
+        feed.engine.trigger("downstairs", t0)
+        feed.look("downstairs", t0 - 2)
+        feed.look("downstairs", t0 - 1)
+        for offset, conf, box in ((1.0, 0.96, (0.66, 0.34, 0.77, 0.73)), (1.5, 0.97, (0.66, 0.32, 0.77, 0.69)),
+                                  (2.0, 0.95, (0.70, 0.31, 0.78, 0.58))):
+            feed.look("downstairs", t0 + offset, person(conf, box=box, zone="Lounge"))
+        t = t0 + 2.0
+        while t < t0 + 60:
+            t += 1 if t < t0 + 20 else 2
+            feed.look("downstairs", t)
+        return feed
+
+    feed = run()
+    stretches = feed.stretches()
+    assert len(stretches) == 1 and set(stretches[0]["kinds"]) == {"person"}
+    assert stretches[0]["open_rule"] == "two clear frames (person)"
+    assert feed.engine.counters["clear_person_opened"] == 1
+    # Without the clear-person rule the movement rule alone opens nothing here.
+    assert run(ShadowSettings(clear_person_confidence=1.01)).stretches() == []
+
+
+def test_a_seated_person_seen_by_sweep_after_sweep_opens_at_most_once():
+    # 0.95, a box 0.25 of the frame tall, barely moving, a sweep every 10 s
+    # for 10 minutes (each sweep that sees them starts a look window).
+    rng = random.Random(25)
+    feed = Feed()
+    seat = (0.40, 0.45, 0.50, 0.70)
+    t = _at(20, 0)
+    end = t + 600
+    while t < end:
+        if feed.engine.stretch_open("lounge") is None:
+            feed.engine.trigger("lounge", t, "sweep")
+        for offset in (0, 0.5, 1, 3, 5, 8):
+            d = rng.uniform(-0.01, 0.01) * 0.25
+            feed.look("lounge", t + offset, person(0.95, box=(seat[0] + d, seat[1] + d, seat[2] + d, seat[3] + d), zone="Lounge"))
+        feed.engine.tick(t + 9.9)
+        t += 10
+    stretches = feed.stretches()
+    assert len(stretches) == 1  # when they first appeared, not once per sweep
+    assert feed.engine.counters["clear_person_opened"] == 1
+    # Joining and extending still need movement: still, it ends 30 s later.
+    assert stretches[0]["end_reason"] == "quiet"
+    assert stretches[0]["closed_t"] - stretches[0]["opened_t"] == pytest.approx(30, abs=2.1)
+
+
+@pytest.mark.parametrize("label, conf, box", [
+    ("person", 0.73, (0.81, 0.01, 0.85, 0.06)),  # the camera clock overlay, 4-5% tall
+    ("person", 0.85, (0.58, 0.17, 0.68, 0.42)),  # the dawn Gate box, 25% tall
+    ("cat", 0.95, (0.00, 0.60, 0.03, 0.71)),     # the fence-post "cat": not a person
+])
+def test_the_owners_false_boxes_never_open_by_the_clear_person_rule(label, conf, box):
+    feed = Feed()
+    t = _at(6, 0)
+    for _ in range(20):  # trigger windows, the box still and confident
+        feed.engine.trigger("gate", t)
+        for offset in (0, 0.5, 1, 3, 5, 8):
+            feed.look("gate", t + offset, (label, conf, box, "Drive"))
+        feed.engine.tick(t + 20)
+        t += 30
+    assert feed.stretches() == []
+    assert feed.engine.counters["clear_person_opened"] == 0

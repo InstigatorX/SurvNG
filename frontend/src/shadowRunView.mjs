@@ -184,6 +184,8 @@ export function ruleText(rule = "") {
   const kind = (text.match(/\((?:[^,)]*, )?(person|vehicle|animal)\)/) || [])[1] || "subject";
   const base = text.startsWith("two strong frames")
     ? `Opened when a ${kind} was seen clearly on two frames at least 0.4 s apart.`
+    : text.startsWith("two clear frames")
+      ? "Opened when a large person was seen very clearly on two frames at least 0.4 s apart, before moving."
     : text.startsWith("3 of 5 weak")
       ? `Opened when a faint ${kind} was seen on 3 of 5 looks in a row.`
       : text.startsWith("4 of 5 beside a spot")

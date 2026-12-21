@@ -75,7 +75,7 @@ STAGES = (
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
     "picture", "picture_bytes", "picture_prune",
     "trigger_lost", "trigger_queue_full", "weak_ignored", "weak_open_refused",
-    "sweep", "sweep_window", "still_ignored",
+    "sweep", "sweep_window", "still_ignored", "clear_person",
 )
 
 
@@ -166,6 +166,7 @@ class ShadowRuntime:
         self._live: dict[str, Any] = {"stretches": [], "incidents": [], "at": 0.0}
         self._weak_ignored_counted = 0
         self._still_ignored_counted = 0
+        self._clear_person_counted = 0
         self._weak_refused_counted = 0
         self._counts = {"open_stretches": 0, "open_incidents": 0, "open_gaps": 0, "cameras": 0}
 
@@ -807,6 +808,11 @@ class ShadowRuntime:
         if still > self._still_ignored_counted:
             self.ledger.add("still_ignored", count=still - self._still_ignored_counted)
             self._still_ignored_counted = still
+        # Openings by the clear-person rule (no movement needed).
+        clear = self.engine.counters["clear_person_opened"]
+        if clear > self._clear_person_counted:
+            self.ledger.add("clear_person", count=clear - self._clear_person_counted)
+            self._clear_person_counted = clear
         # Weak openings refused at a place that never had a strong detection.
         refused = self.engine.counters["weak_open_refused"]
         if refused > self._weak_refused_counted:

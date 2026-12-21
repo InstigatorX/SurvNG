@@ -154,3 +154,5 @@ console.log("shadow run view tests passed");
   assert.equal(triggerText({ source: "onvif:motion", absorbed: true }), "onvif:motion · absorbed (already looking)");
   assert.equal(triggerText({ source: "sweep", absorbed: false }), "background sweep");
 }
+
+assert.match(ruleText("two clear frames (person)"), /large person was seen very clearly/);

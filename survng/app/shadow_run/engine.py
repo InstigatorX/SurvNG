@@ -66,6 +66,9 @@ class KindLook:
     zone_checked: bool = True
     boxes: list[Box] = field(default_factory=list)
     spot_ids: list[int] = field(default_factory=list)
+    # First-seen time of the place of each clear box (confident and large
+    # enough for the clear-person rule; None when it matched no spot).
+    clear_places: list[float | None] = field(default_factory=list)
 
 
 @dataclass
@@ -245,6 +248,8 @@ class Window:
     opened: bool = False
     refused: bool = False
     source: str = ""
+    # Time of the earliest look counted in this window (ring frames included).
+    first_look_t: float | None = None
 
 
 @dataclass
@@ -555,6 +560,13 @@ class ShadowEngine:
             kl.boxes.append(item.box)
             if match.spot_id is not None:
                 kl.spot_ids.append(match.spot_id)
+            if (
+                item.kind == "person" and not match.touching
+                and item.confidence >= s.clear_person_confidence
+                and item.box[3] - item.box[1] >= s.clear_person_min_height
+            ):
+                place = next((spot.first_seen_t for spot in cam.spots.spots if spot.id == match.spot_id), None)
+                kl.clear_places.append(place)
             if item.confidence > kl.best_any:
                 kl.best_any = item.confidence
                 kl.zone = item.zone
@@ -592,6 +604,10 @@ class ShadowEngine:
             if not cam.anchors[kind]:
                 del cam.anchors[kind]
         self._still_look = False
+
+        if cam.window is not None:
+            first = cam.window.first_look_t
+            cam.window.first_look_t = look.t if first is None else min(first, look.t)
 
         cam.recent.append(summary)
         while len(cam.recent) > s.open_window_looks or (
@@ -691,6 +707,13 @@ class ShadowEngine:
                 if self._moved_among(strong, kind):
                     result[kind] = ("two strong frames", strong)
                     continue
+                clear = self._clear_person(cam) if kind == "person" else []
+                if clear:
+                    # A clearly seen, large person that appeared in this window
+                    # opens without having moved yet.
+                    result[kind] = ("two clear frames", clear)
+                    self.counters["clear_person_opened"] += 1
+                    continue
                 still = True
             # The weak rules never count a faint box sitting at a place that has
             # never had a strong detection (a bush read as a faint person).
@@ -707,6 +730,27 @@ class ShadowEngine:
         if still and not result and current.present:
             self._still_look = True
         return result
+
+    def _clear_person(self, cam: CameraState) -> list[LookSummary]:
+        """The two-strong rule met by clear person boxes at a place new in this window: those looks, or []."""
+        s = self.settings
+        since = cam.window.first_look_t if cam.window is not None else None
+        clear = []
+        for look in cam.recent:
+            kl = look.kinds.get("person")
+            if kl is None:
+                continue
+            # The place must not have existed before this look window (or, with
+            # no window, before the first look considered here).
+            start = since if since is not None else min(
+                (old.t for old in cam.recent if old.kinds.get("person") and old.kinds["person"].clear_places),
+                default=look.t,
+            )
+            if any(place is None or place >= start - 1e-6 for place in kl.clear_places):
+                clear.append(look)
+        if len(clear) >= s.open_strong_min_looks and clear[-1].t - clear[0].t >= s.open_strong_min_gap_s:
+            return clear
+        return []
 
     def _moved_among(self, looks: list[LookSummary], kind: str) -> bool:
         """Did this kind's boxes move at least movement_min_heights across these looks?"""
