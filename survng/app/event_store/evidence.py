@@ -8,11 +8,14 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..database_polling import polling_connection
 from ..incident_utils import display_confidence
 from .scene_association import FINISHED_TRACKING
+
+if TYPE_CHECKING:
+    from .scene_admission import TrackingAcquisition
 
 
 class EventSnapshotChangedError(RuntimeError):
@@ -34,6 +37,7 @@ class TrackingEventEdit(NamedTuple):
     updated: str
     before: list[dict[str, Any]]
     after: list[dict[str, Any]]
+    acquisition: TrackingAcquisition | None = None
 
     @classmethod
     def prepare(cls, original: str, updated: str, before: list[dict[str, Any]]) -> TrackingEventEdit:
@@ -155,9 +159,11 @@ class EventStoreEvidenceMixin:
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         if row is None:
             return None
+        prepared = None
         if (tracking_edit is not None and tracking_edit.original == before["objects_json"]
                 and tracking_edit.updated == row["objects_json"]):
             before_objects, after_objects = tracking_edit.before, tracking_edit.after
+            prepared = tracking_edit.acquisition
         else:
             before_objects = _objects(before["objects_json"])
             after_objects = _objects(row["objects_json"])
@@ -175,8 +181,10 @@ class EventStoreEvidenceMixin:
             notify = activity = not demand
             # Its alert decisions update the incident but never notify: the
             # viewer asked for analysis after the fact.
+            # Projection mutates candidate copies. Only this first ingest
+            # can consume the plan made from the exact before/after JSON.
             self._scene_ingest(conn, row, force_revision=True, objects=after_objects, tracking_episode=tracking_episode,
-                               notify=notify, activity=activity, retrospective=demand)
+                               notify=notify, activity=activity, retrospective=demand, prepared=prepared)
             # An extended episode window can now contain acquired context.
             if self._checkpoint_scene_tracking(conn, event_id, tracking):
                 self._scene_ingest(conn, row, objects=after_objects, tracking_episode=tracking_episode,

@@ -892,15 +892,18 @@ def _subject_sightings(conn, object_id, low, high):
     # and the original payload text for the judge. Avoid building a single
     # large JSON value when two long tracks span the same time.
     args = (object_id, low, high)
-    rows = conn.execute(
-        "select json_group_array(json_array(id,object_id,camera_id,printf('%!.26g',captured_epoch),"
-        "track_key,payload_json)) from (" + JOIN_SUBJECT_SIGHTINGS_SQL + " limit 257)",
+    # Both aggregates consume the same rows. JSON escapes NUL, so the
+    # original payloads can travel together without a second JSON encoding.
+    rows, bodies = conn.execute(
+        "select json_group_array(json_array(id,object_id,camera_id,printf('%!.26g',captured_epoch),track_key)),"
+        "group_concat(payload_json,char(0)) from (" + JOIN_SUBJECT_SIGHTINGS_SQL + " limit 257)",
         args,
-    ).fetchone()[0]
+    ).fetchone()
     values = json.loads(rows)
-    if len(values) > 256:
+    payloads = bodies.split("\0") if bodies is not None else []
+    if len(values) > 256 or len(values) != len(payloads):
         return [Sighting(*row) for row in conn.execute(JOIN_SUBJECT_SIGHTINGS_SQL, args)]
-    return [Sighting(*row) for row in values]
+    return [Sighting(*row, body) for row, body in zip(values, payloads, strict=True)]
 
 
 def _assignment_sightings(conn, object_id, captured):

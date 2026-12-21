@@ -564,7 +564,7 @@ def test_join_reads_enough_of_each_subject_to_match_a_full_comparison(tmp_path, 
 def test_join_compares_the_last_sighting_even_when_an_overlap_is_large(tmp_path, count):
     store = EventStore(tmp_path)
     event = add(store, [observation(-300, "recorded:seed", 40)])
-    left = [sighting(i * .03125 + .0000003, subject="a") for i in range(count)]
+    left = [sighting(i * .03125 + .0000003, subject="a", note=f"α\0{i}") for i in range(count)]
     right = [sighting(i * .03125 + .0000003, x, subject="b", key="7:recorded:S")
              for i, x in [(0, 10), (count - 1, 70)]]
     with store._connect() as conn:

@@ -2748,13 +2748,14 @@ class EventStore(
             self._release_snapshot_claims([(portable, claimed_at)])
 
     def _prefetch_tracking_pages(self, conn, event_id, tracking):
-        """Warm the next batch and return the untrusted event text and its decoded evidence."""
+        """Warm the next batch and return the untrusted event inputs for preparation."""
         job = tracking.get("scene_analysis_job")
         samples = tracking.get("scene_samples")
         if not isinstance(job, dict):
             return
         owner = conn.execute(
-            "select j.camera_id,e.created_at,e.objects_json from scene_analysis_jobs j "
+            "select e.camera_id,e.created_at,e.objects_json,e.id,e.snapshot_path,e.recording_path "
+            "from scene_analysis_jobs j "
             "join events e on e.id=j.event_id where j.episode_id=? and j.event_id=? "
             "and j.lease_owner=? and j.state='running'",
             (job.get("episode_id"), event_id, job.get("lease_owner")),
@@ -2789,7 +2790,7 @@ class EventStore(
             conn.execute(TRACKING_PAGES_SQL, {
                 "samples": json.dumps(keys), "observations": json.dumps(observations), "decisions": json.dumps(decisions),
             }).fetchall()
-        return owner[0]["objects_json"], before
+        return owner[0]["objects_json"], before, owner[0]
 
     def update_object_tracking(
         self,
@@ -2897,13 +2898,22 @@ class EventStore(
             nonlocal prepared
             prior = self._prefetch_tracking_pages(conn, event_id, saved_tracking)
             if prior is not None and isinstance(prior[0], str):
-                original, before = prior
+                original, before, row = prior
                 try:
-                    prepared = TrackingEventEdit.prepare(original, merge(original), before)
+                    edit = TrackingEventEdit.prepare(original, merge(original), before)
+                    acquisition = self._prepare_tracking_acquisition(row, edit.after)
+                    prepared = edit._replace(acquisition=acquisition)
                 except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
                     # An obsolete event or lease must not reject this request.
                     # Run the normal validation on the current row below.
                     return
+                if acquisition.encoded:
+                    # Warm the random measurement keys as well as the sample index.
+                    ids = (r[0] for frame in acquisition.encoded.values() if frame for r in frame.measurements)
+                    keys = list(islice(ids, 100))
+                    if keys:
+                        conn.execute("select count(*) from json_each(?) k cross join scene_activity_measurements m "
+                                     "on m.id=k.value", (json.dumps(keys),)).fetchall()
 
         with self._recording_write("", [tracking, tracked_objects], prefetch=prefetch) as conn, ExitStack() as writing:
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)

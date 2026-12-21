@@ -369,12 +369,63 @@ def test_checkpoint_warms_prior_evidence_but_projects_the_current_row(tmp_path, 
                             (observation_identity("gate", 1001, changed),)).fetchone()
 
 
-def test_tracking_rechecks_lease_after_reading_index_pages(tmp_path, monkeypatch):
+@pytest.mark.parametrize("change", ["none", "created_at", "recording_path", "snapshot_path", "projected_json"])
+def test_tracking_only_uses_prepared_acquisition_for_the_current_event(tmp_path, monkeypatch, change):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1045)
+    job = store.claim_scene_tracking("gate", "worker")
+    payload = _tracking_frames(5)
+    payload["scene_analysis_job"] = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+    payload["scene_samples"][0]["metadata"]["activity_witnesses"] = [{"key": 1}, {"key": 1}]
+    prepare = store._prepare_tracking_acquisition
+    acquire = store._acquire_new_tracking_samples
+    used = []
+
+    def change_row(row, objects):
+        plan = prepare(row, objects)
+        assert len(plan.encoded) == 5
+        if change == "none":
+            return plan
+        # A concurrent writer changes only another field, or a trigger
+        # rewrites the proposed tracking JSON after the lease was checked.
+        with store._connect() as db:
+            if change == "projected_json":
+                db.execute("create trigger change_tracking after update of objects_json on events "
+                           "begin update events set objects_json=json_set(new.objects_json,"
+                           "'$[#-1].object_tracking.scene_observations[0].label','car') where id=new.id; end")
+            else:
+                value = datetime.fromtimestamp(1001, timezone.utc).isoformat() if change == "created_at" else "new.mp4"
+                db.execute(f"update events set {change}=? where id=?", (value, event["id"]))
+        return plan
+
+    def record(*args):
+        used.append(args[-1] is not None)
+        return acquire(*args)
+
+    monkeypatch.setattr(store, "_prepare_tracking_acquisition", change_row)
+    monkeypatch.setattr(store, "_acquire_new_tracking_samples", record)
+    store.update_object_tracking(event["id"], payload)
+    # Moving the event also extends the episode. Both ingests must
+    # rebuild from the current row, including the second context pass.
+    assert used == ([False, False] if change == "created_at" else [change == "none"])
+    frame = store.scene_sample("frame-0")
+    assert frame["observations"][0]["label"] == ("car" if change == "projected_json" else "person")
+    assert frame["recording_path"] == ("new.mp4" if change == "recording_path" else "")
+    assert frame["metadata"]["activity_witnesses"] == [{"key": 1}]
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_tracking_rechecks_lease_after_reading_index_pages(tmp_path, monkeypatch, malformed):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     store.enqueue_scene_tracking(event["id"], 1000, 1045)
     job = store.claim_scene_tracking("gate", "worker")
     payload = _measured_tracking_payload(job, "worker", analyzed_through=1044)
+    if malformed:
+        # Encoding the ledger would fail. An obsolete request must still
+        # return the current event without rejecting or applying its input.
+        payload["scene_observations"][0]["box"]["x1"] = "bad"
     prefetch = store._prefetch_tracking_pages
 
     def replace_owner(conn, event_id, tracking):
@@ -743,7 +794,7 @@ def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_fram
         epochs = [sample["captured_epoch"] for sample in checkpoint["scene_samples"]]
         assert len(epochs) <= 24
         sightings = checkpoint["scene_observations"]
-        assert len(sightings) <= 24
+        assert len(sightings) <= 12 + max(0, per_frame - 1)
         # Finish the triggering frame even when it crosses the combined limit.
         assert len(epochs) + len(sightings) <= 30 + per_frame
         # A measurement can reference a previously saved witness frame.
@@ -753,6 +804,45 @@ def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_fram
             assert checkpoint["scene_cursor_epoch"] >= new[-1]
         seen.extend(new)
     assert seen == [at for at, _ in pictures]
+
+
+@pytest.mark.parametrize("interval, seconds_per_frame, expected", [(0, 0, 11), (60, 0, 0), (60, 3, 2)])
+def test_small_decode_batches_respect_progress_cadence_and_keep_all_frames(
+        tmp_path, monkeypatch, interval, seconds_per_frame, expected):
+    from survng.app.object_track import session as tracking
+
+    clock = Mock(wraps=time)
+    elapsed = 0
+    clock.monotonic.side_effect = lambda: elapsed
+    monkeypatch.setattr(tracking, "time", clock)
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1005)
+    job = store.claim_scene_tracking("gate", "worker")
+    session = make_session(store, observations=[])
+    session.config = session.config.model_copy(update={
+        "persist_interval_seconds": interval, "max_catchup_frames_per_tick": 1,
+    })
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    def read(start, end, *_args, **_kwargs):
+        nonlocal elapsed
+        elapsed += seconds_per_frame
+        return [(start, frame)]
+
+    session.catchup_frame_provider = read
+    session.update_event = Mock(wraps=session.update_event)
+    run_job(session, job, "worker")
+    updates = [call.args[1] for call in session.update_event.call_args_list]
+    assert updates[-1]["state"] == "complete"
+    assert updates[-1]["scene_cursor_epoch"] == 1005
+    progress = [u for u in updates if u["state"] == "active" and u["scene_samples"]]
+    epochs = {s["captured_epoch"] for u in updates for s in u["scene_samples"]}
+    assert epochs == {1000 + i * .5 for i in range(11)}
+    assert len(progress) == expected
+    if seconds_per_frame:
+        # A long configured interval must still refresh a recorded lease.
+        assert [p["frames_processed"] for p in progress] == [5, 10]
 
 
 def test_slow_progress_commits_back_off_routine_persistence(tmp_path):
