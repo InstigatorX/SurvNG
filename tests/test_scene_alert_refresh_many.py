@@ -347,7 +347,7 @@ def test_legacy_fallback_only_scans_events_with_uncovered_live_subjects(tmp_path
         conn.execute("insert into scene_episodes(id,incident_id,camera_id,start_epoch,end_epoch,last_activity_epoch,"
                      "coverage_json) values('p','i','cam',0,200,100,'{}')")
         conn.executemany("insert into scene_objects(id,episode_id) values(?,'p')", [("s",), ("t",)])
-        for event_id in (1, 2):
+        for event_id in (1, 2, 3):
             conn.execute("insert into events(id,camera_id,kind,created_at,objects_json) "
                          "values(?,'cam','motion','2027-01-01T00:00:00+00:00','[]')", (event_id,))
             for subject in ("s", "t"):
@@ -356,6 +356,10 @@ def test_legacy_fallback_only_scans_events_with_uncovered_live_subjects(tmp_path
                              "track_key,payload_json,snapshot_path,recording_path) values(?,?,'p',?,'cam',100,'','{}','','')",
                              (obs, event_id, subject))
                 store._scene_record_decision(conn, obs, {"label": "person", "incident_eligible": True}, legacy=True)
+                # Event 3 has a legacy-only subject and retrospective
+                # decisions on another subject. No legacy alert was displaced.
+                if obs == "3-s":
+                    continue
                 store._scene_record_decision(conn, obs, {"label": "person", "alert_eligible": True}, retrospective=True)
                 if obs != "2-s":
                     store._scene_record_decision(conn, obs, {"label": "person", "alert_eligible": False})
@@ -371,7 +375,10 @@ def test_legacy_fallback_only_scans_events_with_uncovered_live_subjects(tmp_path
         conn.execute = watch
         store._scene_refresh_alerts(conn, 1)
         assert scans == []
-        states = store._scene_refresh_alerts_many(conn, [1, 2])
+        states = store._scene_refresh_alerts_many(conn, [1, 2, 3])
         assert scans == [[2]]
+        assert not states[3].decision.get("live_superseded_objects")
+        legacy, = [o for o in states[3].decision["objects"] if o["object_id"] == "s"]
+        assert legacy["observation_id"] == "3-s" and not legacy.get("retrospective")
         assert not states[1].changed and not states[1].decision.get("live_superseded_objects")
         assert [o["observation_id"] for o in states[2].decision["live_superseded_objects"]] == ["2-s"]

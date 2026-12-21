@@ -40,7 +40,7 @@ from ..perf_samples import SlowSiteTable, TimedLock
 from .best_cover import EventStoreBestCoverMixin
 from .calibration import EventStoreCalibrationMixin
 from .jobs import EventStoreJobsMixin
-from .evidence import EventStoreEvidenceMixin, EventSnapshotChangedError
+from .evidence import EventStoreEvidenceMixin, EventSnapshotChangedError, TrackingEventEdit
 from .motion_history import MotionHistory
 from .motion_intelligence import EventStoreMotionIntelligenceMixin, _motion_qualification
 from .gallery import EventStoreGalleryMixin
@@ -60,24 +60,26 @@ LOGGER = logging.getLogger(__name__)
 
 # Probe the same B-tree leaves that the checkpoint will read or split.
 # Even a new random ID needs a uniqueness lookup in each of these indexes.
+# For earlier samples, also touch the actual rows that replay and media
+# verification need. A count(*) on the ID index alone misses those pages.
 # The counts are discarded. CROSS JOIN keeps the bounded key set outermost.
 TRACKING_PAGES_SQL = """
 with samples as materialized (select value as id from json_each(:samples)),
      observations as materialized (select value as id from json_each(:observations)),
      decisions as materialized (select value as id from json_each(:decisions))
 select
-    (select count(*) from samples s cross join acquired_samples x on x.id=s.id),
+    (select count(x.status) from samples s cross join acquired_samples x on x.id=s.id),
     (select count(*) from samples s cross join acquired_sample_observations x on x.sample_id=s.id),
     (select count(*) from samples s cross join acquired_sample_episodes x on x.sample_id=s.id),
     (select count(*) from samples s cross join acquired_sample_events x on x.sample_id=s.id),
     (select count(*) from samples s cross join scene_activity_measurements x on x.sample_id=s.id),
     (select count(*) from samples s cross join scene_candidate_seeds x on x.sample_id=s.id),
-    (select count(*) from observations o cross join acquired_observations x on x.id=o.id),
+    (select count(x.camera_id) from observations o cross join acquired_observations x on x.id=o.id),
     (select count(*) from observations o cross join acquired_sample_observations x on x.observation_id=o.id),
-    (select count(*) from observations o cross join scene_observations x on x.id=o.id),
+    (select count(x.object_id) from observations o cross join scene_observations x on x.id=o.id),
     (select count(*) from observations o cross join scene_observations x on x.source_observation_id=o.id),
     (select count(*) from observations o cross join scene_observation_zones x on x.observation_id=o.id),
-    (select count(*) from observations o cross join scene_observation_decisions x on x.observation_id=o.id),
+    (select count(x.id) from observations o cross join scene_observation_decisions x on x.observation_id=o.id),
     (select count(*) from decisions d cross join scene_observation_decisions x on x.id=d.id),
     (select count(*) from decisions d cross join scene_retrospective_decisions x on x.decision_id=d.id)
 """
@@ -2746,28 +2748,32 @@ class EventStore(
             self._release_snapshot_claims([(portable, claimed_at)])
 
     def _prefetch_tracking_pages(self, conn, event_id, tracking):
-        """Read only hints from this batch. The writer validates the lease and every key again."""
+        """Warm the next batch and return the untrusted event text for a speculative merge."""
         job = tracking.get("scene_analysis_job")
         samples = tracking.get("scene_samples")
         if not isinstance(job, dict):
             return
         owner = conn.execute(
-            "select camera_id from scene_analysis_jobs where episode_id=? and event_id=? "
-            "and lease_owner=? and state='running'",
+            "select j.camera_id,e.created_at,e.objects_json from scene_analysis_jobs j "
+            "join events e on e.id=j.event_id where j.episode_id=? and j.event_id=? "
+            "and j.lease_owner=? and j.state='running'",
             (job.get("episode_id"), event_id, job.get("lease_owner")),
         ).fetchall()
         if not owner:
             return
         self._prepare_explained_subjects(conn, job.get("episode_id"), event_id, tracking)
         items = tracking.get("scene_observations")
+        keys, observations = [], []
         if not samples and not items:
+            # Opening and finishing saves can encounter cold event data
+            # without new tracker frames. Avoid repeating these extra probes
+            # on each progress update.
+            keys, observations = self._tracking_replay_keys(owner[0])
             samples = self._prepare_tracking_context(conn, job.get("episode_id"))
             items = list(islice((obs for sample in samples for obs in sample["observations"]), 100))
-        if not isinstance(samples, list) or not samples:
-            return
-        # Bound speculative work even for crowded frames and older callers.
-        keys = [s["id"] for s in samples[:100] if isinstance(s, dict) and isinstance(s.get("id"), str)]
-        observations, decisions = [], []
+        if isinstance(samples, list):
+            keys.extend(s["id"] for s in samples[:100] if isinstance(s, dict) and isinstance(s.get("id"), str))
+        decisions = []
         for item in items[:100] if isinstance(items, list) else ():
             if not isinstance(item, dict) or not item.get("label") or "captured_at_epoch" not in item:
                 continue
@@ -2781,9 +2787,11 @@ class EventStore(
             observations.append(observation)
             if decision:
                 decisions.append(decision[0])
-        conn.execute(TRACKING_PAGES_SQL, {
-            "samples": json.dumps(keys), "observations": json.dumps(observations), "decisions": json.dumps(decisions),
-        }).fetchall()
+        if keys or observations:
+            conn.execute(TRACKING_PAGES_SQL, {
+                "samples": json.dumps(keys), "observations": json.dumps(observations), "decisions": json.dumps(decisions),
+            }).fetchall()
+        return owner[0]["objects_json"]
 
     def update_object_tracking(
         self,
@@ -2803,27 +2811,9 @@ class EventStore(
             {"status": "object_tracking", "object_tracking": saved_tracking}, separators=(",", ":"),
         )
 
-        def prefetch(conn):
-            self._prefetch_tracking_pages(conn, event_id, saved_tracking)
-
-        with self._recording_write("", [tracking, tracked_objects], prefetch=prefetch) as conn, ExitStack() as writing:
-            conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
-            conn.execute("begin immediate")
-            # The authorizer gates writer acquisition. Once owned, avoid
-            # a Python callback for every column in each prepared statement.
-            conn.prepare_without_authorizer()
-            if isinstance(tracking.get("scene_analysis_job"), dict):
-                writing.enter_context(tracking_statements())
-            row = conn.execute(
-                "select * from events where id = ?",
-                (event_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            if not self._scene_tracking_lease_valid(conn, event_id, tracking):
-                return dict(row)
+        def merge(raw):
             try:
-                objects = json.loads(str(row["objects_json"] or "[]"))
+                objects = json.loads(str(raw or "[]"))
             except (TypeError, ValueError):
                 objects = []
             if not isinstance(objects, list):
@@ -2901,12 +2891,49 @@ class EventStore(
                     })
             encoded = [json.dumps(item, separators=(",", ":")) for item in objects]
             encoded.append(tracking_json)
-            objects_json = "[" + ",".join(encoded) + "]"
+            return "[" + ",".join(encoded) + "]"
+
+        prepared = None
+
+        def prefetch(conn):
+            nonlocal prepared
+            original = self._prefetch_tracking_pages(conn, event_id, saved_tracking)
+            if isinstance(original, str):
+                try:
+                    prepared = TrackingEventEdit.prepare(original, merge(original))
+                except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
+                    # An obsolete event or lease must not reject this request.
+                    # Run the normal validation on the current row below.
+                    return
+
+        with self._recording_write("", [tracking, tracked_objects], prefetch=prefetch) as conn, ExitStack() as writing:
+            conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
+            conn.execute("begin immediate")
+            # The authorizer gates writer acquisition. Once owned, avoid
+            # a Python callback for every column in each prepared statement.
+            conn.prepare_without_authorizer()
+            if isinstance(tracking.get("scene_analysis_job"), dict):
+                writing.enter_context(tracking_statements())
+            row = conn.execute(
+                "select * from events where id = ?",
+                (event_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if not self._scene_tracking_lease_valid(conn, event_id, tracking):
+                return dict(row)
+            # Progress can change the JSON without moving evidence_revision.
+            # Only the exact input authorizes reuse of the prepared merge.
+            if prepared is not None and prepared.original == row["objects_json"]:
+                objects_json = prepared.updated
+            else:
+                prepared = None
+                objects_json = merge(row["objects_json"])
             conn.execute(
                 "update events set objects_json = ? where id = ?",
                 (objects_json, event_id),
             )
-            updated = self._finish_evidence_commit(conn, event_id, row, reason="tracking_updated")
+            updated = self._finish_evidence_commit(conn, event_id, row, reason="tracking_updated", tracking_edit=prepared)
         return dict(updated) if updated is not None else None
 
     def for_camera_range(

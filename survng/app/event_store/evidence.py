@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..database_polling import polling_connection
 from ..incident_utils import display_confidence
@@ -25,6 +25,19 @@ def _objects(raw: str) -> list[dict[str, Any]]:
     except (ValueError, TypeError):
         return []
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+class TrackingEventEdit(NamedTuple):
+    """An event-local merge. Decisions, media and ownership still come from the writer."""
+
+    original: str
+    updated: str
+    before: list[dict[str, Any]]
+    after: list[dict[str, Any]]
+
+    @classmethod
+    def prepare(cls, original: str, updated: str) -> TrackingEventEdit:
+        return cls(original, updated, _objects(original), _objects(updated))
 
 
 class EventStoreEvidenceMixin:
@@ -136,13 +149,18 @@ class EventStoreEvidenceMixin:
         self._evidence_outbox(conn, row, "cover_required", policy_version=1, deadline_epoch=now + 300)
 
     def _finish_evidence_commit(self, conn, event_id, before, *, reason, cover_satisfied=False,
-                                notify=True, activity=True, zone_alert_objects=None, retrospective=False):
+                                notify=True, activity=True, zone_alert_objects=None, retrospective=False,
+                                tracking_edit: TrackingEventEdit | None = None):
         """Finish a writer's transaction; bytes/annotations/revision advance together."""
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         if row is None:
             return None
-        before_objects = _objects(before["objects_json"])
-        after_objects = _objects(row["objects_json"])
+        if (tracking_edit is not None and tracking_edit.original == before["objects_json"]
+                and tracking_edit.updated == row["objects_json"]):
+            before_objects, after_objects = tracking_edit.before, tracking_edit.after
+        else:
+            before_objects = _objects(before["objects_json"])
+            after_objects = _objects(row["objects_json"])
         changed = (before["snapshot_path"] or "") != (row["snapshot_path"] or "") or (
             self._presentation_evidence(before_objects) != self._presentation_evidence(after_objects)
         )

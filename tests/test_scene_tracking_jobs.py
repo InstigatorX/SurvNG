@@ -315,6 +315,55 @@ def _measured_tracking_payload(job, owner, *, analyzed_through):
     }
 
 
+def test_empty_checkpoint_warms_prior_evidence_but_projects_the_current_row(tmp_path, monkeypatch):
+    from survng.app.event_store.store import TRACKING_PAGES_SQL
+    from survng.app.scene_identity import observation_identity
+
+    store = EventStore(tmp_path)
+    frame = {"id": "earlier", "captured_epoch": 1000, "metadata": {"source": "recorded_main"}}
+    original = dict(person(), frame_source="recorded_main", captured_at_epoch=1000)
+    objects = [{"status": "scene_observations", "observations": [original], "samples": [frame]}]
+    event = store.add_event(camera_id="gate", kind="motion",
+                            created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(),
+                            objects_json=json.dumps(objects))
+    store.enqueue_scene_tracking(event["id"], 1000, 1045)
+    job = store.claim_scene_tracking("gate", "worker")
+    prefetch = store._prefetch_tracking_pages
+    hints = []
+    changed = dict(person(), label="car", frame_source="recorded_main", captured_at_epoch=1001)
+
+    def revise(conn, event_id, tracking):
+        execute = conn.execute
+
+        def observe(sql, *args):
+            if sql == TRACKING_PAGES_SQL:
+                assert not conn.in_transaction and not conn._writer_lock_held
+                hints.append(args[0])
+            return execute(sql, *args)
+
+        conn.execute = observe
+        original_text = prefetch(conn, event_id, tracking)
+        assert original_text == event["objects_json"]
+        # A metadata-only change is possible without a new evidence revision.
+        # The earlier read must never be used as the input to the write.
+        objects[0]["observations"].append(changed)
+        with store._connect() as other:
+            other.execute("update events set objects_json=? where id=?", (json.dumps(objects), event_id))
+        return original_text
+
+    monkeypatch.setattr(store, "_prefetch_tracking_pages", revise)
+    payload = {"state": "active", "scene_samples": [], "scene_observations": [],
+               "scene_analysis_job": {"episode_id": job["episode_id"], "lease_owner": "worker"}}
+    updated = store.update_object_tracking(event["id"], payload)
+    page, = hints
+    assert "earlier" in json.loads(page["samples"])
+    assert observation_identity("gate", 1000, original) in json.loads(page["observations"])
+    assert json.loads(updated["objects_json"])[0]["observations"][-1] == changed
+    with store._connect() as conn:
+        assert conn.execute("select 1 from scene_observations where id=?",
+                            (observation_identity("gate", 1001, changed),)).fetchone()
+
+
 def test_tracking_rechecks_lease_after_reading_index_pages(tmp_path, monkeypatch):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
@@ -324,10 +373,11 @@ def test_tracking_rechecks_lease_after_reading_index_pages(tmp_path, monkeypatch
     prefetch = store._prefetch_tracking_pages
 
     def replace_owner(conn, event_id, tracking):
-        prefetch(conn, event_id, tracking)
+        original_text = prefetch(conn, event_id, tracking)
         with store._connect() as other:
             other.execute("update scene_analysis_jobs set lease_owner='new-worker' where episode_id=?",
                           (job["episode_id"],))
+        return original_text
 
     monkeypatch.setattr(store, "_prefetch_tracking_pages", replace_owner)
     with store._connect() as conn:
