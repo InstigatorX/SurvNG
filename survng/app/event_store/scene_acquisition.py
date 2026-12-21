@@ -66,13 +66,13 @@ def _measurement_values(sample_id, metadata):
         yield measurement_id, sample_id, _json(witness)
 
 
-class _TrackingFrame(NamedTuple):
+class _AcquisitionFrame(NamedTuple):
     metadata: str
     measurements: list
     observations: list
 
 
-def _tracking_frame(camera_id, key, captured, metadata, items):
+def _acquisition_frame(camera_id, key, captured, metadata, items):
     """Encode only data from the event. Resolve media and stamp inserts at commit."""
     values = []
     for raw in items:
@@ -81,10 +81,10 @@ def _tracking_frame(camera_id, key, captured, metadata, items):
             return None
         recording = item.pop("recording_path", "")
         values.append((oid, at, _json(item), recording))
-    return _TrackingFrame(_json(metadata), list(_measurement_values(key, metadata)), values)
+    return _AcquisitionFrame(_json(metadata), list(_measurement_values(key, metadata)), values)
 
 
-def _fresh_tracking_payloads(samples, measurements, observations, links):
+def _fresh_frame_payloads(samples, measurements, observations, links):
     """Build the same payload as a ledger read, only for verified new rows.
 
     The serialized fields are the values we just inserted. Decode them here
@@ -337,8 +337,8 @@ class EventStoreSceneAcquisitionMixin:
                                      (*values, time.time())).rowcount
         return inserted
 
-    def _acquire_new_tracking_samples(self, conn, frames, camera_id, event_id, recording_path, prepared=None,
-                                      *, minimum=2):
+    def _acquire_new_frames(self, conn, frames, camera_id, event_id, recording_path, prepared=None,
+                            *, minimum=2):
         """Acquire fresh, independent frames together inside the event writer.
 
         Existing samples need replay and variant handling. Shared detections,
@@ -362,7 +362,7 @@ class EventStoreSceneAcquisitionMixin:
                 continue
             captured = _epoch(captured)
             frame = (prepared[key] if prepared is not None else
-                     _tracking_frame(camera_id, key, captured, metadata, items))
+                     _acquisition_frame(camera_id, key, captured, metadata, items))
             if frame is None:
                 return {}
             samples.append((key, camera_id, captured, source, "complete", frame.metadata, "", recording, time.time()))
@@ -392,7 +392,7 @@ class EventStoreSceneAcquisitionMixin:
             _insert_rows(conn, "insert into acquired_observations values ", observations)
             _insert_rows(conn, "insert into acquired_sample_observations values ", links)
         with _acquisition_phase(conn, "readback"):
-            return _fresh_tracking_payloads(samples, measurements, observations, links)
+            return _fresh_frame_payloads(samples, measurements, observations, links)
 
     def _acquire_scene_sample(self, conn, *, sample_id, camera_id, captured_epoch, source, status,
                               observations, metadata=None, snapshot_path="", recording_path="",

@@ -383,7 +383,7 @@ def test_tracking_only_uses_prepared_acquisition_for_the_current_event(tmp_path,
     payload["scene_analysis_job"] = {"episode_id": job["episode_id"], "lease_owner": "worker"}
     payload["scene_samples"][0]["metadata"]["activity_witnesses"] = [{"key": 1}, {"key": 1}]
     prepare = store._prepare_tracking_acquisition
-    acquire = store._acquire_new_tracking_samples
+    acquire = store._acquire_new_frames
     used = []
 
     def change_row(row, objects):
@@ -408,7 +408,7 @@ def test_tracking_only_uses_prepared_acquisition_for_the_current_event(tmp_path,
         return acquire(*args, **kwargs)
 
     monkeypatch.setattr(store, "_prepare_tracking_acquisition", change_row)
-    monkeypatch.setattr(store, "_acquire_new_tracking_samples", record)
+    monkeypatch.setattr(store, "_acquire_new_frames", record)
     store.update_object_tracking(event["id"], payload)
     # Moving the event also extends the episode. Both ingests must
     # rebuild from the current row, including the second context pass.
@@ -1996,7 +1996,7 @@ def test_new_tracking_samples_match_individual_acquisition(tmp_path):
         (root / "recordings/gate.mp4").write_bytes(b"recorded")
         store.acquire_scene_sample(sample_id="frame-0", camera_id="gate", captured_epoch=1000.125,
                                    source="recorded_main", status="complete", observations=[])
-        acquire = store._acquire_new_tracking_samples
+        acquire = store._acquire_new_frames
         batches = []
 
         def measure(*args):
@@ -2004,7 +2004,7 @@ def test_new_tracking_samples_match_individual_acquisition(tmp_path):
             batches.append(len(result))
             return result
 
-        store._acquire_new_tracking_samples = measure
+        store._acquire_new_frames = measure
         with store._recording_write("", payload) as conn:
             conn.execute("begin immediate")
             row = conn.execute("select * from events where id=?", (event["id"],)).fetchone()

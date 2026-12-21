@@ -608,6 +608,26 @@ def test_context_lookup_preserves_matches_and_bounds_work_across_history(tmp_pat
             assert instructions < 3000  # A historical prefix or future suffix scan exceeds this.
 
 
+def test_unmatched_association_skips_observations_and_measurements(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    store.acquire_scene_sample(sample_id="unmatched", camera_id="gate", captured_epoch=1000,
+                               source="recorded_main", status="complete", observations=[detection()],
+                               metadata={"activity_witnesses": [{"change": 1}]})
+    queries = []
+    connect = store._connect
+
+    def trace():
+        conn = connect()
+        conn.set_trace_callback(queries.append)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", trace)
+    assert store.associate_scene_samples(iter(["missing", "unmatched", "unmatched"])) == []
+    assert sum("from scene_episodes" in sql for sql in queries) == 2
+    assert not any("scene_activity_measurements" in sql or "acquired_sample_observations" in sql
+                   for sql in queries)
+
+
 def test_association_preserves_overlap_owner_and_rechecks_bounds_for_each_sample(tmp_path):
     store = EventStore(tmp_path)
     anchors = [store.add_event("gate", "motion", created_at=datetime.fromtimestamp(at, timezone.utc).isoformat())
