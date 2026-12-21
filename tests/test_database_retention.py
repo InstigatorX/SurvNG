@@ -1171,6 +1171,37 @@ def test_acquisition_cursors_include_retired_cameras_and_preserve_cutoffs(tmp_pa
     assert _ids(store, "acquired_observations") == {"boundary"}
 
 
+def test_activity_decisions_bound_cascading_deletes_from_the_first_batch(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    old = NOW - 40 * DAY
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into scene_activity_decisions values (?, 'gate', ?, 'unsupported', null, 'r', '1', '{}', ?)",
+            [(f"expired-{n}", json.dumps([f"sample-{n}", "shared"]), old) for n in range(251)]
+            + [("recent", '["shared"]', NOW)],
+        )
+        assert conn.execute("select count(*) from scene_decision_samples").fetchone()[0] == 503
+
+    retention = _retention(store)
+    write = retention._write
+    sizes = []
+
+    def fast_write(step, operation):
+        before = step["deleted"]
+        write(step, operation)
+        sizes.append(step["deleted"] - before)
+        return 0.0  # Exercise growth back to the stage limit regardless of machine speed.
+
+    monkeypatch.setattr(retention, "_write", fast_write)
+    result = retention.run_once()
+    assert sizes == [100, 100, 51]
+    assert result["steps"]["activity_decisions"] == {"eligible": 251, "deleted": 251}
+    assert _ids(store, "scene_activity_decisions") == {"recent"}
+    with store._connect() as conn:
+        assert list(map(tuple, conn.execute("select * from scene_decision_samples"))) == [("recent", "shared")]
+        assert not conn.execute("pragma foreign_key_check").fetchall()
+
+
 def test_deleting_batches_shrink_while_they_hold_the_writer_long_and_grow_back(tmp_path, monkeypatch):
     store = EventStore(tmp_path)
     retention = _retention(store)

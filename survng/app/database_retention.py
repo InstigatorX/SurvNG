@@ -53,6 +53,9 @@ MAX_WAIT_SECONDS = 900.0
 # it) is skipped, so the job does not run twice in a row.
 MIN_RUN_GAP_SECONDS = 3600.0
 BATCH_ROWS = 500
+# Decision deletes cascade to sample links. Limit the first batch and
+# subsequent growth even when the preceding page had few expired rows.
+ACTIVITY_DECISION_BATCH_ROWS = 100
 # Each sample also rechecks its links and deletes dependent rows under
 # the shared writer. Bound that work separately from the other stages.
 SAMPLE_BATCH_ROWS = 250
@@ -494,6 +497,7 @@ class DatabaseRetention:
             "and not exists(select 1 from scene_candidate_jobs j where j.decision_id=scene_activity_decisions.id)"
         )
         newest = max(cutoffs["empty"], cutoffs["activity"])
+        limit = min(BATCH_ROWS, ACTIVITY_DECISION_BATCH_ROWS)
         last_rowid = 0
         # Decisions are appended in time order: page by rowid and stop at the
         # newest cutoff. Establishment and candidate admissions also hold
@@ -517,7 +521,7 @@ class DatabaseRetention:
             ]
             step["eligible"] += len(ids)
             if not dry:
-                self._write_batches("activity_decisions", step, ids, BATCH_ROWS, lambda conn, batch: conn.execute(
+                self._write_batches("activity_decisions", step, ids, limit, lambda conn, batch: conn.execute(
                     f"delete from scene_activity_decisions where id in ({_marks(batch)}) "
                     f"and {recheck}",
                     batch,
