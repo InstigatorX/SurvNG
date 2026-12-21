@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createLiveIncidentFeed } from "../src/live/incidentFeed.mjs";
 import { incidentClassOptions, pruneIncidentClassFilter } from "../src/incidentNavigation.mjs";
 import { PICTURE_ZOOM_RESET, clampPictureZoom, pinchPictureZoom, zoomPictureAt, zoomPictureBy, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentEvidenceTimeline, incidentImageRenderRect, incidentIndexForEvent, incidentMosaicEvents, incidentMosaicPage, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentTrackingFrameSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident, showIncidentCardAnnotations } from "../src/incidentNavigation.mjs";
 
@@ -306,6 +307,115 @@ const retryingCache = createIncidentPageCache(async () => {
 await assert.rejects(retryingCache.load("page"), /temporary failure/);
 assert.equal(await retryingCache.load("page"), "recovered");
 assert.equal(retryAttempts, 2);
+
+// Each deferred request represents the complete live feed, including facets.
+// Loading a page, selecting a new filter and invalidating a page can overlap.
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+function delayedFeed() {
+  const requests = [], pages = [], errors = [];
+  const feed = createLiveIncidentFeed((key) => new Promise((resolve, reject) => {
+    requests.push({ key, resolve, reject });
+  }));
+  function watch(key, next = "") {
+    return feed.watch(key, {
+      next,
+      onPage: (page) => pages.push(page.version),
+      onError: (error) => errors.push(error.message),
+    });
+  }
+  return { feed, watch, requests, pages, errors };
+}
+
+{
+  const { feed, watch, requests, pages, errors } = delayedFeed();
+  const cancel = watch("gate", "gate-next");
+  await tick();
+  for (let i = 0; i < 20; i++) feed.refresh();
+  await tick();
+  assert.equal(requests.length, 1);
+  requests[0].resolve({ version: 1, has_more: true });
+  await tick();
+  assert.deepEqual(pages, [1], "ordinary refreshes must not starve the visible page");
+  assert.deepEqual(requests.map((r) => r.key), ["gate", "gate"]);
+  feed.refresh({ force: true });
+  feed.refresh({ force: true });
+  feed.refresh();
+  requests[1].resolve({ version: 2 });
+  await tick();
+  assert.deepEqual(pages, [1], "operator corrections invalidate the active response");
+  assert.equal(requests.length, 3);
+  feed.refresh();
+  requests[2].reject(new Error("offline"));
+  await tick();
+  assert.equal(requests.length, 4, "a failed request must release the pending refresh");
+  assert.deepEqual(errors, ["offline"]);
+  requests[3].resolve({ version: 4, has_more: true });
+  await tick();
+  assert.deepEqual(pages, [1, 4]);
+  assert.equal(requests.length, 4, "background refreshes skip speculative adjacent fetches");
+  cancel();
+}
+
+{
+  const { feed, watch, requests, pages, errors } = delayedFeed();
+  const leave = watch("gate", "next");
+  await tick();
+  requests[0].resolve({ version: 1, has_more: true });
+  await tick();
+  assert.equal(requests[1].key, "next");
+  feed.refresh();
+  await tick();
+  leave();
+  const back = watch("next");
+  await tick();
+  assert.deepEqual(requests.map((r) => r.key), ["gate", "next", "gate"]);
+  requests[1].resolve({ version: "stale" });
+  requests[2].reject(new Error("old filter"));
+  await tick();
+  assert.equal(requests[3].key, "next");
+  assert.deepEqual(pages, [1]);
+  assert.deepEqual(errors, []);
+  requests[3].resolve({ version: 3 });
+  await tick();
+  assert.deepEqual(pages, [1, 3]);
+  back();
+  feed.clear();
+  const unmount = watch("gate");
+  await tick();
+  feed.refresh();
+  unmount();
+  requests[4].resolve({ version: "unmounted" });
+  await tick();
+  assert.deepEqual(pages, [1, 3]);
+  assert.equal(requests.length, 5);
+}
+
+{
+  const { feed, watch, requests, pages, errors } = delayedFeed();
+  const leave = watch("gate");
+  await tick();
+  leave();
+  feed.clear();
+  const away = watch("driveway");
+  await tick();
+  away();
+  feed.clear();
+  const back = watch("gate");
+  feed.refresh({ force: true });
+  await tick();
+  assert.deepEqual(requests.map((r) => r.key), ["gate", "driveway"]);
+  requests[0].reject(new Error("superseded"));
+  requests[1].resolve({ version: "away" });
+  await tick();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(pages, []);
+  assert.equal(requests[2].key, "gate");
+  requests[2].resolve({ version: "current" });
+  await tick();
+  assert.deepEqual(pages, ["current"]);
+  assert.equal(requests.length, 3);
+  back();
+}
 
 console.log("incident navigation tests passed");
 

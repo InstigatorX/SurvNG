@@ -33,7 +33,8 @@ import { liveFramingStyle } from "../liveFraming.mjs";
 import { FisheyeView } from "../shared/FisheyeView.jsx";
 import { focusLiveFillLayout, focusedLiveCameraId as validFocusCameraId } from "../liveFocusLayout.mjs";
 import { detectionStatus, recordingStatus } from "../liveCameraStatus.mjs";
-import { createIncidentPageCache, encodeIncidentFilterValue, incidentDetailQuery, incidentThumbnailPageSize, incidentsNewestFirst, retainFocusedIncident } from "../incidentNavigation.mjs";
+import { encodeIncidentFilterValue, incidentDetailQuery, incidentThumbnailPageSize, incidentsNewestFirst, retainFocusedIncident } from "../incidentNavigation.mjs";
+import { createLiveIncidentFeed } from "./incidentFeed.mjs";
 import { appUrl, incidentRecordingContext, recordingsHref, fetch } from "../shared/api.js";
 import { INCIDENT_REFRESH_FALLBACK_MS, MOTION_WEBRTC_HOLD_MS } from "../shared/constants.js";
 import { formatTimeOnly } from "../shared/format.js";
@@ -911,12 +912,10 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
   const [incidentHasMore, setIncidentHasMore] = useState(false);
   const [incidentLoading, setIncidentLoading] = useState(true);
   const [incidentLoadError, setIncidentLoadError] = useState("");
-  const [incidentRefreshToken, setIncidentRefreshToken] = useState(0);
-  const incidentLoadedQueryRef = useRef("");
   const incidentEventRefreshTimer = useRef(null);
   const incidentFeedCacheRef = useRef(null);
   if (!incidentFeedCacheRef.current) {
-    incidentFeedCacheRef.current = createIncidentPageCache(async (query) => {
+    incidentFeedCacheRef.current = createLiveIncidentFeed(async (query) => {
       const response = await fetch(`/api/incidents/feed?${query}`);
       if (!response.ok) throw new Error("Unable to load recent incidents");
       return response.json();
@@ -1417,7 +1416,6 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
 
   useEffect(() => {
     incidentFeedCacheRef.current.clear();
-    incidentLoadedQueryRef.current = "";
     setIncidents([]);
     setIncidentHasMore(false);
     setIncidentLoading(true);
@@ -1434,20 +1432,22 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
 
   function refreshIncidents() {
     invalidateIncidentSelection();
-    incidentFeedCacheRef.current.clear();
     incidentDetailCacheRef.current.clear();
     setIncidentDetails({});
-    setIncidentRefreshToken((value) => value + 1);
+    setIncidentLoadError("");
+    setIncidentLoading(true);
+    incidentFeedCacheRef.current.refresh({ force: true });
   }
 
   useAppEvents(({ type, data }) => {
     if (type !== "incident" && type !== "resync") return;
     const forceReconcile = type === "resync" || data?.reason === "operator_correction";
     if (!forceReconcile && (incidentPage !== 0 || document.hidden)) return;
+    if (forceReconcile) incidentFeedCacheRef.current.refresh({ force: true });
     window.clearTimeout(incidentEventRefreshTimer.current);
     incidentEventRefreshTimer.current = window.setTimeout(() => {
       incidentEventRefreshTimer.current = null;
-      incidentFeedCacheRef.current.clear();
+      if (!forceReconcile) incidentFeedCacheRef.current.refresh();
       const selections = [[focusedSummary, null], [selectedEvent, setSelectedEvent]];
       for (const [selection, setSelection] of selections) {
         const query = incidentDetailQuery(selection);
@@ -1460,13 +1460,11 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
           // Keep the existing detail visible; the next event or fallback poll retries.
         });
       }
-      setIncidentRefreshToken((value) => value + 1);
     }, 1000);
   });
 
   useVisiblePolling(() => {
-    incidentFeedCacheRef.current.clear();
-    setIncidentRefreshToken((value) => value + 1);
+    incidentFeedCacheRef.current.refresh();
   }, INCIDENT_REFRESH_FALLBACK_MS, incidentPage === 0, { immediate: false });
 
   useEffect(() => () => {
@@ -1476,7 +1474,6 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
 
   useEffect(() => {
     if (mobileLiveView) return undefined;
-    let cancelled = false;
     function feedQuery(page) {
       const query = new URLSearchParams({
         event_type: eventFilter,
@@ -1490,39 +1487,32 @@ export function LivePage({ timeZone, onRecordingContextChange, onAssistantContex
       if (priorityFilter !== "all") query.set("priority", priorityFilter);
       return query.toString();
     }
-    async function loadIncidentFeed() {
-      const query = feedQuery(incidentPage);
-      const cachedPayload = incidentFeedCacheRef.current.peek(query);
-      const foregroundLoad = incidentLoadedQueryRef.current !== query;
-      if (foregroundLoad && !cachedPayload) setIncidentLoading(true);
-      setIncidentLoadError("");
-      try {
-        const payload = cachedPayload || await incidentFeedCacheRef.current.load(query);
-        if (cancelled) return;
-        incidentLoadedQueryRef.current = query;
+    const query = feedQuery(incidentPage);
+    const feed = incidentFeedCacheRef.current;
+    if (!feed.peek(query)) {
+      // A new page owns its own loading and retry states. Background
+      // refreshes of the same query keep the existing cards visible.
+      setIncidents([]);
+      setIncidentHasMore(false);
+      setIncidentLoading(true);
+    }
+    setIncidentLoadError("");
+    return feed.watch(query, {
+      previous: incidentPage > 0 ? feedQuery(incidentPage - 1) : "",
+      next: feedQuery(incidentPage + 1),
+      onPage(payload) {
         setIncidents(incidentsNewestFirst(payload.items || []));
         setIncidentFacets(payload.facets || { camera_ids: [], labels: [], zones: [] });
         setIncidentHasMore(Boolean(payload.has_more));
-        const previousQuery = incidentPage > 0 ? feedQuery(incidentPage - 1) : "";
-        const nextQuery = payload.has_more ? feedQuery(incidentPage + 1) : "";
-        for (const adjacentQuery of [previousQuery, nextQuery].filter(Boolean)) {
-          incidentFeedCacheRef.current.load(adjacentQuery).catch(() => {
-            // A foreground navigation will retry a failed speculative request.
-          });
-        }
-        incidentFeedCacheRef.current.retain([previousQuery, query, nextQuery]);
-      } catch (error) {
-        if (cancelled) return;
+        setIncidentLoadError("");
+        setIncidentLoading(false);
+      },
+      onError(error) {
         setIncidentLoadError(error.message || "Unable to load recent incidents");
-      } finally {
-        if (!cancelled && foregroundLoad) setIncidentLoading(false);
-      }
-    }
-    loadIncidentFeed();
-    return () => {
-      cancelled = true;
-    };
-  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, priorityFilter, incidentPage, incidentsPerPage, incidentRefreshToken, mobileLiveView]);
+        setIncidentLoading(false);
+      },
+    });
+  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentZoneFilter, priorityFilter, incidentPage, incidentsPerPage, mobileLiveView]);
 
   useEffect(() => {
     if (!focusedSummary || !focusedDetailQuery || incidentDetails[focusedDetailQuery]) return;

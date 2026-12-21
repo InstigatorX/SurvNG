@@ -17,6 +17,7 @@ try {
   let lastPreview;
   let membershipQuery;
   let semanticPriority;
+  let failNextPage = true;
   const ordinary = Array.from({ length: 1001 }, (_, i) => ({ id: `incident-ordinary-${i}`, priority: "normal" }));
   let viewer = false;
   const errors = [];
@@ -31,6 +32,13 @@ try {
     }
     if (path === "/api/auth/session") return route.fulfill({ json: viewer ? { enabled: true, authenticated: true, user: { role: "viewer" } } : { enabled: false } });
     if (path === "/api/cameras") return route.fulfill({ json: CAMERAS });
+    if (path === "/api/incidents/feed" && url.searchParams.get("priority") === "low,high") {
+      if (Number(url.searchParams.get("offset")) === 0) {
+        return route.fulfill({ json: { items: [incident], has_more: true } });
+      }
+      if (failNextPage) return route.fulfill({ status: 503, json: {} });
+      return route.fulfill({ json: { items: [], has_more: false } });
+    }
     if (path === "/api/incident-priority-rules/preview") {
       lastPreview = route.request().postDataJSON();
       return route.fulfill({ json: { matches: [{ incident_id: incident.id, start_at: incident.start_at, ...targets[0] }], scanned: 7, limit: 100 } });
@@ -81,6 +89,14 @@ try {
   await Promise.all([feed(null), level("Low").click()]);
   await Promise.all([feed("low,high"), level("Normal").click()]);
   assert.deepEqual(await selected(), ["Low", "High"]);
+  await page.locator(".live-activity-item").first().waitFor();
+  await page.locator(".incident-pager").getByRole("button", { name: "Next" }).click();
+  // A failed page change must not hide Retry behind the previous page's cards.
+  const retry = page.locator(".live-activity-error").getByRole("button", { name: "Retry" });
+  await retry.waitFor();
+  failNextPage = false;
+  await retry.click();
+  await page.getByText("No incidents match the current filters.").waitFor();
   await page.goto(`https://survng.test/incidents/${incident.id}`);
   await page.getByRole("button", { name: "Explain high priority" }).click();
   let dialog = page.getByRole("dialog");
