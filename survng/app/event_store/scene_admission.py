@@ -310,7 +310,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         return TrackingAcquisition(_acquisition_key(row), scene, requests, frames, encoded)
 
     def _acquire_event_samples(self, conn, row, objects=None, *, fresh_context=None, scene=None, prepared=None,
-                               recorded_refinement=False):
+                               batch_recorded=False):
         """Compatibility sources also acquire before incident projection."""
         row = dict(row)
         if scene is None:
@@ -325,7 +325,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         # Preserve the original request order for a single frame. Earlier
         # acquisitions can own a shared observation or restore its media.
         single = next(iter(frames)) if encoded and len(frames) == 1 else None
-        runs = _recorded_frame_runs(requests) if recorded_refinement and not frames else {}
+        runs = _recorded_frame_runs(requests) if batch_recorded and not frames else {}
         fresh = {} if single is not None or not frames else self._acquire_new_frames(
             conn, frames, row["camera_id"], row["id"], row.get("recording_path") or "", encoded)
         # Replays still need collision checks, measurement updates and media
@@ -543,7 +543,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
     @timed_scene_phase("scene_ingest_ms", "scene_ingest_sql_ms")
     def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
                       objects=None, zone_alert_objects=None, retrospective=False, tracking_episode=None,
-                      prepared=None, recorded_refinement=False):
+                      prepared=None, recorded_refinement=False, initial_admission=False):
         """``objects`` is the decoded ``row["objects_json"]`` when the caller has it; it is only read.
 
         ``retrospective``: analysis the viewer requested after the fact (a
@@ -567,8 +567,12 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             if prepared is not None and (prepared.key != _acquisition_key(row) or prepared.scene[0] is not objects):
                 prepared = None
             scene = prepared.scene if prepared else self._scene_candidates(row, objects)
-            acquired = self._acquire_event_samples(conn, row, fresh_context=fresh_context, scene=scene,
-                                                   prepared=prepared, recorded_refinement=recorded_refinement)
+            # The first admission can already contain a full recorded look.
+            # Only the acquisition proof is shared with delayed refinements.
+            acquired = self._acquire_event_samples(
+                conn, row, fresh_context=fresh_context, scene=scene, prepared=prepared,
+                batch_recorded=initial_admission or recorded_refinement,
+            )
             samples.extend(acquired)
         created = sum(bool(s.get("created")) for s in samples)
         conn.count_phase_items("new_samples_count", created)

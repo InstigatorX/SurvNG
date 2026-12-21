@@ -133,8 +133,11 @@ def recorded_evidence(count, cover):
     return [*objects, batch(observations, samples)]
 
 
+@pytest.mark.parametrize("initial", [False, True])
 @pytest.mark.parametrize("count,cover,replay", [(6, 5, False), (6, 2, False), (20, None, False), (6, 3, True)])
-def test_recorded_refinement_matches_ordered_acquisition_with_fewer_statements(tmp_path, monkeypatch, count, cover, replay):
+def test_recorded_evidence_matches_ordered_acquisition_with_fewer_statements(
+    tmp_path, monkeypatch, count, cover, replay, initial,
+):
     import random
     import time
     import uuid
@@ -149,7 +152,9 @@ def test_recorded_refinement_matches_ordered_acquisition_with_fewer_statements(t
         monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=rng.getrandbits(128)))
         monkeypatch.setattr(time, "time", lambda: 1100.)
         store = EventStore(root)
-        event = store.add_event("gate", "motion", created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat())
+        created_at = datetime.fromtimestamp(1000, timezone.utc).isoformat()
+        if not initial:
+            event = store.add_event("gate", "motion", created_at=created_at)
         if replay:
             # The second frame exists without detections. Its new analysis
             # must be inserted before frame three, even with a fresh run after the cover.
@@ -160,15 +165,21 @@ def test_recorded_refinement_matches_ordered_acquisition_with_fewer_statements(t
 
             def ordinary(*args, **kwargs):
                 kwargs.pop("recorded_refinement", None)
+                kwargs.pop("initial_admission", None)
                 return ingest(*args, **kwargs)
 
             monkeypatch.setattr(store, "_scene_ingest", ordinary)
         table = SlowSiteTable("database transaction", 0)
         monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 0)
         monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
-        result = store.refine_event_evidence(event["id"], snapshot_path="cover.webp" if cover is not None else "",
-                                             recording_path="main.mp4", objects_json=objects_to_json(objects))
-        metrics = next(r for r in table.snapshot()["sites"] if "refine_event_evidence" in r["site"])
+        evidence = dict(snapshot_path="cover.webp" if cover is not None else "", recording_path="main.mp4",
+                        objects_json=objects_to_json(objects))
+        if initial:
+            result = store.add_event("gate", "motion", created_at=created_at, **evidence)
+        else:
+            result = store.refine_event_evidence(event["id"], **evidence)
+        site = "add_event" if initial else "refine_event_evidence"
+        metrics = next(r for r in table.snapshot()["sites"] if r["site"].endswith(site))
         assert metrics["last_new_samples_count"] == count
         with store._connect() as conn:
             assert not conn.execute("pragma foreign_key_check").fetchall()
