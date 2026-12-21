@@ -529,6 +529,9 @@ def required_api_scope(method: str, path: str) -> ApiScope:
     # The shadow run comparison is an administrator's evaluation tool.
     if path.startswith("/api/shadow-run"):
         return "admin"
+    # Incident records (the review page) are behind their own flag; admin only.
+    if path.startswith("/api/incident-records"):
+        return "admin"
     # Measures this machine's decoders on recordings; results name cameras.
     if path == "/api/system/decode-test":
         return "admin"

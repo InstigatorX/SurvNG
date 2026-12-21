@@ -142,7 +142,10 @@ export function Shell({ page, theme, setTheme = null, textSize = "default", inte
     ];
   };
   const { appConfig } = useRuntimeState() || {};
-  const workspaceLinks = desktopWorkspacesFor(session?.user?.role, { shadowRun: Boolean(appConfig?.shadow_run?.enabled) }).map(workspaceLink);
+  const workspaceLinks = desktopWorkspacesFor(session?.user?.role, {
+    shadowRun: Boolean(appConfig?.shadow_run?.enabled),
+    incidentRecords: Boolean(appConfig?.incident_records?.enabled),
+  }).map(workspaceLink);
   const mobileLinks = MOBILE_PRIMARY_WORKSPACES.filter((id) => id !== "more").map(workspaceLink);
   const mobilePrimaryIds = new Set(MOBILE_PRIMARY_WORKSPACES.filter((id) => id !== "more"));
   const moreLinks = workspaceLinks.filter(([id]) => !mobilePrimaryIds.has(id));
