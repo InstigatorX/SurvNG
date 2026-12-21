@@ -533,6 +533,71 @@ def stored_subject(conn, event, sightings):
     return sightings
 
 
+def test_shared_frames_judge_an_unchanged_refusal_once_but_count_each_attempt(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(-5)])
+    incident = store.scene_incident(event_id=event["id"])
+    calls = []
+    original = store._scene_join_sides
+
+    def sides(conn, a, b):
+        calls.append((a, b))
+        return original(conn, a, b)
+
+    monkeypatch.setattr(store, "_scene_join_sides", sides)
+    with store._lock, store._connect() as conn:
+        conn.execute("begin immediate")
+        for subject in ("a", "b"):
+            shared = [sighting(t, subject=subject, source_observation_id=f"frame-{t}") for t in range(12)]
+            stored_subject(conn, event, [*shared, sighting(13, 10 if subject == "a" else 70, subject=subject)])
+        store._scene_merge_shared_objects(conn, incident["id"])
+    counts = store.scene_association_counts()
+    assert counts["refused_same_instant_attempts"] == 12
+    assert counts["refused_same_instant_pairs"] == 1
+    assert calls == [("a", "b")]
+
+
+def test_shared_frame_reconsiders_a_refusal_after_subject_changes(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(-5)])
+    incident = store.scene_incident(event_id=event["id"])
+    with store._lock, store._connect() as conn:
+        conn.execute("begin immediate")
+        # A is off B's path at 0.5. C supplies an actual tracked point there.
+        stored_subject(conn, event, [sighting(.5, subject="a"),
+                                     sighting(1.5, subject="a", source_observation_id="ab"),
+                                     sighting(1.7, subject="a", source_observation_id="ab2")])
+        stored_subject(conn, event, [sighting(t, 70, subject="b", key=TRACK, source="tracking") for t in (0, 1)] + [
+            sighting(1.5, subject="b", source_observation_id="ab"),
+            sighting(1.6, subject="b", source_observation_id="bc"),
+            sighting(1.7, subject="b", source_observation_id="ab2")])
+        stored_subject(conn, event, [sighting(.5, subject="c", key=TRACK, source="tracking"),
+                                     sighting(1.6, subject="c", source_observation_id="bc")])
+        store._scene_merge_shared_objects(conn, incident["id"])
+        assert conn.execute("select count(*) from scene_observations where object_id='a'").fetchone()[0] == 10
+    counts = store.scene_association_counts()
+    assert counts["refused_off_track_attempts"] == 1 and counts["joined"] == 2
+
+
+def test_shared_frame_first_owner_can_receive_sightings_again_after_being_emptied(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(-5)])
+    incident = store.scene_incident(event_id=event["id"])
+    with store._lock, store._connect() as conn:
+        conn.execute("begin immediate")
+        # Keep the original anchor for X, even after Y moves all of A to B.
+        stored_subject(conn, event, [sighting(0, subject="a", source_observation_id="x"),
+                                     sighting(2, subject="a", source_observation_id="y"),
+                                     sighting(4, subject="a", source_observation_id="z")])
+        stored_subject(conn, event, [sighting(1, subject="b", source_observation_id="y")])
+        stored_subject(conn, event, [sighting(3, subject="c", source_observation_id="x")])
+        stored_subject(conn, event, [sighting(5, subject="d", source_observation_id="z")])
+        store._scene_merge_shared_objects(conn, incident["id"])
+        owners = conn.execute("select object_id from scene_observations where captured_epoch>=? "
+                              "order by captured_epoch", (BASE,))
+        assert [row[0] for row in owners] == ["b", "b", "b", "a", "b", "b"]
+
+
 @pytest.mark.parametrize("left,right,verdict", [
     # Spans a reach apart on each side of the window: nothing can disagree.
     ([(0, 10), (5, 10)], [(7, 70), (9, 70)], ""),
