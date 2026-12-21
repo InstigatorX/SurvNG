@@ -4,6 +4,7 @@ import asyncio
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -269,11 +270,12 @@ def test_scene_write_interval_rechecks_ownership_after_transient_reset_failure(m
 
 @pytest.mark.parametrize("snapshot", ["", "first.webp"])
 def test_evidence_interval_only_covers_owned_projection(tmp_path, monkeypatch, snapshot):
-    store = EventStore(tmp_path)
+    writer = TimedLock(threading.RLock())
+    store = EventStore(tmp_path, database_write_lock=writer)
     timer = _Interval()
     monkeypatch.setattr(main_database, "sys", timer)
     connection = main_database.MainDatabaseConnection
-    authorize, close = connection._authorize, connection.__exit__
+    authorize, close, commit = connection._authorize, connection.__exit__, connection.commit
     ingest = store._scene_ingest
     callbacks, projections = [], []
 
@@ -292,18 +294,70 @@ def test_evidence_interval_only_covers_owned_projection(tmp_path, monkeypatch, s
         assert timer.value == .005  # Restore before commit or rollback.
         return close(conn, *args)
 
+    def check_commit(conn):
+        assert timer.value == .005
+        return commit(conn)
+
     monkeypatch.setattr(connection, "_authorize", count)
     monkeypatch.setattr(connection, "__exit__", finish)
+    monkeypatch.setattr(connection, "commit", check_commit)
     monkeypatch.setattr(store, "_scene_ingest", project)
     route = dict(route_origin_camera_id="yard", route_origin_event_id=42, detection_intent_id="visit")
     event = store.add_event("gate", "motion", snapshot_path=snapshot, **route)
+    holds = writer.histograms()["hold"]["count"]
     assert not store.add_event("gate", "motion", **route)["created"]
+    assert writer.histograms()["hold"]["count"] == holds
     changes = dict(snapshot_path="later.webp", recording_path="", objects_json="[]")
     assert store.refine_event_evidence(-1, **changes) is None
     assert store.refine_event_evidence(event["id"], **changes)
     assert projections == [False, True]
     assert not callbacks
     assert len(timer.changes) == 4 and timer.value == .005
+
+
+@pytest.mark.parametrize("refine", [False, True])
+def test_committed_event_allows_another_writer_while_connection_closes(tmp_path, monkeypatch, refine):
+    store = EventStore(tmp_path)
+    if refine:
+        event = store.add_event("gate", "motion")
+    disposing = threading.Event()
+    resume = threading.Event()
+    connection = main_database.MainDatabaseConnection
+    close = connection.close
+
+    def pause_close(conn):
+        try:
+            if conn._profile_label == "episode_lookup":
+                disposing.set()
+                assert resume.wait(5)
+        finally:
+            close(conn)
+
+    def save():
+        if refine:
+            return store.refine_event_evidence(event["id"], snapshot_path="later.webp",
+                                               recording_path="", objects_json="[]")
+        return store.add_event("gate", "motion", snapshot_path="later.webp")
+
+    monkeypatch.setattr(connection, "close", pause_close)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(save)
+        try:
+            assert disposing.wait(5)
+            assert store._lock.acquire(False)
+            try:
+                assert store._database_write_lock.acquire(False)
+                try:
+                    with store._connect() as other:
+                        other.execute("begin immediate")
+                        assert other.execute("select snapshot_path from events").fetchone()[0] == "later.webp"
+                finally:
+                    store._database_write_lock.release()
+            finally:
+                store._lock.release()
+        finally:
+            resume.set()
+        assert result.result()
 
 
 @pytest.mark.parametrize("refine", [False, True])
