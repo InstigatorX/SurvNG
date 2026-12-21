@@ -2836,9 +2836,14 @@ class EventStoreSceneMixin:
             # may already have been removed from the in-memory payload.
             start = bisect.bisect_left(frame_epochs, captured - 0.02)
             end = bisect.bisect_right(frame_epochs, captured + 0.02)
-            return any(other is not item and other.get("frame_timestamp_exact")
-                       and other.get("label") == item.get("label") and _overlap(item, other) >= 0.95
-                       for _, _, other in frames[start:end])
+            try:
+                return any(other is not item and other.get("frame_timestamp_exact")
+                           and other.get("label") == item.get("label") and _overlap(item, other) >= 0.95
+                           for _, _, other in frames[start:end])
+            except ArithmeticError:
+                # The padded probe may include malformed geometry from a
+                # different frame. Defer validation to the exact path below.
+                return True
 
         # Load established tracks in one indexed pass so their first new
         # sightings can use the same append path as later frames. Never
@@ -2848,15 +2853,15 @@ class EventStoreSceneMixin:
                     and _tracked(key := scene_track_key(item)) and key not in demoted
                     and sources.get(id(item)) not in owners}
             if len(keys) > 1:
-                for key, subject, latest in conn.execute(
+                for key, subject, last_epoch in conn.execute(
                     "select a.track_key,a.object_id,(select o.captured_epoch from scene_observations o "
                     "indexed by scene_observation_object where o.object_id=a.object_id "
                     "and o.episode_id=a.episode_id order by o.captured_epoch desc limit 1) "
                     "from json_each(?) k cross join scene_track_aliases a "
                     "on a.episode_id=? and a.track_key=k.value", (_json(sorted(keys)), episode_id)):
-                    if latest is not None:
+                    if last_epoch is not None:
                         alias_subjects[key] = subject
-                        last_seen[subject] = latest
+                        last_seen[subject] = last_epoch
 
         pending_sightings = []
 

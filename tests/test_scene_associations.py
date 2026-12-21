@@ -199,6 +199,44 @@ def tracked(event, second, x=10, track=1, **extra):
     return observation(second, f"tracking:{event['id']}:run:{track}", x, source="tracking", **extra)
 
 
+def test_track_aliases_without_sightings_leave_episode_end_intact(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(0)])
+    with store._connect() as conn:
+        episode = conn.execute("select episode_id from scene_event_membership where event_id=?",
+                               (event["id"],)).fetchone()[0]
+        for track in (1, 2):
+            subject = f"empty-{track}"
+            conn.execute("insert into scene_objects(id,episode_id,facet_label) values(?,?,'person')",
+                         (subject, episode))
+            key = f"{event['id']}:tracking:{event['id']}:run:{track}"
+            conn.execute("insert into scene_track_aliases values(?,?,?)", (episode, key, subject))
+    store.update_object_tracking(event["id"], {
+        "state": "active", "scene_observations": [tracked(event, 1, 10, 1), tracked(event, 1, 70, 2)],
+    })
+    with store._connect() as conn:
+        assert conn.execute("select end_epoch from scene_episodes where id=?", (episode,)).fetchone()[0] == BASE + 1
+        assert not conn.execute("pragma foreign_key_check").fetchall()
+
+
+def test_prefetched_tracks_dont_validate_unrelated_frame_geometry(tmp_path):
+    store = EventStore(tmp_path)
+    first = {"id": 1}
+    event = add(store, [tracked(first, 0, 10, 1), tracked(first, 0, 70, 2)])
+    original = aliases(store)
+    # These peers are inside the padded index probe but outside the actual
+    # shared-frame window. The latter has an invalid legacy dimension.
+    store.update_object_tracking(event["id"], {
+        "state": "active", "scene_observations": [
+            tracked(event, 1, 10, 1), tracked(event, 1.016, 70, 2, detection_frame_width="0"),
+        ],
+    })
+    assert aliases(store) == original
+    with store._connect() as conn:
+        counts = conn.execute("select count(*) from scene_observations group by object_id").fetchall()
+        assert [row[0] for row in counts] == [2, 2]
+
+
 def glimpse(second, x):
     item = observation(second, None, x, source="tracking")
     del item["scene_track_key"]
