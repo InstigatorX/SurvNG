@@ -202,31 +202,31 @@ class _Interval:
         self.value = int(value * 1_000_000) * 1e-6
 
 
-def test_tracking_interval_preserves_another_owner_and_custom_settings(monkeypatch):
+def test_scene_write_interval_preserves_another_owner_and_custom_settings(monkeypatch):
     timer = _Interval()
     monkeypatch.setattr(main_database, "sys", timer)
-    with main_database.tracking_statements():
+    with main_database.scene_write_statements():
         assert timer.value < .005
-        with main_database.tracking_statements():
+        with main_database.scene_write_statements():
             assert len(timer.changes) == 1
         assert timer.value < .005
         timer.value = .002
     assert timer.value == .002
-    with main_database.tracking_statements():
+    with main_database.scene_write_statements():
         assert timer.value == .002
     timer.value = .005
     timer._is_gil_enabled = lambda: False
-    with main_database.tracking_statements():
+    with main_database.scene_write_statements():
         assert timer.value == .005
     assert len(timer.changes) == 1
 
 
-def test_tracking_interval_restores_on_error_and_never_masks_the_writer(monkeypatch):
+def test_scene_write_interval_restores_on_error_and_never_masks_the_writer(monkeypatch):
     timer = _Interval()
     monkeypatch.setattr(main_database, "sys", timer)
     monkeypatch.setattr(main_database, "_INTERVAL_FAILURE_REPORTED", False)
     with pytest.raises(ValueError, match="original"):
-        with main_database.tracking_statements():
+        with main_database.scene_write_statements():
             assert timer.value < .005
             raise ValueError("original")
     assert timer.value == .005
@@ -236,14 +236,14 @@ def test_tracking_interval_restores_on_error_and_never_masks_the_writer(monkeypa
 
     monkeypatch.setattr(timer, "setswitchinterval", fail)
     with pytest.raises(ValueError, match="original"):
-        with main_database.tracking_statements():
+        with main_database.scene_write_statements():
             raise ValueError("original")
     assert main_database._INTERVAL_FAILURE_REPORTED
-    assert not main_database._TRACKING_INTERVAL_OWNER.locked()
+    assert not main_database._SCENE_WRITE_INTERVAL_OWNER.locked()
 
 
 @pytest.mark.parametrize("concurrent", [False, True])
-def test_tracking_interval_rechecks_ownership_after_transient_reset_failure(monkeypatch, concurrent):
+def test_scene_write_interval_rechecks_ownership_after_transient_reset_failure(monkeypatch, concurrent):
     timer = _Interval()
     monkeypatch.setattr(main_database, "sys", timer)
     monkeypatch.setattr(main_database, "_INTERVAL_FAILURE_REPORTED", False)
@@ -259,12 +259,80 @@ def test_tracking_interval_rechecks_ownership_after_transient_reset_failure(monk
 
     timer.setswitchinterval = fail_reset
     with pytest.raises(ValueError, match="original"):
-        with main_database.tracking_statements():
+        with main_database.scene_write_statements():
             assert timer.value < .005
             raise ValueError("original")
     assert main_database._INTERVAL_FAILURE_REPORTED
-    assert not main_database._TRACKING_INTERVAL_OWNER.locked()
+    assert not main_database._SCENE_WRITE_INTERVAL_OWNER.locked()
     assert timer.value == (.002 if concurrent else .005)
+
+
+@pytest.mark.parametrize("snapshot", ["", "first.webp"])
+def test_evidence_interval_only_covers_owned_projection(tmp_path, monkeypatch, snapshot):
+    store = EventStore(tmp_path)
+    timer = _Interval()
+    monkeypatch.setattr(main_database, "sys", timer)
+    connection = main_database.MainDatabaseConnection
+    authorize, close = connection._authorize, connection.__exit__
+    ingest = store._scene_ingest
+    callbacks, projections = [], []
+
+    def count(conn, *args):
+        if timer.value < .005:
+            callbacks.append(args[0])
+        return authorize(conn, *args)
+
+    def project(conn, *args, **kwargs):
+        assert conn.in_transaction and conn._writer_lock_held
+        assert timer.value < .005
+        projections.append(kwargs.get("recorded_refinement", False))
+        return ingest(conn, *args, **kwargs)
+
+    def finish(conn, *args):
+        assert timer.value == .005  # Restore before commit or rollback.
+        return close(conn, *args)
+
+    monkeypatch.setattr(connection, "_authorize", count)
+    monkeypatch.setattr(connection, "__exit__", finish)
+    monkeypatch.setattr(store, "_scene_ingest", project)
+    route = dict(route_origin_camera_id="yard", route_origin_event_id=42, detection_intent_id="visit")
+    event = store.add_event("gate", "motion", snapshot_path=snapshot, **route)
+    assert not store.add_event("gate", "motion", **route)["created"]
+    changes = dict(snapshot_path="later.webp", recording_path="", objects_json="[]")
+    assert store.refine_event_evidence(-1, **changes) is None
+    assert store.refine_event_evidence(event["id"], **changes)
+    assert projections == [False, True]
+    assert not callbacks
+    assert len(timer.changes) == 4 and timer.value == .005
+
+
+@pytest.mark.parametrize("refine", [False, True])
+def test_failed_evidence_projection_restores_interval_before_rollback(tmp_path, monkeypatch, refine):
+    store = EventStore(tmp_path)
+    if refine:
+        event = store.add_event("gate", "motion")
+    timer = _Interval()
+    monkeypatch.setattr(main_database, "sys", timer)
+    close = main_database.MainDatabaseConnection.__exit__
+
+    def check(conn, *args):
+        assert timer.value == .005
+        return close(conn, *args)
+
+    def fail(conn, *args, **kwargs):
+        assert timer.value < .005 and conn._writer_lock_held
+        raise ValueError("projection failed")
+
+    monkeypatch.setattr(main_database.MainDatabaseConnection, "__exit__", check)
+    monkeypatch.setattr(store, "_scene_ingest", fail)
+    with pytest.raises(ValueError, match="projection failed"):
+        if refine:
+            store.refine_event_evidence(event["id"], snapshot_path="new.webp", recording_path="", objects_json="[]")
+        else:
+            store.add_event("gate", "motion")
+    assert timer.value == .005
+    with store._connect() as conn:
+        assert [r[0] for r in conn.execute("select snapshot_path from events")] == ([""] if refine else [])
 
 
 def test_recorded_tracking_interval_excludes_read_ahead_and_commit(tmp_path, monkeypatch):

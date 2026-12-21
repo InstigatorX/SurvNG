@@ -24,7 +24,7 @@ from ..main_database import (
     mark_startup_recovered,
     stamp_startup_recovery,
     startup_recovery_pending,
-    tracking_statements,
+    scene_write_statements,
 )
 from ..media_storage import MediaStorageRegistry, path_presence
 from ..recording_ownership import recording_locks
@@ -1121,7 +1121,11 @@ class EventStore(
             if created and duplicate_route_admission is None:
                 if reason:
                     self._recordings.record_issue(conn, "event_id", int(event_id), offered_recording, reason)
-                self._admit_event_evidence(conn, int(event_id))
+                # Even without a snapshot the insert now owns the writer.
+                # A duplicate route can return without ever acquiring it.
+                conn.prepare_without_authorizer()
+                with scene_write_statements():
+                    self._admit_event_evidence(conn, int(event_id))
             revision_row = conn.execute(
                 "select evidence_revision, recording_path from events where id=?", (event_id,),
             ).fetchone()
@@ -1780,10 +1784,12 @@ class EventStore(
                     event_id,
                 ),
             )
-            updated = self._finish_evidence_commit(
-                conn, event_id, row, reason="evidence_refined", zone_alert_objects=replacement,
-                cover_satisfied=bool(portable_snapshot and not kept_cover and any(item.get("label") and item.get("frame_source") == "recorded_main" and item.get("snapshot_visible") is not False and item.get("incident_eligible") is not False for item in replacement)),
-            )
+            conn.prepare_without_authorizer()
+            with scene_write_statements():
+                updated = self._finish_evidence_commit(
+                    conn, event_id, row, reason="evidence_refined", zone_alert_objects=replacement,
+                    cover_satisfied=bool(portable_snapshot and not kept_cover and any(item.get("label") and item.get("frame_source") == "recorded_main" and item.get("snapshot_visible") is not False and item.get("incident_eligible") is not False for item in replacement)),
+                )
         if kept_cover:
             self._delete_snapshot_if_unreferenced(portable_snapshot)
             return {**dict(updated), "cover_kept": True} if updated is not None else None
@@ -3019,7 +3025,7 @@ class EventStore(
             # a Python callback for every column in each prepared statement.
             conn.prepare_without_authorizer()
             if isinstance(tracking.get("scene_analysis_job"), dict):
-                writing.enter_context(tracking_statements())
+                writing.enter_context(scene_write_statements())
             row = conn.execute(
                 "select * from events where id = ?",
                 (event_id,),

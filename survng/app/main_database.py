@@ -24,13 +24,13 @@ LOGGER = logging.getLogger(__name__)
 MAX_DATABASE_METRIC_DOMAINS = 16
 _DOMAIN_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
-# Many SQLite calls release CPython's interpreter lock. A tracking
-# save has dozens of them. Under load an unrelated Python thread can run
+# Many SQLite calls release CPython's interpreter lock. Projecting scene
+# evidence takes dozens of them. Under load another Python thread can run
 # for an entire timeslice each time, while every other writer is waiting.
 # The interval is interpreter-wide. Use it only for the statements of a
-# recorded save/repair, with a single owner and no change to custom settings.
-_TRACKING_INTERVAL_OWNER = threading.Lock()
-_TRACKING_INTERVAL_US = 100
+# scene write or repair, with one owner and no change to custom settings.
+_SCENE_WRITE_INTERVAL_OWNER = threading.Lock()
+_SCENE_WRITE_INTERVAL_US = 100
 _INTERVAL_FAILURE_REPORTED = False
 
 
@@ -38,20 +38,20 @@ def _interval_failure(error: Exception) -> None:
     global _INTERVAL_FAILURE_REPORTED
     if not _INTERVAL_FAILURE_REPORTED:
         _INTERVAL_FAILURE_REPORTED = True
-        LOGGER.warning("tracking thread interval unavailable (%s)", type(error).__name__)
+        LOGGER.warning("scene writer thread interval unavailable (%s)", type(error).__name__)
 
 
 @contextmanager
-def tracking_statements() -> Iterator[None]:
+def scene_write_statements() -> Iterator[None]:
     """Limit interpreter delays after writer acquisition and restore before commit."""
-    if sys.implementation.name != "cpython" or not _TRACKING_INTERVAL_OWNER.acquire(False):
+    if sys.implementation.name != "cpython" or not _SCENE_WRITE_INTERVAL_OWNER.acquire(False):
         yield
         return
     changed = False
     try:
         try:
             if getattr(sys, "_is_gil_enabled", lambda: True)() and sys.getswitchinterval() == 0.005:
-                sys.setswitchinterval(_TRACKING_INTERVAL_US / 1_000_000)
+                sys.setswitchinterval(_SCENE_WRITE_INTERVAL_US / 1_000_000)
                 changed = True
         except Exception as error:
             _interval_failure(error)
@@ -63,7 +63,7 @@ def tracking_statements() -> Iterator[None]:
             if changed:
                 for _ in range(2):
                     try:
-                        if round(sys.getswitchinterval() * 1_000_000) == _TRACKING_INTERVAL_US:
+                        if round(sys.getswitchinterval() * 1_000_000) == _SCENE_WRITE_INTERVAL_US:
                             sys.setswitchinterval(0.005)
                         break
                     except Exception as error:
@@ -71,7 +71,7 @@ def tracking_statements() -> Iterator[None]:
                         # at the shorter interval. Check ownership again.
                         _interval_failure(error)
         finally:
-            _TRACKING_INTERVAL_OWNER.release()
+            _SCENE_WRITE_INTERVAL_OWNER.release()
 
 
 # SQLite reports BEGIN for both a deferred snapshot and an immediate writer.
