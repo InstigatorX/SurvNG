@@ -239,46 +239,32 @@ class EventStoreSceneAcquisitionMixin:
         identifiers = list(dict.fromkeys(str(value) for value in sample_ids if value))
         if not identifiers:
             return []
-        placeholders = ",".join("?" for _ in identifiers)
-        samples = {
-            str(row["id"]): dict(row)
-            for row in conn.execute(
-                f"select * from acquired_samples where id in ({placeholders})",
-                identifiers,
-            )
-        }
-        for sample in samples.values():
-            sample["metadata"] = json.loads(sample.pop("metadata_json"))
-            sample["observations"] = []
-            sample["observation_ids"] = []
-        witnesses = {key: [] for key in samples}
-        for row in conn.execute(
-            f"select sample_id,payload_json from scene_activity_measurements "
-            f"where sample_id in ({placeholders}) order by sample_id,id",
-            identifiers,
-        ):
-            key = str(row["sample_id"])
-            if key in witnesses:
-                witnesses[key].append(json.loads(row["payload_json"]))
-        for key, values in witnesses.items():
-            if values:
-                samples[key]["metadata"]["activity_witnesses"] = values
-        for row in conn.execute(
-            "select a.sample_id,o.* from acquired_sample_observations a "
-            "join acquired_observations o on o.id=a.observation_id "
-            f"where a.sample_id in ({placeholders}) order by a.sample_id,o.captured_epoch,o.id",
-            identifiers,
-        ):
-            sample = samples.get(str(row["sample_id"]))
-            if sample is None:
-                continue
-            sample["observations"].append({
-                **json.loads(row["payload_json"]),
-                "id": row["id"],
-                "snapshot_path": row["snapshot_path"],
-                "recording_path": row["recording_path"],
-            })
-            sample["observation_ids"].append(row["id"])
+        # sqlite3 releases the interpreter lock for each column it converts.
+        # Transfer the bounded page once, preserving original JSON text, ID
+        # order, double precision times and the two independent child orders.
+        rows = conn.execute(
+            "select json_group_array(json_array(s.id,s.camera_id,printf('%!.26g',s.captured_epoch),"
+            "s.source,s.status,s.metadata_json,s.snapshot_path,s.recording_path,printf('%!.26g',s.created_at),"
+            "json((select json_group_array(payload_json) from ("
+            "select payload_json from scene_activity_measurements where sample_id=s.id order by id))),"
+            "json((select json_group_array(json_array(id,payload_json,snapshot_path,recording_path)) from ("
+            "select o.id,o.payload_json,o.snapshot_path,o.recording_path "
+            "from acquired_sample_observations a join acquired_observations o on o.id=a.observation_id "
+            "where a.sample_id=s.id order by o.captured_epoch,o.id))))) "
+            "from json_each(?) k cross join acquired_samples s on s.id=k.value", (_json(identifiers),),
+        ).fetchone()[0]
+        samples = {}
+        for key, camera, captured, source, status, metadata, snapshot, movie, created, witnesses, items in json.loads(rows):
+            details = json.loads(metadata)
+            if witnesses:
+                details["activity_witnesses"] = [json.loads(text) for text in witnesses]
+            samples[key] = {
+                "id": key, "camera_id": camera, "captured_epoch": float(captured), "source": source, "status": status,
+                "snapshot_path": snapshot, "recording_path": movie, "created_at": float(created), "metadata": details,
+                "observations": [{**json.loads(payload), "id": oid, "snapshot_path": image, "recording_path": path}
+                                 for oid, payload, image, path in items],
+                "observation_ids": [item[0] for item in items],
+            }
         return [samples[key] for key in identifiers if key in samples]
 
     def _samples_by_id(self, conn, sample_ids):

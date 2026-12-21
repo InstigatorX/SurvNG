@@ -1697,7 +1697,8 @@ def test_tracking_replay_keeps_new_policy_and_zone_evidence(tmp_path):
         assert not conn.execute("pragma foreign_key_check").fetchall()
 
 
-def test_replay_sees_recording_repaired_by_previous_sample(tmp_path):
+@pytest.mark.parametrize("empty_checkpoint", [False, True])
+def test_replay_sees_recording_repaired_by_previous_sample(tmp_path, empty_checkpoint):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     clip = tmp_path / "recordings" / ("20260105-000000.000000+0000-" + "b"*32 + "-000000001.mp4")
@@ -1715,8 +1716,17 @@ def test_replay_sees_recording_repaired_by_previous_sample(tmp_path):
     before = [store.scene_sample(frame["id"]) for frame in payload["scene_samples"]]
     assert before[0]["observation_ids"] == before[1]["observation_ids"]
     assert not before[0]["observations"][0]["recording_path"]
-    with store._recording_write("", payload) as conn:
+    objects = [{"status": "object_tracking", "object_tracking": payload}]
+    if empty_checkpoint:
+        # Opening and terminal saves can replay the event's earlier samples
+        # without carrying a single new tracker frame.
+        objects = [
+            {"status": "scene_observations", "samples": payload["scene_samples"],
+             "observations": payload["scene_observations"]},
+            {"status": "object_tracking", "object_tracking": {"scene_samples": [], "scene_observations": []}},
+        ]
+    with store._recording_write("", objects) as conn:
         conn.execute("begin immediate")
-        samples = store._acquire_event_samples(conn, event, [{"status": "object_tracking", "object_tracking": payload}])
+        samples = store._acquire_event_samples(conn, event, objects)
     assert len(samples) == 2
     assert [s["observations"][0]["recording_path"] for s in samples] == [clip.relative_to(tmp_path).as_posix()] * 2

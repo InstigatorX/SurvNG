@@ -60,10 +60,16 @@ def tracking_statements() -> Iterator[None]:
         try:
             # CPython reports whole microseconds as an inexact float. Leave
             # an interval selected concurrently by another owner untouched.
-            if changed and round(sys.getswitchinterval() * 1_000_000) == _TRACKING_INTERVAL_US:
-                sys.setswitchinterval(0.005)
-        except Exception as error:
-            _interval_failure(error)
+            if changed:
+                for _ in range(2):
+                    try:
+                        if round(sys.getswitchinterval() * 1_000_000) == _TRACKING_INTERVAL_US:
+                            sys.setswitchinterval(0.005)
+                        break
+                    except Exception as error:
+                        # A transient reset failure must not leave all threads
+                        # at the shorter interval. Check ownership again.
+                        _interval_failure(error)
         finally:
             _TRACKING_INTERVAL_OWNER.release()
 
@@ -777,7 +783,7 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
         phase can authorize a write. SQLite rechecks the page cache on the
         next transaction, and the caller repeats every check under the writer.
         """
-        with ExitStack() as stack:
+        with ExitStack() as disposal, ExitStack() as stack:
             try:
                 # Repeated index lookups evict each other at the 2 MiB default.
                 # Allocated on demand, released at the end of this one write.
@@ -793,6 +799,17 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
                 self.close()
                 raise
             yield self
+            # sqlite3 closes the statement cache one entry at a time, which
+            # can wait for the interpreter many times after a successful
+            # COMMIT. Finish the transaction under both locks. With no live
+            # reader, the connection can then be disposed after both locks
+            # have been released. Errors and retained cursors keep the usual
+            # rollback/close path inside the owner scope.
+            if self._writer_lock_held and not self._readers and self.close_on_exit:
+                self.commit()
+                if not self.in_transaction:
+                    disposal.callback(self.close)
+                    self.close_on_exit = False
 
     def prepare_without_authorizer(self) -> None:
         """Until this connection releases the writer, prepare statements without the authorizer.
