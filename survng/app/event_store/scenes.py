@@ -1237,6 +1237,11 @@ class EventStoreSceneMixin:
                 "create index if not exists scene_long_episode_camera "
                 f"on scene_episodes(camera_id,start_epoch) where {LONG_CONTEXT_EPISODE}",
             )
+            create_index_logged(
+                conn, "scene_incidents_active",
+                "create index if not exists scene_incidents_active "
+                "on scene_incidents(state) where state='active'",
+            )
             self._init_scene_tracking_schema(conn)
             self._init_scene_admission_schema(conn)
             columns = {r[1] for r in conn.execute("pragma table_info(scene_observations)")}
@@ -2492,7 +2497,9 @@ class EventStoreSceneMixin:
         )
 
     @timed_scene_phase("scene_project_ms", "scene_project_sql_ms")
-    def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True, retrospective=False, scene=None):
+    def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
+                       activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False,
+                       objects=None, evidence_notify=True, retrospective=False, scene=None, inserted=None):
         row = dict(row)
         at = _epoch(row["created_at"])
         event_id, camera_id = int(row["id"]), str(row["camera_id"])
@@ -2913,6 +2920,8 @@ class EventStoreSceneMixin:
         # Flush before any presentation decision, backfill or alert refresh.
         changed = self._scene_store_decisions(conn, pending_decisions, retrospective) or changed
         conn.count_phase_items("projected_new_count", len(stored))
+        if inserted is not None:
+            inserted.update(stored)
         self._store_projection_zones(conn, episode_id, facets, zones)
         # An untracked main sighting stored after tracking finished: the
         # episode is repaired again (no sooner than 10 s after the last try).

@@ -14,6 +14,7 @@ from .scenes import (
     CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, MAX_SCENE_EPISODE_SECONDS, SCENE_PROFILE_FIELDS,
     _display_confidence, _epoch, _json, _objects, timed_scene_phase,
 )
+from ..database_polling import polling_connection
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
 from ..scene_identity import analysis_observation_ids, observation_identity
 from ..scene_zone_admission import (
@@ -478,7 +479,8 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             # metadata. Match covers once and let only projection mutate the
             # originals. A later ingest or separate context gets its own set.
             scene = self._scene_candidates(row, objects)
-            samples.extend(self._acquire_event_samples(conn, row, fresh_context=fresh_context, scene=scene))
+            acquired = self._acquire_event_samples(conn, row, fresh_context=fresh_context, scene=scene)
+            samples.extend(acquired)
         created = sum(bool(s.get("created")) for s in samples)
         conn.count_phase_items("new_samples_count", created)
         conn.count_phase_items("existing_samples_count", len(samples) - created)
@@ -663,30 +665,39 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             if prior and prior["event_id"] != row["id"]:
                 raise ValueError("activity decision already has an event")
         previous_revision = conn.execute("select revision from scene_incidents where id=?", (membership["incident_id"],)).fetchone()[0] if membership else 0
+        inserted = set() if force_revision and tracking_episode and fresh_context else None
         incident_id = self._scene_project(
             conn, row, historical=historical, notify=False, activity=supported and activity,
             activity_epoch=decision.get("activity_epoch") if supported and activity else None,
-            force_revision=force_revision, defer_alerts=force_revision, scene=scene,
+            force_revision=force_revision, defer_alerts=force_revision, scene=scene, inserted=inserted,
             evidence_notify=notify, retrospective=retrospective,
         )
         alerts_pending = force_revision
         episode = conn.execute("select p.* from scene_episodes p join scene_event_membership m on m.episode_id=p.id where m.event_id=?", (row["id"],)).fetchone()
         conn.execute("insert into scene_event_establishment values(?,?) on conflict(event_id) do update set decision_id=excluded.decision_id", (row["id"], decision_id))
         priority_changed = False
+        checkpoint = tracking_episode == episode["id"]
+        # Acquisition already validated and linked these samples under this
+        # writer. A confirmed admission can still name other required samples.
+        linked = {s["id"] for s in acquired} if checkpoint else set()
+        remaining = list(retained)
         if supported:
-            self._admit_scene_activity(conn, decision_id=decision_id, event_id=row["id"], episode_id=episode["id"])
+            if checkpoint and prior and prior["episode_id"] == episode["id"]:
+                remaining = decision["sample_ids"] + remaining
+            else:
+                self._admit_scene_activity(conn, decision_id=decision_id, event_id=row["id"], episode_id=episode["id"])
             if not historical and activity and (prior is None or held is not None):
                 priority_changed = record_priority(conn, episode["id"], decision)
             if candidate:
                 conn.execute("insert into scene_candidate_admissions values(?,?,?,?)",
                              (candidate["id"],candidate["lease_generation"],decision_id,row["id"]))
                 conn.execute("update scene_candidate_jobs set decision_id=? where id=?", (decision_id,candidate["id"]))
-        self._link_scene_acquisitions(conn, sample_ids=retained, event_id=row["id"])
+        self._link_scene_acquisitions(
+            conn, sample_ids=[key for key in remaining if key not in linked], event_id=row["id"])
         # The complete bounded scene joins the episode, regardless of whether
         # these observations helped establish it or qualify for an alert.
         context_start = min(episode["start_epoch"], min(s["captured_epoch"] for s in samples))
         context_end = max(episode["end_epoch"], max(s["captured_epoch"] for s in samples))
-        checkpoint = tracking_episode == episode["id"]
         window = {"camera": row["camera_id"], "start": context_start, "end": context_end, "episode": episode["id"]}
         with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
             ids = self._unlinked_context_ids(conn, window, checkpoint)
@@ -705,8 +716,9 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         conn.count_phase_items("loaded_samples_count", len(fetched))
         if ids:
             if self._project_acquired_context(
-                conn, episode, row, context_samples, notify=notify,
-                retrospective=retrospective,
+                conn, episode, row, context_samples, notify=notify, retrospective=retrospective,
+                linked=set(sample_ids) if checkpoint else (),
+                inserted=inserted if checkpoint and not missing else None,
             ):
                 alerts_pending = False
         if checkpoint and len(ids) < 200:
@@ -845,6 +857,10 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
 
     def project_pending_scene_context(self) -> int:
         """Project one durable context page without monopolizing the DB lock."""
+        # A hint only. Another worker can take the page before the writer.
+        with polling_connection(self.db_path) as poll:
+            if poll.execute("select 1 from scene_context_projection_jobs limit 1").fetchone() is None:
+                return 0
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
             job = conn.execute(
@@ -893,14 +909,43 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 self._scene_changed(conn, episode["incident_id"], notify=bool(job["notify"]))
             return len(ids)
 
-    def _project_acquired_context(self, conn, episode, anchor, samples, *, notify=True, retrospective=False):
+    @staticmethod
+    def _context_already_projected(conn, episode_id, event_id, evidence, inserted):
+        """Prove the entire page is a replay of this checkpoint's fresh tracker frames.
+
+        Fresh acquisition has one copy of each source with no snapshot.
+        Its zones and explicit decisions were stored by the first projection.
+        Joins may since have moved a sighting or changed an alias. Match every
+        current binding and media link before omitting the ordered replay.
+        """
+        keys = {}
+        for item in evidence:
+            track = item.get("scene_track_key")
+            if (item["id"] not in inserted or item.get("snapshot_path")
+                    or not isinstance(track, str) or not track.startswith("tracking:")):
+                return False
+            keys[item["id"]] = f"{event_id}:{track}"
+        if len(keys) != len(evidence):
+            return False
+        matched = conn.execute(
+            "select count(*) from json_each(?) k cross join scene_observations o on o.id=k.key "
+            "cross join scene_track_aliases a on a.episode_id=o.episode_id "
+            "and a.track_key=o.track_key and a.object_id=o.object_id "
+            "where o.episode_id=? and o.event_id=? and o.source_observation_id=o.id "
+            "and o.object_index is null and o.track_key=k.value and (o.recording_path!='' or ?)",
+            (_json(keys), episode_id, event_id, not getattr(conn, "recording_verdicts", None)),
+        ).fetchone()[0]
+        return matched == len(evidence)
+
+    def _project_acquired_context(self, conn, episode, anchor, samples, *, notify=True, retrospective=False,
+                                  linked=(), inserted=None):
         # A context page may overlap an earlier pass. Only newly claimed
         # samples contribute evidence, in input order regardless of RETURNING.
         added = {row[0] for row in conn.execute(
             "insert or ignore into acquired_sample_episodes(sample_id,episode_id) "
             "select value,? from json_each(?) returning sample_id",
             (episode["id"], _json([s["id"] for s in samples])))}
-        self._link_scene_acquisitions(conn, sample_ids=sorted(added), event_id=anchor["id"])
+        self._link_scene_acquisitions(conn, sample_ids=sorted(added.difference(linked)), event_id=anchor["id"])
         evidence = []
         for sample in samples:
             if sample["id"] not in added:
@@ -913,7 +958,14 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 evidence.append({**observation, "captured_at_epoch": observation.get("captured_at_epoch",
                                  observation.get("frame_captured_at_epoch", sample["captured_epoch"])),
                                  "image": sample.get("metadata", {}).get("image")})
-        if evidence:
+        if evidence and inserted and self._context_already_projected(
+                conn, episode["id"], anchor["id"], evidence, inserted):
+            # The first pass deferred alerts. A changed outcome still advances
+            # the same non-notifying revision as the normal context projection.
+            conn.count_phase_items("projection_candidates_count", len(evidence))
+            if self._scene_refresh_alerts(conn, anchor["id"]):
+                self._scene_changed(conn, episode["incident_id"], notify=False)
+        elif evidence:
             self._scene_project(conn, anchor, activity=False, notify=False, target_episode_id=episode["id"],
                                 context_only=True, evidence_notify=notify, retrospective=retrospective,
                                 objects=[{"status": "scene_observations", "observations": evidence}])

@@ -25,6 +25,35 @@ from survng.app.event_store.scenes import (
 )
 
 
+def test_tracking_polls_do_not_scan_archived_incidents_or_jobs(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from survng.app.database_polling import database_polling_session, polling_connection
+
+    store = EventStore(tmp_path)
+    queries = []
+    with database_polling_session(), polling_connection(store.db_path) as reader:
+        reader.set_trace_callback(queries.append)
+        assert store.next_scene_analysis_delay_seconds("gate") is None
+    with store._connect() as writer:
+        writer.set_trace_callback(queries.append)
+        store._defer_lapsed_demand(writer, 1000.)
+    writer = store._connect()
+    writer.set_trace_callback(queries.append)
+    with patch.object(store, "_connect", return_value=writer):
+        store.settle_scene_incidents(1000.)
+
+    def plan(start):
+        query = next(sql for sql in queries if sql.lstrip().startswith(start))
+        return " ".join(_plan(store.db_path, query, ()))
+
+    blockers = plan("with blockers")
+    assert "scene_analysis_jobs_camera" in blockers and "scene_analysis_jobs_demand_running" in blockers
+    assert "SCAN scene_analysis_jobs" not in blockers and "SCAN job" not in blockers
+    assert "scene_analysis_jobs_demand_queued" in plan("update scene_analysis_jobs")
+    assert "scene_incidents_active" in plan("select i.id from scene_incidents")
+
+
 def test_tracking_and_repair_page_reads_use_index_probes(tmp_path: Path) -> None:
     from survng.app.event_store.scene_repair import REPAIR_PAGES_SQL
     from survng.app.event_store.store import TRACKING_PAGES_SQL

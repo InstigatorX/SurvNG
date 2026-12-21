@@ -1379,6 +1379,78 @@ def _tracking_frames(count, **extra):
     return {"state": "active", "scene_samples": samples, "scene_observations": observations}
 
 
+@pytest.mark.parametrize("demand", [False, True])
+@pytest.mark.parametrize("eligible", [False, True])
+def test_fresh_tracking_context_matches_full_projection(tmp_path, monkeypatch, demand, eligible):
+    import random
+    import uuid
+
+    # Compare both admission modes with a forced second projection. Freeze
+    # generated keys and clocks so notification revisions also compare exactly.
+    def run(path, replay):
+        rng = random.Random(77)
+        monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=rng.getrandbits(128)))
+        monkeypatch.setattr(time, "time", lambda: 1100.)
+        store = EventStore(path)
+        event = create_event(store, 1000)
+        store.enqueue_scene_tracking(event["id"], 1000, 1080)
+        job = store.claim_scene_tracking("gate", "worker", end_limit=1080)
+        lease = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+        with store._connect() as conn:
+            if demand:
+                conn.execute("update scene_analysis_jobs set admission='demand',request_end_epoch=1080")
+            conn.execute("delete from scene_notification_outbox")
+            conn.execute("delete from event_evidence_outbox")
+        if replay:
+            monkeypatch.setattr(store, "_context_already_projected", lambda *_: False)
+        project = Mock(wraps=store._scene_project)
+        monkeypatch.setattr(store, "_scene_project", project)
+        frames = _tracking_frames(6, zones=["gate"], alert_eligible=eligible)
+        store.update_object_tracking(event["id"], {**frames, "scene_analysis_job": lease})
+        assert sum(bool(c.kwargs.get("context_only")) for c in project.call_args_list) == int(replay)
+        assert bool(store.scene_pending_notifications()) == (not demand)
+        with store._connect() as conn:
+            return {table: [tuple(row) for row in conn.execute("select * from " + table)] for table in (
+                "scene_incidents", "scene_episodes", "scene_observations", "scene_observation_zones",
+                "scene_objects", "scene_track_aliases", "scene_alert_state", "scene_live_outcomes",
+                "scene_observation_decisions", "scene_retrospective_decisions", "scene_notification_outbox",
+                "event_evidence_outbox", "acquired_sample_events", "acquired_sample_episodes",
+            )}
+
+    assert run(tmp_path / "reuse", False) == run(tmp_path / "replay", True)
+
+
+@pytest.mark.parametrize("change", ["missing_alias", "late_frame"])
+def test_fresh_tracking_context_replays_changed_or_mixed_evidence(tmp_path, monkeypatch, change):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1080)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=1080)
+    lease = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+    track = f"{event['id']}:tracking:1:run:1"
+    if change == "missing_alias":
+        context = store._project_acquired_context
+
+        def invalidate(conn, *args, **kwargs):
+            assert conn.execute("delete from scene_track_aliases where track_key=?", (track,)).rowcount == 1
+            return context(conn, *args, **kwargs)
+
+        monkeypatch.setattr(store, "_project_acquired_context", invalidate)
+    else:
+        store.acquire_scene_sample(sample_id="late", camera_id="gate", captured_epoch=1000.5,
+                                   source="recorded_main", status="complete", observations=[person()])
+    project = Mock(wraps=store._scene_project)
+    monkeypatch.setattr(store, "_scene_project", project)
+    store.update_object_tracking(event["id"], {**_tracking_frames(6), "scene_analysis_job": lease})
+    assert any(c.kwargs.get("context_only") for c in project.call_args_list)
+    with store._connect() as conn:
+        assert conn.execute("select 1 from scene_track_aliases where track_key=?", (track,)).fetchone()
+        if change == "late_frame":
+            assert conn.execute("select 1 from acquired_sample_events where sample_id='late' and event_id=?",
+                                (event["id"],)).fetchone()
+            assert conn.execute("select 1 from scene_observations where captured_epoch=1000.5").fetchone()
+
+
 def test_checkpoint_reuses_only_confirmed_context_links_and_forgets_them_on_finish(tmp_path):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
