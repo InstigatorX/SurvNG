@@ -276,9 +276,16 @@ def test_recorded_tracking_interval_excludes_read_ahead_and_commit(tmp_path, mon
     prefetch = store._prefetch_tracking_pages
     valid = store._scene_tracking_lease_valid
     checks = []
+    commits = []
 
     def probe(conn, *args):
         assert timer.value == .005 and not conn.in_transaction
+
+        def trace(sql):
+            if sql.upper() == "COMMIT":
+                commits.append((timer.value, conn._writer_lock_held))
+
+        conn.set_trace_callback(trace)
         checks.append("prefetch")
         return prefetch(conn, *args)
 
@@ -300,6 +307,7 @@ def test_recorded_tracking_interval_excludes_read_ahead_and_commit(tmp_path, mon
     store.update_object_tracking(event["id"], {"scene_analysis_job": {"episode_id": "missing"}})
     store.update_object_tracking(event["id"], {"state": "active"})
     assert checks == ["prefetch", "recorded", "prefetch", "ordinary"]
+    assert commits == [(.005, True), (.005, True)]
     assert timer.value == .005
     with connect() as conn:
         assert conn.execute("select count(*) from events").fetchone()[0] == 1
