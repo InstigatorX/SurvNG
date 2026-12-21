@@ -84,6 +84,25 @@ select
     (select count(*) from decisions d cross join scene_retrospective_decisions x on x.decision_id=d.id)
 """
 
+# The retained event can also generate sample IDs during acquisition. Warm
+# their actual child rows, including observations omitted from the event JSON.
+# Cap the child lookups independently of the number of requested samples.
+TRACKING_CHILD_PAGES_SQL = """
+with samples as materialized (select value as id from json_each(:samples)),
+     linked as materialized (
+         select a.observation_id as id from samples s
+         cross join acquired_sample_observations a on a.sample_id=s.id limit 100
+     )
+select
+    (select count(x.status) from samples s cross join acquired_samples x on x.id=s.id),
+    (select count(o.payload_json) from linked l cross join acquired_observations o on o.id=l.id),
+    (select count(payload_json) from (
+        select m.payload_json from samples s
+        cross join scene_activity_measurements m on m.sample_id=s.id limit 100
+    )),
+    (select count(*) from json_each(:measurements) k cross join scene_activity_measurements x on x.id=k.value)
+"""
+
 # Limit the in-memory part of a retention report across concurrent callers.
 # The original SQL remains available for large or nonstandard archives.
 _SNAPSHOT_PLAN_SLOT = threading.Lock()
@@ -2820,6 +2839,7 @@ class EventStore(
         # Progress saves also replay evidence from the retained event.
         # Warm those indexes in the same bounded probe as the new frames.
         keys, observations, before = self._tracking_replay_keys(owner[0])
+        retained_keys = keys.copy()
         if not samples and not items:
             samples = self._prepare_tracking_context(conn, job.get("episode_id"))
             items = list(islice((obs for sample in samples for obs in sample["observations"]), 100))
@@ -2843,7 +2863,7 @@ class EventStore(
             conn.execute(TRACKING_PAGES_SQL, {
                 "samples": json.dumps(keys), "observations": json.dumps(observations), "decisions": json.dumps(decisions),
             }).fetchall()
-        return owner[0]["objects_json"], before, owner[0]
+        return owner[0]["objects_json"], before, owner[0], retained_keys
 
     def update_object_tracking(
         self,
@@ -2951,7 +2971,7 @@ class EventStore(
             nonlocal prepared
             prior = self._prefetch_tracking_pages(conn, event_id, saved_tracking)
             if prior is not None and isinstance(prior[0], str):
-                original, before, row = prior
+                original, before, row, retained_keys = prior
                 try:
                     edit = TrackingEventEdit.prepare(original, merge(original), before)
                     acquisition = self._prepare_tracking_acquisition(row, edit.after)
@@ -2961,12 +2981,15 @@ class EventStore(
                     # Run the normal validation on the current row below.
                     return
                 if acquisition.encoded:
-                    # Warm the random measurement keys as well as the sample index.
+                    retained = (r[0] for r in acquisition.requests
+                                if isinstance(r[0], str) and r[0] not in acquisition.frames)
                     ids = (r[0] for frame in acquisition.encoded.values() if frame for r in frame.measurements)
-                    keys = list(islice(ids, 100))
-                    if keys:
-                        conn.execute("select count(*) from json_each(?) k cross join scene_activity_measurements m "
-                                     "on m.id=k.value", (json.dumps(keys),)).fetchall()
+                    samples = list(dict.fromkeys([*retained_keys, *islice(retained, 100)]))[:100]
+                    measurements = list(islice(ids, 100))
+                    if samples or measurements:
+                        conn.execute(TRACKING_CHILD_PAGES_SQL, {
+                            "samples": json.dumps(samples), "measurements": json.dumps(measurements),
+                        }).fetchall()
 
         with self._recording_write("", [tracking, tracked_objects], prefetch=prefetch) as conn, ExitStack() as writing:
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)

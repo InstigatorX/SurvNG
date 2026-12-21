@@ -56,17 +56,22 @@ def test_tracking_polls_do_not_scan_archived_incidents_or_jobs(tmp_path: Path) -
 
 def test_tracking_and_repair_page_reads_use_index_probes(tmp_path: Path) -> None:
     from survng.app.event_store.scene_repair import REPAIR_PAGES_SQL
-    from survng.app.event_store.store import TRACKING_PAGES_SQL
+    from survng.app.event_store.store import TRACKING_CHILD_PAGES_SQL, TRACKING_PAGES_SQL
 
     store = EventStore(tmp_path)
     with store._connect() as conn:
         hints = dict.fromkeys(("samples", "observations", "decisions"), '["a","b"]')
         tracking = [r[3] for r in conn.execute("explain query plan " + TRACKING_PAGES_SQL, hints)]
+        hints["measurements"] = '["m"]'
+        children = [r[3] for r in conn.execute("explain query plan " + TRACKING_CHILD_PAGES_SQL, hints)]
         repair = [r[3] for r in conn.execute("explain query plan " + REPAIR_PAGES_SQL, ("[1,2]",))]
     # Earlier samples, observations and their decisions must touch the table
     # pages needed by replay, while retaining a keyed seek for each probe.
     assert sum("SEARCH x USING" in step for step in tracking) == 14, tracking
     assert sum("SEARCH x USING INDEX" in step for step in tracking) == 5, tracking
+    for table in ("o", "m"):
+        assert any(f"SEARCH {table} USING INDEX" in step for step in children), children
+    assert any("SEARCH a USING" in step for step in children), children
     for table in ("o", "d", "r"):
         assert any(f"SEARCH {table} USING" in step for step in repair), repair
 

@@ -337,19 +337,20 @@ class EventStoreSceneAcquisitionMixin:
                                      (*values, time.time())).rowcount
         return inserted
 
-    def _acquire_new_tracking_samples(self, conn, frames, camera_id, event_id, recording_path, prepared=None):
+    def _acquire_new_tracking_samples(self, conn, frames, camera_id, event_id, recording_path, prepared=None,
+                                      *, minimum=2):
         """Acquire fresh, independent frames together inside the event writer.
 
         Existing samples need replay and variant handling. Shared detections,
         snapshots and refused media need the ordinary per-observation path.
         Only write after checking every ID while holding the same writer.
         """
-        if len(frames) < 2 or not camera_id:
+        if len(frames) < minimum or not camera_id:
             return {}
         existing = {r[0] for r in conn.execute(
             "select id from acquired_samples where id in (select value from json_each(?))",
             (_json(list(frames)),))}
-        if len(frames) - len(existing) < 2:
+        if len(frames) - len(existing) < minimum:
             return {}
         with _acquisition_phase(conn, "media"):
             recording = self._observation_recording(recording_path)
