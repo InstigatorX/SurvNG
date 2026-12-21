@@ -193,6 +193,24 @@ def test_candidate_lease_expiring_while_waiting_for_writer_is_fenced(tmp_path, m
         assert replacement["lease_token"] > job["lease_token"]
 
 
+@pytest.mark.parametrize("before,after,valid", [(109, 109.9, True), (109, 110, False), (110, 109, False)])
+def test_admission_rechecks_lease_after_query(tmp_path, before, after, valid):
+    ledger = Ledger(tmp_path)
+    sample(ledger)
+    with patch("survng.app.event_store.scene_acquisition.time.time", return_value=100) as clock:
+        enqueue(ledger)
+        job = ledger.claim_scene_candidate("gate", lease_owner="worker", lease_seconds=10)
+        clock.return_value = before
+        with ledger._connect() as conn:
+            conn.set_trace_callback(lambda sql: setattr(clock, "return_value", after))
+            args = conn, job["id"], "worker", job["lease_token"]
+            if valid:
+                assert ledger.assert_scene_candidate_lease(*args)["id"] == job["id"]
+            else:
+                with pytest.raises(ValueError, match="expired"):
+                    ledger.assert_scene_candidate_lease(*args)
+
+
 def test_candidate_expiring_during_cleanup_is_not_claimed(tmp_path, monkeypatch):
     ledger = Ledger(tmp_path)
     sample(ledger)

@@ -57,6 +57,28 @@ def test_poll_connections_are_thread_scoped_and_standalone_reads_close(tmp_path)
         standalone.execute("select 1")
 
 
+def test_verification_reads_see_new_witnesses_during_an_older_poll(tmp_path):
+    store = EventStore(tmp_path)
+    request = dict(sample_id="frame", camera_id="gate", captured_epoch=100,
+                   source="recorded_main", status="complete", observations=[])
+    store.acquire_scene_sample(**request)
+    with database_polling_session(), polling_connection(store.db_path) as probe:
+        # An unfinished cursor pins an older WAL view even in autocommit mode.
+        rows = probe.execute("select id from acquired_samples union all select 'last'")
+        assert rows.fetchone()[0] == "frame" and not probe.in_transaction
+        with patch("survng.app.database_polling.sqlite3.connect", wraps=sqlite3.connect) as connect:
+            assert store.scene_sample("missing") is None
+            assert not store.scene_sample("frame")["metadata"].get("activity_witnesses")
+            updated = store.acquire_scene_sample(**request, metadata={"activity_witnesses": [{"delta": 4}]})
+            assert updated.pop("created") is False
+            assert updated["metadata"]["activity_witnesses"] == [{"delta": 4}]
+            assert store.scene_sample("frame") == updated
+            assert sum("mode=ro" in str(c.args[0]) for c in connect.call_args_list) == 1
+        assert rows.fetchall()[0][0] == "last"
+        with sqlite3.connect(store.db_path, timeout=.5) as check:
+            assert check.execute("pragma wal_checkpoint(truncate)").fetchone()[0] == 0
+
+
 def test_missing_poll_ledger_is_not_created(tmp_path):
     path = tmp_path / "missing.sqlite3"
     with pytest.raises(sqlite3.OperationalError):

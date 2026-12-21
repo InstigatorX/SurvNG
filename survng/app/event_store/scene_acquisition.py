@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 from ..database_polling import polling_connection
 from ..incident_utils import portable_media_path
-from ..main_database import MainDatabaseConnection, create_index_logged
+from ..main_database import MainDatabaseConnection, create_index_logged, scene_write_statements
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
 from ..scene_identity import observation_identity
 from ..schema_contracts import DECISION_TRIGGERS
@@ -292,7 +292,9 @@ class EventStoreSceneAcquisitionMixin:
                 for s in self._sample_payloads(conn, ids[start:start + 500])}
 
     def scene_sample(self, sample_id):
-        with self._connect() as conn:
+        # Reuse statements, but keep the post-acquisition read independent
+        # of any older snapshot still held by a queue probe on this thread.
+        with polling_connection(self.db_path, purpose="scene_sample") as conn:
             return self._sample_payload(conn, sample_id)
 
     _scene_sample = _sample_payload
@@ -486,6 +488,10 @@ class EventStoreSceneAcquisitionMixin:
             if isinstance(conn, MainDatabaseConnection):
                 conn.profile_phases(*ACQUISITION_PROFILE_FIELDS)
             conn.execute("begin immediate")
+            if isinstance(conn, MainDatabaseConnection) and kwargs.get("source") == "recorded_main":
+                conn.prepare_without_authorizer()
+                with scene_write_statements():
+                    return self._acquire_scene_sample(conn, prefetched=None, **kwargs)
             return self._acquire_scene_sample(conn, prefetched=None, **kwargs)
 
     def scene_acquired_observations(self, camera_id, start_epoch, end_epoch, *, limit=200, after_id=""):
@@ -669,7 +675,9 @@ class EventStoreSceneAcquisitionMixin:
         row=conn.execute("select * from scene_candidate_jobs where id=? and state='running' and lease_owner=? "
                          "and lease_token=? and lease_expires_at_epoch>?",
                          (candidate_id,lease_owner,lease_token,time.time())).fetchone()
-        if row is None:
+        # The owner and token are protected by the writer. The lease clock
+        # can still cross expiry while SQLite fetches the candidate.
+        if row is None or row["lease_expires_at_epoch"] <= time.time():
             raise ValueError("candidate verification lease expired or superseded")
         return dict(row)
 

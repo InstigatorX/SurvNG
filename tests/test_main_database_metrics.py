@@ -268,6 +268,33 @@ def test_scene_write_interval_rechecks_ownership_after_transient_reset_failure(m
     assert timer.value == (.002 if concurrent else .005)
 
 
+def test_recorded_sample_writer_scope_ends_before_commit_or_rollback(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    timer = _Interval()
+    monkeypatch.setattr(main_database, "sys", timer)
+    connection = main_database.MainDatabaseConnection
+    close, authorize = connection.__exit__, connection._authorize
+    callbacks = []
+
+    def count(conn, *args):
+        if timer.value < .005:
+            callbacks.append(args[0])
+        return authorize(conn, *args)
+
+    def finish(conn, *args):
+        assert timer.value == .005
+        return close(conn, *args)
+
+    monkeypatch.setattr(connection, "_authorize", count)
+    monkeypatch.setattr(connection, "__exit__", finish)
+    request = dict(camera_id="gate", captured_epoch=100, source="recorded_main", status="complete")
+    store.acquire_scene_sample(sample_id="first", observations=[], **request)
+    with pytest.raises(ValueError, match="label"):
+        store.acquire_scene_sample(sample_id="bad", observations=[{}], **request)
+    assert not callbacks and len(timer.changes) == 4 and timer.value == .005
+    assert store.scene_sample("first") and store.scene_sample("bad") is None
+
+
 @pytest.mark.parametrize("snapshot", ["", "first.webp"])
 def test_evidence_interval_only_covers_owned_projection(tmp_path, monkeypatch, snapshot):
     writer = TimedLock(threading.RLock())
