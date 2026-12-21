@@ -1277,6 +1277,23 @@ def test_snapshot_planning_reads_covering_index(tmp_path: Path, monkeypatch) -> 
     assert any(step.startswith("SCAN events USING COVERING INDEX") for step in plan), plan
 
 
+def test_large_snapshot_rollup_skips_the_discarded_projection(tmp_path, monkeypatch):
+    from survng.app.event_store import store as module
+
+    store = EventStore(tmp_path)
+    with store._connect() as db:
+        db.executemany("insert into scene_snapshot_assets values (?,?,?,?)",
+                       [(f"asset-{i}", "a", "1969", i) for i in range(6)])
+        db.execute("insert into events(camera_id,kind,snapshot_path,snapshot_size_bytes,created_at) "
+                   "values ('b','test','asset-1',20,'1971')")
+    expected = store.snapshot_retention_plan(0)
+    monkeypatch.setattr(module, "_SNAPSHOT_ASSET_THRESHOLD", 5)
+    assert store.snapshot_retention_plan(0) == expected
+    stages = store.snapshot_rollup_timing.snapshot()["last"]
+    assert "fallback_ms" in stages
+    assert "assets_ms" not in stages and "merge_ms" not in stages
+
+
 def test_snapshot_rollup_cost_and_winners(tmp_path: Path, monkeypatch) -> None:
     store = EventStore(tmp_path)
     old = "1969-01-01T00:00:00+00:00"
