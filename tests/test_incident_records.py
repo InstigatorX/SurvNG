@@ -417,3 +417,35 @@ def test_a_record_dates_from_first_sight(tmp_path):
     assert records.store.rows("select start_t from record_stretches")[0]["start_t"] == t0
     assert shadow.rows("select opened_t from shadow_stretches")[0]["opened_t"] == t0 + 2.5  # the decision, unchanged
     assert records.store.rows("select min(start_t) s from record_keep_spans")[0]["s"] == t0
+
+
+def test_a_rejoined_part_is_under_the_same_record_and_the_card_spans_both(tmp_path):
+    # A person moving around the room, out of view behind the counter for 35 s of looks.
+    from survng.app.shadow_run.model import Detection
+
+    t0 = 1_800_000_000.0
+    engine = ShadowEngine()
+    seq = iter(range(1, 10_000))
+
+    def walking(t):
+        x = 0.1 + 0.6 * abs(((t - t0) / 12.0) % 2 - 1)  # 0.1 of the frame a second: walking
+        return (Detection("person", 0.85, (x, 0.3, x + 0.1, 0.8), "Lounge"),)
+
+    engine.trigger("downstairs", t0)
+    for start, end, step, seen in ((0, 20, 1, True), (20, 55, 2, False), (55, 65, 1, True)):
+        t = t0 + start
+        while t < t0 + end:
+            engine.look(Look(camera="downstairs", t=t, seq=next(seq), detections=walking(t) if seen else ()))
+            t += step
+    engine.tick(t0 + 200)
+    shadow = ShadowStore(tmp_path)
+    shadow.write(engine.drain())
+    records = IncidentRecords(tmp_path, shadow_settings=ShadowSettings())
+    records.rebuild(shadow)
+    incidents = records.store.rows("select id, start_t, end_t from record_incidents")
+    parts = records.store.rows("select incident_id, start_t, end_t from record_stretches order by start_t")
+    assert len(incidents) == 1 and len(parts) == 2 and {p["incident_id"] for p in parts} == {incidents[0]["id"]}
+    body = _client(tmp_path, records).get("/api/incident-records/list", params={"time_zone": "UTC"}).json()
+    card = next(row for row in body["rows"] if row["type"] == "incident")
+    assert [c["camera"] for c in card["cameras"]] == ["downstairs"]  # the camera once
+    assert card["start_t"] == parts[0]["start_t"] and card["end_t"] == parts[1]["end_t"]  # spanning both parts
