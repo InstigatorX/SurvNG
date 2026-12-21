@@ -1917,6 +1917,71 @@ def test_recorded_projection_batches_established_tracks(tmp_path):
     assert sum("into scene_observations(" in sql for sql in calls) == 1
 
 
+@pytest.mark.parametrize("established", [False, True])
+def test_pending_context_batches_tracks_and_retries_atomically(tmp_path, monkeypatch, established):
+    import sys
+
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    def frame(at):
+        return [
+            dict(person(), captured_at_epoch=at, scene_track_key=f"tracking:1:run:{i}",
+                 frame_source="recorded_main", frame_timestamp_exact=True, recording_path="clip.mp4",
+                 box=dict(x1=x, x2=x+15, y1=10, y2=70))
+            for i, x in enumerate((35, 70))
+        ]
+
+    if established:
+        payload = _tracking_frames(1)
+        payload["scene_observations"] = frame(1000.125)
+        store.update_object_tracking(event["id"], payload)
+    for number in range(16):
+        at = 1000.375 + number / 4
+        store.acquire_scene_sample(
+            sample_id=f"late-{number}", camera_id="gate", captured_epoch=at,
+            source="recorded_main", status="complete", observations=frame(at),
+        )
+    with store._connect() as conn:
+        conn.execute(
+            "insert into scene_context_projection_jobs(episode_id,anchor_event_id,context_start,context_end,created_at) "
+            "select episode_id,event_id,1000.25,1005,0 from scene_event_membership where event_id=?",
+            (event["id"],),
+        )
+
+    project = store._project_acquired_context
+    interval = sys.getswitchinterval()
+
+    def fail_after_insert(*args, **kwargs):
+        project(*args, **kwargs)
+        raise RuntimeError("interrupted projection")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_project_acquired_context", fail_after_insert)
+        with pytest.raises(RuntimeError, match="interrupted projection"):
+            store.project_pending_scene_context()
+    assert sys.getswitchinterval() == interval
+    with store._connect() as conn:
+        assert not conn.execute("select 1 from acquired_sample_episodes where sample_id like 'late-%'").fetchone()
+        assert not conn.execute("select 1 from scene_observations where captured_epoch>=1000.25").fetchone()
+
+    statements = []
+    writer = store._connect()
+    writer.set_trace_callback(statements.append)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_connect", lambda: writer)
+        assert store.project_pending_scene_context() == 16
+    assert sys.getswitchinterval() == interval
+    assert store.project_pending_scene_context() == 0
+    with store._connect() as conn:
+        rows = conn.execute("select track_key,object_id,count(*) from scene_observations "
+                            "where track_key like '%:tracking:%' group by track_key,object_id").fetchall()
+        assert [r[2] for r in rows] == [17 if established else 16] * 2
+        assert len({r[0] for r in rows}) == len({r[1] for r in rows}) == 2
+        assert not conn.execute("pragma foreign_key_check").fetchall()
+    inserts = sum("into scene_observations(" in sql for sql in statements)
+    assert 0 < inserts <= (1 if established else 6)
+
+
 @pytest.mark.parametrize("count", [40, 408])
 def test_tracking_batches_projection_writes_without_marking_live_decisions(tmp_path, count):
     store = EventStore(tmp_path)
