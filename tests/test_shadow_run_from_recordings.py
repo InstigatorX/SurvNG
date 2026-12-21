@@ -248,3 +248,68 @@ def test_the_dry_run_plans_and_estimates_without_decoding(tmp_path, capsys):
     assert fr.main(["--config", str(config), "--database-dir", str(database), "--day", "2026-12-20",
                     "--from", "12:00", "--to", "13:00", "--dry-run"]) == 0
     assert json.loads(capsys.readouterr().out)["cameras"]["door"]["sweep_looks"] == 360
+
+
+# ------------------------------------------------ today: the open fragmented segment
+def _today_recordings(tmp_path, start):
+    """A closed, indexed segment before ``start`` and the segment being written from ``start``:
+    fragmented MP4 (1 s fragments), cut off mid-way as an open file is, not indexed."""
+    stamp = lambda t: datetime.fromtimestamp(t).astimezone().strftime("%Y%m%d-%H%M%S%z")  # noqa: E731
+    folder = tmp_path / "recordings" / "door" / "main" / datetime.fromtimestamp(start).strftime("%Y-%m-%d") / \
+        datetime.fromtimestamp(start).strftime("%H")
+    folder.mkdir(parents=True)
+    closed = folder / f"{stamp(start - 10)}.mp4"
+    opened = folder / f"{stamp(start)}.mp4"
+    for path in (closed, opened):
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=10", "-t", "10",
+                        "-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p",
+                        "-movflags", "frag_keyframe+empty_moov+default_base_moof", str(path)], check=True)
+    data = opened.read_bytes()
+    opened.write_bytes(data[: int(len(data) * 0.7)])  # still being written: the last fragment is incomplete
+    index = tmp_path / "recordings.sqlite3"
+    with closing(sqlite3.connect(index)) as conn:
+        conn.execute("create table recordings (path text, camera_id text, source text, start_epoch real, "
+                     "duration_seconds real, end_epoch real)")
+        conn.execute("insert into recordings values (?,?,?,?,?,?)", (str(closed), "door", "main", start - 10, 10.0, start))
+        conn.commit()
+    return index
+
+
+def test_today_reads_the_open_fragmented_segment_up_to_its_last_completed_fragment(tmp_path):
+    start = datetime.now().replace(minute=0, second=30, microsecond=0).timestamp()
+    index = _today_recordings(tmp_path, start)
+    now = start + 6.0
+    ends, notes = fr.camera_ends(["door"], {"door"}, start + 3600, now, index)
+    ready = fr.readable_until(now)
+    assert ends["door"] == ready == pytest.approx(now - 1.75)  # RECORDED_OPEN_SEGMENT_READY + TAIL, as today
+    assert "open fragmented segment" in notes["door"]
+    frames = fr.RecordingFrames(index, "ffmpeg", {}, fr.ReplaySettings(), open_until={"door": ready})
+    out = tmp_path / "today.jsonl"
+    settings = ShadowSettings(sweep_enabled=False)
+    fr.run_day(["door"], {"door": [fr.Input(start + 1.0, "trigger", "onvif:motion")]}, {"door": fr.CameraFacts()},
+               start - 5, start + 3600, settings, fr.ReplaySettings(), frames.frame_at, lambda image: [], lambda: True,
+               out, sleep=lambda s: None, clock=lambda: 0.0, log=lambda *a: None, ends=ends)
+    looks = [json.loads(line) for line in out.read_text().splitlines() if '"look"' in line]
+    ok = [look["t"] for look in looks if look["status"] == "ok"]
+    assert ok and max(ok) > start  # frames from the open segment
+    assert all(t <= ready for t in (look["t"] for look in looks))  # and not beyond its last completed fragment
+    assert len(ok) == 6  # 2 ring looks and the live looks at +0, +0.5, +1 and +3 s: +5 s is not readable yet
+
+
+def test_today_on_a_camera_without_fragmented_recording_stops_at_the_last_closed_segment(tmp_path, capsys):
+    start = datetime.now().replace(minute=0, second=30, microsecond=0).timestamp()
+    index = _today_recordings(tmp_path, start)
+    ends, notes = fr.camera_ends(["door"], set(), start + 3600, start + 6.0, index)
+    assert ends["door"] == start and "stops at the last closed segment" in notes["door"]
+    frames = fr.RecordingFrames(index, "ffmpeg", {}, fr.ReplaySettings())  # no open segment is read
+    assert frames.frame_at("door", start + 2.0) is None
+    assert frames.frame_at("door", start - 3.0) is not None
+    # The dry run says so.
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"cameras": [{"id": "door", "name": "Door", "stream_url": "rtsp://example.invalid/a"}]}))
+    (tmp_path / "db").mkdir()
+    today = datetime.now().date().isoformat()
+    assert fr.main(["--config", str(config), "--database-dir", str(tmp_path / "db"), "--recording-index", str(index),
+                    "--day", today, "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert "stops at the last closed segment" in plan["cameras"]["door"]["recording"]

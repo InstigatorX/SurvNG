@@ -24,6 +24,16 @@ planner, and takes each one from the recordings:
 It never writes to today's databases or the live shadow store: every
 database is opened read-only, recordings are only read.
 
+Today (``--to`` reaching the present): on a camera that records fragmented
+(``camera.recording_fragmented``) the open segment is read up to its last
+completed fragment, by today's readiness rule (now minus
+``RECORDED_OPEN_SEGMENT_READY_SECONDS`` and ``RECORDED_OPEN_SEGMENT_TAIL_SECONDS``
+from ``motion_pipeline.object_detection``); it never waits for the segment to
+close or be indexed. A camera that does not record fragmented stops at its
+last closed segment, and the dry run and the summary say so. This follows
+the new design's standing rule for every main-recording read while an
+incident can still be going.
+
 Fidelity limits: no motion signal (so no crop pass and no Movement), no
 change-driven sweeps on cameras with continuous analysis (heartbeat only),
 ring looks are the recorded frames 1-2 s before a trigger (not the live
@@ -183,6 +193,70 @@ def continuous_from_shadow(path: Path, cameras: Iterable[str]) -> set[str]:
     return result
 
 
+def open_segment(newest_indexed: Path, newest_start: float, now: float) -> tuple[Path, float] | None:
+    """The file being written after the newest indexed one, by name, as the recorder names them:
+    ``<camera>/<source>/<YYYY-MM-DD>/<HH>/<start>.mp4`` (this hour and the last)."""
+    from ..recording_process.index import RecordingIndexMixin
+
+    # The recorder's own name rule (recording_start_epoch uses no instance state).
+    names = RecordingIndexMixin.__new__(RecordingIndexMixin)
+    base = newest_indexed.parent.parent.parent
+    candidates: list[tuple[float, Path]] = []
+    for hours_back in (1, 0):
+        when = datetime.fromtimestamp(now - hours_back * 3600)
+        folder = base / when.strftime("%Y-%m-%d") / when.strftime("%H")
+        for path in (folder.glob("*.mp4") if folder.is_dir() else ()):
+            begin = names.recording_start_epoch(path)
+            if begin is not None and begin > newest_start and begin < now:
+                candidates.append((begin, path))
+    if not candidates:
+        return None
+    begin, path = max(candidates)
+    return path, begin
+
+
+def readable_until(now: float) -> float:
+    """Today's readiness rule for an open fragmented segment: its last completed fragment."""
+    from ..motion_pipeline.object_detection import (
+        RECORDED_OPEN_SEGMENT_READY_SECONDS,
+        RECORDED_OPEN_SEGMENT_TAIL_SECONDS,
+    )
+
+    return now - RECORDED_OPEN_SEGMENT_READY_SECONDS - RECORDED_OPEN_SEGMENT_TAIL_SECONDS
+
+
+def last_closed_end(index_path: Path, camera: str) -> float | None:
+    """Where a camera's closed, indexed recordings end (sub-stream first, as frames are read)."""
+    if not index_path.is_file():
+        return None
+    with closing(_ro(index_path)) as conn:
+        for source in ("live", "main"):
+            row = conn.execute("select max(end_epoch) from recordings where camera_id=? and source=?",
+                               (camera, source)).fetchone()
+            if row and row[0] is not None:
+                return float(row[0])
+    return None
+
+
+def camera_ends(cameras: list[str], fragmented: set[str], end: float, now: float,
+                index_path: Path) -> tuple[dict[str, float], dict[str, str]]:
+    """Per camera, where the day can be read to when it reaches the present, and why."""
+    ends: dict[str, float] = {}
+    notes: dict[str, str] = {}
+    ready = readable_until(now)
+    for camera in cameras:
+        if end <= ready - 3600.0:
+            ends[camera] = end  # a past day: all recordings are closed
+        elif camera in fragmented:
+            ends[camera] = min(end, ready)
+            notes[camera] = "reads the open fragmented segment up to its last completed fragment"
+        else:
+            closed = last_closed_end(index_path, camera)
+            ends[camera] = min(end, closed) if closed is not None else min(end, ready)
+            notes[camera] = "not recorded fragmented: stops at the last closed segment"
+    return ends, notes
+
+
 def widths_from_shadow(path: Path) -> dict[str, int]:
     """Each camera's live look width (its sub-stream), from the shadow run's latest daily report."""
     if not path.is_file():
@@ -208,8 +282,11 @@ class RecordingFrames:
     """
 
     def __init__(self, index_path: Path, ffmpeg: str, widths: dict[str, int], settings: ReplaySettings,
-                 hardware: str | None = None) -> None:
+                 hardware: str | None = None, open_until: dict[str, float] | None = None) -> None:
         self.index_path = index_path
+        # Fragmented cameras only: read the open segment up to this time (its
+        # last completed fragment, by today's readiness rule).
+        self.open_until = open_until or {}
         self.ffmpeg = ffmpeg
         self.widths = widths
         self.settings = settings
@@ -226,11 +303,35 @@ class RecordingFrames:
                     "select path, source, start_epoch, duration_seconds, end_epoch from recordings where camera_id=? "
                     "and source=? and start_epoch < ? and start_epoch > ? and end_epoch > ? order by start_epoch",
                     (camera, source, end, start - 3600.0, start))]
+                opened = self._open_row(conn, camera, source, start, end)
+                if opened is not None:
+                    rows.append(opened)
                 if rows:
                     return rows
             return []
         finally:
             conn.close()
+
+    def _open_row(self, conn: sqlite3.Connection, camera: str, source: str, start: float,
+                  end: float) -> dict[str, Any] | None:
+        """The segment still being written (never indexed while open), on a fragmented camera:
+        the newest file beside the newest indexed one, readable up to ``open_until``."""
+        until = self.open_until.get(camera)
+        if until is None or end <= start:
+            return None
+        newest = conn.execute(
+            "select path, start_epoch from recordings where camera_id=? and source=? order by start_epoch desc limit 1",
+            (camera, source)).fetchone()
+        if newest is None:
+            return None
+        found = open_segment(Path(newest["path"]), float(newest["start_epoch"]), until)
+        if found is None:
+            return None
+        path, begin = found
+        if begin >= end or until <= start:
+            return None
+        return {"path": str(path), "source": source, "start_epoch": begin, "duration_seconds": until - begin,
+                "end_epoch": until, "open": True}
 
     def _decode(self, camera: str, start: float, end: float) -> list[tuple[float, np.ndarray]]:
         from ..recording_frame_runs import FrameRunError, stream_frames
@@ -495,7 +596,8 @@ def _done(part: Path) -> bool:
 
 def run_day(cameras: list[str], inputs: dict[str, list[Input]], facts: dict[str, CameraFacts], start: float,
             end: float, settings: ShadowSettings, replay: ReplaySettings, frames, detect, admission, out: Path,
-            *, resume: bool = False, sleep=time.sleep, clock=time.monotonic, log=print) -> dict[str, Any]:
+            *, resume: bool = False, sleep=time.sleep, clock=time.monotonic, log=print,
+            ends: dict[str, float] | None = None) -> dict[str, Any]:
     """Every camera's day into ``out`` (via per-camera part files, so a stop loses no finished camera)."""
     parts_dir = out.with_name(out.name + ".parts")
     parts_dir.mkdir(parents=True, exist_ok=True)
@@ -514,7 +616,7 @@ def run_day(cameras: list[str], inputs: dict[str, list[Input]], facts: dict[str,
             sim = CameraReplay(camera, settings, replay, inputs.get(camera, []), facts[camera], frames, detect,
                                admission, emit, sleep=sleep, clock=clock)
             holder.append(sim)
-            sim.run(start, end)
+            sim.run(start, (ends or {}).get(camera, end))
             handle.write(f"{end:.3f}\t" + json.dumps({"type": DONE, "camera": camera, "looks": sim.looks},
                                                      separators=(",", ":")) + "\n")
         summary[camera] = {"looks": sim.looks, "paused_s": round(sim.paused_s, 1)}
@@ -602,9 +704,14 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             policy = None
         facts[camera] = CameraFacts(policy=policy, trusted=True, continuous=camera in continuous)
+    fragmented = {c for c in cameras if c in by_id and by_id[c].recording_fragmented}
+    ends, notes = camera_ends(cameras, fragmented, end, time.time(), args.recording_index)
     if args.dry_run:
-        print(json.dumps({"day": args.day.isoformat(), "triggers_from": source,
-                          **plan_estimate(inputs, facts, start, end, settings, replay)}, indent=1))
+        plan = plan_estimate(inputs, facts, start, end, settings, replay)
+        for camera, note in notes.items():
+            plan["cameras"][camera]["reads_to"] = datetime.fromtimestamp(ends[camera]).isoformat(timespec="seconds")
+            plan["cameras"][camera]["recording"] = note
+        print(json.dumps({"day": args.day.isoformat(), "triggers_from": source, **plan}, indent=1))
         return 0
     if args.out is None:
         parser.error("--out is required unless --dry-run")
@@ -618,16 +725,18 @@ def main(argv: list[str] | None = None) -> int:
         return [item for item in objects if isinstance(item, dict) and "box" in item]
 
     frames = RecordingFrames(args.recording_index, config.ffmpeg_path or "ffmpeg", widths_from_shadow(shadow_path),
-                             replay, hardware=config.hardware_acceleration if args.hw_decode else None)
+                             replay, hardware=config.hardware_acceleration if args.hw_decode else None,
+                             open_until={c: ends[c] for c in notes if c in fragmented})
     admission = (lambda: True) if args.no_live_check else live_admission(args.socket)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     try:
         result = run_day(cameras, inputs, facts, start, end, settings, replay, frames.frame_at, detect, admission,
-                         args.out, resume=args.resume)
+                         args.out, resume=args.resume, ends=ends)
     except ReplayPaused as stopped:
         print(f"stopped: {stopped}; finished cameras are kept, run again with --resume", file=sys.stderr)
         return 3
-    print(json.dumps({"triggers_from": source, **result, "decode_errors": frames.errors[:20]}, indent=1))
+    print(json.dumps({"triggers_from": source, **result, "recording": notes, "decode_errors": frames.errors[:20]},
+                     indent=1))
     return 0
 
 
