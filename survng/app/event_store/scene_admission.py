@@ -18,7 +18,7 @@ from .scenes import (
 )
 from ..database_polling import polling_connection
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
-from ..main_database import create_index_logged
+from ..main_database import create_index_logged, scene_write_statements
 from ..scene_identity import analysis_observation_ids, observation_identity
 from ..scene_zone_admission import (
     PARKED_DOUBLE_CHECK_WITHDRAWN,
@@ -1002,11 +1002,15 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 "select revision from scene_incidents where id=?", (episode["incident_id"],),
             ).fetchone()[0])
             if ids:
-                self._project_acquired_context(
-                    conn, episode, anchor,
-                    self._sample_payloads(conn, [row[0] for row in ids]),
-                    notify=bool(job["notify"]), retrospective=bool(job["retrospective"]),
-                )
+                # This worker owns the writer just like the foreground
+                # tracking pass. Restore scheduling before commit or rollback.
+                conn.prepare_without_authorizer()
+                with scene_write_statements():
+                    self._project_acquired_context(
+                        conn, episode, anchor,
+                        self._sample_payloads(conn, [row[0] for row in ids]),
+                        notify=bool(job["notify"]), retrospective=bool(job["retrospective"]),
+                    )
             if len(ids) < 200:
                 conn.execute(
                     "delete from scene_context_projection_jobs where episode_id=?",

@@ -2851,8 +2851,11 @@ class EventStoreSceneMixin:
         # shared-frame query only when no other pass could explain the box.
         # Check existing frames in one indexed pass, allowing for the same
         # timestamp tolerance (and padding) as the authoritative lookup.
+        # Retained context can also carry tracked sightings. Use the same
+        # shared-frame proof without treating context as tracking progress.
+        can_append = bool(tracking) or context_only
         exact = sorted({captured for captured, _, item in frames
-                        if tracking and item.get("frame_timestamp_exact")
+                        if can_append and item.get("frame_timestamp_exact")
                         and item.get("recording_path") and _tracked(scene_track_key(item))})
         occupied = {exact[r[0]] for r in conn.execute(
             "select distinct k.key from json_each(?) k cross join scene_observations o "
@@ -2880,7 +2883,7 @@ class EventStoreSceneMixin:
         # Load established tracks in one indexed pass so their first new
         # sightings can use the same append path as later frames. Never
         # cache misses. A join invalidates these entries along with replays.
-        if tracking:
+        if can_append:
             keys = {key for index, item in candidates if index is None
                     and _tracked(key := scene_track_key(item)) and key not in demoted
                     and sources.get(id(item)) not in owners}
@@ -2930,7 +2933,7 @@ class EventStoreSceneMixin:
             # Only fresh rows extending a known tracked alias use last_seen
             # without querying their peers. Flush before any other association,
             # including a replay or a possible shared frame in this batch.
-            append_only = (tracking and index is None and not item.get("snapshot_path")
+            append_only = (can_append and index is None and not item.get("snapshot_path")
                            and _tracked(association_key) and association_key in alias_subjects
                            and source_observation_id not in owners and observation_id not in stored
                            and not may_share_frame(item, captured))
