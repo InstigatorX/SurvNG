@@ -132,7 +132,11 @@ jobs:
             tests/test_media_exports.py \
             tests/test_export_storage_recovery.py \
             tests/test_main_database_metrics.py \
-            tests/test_main_database.py \
+            tests/test_main_database.py
+      - name: Run schema, search and retention regression tests
+        if: matrix.group == 'security'
+        run: |
+          scripts/run-tests.sh \
             tests/test_appearance_index.py \
             tests/test_schema_migrations.py \
             tests/test_schema_physical.py \
