@@ -514,11 +514,17 @@ class EventStoreSceneAcquisitionMixin:
         sample_ids = sorted(set(sample_ids))
         if not decision_id or not sample_ids or verdict not in {"pending","supported","unsupported","incomplete"}:
             raise ValueError("decision identity, source samples and valid verdict required")
-        samples = conn.execute("select camera_id from acquired_samples where id in (select value from json_each(?))", (_json(sample_ids),)).fetchall()
-        if len(samples) != len(sample_ids) or len({s[0] for s in samples}) != 1:
+        # Overlapping activity can carry thousands of earlier samples. Check
+        # them all under this writer without returning one Python row per ID.
+        encoded_ids = _json(sample_ids)
+        matched, camera, last_camera = conn.execute(
+            "select count(camera_id),min(camera_id collate binary),max(camera_id collate binary) "
+            "from acquired_samples where id in (select value from json_each(?))", (encoded_ids,),
+        ).fetchone()
+        if matched != len(sample_ids) or camera != last_camera:
             raise ValueError("decision samples must exist and belong to one camera")
         activity_epoch = _epoch(activity_epoch) if verdict == "supported" else None
-        values = (decision_id,samples[0][0],_json(sample_ids),verdict,activity_epoch,str(reason),str(policy_version),_json(evidence or {}))
+        values = (decision_id,camera,encoded_ids,verdict,activity_epoch,str(reason),str(policy_version),_json(evidence or {}))
         previous = conn.execute("select * from scene_activity_decisions where id=?",(decision_id,)).fetchone()
         if previous and tuple(previous)[:-1] != values:
             raise ValueError("activity decision identity collision")
