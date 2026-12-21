@@ -12,9 +12,11 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from contextlib import ExitStack
 
 from ..database_polling import polling_connection
 from ..incident_utils import display_confidence
+from ..main_database import tracking_statements
 from .scene_alert_policy import may_raise, notifying_subjects, visible_decision
 from .scene_association import FINISHED_TRACKING, RepairInput, Sighting, finalize_plan, recording_gap_ends, repair_proposals
 
@@ -105,6 +107,15 @@ REPAIR_GUARD_SQL = (
     "(select coverage_json from scene_episodes where id=:episode),"
     "(select coverage_gaps_json from scene_analysis_jobs where episode_id=:episode)"
 )
+# The repair will rebuild the affected events' alert entries. Read their
+# observation, policy and provenance pages together before taking either
+# lock. The actual rebuild still reads the guarded, post-move membership.
+REPAIR_PAGES_SQL = """
+    select sum(r.decision_id is not null)
+    from json_each(?) e cross join scene_observations o on o.event_id=e.value
+    cross join scene_observation_decisions d on d.observation_id=o.id
+    left join scene_retrospective_decisions r on r.decision_id=d.id
+"""
 # Resolve the entire round before marking any decision retrospective. Keep
 # the outcome as text so relabelled decisions still match the pin exactly.
 # Scan each requested event once, probing the set of requested tuples.
@@ -137,13 +148,16 @@ class _Snapshot:
         self.by_id = {sighting.id: sighting for sighting in data.sightings}
         self._visible = None
 
-    def visible(self, event_id):
-        """The event's sightings in this episode that the page shows (display confidence)."""
+    def prepare_visibility(self):
+        """Index the immutable snapshot before taking the event and writer locks."""
         if self._visible is None:
             self._visible = {}
             for sighting in self.data.sightings:
                 if display_confidence(sighting.payload):
                     self._visible.setdefault(self.data.events[sighting.id], set()).add(sighting.id)
+
+    def visible(self, event_id):
+        self.prepare_visibility()
         return self._visible.get(event_id, set())
 
 
@@ -249,6 +263,8 @@ class EventStoreSceneRepairMixin:
             return {"episode_id": episode_id, "result": "missing", "moved": 0}
         proposals = repair_proposals(snapshot.data)
         plan = finalize_plan(snapshot.data, proposals)
+        if plan.moves:
+            snapshot.prepare_visibility()
         computed = time.perf_counter()
         result = self._scene_repair_apply(snapshot, proposals, plan, time.time() if now is None else float(now),
                                           queued=queued)
@@ -308,9 +324,17 @@ class EventStoreSceneRepairMixin:
     def _scene_repair_apply(self, snapshot, proposals, plan, now, *, queued):
         counts = {}
         events = snapshot.data.events
-        with self._lock, self._connect() as conn:
+
+        def prefetch(conn):
+            if plan.moves:
+                affected = sorted({events[observation_id] for observation_id, _ in plan.moves})
+                conn.execute(REPAIR_PAGES_SQL, (json.dumps(affected),)).fetchall()
+
+        with self._connect().bulk_writer(self._lock, prefetch) as conn, ExitStack() as writing:
+            conn.profile_phases("alert_refresh_ms", "writer_cpu_ms")
             conn.execute("begin immediate")
             conn.prepare_without_authorizer()
+            writing.enter_context(tracking_statements())
             if queued and not _still_due(conn, snapshot.episode_id, now):
                 return {"episode_id": snapshot.episode_id, "result": "deferred", "moved": 0}
             current = self._scene_repair_digest(conn, snapshot.episode_id)

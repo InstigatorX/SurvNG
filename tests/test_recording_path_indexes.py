@@ -17,6 +17,58 @@ def test_protected_recording_path_indexes_exist(tmp_path: Path) -> None:
     assert "acquired_observation_recording" in indexes
 
 
+def test_protected_path_pages_keep_one_snapshot_across_a_concurrent_move(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    real = store._connect
+    paths = [f"{i:06d}.mp4" for i in range(2510)] + ['snow-☃-"\\\n.mp4', "z-last.mp4"]
+    with real() as writer:
+        writer.executemany("insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
+                           [(str(i), p) for i, p in enumerate(paths)])
+    reads = 0
+    returned = 0
+
+    def observe(sql):
+        nonlocal reads
+        if "FROM acquired_observations" not in sql:
+            return
+        reads += 1
+        if reads == 2:
+            # Move the last path behind the next page boundary. A fresh
+            # snapshot per page would lose both spellings from this plan.
+            with real() as writer:
+                writer.execute("update acquired_observations set recording_path='!moved.mp4' "
+                               "where recording_path='z-last.mp4'")
+
+    def measured():
+        conn = real()
+        conn.set_trace_callback(observe)
+        factory = conn.row_factory
+
+        def counted(cursor, fields):
+            nonlocal returned
+            returned += 1
+            return factory(cursor, fields)
+
+        conn.row_factory = counted
+        return conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_connect", measured)
+        assert store.protected_recording_paths() == {str(tmp_path / path) for path in paths}
+    assert 1 < reads < 10
+    assert returned < 10
+    assert store.protected_recording_paths() == {str(tmp_path / p) for p in paths[:-1] + ["!moved.mp4"]}
+
+
+def test_protected_path_pages_preserve_legacy_values_and_discard_partial_results(tmp_path):
+    store = EventStore(tmp_path)
+    paths = [f"a{i:04d}" for i in range(1200)] + ["z" * 3000, "z\x00two", b"legacy", "🎥.mp4"]
+    with store._connect() as db:
+        db.executemany("insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
+                       [(str(i), p) for i, p in enumerate(paths)])
+    assert store.protected_recording_paths() == {str(tmp_path / str(path)) for path in paths}
+
+
 def test_protected_paths_merge_the_three_covering_indexes(tmp_path: Path, monkeypatch) -> None:
     store = EventStore(tmp_path)
     store.add_event(

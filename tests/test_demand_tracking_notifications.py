@@ -70,6 +70,28 @@ def test_demand_tracking_retains_evidence_without_live_activity_or_notifications
         assert conn.execute("select 1 from scene_observations where captured_epoch=1020").fetchone()
 
 
+@pytest.mark.parametrize("demand", [True, False])
+def test_only_demand_reuses_the_existing_establishment(tmp_path, monkeypatch, demand):
+    from survng.app.event_store import scene_admission
+
+    store, event, identity = prepared(tmp_path, demand=demand)
+    before = snapshot(store)
+    assess = Mock(wraps=scene_admission.evaluate_scene_establishment)
+    monkeypatch.setattr(scene_admission, "evaluate_scene_establishment", assess)
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": {**identity, "admission": "automatic" if demand else "demand"},
+        "state": "active", "scene_cursor_epoch": 1020, "scene_observations": [person(1020)],
+    })
+    assert assess.called == (not demand)
+    assert bool(store.scene_pending_notifications()) == (not demand)
+    with store._connect() as conn:
+        assert conn.execute("select 1 from scene_observations where captured_epoch=1020").fetchone()
+    if demand:
+        after = snapshot(store)
+        assert after[0] == before[0] and after[2] == before[2]
+        assert after[1]["revision"] > before[1]["revision"]
+
+
 def test_payload_cannot_make_automatic_job_non_notifying(tmp_path):
     store, event, identity = prepared(tmp_path, demand=False)
     store.update_object_tracking(event["id"], {
@@ -97,6 +119,52 @@ def test_demand_checkpoint_second_projection_keeps_suppression_after_lease_relea
     assert store._scene_ingest.call_count == 2
     assert all(call.kwargs["notify"] is False and call.kwargs["activity"] is False
                for call in store._scene_ingest.call_args_list)
+    assert store.scene_pending_notifications() == []
+
+
+@pytest.mark.parametrize("edit", ["none", "replace", "late", "reassigned"])
+def test_opening_checkpoint_revalidates_prefetched_context(tmp_path, monkeypatch, edit):
+    store, event, identity = prepared(tmp_path)
+    for number in range(5):
+        at = 1001 + number * 0.25
+        store.acquire_scene_sample(sample_id=f"s{number}", camera_id="gate", captured_epoch=at,
+                                   source="recorded_main", status="complete", observations=[person(at)])
+    prefetch = store._prefetch_tracking_pages
+
+    def prepare(conn, event_id, tracking):
+        prefetch(conn, event_id, tracking)
+        assert not conn.in_transaction and not conn._writer_lock_held
+        assert [sample["id"] for sample in conn.tracking_context[1]] == [f"s{i}" for i in range(5)]
+        if edit == "late":
+            store.acquire_scene_sample(sample_id="late", camera_id="gate", captured_epoch=1001.5,
+                                       source="recorded_main", status="complete",
+                                       observations=[dict(person(1001.5), label="car")])
+        with store._lock, store._connect() as writer:
+            if edit == "replace":
+                writer.execute("update acquired_samples set metadata_json=? where id='s1'",
+                               (json.dumps({"image": {"width": 724}}),))
+            if edit == "reassigned":
+                writer.execute("update scene_analysis_jobs set lease_owner='replacement'")
+
+    monkeypatch.setattr(store, "_prefetch_tracking_pages", prepare)
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": identity, "state": "active", "scene_cursor_epoch": 1000,
+        "scene_samples": [], "scene_observations": [],
+    })
+    with store._connect() as conn:
+        grouped = conn.execute(
+            "select o.captured_epoch,o.object_id,json_extract(o.payload_json,'$.label'),"
+            "json_extract(o.payload_json,'$.image.width') from scene_observations o "
+            "where o.episode_id=? and o.captured_epoch>1000 order by o.captured_epoch", (identity["episode_id"],)
+        ).fetchall()
+        assert not conn.execute("pragma foreign_key_check").fetchall()
+    if edit == "reassigned":
+        assert not grouped
+    else:
+        people = [row for row in grouped if row[2] == "person"]
+        assert len(people) == 5 and len({row[1] for row in people}) == 1
+        assert people[1][3] == (724 if edit == "replace" else None)
+        assert sum(row[2] == "car" for row in grouped) == int(edit == "late")
     assert store.scene_pending_notifications() == []
 
 

@@ -560,6 +560,52 @@ def test_join_reads_enough_of_each_subject_to_match_a_full_comparison(tmp_path, 
         assert store._scene_join_subjects(conn, "a", "b") is (not verdict)
 
 
+@pytest.mark.parametrize("count", [256, 257])
+def test_join_compares_the_last_sighting_even_when_an_overlap_is_large(tmp_path, count):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(-300, "recorded:seed", 40)])
+    left = [sighting(i * .03125 + .0000003, subject="a", note=f"α\0{i}") for i in range(count)]
+    right = [sighting(i * .03125 + .0000003, x, subject="b", key="7:recorded:S")
+             for i, x in [(0, 10), (count - 1, 70)]]
+    with store._connect() as conn:
+        stored_subject(conn, event, left)
+        stored_subject(conn, event, right)
+        a, b = store._scene_join_sides(conn, "a", "b")
+        assert [(row.id, row.epoch, row.payload) for row in a] == [(row.id, row.epoch, row.payload) for row in left]
+        assert gate.join_verdict(a, b) == gate.SAME_INSTANT
+        assert not store._scene_join_subjects(conn, "a", "b")
+
+
+def test_continuation_batches_boxes_but_rechecks_ownership_and_gaps(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(-300, "recorded:seed", 40)])
+    with store._connect() as conn:
+        for i in range(12):
+            stored_subject(conn, event, [sighting(1, 70 if i else 10, subject=str(i), key=f"7:recorded:{i}")])
+        stored_subject(conn, event, [sighting(-80, subject="earlier")])
+        episode = conn.execute("select episode_id from scene_objects where id='0'").fetchone()[0]
+        reads = []
+        execute = conn.execute
+
+        def count(sql, *args):
+            if "payload_json" in sql:
+                reads.append(sql)
+            return execute(sql, *args)
+
+        conn.execute = count
+        boxes = {}
+
+        def judge(gaps=()):
+            return store._scene_continued_subject(conn, episode, observation(1.5), BASE + 1.5, activity=True,
+                                                  camera="gate", payloads=boxes, gaps=gaps, inferred=False)
+
+        assert judge() == "0"
+        assert len(reads) < 6
+        assert store._scene_join_subjects(conn, "earlier", "0")
+        assert judge() == "earlier"
+        assert judge([BASE + 1.25]) is None
+
+
 def test_join_compares_a_subject_on_two_cameras_camera_by_camera(tmp_path):
     store = EventStore(tmp_path)
     event = add(store, [observation(-300, "recorded:seed", 40)])

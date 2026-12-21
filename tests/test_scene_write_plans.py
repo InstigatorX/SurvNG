@@ -18,12 +18,86 @@ from survng.app.event_store.incident_priority import _supporting_subjects
 from survng.app.event_store.scene_acquisition import REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL
 from survng.app.event_store.scenes import (
     JOIN_SUBJECT_ALIASES_SQL,
-    EPISODE_UNTRUSTED_LIVE_SQL,
     JOIN_SUBJECT_EMBEDDINGS_SQL,
     JOIN_SUBJECT_SIGHTINGS_SQL,
     JOIN_SUBJECT_SPAN_SQL,
     SUBJECT_NOT_LIVE_SQL,
 )
+
+
+def test_tracking_polls_do_not_scan_archived_incidents_or_jobs(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from survng.app.database_polling import database_polling_session, polling_connection
+
+    store = EventStore(tmp_path)
+    queries = []
+    with database_polling_session(), polling_connection(store.db_path) as reader:
+        reader.set_trace_callback(queries.append)
+        assert store.next_scene_analysis_delay_seconds("gate") is None
+    with store._connect() as writer:
+        writer.set_trace_callback(queries.append)
+        store._defer_lapsed_demand(writer, 1000.)
+    writer = store._connect()
+    writer.set_trace_callback(queries.append)
+    with patch.object(store, "_connect", return_value=writer):
+        store.settle_scene_incidents(1000.)
+
+    def plan(start):
+        query = next(sql for sql in queries if sql.lstrip().startswith(start))
+        return " ".join(_plan(store.db_path, query, ()))
+
+    blockers = plan("with blockers")
+    assert "scene_analysis_jobs_camera" in blockers and "scene_analysis_jobs_demand_running" in blockers
+    assert "SCAN scene_analysis_jobs" not in blockers and "SCAN job" not in blockers
+    assert "scene_analysis_jobs_demand_queued" in plan("update scene_analysis_jobs")
+    assert "scene_incidents_active" in plan("select i.id from scene_incidents")
+
+
+def test_tracking_and_repair_page_reads_use_index_probes(tmp_path: Path) -> None:
+    from survng.app.event_store.scene_repair import REPAIR_PAGES_SQL
+    from survng.app.event_store.store import TRACKING_CHILD_PAGES_SQL, TRACKING_PAGES_SQL
+
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        hints = dict.fromkeys(("samples", "observations", "decisions"), '["a","b"]')
+        tracking = [r[3] for r in conn.execute("explain query plan " + TRACKING_PAGES_SQL, hints)]
+        hints["measurements"] = '["m"]'
+        children = [r[3] for r in conn.execute("explain query plan " + TRACKING_CHILD_PAGES_SQL, hints)]
+        repair = [r[3] for r in conn.execute("explain query plan " + REPAIR_PAGES_SQL, ("[1,2]",))]
+    # Earlier samples, observations and their decisions must touch the table
+    # pages needed by replay, while retaining a keyed seek for each probe.
+    assert sum("SEARCH x USING" in step for step in tracking) == 14, tracking
+    assert sum("SEARCH x USING INDEX" in step for step in tracking) == 5, tracking
+    for table in ("o", "m"):
+        assert any(f"SEARCH {table} USING INDEX" in step for step in children), children
+    assert any("SEARCH a USING" in step for step in children), children
+    for table in ("o", "d", "r"):
+        assert any(f"SEARCH {table} USING" in step for step in repair), repair
+
+
+def test_tracking_prefetch_uses_sample_index_even_with_skewed_statistics(tmp_path: Path) -> None:
+    from survng.app.event_store.store import TRACKING_CHILD_PAGES_SQL, TRACKING_PAGES_SQL
+
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.execute("insert into acquired_samples values('many','gate',0,'tracking','complete','{}','','',0)")
+        conn.execute(
+            "with recursive i(v) as (values(1) union all select v+1 from i where v<20000) "
+            "insert into scene_activity_measurements select cast(v as text),'many','{}',0 from i"
+        )
+        conn.execute("insert into acquired_observations select id,'gate',0,'{}','','' from scene_activity_measurements")
+        conn.execute("insert into acquired_sample_observations select 'many',id from acquired_observations")
+        conn.execute("analyze")
+        hints = {"samples": '["missing","many"]', "measurements": '["1"]', "observations": '[]', "decisions": '[]'}
+        plan = [r[3] for r in conn.execute("explain query plan " + TRACKING_CHILD_PAGES_SQL, hints)]
+        # An automatic covering index would read every measurement before
+        # applying the limit, even when the requested sample is absent.
+        assert any("SEARCH m USING INDEX scene_measurement_sample" in step for step in plan), plan
+        assert any("SEARCH a USING COVERING INDEX" in step for step in plan), plan
+        assert tuple(conn.execute(TRACKING_CHILD_PAGES_SQL, hints).fetchone()) == (1, 100, 100, 1)
+        # The first probe only needs to visit the index once for each key.
+        assert tuple(conn.execute(TRACKING_PAGES_SQL, hints).fetchone())[1:5] == (1, 0, 0, 1)
 
 
 def _plan(db_path: Path, sql: str, parameters: tuple = ("a", "b")) -> list[str]:
@@ -105,11 +179,19 @@ def test_subject_join_check_seeks_each_subject_by_time(tmp_path: Path) -> None:
                for step in _plan(store.db_path, JOIN_SUBJECT_SIGHTINGS_SQL, ("a", 1.0, 2.0)))
 
 
-def test_untrusted_live_lookup_reads_one_episode(tmp_path: Path) -> None:
-    """Asked once a projection: whether the continuation judge needs each sighting's trust flag."""
+def test_continuation_checks_trust_only_in_the_time_window(tmp_path: Path) -> None:
+    from survng.app.event_store.scenes import _continuation_rows
+
     store = EventStore(tmp_path)
-    steps = _plan(store.db_path, EPISODE_UNTRUSTED_LIVE_SQL, ("episode",))
-    assert steps and all(step.startswith("SEARCH ") and "(episode_id=?)" in step for step in steps), steps
+    with store._connect() as conn:
+        reads = []
+        conn.set_trace_callback(reads.append)
+        assert _continuation_rows(conn, "episode", 12, 34) == []
+        conn.set_trace_callback(None)
+    query, = reads
+    steps = _plan(store.db_path, query, ())
+    assert any("scene_observation_episode (episode_id=? AND captured_epoch>? AND captured_epoch<?)" in step
+               for step in steps), steps
 
 
 def test_live_only_subject_lookup_reads_one_subject(tmp_path: Path) -> None:

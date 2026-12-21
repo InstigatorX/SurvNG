@@ -8,11 +8,14 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..database_polling import polling_connection
 from ..incident_utils import display_confidence
 from .scene_association import FINISHED_TRACKING
+
+if TYPE_CHECKING:
+    from .scene_admission import TrackingAcquisition
 
 
 class EventSnapshotChangedError(RuntimeError):
@@ -25,6 +28,20 @@ def _objects(raw: str) -> list[dict[str, Any]]:
     except (ValueError, TypeError):
         return []
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+class TrackingEventEdit(NamedTuple):
+    """An event-local merge. Decisions, media and ownership still come from the writer."""
+
+    original: str
+    updated: str
+    before: list[dict[str, Any]]
+    after: list[dict[str, Any]]
+    acquisition: TrackingAcquisition | None = None
+
+    @classmethod
+    def prepare(cls, original: str, updated: str, before: list[dict[str, Any]]) -> TrackingEventEdit:
+        return cls(original, updated, before, _objects(updated))
 
 
 class EventStoreEvidenceMixin:
@@ -136,13 +153,20 @@ class EventStoreEvidenceMixin:
         self._evidence_outbox(conn, row, "cover_required", policy_version=1, deadline_epoch=now + 300)
 
     def _finish_evidence_commit(self, conn, event_id, before, *, reason, cover_satisfied=False,
-                                notify=True, activity=True, zone_alert_objects=None, retrospective=False):
+                                notify=True, activity=True, zone_alert_objects=None, retrospective=False,
+                                tracking_edit: TrackingEventEdit | None = None):
         """Finish a writer's transaction; bytes/annotations/revision advance together."""
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         if row is None:
             return None
-        before_objects = _objects(before["objects_json"])
-        after_objects = _objects(row["objects_json"])
+        prepared = None
+        if (tracking_edit is not None and tracking_edit.original == before["objects_json"]
+                and tracking_edit.updated == row["objects_json"]):
+            before_objects, after_objects = tracking_edit.before, tracking_edit.after
+            prepared = tracking_edit.acquisition
+        else:
+            before_objects = _objects(before["objects_json"])
+            after_objects = _objects(row["objects_json"])
         changed = (before["snapshot_path"] or "") != (row["snapshot_path"] or "") or (
             self._presentation_evidence(before_objects) != self._presentation_evidence(after_objects)
         )
@@ -151,15 +175,19 @@ class EventStoreEvidenceMixin:
             # Only a current persisted demand lease grants retrospective work
             # its non-alerting semantics. Capture it before checkpointing can
             # release that lease, and use it for both projection passes.
-            demand = self.is_demand_scene_tracking(tracking.get("scene_analysis_job"), conn=conn)
+            job = tracking.get("scene_analysis_job")
+            tracking_episode = job.get("episode_id") if isinstance(job, dict) else None
+            demand = self.is_demand_scene_tracking(job, conn=conn)
             notify = activity = not demand
             # Its alert decisions update the incident but never notify: the
             # viewer asked for analysis after the fact.
-            self._scene_ingest(conn, row, force_revision=True, objects=after_objects,
-                               notify=notify, activity=activity, retrospective=demand)
+            # Projection mutates candidate copies. Only this first ingest
+            # can consume the plan made from the exact before/after JSON.
+            self._scene_ingest(conn, row, force_revision=True, objects=after_objects, tracking_episode=tracking_episode,
+                               notify=notify, activity=activity, retrospective=demand, prepared=prepared)
             # An extended episode window can now contain acquired context.
             if self._checkpoint_scene_tracking(conn, event_id, tracking):
-                self._scene_ingest(conn, row, objects=after_objects,
+                self._scene_ingest(conn, row, objects=after_objects, tracking_episode=tracking_episode,
                                    notify=notify, activity=activity, retrospective=demand)
             # Tracking of this event finished: its episode's subjects are
             # repaired once no chunk of its analysis job is pending. A repeat
