@@ -299,6 +299,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Looks where a present kind was ignored because it did not move: "
         f"{int((r['ledger'].get('still_ignored') or {}).get('count') or 0)} (a detector error that sits still, or a "
         "subject standing still, no longer opens, joins or extends an incident; this measures how often that happened).",
+        f"- Stretches opened by a clearly seen, large person that had not moved yet: "
+        f"{int((r['ledger'].get('clear_person') or {}).get('count') or 0)}.",
         f"- Look windows where a weak opening was refused at a place that never had a strong detection: "
         f"{int((r['ledger'].get('weak_open_refused') or {}).get('count') or 0)} (a faint subject standing still "
         "opens nothing until seen clearly; this measures how often that happened).",
@@ -370,6 +372,7 @@ def summary(report: dict[str, Any] | None) -> dict[str, Any]:
         "weak_ignored": int((report["ledger"].get("weak_ignored") or {}).get("count") or 0),
         "weak_open_refused": int((report["ledger"].get("weak_open_refused") or {}).get("count") or 0),
         "still_ignored": int((report["ledger"].get("still_ignored") or {}).get("count") or 0),
+        "clear_person_openings": int((report["ledger"].get("clear_person") or {}).get("count") or 0),
         "sweeps": int((report.get("sweep") or {}).get("looks", 0)),
         "sweep_windows": int((report.get("sweep") or {}).get("windows", 0)),
         "sweep_stretches": int((report.get("sweep") or {}).get("stretches", 0)),

@@ -475,6 +475,25 @@ def test_kinds_ignored_as_not_moving_are_counted_for_the_report_and_snapshot(tmp
     assert status["ledger"]["still_ignored"]["count"] == 9 and status["today"]["still_ignored"] == 9
 
 
+def test_clear_person_openings_are_counted_for_the_report_and_snapshot(tmp_path):
+    runtime = ShadowRuntime(_manager(tmp_path, _Detector([])))
+    runtime.engine.counters["clear_person_opened"] += 2
+    runtime._flush()
+    runtime.engine.counters["clear_person_opened"] += 1
+    runtime._flush()
+    assert runtime.ledger.totals()["clear_person"]["count"] == 3
+    report = build_report(runtime.store, date.today(), ShadowSettings())
+    assert summary(report)["clear_person_openings"] == 3
+    assert "clearly seen, large person that had not moved yet: 3" in render_markdown(report)
+    service = Mock()
+    service.status.return_value = {"running": True, "ledger": {"clear_person": {"count": 3}},
+                                   "today": {"clear_person_openings": 3}}
+    config = AppConfig.model_validate({"shadow_run": {"enabled": True}})
+    status = build_runtime_status(config, SimpleNamespace(shadow_run=service), instance_id="one",
+                                  uptime_seconds=1.0, stopping=False)["shadow_run"]
+    assert status["ledger"]["clear_person"]["count"] == 3 and status["today"]["clear_person_openings"] == 3
+
+
 class _SequenceDetector(_Detector):
     """Returns the next answer on each call (the last one repeats)."""
 

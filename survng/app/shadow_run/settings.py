@@ -103,6 +103,15 @@ class ShadowSettings:
     # Boxes whose heights differ by more than this are different subjects,
     # never one subject moving.
     movement_size_ratio_max: float = 2.0
+    # A clearly seen, large person opens on the two-strong rule without the
+    # movement requirement (opening only; joining and extending still need
+    # movement): each of those looks has a person box at least this
+    # confident and at least this tall (fraction of the frame), at a place
+    # that first appeared in the current look window (not a spot that
+    # existed before it, so a seated person seen sweep after sweep does not
+    # reopen).
+    clear_person_confidence: float = 0.90
+    clear_person_min_height: float = 0.20
     stretch_max_s: float = 600.0
     follow_on_max_s: float = 1800.0
     # Looked-time credit: one counted look covers at most this much time.
