@@ -107,6 +107,50 @@ def test_decision_sample_references_follow_atomic_writes_and_deletes(tmp_path):
         assert conn.execute("select count(*) from scene_decision_samples").fetchone()[0] == 0
 
 
+def test_cumulative_decision_keeps_all_links_without_fetching_each_camera(tmp_path):
+    ledger = Ledger(tmp_path)
+    keys = [f"frame-{i:04}" for i in range(1680)]
+    converted = 0
+
+    def count_rows(cursor, values):
+        nonlocal converted
+        converted += 1
+        return sqlite3.Row(cursor, values)
+
+    with ledger._connect() as conn:
+        conn.executemany(
+            "insert into acquired_samples values(?,'gate',100,'tracking','complete','{}','','',0)",
+            ((key,) for key in keys),
+        )
+        conn.row_factory = count_rows
+        saved = ledger._record_scene_activity_decision(
+            conn, decision_id="d", sample_ids=[*reversed(keys), keys[0]], verdict="supported",
+            activity_epoch=100, reason="measured movement", policy_version="test-v1",
+        )
+        # The writer can validate the full history with a bounded result.
+        assert converted <= 3
+        assert saved["camera_id"] == "gate"
+        assert saved["sample_ids"] == keys
+        assert [r[0] for r in conn.execute(
+            "select sample_id from scene_decision_samples where decision_id='d' order by sample_id"
+        )] == keys
+    assert decision(ledger, samples=keys) == saved
+    with pytest.raises(ValueError, match="identity collision"):
+        decision(ledger, samples=keys[:-1])
+
+
+def test_decision_checks_missing_and_mixed_samples_even_on_replay(tmp_path):
+    ledger = Ledger(tmp_path)
+    sample(ledger, "a", observations=[])
+    sample(ledger, "b", observations=[])
+    decision(ledger, samples=["a", "b"])
+    with ledger._connect() as conn:
+        conn.execute("update acquired_samples set camera_id='Gate' where id='b'")
+    for keys in (["a", "b"], ["a", "missing"], ["missing"]):
+        with pytest.raises(ValueError, match="must exist and belong to one camera"):
+            decision(ledger, samples=keys)
+
+
 def test_supported_decision_admits_atomically_and_only_once(tmp_path):
     ledger=Ledger(tmp_path)
     sample(ledger)
