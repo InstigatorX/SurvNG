@@ -89,6 +89,9 @@ select
 _SNAPSHOT_PLAN_SLOT = threading.Lock()
 _SNAPSHOT_PLAN_BYTES = 160 * 1024 * 1024
 _SNAPSHOT_PLAN_KEYS = 300_000
+# Leave room for the event side of the merge and migration keys.
+_SNAPSHOT_ASSET_THRESHOLD = _SNAPSHOT_PLAN_KEYS // 2
+_SNAPSHOT_EVENT_THRESHOLD = _SNAPSHOT_PLAN_KEYS // 3
 
 
 @dataclass(slots=True)
@@ -193,6 +196,17 @@ def _snapshot_rollup(
                 if budget < 0 or len(checked) >= _SNAPSHOT_PLAN_KEYS:
                     return None
                 checked.add(path)
+            # Large histories can fit the packed pages but exhaust the same
+            # budget when expanding event winners. Start directly with the
+            # complete SQL plan instead of pinning two successive snapshots.
+            # A large asset-only archive can still merge cheaply. Both
+            # probes stop at the threshold and use covering indexes.
+            if (conn.execute("select 1 from scene_snapshot_assets limit 1 offset ?",
+                             (_SNAPSHOT_ASSET_THRESHOLD - 1,)).fetchone()
+                    and conn.execute("select 1 from (select distinct snapshot_path from events "
+                                     "where snapshot_path != '') limit 1 offset ?",
+                                     (_SNAPSHOT_EVENT_THRESHOLD - 1,)).fetchone()):
+                return None
             with timing.stage("events_ms"):
                 if not capture(event_pages, events=True):
                     return None
@@ -292,6 +306,18 @@ def _merge_snapshot_pages(
 # Normal references can be probed by exact absolute or storage-relative path.
 # Keep a sparse index of legacy spellings that require lexical normalization.
 _RECORDING_TABLES = ("events", "scene_observations", "acquired_observations")
+_RECORDING_PATH_PAGE = 1024
+
+
+def _recording_paths_sql(*, after: bool) -> str:
+    # Each branch uses its partial covering index, including at page boundaries.
+    suffix = " AND recording_path > :edge" if after else ""
+    return " UNION ".join(
+        f"SELECT recording_path FROM {table} WHERE recording_path != ''{suffix}"
+        for table in _RECORDING_TABLES
+    ) + " ORDER BY recording_path"
+
+
 _RECORDING_PROBE_PAGE = 500
 _RECORDING_MATCH = " OR ".join(
     f"EXISTS (SELECT 1 FROM {table} WHERE recording_path != '' AND recording_path = probe.path)"
@@ -658,18 +684,45 @@ class EventStore(
 
     def protected_recording_paths(self) -> set[str]:
         """Return continuous segments still referenced by incident history."""
-        # One WAL read snapshot is consistent without blocking event writers.
-        # Retention already releases this snapshot before selecting deletions.
-        # Merge the three ordered covering indexes instead of building a
-        # temporary B-tree of all distinct incident paths.
+        # A long reader pins the WAL. The next tracking writer then inherits
+        # the entire checkpoint. Transfer compact pages with one SQLite call
+        # per page and normalize paths only after releasing the snapshot.
+        pages: list[bytes] = []
+        rows = None
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT recording_path FROM events WHERE recording_path != '' "
-                "UNION SELECT recording_path FROM scene_observations WHERE recording_path != '' "
-                "UNION SELECT recording_path FROM acquired_observations WHERE recording_path != '' "
-                "ORDER BY recording_path"
-            ).fetchall()
-        return self._recording_keys((str(row[0] or "") for row in rows), *self._recording_roots())
+            conn.execute("BEGIN")
+            edge = None
+            while True:
+                query = _recording_paths_sql(after=edge is not None)
+                try:
+                    count, last, packed = conn.execute(
+                        "SELECT count(*), max(recording_path), group_concat(CASE "
+                        "WHEN typeof(recording_path)='text' AND length(cast(recording_path AS blob))<=1024 "
+                        "AND instr(recording_path,char(0))=0 THEN recording_path END, char(0)) "
+                        f"FROM ({query} LIMIT :size)",
+                        {"edge": edge, "size": _RECORDING_PATH_PAGE},
+                    ).fetchone()
+                except sqlite3.DataError as error:
+                    if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_TOOBIG:
+                        raise
+                    packed = None
+                else:
+                    if not count:
+                        break
+                if packed is None or packed.count("\x00") != count - 1:
+                    # A legacy, wide or binary key cannot be packed. Read all
+                    # original spellings again on this same snapshot.
+                    pages.clear()
+                    rows = conn.execute(_recording_paths_sql(after=False)).fetchall()
+                    break
+                # A single wide character need not widen the entire retained page.
+                pages.append(packed.encode("utf-8"))
+                if count < _RECORDING_PATH_PAGE:
+                    break
+                edge = last
+        paths = ((str(row[0] or "") for row in rows) if rows is not None
+                 else (path for page in pages for path in page.decode("utf-8").split("\x00")))
+        return self._recording_keys(paths, *self._recording_roots())
 
     def _recording_roots(self) -> tuple[str, str]:
         root = os.path.normpath(os.path.abspath(os.path.expanduser(str(self.storage_dir))))
