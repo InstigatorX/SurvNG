@@ -36,8 +36,8 @@ class TrackingEventEdit(NamedTuple):
     after: list[dict[str, Any]]
 
     @classmethod
-    def prepare(cls, original: str, updated: str) -> TrackingEventEdit:
-        return cls(original, updated, _objects(original), _objects(updated))
+    def prepare(cls, original: str, updated: str, before: list[dict[str, Any]]) -> TrackingEventEdit:
+        return cls(original, updated, before, _objects(updated))
 
 
 class EventStoreEvidenceMixin:

@@ -200,6 +200,41 @@ def test_refreshing_events_together_stores_what_refreshing_each_stored(tmp_path,
     assert not any(state.changed for state in store._scene_refresh_alerts_many(many, events).values())
 
 
+@pytest.mark.parametrize("seed", range(30))
+def test_join_merges_only_valid_summaries_and_matches_rebuilding(store, seed, monkeypatch):
+    from survng.app.event_store import scenes
+
+    with store._connect() as conn:
+        events, subjects, _ = fill(conn, seed)
+        store._scene_refresh_alerts_many(conn, events)
+        # A partial move before the join may have invalidated one event.
+        stale = events[-1] if seed % 2 else None
+        if stale is not None:
+            conn.execute("delete from scene_alert_state where event_id=?", (stale,))
+        retained, duplicate = subjects[:2]
+        conn.execute("savepoint before_join")
+        conn.execute("update scene_observations set object_id=? where object_id=?", (retained, duplicate))
+        expected_queue = [r[0] for r in conn.execute("select event_id from scene_alert_dirty_events order by event_id")]
+        expected = store._scene_refresh_alerts_many(conn, events)
+        tables = stored(conn)
+        conn.execute("rollback to before_join")
+        rebuilt = []
+        rebuild = scenes._rebuild_alert_entries
+
+        def record(db, keys):
+            rebuilt.extend(json.loads(keys))
+            rebuild(db, keys)
+
+        monkeypatch.setattr(scenes, "_rebuild_alert_entries", record)
+        scenes._join_subject_observations(conn, retained, duplicate)
+        assert [r[0] for r in conn.execute("select event_id from scene_alert_dirty_events order by event_id")] == expected_queue
+        actual = store._scene_refresh_alerts_many(conn, events)
+        assert rebuilt == ([] if stale is None else [stale])
+        assert actual == expected
+        assert stored(conn) == tables
+        conn.rollback()
+
+
 def test_cached_outcomes_survive_only_retrospective_additions(tmp_path):
     store = EventStore(tmp_path)
     with store._connect() as conn:

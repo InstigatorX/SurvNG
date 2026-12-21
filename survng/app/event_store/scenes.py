@@ -808,6 +808,61 @@ begin
 end"""
 
 
+def _join_subject_observations(conn, retained, duplicate):
+    """Move a whole subject and merge only already-valid alert summaries.
+
+    A split or partial move can expose a formerly suppressed outcome. A
+    whole-subject join cannot. Explicit policy wins if either side had it,
+    and the first and last sightings must be among the old endpoints.
+    The move trigger still queues each affected event for publication.
+    """
+    cached = conn.execute(
+        "select s.event_id,l.event_id,l.outcomes from scene_alert_state s "
+        "left join scene_live_outcomes l on l.event_id=s.event_id "
+        "where s.event_id in (select event_id from scene_observations where object_id=?)",
+        (duplicate,),
+    ).fetchall() if conn.in_transaction else []
+    conn.execute("update scene_observations set object_id=? where object_id=?", (retained, duplicate))
+    if not cached:
+        return
+    args = {"events": json.dumps([row[0] for row in cached]), "kept": retained, "moved": duplicate}
+    # Materialize before replacing the retained rows. The two subjects
+    # cannot share an observation ID, so the decision rowid tie has already
+    # been resolved within each side. Keep REAL timestamps inside SQLite.
+    conn.execute("""
+        insert or replace into scene_alert_entries
+        with endpoints as materialized (
+            select *,
+                row_number() over (partition by event_id,outcome
+                    order by explicit desc,first_epoch,first_index,first_observation) earliest,
+                row_number() over (partition by event_id,outcome
+                    order by explicit desc,last_epoch desc,last_index desc,last_observation desc) latest
+            from scene_alert_entries where event_id in (select value from json_each(:events))
+              and object_id in (:kept,:moved))
+        select f.event_id,:kept,f.outcome,f.explicit,
+               f.first_epoch,f.first_index,f.first_observation,f.first_decision,
+               l.last_epoch,l.last_index,l.last_observation,l.last_decision,l.payload_json
+        from endpoints f join endpoints l using(event_id,outcome)
+        where f.earliest=1 and l.latest=1""", args)
+    conn.execute("""
+        delete from scene_alert_entries as e where event_id in (select value from json_each(:events))
+        and object_id in (:kept,:moved) and (object_id=:moved or (explicit=0 and exists(
+            select 1 from scene_alert_entries x where x.event_id=e.event_id
+            and x.object_id=:kept and x.explicit=1)))""", args)
+    conn.execute("insert into scene_alert_state select value from json_each(:events)", args)
+    # Live outcomes are a set independent of the winning entries. In
+    # particular, a live legacy outcome can outlast a retrospective winner.
+    live = {}
+    for event_id, known, data in cached:
+        if known is not None:
+            live[event_id] = None if data is None else _json(list(dict.fromkeys(
+                (retained if subject == duplicate else subject, explicit, outcome)
+                for subject, explicit, outcome in json.loads(data))))
+    if live:
+        conn.execute("insert into scene_live_outcomes(event_id,outcomes) "
+                     "select cast(key as integer),value from json_each(?)", (json.dumps(live),))
+
+
 def _live_outcomes(conn, ids):
     """Find events containing retrospective decisions and their live outcomes."""
     cached = conn.execute(
@@ -1381,10 +1436,10 @@ class EventStoreSceneMixin:
         # sightings into one subject, and the key then gets its alias back.
         demoted=(conn.execute(JOIN_SUBJECT_DEMOTED_KEYS_SQL,(duplicate,)).fetchall()
                  if conn.execute("select 1 from scene_demoted_track_keys limit 1").fetchone() else [])
-        conn.execute("update scene_observations set object_id=? where object_id=?",(retained,duplicate))
+        _join_subject_observations(conn, retained, duplicate)
         conn.execute(JOIN_SUBJECT_ALIASES_SQL,(retained,duplicate))
-        columns={r[1] for r in conn.execute("pragma table_info(appearance_embeddings)")}
-        if "scene_object_id" in columns:
+        if conn.execute("select 1 from pragma_table_info('appearance_embeddings') "
+                        "where name='scene_object_id'").fetchone():
             conn.execute(JOIN_SUBJECT_EMBEDDINGS_SQL,(retained,duplicate))
         self._scene_unite_classifier_marks(conn,retained,duplicate)
         if demoted:

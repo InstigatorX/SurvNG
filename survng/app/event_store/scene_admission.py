@@ -180,8 +180,9 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
     def _tracking_replay_keys(row):
         """Index hints from the retained event, excluding the progress being replaced."""
         at = _epoch(row["created_at"])
+        objects = _objects(row["objects_json"])
         keys, observations = [], []
-        for item in _objects(row["objects_json"]):
+        for item in objects:
             if item.get("status") == "object_tracking":
                 continue
             if item.get("status") == "motion_qualification":
@@ -208,7 +209,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 except (TypeError, ValueError, OverflowError):
                     # The authoritative projection validates after the lease check.
                     continue
-        return keys, observations
+        return keys, observations, objects
 
     def _acquire_event_samples(self, conn, row, objects=None, *, fresh_context=None, scene=None):
         """Compatibility sources also acquire before incident projection."""

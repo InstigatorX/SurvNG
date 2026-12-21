@@ -66,7 +66,7 @@ def test_tracking_and_repair_page_reads_use_index_probes(tmp_path: Path) -> None
     # Earlier samples, observations and their decisions must touch the table
     # pages needed by replay, while retaining a keyed seek for each probe.
     assert sum("SEARCH x USING" in step for step in tracking) == 14, tracking
-    assert sum("SEARCH x USING INDEX" in step for step in tracking) == 4, tracking
+    assert sum("SEARCH x USING INDEX" in step for step in tracking) == 5, tracking
     for table in ("o", "d", "r"):
         assert any(f"SEARCH {table} USING" in step for step in repair), repair
 
