@@ -29,14 +29,15 @@ change-driven sweeps on cameras with continuous analysis (heartbeat only),
 ring looks are the recorded frames 1-2 s before a trigger (not the live
 ring), and where only the main stream is recorded its frames are downscaled.
 
-Run it on the Docker host (inside the SurvNG container, niced), e.g.::
+Run it on the Docker host, inside the SurvNG container as its service user
+(container paths from compose.yaml), e.g.::
 
-    docker exec -it survng nice -n 19 python -m survng.app.shadow_run.from_recordings \\
-        --config /app/config.json --database-dir /app/runtime/database \\
-        --recording-index /app/runtime/recording-index/recordings.sqlite3 \\
+    docker exec -it -u survng survng nice -n 19 python -m survng.app.shadow_run.from_recordings \\
+        --config /config/config.json --database-dir /data/database \\
+        --recording-index /data/recording-index/recordings.sqlite3 \\
         --day 2026-12-20 --dry-run
-    ... --day 2026-12-20 --out /app/runtime/replay/2026-12-20.jsonl
-    python -m survng.app.shadow_run.replay /app/runtime/replay/2026-12-20.jsonl --set close_quiet_s=45
+    ... --day 2026-12-20 --out /data/replay/2026-12-20.jsonl
+    python -m survng.app.shadow_run.replay /data/replay/2026-12-20.jsonl --set close_quiet_s=45
 """
 
 from __future__ import annotations
