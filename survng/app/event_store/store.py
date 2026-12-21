@@ -12,6 +12,7 @@ from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -2748,7 +2749,7 @@ class EventStore(
         """Read only hints from this batch. The writer validates the lease and every key again."""
         job = tracking.get("scene_analysis_job")
         samples = tracking.get("scene_samples")
-        if not isinstance(job, dict) or not isinstance(samples, list) or not samples:
+        if not isinstance(job, dict):
             return
         owner = conn.execute(
             "select camera_id from scene_analysis_jobs where episode_id=? and event_id=? "
@@ -2757,10 +2758,16 @@ class EventStore(
         ).fetchall()
         if not owner:
             return
+        self._prepare_explained_subjects(conn, job.get("episode_id"), event_id, tracking)
+        items = tracking.get("scene_observations")
+        if not samples and not items:
+            samples = self._prepare_tracking_context(conn, job.get("episode_id"))
+            items = list(islice((obs for sample in samples for obs in sample["observations"]), 100))
+        if not isinstance(samples, list) or not samples:
+            return
         # Bound speculative work even for crowded frames and older callers.
         keys = [s["id"] for s in samples[:100] if isinstance(s, dict) and isinstance(s.get("id"), str)]
         observations, decisions = [], []
-        items = tracking.get("scene_observations")
         for item in items[:100] if isinstance(items, list) else ():
             if not isinstance(item, dict) or not item.get("label") or "captured_at_epoch" not in item:
                 continue

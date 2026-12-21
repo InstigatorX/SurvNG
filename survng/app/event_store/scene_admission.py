@@ -6,6 +6,7 @@ Associating an object, changing a cover, and changing alert policy cannot.
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 
 from .incident_priority import IncidentPriorityEvidenceMixin, record_priority
@@ -640,22 +641,17 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         checkpoint = tracking_episode == episode["id"]
         window = {"camera": row["camera_id"], "start": context_start, "end": context_end, "episode": episode["id"]}
         with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
-            # The time index is contiguous. Probing the link index for every
-            # previous sample, in contrast, scattered thousands of random
-            # reads over the archive on each progress update.
-            known = ("and s.id not in (select value from json_each((select sample_ids "
-                     "from scene_tracking_context where episode_id=:episode)) where type='text') ") if checkpoint else ""
-            ids = conn.execute(
-                "select s.id from acquired_samples s where s.camera_id=:camera "
-                "and s.captured_epoch>=:start and s.captured_epoch<=:end "
-                + known +
-                "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=:episode) "
-                "order by s.captured_epoch,s.id limit 200", window,
-            ).fetchall()
-            missing = [key[0] for key in ids if key[0] not in fresh_context]
-            fetched = self._sample_payloads(conn, missing) if missing else []
+            ids = self._unlinked_context_ids(conn, window, checkpoint)
+            missing = [key for key in ids if key not in fresh_context]
+            fetched = []
+            if missing:
+                prepared = getattr(conn, "tracking_context", None)
+                if prepared is not None and prepared[0] == self._context_evidence(conn, missing):
+                    fetched = prepared[1]
+                else:
+                    fetched = self._sample_payloads(conn, missing)
             fresh_context.update((s["id"], s) for s in fetched)
-            context_samples = [fresh_context[key[0]] for key in ids if key[0] in fresh_context]
+            context_samples = [fresh_context[key] for key in ids if key in fresh_context]
         conn.count_phase_items("context_reads_count", len(fetched))
         conn.count_phase_items("context_reused_count", len(context_samples) - len(fetched))
         conn.count_phase_items("loaded_samples_count", len(fetched))
@@ -751,6 +747,53 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         self._scene_recalculate(conn, incident_id)
         self._scene_changed(conn, incident_id, notify=notify)
         return incident_id
+
+    @staticmethod
+    def _unlinked_context_ids(conn, window, checkpoint):
+        # The time index is contiguous. Probing the link index for every
+        # previous sample, in contrast, scattered thousands of random
+        # reads over the archive on each progress update.
+        known = ("and s.id not in (select value from json_each((select sample_ids "
+                 "from scene_tracking_context where episode_id=:episode)) where type='text') ") if checkpoint else ""
+        return json.loads(conn.execute(
+            "select json_group_array(id) from (select s.id from acquired_samples s where s.camera_id=:camera "
+            "and s.captured_epoch>=:start and s.captured_epoch<=:end "
+            + known +
+            "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=:episode) "
+            "order by s.captured_epoch,s.id limit 200)", window,
+        ).fetchall()[0][0])
+
+    @staticmethod
+    def _context_evidence(conn, ids):
+        # Projection uses observations and the sample image, never activity
+        # witnesses. Keep the source JSON and media paths for exact validation.
+        return conn.execute(
+            "select json_group_array(json_array(id,at,metadata_json,json(observations))) from ("
+            "select s.id,printf('%!.26g',s.captured_epoch) at,s.metadata_json,"
+            "(select json_group_array(json_array(id,payload_json,snapshot_path,recording_path)) "
+            "from (select o.id,o.payload_json,o.snapshot_path,o.recording_path "
+            "from acquired_sample_observations a join acquired_observations o on o.id=a.observation_id "
+            "where a.sample_id=s.id order by o.captured_epoch,o.id)) observations "
+            "from json_each(?) k cross join acquired_samples s on s.id=k.value order by k.key)",
+            (_json(ids),)).fetchall()[0][0]
+
+    def _prepare_tracking_context(self, conn, episode_id):
+        """An opening save can bring an extended episode's older evidence into view."""
+        episode = conn.execute("select camera_id camera,start_epoch start,end_epoch end,id episode "
+                               "from scene_episodes where id=?", (episode_id,)).fetchall()
+        if not episode:
+            return []
+        ids = self._unlinked_context_ids(conn, dict(episode[0]), True)
+        if not ids:
+            return []
+        encoded = self._context_evidence(conn, ids)
+        samples = [{
+            "id": key, "captured_epoch": float(at), "metadata": json.loads(metadata),
+            "observations": [{**json.loads(payload), "id": oid, "snapshot_path": snapshot, "recording_path": movie}
+                             for oid, payload, snapshot, movie in observations],
+        } for key, at, metadata, observations in json.loads(encoded)]
+        conn.tracking_context = encoded, samples
+        return samples
 
     def project_pending_scene_context(self) -> int:
         """Project one durable context page without monopolizing the DB lock."""
