@@ -82,6 +82,9 @@ TRACKING_PERSIST_MAX_INTERVAL_SECONDS = 15.0
 # A 48-sighting save still held the writer for nearly a second on
 # crowded recordings. Keep complete frames together at the smaller bound.
 RECORDED_CHECKPOINT_LIMIT = 24
+# Each sample and sighting also writes several ledger and index rows.
+# Bound their combined work without flushing sparse recordings any sooner.
+RECORDED_CHECKPOINT_ITEMS = 30
 # Small open-segment handoff gaps are expected; escalate only when large
 # or repeated, or when catch-up itself fails (exception path below).
 COVERAGE_GAP_WARNING_SECONDS = 10.0
@@ -1499,9 +1502,10 @@ class ObjectTrackingSession:
                 if self._scene_analysis_job:
                     # Flush at a frame boundary. Empty frames still have sample
                     # metadata, and a crowded frame must stay with its cursor.
-                    persist_due = persist_due or max(
-                        len(self._pending_scene_samples), len(self._pending_scene_observations),
-                    ) >= RECORDED_CHECKPOINT_LIMIT
+                    samples = len(self._pending_scene_samples)
+                    sightings = len(self._pending_scene_observations)
+                    persist_due = (persist_due or max(samples, sightings) >= RECORDED_CHECKPOINT_LIMIT
+                                   or samples + sightings >= RECORDED_CHECKPOINT_ITEMS)
                 else:
                     persist_due = persist_due or len(self._pending_scene_observations) >= 512
                 self._set_status(

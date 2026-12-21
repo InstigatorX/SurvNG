@@ -315,7 +315,8 @@ def _measured_tracking_payload(job, owner, *, analyzed_through):
     }
 
 
-def test_empty_checkpoint_warms_prior_evidence_but_projects_the_current_row(tmp_path, monkeypatch):
+@pytest.mark.parametrize("progress", [False, True])
+def test_checkpoint_warms_prior_evidence_but_projects_the_current_row(tmp_path, monkeypatch, progress):
     from survng.app.event_store.store import TRACKING_PAGES_SQL
     from survng.app.scene_identity import observation_identity
 
@@ -342,20 +343,24 @@ def test_empty_checkpoint_warms_prior_evidence_but_projects_the_current_row(tmp_
             return execute(sql, *args)
 
         conn.execute = observe
-        original_text = prefetch(conn, event_id, tracking)
-        assert original_text == event["objects_json"]
+        prior = prefetch(conn, event_id, tracking)
+        assert prior[0] == event["objects_json"]
         # A metadata-only change is possible without a new evidence revision.
         # The earlier read must never be used as the input to the write.
         objects[0]["observations"].append(changed)
         with store._connect() as other:
             other.execute("update events set objects_json=? where id=?", (json.dumps(objects), event_id))
-        return original_text
+        return prior
 
     monkeypatch.setattr(store, "_prefetch_tracking_pages", revise)
     payload = {"state": "active", "scene_samples": [], "scene_observations": [],
                "scene_analysis_job": {"episode_id": job["episode_id"], "lease_owner": "worker"}}
+    if progress:
+        payload.update(_tracking_frames(3))
     updated = store.update_object_tracking(event["id"], payload)
     page, = hints
+    if progress:
+        assert "frame-1" in json.loads(page["samples"])
     assert "earlier" in json.loads(page["samples"])
     assert observation_identity("gate", 1000, original) in json.loads(page["observations"])
     assert json.loads(updated["objects_json"])[0]["observations"][-1] == changed
@@ -709,7 +714,7 @@ def test_incremental_alert_decisions_match_a_full_recompute(tmp_path):
         assert incremental > 400
 
 
-@pytest.mark.parametrize("per_frame", [0, 2])
+@pytest.mark.parametrize("per_frame", [0, 1, 2])
 def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_frames(tmp_path, per_frame):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
@@ -739,6 +744,8 @@ def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_fram
         assert len(epochs) <= 24
         sightings = checkpoint["scene_observations"]
         assert len(sightings) <= 24
+        # Finish the triggering frame even when it crosses the combined limit.
+        assert len(epochs) + len(sightings) <= 30 + per_frame
         # A measurement can reference a previously saved witness frame.
         new = [at for at in epochs if at not in seen]
         assert [o["captured_at_epoch"] for o in sightings] == [at for at in new for _ in range(per_frame)]

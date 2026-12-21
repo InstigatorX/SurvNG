@@ -78,7 +78,7 @@ select
     (select count(*) from observations o cross join acquired_sample_observations x on x.observation_id=o.id),
     (select count(x.object_id) from observations o cross join scene_observations x on x.id=o.id),
     (select count(*) from observations o cross join scene_observations x on x.source_observation_id=o.id),
-    (select count(*) from observations o cross join scene_observation_zones x on x.observation_id=o.id),
+    (select count(x.displayable) from observations o cross join scene_observation_zones x on x.observation_id=o.id),
     (select count(x.id) from observations o cross join scene_observation_decisions x on x.observation_id=o.id),
     (select count(*) from decisions d cross join scene_observation_decisions x on x.id=d.id),
     (select count(*) from decisions d cross join scene_retrospective_decisions x on x.decision_id=d.id)
@@ -2748,7 +2748,7 @@ class EventStore(
             self._release_snapshot_claims([(portable, claimed_at)])
 
     def _prefetch_tracking_pages(self, conn, event_id, tracking):
-        """Warm the next batch and return the untrusted event text for a speculative merge."""
+        """Warm the next batch and return the untrusted event text and its decoded evidence."""
         job = tracking.get("scene_analysis_job")
         samples = tracking.get("scene_samples")
         if not isinstance(job, dict):
@@ -2763,12 +2763,10 @@ class EventStore(
             return
         self._prepare_explained_subjects(conn, job.get("episode_id"), event_id, tracking)
         items = tracking.get("scene_observations")
-        keys, observations = [], []
+        # Progress saves also replay evidence from the retained event.
+        # Warm those indexes in the same bounded probe as the new frames.
+        keys, observations, before = self._tracking_replay_keys(owner[0])
         if not samples and not items:
-            # Opening and finishing saves can encounter cold event data
-            # without new tracker frames. Avoid repeating these extra probes
-            # on each progress update.
-            keys, observations = self._tracking_replay_keys(owner[0])
             samples = self._prepare_tracking_context(conn, job.get("episode_id"))
             items = list(islice((obs for sample in samples for obs in sample["observations"]), 100))
         if isinstance(samples, list):
@@ -2791,7 +2789,7 @@ class EventStore(
             conn.execute(TRACKING_PAGES_SQL, {
                 "samples": json.dumps(keys), "observations": json.dumps(observations), "decisions": json.dumps(decisions),
             }).fetchall()
-        return owner[0]["objects_json"]
+        return owner[0]["objects_json"], before
 
     def update_object_tracking(
         self,
@@ -2897,10 +2895,11 @@ class EventStore(
 
         def prefetch(conn):
             nonlocal prepared
-            original = self._prefetch_tracking_pages(conn, event_id, saved_tracking)
-            if isinstance(original, str):
+            prior = self._prefetch_tracking_pages(conn, event_id, saved_tracking)
+            if prior is not None and isinstance(prior[0], str):
+                original, before = prior
                 try:
-                    prepared = TrackingEventEdit.prepare(original, merge(original))
+                    prepared = TrackingEventEdit.prepare(original, merge(original), before)
                 except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
                     # An obsolete event or lease must not reject this request.
                     # Run the normal validation on the current row below.
