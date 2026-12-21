@@ -169,6 +169,10 @@ class Stretch:
     trigger_source: str = ""
     open_rule: str = ""
     opening_looks: list[list[float]] = field(default_factory=list)
+    # For display only: when the kind that opened it was first seen at or
+    # above floor_confidence in the opening window (ring looks included).
+    # Rules, sounds and grouping use opened_t and presence times, never this.
+    seen_t: float | None = None
 
     def fact_line(self) -> str:
         parts = []
@@ -237,6 +241,7 @@ class Stretch:
             "trigger_source": self.trigger_source,
             "open_rule": self.open_rule,
             "opening_looks": [list(item) for item in self.opening_looks],
+            "seen_t": self.seen_t if self.seen_t is not None else self.opened_t,
         }
 
 
@@ -597,6 +602,7 @@ class ShadowEngine:
                 cam.anchors.setdefault(kind, []), this_kind.boxes if this_kind else [], look.t,
                 min_heights=s.movement_min_heights, forget_s=s.movement_recent_s,
                 size_ratio_max=s.movement_size_ratio_max,
+                min_size_change=s.movement_min_size_change,
             )
             if moved:
                 summary.moved.add(kind)
@@ -651,6 +657,7 @@ class ShadowEngine:
                 summary.active = set(opening)
                 self._open_pictures(cam, stretch, summary, opening)
                 self._observe(cam, stretch, summary, look, force=opening)
+                self._note_seen(stretch, opening)
             else:
                 self._role = "window"
         elif stretch.movement:
@@ -664,6 +671,7 @@ class ShadowEngine:
                 if chooser is not None:
                     self.records.extend(chooser.promote(summary))
                 self._observe(cam, stretch, summary, look, force=opening)
+                self._note_seen(stretch, opening)
             else:
                 stretch.looks += 1
                 self._role = "watch"
@@ -752,6 +760,13 @@ class ShadowEngine:
             return clear
         return []
 
+    def _note_seen(self, stretch: Stretch, opening: Iterable[str]) -> None:
+        """First sight of the opening kinds (display only), written with the stretch at once."""
+        firsts = [stretch.kinds[kind].first_t for kind in opening if kind in stretch.kinds]
+        stretch.seen_t = min([*firsts, stretch.opened_t]) if firsts else stretch.opened_t
+        if stretch.recorded and stretch.closed_t is None:
+            self._emit("stretch", **stretch.to_record())
+
     def _moved_among(self, looks: list[LookSummary], kind: str) -> bool:
         """Did this kind's boxes move at least movement_min_heights across these looks?"""
         s = self.settings
@@ -762,7 +777,8 @@ class ShadowEngine:
             if kl is None:
                 continue
             moved = track_anchors(anchors, kl.boxes, look.t, min_heights=s.movement_min_heights,
-                                  forget_s=s.movement_recent_s, size_ratio_max=s.movement_size_ratio_max) or moved
+                                  forget_s=s.movement_recent_s, size_ratio_max=s.movement_size_ratio_max,
+                                  min_size_change=s.movement_min_size_change) or moved
         return moved
 
     def _weak_rule(self, cam: CameraState, kind: str, *, open_only: bool) -> tuple[str, list[LookSummary]] | None:
