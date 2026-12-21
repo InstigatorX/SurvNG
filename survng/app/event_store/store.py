@@ -708,12 +708,13 @@ class EventStore(
     @contextmanager
     def _recording_write(
         self, path: str, objects: Any, *, prefetch: Callable[[MainDatabaseConnection], None] | None = None,
+        defer_close: bool = False,
     ) -> Iterator[MainDatabaseConnection]:
         # Reserve before the probe, and keep ownership through SQLite commit
         # or rollback. Never take the event mutex while waiting for storage.
         with self._recordings.reserve(self._snapshot_gate(), path, objects) as verdicts:
             with ExitStack() as scope:
-                if prefetch is None:
+                if prefetch is None and not defer_close:
                     scope.enter_context(self._lock)
                     conn = scope.enter_context(self._connect())
                 else:
@@ -983,7 +984,7 @@ class EventStore(
         duplicate_route_admission: dict[str, Any] | None = None
         created = False
         canonical_detection_intent_id = str(detection_intent_id or "")
-        with self._recording_write(recording_path, objects_json) as conn:
+        with self._recording_write(recording_path, objects_json, defer_close=True) as conn, ExitStack() as writing:
             offered_recording = recording_path
             reason = self._recordings.reason(conn, offered_recording)
             if reason:
@@ -991,6 +992,7 @@ class EventStore(
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             if snapshot_path:
                 conn.execute("begin immediate")
+                conn.prepare_without_authorizer()
                 if self._snapshot_deletion_claimed(conn, snapshot_path):
                     snapshot_path = ""
                     snapshot_size_bytes = 0
@@ -1032,6 +1034,12 @@ class EventStore(
                         "route_admission_created": False,
                     }
             if duplicate_route_admission is None:
+                # A duplicate route without a snapshot can stay read-only.
+                # Otherwise own the writer before preparing the event insert.
+                if not conn.in_transaction:
+                    conn.execute("begin immediate")
+                    conn.prepare_without_authorizer()
+                writing.enter_context(scene_write_statements())
                 cursor = conn.execute(
                     """
                     insert or ignore into events (
@@ -1121,11 +1129,7 @@ class EventStore(
             if created and duplicate_route_admission is None:
                 if reason:
                     self._recordings.record_issue(conn, "event_id", int(event_id), offered_recording, reason)
-                # Even without a snapshot the insert now owns the writer.
-                # A duplicate route can return without ever acquiring it.
-                conn.prepare_without_authorizer()
-                with scene_write_statements():
-                    self._admit_event_evidence(conn, int(event_id))
+                self._admit_event_evidence(conn, int(event_id))
             revision_row = conn.execute(
                 "select evidence_revision, recording_path from events where id=?", (event_id,),
             ).fetchone()
@@ -1718,9 +1722,10 @@ class EventStore(
         portable_recording = self._portable_recording(recording_path)
         replaced_snapshot = ""
         kept_cover = False
-        with self._recording_write(portable_recording, replacement) as conn:
+        with self._recording_write(portable_recording, replacement, defer_close=True) as conn, ExitStack() as writing:
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
             conn.execute("begin immediate")
+            conn.prepare_without_authorizer()
             if portable_snapshot:
                 if self._snapshot_deletion_claimed(conn, portable_snapshot):
                     return None
@@ -1766,6 +1771,7 @@ class EventStore(
                 )
             ] if isinstance(existing, list) else []
             merged_json = json.dumps([*replacement, *preserved], separators=(",", ":"))
+            writing.enter_context(scene_write_statements())
             reason = self._recordings.reason(conn, portable_recording)
             self._recordings.record_issue(conn, "event_id", event_id, portable_recording, reason)
             if reason:
@@ -1784,12 +1790,10 @@ class EventStore(
                     event_id,
                 ),
             )
-            conn.prepare_without_authorizer()
-            with scene_write_statements():
-                updated = self._finish_evidence_commit(
-                    conn, event_id, row, reason="evidence_refined", zone_alert_objects=replacement,
-                    cover_satisfied=bool(portable_snapshot and not kept_cover and any(item.get("label") and item.get("frame_source") == "recorded_main" and item.get("snapshot_visible") is not False and item.get("incident_eligible") is not False for item in replacement)),
-                )
+            updated = self._finish_evidence_commit(
+                conn, event_id, row, reason="evidence_refined", zone_alert_objects=replacement,
+                cover_satisfied=bool(portable_snapshot and not kept_cover and any(item.get("label") and item.get("frame_source") == "recorded_main" and item.get("snapshot_visible") is not False and item.get("incident_eligible") is not False for item in replacement)),
+            )
         if kept_cover:
             self._delete_snapshot_if_unreferenced(portable_snapshot)
             return {**dict(updated), "cover_kept": True} if updated is not None else None

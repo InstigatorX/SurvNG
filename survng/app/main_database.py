@@ -780,20 +780,21 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
 
     @contextmanager
     def bulk_writer(
-        self, owner: AbstractContextManager[Any], prefetch: Callable[[Self], None],
+        self, owner: AbstractContextManager[Any], prefetch: Callable[[Self], None] | None = None,
     ) -> Iterator[Self]:
-        """Warm a fresh connection before entering the normal owner and writer scopes.
+        """Commit under both locks and dispose of a clean connection after release.
 
-        Consume every read in autocommit. No row, cursor or snapshot from this
-        phase can authorize a write. SQLite rechecks the page cache on the
-        next transaction, and the caller repeats every check under the writer.
+        Optional prefetch must consume every read in autocommit. No row, cursor
+        or snapshot from this phase can authorize a write. SQLite rechecks the
+        page cache on the next transaction. Repeat all checks under the writer.
         """
         with ExitStack() as disposal, ExitStack() as stack:
             try:
-                # Repeated index lookups evict each other at the 2 MiB default.
-                # Allocated on demand, released at the end of this one write.
-                self.execute("pragma main.cache_size=-32768").fetchall()
-                prefetch(self)
+                if prefetch is not None:
+                    # Repeated index lookups evict each other at the 2 MiB default.
+                    # Allocated on demand, released at the end of this one write.
+                    self.execute("pragma main.cache_size=-32768").fetchall()
+                    prefetch(self)
                 if self._readers or self.in_transaction or self._writer_lock_held:
                     raise RuntimeError("bulk prefetch left a reader or transaction open")
                 self._slowest_statement_ms = 0.0
