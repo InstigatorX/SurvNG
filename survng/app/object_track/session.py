@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import inspect
@@ -18,6 +20,7 @@ from ..detector import detection_failure
 from ..domain_events import TrackingCompleted
 from ..evidence_work import EvidenceWorkPreempted, cancellable_inference_wait, check_evidence_cancellation
 from ..motion_pipeline.scene_evidence import scene_observation
+from ..perf_samples import tracking_writer_ms
 from ..scene_activity_evidence import prepare_activity_image, scene_sample_records
 from ..object_activity import (
     ObjectActivityAttributor,
@@ -143,6 +146,42 @@ def _cover_replaces_baseline(
     if baseline_fully_framed:
         return candidate_area >= max(baseline_area * 1.5, baseline_area + 0.0025)
     return candidate_pixels > baseline_pixels
+
+
+@dataclass
+class _RecordedCheckpoint:
+    """Choose a sighting limit independently for each recorded tracking run."""
+
+    sighting_limit: int = 8
+    cheap_batches: int = 0
+
+    @contextmanager
+    def measure(self, sightings: int) -> Iterator[None]:
+        # Empty progress saves and small transition batches tell us little
+        # about the cost of a full batch. Don't add writes in response to them.
+        if sightings < 6:
+            yield
+            return
+        token = tracking_writer_ms.set(0.0)
+        try:
+            yield
+            held = tracking_writer_ms.get()
+        finally:
+            tracking_writer_ms.reset(token)
+
+        # Leave half of the 250 ms target for contention and WAL checkpoints.
+        # Cut by a quarter on a costly save. Recover only after several cheap
+        # full saves so one fast commit doesn't undo the previous reduction.
+        if not held:
+            return
+        if held >= 125:
+            self.sighting_limit = max(6, self.sighting_limit * 3 // 4)
+            self.cheap_batches = 0
+        elif sightings >= self.sighting_limit:
+            self.cheap_batches = self.cheap_batches + 1 if held <= 80 else 0
+            if self.cheap_batches == 4:
+                self.sighting_limit = min(RECORDED_CHECKPOINT_SIGHTINGS, self.sighting_limit + 1)
+                self.cheap_batches = 0
 
 
 def _tracking_persistence_due(
@@ -1219,6 +1258,7 @@ class ObjectTrackingSession:
                 capacity_wait_seconds=capacity_wait_seconds,
             )
             last_persisted_at = time.monotonic()
+            checkpoint = _RecordedCheckpoint()
             stable_frames = 0
             latest_tracked_objects = initial_tracked
             track_states = {
@@ -1509,13 +1549,14 @@ class ObjectTrackingSession:
                 )
                 # Keep an unusually busy frame stream from accumulating a
                 # large ledger batch behind a long configured persist interval.
+                sightings = 0
                 if self._scene_analysis_job:
                     # Flush at a frame boundary. Empty frames still have sample
                     # metadata, and a crowded frame must stay with its cursor.
                     samples = len(self._pending_scene_samples)
                     sightings = len(self._pending_scene_observations)
                     persist_due = (persist_due or samples >= RECORDED_CHECKPOINT_SAMPLES
-                                   or sightings >= RECORDED_CHECKPOINT_SIGHTINGS
+                                   or sightings >= checkpoint.sighting_limit
                                    or samples + sightings >= RECORDED_CHECKPOINT_ITEMS)
                 else:
                     persist_due = persist_due or len(self._pending_scene_observations) >= 512
@@ -1532,15 +1573,16 @@ class ObjectTrackingSession:
                     catchup_frames_processed=self._catchup_frames_processed,
                 )
                 if persist_due:
-                    self._persist(
-                        event_id,
-                        tracker,
-                        sample_epoch,
-                        tracked,
-                        frames_processed,
-                        "active",
-                        summaries=summaries,
-                    )
+                    with checkpoint.measure(sightings):
+                        self._persist(
+                            event_id,
+                            tracker,
+                            sample_epoch,
+                            tracked,
+                            frames_processed,
+                            "active",
+                            summaries=summaries,
+                        )
                     last_persisted_at = time.monotonic()
                     self._persist_interval_floor = min(
                         TRACKING_PERSIST_MAX_INTERVAL_SECONDS,
