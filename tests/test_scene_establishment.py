@@ -413,6 +413,37 @@ def test_generic_notice_is_established_by_a_temporally_confirmed_object():
     assert decision["supporting_observation_ids"] == ["look-0"]
 
 
+@pytest.mark.parametrize("zoned", [False, True])
+def test_generic_notice_keeps_late_support_without_advancing_activity(zoned):
+    from tests.test_scene_zone_admission import restricting
+
+    policy = restricting() if zoned else None
+    notice = camera_notice(GENERIC_NOTICE)
+
+    def sighting(key, at):
+        sample = one_look("car", consensus=True, id=key, captured_at_epoch=at)[0]
+        return {**sample, "id": f"sample-{key}", "captured_epoch": at}
+
+    late = sighting("late", 1010.001)
+    both = evaluate_scene_establishment([sighting("early", 1010), late], policy=policy, notice=notice)
+    assert both["reason"] == "verified_camera_notice"
+    assert both["activity_epoch"] == 1010
+    assert both["supporting_observation_ids"] == ["early", "late"]
+    only_late = evaluate_scene_establishment([late], policy=policy, notice=notice)
+    assert only_late["reason"] == "verified_camera_notice"
+    assert only_late["supporting_observation_ids"] == ["late"]
+    assert only_late["start_epoch"] == only_late["activity_epoch"] == 1000
+    late["observations"][0].pop("captured_at_epoch")
+    undated = evaluate_scene_establishment([late], policy=policy, notice=notice)
+    assert undated["start_epoch"] == undated["activity_epoch"] == 1000
+
+
+def test_generic_notice_without_a_usable_clock_still_uses_the_observation_time():
+    notice = {**camera_notice(GENERIC_NOTICE), "epoch": 10**400}
+    decision = evaluate_scene_establishment(one_look(consensus=True), notice=notice)
+    assert decision["activity_epoch"] == 1000.5
+
+
 @pytest.mark.parametrize(("admission", "label"), [
     (PERSON_NOTICE, "person"), (VEHICLE_NOTICE, "truck"), (ANIMAL_NOTICE, "dog"),
 ])
@@ -508,6 +539,35 @@ def _notice_detection(consensus, *, x=20):
     observation = scene_observation(detected, captured_at_epoch=1000.5, frame_source="recorded_main")
     return RecordedDetectionResult(frame=picture(x), objects=[detected, {"status": "scene_observations", "observations": [observation]}],
                                    recording_path="", timings_ms={}, frame_captured_at_epoch=1000.5, frame_source="recorded_main")
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_generic_tracking_extends_for_measured_activity_but_not_repeated_presence(tmp_path, measured):
+    from tests.test_scene_tracking_jobs import _measured_tracking_payload, _tracking_frames
+
+    store = EventStore(tmp_path)
+    at = datetime.fromtimestamp(1000, timezone.utc)
+    qualification = {"trigger_source": "camera", "features": {}, "camera_notice_admission": dict(GENERIC_NOTICE)}
+    event = processor(store, _notice_detection(True), tmp_path).handle(
+        "tns1:RuleEngine/CellMotionDetector/Motion", '<tt:SimpleItem Name="IsMotion" Value="true"/>', at, qualification)
+    store.enqueue_scene_tracking(event.event_id, 1000, 1046)
+    job = store.claim_scene_tracking("gate", "worker")
+    if measured:
+        tracking = _measured_tracking_payload(job, "worker", analyzed_through=1044)
+    else:
+        tracking = _tracking_frames(1, **_notice_detection(True).objects[0])
+        tracking["scene_samples"][0]["captured_epoch"] = 1044
+        tracking["scene_observations"][0]["captured_at_epoch"] = 1044
+        tracking["scene_analysis_job"] = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+        tracking["analyzed_through"] = datetime.fromtimestamp(1044, timezone.utc).isoformat()
+    store.update_object_tracking(event.event_id, tracking)
+    with store._connect() as conn:
+        saved = conn.execute(
+            "select j.cursor_epoch,j.end_epoch,p.last_activity_epoch from scene_analysis_jobs j "
+            "join scene_episodes p on p.id=j.episode_id where j.episode_id=?", (job["episode_id"],),
+        ).fetchone()
+        assert tuple(saved) == ((1044, 1089, 1044) if measured else (1044, 1046, 1000.5))
+        assert conn.execute("select 1 from acquired_observations where captured_epoch=1044").fetchone()
 
 
 def test_generic_notice_event_is_retained_then_promoted_by_temporal_confirmation(tmp_path):
