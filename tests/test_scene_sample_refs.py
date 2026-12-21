@@ -110,6 +110,106 @@ def test_other_shapes_pass_through_unchanged():
         assert expand_scene_samples(objects) == objects
 
 
+def recorded_evidence(count, cover):
+    # Match a delayed main-stream refinement, including the visible cover,
+    # repeated witnesses, frames with several subjects and empty samples.
+    observations, samples, objects = [], [], []
+    for n in range(count):
+        at = 1000.125 + n / 4
+        items = []
+        positions = [10] if n < 13 else []
+        if count == 6 and n >= 3:
+            positions.append(60)
+        for x in positions:
+            items.append({"label": "person", "confidence": .91, "captured_at_epoch": at,
+                          "frame_source": "recorded_main", "scene_track_key": f"physical-{x}",
+                          "box": {"x1": x, "y1": 10, "x2": x + 10, "y2": 40},
+                          "snapshot_visible": n == cover, "zones": ["gate"], "alert_eligible": True})
+        if n == cover:
+            objects.extend(items)
+        observations.extend(items)
+        samples.append({"id": f"recorded-{n}", "captured_epoch": at, "status": "complete",
+                        "metadata": {"source": "recorded_main", "activity_witnesses": [{"n": n}] * 2}})
+    return [*objects, batch(observations, samples)]
+
+
+@pytest.mark.parametrize("count,cover,replay", [(6, 5, False), (6, 2, False), (20, None, False), (6, 3, True)])
+def test_recorded_refinement_matches_ordered_acquisition_with_fewer_statements(tmp_path, monkeypatch, count, cover, replay):
+    import random
+    import time
+    import uuid
+
+    from survng.app import main_database
+    from survng.app.perf_samples import SlowSiteTable
+
+    objects = recorded_evidence(count, cover)
+
+    def run(root, scalar):
+        rng = random.Random(73)
+        monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=rng.getrandbits(128)))
+        monkeypatch.setattr(time, "time", lambda: 1100.)
+        store = EventStore(root)
+        event = store.add_event("gate", "motion", created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat())
+        if replay:
+            # The second frame exists without detections. Its new analysis
+            # must be inserted before frame three, even with a fresh run after the cover.
+            store.acquire_scene_sample(sample_id="recorded-1", camera_id="gate", captured_epoch=1000.375,
+                                       source="recorded_main", status="complete", observations=[])
+        if scalar:
+            ingest = store._scene_ingest
+
+            def ordinary(*args, **kwargs):
+                kwargs.pop("recorded_refinement", None)
+                return ingest(*args, **kwargs)
+
+            monkeypatch.setattr(store, "_scene_ingest", ordinary)
+        table = SlowSiteTable("database transaction", 0)
+        monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 0)
+        monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
+        result = store.refine_event_evidence(event["id"], snapshot_path="cover.webp" if cover is not None else "",
+                                             recording_path="main.mp4", objects_json=objects_to_json(objects))
+        metrics = next(r for r in table.snapshot()["sites"] if "refine_event_evidence" in r["site"])
+        assert metrics["last_new_samples_count"] == count
+        with store._connect() as conn:
+            assert not conn.execute("pragma foreign_key_check").fetchall()
+            rows = {name: list(map(tuple, conn.execute("select * from " + name))) for name in (
+                "acquired_samples", "acquired_observations", "acquired_sample_observations",
+                "scene_activity_measurements", "acquired_sample_events", "acquired_sample_episodes",
+                "scene_activity_decisions", "scene_snapshot_assets", "scene_incidents", "scene_episodes",
+                "scene_objects", "scene_track_aliases", "scene_observations", "scene_observation_zones",
+                "scene_observation_decisions", "scene_alert_state", "scene_notification_outbox",
+                "event_evidence_outbox",
+            )}
+            covered = conn.execute("select count(*) from acquired_observations where snapshot_path='cover.webp'")
+            assert covered.fetchone()[0] == len(objects) - 1
+            if replay:
+                keys = [r[0] for r in conn.execute("select id from acquired_samples order by rowid")]
+                assert keys[keys.index("recorded-2") - 1].startswith("sample-analysis-")
+        return (result, rows), metrics["last_statement_calls"]
+
+    reference, before = run(tmp_path / "ordinary", True)
+    actual, after = run(tmp_path / "batched", False)
+    assert actual == reference
+    minimum_savings = 1 if replay else 3 * count
+    assert before - after >= minimum_savings, (before, after)
+
+
+def test_refinement_collision_after_cover_rolls_back_earlier_frames(tmp_path):
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion", created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat())
+    store.acquire_scene_sample(sample_id="recorded-4", camera_id="other", captured_epoch=1001.125,
+                               source="recorded_main", status="complete", observations=[])
+    with pytest.raises(ValueError, match="acquisition identity collision"):
+        store.refine_event_evidence(event["id"], snapshot_path="cover.webp", recording_path="main.mp4",
+                                    objects_json=objects_to_json(recorded_evidence(6, 2)))
+    with store._connect() as conn:
+        recorded = conn.execute("select id from acquired_samples where id like 'recorded-%'")
+        assert [r[0] for r in recorded] == ["recorded-4"]
+        assert not conn.execute("select 1 from scene_snapshot_assets where snapshot_path='cover.webp'").fetchone()
+        saved = conn.execute("select objects_json from events where id=?", (event["id"],)).fetchone()
+        assert saved[0] == event["objects_json"]
+
+
 def test_stored_incident_keeps_ids_and_admits_exactly_as_with_copies(tmp_path):
     """The serializer change must not alter what scene admission records."""
 

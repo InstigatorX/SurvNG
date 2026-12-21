@@ -202,7 +202,7 @@ class EventStoreEvidenceMixin:
         else:
             self._scene_ingest(conn, row, force_revision=changed, objects=after_objects,
                                notify=notify, activity=activity, zone_alert_objects=zone_alert_objects,
-                               retrospective=retrospective)
+                               retrospective=retrospective, recorded_refinement=reason == "evidence_refined")
         if changed:
             conn.execute("update events set evidence_revision=evidence_revision+1 where id=?", (event_id,))
             row = conn.execute("select * from events where id=?", (event_id,)).fetchone()

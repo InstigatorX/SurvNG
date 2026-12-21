@@ -11,7 +11,7 @@ import time
 from typing import NamedTuple
 
 from .incident_priority import IncidentPriorityEvidenceMixin, record_priority
-from .scene_acquisition import _tracking_frame
+from .scene_acquisition import _acquisition_frame
 from .scenes import (
     CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, MAX_SCENE_EPISODE_SECONDS, SCENE_PROFILE_FIELDS,
     _display_confidence, _epoch, _json, _objects, timed_scene_phase,
@@ -112,6 +112,26 @@ def _event_observation_epoch(item, event_epoch):
 
 def _acquisition_key(row):
     return tuple(row[k] for k in ("id", "camera_id", "created_at", "snapshot_path", "recording_path"))
+
+
+def _recorded_frame_runs(requests):
+    """Offer contiguous complete frames in acquisition order, stopping at every cover."""
+    if not 2 <= len(requests) <= 100:
+        return {}
+    runs, current, seen = {}, {}, set()
+    for key, captured, source, status, metadata, observations in requests:
+        if (source != "recorded_main" or status != "complete" or not isinstance(key, str)
+                or not key or "\0" in key or key.startswith("sample-analysis-") or key in seen):
+            return {}
+        seen.add(key)
+        if any(item.get("snapshot_path") for item in observations):
+            # Adoption, deletion claims and snapshot registration stay in order.
+            current = {}
+            continue
+        current[key] = (captured, source, metadata, observations)
+        if len(current) == 2:
+            runs[next(iter(current))] = current
+    return runs
 
 
 class TrackingAcquisition(NamedTuple):
@@ -277,11 +297,12 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         requests, frames = self._event_sample_requests(row, scene)
         encoded = None
         if 1 <= len(frames) <= 100:
-            encoded = {key: _tracking_frame(row["camera_id"], key, captured, metadata, items)
+            encoded = {key: _acquisition_frame(row["camera_id"], key, captured, metadata, items)
                        for key, (captured, _, metadata, items) in frames.items()}
         return TrackingAcquisition(_acquisition_key(row), scene, requests, frames, encoded)
 
-    def _acquire_event_samples(self, conn, row, objects=None, *, fresh_context=None, scene=None, prepared=None):
+    def _acquire_event_samples(self, conn, row, objects=None, *, fresh_context=None, scene=None, prepared=None,
+                               recorded_refinement=False):
         """Compatibility sources also acquire before incident projection."""
         row = dict(row)
         if scene is None:
@@ -296,7 +317,8 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         # Preserve the original request order for a single frame. Earlier
         # acquisitions can own a shared observation or restore its media.
         single = next(iter(frames)) if encoded and len(frames) == 1 else None
-        fresh = {} if single is not None else self._acquire_new_tracking_samples(
+        runs = _recorded_frame_runs(requests) if recorded_refinement and not frames else {}
+        fresh = {} if single is not None or not frames else self._acquire_new_frames(
             conn, frames, row["camera_id"], row["id"], row.get("recording_path") or "", encoded)
         # Replays still need collision checks, measurement updates and media
         # retries. Batch only their initial reads. A prior request can repair a
@@ -308,8 +330,16 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         prefetched = self._samples_by_id(conn, remaining) if len(remaining) > 1 else {}
         read_at = fresh_at = conn.total_changes
         for sample_id, captured, source, status, metadata, observations in requests:
-            if single is not None and sample_id == single and sample_id not in prefetched:
-                fresh = self._acquire_new_tracking_samples(
+            if sample_id in runs:
+                # An existing sample may restore shared media or add an analysis.
+                # Require the entire run to be new before inserting any of it.
+                run = runs[sample_id]
+                fresh = self._acquire_new_frames(
+                    conn, run, row["camera_id"], row["id"], row.get("recording_path") or "", minimum=len(run))
+                # Retain only this run. An intervening cover can change earlier rows.
+                fresh_at = conn.total_changes
+            elif single is not None and sample_id == single and sample_id not in prefetched:
+                fresh = self._acquire_new_frames(
                     conn, frames, row["camera_id"], row["id"], row.get("recording_path") or "", encoded, minimum=1)
                 # Inserting the frame invalidates the earlier replay snapshot.
                 # Only the newly inserted payload is current at this point.
@@ -505,7 +535,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
     @timed_scene_phase("scene_ingest_ms", "scene_ingest_sql_ms")
     def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
                       objects=None, zone_alert_objects=None, retrospective=False, tracking_episode=None,
-                      prepared=None):
+                      prepared=None, recorded_refinement=False):
         """``objects`` is the decoded ``row["objects_json"]`` when the caller has it; it is only read.
 
         ``retrospective``: analysis the viewer requested after the fact (a
@@ -530,7 +560,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 prepared = None
             scene = prepared.scene if prepared else self._scene_candidates(row, objects)
             acquired = self._acquire_event_samples(conn, row, fresh_context=fresh_context, scene=scene,
-                                                   prepared=prepared)
+                                                   prepared=prepared, recorded_refinement=recorded_refinement)
             samples.extend(acquired)
         created = sum(bool(s.get("created")) for s in samples)
         conn.count_phase_items("new_samples_count", created)
@@ -769,7 +799,9 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             fetched = []
             if missing:
                 prepared = getattr(conn, "tracking_context", None)
-                if prepared is not None and prepared[0] == self._context_evidence(conn, missing):
+                if recorded_refinement:
+                    fetched = self._decode_context(self._context_evidence(conn, missing))
+                elif prepared is not None and prepared[0] == self._context_evidence(conn, missing):
                     fetched = prepared[1]
                 else:
                     fetched = self._sample_payloads(conn, missing)
@@ -902,6 +934,14 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             "from json_each(?) k cross join acquired_samples s on s.id=k.value order by k.key)",
             (_json(ids),)).fetchall()[0][0]
 
+    @staticmethod
+    def _decode_context(encoded):
+        return [{
+            "id": key, "captured_epoch": float(at), "metadata": json.loads(metadata),
+            "observations": [{**json.loads(payload), "id": oid, "snapshot_path": snapshot, "recording_path": movie}
+                             for oid, payload, snapshot, movie in observations],
+        } for key, at, metadata, observations in json.loads(encoded)]
+
     def _prepare_tracking_context(self, conn, episode_id):
         """An opening save can bring an extended episode's older evidence into view."""
         episode = conn.execute("select camera_id camera,start_epoch start,end_epoch end,id episode "
@@ -912,11 +952,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         if not ids:
             return []
         encoded = self._context_evidence(conn, ids)
-        samples = [{
-            "id": key, "captured_epoch": float(at), "metadata": json.loads(metadata),
-            "observations": [{**json.loads(payload), "id": oid, "snapshot_path": snapshot, "recording_path": movie}
-                             for oid, payload, snapshot, movie in observations],
-        } for key, at, metadata, observations in json.loads(encoded)]
+        samples = self._decode_context(encoded)
         conn.tracking_context = encoded, samples
         return samples
 
@@ -1068,19 +1104,26 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             conn.execute("begin immediate")
             for sample_id in sample_ids:
                 with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
-                    sample = self._scene_sample(conn, sample_id)
-                if not sample:
+                    header = conn.execute("select id,camera_id,captured_epoch from acquired_samples where id=?",
+                                          (sample_id,)).fetchone()
+                if header is None:
                     continue
                 conn.count_phase_items("loaded_samples_count", 1)
-                episodes = _context_episodes(conn, sample["camera_id"], sample["captured_epoch"], include_locked=True)
+                key, camera, captured = header
+                # Earlier projections can change the bounds for this sample.
+                episodes = _context_episodes(conn, camera, captured, include_locked=True)
+                sample = None
                 for episode in episodes:
                     anchor = conn.execute("select e.* from events e join scene_event_membership m on m.event_id=e.id where m.episode_id=? order by e.id limit 1", (episode["id"],)).fetchone()
                     if anchor:
+                        if sample is None:
+                            with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+                                sample, = self._decode_context(self._context_evidence(conn, [key]))
                         before = conn.execute("select revision from scene_incidents where id=?", (episode["incident_id"],)).fetchone()[0]
                         self._project_acquired_context(conn, episode, anchor, [sample])
                         revision = conn.execute("select revision from scene_incidents where id=?", (episode["incident_id"],)).fetchone()[0]
                         if revision != before:
-                            updates[episode["incident_id"]] = {"incident_id":episode["incident_id"], "revision":revision, "event_id":anchor["id"], "camera_id":sample["camera_id"]}
+                            updates[episode["incident_id"]] = {"incident_id":episode["incident_id"], "revision":revision, "event_id":anchor["id"], "camera_id":camera}
         return list(updates.values())
 
     @staticmethod
