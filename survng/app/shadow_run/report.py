@@ -334,8 +334,10 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines += ["## Cameras", ""]
         unchecked = cams.get("zoned_without_proven_alignment", 0)
         lines.append(f"- Zoned cameras without proven sub/main stream alignment: {unchecked}.")
-        for camera, size in sorted((cams.get("sub_stream") or {}).items()):
-            lines.append(f"- {camera}: sub-stream {size}")
+        sizes = cams.get("sub_stream") or {}
+        modes = cams.get("recording") or {}
+        for camera in sorted(set(sizes) | set(modes)):
+            lines.append(f"- {camera}: " + " · ".join(camera_line(sizes.get(camera), modes.get(camera) or {})))
         lines.append("")
     lines += ["## Ledger", "", "| Stage | Count | Seconds | Shed | Failed |", "| --- | --- | --- | --- | --- |"]
     for stage, v in sorted(r["ledger"].items()):
@@ -361,6 +363,32 @@ def write_report(
     (out_dir / f"{day.isoformat()}.md").write_text(render_markdown(report))
     store.save_report(day.isoformat(), report)
     return report
+
+
+def camera_line(size: Any, mode: dict[str, Any]) -> list[str]:
+    """"sub-stream 896x672 · main recorded fragmented · sub-stream recorded" (unknown where not known)."""
+    parts = [f"sub-stream {size}"] if size else []
+    main, fragmented, sub = mode.get("main_recorded"), mode.get("main_fragmented"), mode.get("sub_recorded")
+    if main is False:
+        parts.append("main not recorded")
+    elif fragmented is True:
+        parts.append("main recorded fragmented")
+    elif fragmented is False:
+        parts.append("main recorded, not fragmented")
+    else:
+        parts.append("main recording unknown")
+    parts.append("sub-stream recorded" if sub is True else "sub-stream not recorded" if sub is False
+                 else "sub-stream recording unknown")
+    return parts
+
+
+def _recording_digest(report: dict[str, Any]) -> dict[str, dict[str, bool | None]]:
+    modes = (report.get("cameras") or {}).get("recording") or {}
+    return {
+        str(camera): {key: (mode.get(key) if isinstance(mode.get(key), bool) else None)
+                      for key in ("main_recorded", "main_fragmented", "sub_recorded")}
+        for camera, mode in modes.items() if isinstance(mode, dict)
+    }
 
 
 def summary(report: dict[str, Any] | None) -> dict[str, Any]:
@@ -391,4 +419,6 @@ def summary(report: dict[str, Any] | None) -> dict[str, Any]:
         "sweep_stretches": int((report.get("sweep") or {}).get("stretches", 0)),
         "real_incidents": int(c["real_incidents"]) if c.get("available") else None,
         "real_incidents_missed": int(c["real_incidents_missed_by_shadow"]) if c.get("available") else None,
+        # Per camera: main recorded and fragmented, sub-stream recorded (which cameras the fast main-stream steps can use).
+        "recording": _recording_digest(report),
     }

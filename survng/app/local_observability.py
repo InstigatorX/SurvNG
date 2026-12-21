@@ -1011,6 +1011,15 @@ def _shadow_run_summary(raw: object) -> dict[str, Any]:
     for name in ("real_incidents", "real_incidents_missed"):
         value = raw.get(name)
         result[name] = None if value is None else int(_number(value))
+    recording = raw.get("recording")
+    # Per camera, how it records (main recorded, main fragmented, sub-stream
+    # recorded): booleans only, anything else is null; camera ids as identifiers.
+    result["recording"] = {
+        camera: {key: (value.get(key) if isinstance(value.get(key), bool) else None)
+                 for key in ("main_recorded", "main_fragmented", "sub_recorded")}
+        for name, value in (list(recording.items())[:64] if isinstance(recording, dict) else ())
+        if isinstance(value, dict) and (camera := _motion_identifier(name)) is not None
+    }
     built = str(raw.get("built_at") or "")
     # When the digest was built (it is refreshed, not live): ISO time or None.
     result["built_at"] = built if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}([+-]\d{2}:\d{2}|Z)?", built) else None
