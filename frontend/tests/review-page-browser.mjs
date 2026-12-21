@@ -23,7 +23,7 @@ try {
   const card = {
     type: "incident", id: "i-garden", t: T, day: "", start_t: T, end_t: null, last_t: NOW - 60, still_going: true,
     cameras: [{ camera: "back_yard", name: "Back yard", kinds: ["person"] }], kinds: ["person"], follow_ons: 2,
-    same_kinds_since: T + 600, cover_picture_id: null, mark: "", presses: 0, sounds: 1, movement: false,
+    same_kinds_since: T + 600, cover_picture_id: 7, mark: "", presses: 0, sounds: 1, movement: false,
   };
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -51,7 +51,17 @@ try {
         cameras: [{ camera: "back_yard", name: "Back yard", parts: [{ id: "s1", camera: "back_yard", start_t: T, end_t: T + 600, state: "closed",
           kinds: { person: 1 }, start_facts: { person: "appeared in Lawn" }, end_facts: { person: "still going" }, zones: ["Lawn"],
           fact_line: "person: at least 1 · appeared in Lawn · still going", flags: ["still_going", "camera_waking"], presses: 0, follow_on: false,
-          pictures: [{ id: 7, role: "first", n: 2, t: T + 1, width: 1280, height: 720, light: "colour", available: false, kept: false, detections: [] }] }] }] } });
+          pictures: [
+            { id: 6, role: "before", n: 1, t: T - 2, width: 896, height: 672, light: "colour", available: false, kept: false, detections: [] },
+            { id: 7, role: "first", n: 2, t: T + 1, width: 896, height: 672, light: "colour", available: true, kept: false, detections: [] },
+            { id: 8, role: "middle", n: 3, t: T + 10, width: 896, height: 672, light: "colour", available: true, kept: false, detections: [] },
+          ] }] }] } });
+    }
+    const picture = /^\/api\/incident-records\/pictures\/(\d+)$/.exec(path);
+    if (picture) {  // the stored file: 896x672 (the owner's 4:3 cameras), a colour per picture
+      const colour = { 7: "#3a7", 8: "#a73" }[picture[1]] || "#777";
+      return route.fulfill({ contentType: "image/svg+xml",
+        body: `<svg xmlns="http://www.w3.org/2000/svg" width="896" height="672"><rect width="896" height="672" fill="${colour}"/></svg>` });
     }
     if (path === "/api/incident-records/incidents/i-garden/mark") {
       posts.push(request.postDataJSON());
@@ -66,6 +76,12 @@ try {
     return route.continue();
   });
   await page.goto(new URL("/review", process.env.LIVE_PREVIEW_URL).href);
+  const coverShape = async () => page.locator(".review-card").first().evaluate((card) => {
+    const img = card.querySelector(".review-cover img");
+    const title = card.querySelector("strong");
+    return { w: img.clientWidth, h: img.clientHeight, card: card.clientWidth, imgTop: img.getBoundingClientRect().top,
+      titleTop: title.getBoundingClientRect().top };
+  });
   await page.getByText("Loading…").waitFor();
   releaseFirst();
   await page.getByText("Nothing yet.").waitFor();
@@ -77,6 +93,10 @@ try {
   assert.match(await list.innerText(), /Back yard: person · \d\d:\d\d-\d\d:\d\d · still going · same kinds since \d\d:\d\d/);
   assert.match(await list.innerText(), /Could not look, Garage, \d\d:\d\d-\d\d:\d\d \(camera feed stalled\)/);
   assert.match(await list.innerText(), /Not done: 1/);
+  // The list cover: about 280 px wide, at the picture's own 4:3 ratio (no 16:9 crop).
+  await page.waitForFunction(() => document.querySelector(".review-card .review-cover img")?.naturalWidth > 0);
+  const wide = await coverShape();
+  assert.ok(wide.w >= 240 && wide.w <= 280 && Math.abs(wide.w / wide.h - 4 / 3) < 0.02, JSON.stringify(wide));
   assert.equal(await list.getByText("Yard: Movement", { exact: true }).count(), 0);  // hidden by default
   await page.getByLabel(/Show Movement/).check();
   await list.getByText("Yard: Movement", { exact: true }).waitFor();
@@ -90,6 +110,36 @@ try {
   assert.match(text, /Started: person appeared in Lawn/);
   assert.match(text, /still going · camera waking/);
   assert.match(text, /First · \d\d:\d\d/);
+  // One large picture at the panel's width: the cover, not lazy, opening the original in a new tab.
+  const large = panel.locator(".review-large img");
+  await large.waitFor();
+  assert.match(await large.getAttribute("src"), /\/api\/incident-records\/pictures\/7$/);
+  assert.equal(await large.getAttribute("loading"), null);
+  const link = panel.locator(".review-large a");
+  assert.equal(await link.getAttribute("target"), "_blank");
+  assert.match(await link.getAttribute("href"), /\/pictures\/7$/);
+  await page.waitForFunction(() => document.querySelector(".review-large img")?.naturalWidth > 0);
+  const shape = await large.evaluate((img) => ({ w: img.clientWidth, h: img.clientHeight, nw: img.naturalWidth, nh: img.naturalHeight,
+    panel: img.closest(".review-panel").clientWidth }));
+  assert.ok(Math.abs(shape.w / shape.h - shape.nw / shape.nh) < 0.02, JSON.stringify(shape));  // not cropped: 4:3
+  assert.ok(shape.w > shape.panel * 0.85, JSON.stringify(shape));  // the panel's width
+  // Thumbnails: buttons, lazy, about 200 px, at their own ratio; clicking one shows it large.
+  const thumbs = panel.locator(".review-thumb");
+  assert.equal(await thumbs.count(), 3);
+  assert.equal(await thumbs.nth(1).locator("img").getAttribute("loading"), "lazy");
+  const thumb = await thumbs.nth(1).locator("img").boundingBox();
+  assert.ok(thumb.width >= 150 && thumb.width <= 200 && Math.abs(thumb.width / thumb.height - 4 / 3) < 0.03, JSON.stringify(thumb));
+  await thumbs.nth(2).click();
+  assert.match(await large.getAttribute("src"), /\/pictures\/8$/);
+  assert.equal(await thumbs.nth(2).getAttribute("aria-pressed"), "true");
+  // Arrow keys move the large picture: back to 7, then to 6, which is no longer kept.
+  await panel.locator(".review-large").focus();
+  await page.keyboard.press("ArrowLeft");
+  assert.match(await large.getAttribute("src"), /\/pictures\/7$/);
+  await page.keyboard.press("ArrowLeft");
+  await panel.locator(".review-large .review-noimage").getByText("picture no longer kept").waitFor();
+  await page.keyboard.press("ArrowRight");
+  await large.waitFor();
   assert.match(text, /picture no longer kept/);
   assert.match(text, /Keep would hold these recordings \(nothing is held yet\)/);
   assert.match(text, /Back yard \d\d:\d\d-\d\d:\d\d \(first 10 minutes\)/);
@@ -118,6 +168,10 @@ try {
   await page.locator(".review-page > .review-notice.warn").waitFor({ state: "detached" });
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+  // Phones: the cover spans the card above the text.
+  const phone = await coverShape();
+  assert.ok(phone.w > phone.card * 0.85 && phone.imgTop < phone.titleTop && Math.abs(phone.w / phone.h - 4 / 3) < 0.02,
+    JSON.stringify(phone));
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

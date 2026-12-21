@@ -13,6 +13,7 @@ import {
   thinRowText,
 } from "../reviewView.mjs";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
+import { aspectRatio, firstLargePicture, incidentPictures, stepPicture } from "./pictures.mjs";
 import { reviewCall, reviewPictureUrl } from "./reviewApi.js";
 import "./review.css";
 
@@ -41,7 +42,9 @@ function setSelectedInUrl(id) {
 function Card({ row, timeZone, onOpen, selected }) {
   return (
     <button type="button" className={`review-card${selected ? " selected" : ""}${row.mark ? ` marked-${row.mark}` : ""}`} onClick={() => onOpen(row.id)}>
-      {row.cover_picture_id ? <img src={reviewPictureUrl(row.cover_picture_id)} alt="" loading="lazy" /> : <span className="review-noimage">no picture</span>}
+      <span className="review-cover">
+        {row.cover_picture_id ? <img src={reviewPictureUrl(row.cover_picture_id)} alt="" loading="lazy" /> : <span className="review-noimage">no picture</span>}
+      </span>
       <span className="review-card-text">
         <strong>{cardTitle(row)}</strong>
         <span>{cardFactLine(row, timeZone)}</span>
@@ -67,9 +70,33 @@ function DoneDivider({ doneToT, timeZone, busy, onConfirm }) {
   );
 }
 
-function IncidentPanel({ id, timeZone, revision, onMarked, onClose }) {
+function LargePicture({ picture, timeZone, onStep }) {
+  if (!picture) return null;
+  const caption = `${picture.cameraName} · ${ROLE_TEXT[picture.role] || picture.role} · ${clockText(picture.t, timeZone)}`;
+  return (
+    <figure className="review-large" tabIndex={0} aria-label="Picture (arrow keys: previous and next)"
+      onKeyDown={(event) => {
+        if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+          event.preventDefault();
+          onStep(event.key === "ArrowRight" ? 1 : -1);
+        }
+      }}>
+      <span className="review-large-frame" style={{ aspectRatio: aspectRatio(picture) }}>
+        {picture.available ? (
+          <a href={reviewPictureUrl(picture.id)} target="_blank" rel="noopener noreferrer" title="Open the original">
+            <img src={reviewPictureUrl(picture.id)} alt={caption} />
+          </a>
+        ) : <span className="review-noimage">picture no longer kept</span>}
+      </span>
+      <figcaption>{caption}</figcaption>
+    </figure>
+  );
+}
+
+function IncidentPanel({ id, timeZone, revision, coverId, onMarked, onClose }) {
   const [state, setState] = useState({ loading: true });
   const [busy, setBusy] = useState(false);
+  const [largeId, setLargeId] = useState(null);
   useEffect(() => {
     const controller = new AbortController();
     reviewCall(`/api/incident-records/incidents/${encodeURIComponent(id)}`, { signal: controller.signal })
@@ -92,6 +119,18 @@ function IncidentPanel({ id, timeZone, revision, onMarked, onClose }) {
   if (state.loading && !state.body && !state.error) return <section className="review-panel" aria-busy="true"><p className="muted">Loading the incident…</p></section>;
   if (state.error) return <section className="review-panel"><Notice tone="bad">{state.error}</Notice><button type="button" className="nav-button" onClick={onClose}>Close</button></section>;
   const body = state.body;
+  const pictures = incidentPictures(body);
+  const large = pictures.find((p) => p.id === largeId) || firstLargePicture(pictures, coverId);
+  const step = (delta) => {
+    const next = stepPicture(pictures, large?.id, delta);
+    if (next) setLargeId(next.id);
+  };
+  const onArrows = (event) => {
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      step(event.key === "ArrowRight" ? 1 : -1);
+    }
+  };
   return (
     <section className="review-panel" aria-label="Incident">
       <header className="review-panel-head">
@@ -107,6 +146,7 @@ function IncidentPanel({ id, timeZone, revision, onMarked, onClose }) {
       {state.staleError ? <Notice tone="warn">Showing what was last loaded; reconnecting… ({state.staleError})</Notice> : null}
       {state.actionError ? <Notice tone="bad">{state.actionError}</Notice> : null}
       {body.sounds.length ? <p className="muted">{soundsText(body.sounds, timeZone)}</p> : null}
+      {pictures.length ? <LargePicture picture={large} timeZone={timeZone} onStep={step} /> : <p className="muted">No pictures.</p>}
       {body.cameras.map((camera) => (
         <div key={camera.camera} className="review-camera">
           <h4>{camera.name}</h4>
@@ -116,12 +156,15 @@ function IncidentPanel({ id, timeZone, revision, onMarked, onClose }) {
               {Object.keys(part.start_facts).length ? <p className="muted">Started: {Object.entries(part.start_facts).map(([kind, fact]) => `${kind} ${fact}`).join("; ")}</p> : null}
               {Object.keys(part.end_facts).length ? <p className="muted">Ended: {Object.entries(part.end_facts).map(([kind, fact]) => `${kind} ${fact}`).join("; ")}</p> : null}
               {part.flags.length ? <p className="review-flags">{flagsText(part.flags)}</p> : null}
-              <div className="review-pictures">
+              <div className="review-pictures" role="group" aria-label={`${camera.name} pictures`}>
                 {part.pictures.length ? part.pictures.map((picture) => (
-                  <figure key={picture.id}>
-                    {picture.available ? <img src={reviewPictureUrl(picture.id)} alt="" loading="lazy" /> : <span className="review-noimage">picture no longer kept</span>}
-                    <figcaption>{ROLE_TEXT[picture.role] || picture.role} · {clockText(picture.t, timeZone)}</figcaption>
-                  </figure>
+                  <button type="button" key={picture.id} className={`review-thumb${large?.id === picture.id ? " selected" : ""}`}
+                    aria-pressed={large?.id === picture.id} onClick={() => setLargeId(picture.id)} onKeyDown={onArrows}>
+                    <span className="review-thumb-frame" style={{ aspectRatio: aspectRatio(picture) }}>
+                      {picture.available ? <img src={reviewPictureUrl(picture.id)} alt="" loading="lazy" /> : <span className="review-noimage">picture no longer kept</span>}
+                    </span>
+                    <span className="review-thumb-caption">{ROLE_TEXT[picture.role] || picture.role} · {clockText(picture.t, timeZone)}</span>
+                  </button>
                 )) : <p className="muted">No pictures.</p>}
               </div>
             </div>
@@ -240,6 +283,7 @@ export function ReviewPage({ timeZone }) {
             {state.next != null ? <button type="button" className="nav-button" onClick={loadOlder}>Older</button> : null}
           </section>
           {selected ? <IncidentPanel key={selected} id={selected} timeZone={timeZone} revision={body.revision}
+            coverId={(state.rows || []).find((row) => row.id === selected)?.cover_picture_id ?? null}
             onMarked={() => { revisionRef.current = null; void load(); }} onClose={() => open("")} /> : null}
         </div>
       )}
