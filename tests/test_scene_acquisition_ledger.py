@@ -126,6 +126,94 @@ def test_supported_decision_admits_atomically_and_only_once(tmp_path):
         ledger._admit_scene_activity(conn,decision_id="u",event_id=9,episode_id="episode")
 
 
+def _change_clock_at_sql(ledger, clock, instant, monkeypatch, marker="begin"):
+    connect = ledger._connect
+
+    def delayed():
+        conn = connect()
+
+        def trace(sql):
+            if marker in sql.lower():
+                clock.return_value = instant
+
+        conn.set_trace_callback(trace)
+        return conn
+
+    monkeypatch.setattr(ledger, "_connect", delayed)
+
+
+@pytest.mark.parametrize("acquired_at,expires", [(110, 170), (175, 200), (200, None)])
+def test_candidate_claim_uses_time_at_writer_acquisition(tmp_path, monkeypatch, acquired_at, expires):
+    ledger = Ledger(tmp_path)
+    sample(ledger)
+    with patch("survng.app.event_store.scene_acquisition.time.time", return_value=100) as clock:
+        queued = enqueue(ledger)
+        _change_clock_at_sql(ledger, clock, acquired_at, monkeypatch)
+        job = ledger.claim_scene_candidate("gate", lease_owner="worker")
+        if expires is None:
+            assert job is None
+            assert ledger.scene_activity_decision(queued["id"] + ":deadline")["verdict"] == "incomplete"
+        else:
+            assert job["lease_expires_at_epoch"] == expires
+            assert job["updated_at"] == acquired_at
+
+
+@pytest.mark.parametrize("selected_at", [99, 105, 200])
+def test_candidate_rechecks_eligibility_after_selection(tmp_path, monkeypatch, selected_at):
+    ledger = Ledger(tmp_path)
+    sample(ledger)
+    with patch("survng.app.event_store.scene_acquisition.time.time", return_value=100) as clock:
+        enqueue(ledger)
+        if selected_at == 105:
+            ledger.claim_scene_candidate("gate", lease_owner="first", lease_seconds=10)
+        clock.return_value = 115
+        _change_clock_at_sql(ledger, clock, selected_at, monkeypatch, "order by available_at_epoch")
+        assert ledger.claim_scene_candidate("gate", lease_owner="next") is None
+        with ledger._connect() as conn:
+            row = conn.execute("select lease_owner,attempts from scene_candidate_jobs").fetchone()
+            assert tuple(row) == (("first", 1) if selected_at == 105 else ("", 0))
+
+
+@pytest.mark.parametrize("action", ["finish", "defer", "finish_after_read"])
+def test_candidate_lease_expiring_while_waiting_for_writer_is_fenced(tmp_path, monkeypatch, action):
+    ledger = Ledger(tmp_path)
+    sample(ledger)
+    with patch("survng.app.event_store.scene_acquisition.time.time", return_value=100) as clock:
+        enqueue(ledger)
+        job = ledger.claim_scene_candidate("gate", lease_owner="worker", lease_seconds=10)
+        decision(ledger)
+        marker = "from scene_activity_decisions" if action == "finish_after_read" else "begin"
+        _change_clock_at_sql(ledger, clock, 110, monkeypatch, marker)
+        owner = dict(lease_owner="worker", lease_token=job["lease_token"])
+        if action != "defer":
+            assert not ledger.finish_scene_candidate(job["id"], decision_id="d", **owner)
+        else:
+            assert not ledger.defer_scene_candidate(job["id"], reason="retry", **owner)
+        replacement = ledger.claim_scene_candidate("gate", lease_owner="next")
+        assert replacement["lease_token"] > job["lease_token"]
+
+
+def test_candidate_expiring_during_cleanup_is_not_claimed(tmp_path, monkeypatch):
+    ledger = Ledger(tmp_path)
+    sample(ledger)
+    sample(ledger, "next")
+    with patch("survng.app.event_store.scene_acquisition.time.time", return_value=100) as clock:
+        ledger.enqueue_scene_candidate("gate", seed_sample_id="s", start_epoch=95, end_epoch=110,
+                                       deadline_epoch=120, available_at_epoch=100)
+        clock.return_value = 125
+        queued = enqueue(ledger, "next")
+        record = ledger._record_scene_activity_decision
+
+        def slow_cleanup(conn, **kwargs):
+            clock.return_value = 200
+            return record(conn, **kwargs)
+
+        monkeypatch.setattr(ledger, "_record_scene_activity_decision", slow_cleanup)
+        assert ledger.claim_scene_candidate("gate", lease_owner="worker") is None
+        assert ledger.claim_scene_candidate("gate", lease_owner="worker") is None
+        assert ledger.scene_activity_decision(queued["id"] + ":deadline")["verdict"] == "incomplete"
+
+
 def test_coalesced_candidate_lease_fences_old_worker_and_preserves_new_samples(tmp_path):
     ledger=Ledger(tmp_path)
     sample(ledger)
