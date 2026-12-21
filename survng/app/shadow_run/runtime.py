@@ -148,6 +148,20 @@ def zoned_detections(objects, settings, width, height, policy, trusted, ox, oy, 
     return result
 
 
+def _flag(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def recording_mode(camera_config: Any) -> dict[str, bool | None]:
+    """How a camera records, from its configuration: main stream recorded and fragmented
+    (readable while open, for the fast main-stream steps), sub-stream recorded."""
+    return {
+        "main_recorded": _flag(getattr(camera_config, "record", None)),
+        "main_fragmented": _flag(getattr(camera_config, "recording_fragmented", None)),
+        "sub_recorded": _flag(getattr(camera_config, "record_sub", None)),
+    }
+
+
 class ShadowRuntime:
     """Started by the manager only when ``shadow_run.enabled`` is on."""
 
@@ -815,8 +829,10 @@ class ShadowRuntime:
 
     def camera_facts(self) -> dict[str, Any]:
         sub_stream: dict[str, str] = {}
+        recording: dict[str, dict[str, bool | None]] = {}
         unaligned = 0
         for camera, worker in self._workers().items():
+            recording[camera] = recording_mode(getattr(worker, "camera", None))
             capture = getattr(worker, "capture", None)
             try:
                 dims = ((capture.status() if capture is not None else {}).get("stream_dimensions") or {}).get("live") or {}
@@ -831,7 +847,7 @@ class ShadowRuntime:
             )
             if zoned and not self._geometry_trusted(worker):
                 unaligned += 1
-        return {"sub_stream": sub_stream, "zoned_without_proven_alignment": unaligned}
+        return {"sub_stream": sub_stream, "recording": recording, "zoned_without_proven_alignment": unaligned}
 
     def _real_reader(self, start: float, end: float):
         events = getattr(self.manager, "events", None)
@@ -877,7 +893,9 @@ class ShadowRuntime:
         marker = self._today_marker()
         self._flush()
         today = date.today()
-        report = build_report(self.store, today, self.settings, real=None, camera_facts=None)
+        # How each camera records (from its configuration; cheap) so the snapshot shows it during the day.
+        modes = {camera: recording_mode(getattr(worker, "camera", None)) for camera, worker in self._workers().items()}
+        report = build_report(self.store, today, self.settings, real=None, camera_facts={"recording": modes})
         digest = summary(report)
         # Say when it was built: the digest is a snapshot, not a live count.
         digest["built_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
