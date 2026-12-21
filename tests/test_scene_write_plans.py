@@ -76,6 +76,31 @@ def test_tracking_and_repair_page_reads_use_index_probes(tmp_path: Path) -> None
         assert any(f"SEARCH {table} USING" in step for step in repair), repair
 
 
+def test_tracking_prefetch_bounds_established_sample_probes(tmp_path: Path) -> None:
+    from survng.app.event_store.store import TRACKING_ADMISSION_PAGES_SQL
+
+    store = EventStore(tmp_path)
+    event = store.add_event(camera_id="gate", kind="motion")
+    params = {"event_id": event["id"]}
+    with store._connect() as conn:
+        conn.execute(
+            "with recursive i(v) as (values(1) union all select v+1 from i where v<5000) "
+            "insert into acquired_samples select cast(v as text),'gate',0,'tracking','complete','{}','','',0 from i"
+        )
+        conn.execute("update scene_activity_decisions set sample_ids_json="
+                     "(select json_group_array(id) from acquired_samples where captured_epoch=0)")
+        conn.execute("insert into acquired_sample_events select id,:event_id from acquired_samples "
+                     "where captured_epoch=0", params)
+        for analyzed in (False, True):
+            if analyzed:
+                conn.execute("analyze")
+            plan = [r[3] for r in conn.execute("explain query plan " + TRACKING_ADMISSION_PAGES_SQL, params)]
+            for table in ("scene_event_establishment", "scene_decision_samples", "s", "e"):
+                assert any(f"SEARCH {table} USING" in step for step in plan), plan
+            assert not any("TEMP B-TREE" in step for step in plan), plan
+            assert tuple(conn.execute(TRACKING_ADMISSION_PAGES_SQL, params).fetchone()) == (2048, 2048)
+
+
 def test_tracking_prefetch_uses_sample_index_even_with_skewed_statistics(tmp_path: Path) -> None:
     from survng.app.event_store.store import TRACKING_CHILD_PAGES_SQL, TRACKING_PAGES_SQL
 

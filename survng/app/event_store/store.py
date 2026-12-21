@@ -89,6 +89,20 @@ select
     (select count(*) from decisions d cross join scene_retrospective_decisions x on x.decision_id=d.id)
 """
 
+# An established decision can link many earlier samples again at every
+# checkpoint. Probe both keys used by _link_scene_acquisitions, including
+# missing links. Limit only the warm-up, never the writer's validation.
+TRACKING_ADMISSION_PAGES_SQL = """
+select count(s.id), count(e.sample_id)
+from (
+    select sample_id from scene_decision_samples
+    where decision_id=(select decision_id from scene_event_establishment where event_id=:event_id)
+    order by sample_id limit 2048
+) k
+left join acquired_samples s on s.id=k.sample_id
+left join acquired_sample_events e on e.sample_id=k.sample_id and e.event_id=:event_id
+"""
+
 # The retained event can also generate sample IDs during acquisition. Warm
 # their actual child rows, including observations omitted from the event JSON.
 # Cap the child lookups independently of the number of requested samples.
@@ -2841,6 +2855,7 @@ class EventStore(
         if not owner:
             return
         self._prepare_explained_subjects(conn, job.get("episode_id"), event_id, tracking)
+        conn.execute(TRACKING_ADMISSION_PAGES_SQL, {"event_id": event_id}).fetchall()
         items = tracking.get("scene_observations")
         # Progress saves also replay evidence from the retained event.
         # Warm those indexes in the same bounded probe as the new frames.
