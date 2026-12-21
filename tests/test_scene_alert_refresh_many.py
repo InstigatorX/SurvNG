@@ -226,7 +226,7 @@ def test_join_merges_only_valid_summaries_and_matches_rebuilding(store, seed, mo
             rebuild(db, keys)
 
         monkeypatch.setattr(scenes, "_rebuild_alert_entries", record)
-        scenes._join_subject_observations(conn, retained, duplicate)
+        assert store._scene_join_subjects(conn, retained, duplicate, authority="operator")
         assert [r[0] for r in conn.execute("select event_id from scene_alert_dirty_events order by event_id")] == expected_queue
         actual = store._scene_refresh_alerts_many(conn, events)
         assert rebuilt == ([] if stale is None else [stale])

@@ -808,21 +808,14 @@ begin
 end"""
 
 
-def _join_subject_observations(conn, retained, duplicate):
-    """Move a whole subject and merge only already-valid alert summaries.
+def _merge_joined_alerts(conn, retained, duplicate, cached):
+    """Merge only already-valid alert summaries after a whole-subject join.
 
     A split or partial move can expose a formerly suppressed outcome. A
     whole-subject join cannot. Explicit policy wins if either side had it,
     and the first and last sightings must be among the old endpoints.
     The move trigger still queues each affected event for publication.
     """
-    cached = conn.execute(
-        "select s.event_id,l.event_id,l.outcomes from scene_alert_state s "
-        "left join scene_live_outcomes l on l.event_id=s.event_id "
-        "where s.event_id in (select event_id from scene_observations where object_id=?)",
-        (duplicate,),
-    ).fetchall() if conn.in_transaction else []
-    conn.execute("update scene_observations set object_id=? where object_id=?", (retained, duplicate))
     if not cached:
         return
     args = {"events": json.dumps([row[0] for row in cached]), "kept": retained, "moved": duplicate}
@@ -1436,7 +1429,16 @@ class EventStoreSceneMixin:
         # sightings into one subject, and the key then gets its alias back.
         demoted=(conn.execute(JOIN_SUBJECT_DEMOTED_KEYS_SQL,(duplicate,)).fetchall()
                  if conn.execute("select 1 from scene_demoted_track_keys limit 1").fetchone() else [])
-        _join_subject_observations(conn, retained, duplicate)
+        # Snapshot only the valid summaries. Moving the sightings invalidates
+        # their cache markers and queues the affected events for refresh.
+        cached = conn.execute(
+            "select s.event_id,l.event_id,l.outcomes from scene_alert_state s "
+            "left join scene_live_outcomes l on l.event_id=s.event_id "
+            "where s.event_id in (select event_id from scene_observations where object_id=?)",
+            (duplicate,),
+        ).fetchall() if conn.in_transaction else []
+        conn.execute("update scene_observations set object_id=? where object_id=?", (retained, duplicate))
+        _merge_joined_alerts(conn, retained, duplicate, cached)
         conn.execute(JOIN_SUBJECT_ALIASES_SQL,(retained,duplicate))
         if conn.execute("select 1 from pragma_table_info('appearance_embeddings') "
                         "where name='scene_object_id'").fetchone():
