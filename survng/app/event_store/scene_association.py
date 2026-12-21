@@ -190,7 +190,8 @@ def _same_instant_conflicts(left, right):
         seen, times = cameras.get(sighting.camera, ((), ()))
         # The widened range finds the frame; abs() stays exact.
         start = bisect.bisect_left(times, sighting.epoch - 2 * SAME_INSTANT_SECONDS)
-        for other in seen[start:]:
+        for position in range(start, len(seen)):
+            other = seen[position]
             if other.epoch > sighting.epoch + 2 * SAME_INSTANT_SECONDS:
                 break
             if (other.id == sighting.id or abs(other.epoch - sighting.epoch) > SAME_INSTANT_SECONDS

@@ -1415,7 +1415,7 @@ class EventStoreSceneMixin:
             incident_id = alias[0]
         return None
 
-    def _scene_join_subjects(self, conn, retained, duplicate, *, authority="automatic"):
+    def _scene_join_subjects(self, conn, retained, duplicate, *, authority="automatic", refusals=None):
         """Move every sighting of ``duplicate`` into ``retained``; return whether they are one subject.
 
         An automatic join is judged and counted. An operator's join is not:
@@ -1423,6 +1423,9 @@ class EventStoreSceneMixin:
         """
         if retained==duplicate:
             return True
+        if authority != "operator" and refusals is not None and (retained, duplicate) in refusals:
+            self._scene_count_join(retained, duplicate, refusals[retained, duplicate])
+            return False
         subjects=conn.execute("select id,association_locked,label_override from scene_objects where id in (?,?)",(retained,duplicate)).fetchall()
         if len(subjects)!=2:
             return False
@@ -1435,6 +1438,8 @@ class EventStoreSceneMixin:
             refusal=join_verdict(*sides,locked=locked)
             self._scene_count_join(retained,duplicate,refusal)
             if refusal:
+                if refusals is not None:
+                    refusals[retained, duplicate] = refusal
                 return False
         # The duplicate's demoted keys: the join may bring all of a key's
         # sightings into one subject, and the key then gets its alias back.
@@ -2308,16 +2313,30 @@ class EventStoreSceneMixin:
         # Overlapping episode windows may retain separate associations to one
         # acquired frame. Once the incidents merge, that shared frame supports
         # one subject unless an operator correction forbids the association.
-        rows=conn.execute("select o.id,coalesce(json_extract(o.payload_json,'$.source_observation_id'),o.id) as source_id "
+        rows=conn.execute("select o.id,o.object_id,coalesce(json_extract(o.payload_json,'$.source_observation_id'),o.id) as source_id "
                           "from scene_observations o join scene_episodes p on p.id=o.episode_id where p.incident_id=? "
                           "order by o.captured_epoch,o.id",(incident_id,)).fetchall()
-        seen={}
+        # Only a whole-subject join can move sightings in this writer. Keep
+        # each original group mapped to its current owner, saving one lookup
+        # per sighting. An emptied subject can later receive a different group.
+        owners = {row["object_id"]: row["object_id"] for row in rows}
+        groups = {owner: [owner] for owner in owners}
+        seen, refusals = {}, {}
         for row in rows:
-            object_id=conn.execute("select object_id from scene_observations where id=?",(row["id"],)).fetchone()[0]
-            if row["source_id"] in seen:
-                self._scene_join_subjects(conn,seen[row["source_id"]],object_id)
-            else:
-                seen[row["source_id"]]=object_id
+            current = owners[row["object_id"]]
+            # The first encounter fixes this source's target, even if that
+            # subject subsequently lost all its sightings to another one.
+            retained = seen.setdefault(row["source_id"], current)
+            if retained == current:
+                continue
+            if self._scene_join_subjects(conn, retained, current, refusals=refusals):
+                for original in groups[current]:
+                    owners[original] = retained
+                groups[retained].extend(groups[current])
+                groups[current].clear()
+                # Either side's new history can change even an off-track
+                # refusal. Never carry a verdict across a membership change.
+                refusals.clear()
 
     @staticmethod
     def _scene_decision_row(observation_id, item, *, legacy=False, known_decisions=()):
