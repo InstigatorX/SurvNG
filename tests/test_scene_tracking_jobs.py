@@ -1458,6 +1458,28 @@ def test_fresh_tracking_context_replays_changed_or_mixed_evidence(tmp_path, monk
             assert conn.execute("select 1 from scene_observations where captured_epoch=1000.5").fetchone()
 
 
+def test_context_claim_rechecks_a_page_changed_during_ingest(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1080)
+    job = store.claim_scene_tracking("gate", "worker")
+    lease = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+    project = store._project_acquired_context
+    claimed = []
+
+    def overlap(conn, episode, anchor, samples, **kwargs):
+        claimed.append(samples[0]["id"])
+        conn.execute("insert into acquired_sample_episodes values(?,?)", (claimed[-1], episode["id"]))
+        return project(conn, episode, anchor, samples, **kwargs)
+
+    monkeypatch.setattr(store, "_project_acquired_context", overlap)
+    store.update_object_tracking(event["id"], {**_tracking_frames(6), "scene_analysis_job": lease})
+    assert claimed
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from acquired_sample_episodes where episode_id=? and sample_id like 'frame-%'",
+                            (job["episode_id"],)).fetchone()[0] == 6
+
+
 def test_checkpoint_reuses_only_confirmed_context_links_and_forgets_them_on_finish(tmp_path):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
