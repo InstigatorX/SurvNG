@@ -633,6 +633,9 @@ class EventStoreSceneAcquisitionMixin:
             return None
         with self._lock,self._connect() as conn:
             conn.execute("begin immediate")
+            # The probe may have waited for both the event lock and the
+            # SQLite writer. Its timestamp cannot authorize a lease.
+            now = time.time()
             expired=conn.execute("select * from scene_candidate_jobs where camera_id=? "
                                  "and state in ('pending','running') and deadline_epoch<=? "
                                  "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?)",(camera_id,now,now)).fetchall()
@@ -644,11 +647,17 @@ class EventStoreSceneAcquisitionMixin:
                 conn.execute("update scene_candidate_jobs set state='incomplete',reason='verification_deadline',"
                              "decision_id=case when exists(select 1 from scene_activity_admissions a where a.decision_id=scene_candidate_jobs.decision_id) "
                              "then decision_id else ? end,lease_owner='',lease_expires_at_epoch=null,updated_at=? where id=?",(decision_id,now,job["id"]))
+            # Recording the expired candidates can itself cross a deadline.
+            now = time.time()
             row=conn.execute("select * from scene_candidate_jobs where camera_id=? and state in ('pending','running') "
                              "and available_at_epoch<=? and deadline_epoch>? "
                              "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?) "
                              "order by available_at_epoch,created_at limit 1",(camera_id,now,now,now)).fetchone()
-            if row is None:
+            # Use one timestamp for eligibility and issuance, including
+            # after a clock step while the ordered lookup was running.
+            now = time.time()
+            if (row is None or not row["available_at_epoch"] <= now < row["deadline_epoch"]
+                    or (row["lease_expires_at_epoch"] is not None and row["lease_expires_at_epoch"] > now)):
                 return None
             conn.execute("update scene_candidate_jobs set state='running',attempts=attempts+1,lease_owner=?,"
                          "lease_token=lease_token+1,lease_generation=generation,lease_expires_at_epoch=?,updated_at=? where id=?",
@@ -665,9 +674,9 @@ class EventStoreSceneAcquisitionMixin:
         return dict(row)
 
     def finish_scene_candidate(self, candidate_id, *, lease_owner, lease_token, decision_id):
-        now=time.time()
         with self._lock,self._connect() as conn:
             conn.execute("begin immediate")
+            now = time.time()
             job=conn.execute("select * from scene_candidate_jobs where id=? and state='running' and lease_owner=? "
                              "and lease_token=? and lease_expires_at_epoch>?",(candidate_id,lease_owner,lease_token,now)).fetchone()
             if job is None:
@@ -678,6 +687,9 @@ class EventStoreSceneAcquisitionMixin:
             if (job["generation"] == job["lease_generation"] and
                     not set(json.loads(job["seed_sample_ids_json"])) <= set(json.loads(decision["sample_ids_json"]))):
                 raise ValueError("decision must reference all claimed candidate evidence")
+            now = time.time()
+            if job["lease_expires_at_epoch"] <= now:
+                return False
             state = "complete" if decision["verdict"] in {"supported","unsupported"} else "incomplete"
             if job["generation"] != job["lease_generation"]:
                 state="pending" if now < job["deadline_epoch"] else "incomplete"
@@ -687,8 +699,9 @@ class EventStoreSceneAcquisitionMixin:
             return True
 
     def defer_scene_candidate(self, candidate_id, *, lease_owner, lease_token, reason, retry_delay_seconds=15):
-        now=time.time()
         with self._lock,self._connect() as conn:
+            conn.execute("begin immediate")
+            now = time.time()
             return bool(conn.execute("update scene_candidate_jobs set state=case when deadline_epoch<=? then 'incomplete' else 'pending' end,"
                          "reason=?,available_at_epoch=?,lease_owner='',lease_expires_at_epoch=null,updated_at=? "
                          "where id=? and state='running' and lease_owner=? and lease_token=? and lease_expires_at_epoch>?",
