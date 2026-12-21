@@ -698,3 +698,35 @@ def test_manager_starts_nothing_when_the_flag_is_off():
     fake = SimpleNamespace(config=AppConfig(), shadow_run=None)
     AppManager._start_shadow_run(fake)
     assert fake.shadow_run is None
+
+
+def test_each_cameras_recording_mode_reaches_the_report_and_the_snapshot(tmp_path):
+    manager = _manager(tmp_path, _Detector([]))
+    worker = manager.workers["door"]
+    worker.camera = SimpleNamespace(id="door", zones=[], record=True, recording_fragmented=True, record_sub=True)
+    runtime = ShadowRuntime(manager)
+    facts = runtime.camera_facts()
+    assert facts["recording"]["door"] == {"main_recorded": True, "main_fragmented": True, "sub_recorded": True}
+    facts["sub_stream"] = {"door": "896x672"}
+    facts["recording"]["gate"] = {"main_recorded": True, "main_fragmented": "yes", "sub_recorded": None}  # junk
+    report = build_report(runtime.store, date.today(), ShadowSettings(), camera_facts=facts)
+    markdown = render_markdown(report)
+    assert "- door: sub-stream 896x672 · main recorded fragmented · sub-stream recorded" in markdown
+    assert "- gate: main recording unknown · sub-stream recording unknown" in markdown
+    digest = summary(report)
+    assert digest["recording"]["door"]["main_fragmented"] is True
+    assert digest["recording"]["gate"] == {"main_recorded": True, "main_fragmented": None, "sub_recorded": None}
+    # The snapshot allowlists it: booleans only, camera ids as identifiers.
+    service = Mock()
+    service.status.return_value = {"running": True, "today": {**digest, "recording": {
+        **digest["recording"], "bad id!": {"main_fragmented": True}, "side": {"main_fragmented": 1, "sub_recorded": "x"}}}}
+    config = AppConfig.model_validate({"shadow_run": {"enabled": True}})
+    status = build_runtime_status(config, SimpleNamespace(shadow_run=service), instance_id="one",
+                                  uptime_seconds=1.0, stopping=False)["shadow_run"]
+    recording = status["today"]["recording"]
+    assert recording["door"] == {"main_recorded": True, "main_fragmented": True, "sub_recorded": True}
+    assert recording["side"] == {"main_recorded": None, "main_fragmented": None, "sub_recorded": None}
+    assert "bad id!" not in recording
+    # The live digest (built during the day) carries it too.
+    runtime._refresh_today()
+    assert runtime.status()["today"]["recording"]["door"]["main_fragmented"] is True
