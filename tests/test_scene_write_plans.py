@@ -76,6 +76,30 @@ def test_tracking_and_repair_page_reads_use_index_probes(tmp_path: Path) -> None
         assert any(f"SEARCH {table} USING" in step for step in repair), repair
 
 
+def test_tracking_prefetch_uses_sample_index_even_with_skewed_statistics(tmp_path: Path) -> None:
+    from survng.app.event_store.store import TRACKING_CHILD_PAGES_SQL, TRACKING_PAGES_SQL
+
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.execute("insert into acquired_samples values('many','gate',0,'tracking','complete','{}','','',0)")
+        conn.execute(
+            "with recursive i(v) as (values(1) union all select v+1 from i where v<20000) "
+            "insert into scene_activity_measurements select cast(v as text),'many','{}',0 from i"
+        )
+        conn.execute("insert into acquired_observations select id,'gate',0,'{}','','' from scene_activity_measurements")
+        conn.execute("insert into acquired_sample_observations select 'many',id from acquired_observations")
+        conn.execute("analyze")
+        hints = {"samples": '["missing","many"]', "measurements": '["1"]', "observations": '[]', "decisions": '[]'}
+        plan = [r[3] for r in conn.execute("explain query plan " + TRACKING_CHILD_PAGES_SQL, hints)]
+        # An automatic covering index would read every measurement before
+        # applying the limit, even when the requested sample is absent.
+        assert any("SEARCH m USING INDEX scene_measurement_sample" in step for step in plan), plan
+        assert any("SEARCH a USING COVERING INDEX" in step for step in plan), plan
+        assert tuple(conn.execute(TRACKING_CHILD_PAGES_SQL, hints).fetchone()) == (1, 100, 100, 1)
+        # The first probe only needs to visit the index once for each key.
+        assert tuple(conn.execute(TRACKING_PAGES_SQL, hints).fetchone())[1:5] == (1, 0, 0, 1)
+
+
 def _plan(db_path: Path, sql: str, parameters: tuple = ("a", "b")) -> list[str]:
     connection = sqlite3.connect(db_path)
     try:

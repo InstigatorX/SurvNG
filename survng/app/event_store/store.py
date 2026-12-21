@@ -63,16 +63,21 @@ LOGGER = logging.getLogger(__name__)
 # For earlier samples, also touch the actual rows that replay and media
 # verification need. A count(*) on the ID index alone misses those pages.
 # The counts are discarded. CROSS JOIN keeps the bounded key set outermost.
+# For high fan-out sample links, use equal range bounds for a keyed seek.
+# With skewed ANALYZE statistics, equality can scan or build a temporary
+# index over every child before reaching the limit, even for missing IDs.
 TRACKING_PAGES_SQL = """
 with samples as materialized (select value as id from json_each(:samples)),
      observations as materialized (select value as id from json_each(:observations)),
      decisions as materialized (select value as id from json_each(:decisions))
 select
     (select count(x.status) from samples s cross join acquired_samples x on x.id=s.id),
-    (select count(*) from samples s cross join acquired_sample_observations x on x.sample_id=s.id),
+    (select count((select 1 from acquired_sample_observations x
+                   where x.sample_id between s.id and s.id limit 1)) from samples s),
     (select count(*) from samples s cross join acquired_sample_episodes x on x.sample_id=s.id),
     (select count(*) from samples s cross join acquired_sample_events x on x.sample_id=s.id),
-    (select count(*) from samples s cross join scene_activity_measurements x on x.sample_id=s.id),
+    (select count((select 1 from scene_activity_measurements x indexed by scene_measurement_sample
+                   where x.sample_id between s.id and s.id limit 1)) from samples s),
     (select count(*) from samples s cross join scene_candidate_seeds x on x.sample_id=s.id),
     (select count(x.camera_id) from observations o cross join acquired_observations x on x.id=o.id),
     (select count(*) from observations o cross join acquired_sample_observations x on x.observation_id=o.id),
@@ -91,14 +96,15 @@ TRACKING_CHILD_PAGES_SQL = """
 with samples as materialized (select value as id from json_each(:samples)),
      linked as materialized (
          select a.observation_id as id from samples s
-         cross join acquired_sample_observations a on a.sample_id=s.id limit 100
+         cross join acquired_sample_observations a on a.sample_id between s.id and s.id limit 100
      )
 select
     (select count(x.status) from samples s cross join acquired_samples x on x.id=s.id),
     (select count(o.payload_json) from linked l cross join acquired_observations o on o.id=l.id),
     (select count(payload_json) from (
         select m.payload_json from samples s
-        cross join scene_activity_measurements m on m.sample_id=s.id limit 100
+        cross join scene_activity_measurements m indexed by scene_measurement_sample
+        on m.sample_id between s.id and s.id limit 100
     )),
     (select count(*) from json_each(:measurements) k cross join scene_activity_measurements x on x.id=k.value)
 """
