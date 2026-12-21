@@ -15,6 +15,7 @@ import {
   incidentLinks,
   liveIncidents,
   lookTick,
+  seenDecidedText,
   missedWindows,
   notificationPreview,
   overlayBoxes,
@@ -156,3 +157,11 @@ console.log("shadow run view tests passed");
 }
 
 assert.match(ruleText("two clear frames (person)"), /large person was seen very clearly/);
+
+// First sight before the decision: both shown, with seconds.
+{
+  const decided = Date.UTC(2026, 11, 20, 13, 40, 24) / 1000;
+  assert.equal(seenDecidedText({ seen_t: decided - 2, opened_t: decided }, "UTC"), "seen 13:40:22 · decided 13:40:24");
+  assert.equal(seenDecidedText({ seen_t: decided, opened_t: decided }, "UTC"), "");
+  assert.equal(seenDecidedText({ opened_t: decided }, "UTC"), "");
+}

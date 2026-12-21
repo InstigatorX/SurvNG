@@ -7,7 +7,7 @@ import importlib.util
 import sys
 import threading
 import time
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -490,3 +490,33 @@ def _seen(*dets, refused=False, still=False):
 ])
 def test_why_no_stretch_opened(triggers, gaps, sweeps, looks, code):
     assert explain_missed(triggers, gaps, sweeps, looks, ShadowSettings())["code"] == code
+
+
+def test_cards_and_pairing_date_from_first_sight_and_keep_the_decision_time(tmp_path):
+    from survng.app.shadow_run.engine import ShadowEngine
+    from survng.app.shadow_run.model import Detection, Look
+
+    t0 = datetime(2026, 12, 18, 13, 40, 22).timestamp()
+    engine = ShadowEngine()
+    engine.trigger("driveway", t0 + 2)
+    # Seen on the ring look at t0; decided at t0 + 2.5, once it had moved.
+    engine.look(Look(camera="driveway", t=t0, seq=1, source="ring", detections=(Detection("car", 0.9, (0.1, 0.5, 0.4, 0.8), "Driveway"),)))
+    engine.look(Look(camera="driveway", t=t0 + 2, seq=2, detections=(Detection("car", 0.9, (0.1, 0.5, 0.4, 0.8), "Driveway"),)))
+    engine.look(Look(camera="driveway", t=t0 + 2.5, seq=3, detections=(Detection("car", 0.9, (0.22, 0.5, 0.52, 0.8), "Driveway"),)))
+    store = replay_into_store([], tmp_path, ShadowSettings(), synthetic_pictures=False)
+    store.write(engine.drain())
+    main_db = tmp_path / "events.db"
+    FIXTURE.write_main_db(main_db, [("incident-x", "driveway", t0 - 40, t0 + 1)])  # ended before the decision
+    manager = SimpleNamespace(shadow_run=_Runtime(tmp_path, store), events=SimpleNamespace(db_path=main_db))
+    config = AppConfig.model_validate({"shadow_run": {"enabled": True}})
+    app = FastAPI()
+    app.include_router(create_shadow_run_router(ShadowRunRouteDependencies(
+        get_config=lambda: config, get_manager=lambda: manager, manager_lock=threading.RLock())))
+    client = TestClient(app)
+    day = client.get("/api/shadow-run/day", params={"day": "2026-12-18"}).json()
+    card = day["incidents"][0]
+    assert card["start"] == pytest.approx(t0) and card["decided"] == pytest.approx(t0 + 2.5)
+    assert day["stretches"][0]["seen_t"] == pytest.approx(t0) and day["stretches"][0]["opened_t"] == pytest.approx(t0 + 2.5)
+    pairs = client.get("/api/shadow-run/pairs", params={"day": "2026-12-18"}).json()["pairs"]
+    shadow_side = next(side for pair in pairs for side in pair["shadow"])
+    assert shadow_side["start"] == pytest.approx(t0)  # paired from first sight
