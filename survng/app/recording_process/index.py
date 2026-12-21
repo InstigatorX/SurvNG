@@ -1515,8 +1515,13 @@ class RecordingIndexMixin:
         self, camera_id: str, source: str, files: list[Path], *, writer_closed: bool = False,
     ) -> list[dict]:
         files = list({path for path in files if path.is_file()})
+        # Sort, row timestamps and physical successor boundaries use the same
+        # filename. Keep even failed parses for this scan, never file metadata.
+        starts: dict[Path, float | None] = {}
+
         def file_order(path: Path) -> float:
             start_epoch = self.recording_start_epoch(path)
+            starts[path] = start_epoch
             if start_epoch is not None:
                 return start_epoch
             try:
@@ -1551,10 +1556,10 @@ class RecordingIndexMixin:
                 stat = file_path.stat()
             except OSError:
                 continue
-            start_epoch = self.recording_start_epoch(file_path)
+            start_epoch = starts[file_path]
             if start_epoch is None:
                 continue
-            next_start_epoch = self.recording_start_epoch(all_files[index + 1]) if index + 1 < len(all_files) else None
+            next_start_epoch = starts[all_files[index + 1]] if index + 1 < len(all_files) else None
             duration_seconds = self.segment_seconds
             if start_epoch is not None and next_start_epoch is not None:
                 duration_seconds = max(1.0, min(self.segment_seconds, next_start_epoch - start_epoch))
@@ -3205,14 +3210,20 @@ class RecordingIndexMixin:
             self._edge_refresh_done.notify_all()
 
     def recording_start_epoch(self, path: Path) -> float | None:
+        stem = path.stem
         try:
-            if _GENERATED_STEM.fullmatch(path.stem):
-                return datetime.strptime(path.stem[:27], "%Y%m%d-%H%M%S.%f%z").timestamp()
-            value = datetime.strptime(path.stem, "%Y%m%d-%H%M%S%z")
+            if _GENERATED_STEM.fullmatch(stem):
+                stamp = stem[:27]
+                # The generated prefix is basic ISO 8601. Validate its ±HHMM
+                # first because fromisoformat normalizes offsets such as +0160.
+                if stamp[-4:-2] >= "24" or stamp[-2:] >= "60":
+                    return None
+                return datetime.fromisoformat(stamp).timestamp()
+            value = datetime.strptime(stem, "%Y%m%d-%H%M%S%z")
             return value.timestamp()
         except ValueError:
             try:
-                value = datetime.strptime(path.stem, "%Y%m%d-%H%M%S")
+                value = datetime.strptime(stem, "%Y%m%d-%H%M%S")
             except ValueError:
                 return None
         return value.astimezone(timezone.utc).timestamp()

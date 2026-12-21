@@ -799,6 +799,46 @@ class RecorderTest(unittest.TestCase):
         self.assertIsNotNone(standard_epoch)
         self.assertEqual(float(standard_epoch) - float(daylight_epoch), 3600.0)
 
+    def test_generated_segment_names_preserve_fraction_and_offset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            generation = "a" * 32
+            for prefix in ("20261101-013000.000001-0400", "20261101-013000.000001-0500",
+                           "20240229-235959.999999+0545"):
+                expected = datetime.strptime(prefix, "%Y%m%d-%H%M%S.%f%z").timestamp()
+                for sequence in ("000000001", "1000000000"):
+                    path = Path(tmpdir) / f"{prefix}-{generation}-{sequence}.mp4"
+                    self.assertEqual(recorder.recording_start_epoch(path), expected)
+            for prefix in ("20260229-120000.000000+0000", "20261101-013000.000000+0160",
+                           "20261101-013000.000000-2400", "20261101-240000.000000+0000"):
+                path = Path(tmpdir) / f"{prefix}-{generation}-000000001.mp4"
+                self.assertIsNone(recorder.recording_start_epoch(path))
+
+    def test_discovery_reuses_start_times_and_keeps_physical_neighbors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            first = Path(tmpdir) / "20260101-120000+0000.mp4"
+            invalid = Path(tmpdir) / "unknown.mp4"
+            middle = Path(tmpdir) / "20260101-120002+0000.mp4"
+            tail = Path(tmpdir) / f"20260101-120006.250000+0000-{'a' * 32}-000000001.mp4"
+            files = [middle, tail, first, invalid, middle]
+            for path in files:
+                path.touch()
+            between = recorder.recording_start_epoch(first) + 1
+            os.utime(invalid, (between, between))
+            with patch.object(recorder, "recording_start_epoch", wraps=recorder.recording_start_epoch) as parse:
+                rows = recorder._recording_rows_for_files("gate", "main", files, writer_closed=True)
+            self.assertEqual([row["name"] for row in rows], [first.name, middle.name, tail.name])
+            self.assertEqual([row["duration_seconds"] for row in rows], [10, 4.25, 10])
+            self.assertCountEqual([call.args[0] for call in parse.call_args_list], set(files))
+
+            process = Mock()
+            process.poll.return_value = None
+            recorder.processes[("gate", "main")] = (process, Mock(), Mock())
+            with patch.object(recorder, "_recording_file_may_be_active", return_value=True):
+                active_rows = recorder._recording_rows_for_files("gate", "main", files)
+            self.assertEqual(active_rows, rows[:-1])
+
     def test_recording_rows_can_read_sub_stream_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
