@@ -7,6 +7,7 @@ import math
 import time
 
 from ..database_polling import polling_connection
+from ..main_database import create_index_logged
 from .scenes import MAX_SCENE_EPISODE_SECONDS
 
 DEMAND_VIEW_SECONDS = 60.0
@@ -61,6 +62,11 @@ class EventStoreSceneTrackingMixin:
         conn.execute("create index if not exists scene_analysis_jobs_camera on scene_analysis_jobs(camera_id,state,retry_at)")
         conn.execute("create index if not exists scene_analysis_jobs_demand_running "
                      "on scene_analysis_jobs(lease_expires) where admission='demand' and state='running'")
+        create_index_logged(
+            conn, "scene_analysis_jobs_demand_queued",
+            "create index if not exists scene_analysis_jobs_demand_queued "
+            "on scene_analysis_jobs(requested_until) where admission='demand' and state='queued'",
+        )
         # A checkpoint remembers only confirmed links. Late arrivals still
         # go through the ledger. A finished job has no need for its cache.
         conn.execute("""create table if not exists scene_tracking_context (
