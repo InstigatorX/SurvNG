@@ -16,7 +16,7 @@ from contextlib import ExitStack
 
 from ..database_polling import polling_connection
 from ..incident_utils import display_confidence
-from ..main_database import tracking_statements
+from ..main_database import scene_write_statements
 from .scene_alert_policy import may_raise, notifying_subjects, visible_decision
 from .scene_association import FINISHED_TRACKING, RepairInput, Sighting, finalize_plan, recording_gap_ends, repair_proposals
 
@@ -334,7 +334,7 @@ class EventStoreSceneRepairMixin:
             conn.profile_phases("alert_refresh_ms", "writer_cpu_ms")
             conn.execute("begin immediate")
             conn.prepare_without_authorizer()
-            writing.enter_context(tracking_statements())
+            writing.enter_context(scene_write_statements())
             if queued and not _still_due(conn, snapshot.episode_id, now):
                 return {"episode_id": snapshot.episode_id, "result": "deferred", "moved": 0}
             current = self._scene_repair_digest(conn, snapshot.episode_id)
