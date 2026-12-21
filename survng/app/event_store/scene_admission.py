@@ -490,7 +490,11 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         at = _epoch(row["created_at"])
         decision_id = qualification.get("scene_activity_decision_id")
         decision = self._activity_payload(conn.execute("select * from scene_activity_decisions where id=?", (decision_id,)).fetchone()) if decision_id else None
-        membership = conn.execute("select p.* from scene_episodes p join scene_event_membership m on m.episode_id=p.id where m.event_id=?", (row["id"],)).fetchone()
+        membership = conn.execute(
+            "select p.*,i.revision as incident_revision from scene_event_membership m "
+            "join scene_episodes p on p.id=m.episode_id left join scene_incidents i on i.id=p.incident_id "
+            "where m.event_id=?", (row["id"],)).fetchone()
+        membership_changes = conn.total_changes if conn.in_transaction else None
         previous_row = conn.execute("select d.* from scene_activity_decisions d join scene_event_establishment x on x.decision_id=d.id where x.event_id=?", (row["id"],)).fetchone()
         previous = self._activity_payload(previous_row) if previous_row else None
         if previous and (decision is None or (previous.get("activity_epoch") or 0) >= (decision.get("activity_epoch") or 0)):
@@ -665,13 +669,21 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             prior = conn.execute("select * from scene_activity_admissions where decision_id=?", (decision_id,)).fetchone()
             if prior and prior["event_id"] != row["id"]:
                 raise ValueError("activity decision already has an event")
-        previous_revision = conn.execute("select revision from scene_incidents where id=?", (membership["incident_id"],)).fetchone()[0] if membership else 0
+        # Reuse membership only inside the original transaction, with no
+        # intervening changes (including writes made by triggers).
+        current = membership if conn.in_transaction and membership_changes == conn.total_changes else None
+        previous_revision = 0
+        if current is not None and current["incident_revision"] is not None:
+            previous_revision = current["incident_revision"]
+        elif membership:
+            previous_revision = conn.execute(
+                "select revision from scene_incidents where id=?", (membership["incident_id"],)).fetchone()[0]
         inserted = set() if force_revision and tracking_episode and fresh_context else None
         incident_id = self._scene_project(
             conn, row, historical=historical, notify=False, activity=supported and activity,
             activity_epoch=decision.get("activity_epoch") if supported and activity else None,
             force_revision=force_revision, defer_alerts=force_revision, scene=scene, inserted=inserted,
-            evidence_notify=notify, retrospective=retrospective,
+            evidence_notify=notify, retrospective=retrospective, episode=current,
         )
         alerts_pending = force_revision
         episode = conn.execute("select p.* from scene_episodes p join scene_event_membership m on m.episode_id=p.id where m.event_id=?", (row["id"],)).fetchone()
@@ -701,6 +713,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         context_end = max(episode["end_epoch"], max(s["captured_epoch"] for s in samples))
         window = {"camera": row["camera_id"], "start": context_start, "end": context_end, "episode": episode["id"]}
         with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+            unlinked_at = conn.total_changes if conn.in_transaction else None
             ids = self._unlinked_context_ids(conn, window, checkpoint)
             missing = [key for key in ids if key not in fresh_context]
             fetched = []
@@ -719,7 +732,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             if self._project_acquired_context(
                 conn, episode, row, context_samples, notify=notify, retrospective=retrospective,
                 linked=set(sample_ids) if checkpoint else (),
-                inserted=inserted if checkpoint and not missing else None,
+                inserted=inserted if checkpoint and not missing else None, unlinked_at=unlinked_at,
             ):
                 alerts_pending = False
         if checkpoint and len(ids) < 200:
@@ -755,11 +768,12 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         if zone_alert_objects and supported and activity and notify and not historical and not qualification.get("historical"):
             evidence = assessment if assessment["status"] == "supported" else decision["evidence"]
             zone_alerts_added = self._record_scene_zone_alerts(conn, row, episode["id"], zone_alert_objects, evidence)
-        state_before = conn.execute("select state from scene_incidents where id=?", (incident_id,)).fetchone()
+        state_before = None
+        if isinstance(withdrawn, dict) and supported and activity and not historical:
+            state_before = conn.execute("select state from scene_incidents where id=?", (incident_id,)).fetchone()
         self._refresh_scene_establishment(conn, incident_id)
         if (
-            isinstance(withdrawn, dict) and state_before is not None and state_before[0] == "unconfirmed"
-            and supported and activity and not historical
+            state_before is not None and state_before[0] == "unconfirmed"
             and (decision.get("activity_epoch") or 0) >= time.time() - 45
         ):
             # Fresh activity re-established an incident only the double-check
@@ -939,13 +953,21 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         return matched == len(evidence)
 
     def _project_acquired_context(self, conn, episode, anchor, samples, *, notify=True, retrospective=False,
-                                  linked=(), inserted=None):
-        # A context page may overlap an earlier pass. Only newly claimed
-        # samples contribute evidence, in input order regardless of RETURNING.
-        added = {row[0] for row in conn.execute(
-            "insert or ignore into acquired_sample_episodes(sample_id,episode_id) "
-            "select value,? from json_each(?) returning sample_id",
-            (episode["id"], _json([s["id"] for s in samples])))}
+                                  linked=(), inserted=None, unlinked_at=None):
+        ids = [s["id"] for s in samples]
+        params = (episode["id"], _json(ids))
+        if conn.in_transaction and unlinked_at == conn.total_changes:
+            # _unlinked_context_ids selected distinct, unclaimed samples
+            # under this writer. No need to return one row per frame.
+            conn.execute("insert into acquired_sample_episodes(sample_id,episode_id) "
+                         "select value,? from json_each(?)", params)
+            added = set(ids)
+        else:
+            # Other callers can replay a page. Only newly claimed samples
+            # contribute evidence, in input order regardless of RETURNING.
+            added = {row[0] for row in conn.execute(
+                "insert or ignore into acquired_sample_episodes(sample_id,episode_id) "
+                "select value,? from json_each(?) returning sample_id", params)}
         self._link_scene_acquisitions(conn, sample_ids=sorted(added.difference(linked)), event_id=anchor["id"])
         evidence = []
         for sample in samples:
