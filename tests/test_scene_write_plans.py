@@ -54,6 +54,68 @@ def test_tracking_polls_do_not_scan_archived_incidents_or_jobs(tmp_path: Path) -
     assert "scene_incidents_active" in plan("select i.id from scene_incidents")
 
 
+def test_episode_link_probes_are_clustered_after_upgrade(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion", objects_json=(
+        '[{"label":"person","confidence":0.8,"temporal_observations":5,'
+        '"box":{"x1":10,"y1":15,"x2":35,"y2":45}}]'
+    ))
+    with store._connect() as conn:
+        episode, at = conn.execute("select id,start_epoch from scene_episodes").fetchone()
+        # Reopen a populated store with only the original sample-first key.
+        conn.execute("drop index if exists acquired_episode_samples")
+        conn.executemany(
+            "insert into acquired_samples values(?,'gate',?,'tracking','complete','{}','','',0)",
+            [(f"old-{i}", at - i) for i in range(500)],
+        )
+        conn.execute("insert into acquired_sample_episodes select id,? from acquired_samples where id like 'old-%'",
+                     (episode,))
+
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        columns = [row[2] for row in conn.execute("pragma index_info(acquired_episode_samples)")]
+        assert columns == ["episode_id", "sample_id"]
+        assert conn.execute("select count(*) from acquired_sample_episodes").fetchone()[0] == 501
+        conn.execute("insert into acquired_samples values('late','gate',?,'tracking','complete','{}','','',0)", (at,))
+        window = {"camera": "gate", "episode": episode, "start": at - 500, "end": at}
+        for analyzed in (False, True):
+            if analyzed:
+                conn.execute("analyze")
+            for checkpoint in (False, True):
+                reads = []
+                conn.set_trace_callback(reads.append)
+                assert store._unlinked_context_ids(conn, window, checkpoint) == ["late"]
+                conn.set_trace_callback(None)
+                query, = reads
+                plan = [r[3] for r in conn.execute("explain query plan " + query)]
+                assert any("SEARCH a USING COVERING INDEX acquired_episode_samples" in step for step in plan), plan
+                assert any("SEARCH s USING COVERING INDEX acquired_sample_camera_id" in step for step in plan), plan
+                assert not any("TEMP B-TREE" in step for step in plan), plan
+        # A legacy binary key cannot be put into a JSON aggregate. It must
+        # not prevent the worker from processing the valid text ID beside it.
+        conn.execute("insert into acquired_samples values(?,'gate',?,'tracking','complete','{}','','',0)",
+                     (b"legacy", at))
+        conn.execute(
+            "insert into scene_context_projection_jobs(episode_id,anchor_event_id,context_start,context_end,created_at) "
+            "values(?,?,?,?,?)", (episode, event["id"], at - 500, at, at),
+        )
+
+    # The durable worker reads rows directly and must use the same layout.
+    writer = store._connect()
+    reads = []
+    writer.set_trace_callback(reads.append)
+    with patch.object(store, "_connect", return_value=writer):
+        assert store.project_pending_scene_context() > 0
+    assert store.project_pending_scene_context() == 0
+    with store._connect() as conn:
+        assert conn.execute("select 1 from acquired_sample_episodes where sample_id='late'").fetchone()
+    query = next(sql for sql in reads if "from acquired_sample_episodes a " in sql)
+    assert any("SEARCH a USING COVERING INDEX acquired_episode_samples" in step
+               for step in _plan(store.db_path, query, ()))
+
+
 def test_tracking_and_repair_page_reads_use_index_probes(tmp_path: Path) -> None:
     from survng.app.event_store.scene_repair import REPAIR_PAGES_SQL
     from survng.app.event_store.store import TRACKING_CHILD_PAGES_SQL, TRACKING_PAGES_SQL
