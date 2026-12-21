@@ -87,6 +87,7 @@ from .motion_analysis import FairMotionAnalysisLimiter
 from .recording_lifecycle import RecordingLifecycle
 from .state_events import StateEventBroker
 from .incident_lifecycle import IncidentLifecycle
+from .incident_reader import IncidentNotificationReader
 from .security import redact_secret_text
 from .telemetry_store import TelemetryStore
 from .speech import SpeechLifecycle
@@ -358,6 +359,7 @@ class AppManager:
         try:
             self.incidents = IncidentLifecycle(
                 self.events, self._publish_incident_notification,
+                reader=IncidentNotificationReader(self.events.db_path),
             )
             self.inference = InferenceLifecycle(
                 config=config.detector,
