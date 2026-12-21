@@ -419,6 +419,47 @@ def test_tracking_only_uses_prepared_acquisition_for_the_current_event(tmp_path,
     assert frame["metadata"]["activity_witnesses"] == [{"key": 1}]
 
 
+def test_checkpoint_repairs_established_sample_link_lost_after_prefetch(tmp_path, monkeypatch):
+    from survng.app.event_store.store import TRACKING_ADMISSION_PAGES_SQL
+
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1045)
+    job = store.claim_scene_tracking("gate", "worker")
+    # Only the earlier decision references this sample, outside the replay window.
+    store.acquire_scene_sample(sample_id="prior", camera_id="gate", captured_epoch=990,
+                               source="recorded_main", status="complete", observations=[])
+    with store._connect() as conn:
+        conn.execute("update scene_activity_decisions set sample_ids_json="
+                     "json_insert(sample_ids_json, '$[#]', 'prior')")
+        conn.execute("insert into acquired_sample_events values('prior',?)", (event["id"],))
+    prefetch = store._prefetch_tracking_pages
+
+    def unlink(conn, event_id, tracking):
+        execute = conn.execute
+        probes = []
+
+        def observe(sql, *args):
+            if sql == TRACKING_ADMISSION_PAGES_SQL:
+                assert not conn.in_transaction and not conn._writer_lock_held
+                probes.append(args[0])
+            return execute(sql, *args)
+
+        monkeypatch.setattr(conn, "execute", observe)
+        result = prefetch(conn, event_id, tracking)
+        assert probes == [{"event_id": event_id}]
+        with store._connect() as other:
+            assert other.execute("delete from acquired_sample_events where sample_id='prior'").rowcount == 1
+        return result
+
+    monkeypatch.setattr(store, "_prefetch_tracking_pages", unlink)
+    lease = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+    store.update_object_tracking(event["id"], {**_tracking_frames(3), "scene_analysis_job": lease})
+    with store._connect() as conn:
+        assert conn.execute("select 1 from acquired_sample_events where sample_id='prior' and event_id=?",
+                            (event["id"],)).fetchone()
+
+
 @pytest.mark.parametrize("malformed", [None, "coordinate", "geometry"])
 def test_tracking_rechecks_lease_after_reading_index_pages(tmp_path, monkeypatch, malformed):
     store = EventStore(tmp_path)
