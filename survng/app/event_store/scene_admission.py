@@ -18,6 +18,7 @@ from .scenes import (
 )
 from ..database_polling import polling_connection
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
+from ..main_database import create_index_logged
 from ..scene_identity import analysis_observation_ids, observation_identity
 from ..scene_zone_admission import (
     PARKED_DOUBLE_CHECK_WITHDRAWN,
@@ -204,6 +205,13 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 created_at real not null
             );
         """)
+        # The primary key serves sample lookups and uniqueness. Keep the
+        # links checked together during one episode close on disk as well.
+        create_index_logged(
+            conn, "acquired_episode_samples",
+            "create index if not exists acquired_episode_samples "
+            "on acquired_sample_episodes(episode_id,sample_id)",
+        )
         columns = {row[1] for row in conn.execute("pragma table_info(scene_context_projection_jobs)")}
         if "notify" not in columns:
             conn.execute("alter table scene_context_projection_jobs add column notify integer not null default 1")
@@ -907,16 +915,17 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
 
     @staticmethod
     def _unlinked_context_ids(conn, window, checkpoint):
-        # The time index is contiguous. Probing the link index for every
-        # previous sample, in contrast, scattered thousands of random
-        # reads over the archive on each progress update.
+        # SQLite otherwise prefers the unique sample-first key, scattering
+        # probes across the archive even when every sample is already linked.
+        # A checkpoint can also skip links proven by the previous save.
         known = ("and s.id not in (select value from json_each((select sample_ids "
                  "from scene_tracking_context where episode_id=:episode)) where type='text') ") if checkpoint else ""
         return json.loads(conn.execute(
             "select json_group_array(id) from (select s.id from acquired_samples s where s.camera_id=:camera "
             "and s.captured_epoch>=:start and s.captured_epoch<=:end "
             + known +
-            "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=:episode) "
+            "and not exists(select 1 from acquired_sample_episodes a indexed by acquired_episode_samples "
+            "where a.episode_id=:episode and a.sample_id=s.id) "
             "order by s.captured_epoch,s.id limit 200)", window,
         ).fetchall()[0][0])
 
@@ -984,7 +993,8 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             ids = conn.execute(
                 "select s.id from acquired_samples s where s.camera_id=? "
                 "and s.captured_epoch>=? and s.captured_epoch<=? and not exists("
-                "select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=?) "
+                "select 1 from acquired_sample_episodes a indexed by acquired_episode_samples "
+                "where a.episode_id=? and a.sample_id=s.id) "
                 "order by s.captured_epoch,s.id limit 200",
                 (episode["camera_id"], job["context_start"], job["context_end"], episode["id"]),
             ).fetchall()
