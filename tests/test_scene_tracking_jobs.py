@@ -415,17 +415,21 @@ def test_tracking_only_uses_prepared_acquisition_for_the_current_event(tmp_path,
     assert frame["metadata"]["activity_witnesses"] == [{"key": 1}]
 
 
-@pytest.mark.parametrize("malformed", [False, True])
+@pytest.mark.parametrize("malformed", [None, "coordinate", "geometry"])
 def test_tracking_rechecks_lease_after_reading_index_pages(tmp_path, monkeypatch, malformed):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     store.enqueue_scene_tracking(event["id"], 1000, 1045)
     job = store.claim_scene_tracking("gate", "worker")
     payload = _measured_tracking_payload(job, "worker", analyzed_through=1044)
-    if malformed:
-        # Encoding the ledger would fail. An obsolete request must still
-        # return the current event without rejecting or applying its input.
+    # Either ledger encoding or cover matching would fail. An obsolete
+    # request still returns the current event without applying its input.
+    if malformed == "coordinate":
         payload["scene_observations"][0]["box"]["x1"] = "bad"
+    elif malformed == "geometry":
+        payload["scene_observations"][0].update(captured_at_epoch=1000, snapshot_visible=True,
+                                                detection_frame_width="0")
+        payload["scene_samples"][0]["captured_epoch"] = 1000
     prefetch = store._prefetch_tracking_pages
 
     def replace_owner(conn, event_id, tracking):
@@ -843,6 +847,41 @@ def test_small_decode_batches_respect_progress_cadence_and_keep_all_frames(
     if seconds_per_frame:
         # A long configured interval must still refresh a recorded lease.
         assert [p["frames_processed"] for p in progress] == [5, 10]
+
+
+@pytest.mark.parametrize("interval", [0, 60])
+@pytest.mark.parametrize("gap", [False, True])
+def test_batching_preserves_each_motion_measurement_but_never_spans_a_gap(tmp_path, interval, gap):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1005)
+    job = store.claim_scene_tracking("gate", "worker")
+    session = make_session(store)
+    session.config = session.config.model_copy(update={
+        "persist_interval_seconds": interval, "max_catchup_frames_per_tick": 11 if gap else 1,
+        "lost_timeout_seconds": 2,
+    })
+    # Every adjacent pair changes inside the person box. A baseline
+    # repeated on the next call must retain its own incoming measurement.
+    dark = np.zeros((100, 100, 3), dtype=np.uint8)
+    bright = dark.copy()
+    bright[10:70, 10:30] = 255
+    if gap:
+        pictures = [(1000, dark), (1000.5, bright), (1004.5, dark), (1005, bright)]
+    else:
+        pictures = [(1000 + i * .5, bright if i % 2 else dark) for i in range(11)]
+    session.catchup_frame_provider = lambda start, end, *_args, **_kwargs: [
+        pair for pair in pictures if start <= pair[0] <= end]
+    run_job(session, job, "worker")
+    with store._connect() as conn:
+        measured = conn.execute(
+            "select json_extract(m.payload_json,'$.from_epoch'),s.captured_epoch "
+            "from scene_activity_measurements m join acquired_samples s on s.id=m.sample_id "
+            "where s.id=json_extract(m.payload_json,'$.to_sample_id') order by s.captured_epoch").fetchall()
+        gaps = json.loads(conn.execute("select coverage_gaps_json from scene_analysis_jobs").fetchone()[0])
+    assert [(g["start_epoch"], g["end_epoch"]) for g in gaps] == ([(1000.5, 1004.5)] if gap else [])
+    assert list(map(tuple, measured)) == [
+        (a[0], b[0]) for a, b in zip(pictures, pictures[1:]) if b[0] - a[0] == .5]
 
 
 def test_slow_progress_commits_back_off_routine_persistence(tmp_path):

@@ -1437,7 +1437,10 @@ class ObjectTrackingSession:
                 measured_observations = [o for sample in measured for o in sample.objects]
                 measured_samples = scene_sample_records(measured, measured_observations, 0.0, self.camera.id, source=source)
                 for sample in measured_samples:
-                    self._pending_scene_samples[sample["id"]] = sample
+                    # The next comparison emits its baseline again without
+                    # the measurement that led to it. Keep that first record
+                    # until this checkpoint has committed.
+                    self._pending_scene_samples.setdefault(sample["id"], sample)
                 # Accumulate slow physical change against the same source
                 # image instead of resetting the baseline at every high-rate
                 # frame. Bound retained comparison age to the witness policy.
@@ -1573,6 +1576,8 @@ class ObjectTrackingSession:
                 self._maximum_coverage_gap_seconds=max(self._maximum_coverage_gap_seconds,max(0,end-start))
                 captured_at=resume_epoch
                 self._scene_boundary_epoch=resume_epoch
+                # The first frame beyond a gap starts a new motion baseline.
+                self._activity_previous_sample = None
                 self._archive_replay_tracks(tracker, captured_at)
                 self._scene_run_key=uuid.uuid4().hex
                 tracker=self.tracker_registry.create(self.config.implementation,self.config,self.config.confirmation_confidence_threshold)

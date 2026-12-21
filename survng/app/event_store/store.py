@@ -2903,7 +2903,7 @@ class EventStore(
                     edit = TrackingEventEdit.prepare(original, merge(original), before)
                     acquisition = self._prepare_tracking_acquisition(row, edit.after)
                     prepared = edit._replace(acquisition=acquisition)
-                except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
+                except (TypeError, ValueError, ArithmeticError, KeyError, AttributeError):
                     # An obsolete event or lease must not reject this request.
                     # Run the normal validation on the current row below.
                     return
