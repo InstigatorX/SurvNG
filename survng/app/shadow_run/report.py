@@ -364,7 +364,8 @@ def camera_line(size: Any, mode: dict[str, Any]) -> list[str]:
         parts.append("main recorded, not fragmented")
     else:
         parts.append("main recording unknown")
-    parts.append({True: "sub-stream recorded", False: "sub-stream not recorded"}.get(sub, "sub-stream recording unknown"))
+    parts.append("sub-stream recorded" if sub is True else "sub-stream not recorded" if sub is False
+                 else "sub-stream recording unknown")
     return parts
 
 
